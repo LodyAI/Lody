@@ -1,10 +1,12 @@
 import {
   deriveRepoIdFromGitHubRepo,
+  deriveRepoIdFromGitLabRepo,
   deriveRepoIdFromLocalProjectPath,
   getDefaultSessionWorkdirFromDotlodyPath,
   getLodyDotlodyPath,
   getMachineFlockDotlodyPath,
   getWorktreeHostPathFromDotlodyPath,
+  type GitLabRepoRef,
   type MachineFlockRowMap,
   type SessionId,
 } from '@lody/shared';
@@ -26,6 +28,7 @@ export function resolveSessionWorkspacePath(args: {
   dotlodyPath?: string | null;
   localProjectRootPath?: string | null;
   repoFullName?: string | null;
+  gitlabRepo?: GitLabRepoRef | null;
   legacyWorkspacePath?: string | null;
 }): string | null {
   const dotlodyPath = args.dotlodyPath?.trim();
@@ -38,9 +41,11 @@ export function resolveSessionWorkspacePath(args: {
     try {
       const repoId = localProjectRootPath
         ? deriveRepoIdFromLocalProjectPath(localProjectRootPath)
-        : repoFullName
-          ? deriveRepoIdFromGitHubRepo(repoFullName)
-          : null;
+        : args.gitlabRepo
+          ? deriveRepoIdFromGitLabRepo(args.gitlabRepo)
+          : repoFullName
+            ? deriveRepoIdFromGitHubRepo(repoFullName)
+            : null;
       if (repoId) {
         return getWorktreeHostPathFromDotlodyPath(repoId, ownerSessionId, dotlodyPath);
       }

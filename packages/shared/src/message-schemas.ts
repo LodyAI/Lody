@@ -632,6 +632,19 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
+      kind: z.literal('gitlab'),
+      remoteRepo: z
+        .object({
+          provider: z.literal('gitlab'),
+          baseUrl: z.string().trim().min(1).max(512),
+          repoPath: z.string().trim().min(1).max(512),
+        })
+        .strict(),
+      branch: SharedTrimmedNonEmptyStringSchema,
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('local'),
       localProjectId: LocalProjectIdSchema,
       branch: z.string().trim().min(1).optional(),

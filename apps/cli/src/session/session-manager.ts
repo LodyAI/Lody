@@ -85,6 +85,7 @@ import {
   type ManagedRuntimeProgressEvent,
 } from '@/agent/managed-agent-runtime';
 import { buildGitHubCloneUrl, deriveRepoIdFromGitHubRepo, redactUrlAuth } from '@/utils/github';
+import { getDefaultGitHostService } from '@/lib/git-hosts';
 import { createSessionPullRequestLinks } from '@/lib/session-pr-links';
 import {
   GitCredentialBroker,
@@ -122,7 +123,10 @@ import { resolveTerminalWorkdirFromMetadata } from '@/lib/terminal-workdir-resol
 import { createWorktreeScriptHistoryRecorder } from './worktree/worktree-script-history';
 import { createSessionBackend } from './session-backend';
 import { runWorktreeSetup } from './worktree/worktree-setup-runner';
-import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
+import {
+  deriveRepoIdFromGitLabRepo,
+  deriveRepoIdFromLocalProjectPath,
+} from '@lody/shared/node/worktree-paths';
 import {
   localProjectsLegacy,
   type LocalProjectWorktreeBase,
@@ -1319,7 +1323,36 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         return run;
       });
       if (!hasManagedMember) return nativeSessionCredentials;
-    } else if (config.project?.kind === 'local') return nativeSessionCredentials;
+    } else if (config.project?.kind === 'local') {
+      return nativeSessionCredentials;
+    } else if (config.project?.kind === 'gitlab') {
+      config.repoId ??= deriveRepoIdFromGitLabRepo(config.project.remoteRepo);
+      const transport = await getDefaultGitHostService().resolveGitLabGitTransport(
+        config.project.remoteRepo
+      );
+      config.gitlabRepoUrl = transport.cloneUrl;
+      config.gitlabGitEnv = transport.env;
+      const sessionEnv: Record<string, string> = { ...config.env };
+      const existingCount = Number.parseInt(sessionEnv.GIT_CONFIG_COUNT ?? '0', 10);
+      const baseIndex = Number.isFinite(existingCount) && existingCount > 0 ? existingCount : 0;
+      const addedCount = Number.parseInt(transport.env.GIT_CONFIG_COUNT ?? '0', 10);
+      if (Number.isFinite(addedCount) && addedCount > 0) {
+        for (let i = 0; i < addedCount; i++) {
+          const key = transport.env[`GIT_CONFIG_KEY_${i}`];
+          const val = transport.env[`GIT_CONFIG_VALUE_${i}`];
+          if (key !== undefined && val !== undefined) {
+            sessionEnv[`GIT_CONFIG_KEY_${baseIndex + i}`] = key;
+            sessionEnv[`GIT_CONFIG_VALUE_${baseIndex + i}`] = val;
+          }
+        }
+        sessionEnv.GIT_CONFIG_COUNT = String(baseIndex + addedCount);
+      }
+      if (transport.env.GIT_TERMINAL_PROMPT) {
+        sessionEnv.GIT_TERMINAL_PROMPT = transport.env.GIT_TERMINAL_PROMPT;
+      }
+      config.env = sessionEnv;
+      return nativeSessionCredentials;
+    }
 
     const githubRepo = config.githubRepo ?? tryDeriveGitHubRepoFromUrl(config.githubRepoUrl);
     if (githubRepo) {
@@ -1753,17 +1786,27 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private resolveSessionWorktreeTarget(config: SessionConfig): SessionWorktreeTarget | null {
     if (config.parentSessionId || config.projectRun) return null;
     const localSource = this.resolveLocalWorktreeSource(config.project, config.workdir);
-    const repoId = localSource?.repoId ?? config.repoId;
+    const repoId =
+      localSource?.repoId ??
+      config.repoId ??
+      (config.project?.kind === 'gitlab'
+        ? deriveRepoIdFromGitLabRepo(config.project.remoteRepo)
+        : undefined);
     if (!repoId) return null;
-    const source = localSource
+    const source: WorktreeManagerSource = localSource
       ? {
-          kind: 'local-shared' as const,
+          kind: 'local-shared',
           originalRootPath: localSource.originalRootPath,
         }
-      : {
-          kind: 'github' as const,
-          repoUrl: config.githubRepoUrl,
-        };
+      : config.project?.kind === 'gitlab'
+        ? {
+            kind: 'gitlab',
+            repoUrl: config.gitlabRepoUrl,
+          }
+        : {
+            kind: 'github',
+            repoUrl: config.githubRepoUrl,
+          };
     const managerConfig: Omit<WorktreeManagerConfig, 'logger'> = { repoId, source };
     return {
       managerConfig,
@@ -1946,7 +1989,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       if (!worktreeAlreadyExisted) {
         config.onPresencePhase?.(
           'git-clone',
-          worktreeTarget.managerConfig.source?.kind === 'github' || Boolean(config.githubRepo)
+          worktreeTarget.managerConfig.source?.kind === 'github' ||
+            worktreeTarget.managerConfig.source?.kind === 'gitlab' ||
+            Boolean(config.githubRepo)
             ? 'Cloning repository'
             : 'Preparing worktree'
         );
@@ -1960,7 +2005,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           worktreeTarget.managerConfig.source,
           config,
           credentials
-        )
+        ),
+        worktreeTarget.managerConfig.source?.kind === 'gitlab' ? config.gitlabGitEnv : undefined
       );
       branchName = worktreeInfo.branch;
       if (!config.deferWorktreeMetaPersistence) {
@@ -2325,6 +2371,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (resolved.project?.kind === 'github' && !resolved.repoId) {
       resolved.repoId = deriveRepoIdFromGitHubRepo(resolved.project.repoFullName);
       resolved.githubRepoUrl = buildGitHubCloneUrl(resolved.project.repoFullName);
+    } else if (resolved.project?.kind === 'gitlab' && !resolved.repoId) {
+      resolved.repoId = deriveRepoIdFromGitLabRepo(resolved.project.remoteRepo);
     }
     const target = this.resolveSessionWorktreeTarget(resolved as SessionConfig);
     if (!target || !resolved.sessionId) return;

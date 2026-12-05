@@ -379,7 +379,7 @@ import { WindowDragStrip } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { openExternalUrl } from '@/lib/native-browser';
-import { parseGitHubPrLinkTarget } from '@/components/ai-gui/pr-link-context';
+import { parsePrLinkTarget } from '@/components/ai-gui/pr-link-context';
 import { getChangelogUrl, getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { getCachedWorkspaceName } from '@/lib/local-storage-cache';
 import {
@@ -3693,16 +3693,23 @@ export function LoroAppSidebar({
     (request: SessionListPullRequestOpen) => {
       if (!workspaceSlug) return;
       closeMobileDrawer();
-      const parsedPr = parseGitHubPrLinkTarget(request.prUrl);
+      const parsedPr = parsePrLinkTarget(request.prUrl);
       const prNumber =
         typeof request.prNumber === 'number' && Number.isFinite(request.prNumber)
           ? request.prNumber
           : (parsedPr?.prNumber ?? null);
       const prRepo = parsedPr?.repoFullName;
+      const prBaseUrl = parsedPr?.provider === 'gitlab' ? parsedPr.baseUrl : undefined;
       void router.navigate({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: workspaceSlug, sessionId: request.sessionId as SessionId },
-        search: prNumber ? { pr: prNumber, ...(prRepo ? { prRepo } : {}) } : {},
+        search: prNumber
+          ? {
+              pr: prNumber,
+              ...(prRepo ? { prRepo } : {}),
+              ...(prBaseUrl ? { prBaseUrl } : {}),
+            }
+          : {},
       });
     },
     [closeMobileDrawer, router, workspaceSlug]

@@ -3816,6 +3816,12 @@ function resolveParentProjectRef(parentSession: SessionMeta): ProjectRef | undef
       branch: normalizeCliValue(project.branch) ?? parentSession.baseBranch ?? 'main',
     };
   }
+  if (project?.kind === 'gitlab') {
+    return {
+      ...project,
+      branch: normalizeCliValue(project.branch) ?? parentSession.baseBranch ?? 'main',
+    };
+  }
   if (project?.kind === 'local') {
     const branch = normalizeCliValue(project.branch) ?? parentSession.baseBranch;
     return branch ? { ...project, branch } : project;

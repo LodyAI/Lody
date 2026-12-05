@@ -341,7 +341,10 @@ import {
 } from '@/lib/session-file-attachments';
 import { deriveRepoIdFromGitHubRepo } from '@/utils/github';
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
-import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
+import {
+  deriveRepoIdFromGitLabRepo,
+  deriveRepoIdFromLocalProjectPath,
+} from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   type LiveActivitySummarySyncResult,
@@ -1139,6 +1142,7 @@ export class MessageHandler {
     const rawProject = meta?.project as
       | (
           | { kind: 'github'; repoFullName?: unknown; branch?: unknown }
+          | { kind: 'gitlab'; remoteRepo?: unknown; branch?: unknown }
           | {
               kind: 'local';
               localProjectId?: unknown;
@@ -1162,6 +1166,19 @@ export class MessageHandler {
           ? rawProject.branch.trim()
           : branch;
       return { kind: 'github', repoFullName, branch: projectBranch };
+    }
+
+    if (rawProject?.kind === 'gitlab') {
+      const remoteRepo = normalizeRemoteRepoRef(rawProject.remoteRepo);
+      if (!remoteRepo || remoteRepo.provider !== 'gitlab') {
+        return undefined;
+      }
+      const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
+      const projectBranch =
+        typeof rawProject.branch === 'string' && rawProject.branch.trim()
+          ? rawProject.branch.trim()
+          : branch;
+      return { kind: 'gitlab', remoteRepo, branch: projectBranch };
     }
 
     if (rawProject?.kind === 'local') {
@@ -7768,10 +7785,15 @@ export class MessageHandler {
     }
 
     const repoFullName = resolveProjectGitHubRepo(project) ?? meta.repoFullName?.trim();
-    if (repoFullName) {
-      const repoId = deriveRepoIdFromGitHubRepo(repoFullName);
+    const managedRemoteRepoId =
+      project?.kind === 'gitlab'
+        ? deriveRepoIdFromGitLabRepo(project.remoteRepo)
+        : repoFullName
+          ? deriveRepoIdFromGitHubRepo(repoFullName)
+          : undefined;
+    if (managedRemoteRepoId) {
       const worktreeManager = getWorktreeManager({
-        repoId,
+        repoId: managedRemoteRepoId,
         logger: this.logger,
       });
 
@@ -7779,13 +7801,16 @@ export class MessageHandler {
         return {
           ok: true,
           workspaceRoot: worktreeManager.getWorktreeHostPath(ownerSessionId),
-          source: `github-worktree-existing:${ownerSessionId}`,
+          source:
+            project?.kind === 'gitlab'
+              ? `gitlab-worktree-existing:${ownerSessionId}`
+              : `github-worktree-existing:${ownerSessionId}`,
           ...ownerSessionIdField(ownerSessionId),
         };
       }
 
       this.logCodeCollabDebug(
-        `[${sessionId}] Code Collab v2 workspace resolution waiting for session workspace ownerSessionId=${ownerSessionId} repo=${repoFullName}`
+        `[${sessionId}] Code Collab v2 workspace resolution waiting for session workspace ownerSessionId=${ownerSessionId} repo=${repoFullName ?? (project?.kind === 'gitlab' ? project.remoteRepo.repoPath : managedRemoteRepoId)}`
       );
       const waited = await waitForSessionWorkspaceRoot({
         targetSessionId: ownerSessionId,
@@ -7924,6 +7949,11 @@ export class MessageHandler {
                   logger: this.logger,
                 }).getWorktreeHostPath(ownerSessionId)
               : root;
+      } else if (project?.kind === 'gitlab') {
+        workspaceRoot = new WorktreeManager({
+          repoId: deriveRepoIdFromGitLabRepo(project.remoteRepo),
+          logger: this.logger,
+        }).getWorktreeHostPath(ownerSessionId);
       } else {
         const repo = resolveProjectGitHubRepo(project) ?? owner.repoFullName?.trim();
         if (repo)

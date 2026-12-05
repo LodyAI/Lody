@@ -2,6 +2,7 @@ import type { AgentConfigCliType, AgentType } from './ai';
 import {
   githubRemoteRepoRef,
   normalizeRemoteRepoRef,
+  type GitLabRepoRef,
   type RemoteRepoRef,
 } from './git-host';
 import type { AgentConfigId } from './ids';
@@ -166,6 +167,7 @@ export type LocalProjectHistoryCatalogs = Partial<
 
 export type ProjectRef =
   | { kind: 'github'; repoFullName: string; branch: string }
+  | { kind: 'gitlab'; remoteRepo: GitLabRepoRef; branch: string }
   | {
       kind: 'local';
       localProjectId: LocalProjectId;
@@ -265,6 +267,10 @@ export function resolveProjectRemoteRepo(project: unknown): RemoteRepoRef | unde
     const repoFullName = getTrimmedRepoFullName(typedProject.repoFullName);
     return repoFullName ? githubRemoteRepoRef(repoFullName) : undefined;
   }
+  if (typedProject.kind === 'gitlab') {
+    const explicit = normalizeRemoteRepoRef(typedProject.remoteRepo);
+    return explicit?.provider === 'gitlab' ? explicit : undefined;
+  }
   if (typedProject.kind === 'local') {
     const explicit = normalizeRemoteRepoRef(typedProject.remoteRepo);
     if (explicit) return explicit;
@@ -316,7 +322,7 @@ export function isWorktreeSessionMeta(meta: WorktreeSessionMetaInput | null | un
   }
   if (meta.project && typeof meta.project === 'object') {
     const typedProject = meta.project as { kind?: unknown };
-    if (typedProject.kind === 'github') {
+    if (typedProject.kind === 'github' || typedProject.kind === 'gitlab') {
       return true;
     }
     if (typedProject.kind === 'local') {

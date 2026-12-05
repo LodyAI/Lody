@@ -71,8 +71,10 @@ following order:
 2. Configured custom environment variable, or standard `GITLAB_TOKEN` / `GL_TOKEN` (when `GITLAB_HOST` matches)
 3. Existing credentials from the `glab` CLI configuration for that host
 
-For a Personal Access Token, the `read_api` scope is sufficient for automatic Merge Request
-tracking and pipeline status.
+For a Personal Access Token:
+
+- `read_api` is sufficient for automatic Merge Request tracking, pipeline status, and read-only MR review.
+- `api` (plus `write_repository` for managed Git worktree push) enables in-app MR comments, replies, discussion resolution, approvals, ready-for-review, merge/squash/rebase, close/reopen, and zero-manual-clone GitLab worktrees.
 
 ## Configure from the CLI
 
@@ -100,21 +102,27 @@ lody git-host list --probe
 
 See [CLI Commands → Git Host Commands](/docs/cli#git-host-commands) for the full flag reference.
 
-## Merge Request Tracking in Sessions
+## Merge Request Review & Managed Worktrees
 
-Once a GitLab host is configured on a machine, any registered [Local Project](/docs/local-project)
-whose Git remote matches that host (by HTTPS URL, subpath, or SSH alias) automatically receives:
+Once a GitLab host is configured on a machine, both registered [Local Projects](/docs/local-project)
+whose Git remote matches that host and GitLab repositories selected directly in **New Chat** receive
+full GitLab parity:
 
-- **MR status badges (`!iid`)**: GitLab-branded Open, Draft, Merged, and Closed Merge Request
-  icons across the sidebar, session header, and project lists
-- **Automatic branch discovery**: when you push a branch and open an MR, Lody detects and links it
-  to the session automatically
-- **Pipeline / CI status**: running, passing, and failing GitLab pipeline indicators stay synced in
-  the session UI
-- **Quick actions**: **Create MR** / **Create Draft MR** prompts and one-click links to open the MR
-  on your GitLab instance
+- **In-app MR Review Tab**: click any MR badge (`!iid`), linked MR, or GitLab MR link in chat to
+  inspect **Summary**, **Commits**, **Changes / Diff**, live **CI pipeline jobs**, and threaded
+  **Discussions** directly inside Lody (falling back to external browser links if the machine is
+  offline).
+- **Review & Merge Actions**: comment, reply to discussions, resolve/unresolve threads, **Approve /
+  Unapprove**, mark **Ready for review**, **Merge / Squash / Rebase**, **Close / Reopen**, and
+  delete the source branch from the MR tab or session Info Bar.
+- **Zero-manual-clone Managed Worktrees**: pick any accessible GitLab repository and base branch
+  directly in the New Chat project picker. Lody clones a shared bare repo on that machine and creates
+  an isolated worktree per session — injecting host-scoped credentials and custom CA certificates per
+  Git invocation without writing tokens into `.git/config`.
+- **Automatic branch discovery & badges**: GitLab-branded Open, Draft, Merged, and Closed MR badges
+  stay synced across the sidebar, session header, and project lists.
 - **Older self-hosted compatibility**: Lody uses GitLab GraphQL by default and automatically falls
-  back to REST API v4 when talking to older GitLab versions or restricted endpoints
+  back to REST API v4 when talking to older GitLab versions or restricted endpoints.
 
 ## FAQ
 

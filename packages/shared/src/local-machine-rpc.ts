@@ -16,6 +16,7 @@ import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './mem
 import {
   MachineGitHostControlOperationSchema,
   MachineGitHostControlResultSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
 } from './git-host';
 import {
   IosSimulatorCommandSchema,
@@ -441,7 +442,7 @@ export const MachineGitHostRemoteControlResponseSchema = z.discriminatedUnion('a
       action: z.literal('execute'),
       requestId: z.string().uuid(),
       runtimeNonce: z.string().uuid(),
-      resultEnvelope: RpcSecretEnvelopeSchema,
+      resultEnvelope: MachineGitHostResultSecretEnvelopeSchema,
     })
     .strict(),
 ]);

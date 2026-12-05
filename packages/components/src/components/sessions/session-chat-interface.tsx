@@ -184,8 +184,12 @@ import {
   hasReportedPreviewTarget,
   isSessionGoalCleared,
   isSessionGoalActive,
+  machineSupportsGitHostMrControl,
   machineSupportsScheduledMessagesProtocol,
   machineSupportsMessageQuotes,
+  parsePullRequestUrl,
+  DEFAULT_GITLAB_BASE_URL,
+  type GitHostKind,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
   resolveSessionAcpRuntimeConfig,
@@ -244,6 +248,7 @@ import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useCloudQuery, usePlatformCapability } from '@lody/platform/react';
 import { openExternalUrl } from '@/lib/native-browser';
 import { ReadyForReviewStillDraftError, useGitHubPrDetails } from '@/hooks/use-github-pr-details';
+import { useGitLabMrDetails } from '@/hooks/use-gitlab-mr-details';
 import { useAwaitedPrStatus } from '@/hooks/use-awaited-pr-status';
 import type { AgentSelection } from '@/components/shared/agent-selector';
 import SessionChatStream, {
@@ -360,7 +365,7 @@ import { resolveConflictsActionAtomFamily } from './session-pr-agent-action';
 import { setPreferredPrMergeMethod, usePreferredPrMergeMethod } from './pr-merge-method';
 import {
   PrLinkProvider,
-  parseGitHubPrLinkTarget,
+  parsePrLinkTarget,
   type PrLinkTarget,
 } from '@/components/ai-gui/pr-link-context';
 import { SessionLinkProvider } from '@/components/ai-gui/session-link-context';
@@ -2508,7 +2513,13 @@ export interface SessionChatInterfaceProps {
   /** Opens the parent-owned share-as-image preview dialog. */
   onShareAsImage?: () => void;
   /** Called when the user clicks the PR badge and wants to open the in-app PR tab. */
-  onOpenPrTab?: (args: { prNumber: number; repoFullName: string; headCommitSha?: string }) => void;
+  onOpenPrTab?: (args: {
+    prNumber: number;
+    repoFullName: string;
+    headCommitSha?: string;
+    provider?: GitHostKind;
+    baseUrl?: string;
+  }) => void;
   /** Session associated with the header Browser button. Defaults to `session`. */
   browserActionSession?: SessionMeta | null;
   /** Called when the user wants to open the Browser panel. */
@@ -3114,6 +3125,7 @@ export const SessionChatInterface = memo(
         dotlodyPath: machineDotlodyPath,
         localProjectRootPath: resolvedLocalProjectMeta?.rootPath,
         repoFullName: resolveProjectGitHubRepo(session.project) ?? session.repoFullName,
+        gitlabRepo: session.project?.kind === 'gitlab' ? session.project.remoteRepo : null,
         legacyWorkspacePath: sessionMachine?.workspacePaths?.[session.id],
       });
     }, [
@@ -3214,20 +3226,33 @@ export const SessionChatInterface = memo(
       [activeProjectRepository, session, workspaceSession]
     );
     const hasHostedGitHub = usePlatformCapability('githubIntegration');
+    const canUseGitLabMrRpc = Boolean(
+      session.machineId &&
+      sessionMachineOnlineStatus !== 'offline' &&
+      machineSupportsGitHostMrControl(sessionMachine)
+    );
     const latestPrNumber = getPullRequestNumber(latestPr);
     const latestPrRepoFullName = getPullRequestRepoFullName(latestPr) ?? repoFullName;
     const latestPrIsGitLab = latestPrView?.provider === 'gitlab';
+    const latestPrBaseUrl = latestPrIsGitLab
+      ? ((latestPr?.url ? parsePullRequestUrl(latestPr.url)?.baseUrl : undefined) ??
+        DEFAULT_GITLAB_BASE_URL)
+      : undefined;
     const isGitLabContext = gitHostProvider === 'gitlab';
+    const canOpenTargetInApp = useCallback(
+      (target: PrLinkTarget) =>
+        target.provider === 'gitlab'
+          ? Boolean(canUseGitLabMrRpc && onOpenPrTab)
+          : Boolean(hasHostedGitHub && onOpenPrTab),
+      [canUseGitLabMrRpc, hasHostedGitHub, onOpenPrTab]
+    );
     const openLatestPr = useStableCallback(() => {
       if (!latestPr) return;
-      if (
-        hasHostedGitHub &&
-        !latestPrIsGitLab &&
-        onOpenPrTab &&
-        latestPrRepoFullName &&
-        latestPrNumber
-      ) {
+      const canOpenInApp = latestPrIsGitLab ? canUseGitLabMrRpc : hasHostedGitHub;
+      if (canOpenInApp && onOpenPrTab && latestPrRepoFullName && latestPrNumber) {
         onOpenPrTab({
+          provider: latestPrIsGitLab ? 'gitlab' : 'github',
+          ...(latestPrBaseUrl ? { baseUrl: latestPrBaseUrl } : {}),
           prNumber: latestPrNumber,
           repoFullName: latestPrRepoFullName,
           headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
@@ -3239,11 +3264,18 @@ export const SessionChatInterface = memo(
     const prLinkHandler = latestPr ? openLatestPr : undefined;
     // Stable identity: it is the PrLinkProvider value over the whole
     // conversation, and a new function per render re-propagated that context
-    // through every row. Any valid GitHub PR link opens in the PR panel when
-    // hosted GitHub integration is available.
+    // through every row. Opens GitHub PRs via hosted integration or GitLab MRs
+    // via machine RPC when available.
     const openAnyPrTarget = useStableCallback((target: PrLinkTarget) => {
-      if (!hasHostedGitHub || !onOpenPrTab) {
-        void openExternalUrl(`https://github.com/${target.repoFullName}/pull/${target.prNumber}`);
+      const targetProvider: GitHostKind = target.provider ?? 'github';
+      const targetBaseUrl =
+        targetProvider === 'gitlab' ? (target.baseUrl ?? DEFAULT_GITLAB_BASE_URL) : undefined;
+      const fallbackExternalUrl =
+        targetProvider === 'gitlab'
+          ? `${(targetBaseUrl ?? DEFAULT_GITLAB_BASE_URL).replace(/\/+$/, '')}/${target.repoFullName}/-/merge_requests/${target.prNumber}`
+          : `https://github.com/${target.repoFullName}/pull/${target.prNumber}`;
+      if (!canOpenTargetInApp(target) || !onOpenPrTab) {
+        void openExternalUrl(fallbackExternalUrl);
         return;
       }
       const normalizedRepo = target.repoFullName.toLowerCase();
@@ -3260,6 +3292,8 @@ export const SessionChatInterface = memo(
           )
         : undefined;
       onOpenPrTab({
+        provider: targetProvider,
+        ...(targetBaseUrl ? { baseUrl: targetBaseUrl } : {}),
         prNumber: target.prNumber,
         repoFullName: matchedHistory?.repoFullName ?? target.repoFullName,
         headCommitSha: matchedLatest
@@ -3269,19 +3303,21 @@ export const SessionChatInterface = memo(
             : undefined,
       });
     });
-    const markdownPrLinkHandler = hasHostedGitHub && onOpenPrTab ? openAnyPrTarget : undefined;
+    const markdownPrLinkHandler =
+      (hasHostedGitHub || canUseGitLabMrRpc) && onOpenPrTab ? openAnyPrTarget : undefined;
     const launcherPillRef = useRef<HTMLDivElement>(null);
-    // Open any associated PR in the in-app PR tab when hosted GitHub is available;
-    // otherwise fall back to opening on GitHub.
+    // Open any associated PR/MR in the in-app tab when its host integration is available;
+    // otherwise fall back to opening externally.
     const openHistoryPr = useStableCallback((view: SessionPullRequestView) => {
-      if (
-        hasHostedGitHub &&
-        view.provider !== 'gitlab' &&
-        onOpenPrTab &&
-        view.repoFullName &&
-        view.number != null
-      ) {
+      const isGitLabView = view.provider === 'gitlab';
+      const canOpenInApp = isGitLabView ? canUseGitLabMrRpc : hasHostedGitHub;
+      if (canOpenInApp && onOpenPrTab && view.repoFullName && view.number != null) {
+        const viewBaseUrl = isGitLabView
+          ? (parsePullRequestUrl(view.url)?.baseUrl ?? DEFAULT_GITLAB_BASE_URL)
+          : undefined;
         onOpenPrTab({
+          provider: isGitLabView ? 'gitlab' : 'github',
+          ...(viewBaseUrl ? { baseUrl: viewBaseUrl } : {}),
           prNumber: view.number,
           repoFullName: view.repoFullName,
           headCommitSha: getSessionPullRequestLegacyFields(view.pr).headCommitSha,
@@ -3291,15 +3327,25 @@ export const SessionChatInterface = memo(
       void openExternalUrl(view.url);
     });
     const preferredMergeMethod = usePreferredPrMergeMethod();
-    const activePrDetails = useGitHubPrDetails({
+    const activeGitHubPrDetails = useGitHubPrDetails({
       sessionId: prSessionId,
       workspaceId,
-      repoFullName: latestPrRepoFullName,
-      prNumber: latestPrNumber,
+      repoFullName: latestPrIsGitLab ? null : latestPrRepoFullName,
+      prNumber: latestPrIsGitLab ? null : latestPrNumber,
       headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
       enabled:
         hasHostedGitHub && !latestPrIsGitLab && Boolean(latestPrRepoFullName && latestPrNumber),
     });
+    const activeGitLabMrDetails = useGitLabMrDetails({
+      sessionId: prSessionId,
+      machineId: latestPrIsGitLab ? session.machineId : null,
+      baseUrl: latestPrBaseUrl,
+      repoPath: latestPrIsGitLab ? latestPrRepoFullName : null,
+      mrNumber: latestPrIsGitLab ? latestPrNumber : null,
+      enabled:
+        canUseGitLabMrRpc && latestPrIsGitLab && Boolean(latestPrRepoFullName && latestPrNumber),
+    });
+    const activePrDetails = latestPrIsGitLab ? activeGitLabMrDetails : activeGitHubPrDetails;
     const {
       data: activePrData,
       state: activePrState,
@@ -3484,22 +3530,26 @@ export const SessionChatInterface = memo(
       );
     });
     const openLinkedPr = useStableCallback((item: SessionPullRequestLinkListItem) => {
-      if (hasHostedGitHub && onOpenPrTab) {
-        if (
-          item.kind === 'associated' &&
-          item.view.provider !== 'gitlab' &&
-          item.view.repoFullName &&
-          item.view.number != null
-        ) {
-          onOpenPrTab({
-            prNumber: item.view.number,
-            repoFullName: item.view.repoFullName,
-            headCommitSha: getSessionPullRequestLegacyFields(item.view.pr).headCommitSha,
-          });
-          return;
+      if (onOpenPrTab) {
+        if (item.kind === 'associated' && item.view.repoFullName && item.view.number != null) {
+          const isGitLabItem = item.view.provider === 'gitlab';
+          const canOpenInApp = isGitLabItem ? canUseGitLabMrRpc : hasHostedGitHub;
+          if (canOpenInApp) {
+            const itemBaseUrl = isGitLabItem
+              ? (parsePullRequestUrl(item.view.url)?.baseUrl ?? DEFAULT_GITLAB_BASE_URL)
+              : undefined;
+            onOpenPrTab({
+              provider: isGitLabItem ? 'gitlab' : 'github',
+              ...(itemBaseUrl ? { baseUrl: itemBaseUrl } : {}),
+              prNumber: item.view.number,
+              repoFullName: item.view.repoFullName,
+              headCommitSha: getSessionPullRequestLegacyFields(item.view.pr).headCommitSha,
+            });
+            return;
+          }
         }
-        const parsed = parseGitHubPrLinkTarget(item.url);
-        if (parsed) {
+        const parsed = parsePrLinkTarget(item.url);
+        if (parsed && canOpenTargetInApp(parsed)) {
           onOpenPrTab(parsed);
           return;
         }
@@ -6700,7 +6750,9 @@ export const SessionChatInterface = memo(
     const infoBarContextActions = useMemo<ContextChipAction[]>(() => {
       return resolveSessionInfoBarGitHubActionIds({
         canShowGitHubActions,
-        canMutatePr: hasHostedGitHub && !latestPrIsGitLab && !isGitLabContext,
+        canMutatePr:
+          (hasHostedGitHub && !latestPrIsGitLab && !isGitLabContext) ||
+          (canUseGitLabMrRpc && latestPrIsGitLab),
         hasExistingPr,
         workspaceDirty,
         workspaceUnpushed,
@@ -7350,6 +7402,7 @@ export const SessionChatInterface = memo(
         dotlodyPath: machineDotlodyPath,
         localProjectRootPath,
         repoFullName,
+        gitlabRepo: session.project?.kind === 'gitlab' ? session.project.remoteRepo : null,
       });
     }, [
       isLocalSession,
@@ -8006,7 +8059,10 @@ export const SessionChatInterface = memo(
     );
 
     return (
-      <PrLinkProvider onOpenPrTab={markdownPrLinkHandler}>
+      <PrLinkProvider
+        onOpenPrTab={markdownPrLinkHandler}
+        canOpenPrTab={canOpenTargetInApp}
+      >
         <SessionLinkProvider enabled={!!onNavigateSession}>
           {plaintextCopyConfirmation}
           {autoDeliveryDialogOpen ? (
@@ -8426,8 +8482,8 @@ export const SessionChatInterface = memo(
                               selectedMemberId={selectedProjectMemberRow?.id}
                               onSelectMember={setSelectedProjectMemberId}
                               onOpenPullRequest={(url) => {
-                                const parsed = parseGitHubPrLinkTarget(url);
-                                if (parsed && hasHostedGitHub && onOpenPrTab) {
+                                const parsed = parsePrLinkTarget(url);
+                                if (parsed && canOpenTargetInApp(parsed)) {
                                   openAnyPrTarget(parsed);
                                   return;
                                 }

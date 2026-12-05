@@ -16,11 +16,48 @@ export {
   getWorktreeHostPath,
   getWorktreeHostPathFromDotlodyPath,
   getWorktreeRelativePath,
+  isGitLabRepoId,
   isLocalRepoId,
 } from '../worktree-paths';
 export type { RepoId, SessionId } from '..';
 
 const LOCAL_REPO_ID_PREFIX = 'local---';
+const GITLAB_REPO_ID_PREFIX = 'gitlab---';
+
+function sanitizeGitLabHostSlug(baseUrl: string): string {
+  try {
+    const parsed = new URL(baseUrl);
+    const slug = parsed.hostname
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+    return slug || 'host';
+  } catch {
+    return 'host';
+  }
+}
+
+export function deriveRepoIdFromGitLabRepo(ref: {
+  baseUrl: string;
+  repoPath: string;
+}): RepoId {
+  const normalizedBase = ref.baseUrl.trim().replace(/\/+$/g, '').toLowerCase();
+  const normalizedPath = ref.repoPath
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/i, '')
+    .toLowerCase();
+  if (!normalizedBase || !normalizedPath) {
+    throw new Error('Invalid GitLab repository reference: empty baseUrl or repoPath');
+  }
+  const slug = sanitizeGitLabHostSlug(normalizedBase);
+  const hash = createHash('sha256')
+    .update(`${normalizedBase}|${normalizedPath}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `${GITLAB_REPO_ID_PREFIX}${slug}---${hash}` as RepoId;
+}
 
 function normalizeLocalProjectPathForRepoId(p: string): string {
   const normalized = p.trim().replace(/\\/g, '/');

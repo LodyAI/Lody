@@ -72,6 +72,10 @@ export interface SessionConfig {
   repoId?: RepoId;
   /** GitHub repository URL for cloning */
   githubRepoUrl?: string;
+  /** GitLab repository HTTPS clone URL (secret-free), resolved locally on the machine. */
+  gitlabRepoUrl?: string;
+  /** Per-call GitLab scoped `GIT_CONFIG_*` env (auth + TLS), kept ephemeral in memory. */
+  gitlabGitEnv?: Record<string, string>;
   /** GitHub worktree setup config passed from workspace-scoped repo settings. */
   worktreeSetup?: WorktreeSetupScriptConfig;
   /** GitHub worktree cleanup config passed from workspace-scoped repo settings. */

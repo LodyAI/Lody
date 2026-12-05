@@ -71,9 +71,11 @@ export function notificationProjectName(
   const repo =
     project?.kind === 'github'
       ? project.repoFullName
-      : project?.kind === 'local'
-        ? project.githubRepoFullName
-        : meta.repoFullName;
+      : project?.kind === 'gitlab'
+        ? project.remoteRepo.repoPath
+        : project?.kind === 'local'
+          ? (project.remoteRepo?.repoPath ?? project.githubRepoFullName)
+          : meta.repoFullName;
   return (
     notificationLabel(localProjectName, 64) ??
     notificationLabel(typeof repo === 'string' ? repo.split('/').pop() : undefined, 64)

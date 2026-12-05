@@ -43,7 +43,9 @@ export function useSessionForkCapabilities(
         !target.agentConfigId ||
         !resolveForkableAcpOrigin(target) ||
         !target.project ||
-        (target.project.kind !== 'local' && target.project.kind !== 'github')
+        (target.project.kind !== 'local' &&
+          target.project.kind !== 'github' &&
+          target.project.kind !== 'gitlab')
       ) {
         return false;
       }

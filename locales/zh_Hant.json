@@ -7586,5 +7586,16 @@
   "settings.gitHosts.sourceEnv": "GITLAB_HOST",
   "settings.gitHosts.fromProjects": "來自專案：{{projects}}",
   "settings.gitHosts.addDetected": "新增",
-  "settings.gitHosts.noMachines": "請先連接一台機器，再偵測並設定 GitLab 主機。"
+  "settings.gitHosts.noMachines": "請先連接一台機器，再偵測並設定 GitLab 主機。",
+  "comments.resolved": "已解決",
+  "comments.replyOnGitLab": "回覆（將發布至 GitLab）...",
+  "comments.replyToGitLab": "在 GitLab 回覆",
+  "sessions.prTab.loadErrorGitLab": "載入合併請求失敗",
+  "sessions.prTab.foundBodyGitLab": "已為此分支找到合併請求，但 Lody 暫時無法顯示其詳情。你仍可在 GitLab 上檢視。",
+  "sessions.prTab.approve": "核准",
+  "sessions.prTab.approved": "已核准",
+  "sessions.prTab.approvalError": "更新核准狀態失敗",
+  "sessions.prTab.resolveDiscussionError": "更新討論狀態失敗",
+  "sessions.detailTabs.mr": "MR",
+  "sessions.detailTabs.mergeRequest": "合併請求"
 }

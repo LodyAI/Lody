@@ -184,8 +184,10 @@ export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
 /** Daemon answers `session/generate-title` to draft a title from recent session history. */
 export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
-/** Daemon answers `machine/git-host-control` to manage machine-local Git host instances (e.g. self-hosted GitLab). */
-export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 1;
+/** Base `machine/git-host-control` protocol (list/discover/upsert/remove/test). */
+export const GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION = 1;
+/** Daemon answers `machine/git-host-control` v2 (adds MR details/actions and repo/branch browsing + managed GitLab worktrees). */
+export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 2;
 
 type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -218,6 +220,28 @@ export function machineSupportsMemoryProviders(
 }
 
 export function machineSupportsGitHostControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
+    GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon supports machine-RPC GitLab MR details/actions (M2). */
+export function machineSupportsGitHostMrControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
+    GIT_HOST_CONTROL_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon supports GitLab repo/branch browsing and managed bare-repo worktrees (M3). */
+export function machineSupportsGitHostManagedRepos(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(

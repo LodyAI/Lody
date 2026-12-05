@@ -46,3 +46,13 @@ and `gitlab-transport.ts`.
   timeout and an overall `AbortSignal` deadline well under the 35 s machine RPC
   timeout, and classify TLS failures via structured error codes before message
   heuristics.
+- **Secret-free managed worktree remotes.** `resolveGitLabGitTransport` must keep
+  the Git `origin` clone URL free of embedded credentials and supply auth/TLS
+  overrides strictly via per-call host-scoped `GIT_CONFIG_*` environment
+  variables (never stored on globally cached `WorktreeManager` instances or in
+  `.git/config`). Never set `SessionMeta.repoFullName` for `project.kind === 'gitlab'`.
+- **Capability-gated v2 RPC payloads.** M2 MR review and M3 repository/branch
+  actions require `gitHostControl >= 2` and use the wider sealed RPC envelope
+  schemas (`MachineGitHostRequestSecretEnvelopeSchema` /
+  `MachineGitHostResultSecretEnvelopeSchema`) with application-level diff size
+  caps in `gitlab-mr-api.ts`.

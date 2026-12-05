@@ -7583,5 +7583,16 @@
   "settings.gitHosts.sourceEnv": "GITLAB_HOST",
   "settings.gitHosts.fromProjects": "来自项目：{{projects}}",
   "settings.gitHosts.addDetected": "添加",
-  "settings.gitHosts.noMachines": "请先连接一台机器，再探测并配置 GitLab 主机。"
+  "settings.gitHosts.noMachines": "请先连接一台机器，再探测并配置 GitLab 主机。",
+  "comments.resolved": "已解决",
+  "comments.replyOnGitLab": "回复（将发布到 GitLab）...",
+  "comments.replyToGitLab": "在 GitLab 回复",
+  "sessions.prTab.loadErrorGitLab": "加载合并请求失败",
+  "sessions.prTab.foundBodyGitLab": "已为此分支找到合并请求，但 Lody 暂时无法显示其详情。你仍可在 GitLab 上查看。",
+  "sessions.prTab.approve": "批准",
+  "sessions.prTab.approved": "已批准",
+  "sessions.prTab.approvalError": "更新批准状态失败",
+  "sessions.prTab.resolveDiscussionError": "更新讨论状态失败",
+  "sessions.detailTabs.mr": "MR",
+  "sessions.detailTabs.mergeRequest": "合并请求"
 }

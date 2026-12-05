@@ -7187,6 +7187,7 @@ export class SessionExecutionService {
     const rawProject = meta?.project as
       | (
           | { kind: 'github'; repoFullName?: unknown; branch?: unknown }
+          | { kind: 'gitlab'; remoteRepo?: unknown; branch?: unknown }
           | {
               kind: 'local';
               localProjectId?: unknown;
@@ -7210,6 +7211,19 @@ export class SessionExecutionService {
           ? rawProject.branch.trim()
           : branch;
       return { kind: 'github', repoFullName, branch: projectBranch };
+    }
+
+    if (rawProject?.kind === 'gitlab') {
+      const remoteRepo = normalizeRemoteRepoRef(rawProject.remoteRepo);
+      if (!remoteRepo || remoteRepo.provider !== 'gitlab') {
+        return undefined;
+      }
+      const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
+      const projectBranch =
+        typeof rawProject.branch === 'string' && rawProject.branch.trim()
+          ? rawProject.branch.trim()
+          : branch;
+      return { kind: 'gitlab', remoteRepo, branch: projectBranch };
     }
 
     if (rawProject?.kind === 'local') {
@@ -7536,9 +7550,11 @@ export class SessionExecutionService {
         `[${sessionId}] Session not found in memory; restoring (project=${
           project?.kind === 'github'
             ? project.repoFullName
-            : project?.kind === 'local'
-              ? `local:${project.localProjectId}`
-              : 'none'
+            : project?.kind === 'gitlab'
+              ? `gitlab:${project.remoteRepo.repoPath}`
+              : project?.kind === 'local'
+                ? `local:${project.localProjectId}`
+                : 'none'
         } plan=${restorePlan.kind} resumeSource=${restoreSource} targetId=${restoreTargetId})`
       );
 
@@ -8465,6 +8481,7 @@ export class SessionExecutionService {
     const githubRepoFullName = resolveProjectGitHubRepo(project);
     const shouldPrepareWorktree =
       (project?.kind === 'github' && !!githubRepoFullName) ||
+      project?.kind === 'gitlab' ||
       (project?.kind === 'local' && project.useWorktree === true);
     // Shared child workspaces and restored ACP sessions retain their branch identity.
     const newWorktree =
@@ -8755,6 +8772,7 @@ export class SessionExecutionService {
             // a worktree. Failure only omits the PR-link sentence.
             const gitRepository =
               project?.kind === 'github' ||
+              project?.kind === 'gitlab' ||
               (await stat(joinPath(session.getWorkdir(), '.git')).then(
                 () => true,
                 () => false

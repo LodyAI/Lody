@@ -10,7 +10,12 @@ lives in [git-hosts architecture](../../../../../.agents/docs/git-hosts.md).
   header parsing, HTTP error classification, and structured TLS error detection.
 - `gitlab-transport.ts` — Effect `Semaphore`-bounded GitLab HTTP client with
   per-instance undici TLS dispatcher caching (`caFile` / `insecureSkipVerify`),
-  GraphQL batched MR/pipeline queries, and automatic REST v4 fallback.
+  GraphQL batched MR/pipeline queries, automatic REST v4 fallback, and shared
+  `apiRequest` transport for REST endpoints.
+- `gitlab-mr-api.ts` — Bounded GitLab REST v4 operations for in-app MR details,
+  commits/diffs (with 256 KiB per-file and 1.5 MiB total caps + `/changes`
+  fallback), lazy raw file pairs, MR review/merge actions, and project/branch
+  browsing.
 - `host-store.ts` — Machine-local persistence for `~/.lody/git-hosts.json` and
   `0600` `~/.lody/git-host-credentials.json` (mtime-cached), read-only
   `glab-cli/config.yml` discovery, and per-instance credential resolution.

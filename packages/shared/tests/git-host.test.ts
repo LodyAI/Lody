@@ -3,20 +3,27 @@ import {
   DEFAULT_GITHUB_BASE_URL,
   DEFAULT_GITLAB_BASE_URL,
   deriveGitHostInstanceId,
+  deriveRepoIdFromGitLabRepo,
   extractUnmatchedRemoteHost,
   formatRemoteRepoLabel,
+  isGitLabRepoId,
+  isWorktreeSessionMeta,
   MachineGitHostControlOperationSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
   normalizeGitHostBaseUrl,
   normalizeRemoteRepoRef,
   normalizeUserGitHostUrl,
   parsePullRequestUrl,
   planPullRequestLifecycle,
   planSessionPullRequestLink,
+  ProjectRefSchema,
   pullRequestLifecycleField,
+  requiredGitHostControlVersion,
   resolveProjectRemoteRepo,
   resolveRemoteRepoFromUrl,
   resolveSessionPrimaryPullRequest,
   resolveSessionPullRequestViews,
+  RpcSecretEnvelopeSchema,
   type GitHostInstanceDescriptor,
 } from '../src/index';
 import type { LocalProjectId } from '../src/project';
@@ -249,5 +256,62 @@ describe('GitLab MR URL parsing and session lifecycle convergence', () => {
     const primary = resolveSessionPrimaryPullRequest(meta);
     expect(primary?.url).toBe(mrUrl);
     expect(primary?.provider).toBe('gitlab');
+  });
+
+  it('derives deterministic GitLab repo IDs, validates kind:gitlab ProjectRef, and gates v2 RPC actions', () => {
+    const repoA = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://Git.Corp.Internal:8443/gitlab/',
+      repoPath: 'Org/Team/Service',
+    };
+    const repoB = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://git.corp.internal:8443/gitlab',
+      repoPath: 'org/team/service',
+    };
+    const idA = deriveRepoIdFromGitLabRepo(repoA);
+    const idB = deriveRepoIdFromGitLabRepo(repoB);
+    expect(idA).toBe(idB);
+    expect(idA).toMatch(/^gitlab---git-corp-internal---[0-9a-f]{12}$/);
+    expect(isGitLabRepoId(idA)).toBe(true);
+    expect(isGitLabRepoId('github---lodyai---lody' as never)).toBe(false);
+
+    const parsedProject = ProjectRefSchema.parse({
+      kind: 'gitlab',
+      remoteRepo: repoB,
+      branch: 'main',
+    });
+    expect(resolveProjectRemoteRepo(parsedProject)).toEqual(repoB);
+    expect(isWorktreeSessionMeta({ project: parsedProject })).toBe(true);
+
+    expect(requiredGitHostControlVersion('list')).toBe(1);
+    expect(requiredGitHostControlVersion('upsert')).toBe(1);
+    expect(requiredGitHostControlVersion('mr-get-details')).toBe(2);
+    expect(requiredGitHostControlVersion('list-repos')).toBe(2);
+
+    const op = MachineGitHostControlOperationSchema.parse({
+      action: 'mr-action',
+      remoteRepo: repoB,
+      mrNumber: 42,
+      mrAction: { kind: 'resolve-discussion', discussionId: 'disc-1', resolved: true },
+    });
+    expect(op.action).toBe('mr-action');
+
+    const largeCiphertext = 'A'.repeat(40_000);
+    const envelope = {
+      type: 'rpc-secret-envelope-v1' as const,
+      algorithm: 'ECDH-P256-AES-256-GCM' as const,
+      keyId: 'kid-1',
+      ephemeralPublicKey: {
+        kty: 'EC' as const,
+        crv: 'P-256' as const,
+        x: 'B'.repeat(43),
+        y: 'C'.repeat(43),
+      },
+      iv: 'D'.repeat(16),
+      ciphertext: largeCiphertext,
+    };
+    expect(RpcSecretEnvelopeSchema.safeParse(envelope).success).toBe(false);
+    expect(MachineGitHostResultSecretEnvelopeSchema.safeParse(envelope).success).toBe(true);
   });
 });

@@ -99,6 +99,7 @@ function buildSessionCreateResult(
   if (
     payload.isWorktree === true ||
     payload.project?.kind === 'github' ||
+    payload.project?.kind === 'gitlab' ||
     payload.project?.useWorktree === true
   ) {
     sessionMeta.isWorktree = true;

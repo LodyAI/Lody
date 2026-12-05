@@ -56,7 +56,10 @@ Lody 为 **gitlab.com** 与 **自部署 GitLab** 提供一等公民级别的按�
 2. 自定义环境变量，或标准环境变量 `GITLAB_TOKEN` / `GL_TOKEN`（当 `GITLAB_HOST` 匹配时）
 3. `glab` CLI 中对应主机的已有登录凭据
 
-使用 Personal Access Token 时，授予 `read_api` 权限即可满足自动 MR 追踪与流水线状态同步。
+使用 Personal Access Token 时：
+
+- `read_api` 权限即可满足自动 MR 追踪、流水线状态同步以及应用内只读查看 MR。
+- `api`（以及用于托管 worktree 推送的 `write_repository`）可解锁应用内评论、回复与解决讨论、批准 / 取消批准、标记就绪、合并 / Squash / Rebase、关闭 / 重开，以及免手动 clone 的 GitLab 托管 worktree。
 
 ## 通过 CLI 配置
 
@@ -83,15 +86,15 @@ lody git-host list --probe
 
 完整参数说明见 [CLI 命令 → Git Host 命令](/zh/docs/cli#git-host-命令)。
 
-## 会话中的 Merge Request 追踪
+## 应用内 MR 评审与托管 Worktree
 
-在机器上配置好 GitLab 主机后，所有 Git remote 匹配该主机（HTTPS、子路径或 SSH 别名）的[本地项目](/zh/docs/local-project)会自动获得以下能力：
+在机器上配置好 GitLab 主机后，无论是 Git remote 匹配该主机的[本地项目](/zh/docs/local-project)，还是在新建对话时直接选择的 GitLab 仓库，都能获得与 GitHub 一致的完整体验：
 
-- **MR 状态徽标（`!iid`）**：侧边栏、会话顶栏与项目列表均展示 GitLab 专属的 Open、Draft、Merged、Closed 图标
-- **分支 MR 自动关联**：推送分支并创建 MR 后，Lody 会自动识别并关联到当前会话
-- **流水线 / CI 状态同步**：GitLab Pipeline 的运行中、通过与失败状态实时同步到会话界面
-- **快捷操作**：提供 **创建 MR** / **创建草稿 MR** 快捷操作，以及一键跳转打开 GitLab MR 页面
-- **旧版自部署兼容**：优先使用 GitLab GraphQL 批量查询，遇到旧版或受限实例时自动回退至 REST API v4
+- **应用内 MR 详情与评审页签**：点击任意 MR 徽标（`!iid`）、关联 MR 或对话中的 GitLab MR 链接，即可在 Lody 内直接查看 **Summary**、**Commits**、**Changes / Diff**、实时 **CI Pipeline 作业状态**与代码行讨论（若机器离线则自动回退到浏览器打开）。
+- **评审与合并操作**：支持发表评论、回复并解决 / 取消解决讨论、**批准 / 取消批准（Approve）**、**标记就绪（Ready for review）**、**Merge / Squash / Rebase**、**关闭 / 重开**与删除源分支，同时会话底部 Info Bar 也提供实时 CI 与合并快捷操作。
+- **免手动 Clone 的托管 Worktree**：在新建对话的项目选择器中可直接搜索并选择目标机器上的 GitLab 仓库与基线分支。Lody 会在该机器上自动维护共享 bare 仓库并为每个会话创建独立 worktree，凭据与私有 CA 证书按次通过 `GIT_CONFIG_*` 环境变量作用域注入，绝不写入 `.git/config`。
+- **分支 MR 自动关联与徽标**：侧边栏、会话顶栏与项目列表均实时同步 GitLab 专属的 Open、Draft、Merged、Closed 徽标与流水线状态。
+- **旧版自部署兼容**：优先使用 GitLab GraphQL 批量查询，遇到旧版或受限实例时自动回退至 REST API v4。
 
 ## 常见问题
 

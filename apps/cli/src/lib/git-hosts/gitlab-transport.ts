@@ -122,6 +122,20 @@ export class GitLabTransport {
     return agent;
   }
 
+  async apiRequest(
+    instance: Pick<GitHostInstanceConfig, 'baseUrl' | 'tls'> & { id?: string },
+    url: string,
+    init: RequestInit,
+    timeoutMs = this.timeoutMs
+  ): Promise<Response> {
+    return await Effect.runPromise(
+      Semaphore.withPermits(
+        this.semaphore,
+        1
+      )(Effect.promise(() => this.request(instance, url, init, timeoutMs)))
+    );
+  }
+
   private async request(
     instance: Pick<GitHostInstanceConfig, 'baseUrl' | 'tls'> & { id?: string },
     url: string,

@@ -275,7 +275,9 @@ export function buildOptimisticForkMeta(
       source.repoFullName ??
       (targetProject?.kind === 'github'
         ? targetProject.repoFullName
-        : targetProject?.githubRepoFullName);
+        : targetProject?.kind === 'local'
+          ? targetProject.githubRepoFullName
+          : undefined);
     return {
       id: options.targetSessionId,
       machineId: source.machineId,

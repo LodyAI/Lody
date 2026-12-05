@@ -58,6 +58,8 @@ import type {
 } from '@lody/shared';
 import {
   IosSimulatorRemoteResponseSchema,
+  MachineGitHostRequestSecretEnvelopeSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
   type RpcSecretPublicKey,
   type IosSimulatorRequest,
   type IosSimulatorResponse,
@@ -819,8 +821,20 @@ export class LoroStreamsMachineRpcServer {
         };
     parseOperation: (raw: unknown) => TOp;
     execute: (operation: TOp) => Promise<TRes>;
+    requestEnvelopeSchema?: Parameters<RpcSecretRecipient['decrypt']>[2];
+    responseEnvelopeSchema?: Parameters<typeof encryptRpcSecret>[3];
   }): Promise<SorbetRemoteControlResponse | MachineGitHostRemoteControlResponse> {
-    const { method, responseType, label, recipients, params, parseOperation, execute } = args;
+    const {
+      method,
+      responseType,
+      label,
+      recipients,
+      params,
+      parseOperation,
+      execute,
+      requestEnvelopeSchema,
+      responseEnvelopeSchema,
+    } = args;
     if (params.action === 'prepare') {
       for (const [id, entry] of recipients) {
         if (entry.expiresAt <= this.now()) recipients.delete(id);
@@ -856,13 +870,18 @@ export class LoroStreamsMachineRpcServer {
       params.requestId,
       params.runtimeNonce,
     ]);
-    const plaintext = await pending.recipient.decrypt(params.operationEnvelope, context);
+    const plaintext = await pending.recipient.decrypt(
+      params.operationEnvelope,
+      context,
+      requestEnvelopeSchema
+    );
     const operation = parseOperation(JSON.parse(plaintext));
     const result = await execute(operation);
     const resultEnvelope = await encryptRpcSecret(
       params.responseKey,
       JSON.stringify({ result }),
-      context
+      context,
+      responseEnvelopeSchema
     );
     return {
       type: responseType,
@@ -1422,6 +1441,8 @@ export class LoroStreamsMachineRpcServer {
             params: request.params,
             parseOperation: (raw) => MachineGitHostControlOperationSchema.parse(raw),
             execute: this.deps.controlGitHost,
+            requestEnvelopeSchema: MachineGitHostRequestSecretEnvelopeSchema,
+            responseEnvelopeSchema: MachineGitHostResultSecretEnvelopeSchema,
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;

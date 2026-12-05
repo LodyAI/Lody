@@ -1956,6 +1956,7 @@ const buildMcpCreateOptions = (
 type McpExecutionContext =
   | { kind: 'chat' }
   | { kind: 'github'; repo: string; branch?: string }
+  | { kind: 'gitlab'; repo: string; baseUrl: string; branch?: string }
   | { kind: 'local'; projectId: string; branch?: string; worktree?: true };
 
 const summarizeProjectRefForMcp = (project: ProjectRef | undefined): McpExecutionContext => {
@@ -1966,6 +1967,14 @@ const summarizeProjectRefForMcp = (project: ProjectRef | undefined): McpExecutio
     return {
       kind: 'github',
       repo: project.repoFullName,
+      ...(project.branch ? { branch: project.branch } : {}),
+    };
+  }
+  if (project.kind === 'gitlab') {
+    return {
+      kind: 'gitlab',
+      repo: project.remoteRepo.repoPath,
+      baseUrl: project.remoteRepo.baseUrl,
       ...(project.branch ? { branch: project.branch } : {}),
     };
   }

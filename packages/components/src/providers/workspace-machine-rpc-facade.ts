@@ -25,9 +25,11 @@ import {
   machineSupportsBugReportClientLog,
   machineSupportsLocalProjectBranchListing,
   machineSupportsMemoryProviders,
-  machineSupportsGitHostControl,
   MachineGitHostControlOperationSchema,
   MachineGitHostControlResultSchema,
+  MachineGitHostRequestSecretEnvelopeSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
+  requiredGitHostControlVersion,
   type MachineGitHostControlOperation,
   type MachineGitHostControlResult,
   type BugReportClientLog,
@@ -2445,6 +2447,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     >;
     parseResult: (raw: unknown) => TResult;
     label: string;
+    requestEnvelopeSchema?: Parameters<typeof encryptRpcSecret>[3];
+    responseEnvelopeSchema?: Parameters<
+      Awaited<ReturnType<typeof createRpcSecretRecipient>>['decrypt']
+    >[2];
   }): Promise<TResult> => {
     const client = await getMachineRpcClient(args.machineId);
     const requestId = crypto.randomUUID();
@@ -2463,7 +2469,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     const operationEnvelope = await encryptRpcSecret(
       prepared.operationPublicKey,
       JSON.stringify(args.operation),
-      context
+      context,
+      args.requestEnvelopeSchema
     );
     const executed = await args.send(client, {
       action: 'execute',
@@ -2481,7 +2488,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       throw new Error(`${args.label} remote operation returned an invalid response.`);
     }
     const decoded = JSON.parse(
-      await responseRecipient.decrypt(executed.resultEnvelope, context)
+      await responseRecipient.decrypt(executed.resultEnvelope, context, args.responseEnvelopeSchema)
     ) as { result?: unknown };
     return args.parseResult(decoded.result);
   };
@@ -2511,8 +2518,19 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         timeoutMs: LOCAL_MACHINE_ID_READY_TIMEOUT_MS,
       });
       const capabilities = await deps.getMachineProtocolCapabilities(machineId);
-      if (!machineSupportsGitHostControl({ protocolCapabilities: capabilities ?? undefined })) {
-        return fail('Update Lody on this machine to configure Git hosts.');
+      const requiredVersion = requiredGitHostControlVersion(parsedOperation.action);
+      if (
+        !machineSupportsProtocolCapability(
+          { protocolCapabilities: capabilities ?? undefined },
+          MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
+          requiredVersion
+        )
+      ) {
+        return fail(
+          requiredVersion > 1
+            ? 'Update Lody on this machine to use GitLab Merge Requests and managed repositories.'
+            : 'Update Lody on this machine to configure Git hosts.'
+        );
       }
       const plane = targetRouter.getPlaneForMachine(machineId);
       if (plane === null) return fail('Machine RPC routing is not available.');
@@ -2549,6 +2567,8 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         send: (client, params) => client.requestMachineGitHostControl(params),
         parseResult: (raw) => MachineGitHostControlResultSchema.parse(raw),
         label: 'Git host',
+        requestEnvelopeSchema: MachineGitHostRequestSecretEnvelopeSchema,
+        responseEnvelopeSchema: MachineGitHostResultSecretEnvelopeSchema,
       });
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));

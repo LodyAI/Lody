@@ -4,8 +4,18 @@ import {
   normalizeGitHostBaseUrl,
   normalizeUserGitHostUrl,
   type DiscoveredGitHostCandidate,
+  type GitHostBranchListResult,
   type GitHostConnectionTestResult,
   type GitHostInstanceDescriptor,
+  type GitHostMrActionInput,
+  type GitHostMrActionResult,
+  type GitHostMrChangesPayload,
+  type GitHostMrCommitSelection,
+  type GitHostMrDetailsPayload,
+  type GitHostMrFileContentPayload,
+  type GitHostRepositorySummary,
+  type GitHubPullRequestFile,
+  type GitLabRepoRef,
   type MachineGitHostControlOperation,
   type MachineGitHostControlResult,
   type MachineGitHostSummary,
@@ -18,6 +28,14 @@ import {
   type GitHostDiscoveryDeps,
   type LocalProjectDiscoveryHint,
 } from './discovery';
+import {
+  fetchGitLabFilePair,
+  fetchGitLabMrChanges,
+  fetchGitLabMrDetails,
+  listGitLabBranches,
+  listGitLabProjects,
+  performGitLabMrAction,
+} from './gitlab-mr-api';
 import type { GitLabConnectionTestResult, GitLabInstanceConfig } from './gitlab-protocol';
 import { GitLabTransport, type GitLabTransportDeps } from './gitlab-transport';
 import {
@@ -278,6 +296,201 @@ export class GitHostService {
     });
   }
 
+  private async resolveAuthedGitLabContext(remoteRepo: GitLabRepoRef): Promise<{
+    instance: GitLabInstanceConfig;
+    token: string;
+    viewerUserId: string | null;
+  }> {
+    const instance = this.resolveGitLabInstance(remoteRepo.baseUrl);
+    if (!instance) {
+      throw new Error(`Invalid GitLab host URL: ${remoteRepo.baseUrl}`);
+    }
+    const credential = await this.store.resolveGitLabCredential(instance, this.transport);
+    if (!credential) {
+      throw new Error(
+        `No GitLab credentials configured on this machine for ${instance.baseUrl}. Add a Personal Access Token in Settings → Git integrations.`
+      );
+    }
+    const userMatch = /:user:(\d+)$/.exec(credential.credentialScope);
+    return {
+      instance,
+      token: credential.token,
+      viewerUserId: userMatch?.[1] ?? null,
+    };
+  }
+
+  /**
+   * Build per-call Git clone URL and scoped `GIT_CONFIG_*` environment for a
+   * managed GitLab bare repo / worktree. Keeps `origin` URL secret-free and
+   * scopes auth + TLS overrides strictly to `instance.baseUrl`.
+   */
+  async resolveGitLabGitTransport(remoteRepo: GitLabRepoRef): Promise<{
+    cloneUrl: string;
+    env: Record<string, string>;
+  }> {
+    const instance = this.resolveGitLabInstance(remoteRepo.baseUrl);
+    if (!instance) {
+      throw new Error(`Invalid GitLab host URL: ${remoteRepo.baseUrl}`);
+    }
+    const cleanPath = remoteRepo.repoPath
+      .trim()
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/\.git$/i, '');
+    const cloneUrl = `${instance.baseUrl}/${cleanPath}.git`;
+    const credential = await this.store
+      .resolveGitLabCredential(instance, this.transport)
+      .catch(() => null);
+
+    const configEntries: Array<[string, string]> = [];
+    if (credential?.token) {
+      const basic = Buffer.from(`oauth2:${credential.token}`, 'utf8').toString('base64');
+      configEntries.push([`http.${instance.baseUrl}.extraHeader`, `Authorization: Basic ${basic}`]);
+      configEntries.push([`credential.${instance.baseUrl}.helper`, '']);
+    }
+    if (instance.tls?.caFile) {
+      configEntries.push([`http.${instance.baseUrl}.sslCAInfo`, instance.tls.caFile]);
+    }
+    if (instance.tls?.insecureSkipVerify === true) {
+      configEntries.push([`http.${instance.baseUrl}.sslVerify`, 'false']);
+    }
+
+    const env: Record<string, string> = {
+      GIT_TERMINAL_PROMPT: '0',
+    };
+    if (configEntries.length > 0) {
+      env.GIT_CONFIG_COUNT = String(configEntries.length);
+      configEntries.forEach(([key, value], index) => {
+        env[`GIT_CONFIG_KEY_${index}`] = key;
+        env[`GIT_CONFIG_VALUE_${index}`] = value;
+      });
+    }
+    return { cloneUrl, env };
+  }
+
+  async listRepos(options?: {
+    instanceId?: string;
+    query?: string;
+    page?: number;
+    perPage?: number;
+  }): Promise<{ repos: GitHostRepositorySummary[]; nextPage?: number }> {
+    const entries = this.store.listEntries();
+    const candidates = options?.instanceId
+      ? entries.filter((e) => e.config.id === options.instanceId && e.config.kind === 'gitlab')
+      : entries.filter(
+          (e) =>
+            e.config.kind === 'gitlab' &&
+            (e.source === 'manual' || e.source === 'cli' || e.hasToken)
+        );
+    // Fall back to built-in gitlab.com if an env/glab token is available even without manual entry.
+    const targets =
+      candidates.length > 0 ? candidates : entries.filter((e) => e.config.kind === 'gitlab');
+
+    if (options?.instanceId && targets.length === 0) {
+      throw new Error(`GitLab host instance not found: ${options.instanceId}`);
+    }
+
+    const allRepos: GitHostRepositorySummary[] = [];
+    let nextPage: number | undefined;
+    for (const entry of targets) {
+      const instance = entry.config as GitLabInstanceConfig;
+      const credential = await this.store
+        .resolveGitLabCredential(instance, this.transport)
+        .catch(() => null);
+      if (!credential) continue;
+      try {
+        const pageRes = await listGitLabProjects(this.transport, {
+          instance,
+          token: credential.token,
+          query: options?.query,
+          page: options?.page,
+          perPage: options?.perPage,
+        });
+        allRepos.push(...pageRes.repos);
+        if (options?.instanceId && pageRes.nextPage) nextPage = pageRes.nextPage;
+      } catch (error) {
+        if (options?.instanceId) throw error;
+      }
+    }
+    allRepos.sort((a, b) => (b.lastActivityAt ?? '').localeCompare(a.lastActivityAt ?? ''));
+    return { repos: allRepos, ...(nextPage ? { nextPage } : {}) };
+  }
+
+  async listBranches(args: {
+    remoteRepo: GitLabRepoRef;
+    query?: string;
+    page?: number;
+    perPage?: number;
+  }): Promise<GitHostBranchListResult> {
+    const ctx = await this.resolveAuthedGitLabContext(args.remoteRepo);
+    return await listGitLabBranches(this.transport, {
+      ...ctx,
+      repoPath: args.remoteRepo.repoPath,
+      query: args.query,
+      page: args.page,
+      perPage: args.perPage,
+    });
+  }
+
+  async getMrDetails(args: {
+    remoteRepo: GitLabRepoRef;
+    mrNumber: number;
+  }): Promise<GitHostMrDetailsPayload> {
+    const ctx = await this.resolveAuthedGitLabContext(args.remoteRepo);
+    return await fetchGitLabMrDetails(this.transport, {
+      ...ctx,
+      repoPath: args.remoteRepo.repoPath,
+      mrNumber: args.mrNumber,
+    });
+  }
+
+  async getMrChanges(args: {
+    remoteRepo: GitLabRepoRef;
+    mrNumber: number;
+    selection?: GitHostMrCommitSelection;
+  }): Promise<GitHostMrChangesPayload> {
+    const ctx = await this.resolveAuthedGitLabContext(args.remoteRepo);
+    return await fetchGitLabMrChanges(this.transport, {
+      ...ctx,
+      repoPath: args.remoteRepo.repoPath,
+      mrNumber: args.mrNumber,
+      selection: args.selection,
+    });
+  }
+
+  async getMrFileContent(args: {
+    remoteRepo: GitLabRepoRef;
+    path: string;
+    previousPath?: string | null;
+    baseSha: string;
+    headSha: string;
+    status: GitHubPullRequestFile['status'];
+  }): Promise<GitHostMrFileContentPayload> {
+    const ctx = await this.resolveAuthedGitLabContext(args.remoteRepo);
+    return await fetchGitLabFilePair(this.transport, {
+      ...ctx,
+      repoPath: args.remoteRepo.repoPath,
+      path: args.path,
+      previousPath: args.previousPath,
+      baseSha: args.baseSha,
+      headSha: args.headSha,
+      status: args.status,
+    });
+  }
+
+  async performMrAction(args: {
+    remoteRepo: GitLabRepoRef;
+    mrNumber: number;
+    mrAction: GitHostMrActionInput;
+  }): Promise<GitHostMrActionResult> {
+    const ctx = await this.resolveAuthedGitLabContext(args.remoteRepo);
+    return await performGitLabMrAction(this.transport, {
+      ...ctx,
+      repoPath: args.remoteRepo.repoPath,
+      mrNumber: args.mrNumber,
+      mrAction: args.mrAction,
+    });
+  }
+
   async dispose(): Promise<void> {
     await this.transport.dispose();
   }
@@ -364,6 +577,63 @@ export async function handleMachineGitHostControl(
           testResult: toRpcTestResult(probed.result),
           hosts,
         };
+      }
+      case 'list-repos': {
+        const res = await service.listRepos({
+          instanceId: operation.instanceId,
+          query: operation.query,
+          page: operation.page,
+          perPage: operation.perPage,
+        });
+        return {
+          type: 'machine/git-host-control',
+          ok: true,
+          repos: res.repos,
+          ...(res.nextPage ? { nextPage: res.nextPage } : {}),
+        };
+      }
+      case 'list-branches': {
+        const branches = await service.listBranches({
+          remoteRepo: operation.remoteRepo,
+          query: operation.query,
+          page: operation.page,
+          perPage: operation.perPage,
+        });
+        return { type: 'machine/git-host-control', ok: true, branches };
+      }
+      case 'mr-get-details': {
+        const mrDetails = await service.getMrDetails({
+          remoteRepo: operation.remoteRepo,
+          mrNumber: operation.mrNumber,
+        });
+        return { type: 'machine/git-host-control', ok: true, mrDetails };
+      }
+      case 'mr-get-changes': {
+        const mrChanges = await service.getMrChanges({
+          remoteRepo: operation.remoteRepo,
+          mrNumber: operation.mrNumber,
+          selection: operation.selection,
+        });
+        return { type: 'machine/git-host-control', ok: true, mrChanges };
+      }
+      case 'mr-get-file-content': {
+        const mrFileContent = await service.getMrFileContent({
+          remoteRepo: operation.remoteRepo,
+          path: operation.path,
+          previousPath: operation.previousPath,
+          baseSha: operation.baseSha,
+          headSha: operation.headSha,
+          status: operation.status,
+        });
+        return { type: 'machine/git-host-control', ok: true, mrFileContent };
+      }
+      case 'mr-action': {
+        const mrAction = await service.performMrAction({
+          remoteRepo: operation.remoteRepo,
+          mrNumber: operation.mrNumber,
+          mrAction: operation.mrAction,
+        });
+        return { type: 'machine/git-host-control', ok: true, mrAction };
       }
     }
   } catch (error) {

@@ -282,6 +282,16 @@ function isProjectRef(value) {
     return typeof value.repoFullName === 'string' && typeof value.branch === 'string';
   }
 
+  if (value.kind === 'gitlab') {
+    return (
+      isObjectRecord(value.remoteRepo) &&
+      value.remoteRepo.provider === 'gitlab' &&
+      typeof value.remoteRepo.baseUrl === 'string' &&
+      typeof value.remoteRepo.repoPath === 'string' &&
+      typeof value.branch === 'string'
+    );
+  }
+
   if (value.kind === 'local') {
     const remoteRepoValid =
       value.remoteRepo === undefined ||

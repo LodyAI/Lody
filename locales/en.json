@@ -7584,5 +7584,16 @@
   "settings.gitHosts.sourceEnv": "GITLAB_HOST",
   "settings.gitHosts.fromProjects": "Projects: {{projects}}",
   "settings.gitHosts.addDetected": "Add",
-  "settings.gitHosts.noMachines": "Connect a machine first to detect and configure GitLab hosts."
+  "settings.gitHosts.noMachines": "Connect a machine first to detect and configure GitLab hosts.",
+  "comments.resolved": "Resolved",
+  "comments.replyOnGitLab": "Reply (will be posted to GitLab)...",
+  "comments.replyToGitLab": "Reply on GitLab",
+  "sessions.prTab.loadErrorGitLab": "Failed to load merge request",
+  "sessions.prTab.foundBodyGitLab": "A merge request was found for this branch — Lody can’t show its details right now. You can still view it on GitLab.",
+  "sessions.prTab.approve": "Approve",
+  "sessions.prTab.approved": "Approved",
+  "sessions.prTab.approvalError": "Failed to update approval",
+  "sessions.prTab.resolveDiscussionError": "Failed to update discussion",
+  "sessions.detailTabs.mr": "MR",
+  "sessions.detailTabs.mergeRequest": "Merge Request"
 }

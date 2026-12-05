@@ -56,6 +56,7 @@ import {
   IosSimulatorRequestSchema,
   IosSimulatorResponseSchema,
   IosSimulatorRemoteResponseSchema,
+  MachineGitHostRequestSecretEnvelopeSchema,
   RpcSecretPublicKeySchema,
   type IosSimulatorRemoteResponse,
   type IosSimulatorRequest,
@@ -526,18 +527,26 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
   ]),
 }).strict();
 
-const SealedControlRpcParamsSchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('prepare'), requestId: z.string().uuid() }).strict(),
-  z
-    .object({
-      action: z.literal('execute'),
-      requestId: z.string().uuid(),
-      runtimeNonce: z.string().uuid(),
-      operationEnvelope: RpcSecretEnvelopeSchema,
-      responseKey: RpcSecretPublicKeySchema,
-    })
-    .strict(),
-]);
+const createSealedControlRpcParamsSchema = (
+  envelopeSchema: typeof RpcSecretEnvelopeSchema
+) =>
+  z.discriminatedUnion('action', [
+    z.object({ action: z.literal('prepare'), requestId: z.string().uuid() }).strict(),
+    z
+      .object({
+        action: z.literal('execute'),
+        requestId: z.string().uuid(),
+        runtimeNonce: z.string().uuid(),
+        operationEnvelope: envelopeSchema,
+        responseKey: RpcSecretPublicKeySchema,
+      })
+      .strict(),
+  ]);
+
+const SealedControlRpcParamsSchema = createSealedControlRpcParamsSchema(RpcSecretEnvelopeSchema);
+const GitHostSealedControlRpcParamsSchema = createSealedControlRpcParamsSchema(
+  MachineGitHostRequestSecretEnvelopeSchema
+);
 type SealedControlRpcParams = z.infer<typeof SealedControlRpcParamsSchema>;
 
 export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.extend({
@@ -547,7 +556,7 @@ export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.ext
 
 export const LoroMachineGitHostControlRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/git-host-control'),
-  params: SealedControlRpcParamsSchema,
+  params: GitHostSealedControlRpcParamsSchema,
 }).strict();
 
 export const LoroMachineAcpBinaryStatusRpcRequestSchema = BaseRpcRequestSchema.extend({

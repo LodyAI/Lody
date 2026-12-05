@@ -330,3 +330,46 @@ export function deriveRepoIdFromLocalProjectPath(absolutePath: string): RepoId {
 export function isLocalRepoId(repoId: RepoId): boolean {
   return repoId.startsWith(LOCAL_REPO_ID_PREFIX);
 }
+
+const GITLAB_REPO_ID_PREFIX = 'gitlab---';
+
+function sanitizeGitLabHostSlug(baseUrl: string): string {
+  try {
+    const parsed = new URL(baseUrl);
+    const slug = parsed.hostname
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+    return slug || 'host';
+  } catch {
+    return 'host';
+  }
+}
+
+/**
+ * Derive a stable, path-safe repoId for a managed GitLab bare clone & worktree cache.
+ * Hashes `(normalizedBaseUrl, normalizedRepoPath)` so nested subgroups, custom ports,
+ * and relative URL subpaths stay collision-free and safe on Windows/POSIX path limits.
+ */
+export function deriveRepoIdFromGitLabRepo(ref: {
+  baseUrl: string;
+  repoPath: string;
+}): RepoId {
+  const normalizedBase = ref.baseUrl.trim().replace(/\/+$/g, '').toLowerCase();
+  const normalizedPath = ref.repoPath
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/i, '')
+    .toLowerCase();
+  if (!normalizedBase || !normalizedPath) {
+    throw new Error('Invalid GitLab repository reference: empty baseUrl or repoPath');
+  }
+  const slug = sanitizeGitLabHostSlug(normalizedBase);
+  const hash = sha256Hex(`${normalizedBase}|${normalizedPath}`).slice(0, 12);
+  return `${GITLAB_REPO_ID_PREFIX}${slug}---${hash}` as RepoId;
+}
+
+export function isGitLabRepoId(repoId: RepoId): boolean {
+  return repoId.startsWith(GITLAB_REPO_ID_PREFIX);
+}

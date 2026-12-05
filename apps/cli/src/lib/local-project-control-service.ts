@@ -33,6 +33,7 @@ import {
 } from '@lody/shared/node/local-project';
 import {
   deriveRepoIdFromGitHubRepo,
+  isGitLabRepoId,
   getWorktreeHostPathFromDotlodyPath,
 } from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
@@ -1487,9 +1488,10 @@ function resolveSessionWorktreeRootPath(repoKey: string, sessionId: string): str
   }
 
   try {
-    const repoId = LOCAL_REPO_ID_RE.test(normalizedRepoKey)
-      ? (normalizedRepoKey as RepoId)
-      : deriveRepoIdFromGitHubRepo(normalizedRepoKey);
+    const repoId =
+      LOCAL_REPO_ID_RE.test(normalizedRepoKey) || isGitLabRepoId(normalizedRepoKey as RepoId)
+        ? (normalizedRepoKey as RepoId)
+        : deriveRepoIdFromGitHubRepo(normalizedRepoKey);
     return getWorktreeHostPathFromDotlodyPath(
       repoId,
       normalizedSessionId as SessionId,

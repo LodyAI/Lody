@@ -7587,5 +7587,16 @@
   "settings.gitHosts.sourceEnv": "GITLAB_HOST",
   "settings.gitHosts.fromProjects": "Projects: {{projects}}",
   "settings.gitHosts.addDetected": "Add",
-  "settings.gitHosts.noMachines": "Connect a machine first to detect and configure GitLab hosts."
+  "settings.gitHosts.noMachines": "Connect a machine first to detect and configure GitLab hosts.",
+  "comments.resolved": "Résolu",
+  "comments.replyOnGitLab": "Répondre (sera publié sur GitLab)...",
+  "comments.replyToGitLab": "Répondre sur GitLab",
+  "sessions.prTab.loadErrorGitLab": "Impossible de charger la demande de fusion",
+  "sessions.prTab.foundBodyGitLab": "Une demande de fusion a été trouvée pour cette branche, mais Lody ne peut pas afficher ses détails pour le moment. Vous pouvez toujours la consulter sur GitLab.",
+  "sessions.prTab.approve": "Approuver",
+  "sessions.prTab.approved": "Approuvé",
+  "sessions.prTab.approvalError": "Impossible de mettre à jour l’approbation",
+  "sessions.prTab.resolveDiscussionError": "Impossible de mettre à jour la discussion",
+  "sessions.detailTabs.mr": "MR",
+  "sessions.detailTabs.mergeRequest": "Demande de fusion"
 }

@@ -7586,5 +7586,16 @@
   "settings.gitHosts.sourceEnv": "GITLAB_HOST",
   "settings.gitHosts.fromProjects": "Projects: {{projects}}",
   "settings.gitHosts.addDetected": "Add",
-  "settings.gitHosts.noMachines": "Connect a machine first to detect and configure GitLab hosts."
+  "settings.gitHosts.noMachines": "Connect a machine first to detect and configure GitLab hosts.",
+  "comments.resolved": "해결됨",
+  "comments.replyOnGitLab": "답글 작성 (GitLab에 게시됨)...",
+  "comments.replyToGitLab": "GitLab에 답글",
+  "sessions.prTab.loadErrorGitLab": "머지 리퀘스트를 불러오지 못했습니다",
+  "sessions.prTab.foundBodyGitLab": "이 브랜치의 머지 리퀘스트를 찾았지만 Lody에서 지금은 세부 정보를 표시할 수 없습니다. GitLab에서 계속 확인할 수 있습니다.",
+  "sessions.prTab.approve": "승인",
+  "sessions.prTab.approved": "승인됨",
+  "sessions.prTab.approvalError": "승인 상태를 업데이트하지 못했습니다",
+  "sessions.prTab.resolveDiscussionError": "토론 상태를 업데이트하지 못했습니다",
+  "sessions.detailTabs.mr": "MR",
+  "sessions.detailTabs.mergeRequest": "머지 리퀘스트"
 }

@@ -618,4 +618,275 @@ Host corp-gl
     });
     expect(JSON.stringify(result)).not.toContain('glpat-');
   });
+
+  it('serves M2 MR details/changes/file-content/actions and M3 repo/branch listing + scoped Git transport', async () => {
+    const dir = createTempDir();
+    const postedCalls: Array<{ method: string; url: string; body?: string }> = [];
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method !== 'GET') {
+        postedCalls.push({
+          method,
+          url: href,
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+      }
+      if (href.endsWith('/api/v4/user')) {
+        return new Response(JSON.stringify({ id: 7, username: 'alice' }), { status: 200 });
+      }
+      if (href.endsWith('/api/v4/version')) {
+        return new Response(JSON.stringify({ version: '17.9.0-ee' }), { status: 200 });
+      }
+      if (href.includes('/api/v4/projects?')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 101,
+              name: 'app',
+              path_with_namespace: 'org/team/app',
+              default_branch: 'main',
+              visibility: 'private',
+              last_activity_at: '2026-12-01T12:00:00Z',
+              web_url: 'https://git.corp.internal/org/team/app',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/repository/branches')) {
+        return new Response(
+          JSON.stringify([
+            { name: 'main', default: true },
+            { name: 'feat/m3', default: false },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.endsWith('/merge_requests/12')) {
+        return new Response(
+          JSON.stringify({
+            iid: 12,
+            title: 'Add M2 review',
+            description: 'Details body',
+            state: 'opened',
+            draft: false,
+            web_url: 'https://git.corp.internal/org/team/app/-/merge_requests/12',
+            source_branch: 'feat/m2',
+            target_branch: 'main',
+            sha: 'headsha123',
+            diff_refs: { base_sha: 'basesha123', start_sha: 'basesha123', head_sha: 'headsha123' },
+            has_conflicts: false,
+            detailed_merge_status: 'mergeable',
+            author: { username: 'alice', avatar_url: 'https://git.corp.internal/a.png' },
+            created_at: '2026-12-01T08:00:00Z',
+            updated_at: '2026-12-01T09:00:00Z',
+            head_pipeline: { id: 55, status: 'success', web_url: 'https://git.corp.internal/p/55' },
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/merge_requests/12/discussions') && method === 'GET') {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'disc-1',
+              notes: [
+                {
+                  id: 501,
+                  body: 'Looks good on line 10',
+                  author: { username: 'bob', avatar_url: '' },
+                  created_at: '2026-12-01T08:30:00Z',
+                  updated_at: '2026-12-01T08:30:00Z',
+                  resolvable: true,
+                  resolved: false,
+                  position: {
+                    new_path: 'src/app.ts',
+                    new_line: 10,
+                    base_sha: 'basesha123',
+                    head_sha: 'headsha123',
+                  },
+                },
+              ],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/merge_requests/12/approvals')) {
+        return new Response(
+          JSON.stringify({ approved_by: [{ user: { id: 7, username: 'alice' } }] }),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/pipelines/55/jobs')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 901,
+              name: 'unit-tests',
+              status: 'success',
+              web_url: 'https://git.corp.internal/jobs/901',
+              started_at: '2026-12-01T08:40:00Z',
+              finished_at: '2026-12-01T08:42:00Z',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/pipelines/55/bridges')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (href.includes('/merge_requests/12/commits')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'headsha123',
+              title: 'Add M2 review',
+              message: 'Add M2 review',
+              author_name: 'Alice',
+              authored_date: '2026-12-01T08:00:00Z',
+              parent_ids: ['basesha123'],
+              web_url: 'https://git.corp.internal/commit/headsha123',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/merge_requests/12/diffs')) {
+        return new Response(
+          JSON.stringify([
+            {
+              old_path: 'src/app.ts',
+              new_path: 'src/app.ts',
+              new_file: false,
+              deleted_file: false,
+              renamed_file: false,
+              diff: '@@ -1,1 +1,2 @@\n const a = 1;\n+const b = 2;\n',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/repository/files/src%2Fapp.ts/raw')) {
+        const text = href.includes('ref=basesha123')
+          ? 'const a = 1;\n'
+          : 'const a = 1;\nconst b = 2;\n';
+        return new Response(text, { status: 200 });
+      }
+      if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
+        return new Response(JSON.stringify({ ok: true, id: 999, sha: 'mergedsha' }), {
+          status: 200,
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const service = track(
+      new GitHostService({
+        dataDir: dir,
+        store: { readGlabConfig: () => null, env: {} },
+        transport: { fetchImpl },
+      })
+    );
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'https://git.corp.internal',
+      token: 'glpat-secret-token',
+      tls: { caFile: '/etc/ssl/corp-ca.pem' },
+    });
+
+    const remoteRepo = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://git.corp.internal',
+      repoPath: 'org/team/app',
+    };
+
+    const reposRes = await handleMachineGitHostControl({ action: 'list-repos' }, service);
+    expect(reposRes.ok).toBe(true);
+    if (reposRes.ok) {
+      expect(reposRes.repos?.[0]?.remoteRepo).toEqual(remoteRepo);
+    }
+
+    const branchesRes = await handleMachineGitHostControl(
+      { action: 'list-branches', remoteRepo },
+      service
+    );
+    expect(branchesRes.ok).toBe(true);
+    if (branchesRes.ok) {
+      expect(branchesRes.branches).toEqual({
+        defaultBranch: 'main',
+        branches: ['main', 'feat/m3'],
+      });
+    }
+
+    const detailsRes = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 12 },
+      service
+    );
+    expect(detailsRes.ok).toBe(true);
+    if (detailsRes.ok) {
+      expect(detailsRes.mrDetails?.pullRequest.title).toBe('Add M2 review');
+      expect(detailsRes.mrDetails?.reviewThreads[0]).toMatchObject({
+        discussionId: 'disc-1',
+        resolvable: true,
+        resolved: false,
+      });
+      expect(detailsRes.mrDetails?.checkRuns.runs[0]?.name).toBe('unit-tests');
+      expect(detailsRes.mrDetails?.approvalsCount).toBe(1);
+    }
+
+    const changesRes = await handleMachineGitHostControl(
+      { action: 'mr-get-changes', remoteRepo, mrNumber: 12 },
+      service
+    );
+    expect(changesRes.ok).toBe(true);
+    if (changesRes.ok) {
+      expect(changesRes.mrChanges?.commits).toHaveLength(1);
+      expect(changesRes.mrChanges?.files[0]?.path).toBe('src/app.ts');
+    }
+
+    const fileRes = await handleMachineGitHostControl(
+      {
+        action: 'mr-get-file-content',
+        remoteRepo,
+        path: 'src/app.ts',
+        baseSha: 'basesha123',
+        headSha: 'headsha123',
+        status: 'modified',
+      },
+      service
+    );
+    expect(fileRes.ok).toBe(true);
+    if (fileRes.ok) {
+      expect(fileRes.mrFileContent).toEqual({
+        status: 'ready',
+        oldText: 'const a = 1;\n',
+        newText: 'const a = 1;\nconst b = 2;\n',
+      });
+    }
+
+    const actionRes = await handleMachineGitHostControl(
+      {
+        action: 'mr-action',
+        remoteRepo,
+        mrNumber: 12,
+        mrAction: { kind: 'resolve-discussion', discussionId: 'disc-1', resolved: true },
+      },
+      service
+    );
+    expect(actionRes.ok).toBe(true);
+    expect(
+      postedCalls.some((c) => c.method === 'PUT' && c.url.includes('/discussions/disc-1'))
+    ).toBe(true);
+
+    const gitTransport = await service.resolveGitLabGitTransport(remoteRepo);
+    expect(gitTransport.cloneUrl).toBe('https://git.corp.internal/org/team/app.git');
+    expect(gitTransport.cloneUrl).not.toContain('glpat-');
+    expect(gitTransport.env.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(gitTransport.env.GIT_CONFIG_KEY_0).toBe('http.https://git.corp.internal.extraHeader');
+    expect(gitTransport.env.GIT_CONFIG_VALUE_0).toContain('Authorization: Basic ');
+    expect(gitTransport.env.GIT_CONFIG_KEY_2).toBe('http.https://git.corp.internal.sslCAInfo');
+    expect(gitTransport.env.GIT_CONFIG_VALUE_2).toBe('/etc/ssl/corp-ca.pem');
+  });
 });

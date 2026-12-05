@@ -10,6 +10,7 @@ import {
 } from '@lody/shared';
 import {
   deriveRepoIdFromGitHubRepo,
+  deriveRepoIdFromGitLabRepo,
   deriveRepoIdFromLocalProjectPath,
   getWorktreeHostPathFromDotlodyPath,
 } from '@lody/shared/node/worktree-paths';
@@ -108,6 +109,14 @@ async function resolveTerminalWorkdirForSession(
       );
     }
     return requireExistingDirectory(rootPath, isDirectory);
+  }
+
+  if (project?.kind === 'gitlab') {
+    const repoId = deriveRepoIdFromGitLabRepo(project.remoteRepo);
+    return requireExistingDirectory(
+      getWorktreeHostPathFromDotlodyPath(repoId, sessionId, getLodyDataDir(undefined, homeDir)),
+      isDirectory
+    );
   }
 
   if (meta.repoFullName) {

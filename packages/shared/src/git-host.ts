@@ -1,4 +1,15 @@
 import { z } from 'zod';
+import { createRpcSecretEnvelopeSchema } from './rpc-secret';
+import type {
+  GitHubCheckRunsSummary,
+  GitHubIssueComment,
+  GitHubMergeMethod,
+  GitHubPullRequestCommit,
+  GitHubPullRequestDetails,
+  GitHubPullRequestFile,
+  GitHubReview,
+  GitHubReviewThread,
+} from './session-comment-types';
 
 export type GitHostKind = 'github' | 'gitlab';
 
@@ -473,6 +484,118 @@ export const DiscoveredGitHostCandidateSchema = z
   .strict();
 export type DiscoveredGitHostCandidate = z.infer<typeof DiscoveredGitHostCandidateSchema>;
 
+/** Extended sealed envelopes for `machine/git-host-control` (covers large MR diffs and repo lists). */
+export const MachineGitHostRequestSecretEnvelopeSchema = createRpcSecretEnvelopeSchema(131_072);
+export const MachineGitHostResultSecretEnvelopeSchema =
+  createRpcSecretEnvelopeSchema(4 * 1024 * 1024);
+
+export const GitLabRepoRefSchema = z
+  .object({
+    provider: z.literal('gitlab'),
+    baseUrl: z.string().trim().min(1).max(512),
+    repoPath: z.string().trim().min(1).max(512),
+  })
+  .strict();
+
+export const GitHostRepositorySummarySchema = z
+  .object({
+    instanceId: z.string().trim().min(1).max(256),
+    remoteRepo: GitLabRepoRefSchema,
+    name: z.string().trim().min(1).max(256),
+    defaultBranch: z.string().trim().min(1).max(256).nullable(),
+    visibility: z.string().trim().min(1).max(64).optional(),
+    lastActivityAt: z.string().trim().min(1).max(128).optional(),
+    webUrl: z.string().trim().min(1).max(1024).optional(),
+  })
+  .strict();
+export type GitHostRepositorySummary = z.infer<typeof GitHostRepositorySummarySchema>;
+
+export const GitHostBranchListResultSchema = z
+  .object({
+    defaultBranch: z.string().trim().min(1).max(256).nullable(),
+    branches: z.array(z.string().trim().min(1).max(256)).max(200),
+    nextPage: z.number().int().positive().optional(),
+  })
+  .strict();
+export type GitHostBranchListResult = z.infer<typeof GitHostBranchListResultSchema>;
+
+export const GitHostMrCommitSelectionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('all') }).strict(),
+  z.object({ type: z.literal('commit'), sha: z.string().trim().min(1).max(128) }).strict(),
+  z
+    .object({
+      type: z.literal('range'),
+      startSha: z.string().trim().min(1).max(128),
+      endSha: z.string().trim().min(1).max(128),
+    })
+    .strict(),
+]);
+export type GitHostMrCommitSelection = z.infer<typeof GitHostMrCommitSelectionSchema>;
+
+export const GitHostMrActionInputSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('comment'), body: z.string().trim().min(1).max(65_536) }).strict(),
+  z
+    .object({
+      kind: z.literal('reply'),
+      discussionId: z.string().trim().min(1).max(256),
+      body: z.string().trim().min(1).max(65_536),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('resolve-discussion'),
+      discussionId: z.string().trim().min(1).max(256),
+      resolved: z.boolean(),
+    })
+    .strict(),
+  z.object({ kind: z.literal('approve') }).strict(),
+  z.object({ kind: z.literal('unapprove') }).strict(),
+  z
+    .object({
+      kind: z.literal('merge'),
+      method: z.enum(['merge', 'squash', 'rebase']),
+      sha: z.string().trim().min(1).max(128).optional(),
+    })
+    .strict(),
+  z.object({ kind: z.literal('set-state'), state: z.enum(['open', 'closed']) }).strict(),
+  z.object({ kind: z.literal('mark-ready') }).strict(),
+  z.object({ kind: z.literal('delete-branch'), branch: z.string().trim().min(1).max(256) }).strict(),
+]);
+export type GitHostMrActionInput = z.infer<typeof GitHostMrActionInputSchema>;
+
+export type GitHostMrDetailsPayload = {
+  pullRequest: GitHubPullRequestDetails;
+  reviewThreads: GitHubReviewThread[];
+  reviews: GitHubReview[];
+  issueComments: GitHubIssueComment[];
+  checkRuns: GitHubCheckRunsSummary;
+  approvedByViewer?: boolean;
+  approvalsCount?: number;
+  mergeMethods?: GitHubMergeMethod[];
+};
+
+export type GitHostMrChangesPayload = {
+  commits: GitHubPullRequestCommit[];
+  files: GitHubPullRequestFile[];
+  mergeBaseSha: string | null;
+  headSha: string | null;
+  truncated?: boolean;
+};
+
+export type GitHostMrFileContentPayload =
+  | { status: 'ready'; oldText: string; newText: string }
+  | { status: 'unavailable'; reason: 'binary' | 'large' | 'missing' | 'error' };
+
+export const GitHostMrActionResultSchema = z
+  .object({
+    ok: z.literal(true),
+    merged: z.boolean().optional(),
+    sha: z.string().optional(),
+    message: z.string().optional(),
+  })
+  .strict();
+export type GitHostMrActionResult = z.infer<typeof GitHostMrActionResultSchema>;
+
 export const MachineGitHostControlOperationSchema = z.union([
   z
     .object({
@@ -511,8 +634,75 @@ export const MachineGitHostControlOperationSchema = z.union([
       input: GitHostUpsertInputSchema,
     })
     .strict(),
+  z
+    .object({
+      action: z.literal('list-repos'),
+      instanceId: z.string().trim().min(1).max(256).optional(),
+      query: z.string().trim().max(256).optional(),
+      page: z.number().int().positive().max(100).optional(),
+      perPage: z.number().int().positive().max(100).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('list-branches'),
+      remoteRepo: GitLabRepoRefSchema,
+      query: z.string().trim().max(256).optional(),
+      page: z.number().int().positive().max(100).optional(),
+      perPage: z.number().int().positive().max(100).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('mr-get-details'),
+      remoteRepo: GitLabRepoRefSchema,
+      mrNumber: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('mr-get-changes'),
+      remoteRepo: GitLabRepoRefSchema,
+      mrNumber: z.number().int().positive(),
+      selection: GitHostMrCommitSelectionSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('mr-get-file-content'),
+      remoteRepo: GitLabRepoRefSchema,
+      path: z.string().trim().min(1).max(1024),
+      previousPath: z.string().trim().min(1).max(1024).nullable().optional(),
+      baseSha: z.string().trim().min(1).max(128),
+      headSha: z.string().trim().min(1).max(128),
+      status: z.enum(['added', 'modified', 'removed', 'renamed', 'copied', 'changed']),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('mr-action'),
+      remoteRepo: GitLabRepoRefSchema,
+      mrNumber: z.number().int().positive(),
+      mrAction: GitHostMrActionInputSchema,
+    })
+    .strict(),
 ]);
 export type MachineGitHostControlOperation = z.infer<typeof MachineGitHostControlOperationSchema>;
+
+export function requiredGitHostControlVersion(
+  action: MachineGitHostControlOperation['action']
+): 1 | 2 {
+  switch (action) {
+    case 'list':
+    case 'discover':
+    case 'upsert':
+    case 'remove':
+    case 'test':
+      return 1;
+    default:
+      return 2;
+  }
+}
 
 export const MachineGitHostControlResultSchema = z.discriminatedUnion('ok', [
   z
@@ -524,6 +714,15 @@ export const MachineGitHostControlResultSchema = z.discriminatedUnion('ok', [
       host: MachineGitHostSummarySchema.optional(),
       removed: z.boolean().optional(),
       testResult: GitHostConnectionTestResultSchema.optional(),
+      repos: z.array(GitHostRepositorySummarySchema).optional(),
+      nextPage: z.number().int().positive().optional(),
+      branches: GitHostBranchListResultSchema.optional(),
+      mrDetails: z.custom<GitHostMrDetailsPayload>((v) => v !== null && typeof v === 'object').optional(),
+      mrChanges: z.custom<GitHostMrChangesPayload>((v) => v !== null && typeof v === 'object').optional(),
+      mrFileContent: z
+        .custom<GitHostMrFileContentPayload>((v) => v !== null && typeof v === 'object')
+        .optional(),
+      mrAction: GitHostMrActionResultSchema.optional(),
     })
     .strict(),
   z
