@@ -19,7 +19,11 @@ import {
   nativeLocalIdentities,
   nativeWriterSigningKey
 } from '@lody/shared/node/native-encrypted-workspace'
-import { commitFlockPayloads, observeNativeFlockDoc } from '@lody/shared/node/native-flock-docs'
+import {
+  commitFlockPayloads,
+  observeNativeFlockDoc,
+  observeNativeFlockRows
+} from '@lody/shared/node/native-flock-docs'
 import {
   nativeShortcutHandoffDir,
   readNativeShortcutHandoff,
@@ -59,8 +63,12 @@ import {
   NATIVE_META_CHANNEL,
   NativeFlockCommitSchema,
   NativeFlockOpenSchema,
+  fileIndexSessionDocId,
+  isNativeFileIndexFlockDocId,
   isNativeFlockDocId,
   isNativeShortcutDocId,
+  NATIVE_FILE_INDEX_CHANNEL,
+  NativeFileIndexObserveSchema,
   isNativeShortcutFlockDocId,
   NativeShortcutHandoffAckSchema,
   NativeShortcutHandoffReadSchema,
@@ -140,6 +148,12 @@ async function admitDoc(workspaceId: string, docId: string, mode: 'read' | 'writ
       mode
     )
   return access
+}
+
+/** A renderer never holds or writes a file index replica: it reads through `observeFileIndex`. */
+function refuseFileIndexReplica(workspaceId: string, flockDocId: string) {
+  if (isNativeFileIndexFlockDocId(workspaceId, flockDocId))
+    throw new Error('native_meta_scope_denied')
 }
 
 async function authorizeShortcutRoom(
@@ -378,6 +392,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   @IpcMethod()
   async openFlockDoc(input: unknown) {
     const { workspaceId, flockDocId, observationId } = NativeFlockOpenSchema.parse(input)
+    refuseFileIndexReplica(workspaceId, flockDocId)
     const generation = views.generation(workspaceId)
     const access = await admit(workspaceId, flockDocId)
     await authorizeShortcutRoom(workspaceId, access, { kind: 'flock', id: flockDocId }, 'read')
@@ -420,6 +435,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   @IpcMethod()
   async commitFlockDoc(input: unknown) {
     const { workspaceId, flockDocId, payloads } = NativeFlockCommitSchema.parse(input)
+    refuseFileIndexReplica(workspaceId, flockDocId)
     await views.fenced(workspaceId, async (check) => {
       const access = await admit(workspaceId, flockDocId)
       await authorizeShortcutRoom(workspaceId, access, { kind: 'flock', id: flockDocId }, 'write')
@@ -586,6 +602,58 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
       version: (await client.inspectDocCausal(workspaceId, room)).version,
       deleted: (await (await workspaceMeta(workspaceId)).readDoc(docId))?.deleted === true
     }
+  }
+
+  /**
+   * A window's key-state view of one Session's Code Collab file index or signal,
+   * read from the engine without a replica. In an encrypted workspace the Session
+   * must be readable under the session read rules.
+   */
+  @IpcMethod()
+  async observeFileIndex(input: unknown) {
+    const { workspaceId, flockDocId, observationId } = NativeFileIndexObserveSchema.parse(input)
+    const sessionDocId = fileIndexSessionDocId(workspaceId, flockDocId)
+    if (!sessionDocId) throw new Error('native_meta_scope_denied')
+    const generation = views.generation(workspaceId)
+    await admitDoc(workspaceId, sessionDocId)
+    const sender = viewOwner()
+    await views.establish({
+      owner: sender,
+      workspaceId,
+      generation,
+      observationId,
+      limit: 16,
+      start: async () => {
+        const { client } = await connect()
+        const observation = await observeNativeFlockRows(
+          client,
+          workspaceId,
+          flockDocId,
+          (event) => {
+            if (sender.isDestroyed()) return
+            sender.send(NATIVE_FILE_INDEX_CHANNEL, {
+              observationId,
+              event:
+                event.kind === 'invalidated'
+                  ? event
+                  : {
+                      kind: event.kind,
+                      entries: event.entries.map((entry) => ({
+                        key: entry.key,
+                        value: entry.value,
+                        deleted: entry.deleted
+                      }))
+                    }
+            })
+          }
+        )
+        return {
+          release: () => void observation.release().catch(() => {}),
+          ready: observation.ready,
+          value: undefined
+        }
+      }
+    })
   }
 
   /** A bounded pull of one Prompt Shortcut room; false when it did not complete. */

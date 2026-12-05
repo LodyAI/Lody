@@ -518,6 +518,57 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       await handlers.get('nativeWorkspaceMeta.readShortcutHandoff')(primary, scope),
       null
     )
+    const fileIndexId = 'lw_test:fi:s1'
+    for (const method of ['openFlockDoc', 'commitFlockDoc'])
+      await assert.rejects(
+        handlers.get(`nativeWorkspaceMeta.${method}`)(primary, {
+          ...scope,
+          flockDocId: fileIndexId,
+          ...(method === 'openFlockDoc'
+            ? { observationId: '00000000-0000-4000-8000-00000000000a' }
+            : { payloads: [new Uint8Array([0x7b, 0x7d])] })
+        }),
+        /scope_denied/
+      )
+    const writer = await nativeRepo.connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+      dataDir: nativeDir
+    })
+    const fileIndexEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_FILE_INDEX_CHANNEL, (event) => fileIndexEvents.push(event))
+    try {
+      const room = { kind: 'flock', id: fileIndexId }
+      await writer.client.createRoom('lw_test', room, 'plaintext')
+      await writer.client.flockBatch('lw_test', room, [
+        { op: 'put', key: ['src/a.ts'], value: true }
+      ])
+      await handlers.get('nativeWorkspaceMeta.observeFileIndex')(auxiliary, {
+        ...scope,
+        flockDocId: fileIndexId,
+        observationId: '00000000-0000-4000-8000-00000000000b'
+      })
+      assert.deepEqual(JSON.parse(JSON.stringify(fileIndexEvents[0].event)), {
+        kind: 'snapshot',
+        entries: [{ key: ['src/a.ts'], value: true, deleted: false }]
+      })
+      await writer.client.flockBatch('lw_test', room, [{ op: 'delete', key: ['src/a.ts'] }])
+      while (!fileIndexEvents.some((event) => event.event.kind === 'changes'))
+        await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(
+        fileIndexEvents.find((event) => event.event.kind === 'changes').event.entries[0].deleted,
+        true
+      )
+    } finally {
+      await writer.close()
+    }
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.observeFileIndex')(auxiliary, {
+        ...scope,
+        flockDocId: 'lw_foreign:fi:s1',
+        observationId: '00000000-0000-4000-8000-00000000000c'
+      }),
+      /scope_denied/
+    )
     const remote = { ...scope, docId: 'session-remote' }
     const pathEvents = []
     auxiliary.sender.on(nativeIpc.NATIVE_DOC_PATHS_CHANNEL, (event) => pathEvents.push(event))

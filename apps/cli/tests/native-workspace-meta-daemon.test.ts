@@ -8,6 +8,7 @@ import { createLocalCloudPort } from '@lody/platform';
 import {
   createLoroStreamUrl,
   type SessionHistory,
+  getCodeCollabFileIndexFlockDocId,
   getMachineFlockDocId,
   getScheduleRegistryFlockDocId,
   getSessionRoomId,
@@ -253,6 +254,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
       getWorkspaceFlockDocId(wsId),
       getMachineFlockDocId(wsId, 'local-machine' as MachineId),
       getScheduleRegistryFlockDocId(wsId),
+      getCodeCollabFileIndexFlockDocId(wsId, 'collab-session' as SessionId),
     ];
     const rows = async (manager: LoroDocumentManager, key: string[]) =>
       Promise.all(ownedIds.map(async (id) => (await manager.repo.openFlockDoc(id)).flock.get(key)));
@@ -310,6 +312,12 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await putRow(daemon.manager, ['mcpServer', 'native'], { name: 'native' });
       expect(await turns(daemon.manager)).toEqual(['legacy-turn']);
       await appendTurn(daemon.manager, 'native-turn');
+      const fileIndexId = ownedIds.at(-1)!;
+      expect(await daemon.manager.repo.getDocMeta(fileIndexId)).toBeUndefined();
+      const registered = (await daemon.manager.repo.listFlockDoc()).find(
+        (row) => row.flockDocId === fileIndexId
+      );
+      expect(registered?.expiresAtMs).toBeGreaterThan(Date.now());
       const created = (await daemon.manager.repo.openFlockDoc(newMachineId)).flock;
       created.put(['machine'], 'new');
       await daemon.manager.repo.persistFlockDocNow(newMachineId, created);

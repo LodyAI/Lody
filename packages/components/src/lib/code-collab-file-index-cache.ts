@@ -63,9 +63,15 @@ export type CodeCollabFileIndexRuntimeRepo = {
   unloadFlockDoc: (flockDocId: string) => Promise<void>;
 };
 
-type MutableFileIndexResource = CodeCollabFileIndexResource & {
+export type MutableFileIndexResource = CodeCollabFileIndexResource & {
   dispose(): Promise<void>;
 };
+
+/** Opens one file index resource; the native engine supplies one that keeps no replica. */
+export type CodeCollabFileIndexOpener = (
+  flockDocId: string,
+  onSyncFailure: () => void
+) => Promise<MutableFileIndexResource>;
 
 async function openCodeCollabFileIndexResource(
   runtimeRepo: CodeCollabFileIndexRuntimeRepo,
@@ -264,7 +270,9 @@ async function openCodeCollabFileIndexResource(
 }
 
 export function createCodeCollabFileIndexCache(
-  runtimeRepo: CodeCollabFileIndexRuntimeRepo
+  runtimeRepo: CodeCollabFileIndexRuntimeRepo,
+  open: CodeCollabFileIndexOpener = (flockDocId, onSyncFailure) =>
+    openCodeCollabFileIndexResource(runtimeRepo, flockDocId, onSyncFailure)
 ): CodeCollabFileIndexCache {
   const ownerScope = Effect.runSync(Scope.make());
   const borrowerScopes = new Set<Scope.Closeable>();
@@ -288,7 +296,7 @@ export function createCodeCollabFileIndexCache(
         Effect.acquireRelease(
           Effect.tryPromise({
             try: () =>
-              openCodeCollabFileIndexResource(runtimeRepo, flockDocId, () => {
+              open(flockDocId, () => {
                 failedKeys.add(flockDocId);
               }),
             catch: (error) => error,

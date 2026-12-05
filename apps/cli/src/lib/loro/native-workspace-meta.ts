@@ -23,6 +23,7 @@ import {
 } from 'loro-repo';
 import {
   isNativeDocId,
+  isNativeFileIndexFlockDocId,
   isNativeFlockDocId,
   isNativePreviewCommentDocId,
   isNativeShortcutDocId,
@@ -69,7 +70,11 @@ import {
   readSessionHistory,
   shareObservation,
 } from '@lody/shared/session-data';
-import type { MessageQueueItem, SessionHistoryInput } from '@lody/shared';
+import {
+  CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS,
+  type MessageQueueItem,
+  type SessionHistoryInput,
+} from '@lody/shared';
 import {
   createNativeWorkspaceMeta,
   type NativeWorkspaceMeta,
@@ -340,7 +345,11 @@ function nativeAdapters(
       client,
       workspaceId,
       (id) => isNativeFlockDocId(workspaceId, id),
-      (file) => Flock.fromFile(file).exportJson()
+      (file) => Flock.fromFile(file).exportJson(),
+      (id) =>
+        isNativeFileIndexFlockDocId(workspaceId, id)
+          ? CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS
+          : undefined
     ),
     docs: createNativeDocs(client, workspaceId, isNativeDocId, legacy),
   };
