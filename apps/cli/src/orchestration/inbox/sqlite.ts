@@ -477,7 +477,7 @@ export class InboxSqlite {
           .prepare('UPDATE inbox_sessions SET paused=0 WHERE workspace_id=? AND session_id=?')
           .run(input.workspaceId, input.sessionId);
       }
-      const inputDepth = input.config.chainDepth ?? 0;
+      const inputDepth = input.config?.chainDepth ?? 0;
       if (input.kind === 'human') {
         this.db
           .prepare(
@@ -931,7 +931,7 @@ export class InboxSqlite {
         (accepted ?? prepared)?.revision !== current.revision
       )
         return;
-      const releaseDepth = event.config.chainDepth ?? 0;
+      const releaseDepth = event.config?.chainDepth ?? 0;
       if (event.kind === 'human') {
         this.db
           .prepare(

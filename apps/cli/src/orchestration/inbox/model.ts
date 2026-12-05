@@ -66,8 +66,8 @@ export const batchDepth = (
   sessionChainDepth = 0
 ): number =>
   input.kind === 'automatic'
-    ? Math.max(input.config.chainDepth ?? 0, sessionChainDepth, ...depths)
-    : (input.config.chainDepth ?? 0);
+    ? Math.max(input.config?.chainDepth ?? 0, sessionChainDepth, ...depths)
+    : (input.config?.chainDepth ?? 0);
 
 export const completionItems = (
   completion: LodyOperationCompletion
