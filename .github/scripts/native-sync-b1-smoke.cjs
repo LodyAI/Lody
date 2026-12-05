@@ -17,7 +17,7 @@ const engine = path.join(temporary, 'data', 'native-repo', 'v1')
 const preserve = process.env.LODY_B1_SMOKE_KEEP === '1'
 ;(async () => {
   const overlay = Object.fromEntries(['APPDATA','DBUS_SESSION_BUS_ADDRESS','DISPLAY','HOME','LOCALAPPDATA','PATH','PATHEXT','SHELL','SystemRoot','TEMP','TMP','TMPDIR','USER','USERPROFILE','WAYLAND_DISPLAY','WINDIR','XAUTHORITY','XDG_RUNTIME_DIR'].filter((key)=>process.env[key]).map((key)=>[key,process.env[key]]))
-  if (process.platform === 'win32') overlay.LODY_E2E_LOCAL_CLI_HOST_PIPE = '\\\\.\\pipe\\lody-b1-' + randomUUID()
+  if (process.platform === 'win32') overlay.LODY_E2E_LOCAL_CLI_HOST_PIPE = '\\\\.\\pipe\\lody-e2e-' + randomUUID()
   else {
     const listener = net.createServer()
     await new Promise((resolve, reject) => listener.once('error', reject).listen(0, '127.0.0.1', resolve))
