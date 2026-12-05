@@ -14179,7 +14179,11 @@ export class MessageHandler {
       }
       const presenceStatus = freshPresenceBySession.get(meta.id);
       const hasActivePresence = this.hasSessionActivePresence(meta.id) || presenceStatus != null;
-      const isHeartbeatActive = isSessionActiveWithHeartbeat(meta.status, meta.lastRunningSeen);
+      const effectiveLastRunning = Math.max(
+        meta.lastRunningSeen ?? 0,
+        meta.status?.type === 'running' ? (meta.updatedAt ?? 0) : 0,
+      );
+      const isHeartbeatActive = isSessionActiveWithHeartbeat(meta.status, effectiveLastRunning || undefined);
       if (!hasActivePresence && !isHeartbeatActive) continue;
       if (meta.status?.type === 'requestPermission') {
         liveStatuses.set(meta.id, SessionStatusFactory.requestPermission());
