@@ -32,6 +32,7 @@ import {
   requireLedgerContinuation,
   decodeRecord,
   hashRecordBytes,
+  hasVerifiedRecordHash,
   checkLedgerCommand,
   prepareLedgerCommand,
   signLedgerRecord,
@@ -1337,18 +1338,30 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             })
           )
         ),
-      /** Where a signed original stands after a refresh: in the verified ledger,
-       * displaced (its parent is no longer the head and its device is absent), or
-       * not yet decided. */
+      /** Where a signed original stands after a refresh. `committed` only when this exact
+       * record is on the verified chain and its device is still a current personal device
+       * of the signer's membership, so an approval never names a record the new device
+       * cannot install. A record displaced by another (its parent is no longer the head),
+       * or whose device has since left, is `lost`; otherwise it is not yet decided. */
       settle: (record: Uint8Array, refresh = true) =>
         run(
           serialRound(
             Effect.gen(function* () {
               if (refresh) yield* control.refresh();
               const { view, signed, admittedDevice } = yield* ownAdmission(record);
-              if (admittedDevice) return 'committed' as const;
-              return signed.previousHash.equals(view.head)
-                ? ('unknown' as const)
+              const onChain = Result.getOrElse(
+                hasVerifiedRecordHash(view, hashRecordBytes(record)),
+                () => false
+              );
+              if (!onChain)
+                return signed.previousHash.equals(view.head)
+                  ? ('unknown' as const)
+                  : ('lost' as const);
+              const signer = view.inspectState().devices.get(deviceIdHex(signed.signer));
+              return admittedDevice?.kind === 'personal' &&
+                signer !== undefined &&
+                admittedDevice.membershipId.equals(signer.membershipId)
+                ? ('committed' as const)
                 : ('lost' as const);
             })
           )

@@ -55,6 +55,8 @@ const syntheticRecord = (key, count) =>
 /** The new device's transport key, which approval keys its journal and deliveries by. */
 const transportOf = (evidence) => Result.getOrThrow(evidenceKeyBundle(evidence)).transportPublicKey
 const run = (effect) => Effect.runPromise(effect)
+/** Which approver device signed each synthetic admission, by record hash. */
+const SIGNED_BY = new Map()
 const refusal = async (effect) => {
   const exit = await Effect.runPromiseExit(effect)
   assert.ok(Exit.isFailure(exit), 'expected a refusal')
@@ -156,7 +158,11 @@ function requesterHosts() {
           workspaceId: workspace.workspaceId,
           admissionRecordHash: hex(admissionRecordHash)
         })
-      )
+      ),
+    admissionSigner: (admissionRecordHash) => {
+      const signer = SIGNED_BY.get(hex(admissionRecordHash))
+      return signer ? Effect.succeed(signer) : Effect.fail(new Error('synthetic missing admission'))
+    }
   }))
   return { hosts, installed }
 }
@@ -172,10 +178,9 @@ function approverHosts(ids = ['w1', 'w2']) {
           const key = transportOf(row.possessionEvidence)
           log.signed.push({ workspaceId: workspace.workspaceId, key: hex(key) })
           // Each signature is unique, so a second one would be visible.
-          return {
-            requestId: `admit-${workspace.workspaceId}-${log.signed.length}`,
-            record: syntheticRecord(key, log.signed.length)
-          }
+          const record = syntheticRecord(key, log.signed.length)
+          SIGNED_BY.set(hex(hashRecordBytes(record).toBytes()), fill(0x70 + index))
+          return { requestId: `admit-${workspace.workspaceId}-${log.signed.length}`, record }
         }),
       append: (requestId, record) =>
         Effect.suspend(() => {

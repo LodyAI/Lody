@@ -12,8 +12,13 @@ import type { E2eeAccountPairingRuntime, E2eeWorkspaceRuntime } from '@lody/plat
 import {
   accountUserId,
   decodeRecord,
+  deviceIdHex,
+  deviceIdOf,
   deviceTransportKey,
+  evidenceKeyBundle,
+  possessionDigestOf,
   type Bytes,
+  type DecodedRecord,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { admissionRecordHash as recordHashOf } from './account-pairing';
@@ -185,6 +190,52 @@ const fail = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code }
 const endorserOf = (view: LedgerView, signer: Bytes.DeviceId): { endorser?: string } => {
   const key = deviceTransportKey(view, signer);
   return Result.isSuccess(key) ? { endorser: toHex(key.success.toBytes()) } : {};
+};
+
+/** The record in verified history pages whose hash is `hash`, if any. */
+const admissionIn = (
+  history: readonly E2eeWorkspaceHistoryPage[],
+  hash: Uint8Array
+): Uint8Array | undefined =>
+  history
+    .flatMap((page) => page.recordsHex)
+    .map(fromHex)
+    .find((bytes) => toHex(recordHashOf(bytes)) === toHex(hash));
+
+/**
+ * Whether a decoded record is an ordinary personal `admitDevice` (tag 4) that admits
+ * exactly what this request asked for: the requested row's key bundle (its deviceId hashes
+ * all four public keys) and possession digest, which must also name this device's retained
+ * key bundle, with the admitted device in the verified view as a personal device of this
+ * account's membership.
+ */
+const admitsIdentity = (
+  view: LedgerView,
+  decoded: DecodedRecord,
+  membershipId: string,
+  requested: { readonly possessionEvidence: Uint8Array },
+  identity: AccountPairingIdentity
+): boolean => {
+  const body = decoded.body;
+  if (
+    body.type !== 'ordinary' ||
+    body.operation.type !== 'admitDevice' ||
+    body.operation.kind !== 'personal'
+  )
+    return false;
+  const asked = evidenceKeyBundle(requested.possessionEvidence);
+  const retained = evidenceKeyBundle(identity.possessionEvidence);
+  if (Result.isFailure(asked) || Result.isFailure(retained)) return false;
+  const admittedId = toHex(deviceIdOf(body.operation.keyBundle));
+  if (
+    admittedId !== toHex(deviceIdOf(asked.success)) ||
+    admittedId !== toHex(deviceIdOf(retained.success)) ||
+    toHex(body.operation.possessionDigest.toBytes()) !==
+      toHex(possessionDigestOf(requested.possessionEvidence).toBytes())
+  )
+    return false;
+  const device = view.inspectState().devices.get(deviceIdHex(fromHex(admittedId)));
+  return device?.kind === 'personal' && toHex(device.membershipId.toBytes()) === membershipId;
 };
 
 /** The account-pairing identity of one workspace on this device. */
@@ -521,27 +572,43 @@ export function makePortableAccountPairingRequester(input: {
               credentialHash: identity.credentialHash,
             };
           }),
-        acceptHistory: (admissionRecordHash, hints) =>
+        admissionSigner: (admissionRecordHash) =>
           Effect.gen(function* () {
             const checked = yield* verified(hint);
-            const record = checked.history
-              .flatMap((page) => page.recordsHex)
-              .map(fromHex)
-              .find((bytes) => toHex(recordHashOf(bytes)) === toHex(admissionRecordHash));
+            const record = admissionIn(checked.history, admissionRecordHash);
             if (!record) return yield* Effect.fail(fail('missing-binding'));
             const decoded = decodeRecord(record);
+            if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary')
+              return yield* Effect.fail(fail('invalid-ledger'));
+            return decoded.success.body.signer.toBytes();
+          }),
+        acceptHistory: (admissionRecordHash, requested, hints) =>
+          Effect.gen(function* () {
+            const checked = yield* verified(hint);
+            const record = admissionIn(checked.history, admissionRecordHash);
+            if (!record) return yield* Effect.fail(fail('missing-binding'));
+            const membershipId = yield* membership(checked.view);
+            const identity = yield* host.prepareAccountIdentity({
+              genesisRecordHex: checked.genesisRecordHex,
+              membershipId,
+              history: checked.history,
+            });
+            const decoded = decodeRecord(record);
+            if (
+              Result.isFailure(decoded) ||
+              !admitsIdentity(checked.view, decoded.success, membershipId, requested, identity)
+            )
+              return yield* Effect.fail(fail('invalid-ledger'));
             const pairingSessionId = toHex(admissionRecordHash).slice(0, 32);
             const pending = yield* host.pendingPersonalJoin();
             if (pending && pending.pairingSessionId !== pairingSessionId)
               return yield* Effect.fail(fail('pairing-journal-busy'));
             yield* host.acceptAccountHistory({
               genesisRecordHex: checked.genesisRecordHex,
-              membershipId: yield* membership(checked.view),
+              membershipId,
               pairingSessionId,
               pages: checked.history,
-              ...(Result.isSuccess(decoded) && decoded.success.body.type === 'ordinary'
-                ? endorserOf(checked.view, decoded.success.body.signer)
-                : {}),
+              ...endorserOf(checked.view, decoded.success.body.signer),
             });
             if (host.activate)
               yield* host

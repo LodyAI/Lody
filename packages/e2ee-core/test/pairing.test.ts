@@ -25,6 +25,7 @@ import {
   verifyPairingRequestTag,
   type PairingApproval,
   type PairingRequest,
+  decodeRecord,
   hashRecordBytes,
   possessionDigestOf,
 } from '../src/protocol';
@@ -373,19 +374,31 @@ describe('account pairing v2 vector (formats-v1 §17)', () => {
     expect(decoded.rows.every((row) => Object.keys(row).length === 2)).toBe(true);
     expect(hex(decoded.approverDeviceId)).toBe(v2.approval.selectedApproverDeviceId);
   });
-  it('refuses every invalid case: wrong approver, unsorted or legacy rows, retired tag, tampering', () => {
-    const expected = approvalOfVector();
+  it('refuses every malformed or unauthenticated case; the wrong approver fails only the signer check', () => {
     for (const item of v2.invalidCases) {
       if ('approvalBytes' in item) {
         const decoded = decodePairingApproval(bytes(item.approvalBytes!));
-        const accepted =
+        const authenticated =
           Result.isSuccess(decoded) &&
           Result.isSuccess(
             verifyPairingApprovalTag(keys(), decoded.success, bytes(item.approvalTag!))
-          ) &&
-          hex(ok(encodePairingApproval(decoded.success))) ===
-            hex(ok(encodePairingApproval(expected)));
-        expect(accepted, item.name).toBe(false);
+          );
+        if (item.name !== 'approval-wrong-approver-second-row') {
+          expect(authenticated, item.name).toBe(false);
+          continue;
+        }
+        expect(authenticated, item.name).toBe(true);
+        const approval = ok(decoded);
+        const first = v2.workspaces.find(
+          (workspace) => workspace.genesis === hex(approval.rows[0]!.genesis)
+        )!;
+        expect(hex(approval.rows[0]!.admissionRecordHash)).toBe(
+          hex(hashRecordBytes(bytes(first.admissionRecordHex)).toBytes())
+        );
+        const admission = ok(decodeRecord(bytes(first.admissionRecordHex))).body;
+        expect(admission.type).toBe('ordinary');
+        if (admission.type !== 'ordinary') continue;
+        expect(hex(approval.approverDeviceId)).not.toBe(hex(admission.signer.toBytes()));
       } else {
         const decoded = decodePairingRequest(bytes(item.requestBytes!));
         const accepted =

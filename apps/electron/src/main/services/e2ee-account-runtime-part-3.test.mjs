@@ -28,6 +28,7 @@ import {
   claimCalls,
   createAccountWorkspace,
   criticalPath,
+  decodeRecord,
   deferredMember,
   derivePairingKeys,
   disposePairingKeys,
@@ -50,6 +51,7 @@ import {
   personalApprovalFixture,
   personalApprovalRequest,
   plain,
+  prepareLedgerCommand,
   randomUUID,
   readObservedLedgerTip,
   readdir,
@@ -58,12 +60,14 @@ import {
   retainObservedLedgerTip,
   rotatedTeam,
   settle,
+  signLedgerRecord,
   slowSignIn,
   slowSignInAccount,
   test,
   twoDeviceMemberJoin,
   verifyLedger
 } from './e2ee-account-runtime-test-helpers.mjs'
+import { deviceIdOf } from '@lody/e2ee-core/protocol'
 
 void test('a personal delivery retry cannot cross a same-account logout and login generation', async () => {
   let outage = true
@@ -917,6 +921,67 @@ void test('after a failed first delivery, main retries the account-pairing key o
     ),
     plaintext
   )
+})
+
+void test('an approver retrying a lost append reply publishes nothing once the new device was revoked', async (t) => {
+  const { f, approver, genesisHash, cloud, requester, approving } = await accountPairingFixture(t)
+  const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHash, 'hex')))
+  const append = cloud.appendRecord
+  cloud.appendRecord = (request) =>
+    Effect.flatMap(append(request), () =>
+      Effect.promise(async () => {
+        const ledger = await Effect.runPromise(approver.host.ledgerView(f.workspaceId))
+        const records = ledger.recordsHex.map((value) => Buffer.from(value, 'hex'))
+        const view = Result.getOrThrow(
+          verifyLedger({
+            anchor: genesis,
+            records,
+            checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+          })
+        )
+        const admitted = Result.getOrThrow(decodeRecord(Buffer.from(request.recordHex, 'hex')))
+        const signer = await Effect.runPromise(approver.custody.openDevice(genesis))
+        const revoke = await Effect.runPromise(
+          signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(signer.deviceId)), {
+                _tag: 'RevokeDevice',
+                target: Result.getOrThrow(
+                  Bytes.deviceId(deviceIdOf(admitted.body.operation.keyBundle))
+                )
+              })
+            ),
+            signer.ledgerSigner
+          )
+        )
+        await f.append(approver, genesisHash, Buffer.from(revoke).toString('hex'))
+      }).pipe(Effect.andThen(Effect.fail(new Error('synthetic lost append reply'))))
+    )
+  const published = []
+  const publish = cloud.pairingPublish
+  cloud.pairingPublish = (request) => {
+    published.push(request)
+    return publish(request)
+  }
+  const request = await Effect.runPromise(requester.requestAccountPairing({}))
+  const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+  const approve = () =>
+    Effect.runPromiseExit(
+      approving.approveAccountPairing({
+        pairingString: request.pairingString,
+        requestId: preview.requestId,
+        workspaceIds: [f.workspaceId]
+      })
+    )
+  const notAdmitted = [{ workspaceId: f.workspaceId, outcome: 'not-admitted' }]
+  assert.deepEqual((await approve()).value?.workspaces, notAdmitted)
+  cloud.appendRecord = append
+  assert.deepEqual((await approve()).value?.workspaces, notAdmitted)
+  assert.deepEqual(
+    published.flatMap((item) => item.invitations.map((invitation) => invitation.workspaceId)),
+    []
+  )
+  assert.notEqual((await Effect.runPromise(requester.accountPairingRequest())).status, 'joined')
 })
 
 void test('an unrelated unfinished per-workspace pairing blocks only that workspace, with a clear state', async (t) => {

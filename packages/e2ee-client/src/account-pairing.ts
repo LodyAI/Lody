@@ -259,11 +259,17 @@ export interface AccountPairingRequesterWorkspace {
    * later request; never replaced here. */
   identity(): Effect.Effect<Omit<PairingRequestRow, 'genesis'>, unknown>;
   /** Installs from the workspace's verified history once it contains the approved
-   * admission record (formats-v1 §17.2); relay hints are untrusted indexes only. */
+   * admission record (formats-v1 §17.2) and that record admits exactly `requested`, this
+   * request's row for the workspace; relay hints are untrusted indexes only. */
   acceptHistory(
     admissionRecordHash: Uint8Array,
+    requested: Omit<PairingRequestRow, 'genesis'>,
     hints?: { admissionRecordHex?: string; mailboxPreview?: E2eeAccountPairingMailboxPreview }
   ): Effect.Effect<void, unknown>;
+  /** The deviceId that signed the admission record with this hash in the workspace's
+   * verified history; fails when the history holds no such ordinary record. The new
+   * device requires it to equal the approval's `approverDeviceId` for the first row. */
+  admissionSigner(admissionRecordHash: Uint8Array): Effect.Effect<Uint8Array, unknown>;
   /** Prefetch required full-history rows in one transport round before acceptance. */
   prepareHistoryBatch?(workspaceIds: readonly string[]): Effect.Effect<void, unknown>;
 }
@@ -725,6 +731,19 @@ export function makeAccountPairing(input: {
             continue;
           // The approval is accepted only while this device's own expiry holds.
           if (Result.isFailure(checkPairingRequestLifetime(request, now()))) return;
+          const first = approval.success.rows[0];
+          const firstWorkspace = workspaces.find(
+            (item) => first && hex(item.genesis) === hex(first.genesis)
+          );
+          if (!first || !firstWorkspace) continue;
+          const signer = yield* Effect.result(
+            firstWorkspace.admissionSigner(first.admissionRecordHash)
+          );
+          if (Result.isFailure(signer)) {
+            rememberDesktopE2eeFailure('account-pairing-approver', signer.failure);
+            continue;
+          }
+          if (hex(signer.success) !== hex(approval.success.approverDeviceId)) continue;
           const covers = coverage.get(row.lookup_id) ?? { seen: false, approved: new Set() };
           covers.seen = true;
           for (const approved of approval.success.rows)
@@ -766,7 +785,11 @@ export function makeAccountPairing(input: {
                 item.workspaceId === workspace.workspaceId &&
                 item.genesisHash === hex(approved.genesis)
             );
-            const install = workspace.acceptHistory(approved.admissionRecordHash, hints);
+            const requested = request.rows.find(
+              (item) => hex(item.genesis) === hex(approved.genesis)
+            );
+            if (!requested) continue;
+            const install = workspace.acceptHistory(approved.admissionRecordHash, requested, hints);
             seenWorkspaces.add(workspace.workspaceId);
             tasks.push({ workspace, install });
           }

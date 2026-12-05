@@ -6,7 +6,9 @@ import {
 import type { E2eeAutomaticPairingRecord } from '@lody/cloud-api';
 import {
   decodePairingRequest,
+  decodeRecord,
   derivePairingKeys,
+  hashRecordBytes,
   encodePairingApproval,
   encodePairingSecret,
   formatPairingString,
@@ -284,6 +286,7 @@ describe('portable account pairing workflow', () => {
                   credentialHash: new Uint8Array(32).fill(0x60),
                 }),
               acceptHistory: () => Effect.void,
+              admissionSigner: () => Effect.succeed(new Uint8Array(32).fill(0x70)),
             }))
           ),
       });
@@ -563,6 +566,7 @@ describe('portable account pairing workflow', () => {
                   credentialHash: fill(0x60),
                 }),
               acceptHistory: () => Effect.sync(() => void installed.push('history:w1')),
+              admissionSigner: () => Effect.succeed(fill(0x70)),
             },
           ]),
       });
@@ -1134,6 +1138,7 @@ describe('approval coverage across workspaces', () => {
                 installed.push(workspaceId);
                 return Effect.void;
               }),
+            admissionSigner: () => Effect.succeed(fill(0x70)),
           }))
         ),
     });
@@ -1661,6 +1666,98 @@ describe('account pairing approval v2 (formats-v1 §17.2)', () => {
     const keys = Result.getOrThrow(derivePairingKeys(bytes(pairingV2.secret)));
     expect(hex(Result.getOrThrow(pairingApprovalTag(keys, approval)))).toBe(
       pairingV2.approval.approvalTag
+    );
+  });
+
+  it('installs the vector approval but refuses one naming the approver of the second row', async () => {
+    const bytes = (value: string) => Uint8Array.from(Buffer.from(value, 'hex'));
+    const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
+    const vectorRequest = Result.getOrThrow(
+      decodePairingRequest(bytes(pairingV2.request.requestBytes))
+    );
+    const published: { approvalHex: string; approvalTagHex: string }[] = [];
+    const installed: string[] = [];
+    const requester = makeAccountPairing({
+      store: memoryStore(),
+      now: () => pairingV2.request.expiresAt - 60_000,
+      random: () => bytes(pairingV2.secret),
+      account: pairingV2.request.account,
+      deviceName: pairingV2.request.deviceName,
+      relay: {
+        submit: (args: { lookupId: string; expiresAt: number; deviceName: string }) =>
+          Effect.succeed({
+            requestId: args.lookupId,
+            status: 'pending' as const,
+            deviceName: args.deviceName,
+            approximateLocation: null,
+            requestedAt: 0,
+            expiresAt: args.expiresAt,
+          }),
+        read: () => Effect.succeed(null),
+        claim: () =>
+          Effect.sync(() => ({
+            status: 'pending' as const,
+            approvals: published.map((approval) => ({ ...approval, invitations: [] })),
+          })),
+        publish: () => Effect.void,
+        decline: () => Effect.void,
+      } as never,
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: () =>
+        Effect.succeed(
+          pairingV2.workspaces.map((workspace) => {
+            const row = vectorRequest.rows.find((item) => hex(item.genesis) === workspace.genesis)!;
+            const history = [
+              workspace.genesisRecordHex,
+              workspace.tag9RecordHex,
+              workspace.admissionRecordHex,
+            ].map(bytes);
+            return {
+              workspaceId: workspace.name,
+              name: workspace.name,
+              genesis: bytes(workspace.genesis),
+              identity: () =>
+                Effect.succeed({
+                  possessionEvidence: row.possessionEvidence,
+                  credentialHash: row.credentialHash,
+                }),
+              admissionSigner: (hash: Uint8Array) =>
+                Effect.suspend(() => {
+                  const record = history.find(
+                    (item) => hex(hashRecordBytes(item).toBytes()) === hex(hash)
+                  );
+                  const decoded = record ? decodeRecord(record) : undefined;
+                  return decoded &&
+                    Result.isSuccess(decoded) &&
+                    decoded.success.body.type === 'ordinary'
+                    ? Effect.succeed(decoded.success.body.signer.toBytes())
+                    : Effect.fail(new Error('synthetic missing admission'));
+                }),
+              acceptHistory: (hash: Uint8Array) =>
+                Effect.sync(() => {
+                  expect(hex(hash)).toBe(workspace.admissionRecordHash);
+                  installed.push(workspace.name);
+                }),
+            };
+          })
+        ),
+    });
+    await Effect.runPromise(
+      requester.requestAccountPairing({ expiresAt: pairingV2.request.expiresAt })
+    );
+    const wrong = pairingV2.invalidCases.find(
+      (item) => item.name === 'approval-wrong-approver-second-row'
+    )!;
+    published.push({ approvalHex: wrong.approvalBytes!, approvalTagHex: wrong.approvalTag! });
+    await Effect.runPromise(requester.accountPairingRequest());
+    expect(installed).toEqual([]);
+    published.push({
+      approvalHex: pairingV2.approval.approvalBytes,
+      approvalTagHex: pairingV2.approval.approvalTag,
+    });
+    await Effect.runPromise(requester.accountPairingRequest());
+    expect(installed.sort()).toEqual(
+      pairingV2.workspaces.map((workspace) => workspace.name).sort()
     );
   });
 });

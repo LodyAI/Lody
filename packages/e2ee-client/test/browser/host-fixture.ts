@@ -1456,6 +1456,34 @@ export async function invoke(action: string) {
               access: access.workspaceId === offer.workspaceId && access.credential.length === 64,
             };
           }
+          case 'accountApproveRace': {
+            const fresh = yield* importBrowserDevice({
+              signingPrivate: new Uint8Array(32).fill(16),
+              encryptionPrivate: new Uint8Array(32).fill(17),
+            }).pipe(Scope.provide(scope));
+            const freshLedger = yield* ledgerSignerOf(fresh, 0x62);
+            const evidence = () =>
+              Effect.map(
+                prepareDeviceAdmission({
+                  genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
+                  membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
+                  kind: 'personal',
+                  signer: freshLedger,
+                }),
+                (proof) => ({ possessionEvidence: proof.evidence })
+              );
+            const loser = yield* session!.accountApproval.sign(yield* evidence());
+            const winner = yield* session!.accountApproval.sign(yield* evidence());
+            records.push(winner.record);
+            retain();
+            return {
+              distinct:
+                toHex(hashRecordBytes(loser.record).toBytes()) !==
+                toHex(hashRecordBytes(winner.record).toBytes()),
+              loser: yield* session!.accountApproval.settle(loser.record),
+              winner: yield* session!.accountApproval.settle(winner.record),
+            };
+          }
           // The owner revokes the device this host currently opened.
           case 'revokeOpened': {
             const command = Result.getOrThrow(

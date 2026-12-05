@@ -20,6 +20,22 @@ import { makePersonalCloudAccountPairingRelay, personalEntryPins } from '@lody/c
 import { mobilePersonalHost } from '../../src/e2ee/mobile-host';
 import { NativeFixture, raw } from './native-fixture';
 
+/** The signer of the ordinary record with `hash` among the service's ledger records. */
+const signerIn = (records: () => readonly string[]) => (hash: Uint8Array) =>
+  Effect.suspend(() => {
+    const record = records()
+      .map(raw)
+      .find((bytes) =>
+        hashRecordBytes(bytes)
+          .toBytes()
+          .every((byte, i) => byte === hash[i])
+      );
+    const decoded = record ? decodeRecord(record) : undefined;
+    return decoded && Result.isSuccess(decoded) && decoded.success.body.type === 'ordinary'
+      ? Effect.succeed(decoded.success.body.signer.toBytes())
+      : Effect.fail(new Error('synthetic missing admission'));
+  });
+
 const session = createStore<PlatformSessionState>({
   status: 'authenticated',
   user: { id: 'acca', name: 'A', email: 'a@example.test' },
@@ -670,6 +686,7 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
             }),
           accept: () => Effect.void,
           acceptHistory: () => Effect.void,
+          admissionSigner: signerIn(() => app.state.records),
         },
       ]),
   });
@@ -795,6 +812,10 @@ async function desktopRequest(
           }),
         accept: () => Effect.void,
         acceptHistory: () => Effect.void,
+        admissionSigner: signerIn(() => [
+          ...app.state.records,
+          ...[...app.state.workspaces.values()].flatMap((item) => item.records),
+        ]),
       };
     })
   );
