@@ -419,122 +419,210 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
     assert.equal(versionResult.status, 0, versionResult.stderr)
     assert.equal(versionResult.stdout.trim(), sorbetPkg.version)
 
+    const expectedSrtWinExe = path.join(
+      await realpath(stagedSorbetDir),
+      'node_modules',
+      '@anthropic-ai',
+      'sandbox-runtime',
+      'vendor',
+      'srt-win',
+      process.arch,
+      'srt-win.exe'
+    )
+    const moduleProbeScript = `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      import { createRequire } from 'node:module';
+      const req = createRequire(${JSON.stringify(path.join(stagedSorbetDir, 'dist', 'index.js'))});
+      const photon = req('@silvia-odwyer/photon-node');
+      assert.ok(photon.PhotonImage);
+      const srt = await import(req.resolve('@anthropic-ai/sandbox-runtime'));
+      assert.ok(srt.SandboxManager);
+      assert.equal(srt.VENDORED_SRT_WIN_EXE, ${JSON.stringify(expectedSrtWinExe)});
+      const deps = await srt.SandboxManager.checkDependenciesAsync();
+      if (process.platform === 'linux') {
+        assert.equal(
+          deps.warnings.some((warning) => warning.includes('seccomp not available')),
+          false,
+          deps.warnings.join('; ')
+        );
+      }
+      assert.equal(fs.existsSync(req.resolve('quickjs-wasi/quickjs.wasm')), true);
+      const eff = await import(req.resolve('effect'));
+      assert.ok(eff.Effect);
+      for (const subpath of ['effect/Effect', 'effect/http', 'effect/JsonSchema', 'effect/Schema', 'effect/Stream']) {
+        const mod = await import(req.resolve(subpath));
+        assert.ok(Object.keys(mod).length > 0, subpath);
+      }
+      const sorbetIndex = await import(${JSON.stringify(pathToFileURL(path.join(stagedSorbetDir, 'dist', 'index.js')).href)});
+      assert.equal(typeof sorbetIndex.createSorbetAcpAgent, 'function');
+      const ext = await import(${JSON.stringify(pathToFileURL(path.join(stagedSorbetDir, 'dist', 'extensions.js')).href)});
+      assert.equal(ext.SORBET_CUSTOM_PROVIDERS_VERSION, 1);
+      console.log(JSON.stringify({ sandboxAvailable: deps.errors.length === 0, sandboxErrors: deps.errors }));
+    `
+    const moduleProbe = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', moduleProbeScript],
+      {
+        cwd: root,
+        env: { PATH: process.env.PATH, NODE_PATH: '' },
+        encoding: 'utf8',
+        timeout: 20000
+      }
+    )
+    assert.equal(moduleProbe.status, 0, moduleProbe.stderr)
+    const moduleProbeLines = moduleProbe.stdout
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0)
+    const { sandboxAvailable } = JSON.parse(moduleProbeLines[moduleProbeLines.length - 1])
+    if (process.platform === 'darwin') {
+      assert.equal(sandboxAvailable, true)
+    }
+
     const workDir = path.join(root, 'workspace')
     await mkdir(workDir, { recursive: true })
-    const runAcpSession = (args, sessionDataDir) =>
-      new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [entry, ...args], {
+    if (sandboxAvailable) {
+      const runAcpSession = (args, sessionDataDir) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [entry, ...args], {
+            cwd: workDir,
+            env: {
+              PATH: process.env.PATH,
+              HOME: root,
+              OPENAI_API_KEY: 'sk-test-offline-key',
+              SORBET_DATA_DIR: sessionDataDir,
+              SORBET_OBSERVABILITY_RECORDING: 'false',
+              SORBET_OBSERVABILITY_CONFIG: '',
+              NODE_PATH: ''
+            },
+            stdio: ['pipe', 'pipe', 'pipe']
+          })
+          let buffer = ''
+          let stderr = ''
+          let settled = false
+          const responses = new Map()
+          const send = (message) => child.stdin.write(`${JSON.stringify(message)}\n`)
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL')
+            if (!settled) {
+              settled = true
+              reject(new Error(`Timed out waiting for ACP session: ${stderr}`))
+            }
+          }, 25000)
+          child.stdout.on('data', (chunk) => {
+            buffer += chunk.toString()
+            let newlineIndex
+            while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+              const line = buffer.slice(0, newlineIndex).trim()
+              buffer = buffer.slice(newlineIndex + 1)
+              if (!line) continue
+              const msg = JSON.parse(line)
+              if (msg.id === undefined) continue
+              responses.set(msg.id, msg)
+              if (msg.id === 1) {
+                send({
+                  jsonrpc: '2.0',
+                  id: 2,
+                  method: 'session/new',
+                  params: { cwd: workDir, mcpServers: [] }
+                })
+              } else if (msg.id === 2) {
+                child.stdin.end()
+              }
+            }
+          })
+          child.stderr.on('data', (chunk) => {
+            stderr += chunk.toString()
+          })
+          child.on('error', (error) => {
+            clearTimeout(timer)
+            if (!settled) {
+              settled = true
+              reject(error)
+            }
+          })
+          child.on('close', (code) => {
+            clearTimeout(timer)
+            if (settled) return
+            settled = true
+            if (code !== 0) {
+              reject(new Error(`Sorbet ACP exited with ${code}: ${stderr}\n${buffer}`))
+              return
+            }
+            resolve({ init: responses.get(1), session: responses.get(2) })
+          })
+          send({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: 1, clientCapabilities: {} }
+          })
+        })
+
+      const standalone = await runAcpSession(['--standalone', '--no-session-title'], dataDir)
+      assert.equal(standalone.init?.id, 1)
+      assert.equal(standalone.init?.result?.agentInfo?.name, 'sorbet-acp')
+      assert.equal(standalone.init?.result?.agentInfo?.version, sorbetPkg.version)
+      assert.equal(
+        standalone.init?.result?.agentCapabilities?._meta?.['sorbet.dev']?.plugins?.version,
+        2
+      )
+      assert.ok(
+        typeof standalone.session?.result?.sessionId === 'string' &&
+          standalone.session.result.sessionId.length > 0
+      )
+      assert.equal(
+        standalone.session?.result?.configOptions
+          ?.map((option) => option.id)
+          .includes('behavior:prompt_suggestion'),
+        true
+      )
+
+      const svcDataDir = path.join(root, 'data-service')
+      try {
+        const service = await runAcpSession(['--no-session-title'], svcDataDir)
+        assert.equal(service.init?.result?.agentInfo?.name, 'sorbet-acp')
+        assert.ok(
+          typeof service.session?.result?.sessionId === 'string' &&
+            service.session.result.sessionId.length > 0
+        )
+      } finally {
+        const regPath = path.join(svcDataDir, 'acp-service.json')
+        if (fs.existsSync(regPath)) {
+          try {
+            const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'))
+            if (typeof reg.pid === 'number') {
+              process.kill(reg.pid, 'SIGTERM')
+            }
+          } catch {}
+        }
+      }
+    } else {
+      const sandboxFailProbe = spawnSync(
+        process.execPath,
+        [entry, '--standalone', '--no-session-title'],
+        {
           cwd: workDir,
           env: {
             PATH: process.env.PATH,
             HOME: root,
-            OPENAI_API_KEY: 'sk-test-offline-key',
-            SORBET_DATA_DIR: sessionDataDir,
+            SORBET_DATA_DIR: dataDir,
             SORBET_OBSERVABILITY_RECORDING: 'false',
             SORBET_OBSERVABILITY_CONFIG: '',
             NODE_PATH: ''
           },
-          stdio: ['pipe', 'pipe', 'pipe']
-        })
-        let buffer = ''
-        let stderr = ''
-        let settled = false
-        const responses = new Map()
-        const send = (message) => child.stdin.write(`${JSON.stringify(message)}\n`)
-        const timer = setTimeout(() => {
-          child.kill('SIGKILL')
-          if (!settled) {
-            settled = true
-            reject(new Error(`Timed out waiting for ACP session: ${stderr}`))
-          }
-        }, 25000)
-        child.stdout.on('data', (chunk) => {
-          buffer += chunk.toString()
-          let newlineIndex
-          while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
-            const line = buffer.slice(0, newlineIndex).trim()
-            buffer = buffer.slice(newlineIndex + 1)
-            if (!line) continue
-            const msg = JSON.parse(line)
-            if (msg.id === undefined) continue
-            responses.set(msg.id, msg)
-            if (msg.id === 1) {
-              send({
-                jsonrpc: '2.0',
-                id: 2,
-                method: 'session/new',
-                params: { cwd: workDir, mcpServers: [] }
-              })
-            } else if (msg.id === 2) {
-              child.stdin.end()
-            }
-          }
-        })
-        child.stderr.on('data', (chunk) => {
-          stderr += chunk.toString()
-        })
-        child.on('error', (error) => {
-          clearTimeout(timer)
-          if (!settled) {
-            settled = true
-            reject(error)
-          }
-        })
-        child.on('close', (code) => {
-          clearTimeout(timer)
-          if (settled) return
-          settled = true
-          if (code !== 0) {
-            reject(new Error(`Sorbet ACP exited with ${code}: ${stderr}\n${buffer}`))
-            return
-          }
-          resolve({ init: responses.get(1), session: responses.get(2) })
-        })
-        send({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: { protocolVersion: 1, clientCapabilities: {} }
-        })
-      })
-
-    const standalone = await runAcpSession(['--standalone', '--no-session-title'], dataDir)
-    assert.equal(standalone.init?.id, 1)
-    assert.equal(standalone.init?.result?.agentInfo?.name, 'sorbet-acp')
-    assert.equal(standalone.init?.result?.agentInfo?.version, sorbetPkg.version)
-    assert.equal(
-      standalone.init?.result?.agentCapabilities?._meta?.['sorbet.dev']?.plugins?.version,
-      2
-    )
-    assert.ok(
-      typeof standalone.session?.result?.sessionId === 'string' &&
-        standalone.session.result.sessionId.length > 0
-    )
-    assert.equal(
-      standalone.session?.result?.configOptions
-        ?.map((option) => option.id)
-        .includes('behavior:prompt_suggestion'),
-      true
-    )
-
-    const svcDataDir = path.join(root, 'data-service')
-    try {
-      const service = await runAcpSession(['--no-session-title'], svcDataDir)
-      assert.equal(service.init?.result?.agentInfo?.name, 'sorbet-acp')
-      assert.ok(
-        typeof service.session?.result?.sessionId === 'string' &&
-          service.session.result.sessionId.length > 0
+          input: '',
+          encoding: 'utf8',
+          timeout: 20000
+        }
       )
-    } finally {
-      const regPath = path.join(svcDataDir, 'acp-service.json')
-      if (fs.existsSync(regPath)) {
-        try {
-          const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'))
-          if (typeof reg.pid === 'number') {
-            process.kill(reg.pid, 'SIGTERM')
-          }
-        } catch {}
-      }
+      assert.notEqual(sandboxFailProbe.status, 0)
+      assert.equal(
+        sandboxFailProbe.stderr.includes('Required OS sandbox is unavailable'),
+        true,
+        sandboxFailProbe.stderr
+      )
     }
 
     for (const workerFile of ['isolate-worker.mjs', 'filesystem-worker.js', 'managed-worker.js']) {
@@ -613,48 +701,6 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
     } finally {
       await codemodeThread.terminate()
     }
-
-    const expectedSrtWinExe = path.join(
-      await realpath(stagedSorbetDir),
-      'node_modules',
-      '@anthropic-ai',
-      'sandbox-runtime',
-      'vendor',
-      'srt-win',
-      process.arch,
-      'srt-win.exe'
-    )
-    const moduleProbeScript = `
-      import assert from 'node:assert/strict';
-      import fs from 'node:fs';
-      import { createRequire } from 'node:module';
-      const req = createRequire(${JSON.stringify(path.join(stagedSorbetDir, 'dist', 'index.js'))});
-      const photon = req('@silvia-odwyer/photon-node');
-      assert.ok(photon.PhotonImage);
-      const srt = await import(req.resolve('@anthropic-ai/sandbox-runtime'));
-      assert.ok(srt.SandboxManager);
-      assert.equal(srt.VENDORED_SRT_WIN_EXE, ${JSON.stringify(expectedSrtWinExe)});
-      assert.equal(fs.existsSync(req.resolve('quickjs-wasi/quickjs.wasm')), true);
-      const eff = await import(req.resolve('effect'));
-      assert.ok(eff.Effect);
-      for (const subpath of ['effect/Effect', 'effect/http', 'effect/JsonSchema', 'effect/Schema', 'effect/Stream']) {
-        const mod = await import(req.resolve(subpath));
-        assert.ok(Object.keys(mod).length > 0, subpath);
-      }
-      const ext = await import(${JSON.stringify(pathToFileURL(path.join(stagedSorbetDir, 'dist', 'extensions.js')).href)});
-      assert.equal(ext.SORBET_CUSTOM_PROVIDERS_VERSION, 1);
-    `
-    const moduleProbe = spawnSync(
-      process.execPath,
-      ['--input-type=module', '-e', moduleProbeScript],
-      {
-        cwd: root,
-        env: { PATH: process.env.PATH, NODE_PATH: '' },
-        encoding: 'utf8',
-        timeout: 20000
-      }
-    )
-    assert.equal(moduleProbe.status, 0, moduleProbe.stderr)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
