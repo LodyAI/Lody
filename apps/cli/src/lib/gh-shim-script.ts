@@ -645,6 +645,8 @@ const requestBroker = async (endpoint, body, timeoutMs) => {
   });
 };
 
+// The empty data directory also keeps gh from loading local extensions
+// under a managed token.
 const isolatedGhEnv = (env, token) => {
   const isolated = { ...env };
   for (const key of Object.keys(isolated)) if (GITHUB_CREDENTIAL_ENV_KEYS.includes(key.toUpperCase())) delete isolated[key];
@@ -661,21 +663,43 @@ const isolatedGhEnv = (env, token) => {
   return isolated;
 };
 
+// A mise shim reads the same XDG directories, so under isolatedGhEnv it
+// auto-installs gh into the temporary directory and prunes the user's real
+// shim directory. Isolated attempts run the binary mise resolves for the
+// user's own environment and cwd instead.
+const MISE_EXECUTABLE_NAMES = ['mise', 'mise.exe'];
+const isMiseExecutable = (filePath) =>
+  MISE_EXECUTABLE_NAMES.includes(path.basename(toComparablePath(filePath)).toLowerCase());
+const resolveIsolatedGhCommand = async (ghCommand, env) => {
+  if (!isMiseExecutable(ghCommand)) return ghCommand;
+  const result = await runGhCommand(fs.realpathSync.native(ghCommand), ['which', 'gh'], {
+    env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000,
+  });
+  const resolved = result.status === 0 ? result.stdout.trim() : '';
+  if (path.isAbsolute(resolved) && isExecutableFile(resolved) && !isMiseExecutable(resolved)) return resolved;
+  throw credentialError('gh_shim_unresolved');
+};
+
 async function* ghEnvironments(ghCommand, args) {
   const env = { ...process.env };
   clearManagedTokenEnv(env);
+  let isolatedCommand;
+  const isolatedGhCommand = () => isolatedCommand ??= resolveIsolatedGhCommand(ghCommand, { ...env });
   const normalizedArgs = normalizeRepoArgs(args);
   const helpArgs = readCredentialFreeArgs(normalizedArgs);
-  if (helpArgs) { yield { env: isolatedGhEnv(env), args: helpArgs, source: 'help' }; return; }
+  if (helpArgs) {
+    yield { env: isolatedGhEnv(env), command: await isolatedGhCommand(), args: helpArgs, source: 'help' };
+    return;
+  }
   const policy = readCredentialPolicy();
   if (args[0] === 'auth') {
     if (!policy.allowLocalAuth) throw credentialError('machine_identity_not_allowed');
-    yield { env, source: 'local' }; return;
+    yield { env, command: ghCommand, source: 'local' }; return;
   }
   const target = await readGitHubTarget(normalizedArgs);
   if (target.host !== 'github.com' || !target.repo) {
     diagnostic('personal', 'target', credentialError('repository_required'));
-    if (policy.allowLocalAuth) { yield { env, source: 'local' }; return; }
+    if (policy.allowLocalAuth) { yield { env, command: ghCommand, source: 'local' }; return; }
     throw credentialError('repository_required');
   }
   const local = async () => {
@@ -689,10 +713,12 @@ async function* ghEnvironments(ghCommand, args) {
     return result.stdout.trim() ? { token: result.stdout.trim() } : null;
   };
   for await (const candidate of githubCredentials(target.repo, policy, local)) {
-    const attemptEnv = candidate.source === 'local' ? { ...env } : isolatedGhEnv(env, candidate.token);
+    const native = candidate.source === 'local';
+    const command = native ? ghCommand : await isolatedGhCommand();
+    const attemptEnv = native ? { ...env } : isolatedGhEnv(env, candidate.token);
     injectGhToken(attemptEnv, candidate.token);
     attemptEnv.GH_HOST = 'github.com';
-    yield { env: attemptEnv, source: candidate.source, target };
+    yield { env: attemptEnv, command, source: candidate.source, target };
   }
 }
 // Tell the daemon which PR this Session created, from whatever directory or
@@ -725,14 +751,14 @@ const main = async () => {
     if ((attempt.source === 'personal' || attempt.source === 'app') && parsedCreate?.command === 'create') {
       // REST records the App actor; native gh's GraphQL creation loses it.
       // Treat creation plus metadata as one compound write, with no replay.
-      const created = await createPrViaRest(ghCommand, attempt.target, parsedCreate, attempt.env);
+      const created = await createPrViaRest(attempt.command, attempt.target, parsedCreate, attempt.env);
       if (created !== null) { process.exitCode = created; return; }
       console.error('[Lody GitHub] Using native gh for this PR creation mode; GitHub may omit App attribution. To preserve it, push the branch first and supply --title, --body/--body-file, --base and --head without fill, web, editor, template, recovery or attachment options.');
     }
     // Preserve native streaming. Once output or a possible write is observed,
     // never replay a command (gh may issue multiple API calls internally).
     const result = await new Promise(resolve => {
-      const child = spawnGh(ghCommand, attempt.args || args, { stdio: ['inherit', 'pipe', 'pipe'], env: attempt.env });
+      const child = spawnGh(attempt.command, attempt.args || args, { stdio: ['inherit', 'pipe', 'pipe'], env: attempt.env });
       let output = false;
       let stderr = '';
       let stdout = '';
