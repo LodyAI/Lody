@@ -159,8 +159,8 @@ the capability probe sets them on its session, so the advertised `currentValue` 
 the default; `readAgentStartDefaults` lets them win over the device's last-used run
 configuration when a conversation starts; and the daemon fills whatever a turn leaves
 unset from them, which covers CLI and MCP sessions. A write re-probes each written
-machine. Controls Sorbet has no setting for (subagent model, fallback, file access,
-network, guarded actions) stay visible and disabled. The Plugins page toggles the
+machine. Device-level settings such as the subagent model are editable only when
+supported by the selected machine. The Plugins page toggles the
 workspace MCP servers' `enabledByDefault`, which is workspace-wide, and lists Sorbet's
 built-in plugins, which Sorbet configures per conversation.
 

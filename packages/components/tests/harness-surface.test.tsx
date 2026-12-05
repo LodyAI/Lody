@@ -385,7 +385,7 @@ describe('harness models page', () => {
     expect(new Set(reprobed)).toEqual(new Set(['machine-a', 'machine-b']));
   });
 
-  it('keeps Lody Agent settings it cannot apply visible but disabled', async () => {
+  it('disables the subagent model picker on machines without host settings', async () => {
     withCapabilities({
       status: 'ready',
       capability: sorbetEntry({}),
@@ -394,14 +394,9 @@ describe('harness models page', () => {
       effortOption: undefined,
     });
     await render();
-    expect(container.textContent).toContain('Subagent model');
-    expect(container.textContent).toContain('Fallback');
+    const picker = container.querySelector<HTMLButtonElement>('[aria-label="Subagent model"]');
+    expect(picker?.disabled).toBe(true);
     expect(container.textContent).toContain('Not supported by Lody Agent yet');
-    await act(async () => {
-      (container.querySelector('[aria-label="Fallback"]') as HTMLElement).click();
-    });
-    expect(defaultsOn('machine-a')).toBeUndefined();
-    expect(defaultsOn('machine-b')).toBeUndefined();
   });
 
   it('disables the effort ladder when the agent advertises none', async () => {

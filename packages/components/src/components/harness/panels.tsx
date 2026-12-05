@@ -980,15 +980,6 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
             />
           </Row>
         </div>
-        <div {...stylex.props(parts.listRuled)}>
-          <Row
-            title="Fallback"
-            hint="On rate limits or outages, retry on the next connected provider."
-            badge={<Unsupported />}
-          >
-            <Switch label="Fallback" checked={false} disabled onChange={() => {}} />
-          </Row>
-        </div>
       </div>
     </div>
   );
