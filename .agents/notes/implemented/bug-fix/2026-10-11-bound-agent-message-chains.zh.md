@@ -44,6 +44,17 @@ MCP 接受检查与可执行 Operation 模型使用同一个共享常量；创�
   的当前/成员规则矛盾；新增提示类型，旧客户端无法解析。复用带 `source` 的
   `agent_warning` 可在所有客户端渲染。
 
+## 回执投递不再消耗跳数（2026-12-05）
+
+此前自动 Inbox 续跑会在 `batchDepth` 上额外加一，导致普通的双 Agent 往返协作
+（`A -> B`，Lody 投递回执唤醒 `A`，`A` 继续发给 `B`）持续累积跳数直至撞上限。
+
+- `apps/cli/src/orchestration/inbox/model.ts` 中的 `batchDepth` 对 `automatic`
+  续跑改为保留 `Math.max(input.config.chainDepth ?? 0, ...depths)`，不再加一；
+  `describeLodyChainBudget` 文案也同步不再把回执算作一跳。
+- 链路式调用（`A -> B -> C -> ...` 或 `A -> B -> C -> A`）仍按每次 `create`/`chat`
+  （以及自动化续跑）加一计数，达到 `LODY_MAX_CHAIN_DEPTH` 的 Turn 仍被禁止继续委派。
+
 ## 验证与限制
 
 既有模型边界测试已更新，验证深度 15 可以接受，深度 16、17 和 32 被拒绝且状态不变。

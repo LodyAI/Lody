@@ -698,7 +698,11 @@ describe('LodyOperationCoordinator', () => {
       const [message] = harness.continueSession.mock.calls[0] ?? [];
       const { acpSessionConfig } = message as { acpSessionConfig: Record<string, unknown> };
       expect(acpSessionConfig).not.toHaveProperty('_lodyAutomation');
-      expect(acpSessionConfig).toMatchObject({ cliType: 'builtin', agentType: 'codex' });
+      expect(acpSessionConfig).toMatchObject({
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: 0,
+      });
       expect(queuedResults(store, harness.coordinatorOptions.workspaceId)).toEqual([]);
     } finally {
       store.close();
@@ -711,7 +715,7 @@ describe('LodyOperationCoordinator', () => {
       continuationInputConfig: {
         cliType: 'builtin',
         agentType: 'codex',
-        chainDepth: LODY_MAX_CHAIN_DEPTH,
+        chainDepth: LODY_MAX_CHAIN_DEPTH + 1,
       },
     });
     const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);

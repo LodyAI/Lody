@@ -52,6 +52,20 @@ could delegate, but the target's result could never come back automatically.
   Spec's current/member rule; and a new notice type, which older clients could not parse.
   Reusing `agent_warning` with a `source` renders everywhere.
 
+## Receipt delivery no longer consumes a hop (2026-12-05)
+
+Incrementing `batchDepth` by one on automatic Inbox continuations turned ordinary
+two-agent exchanges (`A -> B`, receipt back to `A`, follow-up `A -> B`) into a growing
+hop chain until `A` hit the cap.
+
+- `batchDepth` in `apps/cli/src/orchestration/inbox/model.ts` now preserves
+  `Math.max(input.config.chainDepth ?? 0, ...depths)` for `automatic` continuations
+  without adding a hop, and `describeLodyChainBudget` no longer states that returned
+  results consume a hop.
+- Chained dispatches (`A -> B -> C -> ...` or `A -> B -> C -> A`) still advance by one
+  per `create`/`chat` (and automation continuation), and turns at `LODY_MAX_CHAIN_DEPTH`
+  remain blocked from delegating further.
+
 ## Verification and limits
 
 The existing model boundary test now accepts depth 15 and rejects depths 16, 17 and

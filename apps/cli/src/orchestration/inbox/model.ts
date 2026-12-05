@@ -62,7 +62,7 @@ export const inboxScopeKey = (scope: InboxScope): string =>
 
 export const batchDepth = (input: InboxInput, depths: readonly number[]): number =>
   input.kind === 'automatic'
-    ? Math.max(input.config.chainDepth ?? 0, ...depths) + 1
+    ? Math.max(input.config.chainDepth ?? 0, ...depths)
     : (input.config.chainDepth ?? 0);
 
 export const completionItems = (
