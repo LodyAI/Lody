@@ -117,11 +117,12 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
      Ship the new paged, resumable history readers across mobile, desktop, and
      recovery **first** (Phase 5 lifting both the 64-record page cap and the
      16,384 total-length check). While legacy clients remain in use:
-     - **Continuation-page mode preservation:** The opaque `nextCursor` returned
-       from page 1 MUST carry and inherit page 1's paging mode (new vs legacy),
-       so continuation requests sending `cursor` are never misclassified as
-       legacy requests; in addition, new readers MUST send `limit` on **every**
-       continuation page and resume request.
+     - **Continuation-page mode and head preservation:** The opaque `nextCursor`
+       returned from page 1 binds both the pinned ledger head for the paging
+       round and page 1's paging mode (new vs legacy). Within the same paging
+       round, sending `cursor` alone is sufficient — continuation requests do
+       not need to send `limit` or `checkpoint` again, and are never
+       misclassified as legacy requests.
      - Only requests that neither explicitly opt into new paging (`fromIndex` /
        `limit`) nor carry a new-mode `cursor` receive legacy 64-record pages.
      - **Legacy capacity check uses the caller's readable history length** (not
@@ -161,8 +162,9 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
      - Browser CORS MUST allow `GET` and these auth headers, and MUST expose
        `Content-Encoding` and `Content-Length` via `Access-Control-Expose-Headers`.
    - **Responses:**
-     - `200`: `Content-Type: application/octet-stream`, raw uncompressed bytes
-       with an exact `Content-Length` header and no compression (`Content-Encoding`
+     - `200`: `Content-Type: application/octet-stream`,
+       `Cache-Control: no-store, no-transform`, raw uncompressed bytes with an
+       exact `Content-Length` header and no compression (`Content-Encoding`
        omitted or `identity`, exposed via `Access-Control-Expose-Headers` alongside
        `Content-Length`).
      - `404`: snapshot manifest or chunk is not stored.
@@ -172,36 +174,46 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
        `{ "code": "e2ee_device_revoked" }`).
 
 3. **Client streaming read and verification sequence (aligned with `formats-v1` §7.2):**
-   - **Pre-body header checks:** Before reading any `200` response body, the
-     client MUST reject the response if `Content-Encoding` is present and not
-     `identity`, or if `Content-Length` is missing, malformed, or exceeds the
-     applicable limit.
+   - **Pre-body header checks:** Before reading any `200` manifest or chunk
+     response body, the client MUST reject the response if `Content-Encoding` is
+     present and not `identity`, or if `Content-Length` is missing, malformed,
+     or exceeds the route's applicable limit below.
    - **Bounded error-body parsing:** For any non-`200` response other than `404`,
      the client stream-reads **at most `1 KiB` (`1,024 B`)** and parses JSON
      `{ "code": string }`; if the body exceeds `1 KiB`, is malformed, or `code`
      does not match `^[a-z0-9_-]{1,64}$`, the client cancels reading and treats
      the response as a refusal; a valid `code` is surfaced verbatim.
-   - **Separate manifest cap & cumulative chunk budget `min(B, totalBytes)`:**
-     - The **manifest** has its own separate raw-byte cap of
+   - **Manifest bounds & abort rule:**
+     - The **manifest** checks only the manifest raw-byte cap of
        `64 + ceil(B / 2,097,152) * 32` bytes (**`<= 576 B`** under the `32 MiB`
-       email budget), enforced both via `Content-Length` before reading and while
-       streaming; manifest bytes are not charged against the chunk budget `B`.
+       email budget) and its declared `Content-Length`; manifest bytes are not
+       charged against the chunk budget `B`.
+     - Reject before reading if `Content-Length` exceeds the manifest cap; while
+       streaming, **abort immediately** as soon as received bytes exceed either
+       `Content-Length` or the manifest cap, and refuse any short body whose
+       final length is less than `Content-Length`.
+     - After streaming, decode `SnapshotManifestV7`, check `snapshotVersion`
+       (`> 7 -> upgrade-required` halt), and require
+       `SnapshotManifestV7[1] == expectedStateDigest` and `0 < totalBytes <= B`.
+   - **Chunk bounds, pre-request budget check & abort rule:**
      - Budget `B` applies to **all chunk download attempts combined**: cumulative
        received chunk bytes MUST NOT exceed **`min(B, totalBytes)`**. Every
-       received byte is charged immediately and **never refunded** on chunk
-       rejection or retry.
-     - While streaming any `200` manifest or chunk body, the client **aborts
-       immediately** as soon as received bytes exceed the declared
-       `Content-Length`, the manifest cap, or the remaining `min(B, totalBytes)`
-       chunk budget, and refuses any truncated/short body whose final length is
-       less than `Content-Length`.
-   - Fetch the manifest route, enforce the pre-body and streaming checks above,
-     check `snapshotVersion` (`> 7 -> upgrade-required` halt), and require
-     `SnapshotManifestV7[1] == expectedStateDigest` and `0 < totalBytes <= B`.
-   - Fetch the chunk route for `chunkIndex = 0 .. totalChunks - 1` (resumably),
-     enforcing the pre-body and streaming checks (against `min(B, totalBytes)`
-     and the expected chunk byte length `<= 2,097,152 B`), exact byte length, and
-     `chunkDigest[chunkIndex]` per `formats-v1` §7.2 before retaining each chunk.
+       received chunk byte is charged immediately and **never refunded** on
+       failure or retry.
+     - For each `chunkIndex = 0 .. totalChunks - 1` (resumably), **before
+       sending the HTTP request**, compare the remaining cumulative chunk budget
+       against the next chunk's expected byte length (`2,097,152` for
+       `chunkIndex < totalChunks - 1`; `totalBytes - (totalChunks - 1) * 2,097,152`
+       for the last chunk); if the remaining budget is smaller than the expected
+       chunk length, **do not send the request** and fail closed.
+     - On `200`, check only `Content-Length` against the expected chunk length
+       and the remaining cumulative budget before reading (reject if missing,
+       malformed, not matching the expected chunk length, or exceeding remaining
+       budget). While streaming, **abort immediately** as soon as received bytes
+       exceed `Content-Length`, the expected chunk length, or the remaining
+       cumulative budget, and refuse any short body (`< Content-Length`). Verify
+       exact byte length and `chunkDigest[chunkIndex]` per `formats-v1` §7.2
+       before retaining each chunk.
    - Reassemble `snapshotBytes`, decode `SnapshotV7`, verify all §7.1 invariants
      and recomputed `stateDigest == expectedStateDigest`, and only then atomically
      persist the snapshot and join anchor.

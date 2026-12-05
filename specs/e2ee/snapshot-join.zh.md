@@ -46,7 +46,7 @@ Translation: current
    - 服务端返回从 `startIndex === fromIndex` 开始的连续原始记录，透明跨越冷归档段与热段，单页不超过 `8 MiB`（`8,388,608 B`）。
    - **新分页模式下已撤销设备的默认截止：** 在新分页模式下，已撤销设备凭据默认按其首条失效记录截止，并以终态 `nextCursor = null` 结束分页；契约中**没有**额外开关字段（无 `allowTruncated`）。
    - **旧客户端（`#3802`）兼容与上线顺序：** **先发布**支持新分页与续跑的读取器（第 5 阶段同步更新移动端、桌面端与恢复路径的页长与 16,384 总长度校验）。旧客户端共存期间：
-     - **续页分页模式继承：** 第一页返回的 `nextCursor` 必须自带并继承第一页的分页模式（新版 vs 旧版），使仅携带 `cursor` 的续页请求不会被误判成旧版请求；同时要求新版读取器在**每次续页与续跑请求**中都显式发送 `limit`。
+     - **续页链头与分页模式绑定：** 第一页返回的 `nextCursor` 绑定本轮固定的链头与分页模式（新版 vs 旧版）。同一轮续页只传 `cursor` 即足够，不必再传 `limit` 或 `checkpoint`，且不会被误判成旧版请求。
      - 仅当请求既未显式传 `fromIndex`/`limit`、也未携带新版模式 `cursor` 时，才按旧版每页最多返回 **64 条记录**。
      - **旧版容量按本轮可读历史长度判断**（而非工作区总长度，见下方统一可读范围）：若调用方本轮可读的历史长度超出旧客户端能力范围（`> 16,384` 条或超过 `32 MiB`），服务端必须明确返回**需要升级**错误，绝不返回截短的假链头。
    - `E2eeWorkspaceHistoryPage` 字段不变（`workspaceId`、`genesisHash`、`checkpoint`、`startIndex`、`recordsHex`、`position`、`nextCursor`）。注意记录索引为 `p = startIndex + i`（分页 DTO 中的 `position` 字段是不透明续跑游标，不是数字索引）。客户端仍须校验 `startIndex == expectedNextPosition`、`previousHash == expectedHead`、位置 `0` 为创世记录，以及仅在 **`p > 0`** 时执行检查点节奏校验（`p % 129 === 0` 当且仅当 `tag 13`，见 [formats-v1 §4.7](formats-v1.zh.md#47-tag-13checkpoint)）。
@@ -62,19 +62,21 @@ Translation: current
      - `x-lody-cli-token`（CLI 令牌，语义同 RPC 的 `cliToken`）。
      - 浏览器 CORS 必须放行 `GET` 与上述认证头，并通过 `Access-Control-Expose-Headers` 暴露 `Content-Encoding` 与 `Content-Length`。
    - **响应格式：**
-     - `200`：`Content-Type: application/octet-stream`，返回未压缩的原始字节，必须带准确的 `Content-Length`，且不压缩（省略 `Content-Encoding` 或为 `identity`，并通过 `Access-Control-Expose-Headers` 暴露 `Content-Encoding` 与 `Content-Length`）。
+     - `200`：`Content-Type: application/octet-stream`、`Cache-Control: no-store, no-transform`，返回未压缩的原始字节，必须带准确的 `Content-Length`，且不压缩（省略 `Content-Encoding` 或为 `identity`，并通过 `Access-Control-Expose-Headers` 暴露 `Content-Encoding` 与 `Content-Length`）。
      - `404`：对应快照清单或分块未存储。
      - 其他拒绝（如 `401`、`403`）：`Content-Type: application/json`，响应体**不超过 `1 KiB`（`1,024 B`）**，返回 `{ "code": string }`，其中 `code` 匹配 `^[a-z0-9_-]{1,64}$`（例如 `{ "code": "e2ee_device_revoked" }`）。
 
 3. **客户端流式读取与核验流程（与 `formats-v1` §7.2 一致）：**
-   - **读体前响应头校验：** 读取任何 `200` 响应体之前，客户端只要看到 `Content-Encoding` 存在且不是 `identity`，或 `Content-Length` 缺失、格式非法、超出对应上限，必须立即拒绝。
+   - **读体前响应头校验：** 读取任何 `200` 清单或分块响应体之前，客户端只要看到 `Content-Encoding` 存在且不是 `identity`，或 `Content-Length` 缺失、格式非法、超出对应路由上限，必须立即拒绝。
    - **受限错误体解析：** 对 `404` 以外的非 `200` 响应，客户端流式最多读取 **`1 KiB`（`1,024 B`）** 再解析 JSON `{ "code": string }`；若超出 `1 KiB`、格式非法或 `code` 不匹配 `^[a-z0-9_-]{1,64}$`，则取消读取并按拒绝处理；合法的 `code` 原样上报。
-   - **清单单独限长与分块累计预算 `min(B, totalBytes)`：**
-     - **清单**单独限长为 `64 + ceil(B / 2,097,152) * 32` 原始字节（`32 MiB` 邮件预算下 **`<= 576 B`**），在读体前按 `Content-Length` 校验并在流式读取时执行；清单字节不计入分块预算 `B`。
+   - **清单限长与中止规则：**
+     - **清单**只检查清单上限（`64 + ceil(B / 2,097,152) * 32` 原始字节，`32 MiB` 邮件预算下 **`<= 576 B`**）与自身的 `Content-Length`；清单字节不计入分块预算 `B`。
+     - 读体前若 `Content-Length` 超过清单上限即拒绝；流式读取时一旦已收字节超过 `Content-Length` 或清单上限，立即中止；最终收到的字节少于 `Content-Length` 时拒绝。
+     - 解码 `SnapshotManifestV7` 后，检查 `snapshotVersion`（`> 7` 立即 `upgrade-required` 停机），并要求 `SnapshotManifestV7[1] == expectedStateDigest` 且 `0 < totalBytes <= B`。
+   - **分块限长、发请求前预算核对与中止规则：**
      - 预算 `B` **仅用于所有分块的尝试**，累计收到的分块字节不得超过 **`min(B, totalBytes)`**；失败和重试时已经收到的字节均**不退还**。
-     - 流式读取任何 `200` 清单或分块响应体时，一旦已收字节超出声明的 `Content-Length`、清单上限或剩余 `min(B, totalBytes)` 分块预算，立即中止读取；最终收到的字节少于 `Content-Length` 时同样拒绝。
-   - 先请求清单路径，执行上述读体前与流式校验，检查 `snapshotVersion`（`> 7` 立即 `upgrade-required` 停机），并要求 `SnapshotManifestV7[1] == expectedStateDigest` 且 `0 < totalBytes <= B`。
-   - 按 `chunkIndex = 0 .. totalChunks - 1` 请求分块路径（可续跑），执行上述读体前与流式校验（受 `min(B, totalBytes)` 与预期单块长度 `<= 2,097,152 B` 约束），按 `formats-v1` §7.2 核验每块的精确字节长度与 `chunkDigest[chunkIndex]` 后再保留。
+     - 对每个 `chunkIndex = 0 .. totalChunks - 1`（可续跑），**在发请求之前**先拿剩余累计预算与下一块的预期字节长度（`chunkIndex < totalChunks - 1` 为 `2,097,152`，末块为 `totalBytes - (totalChunks - 1) * 2,097,152`）比较，不够就不发请求，直接闭门失败。
+     - 收到 `200` 时只核对自身的 `Content-Length` 与预期块长、剩余累计预算（缺失、非法、与预期块长不符或超过剩余预算即拒绝）；流式读取时一旦已收字节超过 `Content-Length`、预期块长或剩余累计预算，立即中止；最终收到的字节少于 `Content-Length` 时拒绝。按 `formats-v1` §7.2 核验精确字节长度与 `chunkDigest[chunkIndex]` 后再保留该分块。
    - 拼接 `snapshotBytes`、解码 `SnapshotV7`、验证 §7.1 全部不变量并确认重算的 `stateDigest == expectedStateDigest`，之后才原子替换本地快照与加入锚点。
 
 ### 读权限
