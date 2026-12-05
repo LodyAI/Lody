@@ -270,6 +270,14 @@ function isSnapshotBudgetExceeded(cause: unknown): boolean {
   }
   return cause instanceof Error && cause.message.includes('snapshot-budget-exceeded');
 }
+function isUpgradeRequired(cause: unknown): boolean {
+  const code = requestFailureCode(cause);
+  if (code === 'upgrade-required' || code === 'e2ee_upgrade-required') return true;
+  if (cause && typeof cause === 'object' && 'code' in cause) {
+    if ((cause as { code?: unknown }).code === 'upgrade-required') return true;
+  }
+  return cause instanceof Error && cause.message.includes('upgrade-required');
+}
 function parseRecoveryAnchor(
   raw: string,
   expected: { workspaceId: string; genesisHash: string }
@@ -397,6 +405,7 @@ function JoinSession({
   const [error, setError] = useState<ReturnType<typeof memberJoinFailureKey> | null>(null);
   const [checkingKey, setCheckingKey] = useState(false);
   const [budgetExceeded, setBudgetExceeded] = useState(false);
+  const [upgradeRequired, setUpgradeRequired] = useState(false);
   const [recoveryAnchor, setRecoveryAnchor] = useState<{
     checkpointPosition: number;
     checkpointHash: string;
@@ -454,7 +463,8 @@ function JoinSession({
     runtime?.claimMemberJoin &&
     (!ready || unconfirmed) &&
     !requestTerminal &&
-    !budgetExceeded
+    !budgetExceeded &&
+    !upgradeRequired
   );
   useEffect(() => {
     if (!requestId || !runtime?.claimMemberJoin || !claimActive) return undefined;
@@ -503,6 +513,11 @@ function JoinSession({
         }
       } catch (cause) {
         if (!disposed) {
+          if (isUpgradeRequired(cause)) {
+            setUpgradeRequired(true);
+            setError(memberJoinFailureKey(cause));
+            return;
+          }
           if (isSnapshotBudgetExceeded(cause)) {
             setBudgetExceeded(true);
             setError(memberJoinFailureKey(cause));
@@ -658,6 +673,21 @@ function JoinSession({
             )}
             {wasmUnavailable ? (
               <E2eeWasmUnavailableCard />
+            ) : upgradeRequired ? (
+              <div data-testid="e2ee-upgrade-required-panel" {...stylex.props(styles.waitingPanel)}>
+                <p role="status" {...stylex.props(styles.muted)}>
+                  {t('e2ee.team.downloadDesktop')}
+                </p>
+                <div {...stylex.props(styles.actions)}>
+                  <Button
+                    render={
+                      <a href={DESKTOP_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer" />
+                    }
+                  >
+                    {t('e2ee.team.downloadDesktop')}
+                  </Button>
+                </div>
+              </div>
             ) : budgetExceeded && requestId ? (
               <div data-testid="e2ee-recovery-anchor-panel" {...stylex.props(styles.waitingPanel)}>
                 {error && (

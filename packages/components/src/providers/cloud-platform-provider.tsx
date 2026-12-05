@@ -74,6 +74,7 @@ function toWorkspaceSummary(
     contentModeVersion?: number;
     cryptoOrgId?: string;
     genesisHash?: string;
+    membershipId?: string;
   },
   role: string | undefined
 ): WorkspaceSummary {
@@ -88,6 +89,7 @@ function toWorkspaceSummary(
       : { contentModeVersion: organization.contentModeVersion }),
     ...(organization.cryptoOrgId === undefined ? {} : { cryptoOrgId: organization.cryptoOrgId }),
     ...(organization.genesisHash === undefined ? {} : { genesisHash: organization.genesisHash }),
+    ...(organization.membershipId === undefined ? {} : { membershipId: organization.membershipId }),
   };
 }
 

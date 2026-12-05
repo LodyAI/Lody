@@ -1151,16 +1151,20 @@ export class E2eeIpc extends ProductWindowIpcService {
         Effect.provide(
           Layer.succeed(LedgerJoinSource, cloud.client.joinSource(workspaceId, genesis))
         ),
-        Effect.mapError((error) =>
-          error instanceof PersonalHostError && error.code === 'snapshot-budget-exceeded'
-            ? new Error('e2ee_snapshot-budget-exceeded')
-            : error
-        )
+        Effect.mapError((error) => {
+          if (error instanceof PersonalHostError && error.code === 'snapshot-budget-exceeded')
+            return new Error('e2ee_snapshot-budget-exceeded')
+          if (error instanceof PersonalHostError && error.code === 'upgrade-required')
+            return new Error('e2ee_upgrade-required')
+          return error
+        })
       )
     )
     await scope((owner) =>
       owner.accountId === cloud.accountId
-        ? owner.bootstrap.acceptMemberJoinCheckpoint(workspaceId, joined)
+        ? owner.bootstrap.acceptMemberJoinCheckpoint(workspaceId, joined, {
+            requireReplayedAdmission: recoveryAnchor !== undefined
+          })
         : Effect.fail(new Error('e2ee_account_mismatch'))
     )
     return this.readyMemberJoin(workspaceId, requestId, reader, scope, cloud, [], true)

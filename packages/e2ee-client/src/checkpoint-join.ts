@@ -4,6 +4,7 @@ import {
   Bytes,
   decodeCbor,
   decodeRecord,
+  deviceByTransportKey,
   encodeCbor,
   extendLedgerEffect,
   hashRecordBytes,
@@ -101,6 +102,50 @@ const attachSuffix = (
  * {@link LedgerJoinSource}. Maps budget refusals to `snapshot-budget-exceeded` and
  * newer-version halts to `upgrade-required`.
  */
+export function replayedMemberAdmission(
+  joined: LedgerJoin,
+  expected: {
+    readonly requestId: Bytes.RequestId;
+    readonly userId: Bytes.UserId;
+    readonly controlPublicKey: Uint8Array;
+    readonly signingPublicKey: Uint8Array;
+    readonly encryptionPublicKey: Uint8Array;
+    readonly transportPublicKey: Uint8Array;
+  }
+): boolean {
+  const suffix =
+    joined.origin.kind === 'genesis'
+      ? (joined.origin.suffix?.records ?? [])
+      : (joined.origin.checkpoint.suffix?.records ?? []);
+  const transportKey = Bytes.signingPublicKey(expected.transportPublicKey);
+  if (Result.isFailure(transportKey)) return false;
+  const own = deviceByTransportKey(joined.view.inspectState(), transportKey.success);
+  if (!own || own.kind !== 'personal') return false;
+  const expectedRequestIdHex = toHex(expected.requestId.toBytes());
+  const expectedControlHex = toHex(expected.controlPublicKey);
+  const expectedSigningHex = toHex(expected.signingPublicKey);
+  const expectedEncryptionHex = toHex(expected.encryptionPublicKey);
+  const expectedTransportHex = toHex(expected.transportPublicKey);
+  for (const raw of suffix) {
+    const decoded = decodeRecord(raw);
+    if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary') continue;
+    const op = decoded.success.body.operation;
+    if (op.type !== 'admitMember') continue;
+    if (
+      toHex(op.request.requestId.toBytes()) === expectedRequestIdHex &&
+      op.request.userId.equals(expected.userId) &&
+      op.membershipId.equals(own.membershipId) &&
+      toHex(op.request.keyBundle.controlPublicKey) === expectedControlHex &&
+      toHex(op.request.keyBundle.signingPublicKey) === expectedSigningHex &&
+      toHex(op.request.keyBundle.encryptionPublicKey) === expectedEncryptionHex &&
+      toHex(op.request.keyBundle.transportPublicKey) === expectedTransportHex
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
   readonly anchor: JoinAnchor;
   readonly admissionPositionHint?: number;
@@ -153,7 +198,8 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
       return yield* fail(suffixBudget ? 'snapshot-budget-exceeded' : 'conflict');
     lastTipLength = Math.max(lastTipLength, page.tip.length);
     if (page.records.length === 0) {
-      if (page.tip.length > view.length) return yield* fail('conflict');
+      if (page.tip.length !== view.length || !page.tip.head.equals(view.head))
+        return yield* fail('conflict');
       caughtUp = true;
       break;
     }
@@ -177,6 +223,8 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
     totalBytes += pageBytes;
     lastOffset = page.nextOffset;
     if (view.length >= page.tip.length) {
+      if (page.tip.length === view.length && !page.tip.head.equals(view.head))
+        return yield* fail('conflict');
       caughtUp = true;
       break;
     }

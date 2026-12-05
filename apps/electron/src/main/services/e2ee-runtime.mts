@@ -848,14 +848,24 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.gen(function* () {
             if (!/^[a-z0-9-]+\.sqlite$/.test(name)) return yield* fail('corrupt')
             const feedScope = yield* Scope.make()
-            const originBudget =
+            const suffixRecords =
               origin.kind === 'checkpoint'
-                ? origin.checkpoint.join.budget + 64 * 1024 * 1024
-                : 64 * 1024 * 1024
+                ? (origin.checkpoint.suffix?.records ?? [])
+                : origin.kind === 'genesis'
+                  ? (origin.suffix?.records ?? [])
+                  : []
+            const suffixBytes = suffixRecords.reduce((sum, rec) => sum + rec.byteLength, 0)
+            const originBudget =
+              (origin.kind === 'checkpoint' ? origin.checkpoint.join.budget : 0) +
+              suffixBytes +
+              64 * 1024 * 1024
             const layer = LedgerFeed.layer({
               origin,
               expected,
-              budget: { maxRecords: 1_000_000, maxBytes: Math.max(64 * 1024 * 1024, originBudget) }
+              budget: {
+                maxRecords: Math.max(1_000_000, suffixRecords.length),
+                maxBytes: Math.max(64 * 1024 * 1024, originBudget)
+              }
             }).pipe(
               Layer.provideMerge(journaledFeedStore(name)),
               Layer.provideMerge(

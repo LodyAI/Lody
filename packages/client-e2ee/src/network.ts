@@ -564,6 +564,20 @@ export function makePersonalCloudNetwork(
     }
   };
   const snapshotRoutes = input.snapshotRoutes && { ...input.snapshotRoutes };
+  type ActiveDownload =
+    | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
+        readonly exhausted: false;
+        budget: number;
+      })
+    | { readonly exhausted: true; readonly consumed: number; readonly budget: number };
+  const snapshotDownloads = new Map<string, ActiveDownload>();
+  const snapshotInFlight = new Map<
+    string,
+    {
+      minBudget: number;
+      readonly done: Deferred.Deferred<Uint8Array<ArrayBuffer>, LedgerLogError>;
+    }
+  >();
   const ledger = (
     credential: string
   ): {
@@ -574,20 +588,6 @@ export function makePersonalCloudNetwork(
     let inline: z.infer<typeof historyPage> | undefined;
     let lastRead: z.infer<typeof historyPage> | undefined;
     let pendingCursor: { position: string; cursor: string } | undefined;
-    type ActiveDownload =
-      | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
-          readonly exhausted: false;
-          budget: number;
-        })
-      | { readonly exhausted: true; readonly consumed: number; readonly budget: number };
-    const snapshotDownloads = new Map<string, ActiveDownload>();
-    const snapshotInFlight = new Map<
-      string,
-      {
-        minBudget: number;
-        readonly done: Deferred.Deferred<Uint8Array<ArrayBuffer>, LedgerLogError>;
-      }
-    >();
     return {
       source: {
         readAfter: (offset, options) =>

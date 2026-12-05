@@ -3,7 +3,8 @@ import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { verifyPersonalHistory } from '@lody/e2ee-client/history'
 import {
   decodeCheckpointOriginBlob,
-  encodeCheckpointOriginBlob
+  encodeCheckpointOriginBlob,
+  replayedMemberAdmission
 } from '@lody/e2ee-client/checkpoint-join'
 import { PersonalHostError } from '@lody/e2ee-client/errors'
 import {
@@ -283,7 +284,11 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       yield* origin(workspaceId)
       return undefined
     }),
-    acceptCheckpoint: Effect.fnUntraced(function* (workspaceId: string, joined: LedgerJoin) {
+    acceptCheckpoint: Effect.fnUntraced(function* (
+      workspaceId: string,
+      joined: LedgerJoin,
+      options?: { readonly requireReplayedAdmission?: boolean }
+    ) {
       const row = yield* sql(() => rowFor(workspaceId))
       if (!row?.key_package) return yield* Effect.fail(fail('missing-binding'))
       const offer = yield* sql(() => MemberOfferPinsSchema.parse(JSON.parse(row.offer)))
@@ -299,6 +304,18 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       )
         return yield* Effect.fail(fail('invalid-ledger'))
       const proof = yield* sql(() => decodeMemberKeyPackage(row.key_package!))
+      if (
+        options?.requireReplayedAdmission &&
+        !replayedMemberAdmission(verified, {
+          requestId: proof.request.requestId,
+          userId: proof.request.userId,
+          controlPublicKey: proof.request.keyBundle.controlPublicKey,
+          signingPublicKey: proof.request.keyBundle.signingPublicKey,
+          encryptionPublicKey: proof.request.keyBundle.encryptionPublicKey,
+          transportPublicKey: proof.request.keyBundle.transportPublicKey
+        })
+      )
+        return yield* Effect.fail(fail('invalid-ledger'))
       const own = deviceByTransportKey(
         verified.view.inspectState(),
         proof.request.keyBundle.transportPublicKey

@@ -2189,21 +2189,30 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
   )
   assert.equal(fiberSignalAborted, true)
 
-  const chunk0 = new Uint8Array(64).fill(0x31)
+  const chunk0 = new Uint8Array(2_097_152).fill(0x31)
   const chunk1 = new Uint8Array(64).fill(0x32)
-  const fullSnapshot = new Uint8Array([...chunk0, ...chunk1])
-  const digest0 = createHash('sha256').update(chunk0).digest('hex')
-  const digest1 = createHash('sha256').update(chunk1).digest('hex')
-  const fullDigestBytes = createHash('sha256').update(fullSnapshot).digest()
-  const fullDigest = Result.getOrThrow(Bytes.recordHash(new Uint8Array(fullDigestBytes)))
-  const manifestBody = JSON.stringify({
-    version: 7,
-    stateDigest: fullDigestBytes.toString('hex'),
-    totalBytes: fullSnapshot.byteLength,
-    chunkSize: 64,
-    totalChunks: 2,
-    chunks: [digest0, digest1]
-  })
+  const fullSnapshot = new Uint8Array(chunk0.byteLength + chunk1.byteLength)
+  fullSnapshot.set(chunk0, 0)
+  fullSnapshot.set(chunk1, chunk0.byteLength)
+  const fullDigestBytes = new Uint8Array(32).fill(0xcd)
+  const fullDigest = Result.getOrThrow(Bytes.stateDigest(fullDigestBytes))
+  const digestChunk = (index, bytes) => {
+    const idx = new Uint8Array(4)
+    new DataView(idx.buffer).setUint32(0, index, false)
+    return new Uint8Array(
+      createHash('sha256')
+        .update('lody-e2ee/snapshot-chunk/v1\0')
+        .update(idx)
+        .update(bytes)
+        .digest()
+    )
+  }
+  const chunkDigests = new Uint8Array(64)
+  chunkDigests.set(digestChunk(0, chunk0), 0)
+  chunkDigests.set(digestChunk(1, chunk1), 32)
+  const manifestBody = Result.getOrThrow(
+    encodeCbor([7, fullDigestBytes, fullSnapshot.byteLength, 2_097_152, chunkDigests])
+  )
   const fetchedPaths = []
   let failChunk1Once = true
   await Effect.runPromise(
@@ -2216,10 +2225,7 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
             if (path.endsWith('/manifest')) {
               return new Response(manifestBody, {
                 status: 200,
-                headers: {
-                  'content-type': 'application/json',
-                  'content-length': String(Buffer.byteLength(manifestBody))
-                }
+                headers: { 'content-length': String(manifestBody.byteLength) }
               })
             }
             if (path.endsWith('/chunks/0')) {
@@ -2247,13 +2253,14 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
             }
           }
         )
+        const budget = 4 * 1024 * 1024
         const firstAttempt = yield* Effect.result(
-          sharedCloud.joinSource('workspace', genesis).readSnapshot(fullDigest, 4096)
+          sharedCloud.joinSource('workspace', genesis).readSnapshot(fullDigest, budget)
         )
         assert.equal(Result.isFailure(firstAttempt), true)
         const secondAttempt = yield* sharedCloud
           .joinSource('workspace', genesis)
-          .readSnapshot(fullDigest, 4096)
+          .readSnapshot(fullDigest, budget)
         assert.deepEqual(secondAttempt, fullSnapshot)
       })
     )

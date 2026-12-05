@@ -77,6 +77,7 @@ import {
   decodeCheckpointOrigin,
   encodeCheckpointOrigin,
   joinWorkspaceFromAnchor,
+  replayedMemberAdmission,
 } from './checkpoint-join';
 import {
   decodePersonalInvitation,
@@ -1169,6 +1170,23 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           return result;
         })
       );
+      if (recoveryAnchor !== undefined) {
+        const proof = yield* Effect.try({
+          try: () => decodeMemberKeyPackage(saved.keyPackageHex),
+          catch: (cause) => fail('corrupt', cause),
+        });
+        if (
+          !replayedMemberAdmission(joined, {
+            requestId: proof.request.requestId,
+            userId: proof.request.userId,
+            controlPublicKey: proof.request.keyBundle.controlPublicKey,
+            signingPublicKey: proof.request.keyBundle.signingPublicKey,
+            encryptionPublicKey: proof.request.keyBundle.encryptionPublicKey,
+            transportPublicKey: proof.request.keyBundle.transportPublicKey,
+          })
+        )
+          return yield* fail('conflict');
+      }
       yield* acceptCheckpointFor(
         p,
         joined,

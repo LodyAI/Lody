@@ -26,6 +26,7 @@ import {
   encodeCheckpointOriginBlob,
   joinWorkspaceFromAdmission,
   joinWorkspaceFromAnchor,
+  replayedMemberAdmission,
 } from '../src/checkpoint-join';
 import { makePortableAccountPairingRequester } from '../src/account-requester';
 import { PersonalHostError } from '../src/errors';
@@ -705,6 +706,262 @@ describe('checkpoint joins for member invitations and account pairing', () => {
     if (Result.isFailure(failed)) {
       expect(failed.failure).toBeInstanceOf(PersonalHostError);
       expect(failed.failure.code).toBe('upgrade-required');
+    }
+  });
+
+  it('rejects empty catch-up page whose tip.head differs at the same length', async () => {
+    const f = await buildCheckpointedLedger();
+    const snapshots = new Map([[toHex(f.stateDigest.toBytes()), f.snapshotBytes]]);
+    const bogusHead = ok(Bytes.recordHash(new Uint8Array(32).fill(0x99)));
+    const forgedTipSource = LedgerJoinSource.of({
+      readRecords: (fromIndex, limit) => {
+        if (fromIndex >= f.records.length) {
+          return Effect.succeed({
+            records: [],
+            tip: { length: f.records.length, head: bogusHead },
+            nextOffset: `offset/${fromIndex}`,
+          });
+        }
+        const slice = f.records.slice(fromIndex, fromIndex + limit);
+        return Effect.succeed({
+          records: slice.map((r) => new Uint8Array(r)),
+          tip: { length: f.records.length, head: bogusHead },
+          nextOffset: `offset/${fromIndex + slice.length}`,
+        });
+      },
+      readSnapshot: (digest) => {
+        const bytes = snapshots.get(toHex(digest.toBytes()));
+        return bytes ? Effect.succeed(new Uint8Array(bytes)) : Effect.fail(new LedgerLogError({}));
+      },
+    });
+    const failedJoin = await Effect.runPromise(
+      Effect.result(
+        joinWorkspaceFromAnchor({
+          anchor: {
+            kind: 'checkpoint',
+            genesis: f.genesis,
+            position: 129,
+            checkpointHash: f.checkpointHash,
+          },
+        }).pipe(Effect.provide(Layer.succeed(LedgerJoinSource, forgedTipSource)))
+      )
+    );
+    expect(Result.isFailure(failedJoin)).toBe(true);
+
+    const admissionHash = hashRecordBytes(f.admissionRecord);
+    let forgeNextTip = false;
+    const retrySource = LedgerJoinSource.of({
+      readRecords: (fromIndex, limit) => {
+        if (forgeNextTip && fromIndex >= f.records.length) {
+          return Effect.succeed({
+            records: [],
+            tip: { length: f.records.length, head: bogusHead },
+            nextOffset: `offset/${fromIndex}`,
+          });
+        }
+        const slice = f.records.slice(fromIndex, fromIndex + limit);
+        return Effect.succeed({
+          records: slice.map((r) => new Uint8Array(r)),
+          tip: { length: f.records.length, head: f.view.head },
+          nextOffset: `offset/${fromIndex + slice.length}`,
+        });
+      },
+      readSnapshot: (digest) => {
+        const bytes = snapshots.get(toHex(digest.toBytes()));
+        return bytes ? Effect.succeed(new Uint8Array(bytes)) : Effect.fail(new LedgerLogError({}));
+      },
+    });
+    const requester = makePortableAccountPairingRequester({
+      accountId: 'acct1111',
+      workspaces: () => [
+        { workspaceId: 'ws-1', name: 'Team', genesisHash: toHex(f.genesis.toBytes()) },
+      ],
+      history: () => Effect.fail(new Error('unused')),
+      joinSource: () => retrySource,
+      host: () =>
+        Effect.succeed({
+          workspaceId: 'ws-1',
+          genesisHash: toHex(f.genesis.toBytes()),
+          pendingPersonalJoin: () => Effect.succeed(null),
+          prepareAccountIdentity: () =>
+            Effect.succeed({
+              possessionEvidence: f.newDeviceAdmission.evidence,
+              credentialHash: new Uint8Array(32).fill(5),
+            }),
+          acceptAccountHistory: () => Effect.fail(new Error('unused')),
+          acceptAccountCheckpoint: () => Effect.void,
+        }),
+    });
+    const [ws] = await Effect.runPromise(requester());
+    await Effect.runPromise(ws!.admissionSigner(admissionHash.toBytes()));
+    forgeNextTip = true;
+    const failedRetry = await Effect.runPromise(
+      Effect.result(
+        ws!.acceptHistory(admissionHash.toBytes(), {
+          possessionEvidence: f.newDeviceAdmission.evidence,
+          credentialHash: new Uint8Array(32).fill(5),
+        })
+      )
+    );
+    expect(Result.isFailure(failedRetry)).toBe(true);
+  });
+
+  it('propagates local-evidence-conflict from account pairing activation instead of marking joined', async () => {
+    const f = await buildCheckpointedLedger();
+    const snapshots = new Map([[toHex(f.stateDigest.toBytes()), f.snapshotBytes]]);
+    const admissionHash = hashRecordBytes(f.admissionRecord);
+    const requester = makePortableAccountPairingRequester({
+      accountId: 'acct1111',
+      workspaces: () => [
+        { workspaceId: 'ws-1', name: 'Team', genesisHash: toHex(f.genesis.toBytes()) },
+      ],
+      history: () => Effect.fail(new Error('unused')),
+      joinSource: () => makeMemoryJoinSource(f.records, snapshots),
+      host: () =>
+        Effect.succeed({
+          workspaceId: 'ws-1',
+          genesisHash: toHex(f.genesis.toBytes()),
+          pendingPersonalJoin: () => Effect.succeed(null),
+          prepareAccountIdentity: () =>
+            Effect.succeed({
+              possessionEvidence: f.newDeviceAdmission.evidence,
+              credentialHash: new Uint8Array(32).fill(5),
+            }),
+          acceptAccountHistory: () => Effect.fail(new Error('unused')),
+          acceptAccountCheckpoint: () => Effect.void,
+          activate: () => Effect.fail(new Error('e2ee_local-evidence-conflict')),
+        }),
+    });
+    const [ws] = await Effect.runPromise(requester());
+    const outcome = await Effect.runPromise(
+      Effect.result(
+        ws!.acceptHistory(admissionHash.toBytes(), {
+          possessionEvidence: f.newDeviceAdmission.evidence,
+          credentialHash: new Uint8Array(32).fill(5),
+        })
+      )
+    );
+    expect(Result.isFailure(outcome)).toBe(true);
+  });
+
+  it('replayedMemberAdmission requires tag 1 to be replayed after the recovery anchor', async () => {
+    const f = await buildCheckpointedLedger();
+    const snapshots = new Map([[toHex(f.stateDigest.toBytes()), f.snapshotBytes]]);
+    const joinedAfter = await Effect.runPromise(
+      joinWorkspaceFromAnchor({
+        anchor: {
+          kind: 'checkpoint',
+          genesis: f.genesis,
+          position: 129,
+          checkpointHash: f.checkpointHash,
+        },
+      }).pipe(
+        Effect.provide(Layer.succeed(LedgerJoinSource, makeMemoryJoinSource(f.records, snapshots)))
+      )
+    );
+    const admitOp = f.records
+      .map((rec) => ok(decodeRecord(rec)).body)
+      .find((body) => body.type === 'ordinary' && body.operation.type === 'admitMember');
+    if (!admitOp || admitOp.type !== 'ordinary' || admitOp.operation.type !== 'admitMember') {
+      throw new Error('expected admitMember record in fixture');
+    }
+    const { keyBundle } = admitOp.operation.request;
+    const expected = {
+      requestId: admitOp.operation.request.requestId,
+      userId: admitOp.operation.request.userId,
+      controlPublicKey: keyBundle.controlPublicKey,
+      signingPublicKey: keyBundle.signingPublicKey,
+      encryptionPublicKey: keyBundle.encryptionPublicKey,
+      transportPublicKey: keyBundle.transportPublicKey,
+    };
+    expect(replayedMemberAdmission(joinedAfter, expected)).toBe(false);
+    const joinedBefore = {
+      view: f.view,
+      origin: {
+        kind: 'genesis' as const,
+        record: f.records[0]!,
+        suffix: { records: f.records.slice(1), offset: `offset/${f.records.length}` },
+      },
+    };
+    expect(replayedMemberAdmission(joinedBefore, expected)).toBe(true);
+  });
+
+  it('personalLedgerControl aligns LedgerFeed suffix budget above 16384 records for checkpoint joins', async () => {
+    const { personalLedgerControl } = await import('../src/ledger');
+    const {
+      LedgerFeedSource,
+      LedgerFeedStore,
+      LedgerLog,
+      LedgerPinStore,
+      SubmissionJournal,
+      WorkspaceScope,
+    } = await import('@lody/e2ee-core/services');
+    const f = await buildCheckpointedLedger();
+    const bigSuffix = Array.from({ length: 16_385 }, () => new Uint8Array(16).fill(1));
+    const approval = {
+      kind: 'checkpoint' as const,
+      offer: {
+        version: 1 as const,
+        workspaceId: 'ws-big-suffix',
+        genesisHash: toHex(f.genesis.toBytes()),
+        genesisRecordHex: toHex(f.records[0]!),
+        endorser: toHex(f.owner.raw),
+        membershipId: '01'.repeat(16),
+        pairingSessionId: 'aa'.repeat(16),
+      },
+      view: f.view,
+      origin: {
+        kind: 'checkpoint' as const,
+        checkpoint: {
+          join: {
+            genesis: f.genesis,
+            position: 129,
+            checkpointRecord: f.records[129]!,
+            checkpointHash: f.checkpointHash,
+            snapshot: f.snapshotBytes,
+            budget: 130 * 4096,
+          },
+          offset: 'offset/130',
+          suffix: { records: bigSuffix, offset: 'offset/16515' },
+        },
+      },
+    };
+    const layer = personalLedgerControl({ approval }).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(WorkspaceScope, { genesis: f.genesis }),
+          Layer.succeed(LedgerPinStore, {
+            read: () => Effect.succeed(null),
+            write: () => Effect.void,
+            upgradeRequired: {
+              read: () => Effect.succeed(null),
+              record: () => Effect.void,
+              clear: () => Effect.void,
+            },
+          }),
+          Layer.succeed(LedgerLog, {} as never),
+          Layer.succeed(SubmissionJournal, {} as never),
+          Layer.succeed(LedgerFeedStore, {
+            tail: () => Effect.succeed(null),
+            load: () => Effect.succeed(null),
+            append: () => Effect.void,
+          } as never),
+          Layer.succeed(LedgerFeedSource, {
+            readAfter: () =>
+              Effect.succeed({
+                requestOffset: 'offset/16515',
+                nextOffset: 'offset/16515',
+                records: [],
+                upToDate: true,
+              }),
+          })
+        )
+      )
+    );
+    const exit = await Effect.runPromiseExit(Effect.scoped(Layer.build(layer)));
+    expect(exit._tag).toBe('Failure');
+    if (exit._tag === 'Failure') {
+      expect(String(exit.cause)).not.toContain('read-too-large');
     }
   });
 });

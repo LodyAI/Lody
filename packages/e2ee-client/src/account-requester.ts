@@ -368,6 +368,8 @@ const TERMINAL_ACCESS_LOSS_CODES = new Set([
   'member-removed',
   'e2ee_device_revoked',
   'e2ee_member_removed',
+  'local-evidence-conflict',
+  'e2ee_local-evidence-conflict',
 ]);
 
 function isTerminalAccessLoss(error: unknown, depth = 0): boolean {
@@ -449,7 +451,8 @@ export function makePortableAccountPairingRequester(input: {
       if (response.tip.length < view.length) return yield* Effect.fail(fail('invalid-ledger'));
       lastTipLength = response.tip.length;
       if (response.records.length === 0) {
-        if (response.tip.length > view.length) return yield* Effect.fail(fail('invalid-ledger'));
+        if (response.tip.length !== view.length || !response.tip.head.equals(view.head))
+          return yield* Effect.fail(fail('invalid-ledger'));
         caughtUp = true;
         break;
       }
@@ -461,6 +464,8 @@ export function makePortableAccountPairingRequester(input: {
       appended.push(...response.records);
       lastOffset = response.nextOffset;
       if (view.length >= response.tip.length) {
+        if (response.tip.length === view.length && !response.tip.head.equals(view.head))
+          return yield* Effect.fail(fail('invalid-ledger'));
         caughtUp = true;
         break;
       }

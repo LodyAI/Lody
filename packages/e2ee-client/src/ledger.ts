@@ -121,16 +121,26 @@ export const personalLedgerControl = (input: {
           ? [Layer.succeed(LedgerFeedInvalidation, invalidation.value)]
           : [])
       );
-      const originBytes =
+      const suffixRecords =
         origin.kind === 'checkpoint'
-          ? origin.checkpoint.join.budget + 32 * 1024 * 1024
-          : 32 * 1024 * 1024;
+          ? (origin.checkpoint.suffix?.records ?? [])
+          : origin.kind === 'genesis'
+            ? (origin.suffix?.records ?? [])
+            : [];
+      const suffixBytes = suffixRecords.reduce((sum, rec) => sum + rec.byteLength, 0);
+      const originBytes =
+        (origin.kind === 'checkpoint' ? origin.checkpoint.join.budget : 0) +
+        suffixBytes +
+        32 * 1024 * 1024;
       const services = yield* Layer.build(
         LedgerFeed.layer({
           origin,
           expected,
           // Counts the suffix after the verified origin, not the absolute ledger sequence.
-          budget: { maxRecords: 16384, maxBytes: Math.max(32 * 1024 * 1024, originBytes) },
+          budget: {
+            maxRecords: Math.max(16384, suffixRecords.length),
+            maxBytes: Math.max(32 * 1024 * 1024, originBytes),
+          },
         }).pipe(Layer.provide(feedDeps))
       );
       const feed = Context.get(services, LedgerFeed);

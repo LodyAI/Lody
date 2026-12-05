@@ -1382,4 +1382,74 @@ describe('encrypted team joining', () => {
       vi.useRealTimers();
     }
   });
+
+  it('stops polling and shows upgrade guidance on e2ee_upgrade-required', async () => {
+    vi.useFakeTimers();
+    try {
+      let claimCalls = 0;
+      const runtime = {
+        prepareMemberJoin: async () => ({ requestId: 'r-upgrade', state: 'pending' as const }),
+        pendingMemberJoin: async () => ({
+          offer,
+          requestId: 'r-upgrade',
+          joined: false,
+        }),
+        claimMemberJoin: async () => {
+          claimCalls++;
+          throw new Error('e2ee_upgrade-required');
+        },
+      };
+      await render(
+        <E2eeMemberJoin
+          offer={offer}
+          runtime={runtime}
+          accountId="u1"
+          emailVerified
+          preview={{
+            status: 'available',
+            workspaceName: 'Team',
+            workspaceSlug: 'team-slug',
+            offer,
+            recipientEmailMasked: null,
+            matchesRecipient: true,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(claimCalls).toBe(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(claimCalls).toBe(1);
+      expect(container.querySelector('[data-testid="e2ee-upgrade-required-panel"]')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('accountPairingHints preserves valid membershipId for non-owner members', async () => {
+    const { accountPairingHints } = await import('@/lib/e2ee-account-pairing-ipc');
+    const membershipId = '22'.repeat(16);
+    const genesisHash = '11'.repeat(32);
+    expect(
+      accountPairingHints({
+        status: 'ready',
+        workspaces: [
+          {
+            id: 'ws-member',
+            name: 'Team',
+            slug: 'team',
+            role: 'member',
+            contentMode: 'e2ee',
+            genesisHash,
+            membershipId,
+          },
+        ],
+      })
+    ).toEqual([{ workspaceId: 'ws-member', name: 'Team', genesisHash, membershipId }]);
+  });
 });

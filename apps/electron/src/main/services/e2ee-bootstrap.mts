@@ -716,11 +716,12 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       ),
     acceptMemberJoinCheckpoint: (
       workspaceId: string,
-      joined: import('@lody/e2ee-core').LedgerJoin
+      joined: import('@lody/e2ee-core').LedgerJoin,
+      options?: { readonly requireReplayedAdmission?: boolean }
     ) =>
       acceptJoin(
         workspaceId,
-        memberJoins.acceptCheckpoint(workspaceId, joined),
+        memberJoins.acceptCheckpoint(workspaceId, joined, options),
         memberJoins.origin(workspaceId)
       ),
     retirePersonalJoin: (workspaceId: string, pairingSessionId: string) =>
