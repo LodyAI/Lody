@@ -55,7 +55,10 @@ import {
   loadOrCreateLocalIdentity,
 } from '../src/lib/cli-platform';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
-import { LegacyConfirmationUnavailableError } from '@lody/shared/native-legacy-backlog';
+import {
+  LegacyConfirmationUnavailableError,
+  NativeMigrationDeferredError,
+} from '@lody/shared/native-legacy-backlog';
 import {
   cliLegacyConfirmedVersions,
   createCliSqliteRepoStore,
@@ -831,7 +834,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
     }
   }, 60_000);
 
-  it('a migrated encrypted workspace whose keys cannot install at startup still opens on the engine', async () => {
+  it('with keys unavailable a first migration waits for a later start, and a migrated workspace still opens on the engine', async () => {
     process.env.LODY_PLATFORM = 'cloud';
     for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '1';
     const ws = 'ws-e2ee-keys-later';
@@ -902,7 +905,10 @@ describe('native Workspace Meta in the CLI daemon', () => {
           },
           confirmed: cliLegacyConfirmedVersions(store, () => 'lody-e2ee-test'),
         }
-      );
+      ).catch((error: unknown) => {
+        handle?.close();
+        throw error;
+      });
       const repo = await LoroRepo.createWithExternalMetadata<JsonObject>(
         {
           storageAdapter: store.storageAdapter,
@@ -919,6 +925,8 @@ describe('native Workspace Meta in the CLI daemon', () => {
         handle?.close();
       }
     };
+    await expect(start(false)).rejects.toThrow(NativeMigrationDeferredError);
+    expect(await isLegacyRoomPublished(client, ws, META_ROOM, 'cli-sqlite')).toBe(false);
     expect(await start(true)).toBe('still listed');
     expect(await start(false)).toBe('still listed');
   }, 60_000);

@@ -41,6 +41,22 @@ export class LegacyConfirmationUnavailableError extends Error {
 export const isLegacyConfirmationUnavailable = (error: unknown) =>
   (error as { name?: unknown } | null)?.name === 'LegacyConfirmationUnavailableError';
 
+/**
+ * A replica that cannot be imported on this start: its writer's keys are not
+ * installed yet, and the engine refuses a local write until they are.
+ */
+export class NativeMigrationDeferredError extends Error {
+  override readonly name = 'NativeMigrationDeferredError';
+  constructor(readonly reason: 'keys_not_installed') {
+    super(`native_migration_deferred: ${reason}`);
+  }
+}
+
+/** This start stays on the legacy path and the next one migrates, for either cause. */
+export const isNativeMigrationDeferred = (error: unknown) =>
+  isLegacyConfirmationUnavailable(error) ||
+  (error as { name?: unknown } | null)?.name === 'NativeMigrationDeferredError';
+
 export function legacyConfirmedVersions(input: {
   workspaceId: string;
   /**
