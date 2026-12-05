@@ -5,6 +5,7 @@ import { Point } from '@noble/ed25519';
 import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { verifySignatureEffect } from '../src/internal/foundation/signature';
 import { signVerified } from '../src/internal/foundation/signing';
+import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
 import {
   accountIdFromUserId,
   accountUserId,
@@ -13,6 +14,7 @@ import {
   signDeviceCredentialBinding,
   verifyDeviceCredentialBinding,
   executionIntentBytes,
+  makeDeviceKeySigner,
   signExecutionIntent,
   verifyExecutionIntent,
   decodeCbor,
@@ -852,18 +854,7 @@ describe('device credential binding v1', () => {
   });
 });
 
-describe('execution intent v1', () => {
-  const publicKey = ok(
-    Bytes.signingPublicKey(hex('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'))
-  );
-  const privateKey = createPrivateKey({
-    format: 'der',
-    type: 'pkcs8',
-    key: Buffer.from(
-      '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-      'hex'
-    ),
-  });
+describe('execution intent v2', () => {
   const intent = {
     kind: 1,
     genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x11))),
@@ -872,56 +863,89 @@ describe('execution intent v1', () => {
     scope: 'session',
     messageId: 'turn',
     contentDigest: new Uint8Array(32).fill(0x44),
+    ledgerPosition: 42,
+    ledgerHead: ok(Bytes.recordHash(new Uint8Array(32).fill(0x77))),
   };
-  const signatureHex =
-    '72a84795066233dc6e7a51d99c0108fb97fa33f852b2a9aa5b00afcdbfb12306c6abd3ca9f696d039f5cdd965ff40ebb6c230d265178f6c61d40bc2a8c5bd40b';
-  it('matches the fixed encoding and Ed25519 vector', async () => {
+  const withSigner = <A>(
+    use: (
+      signer: Effect.Success<ReturnType<typeof makeDeviceKeySigner>>
+    ) => Effect.Effect<A, unknown>
+  ) =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const signer = yield* makeDeviceKeySigner({
+            signatureSeed: new Uint8Array(32).fill(0x33),
+            encryptionPublicKey: deriveXWingPublicKey(new Uint8Array(32).fill(0x55))!,
+            transportPublicKey: hex(
+              'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
+            ),
+          });
+          return yield* use(signer);
+        })
+      )
+    );
+  it('matches the fixed v2 encoding and P-384 device signature', async () => {
     const field = (text: string) =>
       Buffer.from([0, text.length]).toString('hex') + Buffer.from(text).toString('hex');
     expect(toHex(ok(executionIntentBytes(intent)))).toBe(
-      Buffer.from('lody-e2ee/execution-intent/v1\0').toString('hex') +
+      Buffer.from('lody-e2ee/execution-intent/v2\0').toString('hex') +
         '01' +
         '11'.repeat(32) +
         field('workspace') +
         field('machine') +
         field('session') +
         field('turn') +
-        '44'.repeat(32)
+        '44'.repeat(32) +
+        '000000000000002a' +
+        '77'.repeat(32)
     );
-    const signature = await Effect.runPromise(
-      signExecutionIntent({
-        ...intent,
-        signer: {
-          publicKey,
-          sign: (message) => Effect.succeed(ok(Bytes.signature(sign(null, message, privateKey)))),
-        },
+    await withSigner((signer) =>
+      Effect.gen(function* () {
+        const signature = yield* signExecutionIntent({ ...intent, signer });
+        expect(signature).toHaveLength(96);
+        expect(
+          Result.isSuccess(
+            verifyExecutionIntent(intent, signer.keyBundle.signingPublicKey, signature)
+          )
+        ).toBe(true);
       })
     );
-    expect(toHex(signature.toBytes())).toBe(signatureHex);
-    expect(
-      Result.isSuccess(verifyExecutionIntent(intent, publicKey.toBytes(), hex(signatureHex)))
-    ).toBe(true);
   });
-  it('rejects any other kind, scope, message, target, workspace, genesis or content', () => {
-    for (const altered of [
-      { ...intent, kind: 2 },
-      { ...intent, kind: 4 },
-      { ...intent, scope: 'other-session' },
-      { ...intent, messageId: 'other-turn' },
-      { ...intent, targetMachineId: 'other-machine' },
-      { ...intent, workspaceId: 'other-workspace' },
-      { ...intent, genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x12))) },
-      { ...intent, contentDigest: new Uint8Array(32).fill(0x45) },
-      // Field boundaries are length-prefixed, so moving bytes between fields changes the message.
-      { ...intent, workspaceId: 'workspacem', targetMachineId: 'achine' },
-    ])
-      expect(
-        Result.isFailure(verifyExecutionIntent(altered, publicKey.toBytes(), hex(signatureHex)))
-      ).toBe(true);
+  it('rejects any altered field, ledger claim, or malformed input (including deleted kind 4)', async () => {
+    await withSigner((signer) =>
+      Effect.gen(function* () {
+        const signature = yield* signExecutionIntent({ ...intent, signer });
+        for (const altered of [
+          { ...intent, kind: 2 },
+          { ...intent, kind: 3 },
+          { ...intent, scope: 'other-session' },
+          { ...intent, messageId: 'other-turn' },
+          { ...intent, targetMachineId: 'other-machine' },
+          { ...intent, workspaceId: 'other-workspace' },
+          { ...intent, genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x12))) },
+          { ...intent, contentDigest: new Uint8Array(32).fill(0x45) },
+          { ...intent, ledgerPosition: 43 },
+          { ...intent, ledgerHead: ok(Bytes.recordHash(new Uint8Array(32).fill(0x78))) },
+          // Field boundaries are length-prefixed, so moving bytes between fields changes the message.
+          { ...intent, workspaceId: 'workspacem', targetMachineId: 'achine' },
+        ])
+          expect(
+            Result.isFailure(
+              verifyExecutionIntent(altered, signer.keyBundle.signingPublicKey, signature)
+            )
+          ).toBe(true);
+      })
+    );
     for (const malformed of [
+      { ...intent, kind: 0 },
+      { ...intent, kind: 4 },
       { ...intent, kind: 5 },
       { ...intent, contentDigest: new Uint8Array(31) },
       { ...intent, messageId: 'x'.repeat(1025) },
+      { ...intent, ledgerPosition: -1 },
+      { ...intent, ledgerPosition: 1.5 },
+      { ...intent, ledgerPosition: Number.MAX_SAFE_INTEGER + 1 },
     ])
       expect(Result.isFailure(executionIntentBytes(malformed))).toBe(true);
   });

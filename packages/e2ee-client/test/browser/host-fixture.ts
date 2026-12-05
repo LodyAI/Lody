@@ -3644,3 +3644,14 @@ export async function reopenRecoveredBrowser() {
   session = await Effect.runPromise(host.open(offer, false, true));
   return Effect.runPromise(session.status());
 }
+
+export function deviceSigningKeyP384(transportKeyHex: string): {
+  deviceId: string;
+  signingPublicKey: string;
+} {
+  const entry = deviceByTransportKey(view().inspectState(), transportKeyHex)!;
+  return {
+    deviceId: toHex(entry.deviceId.toBytes()),
+    signingPublicKey: toHex(entry.keyBundle.signingPublicKey),
+  };
+}

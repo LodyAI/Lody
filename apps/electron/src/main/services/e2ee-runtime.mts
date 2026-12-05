@@ -86,7 +86,10 @@ import {
   makeRealtimeContentBinding
 } from '@lody/e2ee-core/adapters/loro-streams'
 import { makeE2eeRpcNative, E2eeRpcOriginals } from '@lody/loro-streams-rpc/e2ee-native'
-import type { E2eeIntentSigningRequest } from '@lody/loro-streams-rpc/e2ee-client'
+import type {
+  E2eeIntentSigningRequest,
+  E2eeSignedIntent
+} from '@lody/loro-streams-rpc/e2ee-client'
 import { makeDesktopIrohClient, type DesktopIrohClient } from './e2ee-iroh.mjs'
 import type { IrohNative } from '@lody/iroh-native'
 import type { E2eeDispatchInput } from '@lody/shared/e2ee-rpc'
@@ -406,7 +409,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         sharing: Effect.Success<ReturnType<typeof makeLazyMachineSharingHost>>
         rpc: ReturnType<typeof makeE2eeRpcNative>
         /** This device's execution intent signature over one already-computed subject. */
-        signIntent: (request: E2eeIntentSigningRequest) => Effect.Effect<Uint8Array, unknown>
+        signIntent: (request: E2eeIntentSigningRequest) => Effect.Effect<E2eeSignedIntent, unknown>
         iroh: DesktopIrohClient | undefined
         ingest: (page: E2eeWorkspaceHistoryPage) => Effect.Effect<E2eeRuntimeStatus, unknown>
       }
@@ -1379,8 +1382,23 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         sharingOwner = sharing
         const signIntent = (request: E2eeIntentSigningRequest) =>
           verified.current().pipe(
-            Effect.andThen(signExecutionIntent({ ...request, genesis, signer: device })),
-            Effect.map((signature) => signature.toBytes())
+            Effect.flatMap((view) => {
+              const ledgerPosition = view.length - 1
+              return signExecutionIntent({
+                ...request,
+                genesis,
+                ledgerPosition,
+                ledgerHead: view.head,
+                signer: device.ledgerSigner
+              }).pipe(
+                Effect.map((signature) => ({
+                  signerDeviceId: device.deviceId,
+                  ledgerPosition,
+                  ledgerHead: view.head.toBytes(),
+                  signature
+                }))
+              )
+            })
           )
         const rpc = makeE2eeRpcNative({
           workspaceId,
@@ -2479,16 +2497,14 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               try: () => scheduleDeclarationSubject(document, manualRunKey),
               catch: () => fail('invalid-input')
             })
-            const signature = yield* entry.signIntent({
+            const signed = yield* entry.signIntent({
               ...subject,
               workspaceId,
               contentDigest: Uint8Array.from(Buffer.from(subject.contentDigest, 'hex'))
             })
-            const status = yield* entry.status()
             return encodeE2eeIntentRecord({
               kind: subject.kind,
-              signer: Uint8Array.from(Buffer.from(status.signingPublicKey ?? '', 'hex')),
-              signature
+              ...signed
             })
           })
         ).pipe(boundary),
