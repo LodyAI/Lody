@@ -1,4 +1,5 @@
 import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
+import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api';
 import { decodeE2eeIntentRecord } from '@lody/shared';
 import { verifyExecutionIntent } from '@lody/e2ee-core/protocol';
 import { eraseIdentityPluginCustody } from '../../plugins/identity-plugin-vault';
@@ -734,6 +735,154 @@ async function openWorkspace(
   }
 }
 
+export function makeSegmentedBeforeAnchorBackfill(options: {
+  readonly workspaceId: string;
+  readonly genesisHex: string;
+  readonly credential: string;
+  readonly getHistory: CloudE2eePort['getHistory'];
+  readonly ledger: () => Effect.Effect<import('@lody/e2ee-core/protocol').LedgerView, unknown>;
+  readonly forkJournal: () => import('./realtime-journal').RealtimeJournal;
+  readonly pageLimit?: number;
+  readonly signal?: AbortSignal;
+}) {
+  const limit = options.pageLimit ?? E2EE_HISTORY_MAX_PAGE_RECORDS;
+  return (position: number) =>
+    Effect.gen(function* () {
+      const view = yield* options.ledger();
+      const progressScope = {
+        workspaceId: options.workspaceId,
+        genesis: options.genesisHex,
+        targetPosition: position,
+      };
+      const saved = options.forkJournal().readBackfillProgress(progressScope);
+      let nextIndex = saved ? saved.nextIndex : position;
+      let cursor: string | null = saved ? saved.cursor : null;
+      const hashByPosition = new Map<number, string>(
+        saved ? Object.entries(saved.verifiedHashes).map(([k, v]) => [Number(k), v]) : []
+      );
+      const { Bytes, decodeRecord, hashRecordBytes } = yield* Effect.promise(
+        () => import('@lody/e2ee-core/protocol')
+      );
+      for (let pageCount = 0; pageCount < 256 && nextIndex < view.length; pageCount++) {
+        const historyPage = yield* Effect.tryPromise({
+          try: () =>
+            options.getHistory(
+              cursor
+                ? { workspaceId: options.workspaceId, credential: options.credential, cursor }
+                : {
+                    workspaceId: options.workspaceId,
+                    credential: options.credential,
+                    fromIndex: nextIndex,
+                    limit,
+                  },
+              options.signal
+            ),
+          catch: () => null,
+        });
+        if (!historyPage || historyPage.recordsHex.length === 0) {
+          return null;
+        }
+        if (historyPage.startIndex !== nextIndex) {
+          options.forkJournal().clearBackfillProgress(progressScope);
+          return null;
+        }
+        for (let idx = 0; idx < historyPage.recordsHex.length; idx++) {
+          const pos = nextIndex + idx;
+          if (pos >= view.length) break;
+          const raw = bytes(historyPage.recordsHex[idx]!);
+          const actual = hex(hashRecordBytes(raw).toBytes());
+          if (pos > position) {
+            const decoded = decodeRecord(raw);
+            const priorHash = hashByPosition.get(pos - 1);
+            if (
+              Result.isFailure(decoded) ||
+              decoded.success.body.type !== 'ordinary' ||
+              !priorHash ||
+              hex(decoded.success.body.previousHash.toBytes()) !== priorHash
+            ) {
+              options.forkJournal().clearBackfillProgress(progressScope);
+              return null;
+            }
+          }
+          hashByPosition.set(pos, actual);
+        }
+        nextIndex = Math.min(view.length, nextIndex + historyPage.recordsHex.length);
+        cursor = historyPage.nextCursor;
+        if (nextIndex < view.length) {
+          options.forkJournal().saveBackfillProgress({
+            ...progressScope,
+            nextIndex,
+            cursor,
+            verifiedHashes: Object.fromEntries(
+              [...hashByPosition.entries()].map(([k, v]) => [String(k), v])
+            ),
+          });
+          if (!cursor) break;
+        }
+      }
+      if (nextIndex < view.length) return null;
+      const headAtTip = hashByPosition.get(view.length - 1);
+      const targetHash = hashByPosition.get(position);
+      if (!headAtTip || !targetHash || headAtTip !== hex(view.head.toBytes())) {
+        options.forkJournal().clearBackfillProgress(progressScope);
+        return null;
+      }
+      options.forkJournal().clearBackfillProgress(progressScope);
+      return Result.getOrThrow(Bytes.recordHash(bytes(targetHash)));
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
+}
+
+export function makeForkClaimFeatureHandler(
+  applyForkClaimResolution: (
+    envelopeBytes: Uint8Array
+  ) => Promise<import('./execution-authorization').ForkClaimResolutionOutcome>,
+  handleFeature?: EncryptedFeatureHandler,
+  listPendingOwnerConflicts?: () => Promise<{
+    readonly workspaceId: string;
+    readonly genesis: string;
+    readonly targetMachineDeviceId: string;
+    readonly conflicts: ReadonlyArray<{
+      readonly conflictSignerDeviceId: string;
+      readonly conflictPosition: number;
+      readonly localHead: string;
+      readonly claimedHead: string;
+      readonly recordedAt: number;
+    }>;
+  }>
+): EncryptedFeatureHandler {
+  return async (request, context) => {
+    if (request.method === 'machine/resolve-fork-claim') {
+      const outcome = await applyForkClaimResolution(bytes(request.params.envelopeHex));
+      return outcome._tag === 'Applied'
+        ? {
+            ok: true,
+            result: {
+              type: 'machine/resolve-fork-claim',
+              outcome: outcome.outcome,
+              pendingOwnerConflicts: outcome.pendingOwnerConflicts,
+              resumed: outcome.resumed,
+            },
+          }
+        : { ok: false, error: outcome.reason, code: outcome.reason };
+    }
+    if (request.method === 'machine/list-fork-conflicts' && listPendingOwnerConflicts) {
+      const listing = await listPendingOwnerConflicts();
+      return {
+        ok: true,
+        result: {
+          type: 'machine/list-fork-conflicts',
+          workspaceId: listing.workspaceId,
+          genesis: listing.genesis,
+          targetMachineDeviceId: listing.targetMachineDeviceId,
+          conflicts: [...listing.conflicts],
+        },
+      };
+    }
+    if (!handleFeature) return { ok: false, error: 'not_supported', code: 'not_supported' };
+    return handleFeature(request, context);
+  };
+}
+
 async function openWorkspaceOwned(
   scope: Scope.Closeable,
   options: CliE2eeWorkspaceOptions,
@@ -808,6 +957,8 @@ async function openWorkspaceOwned(
   let clientLossAuthority:
     | { view: import('@lody/e2ee-core/protocol').LedgerView; generation: number }
     | undefined;
+  let onUnknownClaimHook: (() => void) | undefined;
+  let onVerifiedLedgerRetryHook: (() => void) | undefined;
   const opened = await run(
     Effect.gen(function* () {
       const custody = yield* makeCliE2eeCustody({
@@ -838,7 +989,7 @@ async function openWorkspaceOwned(
         try: () =>
           genesisRecordFor(directory, binding, () =>
             options.cloud.getHistory(
-              { workspaceId: options.workspaceId, credential },
+              { workspaceId: options.workspaceId, credential, fromIndex: 0, limit: 1 },
               options.signal
             )
           ),
@@ -854,17 +1005,16 @@ async function openWorkspaceOwned(
         device,
         genesisRecord,
         onUpgradeRequired: () => hooks.onUpgradeRequired?.(),
-        ...(daemonLossProbeEnabled
-          ? {
-              onVerifiedLedger: (
-                view: import('@lody/e2ee-core/protocol').LedgerView,
-                generation: number
-              ) => {
-                clientLossAuthority = { view, generation };
-                daemonLossObserver.changed();
-              },
-            }
-          : {}),
+        onVerifiedLedger: (
+          view: import('@lody/e2ee-core/protocol').LedgerView,
+          generation: number
+        ) => {
+          if (daemonLossProbeEnabled) {
+            clientLossAuthority = { view, generation };
+            daemonLossObserver.changed();
+          }
+          onVerifiedLedgerRetryHook?.();
+        },
         mailbox: mailbox(options.cloud, options.workspaceId, credential, options.signal),
         staging: readEpochGroup
           ? {
@@ -899,10 +1049,28 @@ async function openWorkspaceOwned(
       const sharingRemote = options.cloud.machineSharing
         ? sharingRemoteFromTransport(options.cloud.machineSharing)
         : undefined;
+      const forkJournal = lazyExecutionJournal(
+        join(
+          repositoryDirectory(directory, binding.genesisHash, hex(device.publicKey.toBytes())),
+          'fork-claims.sqlite'
+        ),
+        Date.now
+      );
       const executionAuthorization = yield* makeCliE2eeExecutionAuthorization({
         workspaceId: options.workspaceId,
         credential,
         cloud: options.cloud,
+        forkJournal,
+        onUnknownLedgerClaim: () => onUnknownClaimHook?.(),
+        backfillBeforeAnchor: makeSegmentedBeforeAnchorBackfill({
+          workspaceId: options.workspaceId,
+          genesisHex: binding.genesisHash,
+          credential,
+          getHistory: (input, signal) => options.cloud.getHistory(input, signal),
+          ledger: () => runtime.executionLedger(),
+          forkJournal,
+          signal: options.signal,
+        }),
         sessionSharing: (requester, sessionId, sessionOwnerUserId) =>
           Effect.gen(function* () {
             const state = (yield* runtime.executionLedger()).inspectState();
@@ -1490,9 +1658,10 @@ async function openWorkspaceOwned(
                   credential: opened.credential,
                   ...(cursor
                     ? { cursor, checkpoint }
-                    : status.position
-                      ? { after: status.position }
-                      : {}),
+                    : {
+                        fromIndex: status.position ? status.length : 0,
+                        limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+                      }),
                 },
                 options.signal
               )
@@ -1544,6 +1713,7 @@ async function openWorkspaceOwned(
             confirmRead();
             authorityConfirmedAt = startedAt;
             hooks.onAuthorityConfirmed?.(startedAt);
+            onVerifiedLedgerRetryHook?.();
           }
         }
         let waitingForKey = false;
@@ -1703,6 +1873,19 @@ async function openWorkspaceOwned(
   // In J08 the daemon's machine credential stays valid, so the ledger refresh is
   // what observes the revoked desktop; a revoked machine takes the exact-code path.
   startAuthorityCheck();
+  onUnknownClaimHook = () => requestAuthorityCheck();
+  let retryingPendingClaims = false;
+  const triggerPendingClaimRetry = () => {
+    if (closed || retryingPendingClaims) return;
+    retryingPendingClaims = true;
+    void run(opened.executionAuthorization.retryPendingLedgerClaims())
+      .catch(() => undefined)
+      .finally(() => {
+        retryingPendingClaims = false;
+      });
+  };
+  onVerifiedLedgerRetryHook = triggerPendingClaimRetry;
+  triggerPendingClaimRetry();
   const intentGenesis = Result.getOrThrow(IntentBytes.genesisHash(bytes(binding.genesisHash)));
   const authorizeScheduleExecution = (
     request: ScheduleAuthorizationRequest,
@@ -1717,6 +1900,7 @@ async function openWorkspaceOwned(
       executionTarget,
       ledger: () => opened.runtime.executionLedger(),
       refreshLedger: opened.executionAuthorization.refreshLedger,
+      checkLedgerClaim: opened.executionAuthorization.checkLedgerClaim,
       authorizeExecution: opened.executionAuthorization.authorizeExecution,
       isExecutionOpen: () => !closed,
     });
@@ -1729,6 +1913,8 @@ async function openWorkspaceOwned(
     openDispatch: dispatchNative.openDispatch,
     ledger: () => opened.runtime.executionLedger(),
     refreshLedger: opened.executionAuthorization.refreshLedger,
+    authorizeExecution: opened.executionAuthorization.authorizeExecution,
+    checkLedgerClaim: opened.executionAuthorization.checkLedgerClaim,
   });
   /** This machine's own signed intent for an input it writes, in the same commit
    * (owner decision 2026-11-10): derived work, scheduled runs and automations. */
@@ -1859,6 +2045,12 @@ async function openWorkspaceOwned(
     authorizeScheduleExecution,
     authorizeScheduleExecutionLegacy: (request: ScheduleAuthorizationRequest, doc: LoroDoc) =>
       run(authorizeScheduleExecution(request, doc)),
+    applyForkClaimResolution: (envelopeBytes: Uint8Array) =>
+      run(opened.executionAuthorization.applyForkClaimResolution(envelopeBytes)),
+    listForkConflicts: (filter?: {
+      readonly status?: 'pending' | 'resolved';
+      readonly ownerOnly?: boolean;
+    }) => run(opened.executionAuthorization.listForkConflicts(filter)),
     resolveVerifiedExecutionOriginal,
     ledgerIdentity: {
       ownsDevice: (device: string) =>
@@ -1996,6 +2188,12 @@ async function openWorkspaceOwned(
                 })
               ),
           });
+          const resolveForkClaimFeature = makeForkClaimFeatureHandler(
+            (envelopeBytes) =>
+              run(opened.executionAuthorization.applyForkClaimResolution(envelopeBytes)),
+            handleFeature,
+            () => run(opened.executionAuthorization.listPendingOwnerConflicts())
+          );
           let attempts = 0;
           rpcFiber = yield* Effect.forkIn(
             Effect.scoped(
@@ -2018,19 +2216,17 @@ async function openWorkspaceOwned(
                   client,
                   trace,
                 });
-                const receiveFeature = handleFeature
-                  ? yield* makeEncryptedFeatureReceiver({
-                      workspaceId: options.workspaceId,
-                      genesis: binding.genesisHash,
-                      machineId,
-                      native: dispatchNative,
-                      journal: rpcJournal,
-                      ...featureAuthorization,
-                      isOpen: () => !closed,
-                      handle: handleFeature,
-                      client,
-                    })
-                  : undefined;
+                const receiveFeature = yield* makeEncryptedFeatureReceiver({
+                  workspaceId: options.workspaceId,
+                  genesis: binding.genesisHash,
+                  machineId,
+                  native: dispatchNative,
+                  journal: rpcJournal,
+                  ...featureAuthorization,
+                  isOpen: () => !closed,
+                  handle: resolveForkClaimFeature,
+                  client,
+                });
                 let failureReported = false;
                 yield* makeEncryptedRpcListener({
                   workspaceId: options.workspaceId,
@@ -2096,18 +2292,16 @@ async function openWorkspaceOwned(
                   offer,
                   trace,
                 });
-                const receiveFeature = handleFeature
-                  ? yield* makeEncryptedFeatureReceiver({
-                      workspaceId: options.workspaceId,
-                      genesis: binding.genesisHash,
-                      machineId,
-                      native: dispatchNative,
-                      journal: rpcJournal,
-                      ...featureAuthorization,
-                      isOpen: () => !closed,
-                      handle: handleFeature,
-                    })
-                  : undefined;
+                const receiveFeature = yield* makeEncryptedFeatureReceiver({
+                  workspaceId: options.workspaceId,
+                  genesis: binding.genesisHash,
+                  machineId,
+                  native: dispatchNative,
+                  journal: rpcJournal,
+                  ...featureAuthorization,
+                  isOpen: () => !closed,
+                  handle: resolveForkClaimFeature,
+                });
                 return yield* runMachineIrohListener({
                   native: iroh,
                   relays,
@@ -2214,6 +2408,7 @@ async function openWorkspaceOwned(
       if (authorityConfirmedAt) hooks.onAuthorityConfirmed?.(authorityConfirmedAt);
       else void refreshInBackground();
       startAuthorityCheck();
+      triggerPendingClaimRetry();
     },
     /** Join the current refresh without requesting another round. */
     settleRefresh: () => refresh ?? Promise.resolve(),
