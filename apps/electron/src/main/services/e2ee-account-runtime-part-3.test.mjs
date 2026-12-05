@@ -923,6 +923,35 @@ void test('after a failed first delivery, main retries the account-pairing key o
   )
 })
 
+void test('a newer request for keys already admitted receives the admission still in force', async (t) => {
+  const { f, newDevice, requester, approving, appended } = await accountPairingFixture(t)
+  const approve = async (request) => {
+    const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+    return Effect.runPromise(
+      approving.approveAccountPairing({
+        pairingString: request.pairingString,
+        requestId: preview.requestId,
+        workspaceIds: [f.workspaceId]
+      })
+    )
+  }
+  const earlier = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.deepEqual((await approve(earlier)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  await Effect.runPromise(requester.cancelAccountPairing())
+  const newer = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.notEqual(newer.pairingString, earlier.pairingString)
+  assert.deepEqual((await approve(newer)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  assert.equal(appended.length, 1)
+  const joined = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(joined.status, 'joined')
+  const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
+  assert.equal(opened.deviceKind, 'personal')
+})
+
 void test('an approver retrying a lost append reply publishes nothing once the new device was revoked', async (t) => {
   const { f, approver, genesisHash, cloud, requester, approving } = await accountPairingFixture(t)
   const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHash, 'hex')))

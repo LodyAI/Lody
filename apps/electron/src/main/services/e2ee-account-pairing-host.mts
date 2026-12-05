@@ -106,6 +106,11 @@ export interface AccountPairingOwner {
       page: E2eeWorkspaceHistoryPage
     ): Effect.Effect<unknown, unknown>
     ledgerView(workspaceId: string): Effect.Effect<{ recordsHex: readonly string[] }, unknown>
+    /** The admission still in force for the row's device, delivered again instead of signed. */
+    accountAdmissionOriginal(
+      workspaceId: string,
+      row: { possessionEvidence: Uint8Array }
+    ): Effect.Effect<Uint8Array | null, unknown>
     /** Whether a personal admission is on the verified chain and its device is still a
      * current personal device of the signer's membership. */
     accountAdmissionInstallable(
@@ -441,6 +446,8 @@ export function makeDesktopAccountPairingWorkspaces(
             current.host.signAccountAdmission(workspaceId, row)
           )
         }),
+      original: (row) =>
+        owner(workspaceId, (current) => current.host.accountAdmissionOriginal(workspaceId, row)),
       append: (requestId, record, credentialHash, evidence) =>
         Effect.gen(function* () {
           const appended = yield* Effect.result(

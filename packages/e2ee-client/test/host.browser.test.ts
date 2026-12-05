@@ -103,6 +103,9 @@ it.each(['chromium', 'webkit'] as const)(
       const race = await call(page, 'accountApproveRace');
       expect(race.ok, JSON.stringify(race)).toBe(true);
       expect(race.value).toEqual({ distinct: true, loser: 'lost', winner: 'committed' });
+      const original = await call(page, 'accountApproveOriginal');
+      expect(original.ok, JSON.stringify(original)).toBe(true);
+      expect(original.value).toEqual({ onLedger: true, settled: 'committed', unadmitted: null });
     } finally {
       await context?.close();
       await rm(dir, { recursive: true, force: true });

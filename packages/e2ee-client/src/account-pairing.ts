@@ -8,6 +8,11 @@ import type {
 } from '@lody/cloud-api';
 import {
   PAIRING_REQUEST_MAX_LIFETIME_MS,
+  decodeRecord,
+  deviceIdHex,
+  hasVerifiedRecordHash,
+  verifyDeviceEvidence,
+  type LedgerView,
   checkPairingRequestLifetime,
   decodePairingApproval,
   decodePairingRequest,
@@ -77,6 +82,62 @@ const rowAdmissionKey = (row: PairingRequestRow): Uint8Array => {
  */
 export const admissionRecordHash = (record: Uint8Array): Uint8Array =>
   hashRecordBytes(record).toBytes();
+
+/**
+ * The admission still in force for the device a new request row names, for delivering it
+ * again instead of signing a second one (an expired or replaced request for keys already
+ * admitted). The row's `possess/v3` evidence must verify for the membership of `signer`,
+ * this approving personal device. Returns the original personal tag 4 from `records` whose
+ * hash is on the verified chain and whose device is still a current personal device of
+ * that membership, or `null` when the device is not admitted (the caller signs anew).
+ */
+export const originalAccountAdmission = (input: {
+  readonly view: LedgerView;
+  readonly signer: Uint8Array;
+  readonly possessionEvidence: Uint8Array;
+  readonly records: Iterable<Uint8Array>;
+}): Result.Result<Uint8Array | null, unknown> =>
+  Result.gen(function* () {
+    const state = input.view.inspectState();
+    const own = state.devices.get(deviceIdHex(input.signer));
+    if (own?.kind !== 'personal') return yield* Result.fail(fail('invalid-input'));
+    const evidence = new Uint8Array(input.possessionEvidence);
+    const keyBundle = yield* evidenceKeyBundle(evidence);
+    yield* verifyDeviceEvidence(evidence, {
+      genesis: input.view.genesis,
+      targetMembershipId: own.membershipId,
+      kind: 'personal',
+      keyBundle,
+      possessionDigest: possessionDigestOf(evidence),
+    });
+    const target = deviceIdHex(deviceIdOf(keyBundle));
+    const device = state.devices.get(target);
+    if (device?.kind !== 'personal' || !device.membershipId.equals(own.membershipId)) return null;
+    for (const record of input.records) {
+      const decoded = decodeRecord(record);
+      if (
+        Result.isSuccess(decoded) &&
+        decoded.success.body.type === 'ordinary' &&
+        decoded.success.body.operation.type === 'admitDevice' &&
+        decoded.success.body.operation.kind === 'personal' &&
+        deviceIdHex(deviceIdOf(decoded.success.body.operation.keyBundle)) === target &&
+        Result.getOrElse(hasVerifiedRecordHash(input.view, hashRecordBytes(record)), () => false)
+      )
+        return new Uint8Array(record);
+    }
+    return null;
+  });
+
+/** Journal request id of an admission delivered again rather than signed: it is never appended. */
+const ORIGINAL_REQUEST_PREFIX = 'account-device-original-';
+/** The signer of a journaled admission, which an approval row names; a record this host
+ * signed and cannot decode is never published, so its own deviceId stands. */
+const approverOf = (record: Uint8Array, self: Uint8Array): Uint8Array => {
+  const decoded = decodeRecord(record);
+  return Result.isSuccess(decoded) && decoded.success.body.type === 'ordinary'
+    ? decoded.success.body.signer.toBytes()
+    : self;
+};
 
 /** One admission an approval publishes, from the approver's journal. */
 export interface PairingApprovalAdmission {
@@ -224,6 +285,10 @@ export interface AccountPairingApproverWorkspace {
    * prepares and signs one personal `AdmitDevice` for it against the latest verified
    * ledger. No network; the caller journals the result before using it. */
   sign(row: PairingRequestRow): Effect.Effect<{ requestId: string; record: Uint8Array }, unknown>;
+  /** The admission still in force for the row's device in this device's verified ledger
+   * ({@link originalAccountAdmission}), after verifying the row's evidence; `null` when
+   * the device is not admitted. An approval delivers it again instead of signing. */
+  original?(row: PairingRequestRow): Effect.Effect<Uint8Array | null, unknown>;
   /** Appends the exact journaled original with the row's exact evidence, bound to the
    * new device's credential hash, then refreshes the verified ledger. Repeating it is
    * safe and never re-signs. */
@@ -449,6 +514,11 @@ export function makeAccountPairing(input: {
   /** Per request: whether a verified approval arrived, and the genesis set it covers.
    * Kept across polls so a later failed claim never forgets an approval already seen. */
   const coverage = new Map<string, { seen: boolean; approved: Set<string> }>();
+  /** Exact approvals per request whose `approverDeviceId` this device already matched with
+   * the signer of the first row's admission. The first workspace leaves the requester list
+   * once it joins, so later rounds for the remaining rows rely on this check. In memory,
+   * like the request secret it depends on. */
+  const verifiedApprovals = new Map<string, Set<string>>();
   /** Each workspace this device listed for pairing, by genesis. A workspace that
    * joined needs no pairing afterwards and leaves the requester list, while the
    * request still names it. */
@@ -731,19 +801,24 @@ export function makeAccountPairing(input: {
             continue;
           // The approval is accepted only while this device's own expiry holds.
           if (Result.isFailure(checkPairingRequestLifetime(request, now()))) return;
-          const first = approval.success.rows[0];
-          const firstWorkspace = workspaces.find(
-            (item) => first && hex(item.genesis) === hex(first.genesis)
-          );
-          if (!first || !firstWorkspace) continue;
-          const signer = yield* Effect.result(
-            firstWorkspace.admissionSigner(first.admissionRecordHash)
-          );
-          if (Result.isFailure(signer)) {
-            rememberDesktopE2eeFailure('account-pairing-approver', signer.failure);
-            continue;
+          const verified = verifiedApprovals.get(row.lookup_id) ?? new Set<string>();
+          if (!verified.has(published.approvalHex)) {
+            const first = approval.success.rows[0];
+            const firstWorkspace = workspaces.find(
+              (item) => first && hex(item.genesis) === hex(first.genesis)
+            );
+            if (!first || !firstWorkspace) continue;
+            const signer = yield* Effect.result(
+              firstWorkspace.admissionSigner(first.admissionRecordHash)
+            );
+            if (Result.isFailure(signer)) {
+              rememberDesktopE2eeFailure('account-pairing-approver', signer.failure);
+              continue;
+            }
+            if (hex(signer.success) !== hex(approval.success.approverDeviceId)) continue;
+            verified.add(published.approvalHex);
+            verifiedApprovals.set(row.lookup_id, verified);
           }
-          if (hex(signer.success) !== hex(approval.success.approverDeviceId)) continue;
           const covers = coverage.get(row.lookup_id) ?? { seen: false, approved: new Set() };
           covers.seen = true;
           for (const approved of approval.success.rows)
@@ -1139,6 +1214,28 @@ export function makeAccountPairing(input: {
                 }
                 return yield* Effect.fail(fail('pairing-tampered'));
               }
+              const original = workspace.original
+                ? yield* Effect.result(workspace.original(row))
+                : Result.succeed(null);
+              if (Result.isFailure(original)) {
+                if (refusesApproval(original.failure)) return yield* Effect.fail(original.failure);
+                rememberDesktopE2eeFailure('account-pairing-original', original.failure);
+                outcomes.set(workspace.workspaceId, 'not-admitted');
+                continue;
+              }
+              if (original.success) {
+                yield* sql(
+                  store.insertAdmission({
+                    workspaceId: workspace.workspaceId,
+                    signingKey: hex(rowAdmissionKey(row)),
+                    genesis: hex(workspace.genesis),
+                    lookupId,
+                    requestId: `${ORIGINAL_REQUEST_PREFIX}${hex(admissionRecordHash(original.success)).slice(0, 32)}`,
+                    record: original.success,
+                  })
+                );
+                continue;
+              }
               const signed = yield* Effect.result(workspace.sign(row));
               if (Result.isFailure(signed)) {
                 if (refusesApproval(signed.failure)) return yield* Effect.fail(signed.failure);
@@ -1169,14 +1266,17 @@ export function makeAccountPairing(input: {
               if (!journaled) continue;
               toAppend.push({ workspace, row, journaled });
             }
-            const appendBatch = toAppend[0]?.workspace.batch;
+            const isOriginal = (journaled: AdmissionRow) =>
+              journaled.request_id.startsWith(ORIGINAL_REQUEST_PREFIX);
+            const fresh = toAppend.filter(({ journaled }) => !isOriginal(journaled));
+            const appendBatch = fresh[0]?.workspace.batch;
             const batchAppended =
               appendBatch &&
-              toAppend.length > 0 &&
-              toAppend.every((item) => item.workspace.batch === appendBatch)
+              fresh.length > 0 &&
+              fresh.every((item) => item.workspace.batch === appendBatch)
                 ? yield* Effect.result(
                     appendBatch.append(
-                      toAppend.map(({ workspace, row, journaled }) => ({
+                      fresh.map(({ workspace, row, journaled }) => ({
                         workspace,
                         requestId: journaled.request_id,
                         record: new Uint8Array(journaled.record),
@@ -1194,14 +1294,16 @@ export function makeAccountPairing(input: {
                     Result.isSuccess(batchAppended) &&
                     batchAppended.success.has(workspace.workspaceId)
                     ? Effect.succeed(batchAppended.success.get(workspace.workspaceId)!)
-                    : Effect.result(
-                        workspace.append(
-                          journaled.request_id,
-                          new Uint8Array(journaled.record),
-                          row.credentialHash,
-                          row.possessionEvidence
-                        )
-                      ),
+                    : isOriginal(journaled) && workspace.settleAppend
+                      ? Effect.result(workspace.settleAppend(new Uint8Array(journaled.record)))
+                      : Effect.result(
+                          workspace.append(
+                            journaled.request_id,
+                            new Uint8Array(journaled.record),
+                            row.credentialHash,
+                            row.possessionEvidence
+                          )
+                        ),
                   (appended) => ({ workspace, row, journaled, appended })
                 ),
               { concurrency: WORKSPACE_CONCURRENCY }
@@ -1276,7 +1378,10 @@ export function makeAccountPairing(input: {
                 yield* fromResult(pairingRequestDigest(request), 'corrupt'),
                 deliverable.map((item) => ({
                   genesis: item.workspace.genesis,
-                  approver: item.workspace.deviceId,
+                  approver: approverOf(
+                    new Uint8Array(item.journaled.record),
+                    item.workspace.deviceId
+                  ),
                   record: new Uint8Array(item.journaled.record),
                 }))
               );

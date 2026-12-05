@@ -1669,7 +1669,10 @@ describe('account pairing approval v2 (formats-v1 §17.2)', () => {
     );
   });
 
-  it('installs the vector approval but refuses one naming the approver of the second row', async () => {
+  /** The new device of the #3851 vector: its request, secret and expiry, with each
+   * workspace's verified history holding that workspace's genesis, tag 9 and admission. A
+   * workspace that joined leaves the requester list, as it does on every host. */
+  const vectorRequester = (failFirstInstall: readonly string[] = []) => {
     const bytes = (value: string) => Uint8Array.from(Buffer.from(value, 'hex'));
     const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
     const vectorRequest = Result.getOrThrow(
@@ -1677,6 +1680,7 @@ describe('account pairing approval v2 (formats-v1 §17.2)', () => {
     );
     const published: { approvalHex: string; approvalTagHex: string }[] = [];
     const installed: string[] = [];
+    const failing = new Set(failFirstInstall);
     const requester = makeAccountPairing({
       store: memoryStore(),
       now: () => pairingV2.request.expiresAt - 60_000,
@@ -1705,43 +1709,55 @@ describe('account pairing approval v2 (formats-v1 §17.2)', () => {
       approverWorkspaces: () => Effect.succeed([]),
       requesterWorkspaces: () =>
         Effect.succeed(
-          pairingV2.workspaces.map((workspace) => {
-            const row = vectorRequest.rows.find((item) => hex(item.genesis) === workspace.genesis)!;
-            const history = [
-              workspace.genesisRecordHex,
-              workspace.tag9RecordHex,
-              workspace.admissionRecordHex,
-            ].map(bytes);
-            return {
-              workspaceId: workspace.name,
-              name: workspace.name,
-              genesis: bytes(workspace.genesis),
-              identity: () =>
-                Effect.succeed({
-                  possessionEvidence: row.possessionEvidence,
-                  credentialHash: row.credentialHash,
-                }),
-              admissionSigner: (hash: Uint8Array) =>
-                Effect.suspend(() => {
-                  const record = history.find(
-                    (item) => hex(hashRecordBytes(item).toBytes()) === hex(hash)
-                  );
-                  const decoded = record ? decodeRecord(record) : undefined;
-                  return decoded &&
-                    Result.isSuccess(decoded) &&
-                    decoded.success.body.type === 'ordinary'
-                    ? Effect.succeed(decoded.success.body.signer.toBytes())
-                    : Effect.fail(new Error('synthetic missing admission'));
-                }),
-              acceptHistory: (hash: Uint8Array) =>
-                Effect.sync(() => {
-                  expect(hex(hash)).toBe(workspace.admissionRecordHash);
-                  installed.push(workspace.name);
-                }),
-            };
-          })
+          pairingV2.workspaces
+            .filter((workspace) => !installed.includes(workspace.name))
+            .map((workspace) => {
+              const row = vectorRequest.rows.find(
+                (item) => hex(item.genesis) === workspace.genesis
+              )!;
+              const history = [
+                workspace.genesisRecordHex,
+                workspace.tag9RecordHex,
+                workspace.admissionRecordHex,
+              ].map(bytes);
+              return {
+                workspaceId: workspace.name,
+                name: workspace.name,
+                genesis: bytes(workspace.genesis),
+                identity: () =>
+                  Effect.succeed({
+                    possessionEvidence: row.possessionEvidence,
+                    credentialHash: row.credentialHash,
+                  }),
+                admissionSigner: (hash: Uint8Array) =>
+                  Effect.suspend(() => {
+                    const record = history.find(
+                      (item) => hex(hashRecordBytes(item).toBytes()) === hex(hash)
+                    );
+                    const decoded = record ? decodeRecord(record) : undefined;
+                    return decoded &&
+                      Result.isSuccess(decoded) &&
+                      decoded.success.body.type === 'ordinary'
+                      ? Effect.succeed(decoded.success.body.signer.toBytes())
+                      : Effect.fail(new Error('synthetic missing admission'));
+                  }),
+                acceptHistory: (hash: Uint8Array) =>
+                  Effect.suspend(() => {
+                    expect(hex(hash)).toBe(workspace.admissionRecordHash);
+                    if (failing.delete(workspace.name))
+                      return Effect.fail(new Error('synthetic transient install failure'));
+                    installed.push(workspace.name);
+                    return Effect.void;
+                  }),
+              };
+            })
         ),
     });
+    return { requester, published, installed };
+  };
+
+  it('installs the vector approval but refuses one naming the approver of the second row', async () => {
+    const { requester, published, installed } = vectorRequester();
     await Effect.runPromise(
       requester.requestAccountPairing({ expiresAt: pairingV2.request.expiresAt })
     );
@@ -1759,5 +1775,21 @@ describe('account pairing approval v2 (formats-v1 §17.2)', () => {
     expect(installed.sort()).toEqual(
       pairingV2.workspaces.map((workspace) => workspace.name).sort()
     );
+  });
+
+  it('retries the second workspace of a verified approval after the first one joined', async () => {
+    const [first, second] = pairingV2.workspaces.map((workspace) => workspace.name);
+    const { requester, published, installed } = vectorRequester([second!]);
+    await Effect.runPromise(
+      requester.requestAccountPairing({ expiresAt: pairingV2.request.expiresAt })
+    );
+    published.push({
+      approvalHex: pairingV2.approval.approvalBytes,
+      approvalTagHex: pairingV2.approval.approvalTag,
+    });
+    await Effect.runPromise(requester.accountPairingRequest());
+    expect(installed).toEqual([first]);
+    await Effect.runPromise(requester.accountPairingRequest());
+    expect(installed).toEqual([first, second]);
   });
 });

@@ -2,7 +2,11 @@ import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
 import { accountUserId, hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
-import { deviceEvidence } from '../../e2ee-core/test/ledger-devices';
+import {
+  admitDeviceOperation,
+  deviceEvidence,
+  testDevice,
+} from '../../e2ee-core/test/ledger-devices';
 import { pairingEvidence } from './pairing-evidence';
 import {
   makeAccountE2eeRuntime,
@@ -210,6 +214,58 @@ describe('portable account pairing requester', () => {
     );
     expect(JSON.stringify(refused)).toContain('invalid-ledger');
     expect(accepted).toEqual([]);
+  });
+
+  it('installs an admission still in force that is delivered again for a newer request of the same keys', async () => {
+    const f = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
+    const laptop = testDevice(12);
+    const fields = {
+      genesis: f.context.genesis.toBytes(),
+      membershipId: new Uint8Array(16).fill(10),
+      kind: 'personal' as const,
+    };
+    const operation = admitDeviceOperation(laptop, fields) as unknown[];
+    operation[3] = new Uint8Array(32).fill(0x5e);
+    f.append(operation as never);
+    const genesisHash = hex(f.context.genesis.toBytes());
+    const newer = asked(f, deviceEvidence(laptop, fields).evidence);
+    const accepted: unknown[] = [];
+    const req = makePortableAccountPairingRequester({
+      workspaces: () => [{ workspaceId: 'w1', name: 'Alpha', genesisHash }],
+      host: () =>
+        Effect.succeed({
+          workspaceId: 'w1',
+          genesisHash,
+          prepareAccountIdentity: () => Effect.succeed(newer),
+          pendingPersonalJoin: () => Effect.succeed(null),
+          acceptAccountHistory: (value) => Effect.sync(() => void accepted.push(value)),
+        }),
+      history: () =>
+        Effect.succeed({
+          workspaceId: 'w1',
+          genesisHash,
+          checkpoint: { length: f.records().length, headHash: hex(f.view().head.toBytes()) },
+          startIndex: 0,
+          recordsHex: f.records().map(hex),
+          position: 'opaque/final',
+          nextCursor: null,
+        }),
+      accountId: 'acc1',
+    });
+    const [workspace] = await Effect.runPromise(req());
+    const original = hashRecordBytes(f.records().at(-1)!).toBytes();
+    const forged = await Effect.runPromiseExit(
+      workspace!.acceptHistory(
+        original,
+        asked(
+          f,
+          deviceEvidence(laptop, { ...fields, membershipId: new Uint8Array(16).fill(11) }).evidence
+        )
+      )
+    );
+    expect(JSON.stringify(forged)).toContain('invalid-ledger');
+    await Effect.runPromise(workspace!.acceptHistory(original, newer));
+    expect(accepted).toHaveLength(1);
   });
 
   it('names the signer of the admission record a hash finds in verified history', async () => {

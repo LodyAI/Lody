@@ -837,6 +837,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             deviceId: toHex(lease.session.binding.deviceId.toBytes()),
             sign: (row: { possessionEvidence: Uint8Array }) => run(approval.sign(row)),
             settle: (record: Uint8Array, refresh = true) => run(approval.settle(record, refresh)),
+            original: (row: { possessionEvidence: Uint8Array }) => run(approval.original(row)),
             checkpoint: () => run(approval.checkpoint()),
             ingest: (page: Parameters<typeof approval.ingest>[0]) => run(approval.ingest(page)),
             prepareDelivery: (recipient: string) => run(approval.prepareDelivery(recipient)),

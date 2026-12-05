@@ -50,6 +50,7 @@ import {
   transportKeyHex,
 } from '@lody/e2ee-core/protocol';
 import { VerifiedLedgerError } from '@lody/e2ee-core';
+import { originalAccountAdmission } from './account-pairing';
 import {
   makeStreamsUpdateBinding,
   makeRealtimeContentBinding,
@@ -1148,16 +1149,16 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           })),
         };
       });
-    /** The admitted personal device a record from this signer admits, if the current
-     * verified ledger already contains it. Signing keys are never admitted twice. */
+    /** The admitted personal device a personal admission record admits, if the current
+     * verified ledger already contains it: this device's own original, or an admission
+     * still in force that it delivers again. Signing keys are never admitted twice. */
     const ownAdmission = (record: Uint8Array) =>
       Effect.gen(function* () {
         const signed = yield* Effect.fromResult(decodeRecord(new Uint8Array(record)));
         if (
           signed.body.type !== 'ordinary' ||
           signed.body.operation.type !== 'admitDevice' ||
-          signed.body.operation.kind !== 'personal' ||
-          !signed.body.signer.equals(selfDeviceId)
+          signed.body.operation.kind !== 'personal'
         )
           return yield* fail('invalid-input');
         const view = yield* admitted();
@@ -1335,6 +1336,28 @@ export const openPersonalSession = Effect.fnUntraced(function* (
                 record: yield* signLedgerRecord(proposal, ledgerSigner),
                 evidence,
               };
+            })
+          )
+        ),
+      /** The admission still in force for the row's device, read from the ledger log and
+       * checked against the verified chain ({@link originalAccountAdmission}); `null`
+       * without a network read when the device is not admitted. */
+      original: (row: { possessionEvidence: Uint8Array }) =>
+        run(
+          serialRound(
+            Effect.gen(function* () {
+              const view = yield* admitted();
+              const keyBundle = yield* Effect.fromResult(evidenceKeyBundle(row.possessionEvidence));
+              if (!view.inspectState().devices.has(deviceIdHex(deviceIdOf(keyBundle)))) return null;
+              const read = yield* log.read(prepared.binding.genesis);
+              return yield* Effect.fromResult(
+                originalAccountAdmission({
+                  view,
+                  signer: selfDeviceId.toBytes(),
+                  possessionEvidence: row.possessionEvidence,
+                  records: read.records,
+                })
+              );
             })
           )
         ),

@@ -17,6 +17,7 @@ import {
   deviceTransportKey,
   evidenceKeyBundle,
   possessionDigestOf,
+  verifyDeviceEvidence,
   type Bytes,
   type DecodedRecord,
   type LedgerView,
@@ -203,11 +204,12 @@ const admissionIn = (
     .find((bytes) => toHex(recordHashOf(bytes)) === toHex(hash));
 
 /**
- * Whether a decoded record is an ordinary personal `admitDevice` (tag 4) that admits
- * exactly what this request asked for: the requested row's key bundle (its deviceId hashes
- * all four public keys) and possession digest, which must also name this device's retained
- * key bundle, with the admitted device in the verified view as a personal device of this
- * account's membership.
+ * Whether a decoded record is an ordinary personal `admitDevice` (tag 4) that admits the
+ * device this request asked for: the requested row's key bundle (its deviceId hashes all
+ * four public keys), which must also be this device's retained key bundle, admitted as a
+ * current personal device of this account's membership. The row's own `possess/v3`
+ * evidence must verify for that membership; its digest may differ from the record's when
+ * an admission still in force is delivered again for a newer request.
  */
 const admitsIdentity = (
   view: LedgerView,
@@ -229,13 +231,21 @@ const admitsIdentity = (
   const admittedId = toHex(deviceIdOf(body.operation.keyBundle));
   if (
     admittedId !== toHex(deviceIdOf(asked.success)) ||
-    admittedId !== toHex(deviceIdOf(retained.success)) ||
-    toHex(body.operation.possessionDigest.toBytes()) !==
-      toHex(possessionDigestOf(requested.possessionEvidence).toBytes())
+    admittedId !== toHex(deviceIdOf(retained.success))
   )
     return false;
   const device = view.inspectState().devices.get(deviceIdHex(fromHex(admittedId)));
-  return device?.kind === 'personal' && toHex(device.membershipId.toBytes()) === membershipId;
+  if (device?.kind !== 'personal' || toHex(device.membershipId.toBytes()) !== membershipId)
+    return false;
+  return Result.isSuccess(
+    verifyDeviceEvidence(requested.possessionEvidence, {
+      genesis: view.genesis,
+      targetMembershipId: device.membershipId,
+      kind: 'personal',
+      keyBundle: asked.success,
+      possessionDigest: possessionDigestOf(requested.possessionEvidence),
+    })
+  );
 };
 
 /** The account-pairing identity of one workspace on this device. */
@@ -648,6 +658,8 @@ export interface AccountPairingApproverSession {
     sign(row: {
       possessionEvidence: Uint8Array;
     }): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>;
+    /** The admission still in force for the row's device, delivered again instead of signed. */
+    original?(row: { possessionEvidence: Uint8Array }): Effect.Effect<Uint8Array | null, unknown>;
     settle(
       record: Uint8Array,
       refresh?: boolean
@@ -846,6 +858,9 @@ export function makePortableAccountPairingApprover(input: {
           ),
         refresh: () => Effect.asVoid(session.refresh()),
         sign: (row) => approval.sign(row),
+        ...(approval.original
+          ? { original: (row: { possessionEvidence: Uint8Array }) => approval.original!(row) }
+          : {}),
         append: (requestId, record, credentialHash, evidence) =>
           Effect.gen(function* () {
             const appended = yield* Effect.result(

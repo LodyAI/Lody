@@ -106,6 +106,7 @@ import type { ScheduleDocument } from '@lody/shared'
 import { encryptedWorkspaceRoom } from '@lody/shared/workspace-streams-content'
 type E2eeWorkspaceHistoryPage = Parameters<E2eeWorkspaceRuntime['ingestLedgerRecords']>[1]
 import type { E2eeRuntimeLedgerView, E2eeRuntimeStatus } from '@lody/platform'
+import { originalAccountAdmission } from '@lody/e2ee-client/account-pairing'
 import { desktopE2eePorts, type DesktopE2eeCustody } from '../e2ee-custody.mjs'
 import type { makeDesktopE2eeBootstrap } from './e2ee-bootstrap.mjs'
 
@@ -383,6 +384,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         ) => Effect.Effect<{ id: string; frameHex: string } | null, unknown>
         keyDeliveryTarget: (device: string) => Effect.Effect<boolean, unknown>
         accountAdmissionInstallable: (record: Uint8Array) => Effect.Effect<boolean, unknown>
+        accountAdmissionOriginal: (row: {
+          possessionEvidence: Uint8Array
+        }) => Effect.Effect<Uint8Array | null, unknown>
         keyDeliveryEvidence: (
           recipient: string
         ) => Effect.Effect<
@@ -2051,6 +2055,19 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               const admitted = state.devices.get(device as DeviceIdHex)
               return Boolean(admitted && state.members.has(hex(admitted.membershipId.toBytes())))
             }),
+          accountAdmissionOriginal: (row: { possessionEvidence: Uint8Array }) =>
+            Effect.gen(function* () {
+              const view = yield* verified.current()
+              const records = yield* sql(() => rows().map((item) => new Uint8Array(item.record)))
+              return yield* Effect.fromResult(
+                originalAccountAdmission({
+                  view,
+                  signer: device.ledgerSigner.deviceId,
+                  possessionEvidence: row.possessionEvidence,
+                  records
+                })
+              )
+            }),
           accountAdmissionInstallable: (record: Uint8Array) =>
             Effect.map(verified.current(), (view) => {
               const decoded = decodeRecord(record)
@@ -2665,6 +2682,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       /** Whether this device's verified ledger makes `device` a key distribution target. */
       keyDeliveryTarget: (workspaceId: string, device: string) =>
         run(Effect.flatMap(openWorkspace(workspaceId), (entry) => entry.keyDeliveryTarget(device))),
+      /** The admission still in force for the row's device, to deliver again instead of signing. */
+      accountAdmissionOriginal: (workspaceId: string, row: { possessionEvidence: Uint8Array }) =>
+        run(
+          Effect.flatMap(openWorkspace(workspaceId), (entry) => entry.accountAdmissionOriginal(row))
+        ),
       /** Whether `record` is a personal admission on this device's verified chain whose
        * device is still a current personal device of its signer's active membership. */
       accountAdmissionInstallable: (workspaceId: string, record: Uint8Array) =>

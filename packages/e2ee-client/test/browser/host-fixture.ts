@@ -1456,6 +1456,31 @@ export async function invoke(action: string) {
               access: access.workspaceId === offer.workspaceId && access.credential.length === 64,
             };
           }
+          case 'accountApproveOriginal': {
+            const evidenceOf = (signing: number, encryption: number, seed: number) =>
+              Effect.gen(function* () {
+                const device = yield* importBrowserDevice({
+                  signingPrivate: new Uint8Array(32).fill(signing),
+                  encryptionPrivate: new Uint8Array(32).fill(encryption),
+                }).pipe(Scope.provide(scope));
+                const proof = yield* prepareDeviceAdmission({
+                  genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
+                  membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
+                  kind: 'personal',
+                  signer: yield* ledgerSignerOf(device, seed),
+                });
+                return { possessionEvidence: proof.evidence };
+              });
+            const original = yield* session!.accountApproval.original(
+              yield* evidenceOf(14, 15, 0x61)
+            );
+            return {
+              onLedger:
+                original !== null && records.some((item) => toHex(item) === toHex(original)),
+              settled: original && (yield* session!.accountApproval.settle(original, false)),
+              unadmitted: yield* session!.accountApproval.original(yield* evidenceOf(18, 19, 0x63)),
+            };
+          }
           case 'accountApproveRace': {
             const fresh = yield* importBrowserDevice({
               signingPrivate: new Uint8Array(32).fill(16),

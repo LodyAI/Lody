@@ -251,6 +251,8 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
             call(raw.accountApproval.prepareDelivery(recipient)),
           sign: (...args: Parameters<RawSession['accountApproval']['sign']>) =>
             call(raw.accountApproval.sign(...args)),
+          original: (...args: Parameters<RawSession['accountApproval']['original']>) =>
+            call(raw.accountApproval.original(...args)),
           settle: (...args: Parameters<RawSession['accountApproval']['settle']>) =>
             call(raw.accountApproval.settle(...args)),
           access: () => call(raw.accountApproval.access()),

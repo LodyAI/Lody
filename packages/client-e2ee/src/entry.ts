@@ -614,6 +614,12 @@ export function personalEntry(options: PersonalEntryOptions) {
         deviceId: approval.deviceId,
         sign: (row) => guarded(() => approval.sign(row)),
         settle: (record, refresh) => guarded(() => approval.settle(record, refresh)),
+        ...(approval.original
+          ? {
+              original: (row: { possessionEvidence: Uint8Array }) =>
+                guarded(() => approval.original!(row)),
+            }
+          : {}),
         ...(approval.checkpoint ? { checkpoint: () => guarded(() => approval.checkpoint!()) } : {}),
         ...(approval.ingest
           ? {
@@ -1092,6 +1098,12 @@ export function personalEntry(options: PersonalEntryOptions) {
                   accountApproval: {
                     sign: (row) => promise(() => approval.sign(row)),
                     settle: (bytes, refresh) => promise(() => approval.settle(bytes, refresh)),
+                    ...(approval.original
+                      ? {
+                          original: (row: { possessionEvidence: Uint8Array }) =>
+                            promise(() => approval.original!(row)),
+                        }
+                      : {}),
                     ...(approval.checkpoint
                       ? { checkpoint: () => promise(() => approval.checkpoint!()) }
                       : {}),
