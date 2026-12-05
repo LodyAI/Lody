@@ -222,7 +222,6 @@ export function makeLabHttpHost(input: {
               });
             if (request.method !== 'GET')
               return yield* new LabCheckpointSnapshotError({ status: 404, code: 'e2ee_not_found' });
-            // The Lab bearer is its device credential; it has no separate account session.
             const authorization = request.headers.authorization;
             if (typeof authorization !== 'string' || !/^Bearer [0-9a-f]{64}$/.test(authorization))
               return yield* new LabCheckpointSnapshotError({
