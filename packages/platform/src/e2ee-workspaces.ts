@@ -195,6 +195,13 @@ export interface E2eeAccountApprovalSession {
   release(): Promise<void>;
 }
 
+export type SignPermissionResponseInput = {
+  readonly targetMachineId: string;
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly outcome: unknown;
+  readonly prompt: import('@lody/shared').PermissionResponsePromptBinding;
+};
 /** Purpose-limited host contract for desktop IPC and portable personal-device assembly. Opening existing content never creates an identity. */
 export interface E2eeWorkspaceRuntime
   extends E2eeAccountPairingRuntime, E2eeAutomaticPairingRuntime {
@@ -384,6 +391,9 @@ export interface E2eeWorkspaceRuntime
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
   ): Promise<string>;
+  /** Sign one permission prompt response with this device. The host computes the
+   * canonical prompt and outcome digest; callers never supply a digest or signer. */
+  signPermissionResponse?(workspaceId: string, input: SignPermissionResponseInput): Promise<string>;
   /**
    * Optional iroh route (desktop main with relays and the native module). `irohReady`
    * reports a live connection to the machine's ledger device and starts one when
@@ -445,7 +455,8 @@ export interface E2eeWorkspaceRuntime
 export type E2eeContentRoom =
   | { kind: 'meta' }
   | { kind: 'doc'; docId: string }
-  | { kind: 'flock'; flockDocId: string };
+  | { kind: 'flock'; flockDocId: string }
+  | { kind: 'roost'; streamId: string };
 export type E2eeContentContext = {
   protocol: 'loro-streams-crdt-payload-protection';
   version: 2;

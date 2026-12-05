@@ -89,6 +89,7 @@ import { fromHex, toHex } from './bytes';
 // The subpath, never the package index: this host runs in browsers.
 import {
   encodeE2eeIntentRecord,
+  permissionResponseSubject,
   scheduleDeclarationSubject,
 } from '@lody/shared/e2ee-execution-intent';
 import type { ScheduleDocument } from '@lody/shared';
@@ -912,7 +913,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
     clearDocuments = () => documents.clear();
     const document = Effect.fnUntraced(function* (
       resource: string,
-      model: 'loro' | 'flock',
+      model: 'loro' | 'flock' | 'roost',
       epoch: number | 'current' = 'current'
     ) {
       if (closed) return yield* fail('closed');
@@ -1796,7 +1797,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       status: () => run(status()),
       document: (
         resource: string,
-        model: 'loro' | 'flock',
+        model: 'loro' | 'flock' | 'roost',
         writeEpoch: number | 'current' = 'current'
       ) =>
         Effect.suspend(() => {
@@ -1888,6 +1889,36 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             yield* admitted();
             const subject = yield* Effect.try({
               try: () => scheduleDeclarationSubject(document, manualRunKey),
+              catch: () => fail('invalid-input'),
+            });
+            const signature = yield* signExecutionIntent({
+              ...subject,
+              genesis: prepared.binding.genesis,
+              workspaceId: prepared.binding.workspaceId,
+              contentDigest: fromHex(subject.contentDigest),
+              signer: device,
+            });
+            return encodeE2eeIntentRecord({
+              kind: subject.kind,
+              signer: device.publicKey.toBytes(),
+              signature: signature.toBytes(),
+            });
+          })
+        ),
+      /** Sign one permission prompt response with this admitted non-guest device. The host
+       * computes the canonical prompt+outcome digest; callers never supply a digest or signer. */
+      signPermissionResponse: (input: Parameters<typeof permissionResponseSubject>[0]) =>
+        run(
+          Effect.gen(function* () {
+            const view = yield* admitted();
+            const state = view.inspectState();
+            const own = state.devices.get(toHex(device.publicKey.toBytes()));
+            const member = own ? state.members.get(toHex(own.membershipId.toBytes())) : undefined;
+            if (!own || own.kind === 'recovery' || !member || member.role === 'guest') {
+              return yield* fail('unauthorized');
+            }
+            const subject = yield* Effect.try({
+              try: () => permissionResponseSubject(input),
               catch: () => fail('invalid-input'),
             });
             const signature = yield* signExecutionIntent({

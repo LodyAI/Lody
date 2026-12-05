@@ -134,6 +134,45 @@ export function encryptedRoostHistoryRoom(
   return encryptedRoostRoom(workspaceId, { kind: 'roost', streamId });
 }
 
+/** Validate any encrypted content room (Meta, Loro doc, Flock, or Roost session history). */
+export function encryptedContentRoom(
+  workspaceId: string,
+  room: StreamsRoomIdentity | RoostHistoryRoomIdentity
+): { resource: string; model: 'loro' | 'flock' | 'roost' } {
+  if (
+    typeof workspaceId !== 'string' ||
+    typeof room !== 'object' ||
+    room === null ||
+    !Object.hasOwn(room, 'kind')
+  ) {
+    throw new WorkspaceStreamsConfigurationError('Encrypted workspace room is unavailable');
+  }
+  const kind = (room as { kind: unknown }).kind;
+  if (kind === 'roost') {
+    if (!Object.hasOwn(room, 'streamId')) {
+      throw new WorkspaceStreamsConfigurationError('Encrypted workspace room is unavailable');
+    }
+    return encryptedRoostRoom(workspaceId, {
+      kind: 'roost',
+      streamId: (room as { streamId: unknown }).streamId as string,
+    });
+  }
+  if (kind === 'meta') return encryptedWorkspaceRoom(workspaceId, { kind: 'meta' });
+  if (kind === 'doc' && Object.hasOwn(room, 'docId')) {
+    return encryptedWorkspaceRoom(workspaceId, {
+      kind: 'doc',
+      docId: (room as { docId: unknown }).docId as string,
+    });
+  }
+  if (kind === 'flock' && Object.hasOwn(room, 'flockDocId')) {
+    return encryptedWorkspaceRoom(workspaceId, {
+      kind: 'flock',
+      flockDocId: (room as { flockDocId: unknown }).flockDocId as string,
+    });
+  }
+  throw new WorkspaceStreamsConfigurationError('Encrypted workspace room is unavailable');
+}
+
 /** Build a fail-closed encrypted-only selector without a plaintext default. */
 export function encryptedWorkspaceResolver(
   workspaceId: string,
