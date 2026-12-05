@@ -969,8 +969,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             const status = await native.status(leased);
             if (!disposed && !retired && matchesNativeIdentity(status))
               encryptedAccess?.updateStatus(status);
-          } catch {
-            /* The next explicit/reconnect refresh can retry. */
+          } catch (statusError) {
+            const statusLoss = e2eeAccessLoss(statusError);
+            if (statusLoss) handleMemberRemoval(statusLoss);
           }
         });
       nativeRefresh = pending;
@@ -1360,10 +1361,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             nativeHasUsableKey = status.hasCurrentKey || status.writeEpoch != null;
             if (status.genesisHash !== descriptor.genesisHash)
               throw new WorkspaceModeMismatchError();
-            const prefetchedStreamsToken =
-              nativeHasUsableKey && typeof native.contentStreamsToken === 'function'
-                ? native.contentStreamsToken(effectiveWorkspaceId).catch(() => null)
-                : undefined;
             localIdentity = {
               accountId: accountId!,
               workspaceId: effectiveWorkspaceId,
@@ -1374,6 +1371,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             // encrypted content opens. Never fall back to a workspace-only cache.
             retainEncryptedLocalIdentity(localIdentity);
             removalScope = { ...localIdentity, windowId: desktopWindowId() };
+            const prefetchedStreamsToken =
+              nativeHasUsableKey && typeof native.contentStreamsToken === 'function'
+                ? native.contentStreamsToken(effectiveWorkspaceId).catch((error: unknown) => {
+                    const lost = e2eeAccessLoss(error);
+                    if (lost) handleMemberRemoval(lost);
+                    return null;
+                  })
+                : undefined;
             await resumeEncryptedWorkspaceCleanup(removalScope);
             void retryRetiredEncryptedWorkspaceCleanup(removalScope).catch((error) => {
               logRuntimeOperationError('retired encrypted workspace cleanup', error);

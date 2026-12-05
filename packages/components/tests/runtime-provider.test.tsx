@@ -7,11 +7,13 @@ import {
 } from '../src/lib/attachment-workspace-access';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import {
+  encryptedLocalInstance,
   encryptedLocalNamespace,
   retainEncryptedLocalIdentity,
   readEncryptedLocalIdentity,
 } from '../src/lib/e2ee-local-data';
 import { resumeEncryptedWorkspaceCleanup } from '../src/lib/e2ee-member-removal';
+import { encryptedRoostReplicaDbName } from '../src/lib/roost-replica/db-names';
 import { notifyE2eeLedgerChanged } from '../src/providers/e2ee-runtime-notifications';
 
 import { useWorkspaceClientPlugins } from '../src/plugins/client-host-provider';
@@ -680,8 +682,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
   it.each(['genesisHash', 'signingPublicKey'] as const)(
     'retires built-in extension registrations when native %s changes under the same workspace id',
     async (field) => {
-    store.set(developerModeEnabledAtom, true);
-    store.set(internalExtensionsBetaEnabledAtom, true);
+      store.set(developerModeEnabledAtom, true);
+      store.set(internalExtensionsBetaEnabledAtom, true);
 
       ordinaryCloud();
       listEncrypted();
@@ -898,8 +900,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
     async (code) => {
       vi.stubGlobal('indexedDB', new IDBFactory());
       vi.stubGlobal('IDBKeyRange', IDBKeyRange);
-    store.set(developerModeEnabledAtom, true);
-    store.set(internalExtensionsBetaEnabledAtom, true);
+      store.set(developerModeEnabledAtom, true);
+      store.set(internalExtensionsBetaEnabledAtom, true);
       ordinaryCloud();
       listEncrypted();
       const status = {
@@ -1008,9 +1010,14 @@ describe('RuntimeProvider warm workspace preparation', () => {
     }
   );
 
-  it.each([true, false])(
-    'cold native removal uses only a saved exact locator: %s',
-    async (saved) => {
+  it.each([
+    { boundary: 'open', saved: true, code: 'e2ee_member_removed' },
+    { boundary: 'open', saved: false, code: 'e2ee_member_removed' },
+    { boundary: 'prefetch', saved: true, code: 'e2ee_device_revoked' },
+    { boundary: 'refresh status', saved: true, code: 'e2ee_device_revoked' },
+  ])(
+    'uses the exact device locator on access loss at $boundary (saved: $saved)',
+    async ({ boundary, saved, code }) => {
       const factory = new IDBFactory();
       vi.stubGlobal('indexedDB', factory);
       vi.stubGlobal('IDBKeyRange', IDBKeyRange);
@@ -1021,10 +1028,10 @@ describe('RuntimeProvider warm workspace preparation', () => {
         signingPublicKey: '22'.repeat(32),
       };
       const scope = { ...identity, windowId: 'test-window' };
-      const original = 'lody-loro-repo-db-' + encryptedLocalNamespace(scope);
-      const replacement =
-        'lody-loro-repo-db-' +
-        encryptedLocalNamespace({ ...scope, signingPublicKey: '33'.repeat(32) });
+      const original = encryptedRoostReplicaDbName(encryptedLocalInstance(scope));
+      const replacement = encryptedRoostReplicaDbName(
+        encryptedLocalInstance({ ...scope, signingPublicKey: '33'.repeat(32) })
+      );
       for (const name of [original, replacement]) {
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
           const request = factory.open(name, 1);
@@ -1045,16 +1052,34 @@ describe('RuntimeProvider warm workspace preparation', () => {
       ordinaryCloud();
       listEncrypted();
       environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+      const status = {
+        ...identity,
+        epoch: 0,
+        hasCurrentKey: true,
+        rotationRequired: false,
+      };
       environment.e2eeWorkspaces!.runtime = {
         open: async () => {
-          throw new Error('e2ee_member_removed');
+          if (boundary === 'open') throw new Error(code);
+          return status;
+        },
+        close: async () => {},
+        contentStreamsToken: async () => {
+          throw new Error(boundary === 'prefetch' ? code : 'temporarily unavailable');
+        },
+        refresh: async () => {
+          throw new Error('temporarily unavailable');
+        },
+        status: async () => {
+          if (boundary === 'refresh status') throw new Error(code);
+          return status;
         },
       } as unknown as E2eeWorkspaceRuntime;
       await render();
       if (saved) await deleted.promise;
       expect(store.get(runtimeAtom)).toBeNull();
       expect(store.get(workspaceRuntimeInitFailureAtom)).toMatchObject({
-        errorType: 'e2ee_member_removed',
+        errorType: code,
       });
       const names = (await factory.databases()).map((row) => row.name);
       expect(names).toContain(replacement);
