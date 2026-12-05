@@ -332,13 +332,11 @@ export class ScheduleRepository {
             scheduleRegistryKeys.schedule(row.scheduleId)
           ) as { activationId?: string } | undefined;
           const documentNow = scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
-          const publishable =
-            publishedNow?.activationId === undefined ||
-            publishedNow.activationId === expectedActivationId ||
-            publishedNow.activationId === publishBaseline ||
-            (replayActivationId !== undefined && publishedNow.activationId === replayActivationId);
+          // The row must still hold the version the guard chose the enabled
+          // state from; a pause published during the wait is never undone.
           if (
-            !publishable ||
+            (publishedNow?.activationId !== undefined &&
+              publishedNow.activationId !== rowVersionAtGuard) ||
             documentNow?.definition.activationId !== row.activationId
           )
             throw new ScheduleChangedError('Schedule changed while this write was persisting');
