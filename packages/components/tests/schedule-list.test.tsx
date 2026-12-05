@@ -30,14 +30,12 @@ import {
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import en from '../../../locales/en.json';
 import zh from '../../../locales/zh_CN.json';
+import { composerHandle } from './composer-test-utils';
 
 import { ScheduleForm, ScheduleListView } from '../src/components/schedules/schedule-view';
 import { ScheduleDetailHeader } from '../src/components/schedules/schedule-detail';
 import { SchedulesWorkspace } from '../src/components/schedules/schedules-workspace';
-import {
-  WINDOW_DRAG_REGION_CLASS,
-  WINDOWS_CAPTION_PAD_CLASS,
-} from '../src/ui/window-drag-region';
+import { WINDOW_DRAG_REGION_CLASS, WINDOWS_CAPTION_PAD_CLASS } from '../src/ui/window-drag-region';
 import {
   inspectBoundSessionBeforeRun,
   resolveScheduleBoundSessionTarget,
@@ -52,9 +50,17 @@ import {
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { scheduleRegistryAtom } from '../src/atoms/schedules';
 import { currentWorkspaceSlugAtom, userAtom } from '../src/atoms';
+import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { scheduleDeclarationSigner } from './helpers/encrypted-dispatch-signer';
+import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 import { agentConfigMetaCacheAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS } from '../src/lib/session-dispatch-state';
-import { TestCloudPlatformProvider } from './test-platform';
+import { PlatformContext } from '@lody/platform/react';
+import {
+  CloudMachineScheduleAlarmError,
+  useCloudMachineScheduleAlarms,
+} from '../src/hooks/use-cloud-machine-schedule-alarms';
+import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 
 const layout = vi.hoisted(() => ({
   mobile: false,
@@ -67,6 +73,7 @@ const workspaceHarness = vi.hoisted(() => ({
   machines: new Map<MachineId, MachineViewMeta>(),
   detailDoc: null as ScheduleDocument | null,
   toasts: [] as string[],
+  navigates: [] as unknown[],
 }));
 
 vi.mock('../src/hooks/use-mobile', () => ({
@@ -83,7 +90,9 @@ vi.mock('../src/lib/electron', async (importOriginal) => {
   };
 });
 vi.mock('@tanstack/react-router', () => ({
-  useNavigate: () => vi.fn(),
+  useNavigate: () => (arg: unknown) => {
+    workspaceHarness.navigates.push(arg);
+  },
 }));
 vi.mock('../src/hooks/use-workspace-feature', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/hooks/use-workspace-feature')>();
@@ -711,6 +720,66 @@ describe('Chinese is a product language, not an Intl locale', () => {
     expect(monday).not.toBeNull();
     expect(monday!.getAttribute('aria-label')).toBeTruthy();
   });
+
+  it('shows short-interval auto-sleep hint only for intervals under 10 minutes on a Cloud Machine', () => {
+    render(
+      <ScheduleForm
+        key="short"
+        now={NOW}
+        saving={false}
+        targetIsCloudMachine
+        onSave={() => {}}
+        initial={{
+          title: 'Fast poll',
+          prompt: 'Check health',
+          trigger: { kind: 'interval', everyMs: 5 * 60_000, anchorAt: new Date(NOW).toISOString() },
+          misfire: 'run_once',
+          overlap: 'queue_one',
+        }}
+      />
+    );
+    expect(container.textContent).toContain(zh['schedules.cloudMachineShortIntervalHint']);
+
+    render(
+      <ScheduleForm
+        key="long"
+        now={NOW}
+        saving={false}
+        targetIsCloudMachine
+        onSave={() => {}}
+        initial={{
+          title: 'Long poll',
+          prompt: 'Check health',
+          trigger: {
+            kind: 'interval',
+            everyMs: 15 * 60_000,
+            anchorAt: new Date(NOW).toISOString(),
+          },
+          misfire: 'run_once',
+          overlap: 'queue_one',
+        }}
+      />
+    );
+    expect(container.textContent).not.toContain(zh['schedules.cloudMachineShortIntervalHint']);
+
+    render(
+      <ScheduleForm
+        key="local"
+        now={NOW}
+        saving={false}
+        targetIsCloudMachine={false}
+        onSave={() => {}}
+        initial={{
+          title: 'Local fast poll',
+          prompt: 'Check health',
+          trigger: { kind: 'interval', everyMs: 5 * 60_000, anchorAt: new Date(NOW).toISOString() },
+          misfire: 'run_once',
+          overlap: 'queue_one',
+        }}
+      />
+    );
+    expect(container.textContent).not.toContain(zh['schedules.cloudMachineShortIntervalHint']);
+  });
 });
 
 describe('bound-session pre-run check', () => {
@@ -746,13 +815,14 @@ describe('bound-session pre-run check', () => {
   });
 
   it('classifies presence busy, fresh vs stale pointers, RPC busy/idle, check-to-dispatch race, and failures', async () => {
-    const rpc = vi.fn<
-      (
-        machineId: MachineId,
-        sessionId: SessionId,
-        options?: { timeoutMs?: number }
-      ) => Promise<SessionLiveStatusResponse | null>
-    >();
+    const rpc =
+      vi.fn<
+        (
+          machineId: MachineId,
+          sessionId: SessionId,
+          options?: { timeoutMs?: number }
+        ) => Promise<SessionLiveStatusResponse | null>
+      >();
 
     // 1. Live presence immediately reports busy without waiting for RPC.
     expect(
@@ -918,6 +988,8 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     sessionId: SessionId
   ) => Promise<SessionLiveStatusResponse | null>;
   let liveStatusCalls: Array<{ machineId: MachineId; sessionId: SessionId }>;
+  let cloudCalls: Array<{ name: string; args: unknown }>;
+  let cloudMutationOverride: ((name: string, args: unknown) => Promise<unknown>) | undefined;
   let withScheduleStoreOverride:
     | ((id: string, fn: () => Promise<unknown>) => Promise<unknown>)
     | undefined;
@@ -1013,15 +1085,35 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
   };
 
   const mountWorkspace = async (scheduleId?: string) => {
+    const testPlatform = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi: {
+        ...TEST_CLOUD_PLATFORM.cloudApi!,
+        useQuery: () => undefined as never,
+        useMutation: ((op: { name: string }) => async (args: unknown) => {
+          cloudCalls.push({ name: op.name, args });
+          if (cloudMutationOverride) {
+            return await cloudMutationOverride(op.name, args);
+          }
+          return op.name.includes('delete')
+            ? { deleted: true }
+            : { synced: true, nextWakeAt: Date.now() + 60_000 };
+        }) as never,
+        useAction: ((op: { name: string }) => async (args: unknown) => {
+          cloudCalls.push({ name: op.name, args });
+          return { status: 'waking', powerState: 'waking' };
+        }) as never,
+      },
+    };
     await act(async () => {
       root.render(
-        <TestCloudPlatformProvider>
+        <PlatformContext.Provider value={testPlatform}>
           <I18nextProvider i18n={i18nInstance}>
             <Provider store={store}>
               <SchedulesWorkspace scheduleId={scheduleId} />
             </Provider>
           </I18nextProvider>
-        </TestCloudPlatformProvider>
+        </PlatformContext.Provider>
       );
     });
     // Wait for lazy ScheduleRepository dynamic import in SchedulesWorkspace.
@@ -1045,6 +1137,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     layout.mobile = false;
     workspaceHarness.workspaceId = workspaceId;
     workspaceHarness.toasts = [];
+    workspaceHarness.navigates = [];
     workspaceHarness.detailDoc = null;
     workspaceHarness.machines = new Map([
       [
@@ -1058,6 +1151,8 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
       ],
     ]);
     liveStatusCalls = [];
+    cloudCalls = [];
+    cloudMutationOverride = undefined;
     withScheduleStoreOverride = undefined;
     liveStatusResponder = async () => ({
       type: 'session/live-status_response',
@@ -1069,6 +1164,8 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     });
     repo = await LoroRepo.create({});
     store = createStore();
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(setWorkspaceCloudMachinesAtom, { workspaceId, machines: [] });
     store.set(userAtom, { id: 'owner', name: 'Owner' } as never);
     store.set(currentWorkspaceSlugAtom, 'ws-slug');
     store.set(sessionMetaCacheAtom, {
@@ -1112,6 +1209,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await act(async () => root.unmount());
     container.remove();
     await repo.destroy();
@@ -1135,7 +1233,9 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         el.textContent?.includes(title)
       )!;
     const runBtn = (title: string) =>
-      rowOf(title).querySelector<HTMLButtonElement>(`button[aria-label="${en['schedules.runNow']}"]`)!;
+      rowOf(title).querySelector<HTMLButtonElement>(
+        `button[aria-label="${en['schedules.runNow']}"]`
+      )!;
 
     await act(async () => {
       runBtn('Fresh Chat Task').click();
@@ -1167,7 +1267,9 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
       await mountWorkspace();
 
       const runLabel = i18nInstance.t('schedules.runNow');
-      const runBtn = container.querySelector<HTMLButtonElement>(`button[aria-label="${runLabel}"]`)!;
+      const runBtn = container.querySelector<HTMLButtonElement>(
+        `button[aria-label="${runLabel}"]`
+      )!;
       await act(async () => {
         runBtn.click();
       });
@@ -1435,6 +1537,922 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
       modelId: 'openai/o3-mini',
       configOptionValues: { thinking: 'high' },
     });
+  });
+
+  it('wakes cloud machine on Run now and syncs server schedule alarms on pause and delete without waking', async () => {
+    workspaceHarness.machines = new Map([
+      [
+        machineId,
+        {
+          id: machineId,
+          name: 'Cloud Sched Box',
+          ownerUserId: 'owner',
+          protocolCapabilities: {
+            ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+            managedCloudSchedules: 1,
+          },
+        } as MachineViewMeta,
+      ],
+    ]);
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId,
+      machines: [
+        {
+          id: 'cm-cloud-sched',
+          workspaceId,
+          lodyMachineId: machineId,
+          displayName: 'Cloud Sched Box',
+          shape: 'm-4',
+          appliedShape: 'm-4',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    const repository = new ScheduleRepository(repo, workspaceId);
+    await repository.save({
+      scheduleId: 'sched-cloud',
+      activationId: 'act-cloud',
+      activityId: 'ev-cloud',
+      actorId: 'owner',
+      now: NOW,
+      create: true,
+      draft: {
+        title: 'Cloud Hourly Check',
+        prompt: 'Check status',
+        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date(NOW).toISOString() },
+        machineId,
+        agent: { agentConfigId: 'agent-1' },
+        destination: { kind: 'new_session' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+    });
+    await seedSchedule({
+      scheduleId: 'sched-cloud-manual',
+      title: 'Cloud Manual Task',
+      destination: { kind: 'new_session' },
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: await repository.list(),
+      runtimes: [],
+      ready: true,
+    });
+
+    await mountWorkspace();
+
+    const rowOf = (title: string) =>
+      [...container.querySelectorAll('[data-schedule-row]')].find((el) =>
+        el.textContent?.includes(title)
+      )!;
+
+    const pauseLabel = i18nInstance.t('schedules.pause', 'Pause');
+    const pauseBtn = rowOf('Cloud Hourly Check').querySelector<HTMLButtonElement>(
+      `button[aria-label="${pauseLabel}"]`
+    )!;
+    expect(pauseBtn).toBeTruthy();
+    await act(async () => {
+      pauseBtn.click();
+    });
+    await flushUi();
+    expect(cloudCalls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'cloudMachines:upsertScheduleAlarm',
+          args: expect.objectContaining({
+            workspaceId,
+            lodyMachineId: machineId,
+            scheduleId: 'sched-cloud',
+            enabled: false,
+          }),
+        }),
+      ])
+    );
+    expect(cloudCalls.some((c) => c.name === 'cloudMachines:ensureAwake')).toBe(false);
+
+    const runLabel = i18nInstance.t('schedules.runNow');
+    const runBtn = rowOf('Cloud Manual Task').querySelector<HTMLButtonElement>(
+      `button[aria-label="${runLabel}"]`
+    )!;
+    expect(runBtn).toBeTruthy();
+    await act(async () => {
+      runBtn.click();
+    });
+    await flushUi();
+    expect(cloudCalls.some((c) => c.name === 'cloudMachines:ensureAwake')).toBe(true);
+
+    const moreLabel = i18nInstance.t('schedules.more', 'More actions');
+    const moreBtn = rowOf('Cloud Hourly Check').querySelector<HTMLButtonElement>(
+      `button[aria-label="${moreLabel}"]`
+    )!;
+    expect(moreBtn).toBeTruthy();
+    await act(async () => {
+      moreBtn.click();
+    });
+    await flushUi();
+    const deleteMenuItem = [
+      ...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+    ].find((item) => item.textContent?.includes(i18nInstance.t('schedules.delete', 'Delete')));
+    expect(deleteMenuItem).toBeTruthy();
+    await act(async () => {
+      deleteMenuItem!.click();
+    });
+    await flushUi();
+    await clickButtonText(findDialog()!, i18nInstance.t('schedules.delete', 'Delete'));
+    expect(cloudCalls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'cloudMachines:deleteScheduleAlarm',
+          args: { workspaceId, lodyMachineId: machineId, scheduleId: 'sched-cloud' },
+        }),
+      ])
+    );
+  });
+
+  it('allows creating and saving a schedule targeting a hosted Cloud Machine owned by the workspace service account', async () => {
+    const cloudMachineId = 'cloud-svc-machine' as MachineId;
+    workspaceHarness.machines = new Map([
+      [
+        cloudMachineId,
+        {
+          id: cloudMachineId,
+          name: 'Hosted Cloud Box',
+          ownerUserId: `svc_ws_${workspaceId}`,
+          hostType: 'cloud',
+          protocolCapabilities: {
+            ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+            managedCloudSchedules: 1,
+          },
+        } as MachineViewMeta,
+      ],
+    ]);
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId('cloud-agent' as never)]: {
+        id: 'cloud-agent',
+        machineId: cloudMachineId,
+        name: 'Claude Cloud',
+        cliType: 'builtin',
+        agentType: 'claude',
+      } as AgentConfigMeta,
+    });
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId,
+      machines: [
+        {
+          id: 'cm-hosted-1',
+          workspaceId,
+          lodyMachineId: cloudMachineId,
+          displayName: 'Hosted Cloud Box',
+          shape: 'm-8',
+          appliedShape: 'm-8',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: [],
+      runtimes: [],
+      ready: true,
+    });
+
+    await mountWorkspace('new');
+
+    const nameInput = document.body.querySelector<HTMLInputElement>(
+      `input[aria-label="${i18nInstance.t('schedules.name')}"]`
+    )!;
+    const promptInput = document.body.querySelector<HTMLElement>(
+      `[aria-label="${i18nInstance.t('schedules.prompt')}"]`
+    )!;
+    expect(nameInput).toBeTruthy();
+    expect(promptInput).toBeTruthy();
+
+    const setValue = (el: HTMLInputElement, value: string) => {
+      const proto = Object.getPrototypeOf(el);
+      Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    await act(async () => {
+      setValue(nameInput, 'Cloud Hosted Job');
+      const prompt = composerHandle(promptInput);
+      prompt.focus();
+      prompt.edit('Run daily cloud diagnostics');
+      expect(prompt.value).toBe('Run daily cloud diagnostics');
+    });
+    await flushUi();
+    const saveBtn = document.body.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(saveBtn.disabled, document.body.querySelector('form')?.textContent ?? '').toBe(false);
+    await act(async () => {
+      document.body
+        .querySelector<HTMLFormElement>('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushUi();
+    await flushUi();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toBeUndefined();
+    expect(document.body.querySelector('form')?.textContent ?? '').not.toContain('Fix the marked');
+
+    const repository = new ScheduleRepository(repo, workspaceId);
+    const savedRows = await repository.list();
+    expect(savedRows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          title: 'Cloud Hosted Job',
+          machineId: cloudMachineId,
+          ownerId: 'owner',
+        }),
+      ])
+    );
+    expect(cloudCalls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'cloudMachines:upsertScheduleAlarm',
+          args: expect.objectContaining({
+            workspaceId,
+            lodyMachineId: cloudMachineId,
+            enabled: true,
+          }),
+        }),
+      ])
+    );
+  });
+
+  it('syncs Convex schedule alarm before updating Loro :sr, aborts on Convex failure or offline browser, and rolls back if :sr fails', async () => {
+    const cloudMachineId = 'cloud-svc-sync' as MachineId;
+    workspaceHarness.machines = new Map([
+      [
+        cloudMachineId,
+        {
+          id: cloudMachineId,
+          name: 'Cloud Sync Box',
+          ownerUserId: `svc_ws_${workspaceId}`,
+          hostType: 'cloud',
+          protocolCapabilities: {
+            ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+            managedCloudSchedules: 1,
+          },
+        } as MachineViewMeta,
+      ],
+    ]);
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId('cloud-sync-agent' as never)]: {
+        id: 'cloud-sync-agent',
+        machineId: cloudMachineId,
+        name: 'Claude Cloud',
+        cliType: 'builtin',
+        agentType: 'claude',
+      } as AgentConfigMeta,
+    });
+    const repository = new ScheduleRepository(repo, workspaceId);
+    await repository.save({
+      scheduleId: 'sched-sync-order',
+      activationId: 'act-sync-order',
+      activityId: 'ev-sync-order',
+      actorId: 'owner',
+      now: NOW,
+      create: true,
+      draft: {
+        title: 'Sync Order Task',
+        prompt: 'Check ordering',
+        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date(NOW).toISOString() },
+        machineId: cloudMachineId,
+        agent: { agentConfigId: 'cloud-sync-agent' },
+        destination: { kind: 'new_session' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: await repository.list(),
+      runtimes: [],
+      ready: true,
+    });
+
+    const events: string[] = [];
+    let failConvex = false;
+    let failStore = false;
+    cloudMutationOverride = async (name) => {
+      events.push(`convex:${name}`);
+      if (failConvex) throw new Error('convex unavailable');
+      return { synced: true, nextWakeAt: NOW + 60_000 };
+    };
+    withScheduleStoreOverride = async (_id, fn) => {
+      events.push('store:write');
+      if (failStore) throw new Error('loro write failed');
+      return await fn();
+    };
+
+    const onlineSpy = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    try {
+      await mountWorkspace();
+      const getPauseBtn = () =>
+        [...container.querySelectorAll('[data-schedule-row]')]
+          .find((el) => el.textContent?.includes('Sync Order Task'))!
+          .querySelector<HTMLButtonElement>(
+            `button[aria-label="${i18nInstance.t('schedules.pause', 'Pause')}"]`
+          )!;
+
+      await act(async () => {
+        getPauseBtn().click();
+      });
+      await flushUi();
+      expect(events).toEqual([]);
+      expect((await repository.read('sched-sync-order'))?.definition.enabled).toBe(true);
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        en['cloudMachines.schedules.offlineRequired']
+      );
+
+      onlineSpy.mockReturnValue(true);
+      failConvex = true;
+      await act(async () => {
+        getPauseBtn().click();
+      });
+      await flushUi();
+      expect(events).toEqual(['convex:cloudMachines:upsertScheduleAlarm']);
+      expect((await repository.read('sched-sync-order'))?.definition.enabled).toBe(true);
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        en['cloudMachines.schedules.syncFailed']
+      );
+
+      events.length = 0;
+      failConvex = false;
+      failStore = true;
+      await act(async () => {
+        getPauseBtn().click();
+      });
+      await flushUi();
+      expect(events).toEqual([
+        'convex:cloudMachines:upsertScheduleAlarm',
+        'store:write',
+        'convex:cloudMachines:upsertScheduleAlarm',
+      ]);
+      expect((await repository.read('sched-sync-order'))?.definition.enabled).toBe(true);
+
+      events.length = 0;
+      failStore = false;
+      await act(async () => {
+        getPauseBtn().click();
+      });
+      await flushUi();
+      expect(events).toEqual(['convex:cloudMachines:upsertScheduleAlarm', 'store:write']);
+      expect((await repository.read('sched-sync-order'))?.definition.enabled).toBe(false);
+    } finally {
+      onlineSpy.mockRestore();
+    }
+  });
+
+  it('allows workspace switch during save while syncing Convex alarm before store write on the original workspace', async () => {
+    workspaceHarness.machines = new Map([
+      [
+        machineId,
+        {
+          id: machineId,
+          name: 'Cloud Race Box',
+          ownerUserId: `svc_ws_${workspaceId}`,
+          hostType: 'cloud',
+          protocolCapabilities: {
+            ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+            managedCloudSchedules: 1,
+          },
+        } as MachineViewMeta,
+      ],
+    ]);
+    const repository = new ScheduleRepository(repo, workspaceId);
+    await repository.save({
+      scheduleId: 'sched-race',
+      activationId: 'act-race',
+      activityId: 'ev-race',
+      actorId: 'owner',
+      now: NOW,
+      create: true,
+      draft: {
+        title: 'Race Task',
+        prompt: 'Check workspace race',
+        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date(NOW).toISOString() },
+        machineId,
+        agent: { agentConfigId: 'agent-1' },
+        destination: { kind: 'new_session' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: await repository.list(),
+      runtimes: [],
+      ready: true,
+    });
+
+    const saveGate = createDeferred<void>();
+    withScheduleStoreOverride = async (_id, fn) => {
+      await saveGate.promise;
+      return await fn();
+    };
+
+    await mountWorkspace();
+    const row = [...container.querySelectorAll('[data-schedule-row]')].find((el) =>
+      el.textContent?.includes('Race Task')
+    )!;
+    const pauseBtn = row.querySelector<HTMLButtonElement>(
+      `button[aria-label="${i18nInstance.t('schedules.pause', 'Pause')}"]`
+    )!;
+    await act(async () => {
+      pauseBtn.click();
+    });
+
+    const otherWorkspace = 'ws-other' as WorkspaceId;
+    await act(async () => {
+      workspaceHarness.workspaceId = otherWorkspace;
+      store.set(currentWorkspaceIdAtom, otherWorkspace);
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: otherWorkspace,
+        machines: [],
+      });
+    });
+
+    await act(async () => {
+      saveGate.resolve();
+      await flushUi();
+    });
+    await flushUi();
+
+    expect(cloudCalls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'cloudMachines:upsertScheduleAlarm',
+          args: expect.objectContaining({
+            workspaceId,
+            lodyMachineId: machineId,
+            scheduleId: 'sched-race',
+            enabled: false,
+          }),
+        }),
+      ])
+    );
+    expect(
+      cloudCalls.some(
+        (c) =>
+          c.name === 'cloudMachines:upsertScheduleAlarm' &&
+          (c.args as { workspaceId?: string }).workspaceId === otherWorkspace
+      )
+    ).toBe(false);
+  });
+
+  it('does not call Convex or write schedule metadata in E2EE workspaces', async () => {
+    const declarations = scheduleDeclarationSigner();
+    const e2eeRuntime = {
+      workspaceId,
+      workspaceSlug: 'ws-slug',
+      contentMode: 'e2ee',
+      repo,
+      signScheduleDeclaration: declarations.signScheduleDeclaration,
+      withScheduleStore: async (_id: string, fn: () => Promise<unknown>) => await fn(),
+      requestSessionLiveStatus: async (mId: MachineId, sId: SessionId) =>
+        await liveStatusResponder(mId, sId),
+    } as unknown as WorkspaceRuntime;
+    store.set(runtimeAtom, e2eeRuntime);
+
+    const repository = new ScheduleRepository(repo, workspaceId, {
+      protectedContent: true,
+      signDeclaration: declarations.signScheduleDeclaration,
+    });
+    await repository.save({
+      scheduleId: 'sched-e2ee',
+      activationId: 'act-e2ee',
+      activityId: 'ev-e2ee',
+      actorId: 'owner',
+      now: NOW,
+      create: true,
+      draft: {
+        title: 'Secret E2EE Cron',
+        prompt: 'Secret prompt',
+        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date(NOW).toISOString() },
+        machineId,
+        agent: { agentConfigId: 'agent-1' },
+        destination: { kind: 'new_session' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: await repository.list(),
+      runtimes: [],
+      ready: true,
+    });
+
+    await mountWorkspace();
+    const row = [...container.querySelectorAll('[data-schedule-row]')].find((el) =>
+      el.textContent?.includes('Secret E2EE Cron')
+    )!;
+    const pauseBtn = row.querySelector<HTMLButtonElement>(
+      `button[aria-label="${i18nInstance.t('schedules.pause', 'Pause')}"]`
+    )!;
+    await act(async () => {
+      pauseBtn.click();
+    });
+    await flushUi();
+
+    expect(
+      cloudCalls.some(
+        (c) =>
+          c.name === 'cloudMachines:upsertScheduleAlarm' ||
+          c.name === 'cloudMachines:deleteScheduleAlarm'
+      )
+    ).toBe(false);
+  });
+
+  it('blocks creating, running, and resuming schedules on a hosted Cloud Machine that lacks managedCloudSchedules even before catalog loads', async () => {
+    const legacyCloudId = 'legacy-cloud-machine' as MachineId;
+    const { managedCloudSchedules: _omitted, ...legacyProtocolCapabilities } =
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES;
+    workspaceHarness.machines = new Map([
+      [
+        legacyCloudId,
+        {
+          id: legacyCloudId,
+          name: 'Legacy Cloud Box',
+          ownerUserId: `svc_ws_${workspaceId}`,
+          hostType: 'cloud',
+          protocolCapabilities: legacyProtocolCapabilities,
+        } as MachineViewMeta,
+      ],
+    ]);
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId('legacy-cloud-agent' as never)]: {
+        id: 'legacy-cloud-agent',
+        machineId: legacyCloudId,
+        name: 'Claude Legacy Cloud',
+        cliType: 'builtin',
+        agentType: 'claude',
+      } as AgentConfigMeta,
+    });
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId,
+      machines: [],
+    });
+
+    const repository = new ScheduleRepository(repo, workspaceId);
+    const legacyDoc = await repository.save({
+      scheduleId: 'sched-legacy-cloud',
+      activationId: 'act-legacy-cloud',
+      activityId: 'ev-legacy-cloud',
+      actorId: 'owner',
+      now: NOW,
+      create: true,
+      draft: {
+        title: 'Legacy Cloud Task',
+        prompt: 'Check legacy cloud',
+        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date(NOW).toISOString() },
+        machineId: legacyCloudId,
+        agent: { agentConfigId: 'legacy-cloud-agent' },
+        destination: { kind: 'new_session' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+    });
+    await repository.setEnabled({
+      scheduleId: 'sched-legacy-cloud',
+      enabled: false,
+      actorId: 'owner',
+      now: NOW + 1,
+      activationId: 'act-legacy-cloud-2',
+      requestId: 'req-legacy-cloud-2',
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: await repository.list(),
+      runtimes: [],
+      ready: true,
+    });
+
+    workspaceHarness.detailDoc = (await repository.read('sched-legacy-cloud')) ?? legacyDoc;
+    await mountWorkspace('sched-legacy-cloud');
+
+    const row = [...container.querySelectorAll('[data-schedule-row]')].find((el) =>
+      el.textContent?.includes('Legacy Cloud Task')
+    )!;
+    const resumeBtn = row.querySelector<HTMLButtonElement>(
+      `button[aria-label="${i18nInstance.t('schedules.resume', 'Resume')}"]`
+    );
+    expect(resumeBtn?.disabled ?? true).toBe(true);
+    const runBtn = row.querySelector<HTMLButtonElement>(
+      `button[aria-label="${i18nInstance.t('schedules.runNow')}"]`
+    );
+    expect(runBtn?.disabled ?? true).toBe(true);
+
+    expect(document.body.textContent).toContain(en['cloudMachines.schedules.upgrade']);
+    const saveBtn = document.body.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(saveBtn.disabled).toBe(true);
+
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await mountWorkspace('new');
+    expect(document.body.querySelector('form')?.textContent ?? '').not.toContain(
+      'Legacy Cloud Box'
+    );
+  });
+
+  it('blocks offline Cloud->Private switch, rolls back Cloud B on :sr failure, and awaits Cloud A deletion before calling onSaved', async () => {
+    const cloudAId = 'cloud-a' as MachineId;
+    const cloudBId = 'cloud-b' as MachineId;
+    const privateId = 'private-mac' as MachineId;
+    workspaceHarness.machines = new Map([
+      [
+        cloudAId,
+        {
+          id: cloudAId,
+          name: 'Cloud A',
+          ownerUserId: `svc_ws_${workspaceId}`,
+          hostType: 'cloud',
+          protocolCapabilities: {
+            ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+            managedCloudSchedules: 1,
+          },
+        } as MachineViewMeta,
+      ],
+      [
+        cloudBId,
+        {
+          id: cloudBId,
+          name: 'Cloud B',
+          ownerUserId: `svc_ws_${workspaceId}`,
+          hostType: 'cloud',
+          protocolCapabilities: {
+            ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+            managedCloudSchedules: 1,
+          },
+        } as MachineViewMeta,
+      ],
+      [
+        privateId,
+        {
+          id: privateId,
+          name: 'Private Mac',
+          ownerUserId: 'owner',
+          protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        } as MachineViewMeta,
+      ],
+    ]);
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId('agent-cloud-a' as never)]: {
+        id: 'agent-cloud-a',
+        machineId: cloudAId,
+        name: 'Claude Cloud A',
+        cliType: 'builtin',
+        agentType: 'claude',
+      } as AgentConfigMeta,
+      [getAgentConfigRoomId('agent-cloud-b' as never)]: {
+        id: 'agent-cloud-b',
+        machineId: cloudBId,
+        name: 'Claude Cloud B',
+        cliType: 'builtin',
+        agentType: 'claude',
+      } as AgentConfigMeta,
+      [getAgentConfigRoomId('agent-private' as never)]: {
+        id: 'agent-private',
+        machineId: privateId,
+        name: 'Claude Private',
+        cliType: 'builtin',
+        agentType: 'claude',
+      } as AgentConfigMeta,
+    });
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId,
+      machines: [
+        {
+          id: 'cm-a',
+          workspaceId,
+          lodyMachineId: cloudAId,
+          displayName: 'Cloud A',
+          shape: 'm-4',
+          appliedShape: 'm-4',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        {
+          id: 'cm-b',
+          workspaceId,
+          lodyMachineId: cloudBId,
+          displayName: 'Cloud B',
+          shape: 'm-4',
+          appliedShape: 'm-4',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+
+    const repository = new ScheduleRepository(repo, workspaceId);
+    const initialDoc = await repository.save({
+      scheduleId: 'sched-switch',
+      activationId: 'act-switch',
+      activityId: 'ev-switch',
+      actorId: 'owner',
+      now: NOW,
+      create: true,
+      draft: {
+        title: 'Switch Target Job',
+        prompt: 'Check switch flow',
+        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date(NOW).toISOString() },
+        machineId: cloudAId,
+        agent: { agentConfigId: 'agent-cloud-a' },
+        destination: { kind: 'new_session' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: await repository.list(),
+      runtimes: [],
+      ready: true,
+    });
+    workspaceHarness.detailDoc = (await repository.read('sched-switch')) ?? initialDoc;
+    await mountWorkspace('sched-switch');
+
+    const selectMachine = async (label: string) => {
+      const trigger = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="chat-machine-trigger"]'
+      )!;
+      expect(trigger).toBeTruthy();
+      await act(async () => {
+        trigger.click();
+      });
+      await flushUi();
+      const menuItem = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (el) => el.textContent?.includes(label)
+      );
+      expect(menuItem, `expected machine option "${label}"`).toBeTruthy();
+      await act(async () => {
+        menuItem!.click();
+      });
+      await flushUi();
+    };
+    const submitEditor = async () => {
+      await act(async () => {
+        document.body
+          .querySelector<HTMLFormElement>('form')!
+          .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
+      await flushUi();
+      await flushUi();
+    };
+
+    const onlineSpy = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    try {
+      await selectMachine('Private Mac');
+      await submitEditor();
+      expect(cloudCalls).toEqual([]);
+      expect((await repository.read('sched-switch'))?.definition.machineId).toBe(cloudAId);
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        en['cloudMachines.schedules.offlineRequired']
+      );
+      expect(workspaceHarness.navigates).toEqual([]);
+
+      onlineSpy.mockReturnValue(true);
+      await selectMachine('Cloud B');
+      withScheduleStoreOverride = async () => {
+        throw new Error('loro store down');
+      };
+      await submitEditor();
+      expect(
+        cloudCalls.map((call) => [
+          call.name,
+          (call.args as { lodyMachineId?: string }).lodyMachineId,
+        ])
+      ).toEqual([
+        ['cloudMachines:upsertScheduleAlarm', cloudBId],
+        ['cloudMachines:deleteScheduleAlarm', cloudBId],
+      ]);
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        'loro store down'
+      );
+      expect((await repository.read('sched-switch'))?.definition.machineId).toBe(cloudAId);
+      expect(workspaceHarness.navigates).toEqual([]);
+
+      cloudCalls = [];
+      withScheduleStoreOverride = undefined;
+      let failDelete = true;
+      cloudMutationOverride = async (name) => {
+        if (name === 'cloudMachines:deleteScheduleAlarm' && failDelete) {
+          throw new Error('delete failed');
+        }
+        return name.includes('delete')
+          ? { deleted: true }
+          : { synced: true, nextWakeAt: NOW + 60_000 };
+      };
+      await submitEditor();
+      expect(
+        cloudCalls.map((call) => [
+          call.name,
+          (call.args as { lodyMachineId?: string }).lodyMachineId,
+        ])
+      ).toEqual([
+        ['cloudMachines:upsertScheduleAlarm', cloudBId],
+        ['cloudMachines:deleteScheduleAlarm', cloudAId],
+      ]);
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        en['cloudMachines.schedules.syncFailed']
+      );
+      expect(workspaceHarness.navigates).toEqual([]);
+
+      cloudCalls = [];
+      failDelete = false;
+      await submitEditor();
+      expect(
+        cloudCalls.map((call) => [
+          call.name,
+          (call.args as { lodyMachineId?: string }).lodyMachineId,
+        ])
+      ).toEqual([
+        ['cloudMachines:upsertScheduleAlarm', cloudBId],
+        ['cloudMachines:deleteScheduleAlarm', cloudAId],
+      ]);
+      expect(workspaceHarness.navigates).toHaveLength(1);
+    } finally {
+      onlineSpy.mockRestore();
+    }
+  });
+
+  it('renders useCloudMachineScheduleAlarms without crashing when PlatformContext has cloudAccount but no ConvexProvider', async () => {
+    let api: ReturnType<typeof useCloudMachineScheduleAlarms> | null = null;
+    function Probe() {
+      api = useCloudMachineScheduleAlarms();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <TestCloudPlatformProvider>
+          <I18nextProvider i18n={i18nInstance}>
+            <Provider store={store}>
+              <Probe />
+            </Provider>
+          </I18nextProvider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    expect(api).not.toBeNull();
+    await expect(
+      api!.syncUpsertScheduleAlarm({
+        workspaceId,
+        lodyMachineId: 'private-mac',
+        machineOwnerUserId: 'owner',
+        scheduleId: 'sched-priv',
+        enabled: true,
+        trigger: { kind: 'manual' },
+        activeFrom: NOW,
+      })
+    ).resolves.toBe(false);
+
+    let thrown: unknown;
+    try {
+      await api!.syncUpsertScheduleAlarm({
+        workspaceId,
+        lodyMachineId: 'cloud-missing-convex',
+        machineOwnerUserId: `svc_ws_${workspaceId}`,
+        scheduleId: 'sched-cloud-no-convex',
+        enabled: true,
+        trigger: { kind: 'manual' },
+        activeFrom: NOW,
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(CloudMachineScheduleAlarmError);
+    expect((thrown as Error).message).toContain(en['cloudMachines.schedules.syncFailed']);
   });
 });
 

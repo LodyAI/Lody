@@ -950,11 +950,11 @@ describe('machine E2EE local runtime', () => {
               context: {
                 genesis: signed.genesis,
                 epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-                sender: a.publicKey,
-                recipient: device.publicKey,
+                sender: Result.getOrThrow(Bytes.deviceId(a.ledgerSigner.deviceId)),
+                recipient: Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId)),
               },
               key,
-              signer: a,
+              signer: a.ledgerSigner,
               ledger: () => Effect.succeed(view),
             });
             const credential = yield* machine.deviceCredential(signed.genesis, device.deviceId);
@@ -966,7 +966,7 @@ describe('machine E2EE local runtime', () => {
               material: resumed,
               records,
               frame,
-              sender: hex(a.publicKey.toBytes()),
+              senderDeviceId: hex(a.ledgerSigner.deviceId),
               credential,
             };
           } finally {
@@ -990,7 +990,7 @@ describe('machine E2EE local runtime', () => {
         ) => {
           if (method === 'fetch')
             return {
-              items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+              items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
               next: null,
             };
           if (method === 'status')
@@ -1136,7 +1136,7 @@ describe('machine E2EE local runtime', () => {
           if (method === 'fetch')
             return {
               items: deliverEnvelope
-                ? [{ sender: fixture.sender, frameHex: hex(fixture.frame) }]
+                ? [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }]
                 : [],
               next: null,
             };
@@ -1375,7 +1375,7 @@ describe('machine E2EE local runtime', () => {
         ) => {
           if (method === 'fetch')
             return {
-              items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+              items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
               next: null,
             };
           if (method === 'status')
@@ -1565,7 +1565,7 @@ describe('machine E2EE local runtime', () => {
             );
             expect(
               fixture.stagedGroup!.envelopes.some(
-                (row) => row.recipient === hex(device.publicKey.toBytes())
+                (row) => row.recipient === hex(device.ledgerSigner.deviceId)
               )
             ).toBe(false);
             const mailboxHost = yield* makeSqliteKeyMailbox({
@@ -1575,7 +1575,12 @@ describe('machine E2EE local runtime', () => {
               ledger: () => Effect.succeed(view),
             });
             const mailbox = Context.get(
-              yield* Layer.build(referenceKeyMailbox(mailboxHost, device.publicKey)),
+              yield* Layer.build(
+                referenceKeyMailbox(
+                  mailboxHost,
+                  Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+                )
+              ),
               KeyMailbox
             );
             const runtime = yield* makeCliE2eeRuntime({
@@ -1598,15 +1603,20 @@ describe('machine E2EE local runtime', () => {
               context: {
                 genesis: fixture.genesis,
                 epoch: Result.getOrThrow(Bytes.epochNumber(1)),
-                sender: owner.publicKey,
-                recipient: device.publicKey,
+                sender: Result.getOrThrow(Bytes.deviceId(owner.ledgerSigner.deviceId)),
+                recipient: Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId)),
               },
               key: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(72))),
-              signer: owner,
+              signer: owner.ledgerSigner,
               ledger: () => Effect.succeed(view),
             });
             const senderMailbox = Context.get(
-              yield* Layer.build(referenceKeyMailbox(mailboxHost, owner.publicKey)),
+              yield* Layer.build(
+                referenceKeyMailbox(
+                  mailboxHost,
+                  Result.getOrThrow(Bytes.deviceId(owner.ledgerSigner.deviceId))
+                )
+              ),
               KeyMailbox
             );
             yield* senderMailbox.put('01'.repeat(16), frame);
@@ -1706,7 +1716,7 @@ describe('machine E2EE local runtime', () => {
             ledger: () => Effect.succeed(view),
           });
           const sender = Result.getOrThrow(
-            Bytes.signingPublicKey(Buffer.from(fixture.sender, 'hex'))
+            Bytes.deviceId(Buffer.from(fixture.senderDeviceId, 'hex'))
           );
           yield* Context.get(
             yield* Layer.build(referenceKeyMailbox(backend, sender)),
@@ -1719,7 +1729,12 @@ describe('machine E2EE local runtime', () => {
             device,
             genesisRecord: fixture.genesisRecord,
             mailbox: Context.get(
-              yield* Layer.build(referenceKeyMailbox(backend, device.publicKey)),
+              yield* Layer.build(
+                referenceKeyMailbox(
+                  backend,
+                  Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+                )
+              ),
               KeyMailbox
             ),
           });
@@ -1764,14 +1779,19 @@ describe('machine E2EE local runtime', () => {
             ledger: () => Effect.succeed(view),
           });
           const sender = Result.getOrThrow(
-            Bytes.signingPublicKey(Buffer.from(fixture.sender, 'hex'))
+            Bytes.deviceId(Buffer.from(fixture.senderDeviceId, 'hex'))
           );
           const outgoing = Context.get(
             yield* Layer.build(referenceKeyMailbox(backend, sender)),
             KeyMailbox
           );
           const mailbox = Context.get(
-            yield* Layer.build(referenceKeyMailbox(backend, device.publicKey)),
+            yield* Layer.build(
+              referenceKeyMailbox(
+                backend,
+                Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+              )
+            ),
             KeyMailbox
           );
           yield* outgoing.put('ad'.repeat(16), fixture.frame);
@@ -1823,7 +1843,7 @@ describe('machine E2EE local runtime', () => {
       const mailbox: KeyMailbox['Service'] = {
         fetch: (slot) =>
           Effect.succeed({
-            items: slot === 0 ? [{ sender: fixture.sender, frame: fixture.frame }] : [],
+            items: slot === 0 ? [{ sender: fixture.senderDeviceId, frame: fixture.frame }] : [],
             next: null,
           }),
         status: (slot) => Effect.succeed({ ...slot, revision: 0, status: 'NeedsEnvelope' }),
@@ -1916,7 +1936,10 @@ describe('machine E2EE local runtime', () => {
       let report: Uint8Array | undefined;
       const mailbox: KeyMailbox['Service'] = {
         fetch: () =>
-          Effect.succeed({ items: [{ sender: fixture.sender, frame: fixture.frame }], next: null }),
+          Effect.succeed({
+            items: [{ sender: fixture.senderDeviceId, frame: fixture.frame }],
+            next: null,
+          }),
         status: (slot) =>
           Effect.succeed({
             ...slot,
@@ -2000,7 +2023,10 @@ describe('machine E2EE local runtime', () => {
       const fixture = await execute(setup(directory, 2, join(directory, 'machine'), true));
       const mailbox: KeyMailbox['Service'] = {
         fetch: () =>
-          Effect.succeed({ items: [{ sender: fixture.sender, frame: fixture.frame }], next: null }),
+          Effect.succeed({
+            items: [{ sender: fixture.senderDeviceId, frame: fixture.frame }],
+            next: null,
+          }),
         status: (slot) => Effect.succeed({ ...slot, revision: 0, status: 'EnvelopeStored' }),
         report: () => Effect.void,
         put: () => Effect.void,
@@ -2438,7 +2464,7 @@ it('stops appending a feature request once an unsupported capability declaration
         ) => {
           if (method === 'fetch')
             return {
-              items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+              items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
               next: null,
             };
           if (method === 'status')

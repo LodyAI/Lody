@@ -212,7 +212,7 @@ export {
   mailboxDigest,
   slotId,
   installationBody,
-  installationSigningBytes,
+  INSTALLATION_REPORT_DOMAIN,
   encodeInstallationReport,
   decodeInstallationReport,
   envelopeRouting,

@@ -410,7 +410,8 @@ export function makeLabHttpHost(input: {
           if (!credential.genesis?.equals(anchor)) return yield* reject(403);
           const owner = mailbox?.(anchor);
           if (!owner) return yield* reject(404);
-          const remote = yield* Effect.fromResult(owner.bind(credential.device));
+          const deviceId = yield* credentials.deviceIdOf(credential.device, anchor);
+          const remote = yield* Effect.fromResult(owner.bind(deviceId));
           return yield* dispatchLabMailbox(remote, yield* json(request, 20480), mailboxMatch[1]!);
         }
         const match = /^\/ds\/([0-9a-f]{64})\/control\/append-cas$/.exec(path);

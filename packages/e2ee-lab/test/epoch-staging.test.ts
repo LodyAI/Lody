@@ -1,4 +1,3 @@
-import { transportKeyHex } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,8 +5,12 @@ import path from 'node:path';
 import { Effect, Exit, Result } from 'effect';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
-import { encodeCbor, verifySignature } from '@lody/e2ee-core/protocol';
-import { signVerified } from '@lody/e2ee-core/protocol';
+import { encodeCbor } from '@lody/e2ee-core/protocol';
+import {
+  signEpochStagingRequest,
+  verifyEpochStagingRequest,
+  type EpochStagingRequest,
+} from '@lody/e2ee-core/host';
 import { epochStagingRequestSigningBytes } from '@lody/cloud-api/e2ee-epoch-staging';
 import { type LedgerView } from '@lody/e2ee-core';
 import { extendLedger, hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
@@ -132,20 +135,18 @@ const fixture = async () => {
         );
         views.push(view);
         const envelopes = [];
-        for (const recipient of [...view.inspectState().devices.values()].map(transportKeyHex))
+        for (const recipient of view.inspectState().devices.keys())
           envelopes.push({
             recipient,
             frame: yield* prepareEpochEnvelope({
               context: {
                 genesis: f.context.genesis,
                 epoch,
-                sender: f.owner.publicKey,
-                recipient: ok(
-                  Bytes.signingPublicKey(new Uint8Array(Buffer.from(recipient, 'hex')))
-                ),
+                sender: f.ownerDevice.deviceId,
+                recipient: ok(Bytes.deviceId(new Uint8Array(Buffer.from(recipient, 'hex')))),
               },
               key,
-              signer: f.owner.signer,
+              signer: f.ownerDevice.ledgerSigner,
               ledger: () => Effect.succeed(before),
               candidate: { before, record },
             }),
@@ -193,15 +194,32 @@ describe('transactional complete epoch staging', () => {
     const stage = { operation: 'stage' as const, workspaceId: 'synthetic-workspace', group };
     const original = epochStagingRequestSigningBytes(stage);
     expect(
+      Buffer.from(original)
+        .toString('utf8')
+        .startsWith('lody-e2ee/epoch-staging-request/v2\0["stage",')
+    ).toBe(true);
+    expect(
       epochStagingRequestSigningBytes({
         ...stage,
         group: { ...group, envelopes: [...group.envelopes].reverse() },
       })
     ).toEqual(original);
-    const signature = await Effect.runPromise(signVerified(f.owner, original));
-    const verify = (bytes: Uint8Array) =>
-      verifySignature(f.owner.publicKey.toBytes(), bytes, signature.toBytes());
-    expect(Result.isSuccess(verify(original))).toBe(true);
+    const principal = f.owner.ledgerSigner.keyBundle;
+    const proof = await Effect.runPromise(signEpochStagingRequest(f.owner.ledgerSigner, stage));
+    expect(proof.signer).toBe(Buffer.from(f.owner.ledgerSigner.deviceId).toString('hex'));
+    expect(proof.signature).toMatch(/^[0-9a-f]{192}$/);
+    const verify = (request: EpochStagingRequest) =>
+      verifyEpochStagingRequest({ principal, request, proof });
+    expect(Result.isSuccess(verify(stage))).toBe(true);
+    expect(
+      Result.isFailure(
+        verifyEpochStagingRequest({
+          principal: f.other.ledgerSigner.keyBundle,
+          request: stage,
+          proof,
+        })
+      )
+    ).toBe(true);
     const changed = [
       { ...stage, workspaceId: 'other-workspace' },
       { ...stage, group: { ...group, genesis: 'aa'.repeat(32) } },
@@ -231,27 +249,29 @@ describe('transactional complete epoch staging', () => {
         },
       },
     ];
-    for (const request of changed)
-      expect(Result.isFailure(verify(epochStagingRequestSigningBytes(request)))).toBe(true);
+    for (const request of changed) expect(Result.isFailure(verify(request))).toBe(true);
     const deletion = {
       operation: 'delete' as const,
       workspaceId: stage.workspaceId,
       key: group,
       occupied: { epoch: group.epoch, commitment: f.groups[1]!.commitment },
     };
-    const deletionBytes = epochStagingRequestSigningBytes(deletion);
-    expect(Result.isFailure(verify(deletionBytes))).toBe(true);
-    const deleteSignature = await Effect.runPromise(signVerified(f.owner, deletionBytes));
+    expect(Result.isFailure(verify(deletion))).toBe(true);
+    const deleteProof = await Effect.runPromise(
+      signEpochStagingRequest(f.owner.ledgerSigner, deletion)
+    );
+    expect(
+      Result.isSuccess(
+        verifyEpochStagingRequest({ principal, request: deletion, proof: deleteProof })
+      )
+    ).toBe(true);
     expect(
       Result.isFailure(
-        verifySignature(
-          f.owner.publicKey.toBytes(),
-          epochStagingRequestSigningBytes({
-            ...deletion,
-            occupied: { epoch: group.epoch, commitment: 'dd'.repeat(32) },
-          }),
-          deleteSignature.toBytes()
-        )
+        verifyEpochStagingRequest({
+          principal,
+          request: { ...deletion, occupied: { epoch: group.epoch, commitment: 'dd'.repeat(32) } },
+          proof: deleteProof,
+        })
       )
     ).toBe(true);
     for (const invalid of [

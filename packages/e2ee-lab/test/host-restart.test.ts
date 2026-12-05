@@ -823,7 +823,6 @@ it('admits, rekeys and revokes cloud machines through the real host, then commit
             expectedDevices.slice().sort()
           );
           const initial = yield* admitCloud(first, 'cloud-runner-1', null);
-          // Evidence signed for another machineId never binds this admission.
           const misbound = yield* admitCloud(first, 'cloud-runner-9', null);
           expect(
             Result.isFailure(
@@ -846,7 +845,6 @@ it('admits, rekeys and revokes cloud machines through the real host, then commit
           });
           expect(revoked.outcome).toBe('Committed');
           yield* ownerFirst.control.acknowledge(revoked);
-          // The host kept exactly the three admissions' possess-cloud/v1 evidence.
           const quota = new Database(join(hostDirectory, 'ledger-quota.sqlite'), {
             readonly: true,
           });
@@ -950,15 +948,16 @@ it('admits, rekeys and revokes cloud machines through the real host, then commit
             type: 'revokeCloudMachineAndPublishEpoch',
             epoch: 1,
           });
-          // The host staged the new key for exactly the devices, never the cloud machine.
           const group = yield* host.staging.readGroup(
             ok(getCommittedEpochStagingKey(landed.view, 1))
           );
           expect(group?.record).toEqual(tag16);
           const recipients = group!.envelopes.map((envelope) => envelope.recipient).sort();
-          expect(recipients).toEqual(expectedDevices.slice().sort());
+          expect(recipients).toEqual(
+            [hex(owner.deviceId.toBytes()), hex(peer.deviceId.toBytes())].sort()
+          );
           for (const machine of [first, rekeyed, retired])
-            expect(recipients).not.toContain(hex(machine.publicKey.toBytes()));
+            expect(recipients).not.toContain(hex(machine.deviceId.toBytes()));
 
           const manifest = join(directory, 'cloud-rotation-child.json');
           writeFileSync(

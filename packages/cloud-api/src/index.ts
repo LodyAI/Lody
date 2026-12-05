@@ -147,6 +147,7 @@ export type {
 import type { ModelUsage } from 'acp-extension-core';
 import type {
   MachinePairingView,
+  ScheduleTrigger,
   WorktreeCleanupScriptConfig,
   WorktreeSetupScriptConfig,
 } from '@lody/shared';
@@ -1102,6 +1103,21 @@ export type CloudApi = {
     >;
     sleep: Action<{ workspaceId: string; lodyMachineId: string }, { machine: CloudMachineSummary }>;
     remove: Action<{ workspaceId: string; lodyMachineId: string }, { removed: true }>;
+    upsertScheduleAlarm: Mutation<
+      {
+        workspaceId: string;
+        lodyMachineId: string;
+        scheduleId: string;
+        enabled: boolean;
+        trigger: ScheduleTrigger;
+        activeFrom: number;
+      },
+      { synced: false } | { synced: true; nextWakeAt: number | null }
+    >;
+    deleteScheduleAlarm: Mutation<
+      { workspaceId: string; lodyMachineId: string; scheduleId: string },
+      { deleted: boolean }
+    >;
   };
   machines: {
     /** Account-member directory of grants only; this never grants machine execution. */

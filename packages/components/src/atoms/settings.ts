@@ -417,3 +417,5 @@ export const cloudMachinesBetaEnabledAtom = atomWithStorage<boolean>(
 export const cloudMachinesDeveloperGateAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
 );
+
+export const requestMachinePairingDialogAtom = atom(false);

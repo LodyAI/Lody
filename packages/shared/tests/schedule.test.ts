@@ -171,7 +171,7 @@ describe('Schedule persistence contract', () => {
           fingerprint: scheduleDeclarationSubject(document, manualRunKey).contentDigest,
           ...(manualRunKey ? { manualRunKey } : {}),
         });
-        return 'A'.repeat(131);
+        return 'A'.repeat(227);
       },
     });
     await save(protectedRepo);
@@ -185,7 +185,7 @@ describe('Schedule persistence contract', () => {
     expect(declared).toEqual([
       expect.objectContaining({
         definitionFingerprint: signed[0]!.fingerprint,
-        e2eeIntent: 'A'.repeat(131),
+        e2eeIntent: 'A'.repeat(227),
       }),
     ]);
     const unsigned = new ScheduleRepository(port, 'workspace' as never, { protectedContent: true });

@@ -1,17 +1,17 @@
 import { Effect, Result } from 'effect';
+import type { DeviceKeySigner } from '../crypto/device-signer';
+import { deviceSigningInput, verifyDeviceSignature } from '../crypto/p384';
 import * as Bytes from './bytes';
 import { ValidationError } from './errors';
-import { verifySignature } from './signature';
-import { signVerified, type DeviceSigner } from './signing';
 
-const domain = new TextEncoder().encode('lody-e2ee/execution-intent/v1\0');
+const domain = new TextEncoder().encode('lody-e2ee/execution-intent/v2\0');
 const MAX_FIELD_BYTES = 1024;
-const kinds = new Set([1, 2, 3, 4]);
+const kinds = new Set([1, 2, 3]);
 
 /**
- * What one execution intent signature binds (owner decision 2026-11-10). Only the
- * message and its scope, never a document operation, frame or epoch: a different
- * document engine can keep the same meaning, and key rotation cannot invalidate it.
+ * What one execution intent v2 signature binds (formats-v1 §14.1): the message,
+ * its scope, and the signer's verified ledger claim (`ledgerPosition`, `ledgerHead`).
+ * Never binds a document operation, frame or epoch.
  */
 export interface ExecutionIntent {
   /** 1 member input, 2 machine input, 3 schedule declaration. */
@@ -24,16 +24,25 @@ export interface ExecutionIntent {
   readonly messageId: string;
   /** SHA-256 of the canonical content that will run. */
   readonly contentDigest: Uint8Array;
+  /** Zero-based verified ledger position (0..2^53-1). */
+  readonly ledgerPosition: number;
+  /** Verified recordHash at ledgerPosition (32 bytes). */
+  readonly ledgerHead: Bytes.RecordHash;
 }
 
-/** domain, kind:u8, genesis:32, four u16be-length UTF-8 fields, contentDigest:32. */
-export function executionIntentBytes(input: ExecutionIntent) {
+function executionIntentEncoding(input: ExecutionIntent) {
   return Result.gen(function* () {
-    const genesis = yield* Bytes.genesisHash(input.genesis.toBytes());
+    const genesis = yield* Bytes.genesisHash(input.genesis?.toBytes());
+    const ledgerHead = yield* Bytes.recordHash(input.ledgerHead?.toBytes());
     if (
       !kinds.has(input.kind) ||
       !(input.contentDigest instanceof Uint8Array) ||
-      input.contentDigest.length !== 32
+      input.contentDigest.length !== 32 ||
+      typeof input.ledgerPosition !== 'number' ||
+      !Number.isSafeInteger(input.ledgerPosition) ||
+      input.ledgerPosition < 0 ||
+      ((input.kind === 1 || input.kind === 2) &&
+        (typeof input.targetMachineId !== 'string' || input.targetMachineId.length === 0))
     )
       return yield* Result.fail(new ValidationError({ code: 'canonical' }));
     const fields: Uint8Array[] = [];
@@ -48,12 +57,15 @@ export function executionIntentBytes(input: ExecutionIntent) {
       field.set(bytes, 2);
       fields.push(field);
     }
+    const positionBytes = new Uint8Array(8);
+    new DataView(positionBytes.buffer).setBigUint64(0, BigInt(input.ledgerPosition), false);
     const parts = [
-      domain,
       Uint8Array.of(input.kind),
       genesis.toBytes(),
       ...fields,
       input.contentDigest,
+      positionBytes,
+      ledgerHead.toBytes(),
     ];
     const output = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
     let offset = 0;
@@ -65,21 +77,28 @@ export function executionIntentBytes(input: ExecutionIntent) {
   });
 }
 
-/** Sign one intent with this device; the fixed verifier checks the signer's output. */
+/** domain, kind:u8, genesis:32, four u16be-length UTF-8 fields, contentDigest:32, ledgerPosition:u64be, ledgerHead:32. */
+export function executionIntentBytes(input: ExecutionIntent) {
+  return Result.map(executionIntentEncoding(input), (encoding) =>
+    deviceSigningInput(domain, encoding)
+  );
+}
+
+/** Sign one execution intent v2 with this device's P-384 signing key (96-byte low-S signature). */
 export const signExecutionIntent = Effect.fnUntraced(function* (
-  input: ExecutionIntent & { readonly signer: DeviceSigner }
+  input: ExecutionIntent & { readonly signer: DeviceKeySigner }
 ) {
-  const message = yield* Effect.fromResult(executionIntentBytes(input));
-  return yield* signVerified(input.signer, message);
+  const encoding = yield* Effect.fromResult(executionIntentEncoding(input));
+  return yield* input.signer.signDevice(domain, encoding);
 });
 
-/** Strict Ed25519 verification. Proves authorship only, never current membership. */
+/** Strict low-S ECDSA-P384/SHA-384 verification. Proves authorship only, never current membership. */
 export function verifyExecutionIntent(
   input: ExecutionIntent,
   signingPublicKey: Uint8Array,
   signature: Uint8Array
 ) {
-  return Result.flatMap(executionIntentBytes(input), (message) =>
-    verifySignature(signingPublicKey, message, signature)
+  return Result.flatMap(executionIntentEncoding(input), (encoding) =>
+    verifyDeviceSignature(signingPublicKey, domain, encoding, signature)
   );
 }

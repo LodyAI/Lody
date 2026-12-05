@@ -49,7 +49,7 @@ export class LabWorkspaceSessionError extends Data.TaggedError('LabWorkspaceSess
 type ControlInput = Parameters<typeof openLabExistingWorkspace>[0];
 type KeyInput = Omit<
   Parameters<typeof makeSqliteKeyDistribution>[0],
-  'genesis' | 'signer' | 'ledger' | 'remote'
+  'genesis' | 'signer' | 'ledgerSigner' | 'ledger' | 'remote'
 >;
 export interface LabWorkspaceSessionInput extends ControlInput {
   readonly creation?: {
@@ -332,7 +332,7 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
           const config = {
             ...doc,
             genesis,
-            signer,
+            signer: ledgerSigner,
             binding,
             writeEpoch: 'current' as const,
             ledger: () => verified.current(),

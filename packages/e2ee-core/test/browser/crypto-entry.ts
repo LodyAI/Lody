@@ -22,8 +22,8 @@ export async function runBrowserCrypto() {
         const context: Public.EpochHpkeContext = {
           genesis: ok(Public.Bytes.genesisHash(bytes(v.genesis))),
           epoch: ok(Public.Bytes.epochNumber(v.epoch)),
-          sender: ok(Public.Bytes.signingPublicKey(bytes(v.sender))),
-          recipient: ok(Public.Bytes.signingPublicKey(bytes(v.recipient))),
+          sender: ok(Public.Bytes.deviceId(bytes(v.sender))),
+          recipient: ok(Public.Bytes.deviceId(bytes(v.recipient))),
         };
         const message = Uint8Array.of(83, 77, 21);
         const signature = yield* Public.signVerified(d, message);
@@ -78,8 +78,8 @@ export async function runBrowserCryptoWithoutWasm() {
   const context: Public.EpochHpkeContext = {
     genesis: ok(Public.Bytes.genesisHash(bytes(v.genesis))),
     epoch: ok(Public.Bytes.epochNumber(v.epoch)),
-    sender: ok(Public.Bytes.signingPublicKey(bytes(v.sender))),
-    recipient: ok(Public.Bytes.signingPublicKey(bytes(v.recipient))),
+    sender: ok(Public.Bytes.deviceId(bytes(v.sender))),
+    recipient: ok(Public.Bytes.deviceId(bytes(v.recipient))),
   };
   const sealError = await Effect.runPromise(
     Effect.flip(

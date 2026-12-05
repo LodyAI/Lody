@@ -60,6 +60,8 @@ import { WorkspaceKeyRoundFailure } from '@lody/e2ee-core'
 
 import {
   Bytes,
+  deviceByTransportKey,
+  deviceIdOf,
   hashRecordBytes,
   verifyLedger,
   decodeRecord,
@@ -112,6 +114,7 @@ import {
 } from '../../../../../packages/components/src/lib/e2ee-workspace-storage.ts'
 
 import * as proxyEnv from '../../../../../packages/shared/src/proxy-env.ts'
+import { testDevice } from '../../../../../packages/e2ee-core/test/ledger-devices.ts'
 
 const require = createRequire(import.meta.url)
 
@@ -218,7 +221,7 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                           : id === '@lody/e2ee-client/account-requester'
                             ? { KEY_DELIVERY_RETRY_DELAYS }
                             : id === '@lody/e2ee-core/protocol'
-                              ? { decodeRecord }
+                              ? { decodeRecord, deviceIdOf }
                               : id === '../../services/e2ee-recovery-vault.mjs' ||
                                   id === '../../services/e2ee-passkey-macos.mjs'
                                 ? {}
@@ -670,7 +673,7 @@ async function nativeAccountFixture(t, storage = identityStorage, clock) {
   })
   t.after(async () => {
     await native.api.closeDesktopE2eeAccount()
-    await rm(directory, { recursive: true, force: true })
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
   return {
     ...native,
@@ -886,7 +889,9 @@ const approvalRequest = '55'.repeat(16)
 // IPC results come from the service's separate VM realm.
 const plain = (value) => JSON.parse(JSON.stringify(value))
 
-const approvalDevice = '77'.repeat(32)
+// Key delivery names the admitted device by the deviceId of its KeyPackage bundle.
+const approvalBundle = testDevice(0x77).bundle
+const approvalDevice = Buffer.from(deviceIdOf(approvalBundle)).toString('hex')
 
 const personalApprovalRequest = 'personal-device-12345678-1234-1234-1234-123456789abc'
 
@@ -935,7 +940,11 @@ async function personalApprovalFixture({
     },
     host: {
       previewPersonalAdmission: () =>
-        Effect.succeed({ pairingSessionId: session, signingPublicKey: approvalDevice }),
+        Effect.succeed({
+          pairingSessionId: session,
+          signingPublicKey: '77'.repeat(32),
+          deviceId: approvalDevice
+        }),
       prepareWriterPrefix: () => Effect.succeed(null),
       preparePersonalAdmission: () =>
         Effect.promise(async () => {
@@ -1008,7 +1017,7 @@ async function memberApprovalFixture(keyRound, ledger = { relayHasAdmission: tru
       '../../services/e2ee-member-join.mjs': {
         MemberOfferSchema: memberJoining.MemberOfferSchema,
         decodeMemberKeyPackage: () => ({
-          request: { keyBundle: { transportPublicKey: Buffer.from(approvalDevice, 'hex') } }
+          request: { keyBundle: approvalBundle }
         })
       }
     },
@@ -1362,22 +1371,30 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
       ledger: () => Effect.sync(view)
     }).pipe(Scope.provide(scope))
   )
+  // The relay authenticates a device credential; the mailbox names that device by the
+  // deviceId the verified ledger admitted for its transport key (bound once it is admitted).
   const port = async (publicKeyHex) => {
-    const service = Context.get(
-      await Effect.runPromise(
-        Layer.buildWithScope(
-          referenceKeyMailbox(
-            mailbox,
-            Result.getOrThrow(Bytes.signingPublicKey(Buffer.from(publicKeyHex, 'hex')))
+    let bound
+    const service = () =>
+      Effect.gen(function* () {
+        if (bound) return bound
+        const admitted = deviceByTransportKey(view().inspectState(), publicKeyHex)
+        const built = Context.get(
+          yield* Layer.buildWithScope(
+            referenceKeyMailbox(
+              mailbox,
+              admitted ? admitted.deviceId : Result.getOrThrow(Bytes.deviceId(new Uint8Array(32)))
+            ),
+            scope
           ),
-          scope
+          KeyMailbox
         )
-      ),
-      KeyMailbox
-    )
+        if (admitted) bound = built
+        return built
+      })
     // Every mailbox call pays the relay's latency, like a real HTTPS round trip.
     return Object.fromEntries(
-      Object.entries(service).map(([name, method]) => [
+      ['status', 'report', 'fetch', 'repair', 'put', 'read'].map((name) => [
         name,
         (...args) =>
           Effect.andThen(
@@ -1387,7 +1404,7 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
               recipient: args[0]?.recipient,
               args
             }),
-            method(...args)
+            Effect.flatMap(service(), (live) => live[name](...args))
           )
       ])
     )

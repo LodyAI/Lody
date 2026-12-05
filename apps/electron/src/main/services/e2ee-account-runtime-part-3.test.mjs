@@ -801,7 +801,13 @@ void test('after a failed first delivery, main retries the account-pairing key o
     const device = await Effect.runPromise(owner.custody.openDevice(genesis))
     return Context.get(
       await Effect.runPromise(
-        Layer.buildWithScope(referenceKeyMailbox(mailbox, device.publicKey), mailboxScope)
+        Layer.buildWithScope(
+          referenceKeyMailbox(
+            mailbox,
+            Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+          ),
+          mailboxScope
+        )
       ),
       KeyMailbox
     )
@@ -878,7 +884,7 @@ void test('after a failed first delivery, main retries the account-pairing key o
   const joined = await Effect.runPromise(newDevice.host.open(f.workspaceId))
   assert.equal(joined.hasCurrentKey, false)
   // Exactly the device the verified ledger admitted.
-  assert.equal(delivery.device, joined.signingPublicKey)
+  assert.equal(delivery.device, joined.deviceId)
 
   // Only the injected clock moves; main's own timer runs the next round.
   refusing = false
@@ -1021,13 +1027,25 @@ void test('account pairing keeps a control-page observation made before approval
   const desktopDevice = await Effect.runPromise(newDevice.custody.openDevice(genesis))
   const approverMailbox = Context.get(
     await Effect.runPromise(
-      Layer.buildWithScope(referenceKeyMailbox(mailbox, approverDevice.publicKey), mailboxScope)
+      Layer.buildWithScope(
+        referenceKeyMailbox(
+          mailbox,
+          Result.getOrThrow(Bytes.deviceId(approverDevice.ledgerSigner.deviceId))
+        ),
+        mailboxScope
+      )
     ),
     KeyMailbox
   )
   const desktopMailbox = Context.get(
     await Effect.runPromise(
-      Layer.buildWithScope(referenceKeyMailbox(mailbox, desktopDevice.publicKey), mailboxScope)
+      Layer.buildWithScope(
+        referenceKeyMailbox(
+          mailbox,
+          Result.getOrThrow(Bytes.deviceId(desktopDevice.ledgerSigner.deviceId))
+        ),
+        mailboxScope
+      )
     ),
     KeyMailbox
   )

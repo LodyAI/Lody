@@ -5,26 +5,26 @@
     <a href="https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528">
         <img src="https://img.shields.io/badge/App_Store-0D96F6?logo=app-store&logoColor=white"/>
     </a>
-    <a href="https://lody.ai/download">
+    <a href="https://lody.ai/download/">
         <img src="https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=F0F0F0"/>
     </a>
-    <a href="https://lody.ai/download">
+    <a href="https://lody.ai/download/">
         <img src="https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white"/>
     </a>
-    <a href="https://lody.ai/download">
+    <a href="https://lody.ai/download/">
         <img src="https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black"/>
     </a>
 </p>
 
 <p align="center">
-  <a href="https://lody.ai">
+  <a href="https://lody.ai/">
     <picture>
       <img src="./site-docs/public/icon-mac.png" width="128"/>
     </picture>
   </a>
 </p>
 <h1 align="center">
-<a href="https://lody.ai" alt="lody-site">Lody</a>
+<a href="https://lody.ai/" alt="lody-site">Lody</a>
 </h1>
 <p align="center">
   <a href="./README.md">English</a> | <b>简体中文</b>
@@ -40,7 +40,7 @@
     <b>文档</b>
   </a>
   |
-  <a href="https://lody.ai/zh/docs/quickstart">
+  <a href="https://lody.ai/zh/docs/quickstart/">
     <b>快速开始</b>
   </a>
 </p>
@@ -92,7 +92,7 @@ npx lody session create --workspace my-team --agent-config codex \
 npx lody session list --workspace my-team
 ```
 
-完整命令请查看 [CLI 文档](https://lody.ai/zh/docs/cli)。
+完整命令请查看 [CLI 文档](https://lody.ai/zh/docs/cli/)。
 
 ## 让 Agent 跨对话协调工作
 

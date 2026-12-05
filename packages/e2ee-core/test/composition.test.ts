@@ -41,7 +41,7 @@ import { synthetic } from './keys/protection-fixture';
 
 const okMailbox = (
   host: Effect.Success<ReturnType<typeof makeSqliteKeyMailbox>>,
-  device: DeviceSigner['publicKey']
+  device: TestDevice['deviceId']
 ) => Result.getOrThrow(host.bind(device));
 const dirs: string[] = [];
 afterEach(() => {
@@ -66,7 +66,7 @@ describe('E2eeWorkflows composition', () => {
           Layer.provideMerge(
             Layer.mergeAll(
               sqliteLocalStores({ directory, mode: 'create-or-open' }),
-              referenceKeyMailbox(host, signer.publicKey),
+              referenceKeyMailbox(host, dev.deviceId),
               Layer.succeed(LedgerViewSource, LedgerViewSource.of({ current: f.ledger })),
               Layer.succeed(
                 LedgerLog,
@@ -135,12 +135,12 @@ describe('E2eeWorkflows composition', () => {
             const key = yield* (yield* InstalledEpochKeys).read(0);
             expect(key).toBeDefined();
           }).pipe(Effect.provide(phone(host)));
-          const status = yield* Effect.fromResult(host.bind(f.owner.publicKey)).pipe(
+          const status = yield* Effect.fromResult(host.bind(f.owner.deviceId)).pipe(
             Effect.flatMap((bound) =>
               bound.status({
                 genesis: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
                 epoch: 0,
-                recipient: Buffer.from(f.phone.raw).toString('hex'),
+                recipient: Buffer.from(f.phone.deviceId.toBytes()).toString('hex'),
               })
             )
           );
@@ -193,8 +193,8 @@ describe('E2eeWorkflows composition', () => {
                                   )
                                 : mailbox.fetch(epoch, cursor, limit),
                           }))
-                        ).pipe(Layer.provide(referenceKeyMailbox(host, signer.publicKey)))
-                      : referenceKeyMailbox(host, signer.publicKey),
+                        ).pipe(Layer.provide(referenceKeyMailbox(host, dev.deviceId)))
+                      : referenceKeyMailbox(host, dev.deviceId),
                     Layer.succeed(LedgerSync, LedgerSync.of({ current: state, refresh: state })),
                     Layer.succeed(
                       LedgerLog,
@@ -250,7 +250,7 @@ describe('E2eeWorkflows composition', () => {
             );
             // Observable delivery must happen even when this owner's receive page fails.
             expect(
-              (yield* okMailbox(host, f.phone.publicKey).fetch(0, null, 100)).items
+              (yield* okMailbox(host, f.phone.deviceId).fetch(0, null, 100)).items
             ).toHaveLength(1);
             if (receiveFails) {
               expect(attempt).toMatchObject({
@@ -271,13 +271,13 @@ describe('E2eeWorkflows composition', () => {
                 !(attempt.failure instanceof WorkspaceKeyRoundFailure)
               )
                 throw new Error('expected partial round');
-              const original = (yield* okMailbox(host, f.phone.publicKey).fetch(0, null, 100))
+              const original = (yield* okMailbox(host, f.phone.deviceId).fetch(0, null, 100))
                 .items[0]!.frame;
               faultActive = false;
               const retried = yield* owner.keyRound(100, attempt.failure.cursors);
               expect(retried.reconciliation.scheduled).toBe(0);
               expect(
-                (yield* okMailbox(host, f.phone.publicKey).fetch(0, null, 100)).items[0]!.frame
+                (yield* okMailbox(host, f.phone.deviceId).fetch(0, null, 100)).items[0]!.frame
               ).toEqual(original);
             } else {
               const round = Result.getOrThrow(attempt);

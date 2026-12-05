@@ -185,10 +185,14 @@ _Requires `WorkspaceScope`, `DeviceIdentity`, `VerifiedLedger`,
 `LedgerSubmission`, `EpochCandidateStore`._
 
 Rotates the epoch key (`publish`), or removes a member and rotates in one
-signed record (`publishRemoving`, owner only), or retires an active cloud machine
-and rotates in one tag 16 record (`publishRevokingCloudMachine`, owner or admin), so
-the revoked machine never sees the new key. Every mode shares the durable candidate,
-staging readback, exact CAS retry and `resume` path.
+signed record (`publishRemoving`, owner only). `publishRevokingDevice(deviceId)`
+revokes another device of the signer's own membership and rotates in one tag 12
+record (owner or admin personal device); its envelopes go to the devices left
+after the revocation, the publisher included.
+`publishRevokingCloudMachine(cloudDeviceId)` retires an active cloud machine and
+rotates in one tag 16 record (owner or admin), so the revoked machine never sees
+the new key. Every mode shares the durable candidate, staging readback, exact CAS
+retry and `resume` path.
 
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
 envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep
@@ -318,8 +322,9 @@ journals its own admission by CAS.
 
 ## Documents
 
-Document content uses content v0: a signed header, XChaCha20-Poly1305 under a
-document key derived from the epoch key, and purpose-bound AAD.
+Document content uses content frame v1: a header naming the signer's deviceId,
+XChaCha20-Poly1305 under a document key derived from the epoch key, purpose-bound
+AAD and a device P-384 signature.
 
 - **Loro / streams-crdt**: `streamsDocumentBinding({ resource, model, writeEpoch })`
   (`@lody/e2ee-core/adapters/loro-streams`) is the payload-protection binding
@@ -382,12 +387,14 @@ commitment, disposing its temporary material instead of returning a secret to a 
 ## Execution intent
 
 `executionIntentBytes`, `signExecutionIntent` and `verifyExecutionIntent` sign what an
-encrypted input will run (owner decision 2026-11-10). The bytes are UTF-8
-`lody-e2ee/execution-intent/v1` followed by a zero byte, then the kind (1 member input,
+encrypted input will run (formats-v1 §14). The bytes are UTF-8
+`lody-e2ee/execution-intent/v2` followed by a zero byte, then the kind (1 member input,
 2 machine input, 3 schedule declaration), the pinned genesis (32 bytes), four
 u16be-length-prefixed UTF-8 fields (workspace ID, target machine ID, scope, message ID,
-each at most 1,024 bytes) and the 32-byte SHA-256 of the canonical content. Nothing
-depends on a document operation, frame or epoch. A valid signature proves authorship
+each at most 1,024 bytes), the 32-byte SHA-256 of the canonical content, and the signer's
+40-byte verified ledger claim (`ledgerPosition` u64be in `0..2^53-1` followed by the
+32-byte `ledgerHead`). Signed with the device's ECDSA-P384/SHA-384 low-S key (`96 B`).
+Nothing depends on a document operation, frame or epoch. A valid signature proves authorship
 only; the verifier still checks the signer's current membership and permissions, and
 the execution journal still starts each message ID once.
 

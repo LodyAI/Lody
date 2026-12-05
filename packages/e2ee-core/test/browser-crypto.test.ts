@@ -19,8 +19,8 @@ const v = vector.epoch;
 const context: Public.EpochHpkeContext = {
   genesis: ok(Public.Bytes.genesisHash(bytes(v.genesis))),
   epoch: ok(Public.Bytes.epochNumber(v.epoch)),
-  sender: ok(Public.Bytes.signingPublicKey(bytes(v.sender))),
-  recipient: ok(Public.Bytes.signingPublicKey(bytes(v.recipient))),
+  sender: ok(Public.Bytes.deviceId(bytes(v.sender))),
+  recipient: ok(Public.Bytes.deviceId(bytes(v.recipient))),
 };
 const epochKey = ok(Public.Bytes.epochKey(bytes(v.pt)));
 const payload = () => ({ enc: bytes(v.enc), ct: bytes(v.ct) });

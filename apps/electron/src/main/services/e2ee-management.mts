@@ -43,6 +43,7 @@ import { E2eeStagingCapacityError } from './e2ee-cloud-client.mjs'
 export type DesktopE2eeManagementCommand =
   | { type: 'rotate' }
   | { type: 'revoke'; target: string; confirmedRecoveryOnly?: boolean }
+  | { type: 'revokeAndRotate'; target: string }
   | { type: 'removeMember'; membershipId: string }
   | { type: 'setRole'; membershipId: string; role: 'admin' | 'member' | 'guest' }
   | { type: 'transferOwner'; membershipId: string }
@@ -283,7 +284,7 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
   const journal = Context.get(services, LedgerSubmission)
   const finishRotation = Effect.fnUntraced(function* (
     start: boolean,
-    revokingCloud?: Bytes.DeviceId
+    revoking?: { readonly kind: 'device' | 'cloud'; readonly id: Bytes.DeviceId }
   ) {
     // Reception can repair a previously committed candidate before installation/ACK retry.
     yield* refreshIfNeeded
@@ -304,9 +305,11 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
       yield* Effect.result(input.ports.receive())
     }
     let result = yield* start
-      ? revokingCloud
-        ? publisher.publishRevokingCloudMachine(revokingCloud)
-        : publisher.publish()
+      ? revoking?.kind === 'device'
+        ? publisher.publishRevokingDevice(revoking.id)
+        : revoking?.kind === 'cloud'
+          ? publisher.publishRevokingCloudMachine(revoking.id)
+          : publisher.publish()
       : publisher.resume()
     if (!result) return null
     yield* refreshIfNeeded
@@ -377,6 +380,15 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
       if (!current.inspectState().epoch.rotationRequired) return 'Committed'
       return yield* finishRotation(true)
     }
+    if (command.type === 'revokeAndRotate') {
+      yield* Effect.fromResult(
+        Bytes.signingPublicKey(new Uint8Array(Buffer.from(command.target, 'hex')))
+      )
+      const state = (yield* input.verified.current()).inspectState()
+      const entry = deviceByTransportKey(state, command.target)
+      if (entry) return yield* finishRotation(true, { kind: 'device', id: entry.deviceId })
+      return state.epoch.rotationRequired ? yield* finishRotation(true) : 'Committed'
+    }
     if (command.type === 'revokeCloudMachine') {
       const target = yield* Effect.fromResult(
         Bytes.deviceId(new Uint8Array(Buffer.from(command.target, 'hex')))
@@ -390,7 +402,7 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
         if (outcome === 'Conflict' || !(yield* active())) return outcome ?? 'Committed'
       }
       if (!(yield* active())) return 'Committed'
-      return yield* finishRotation(true, target)
+      return yield* finishRotation(true, { kind: 'cloud', id: target })
     }
     // Only rotate recovers an uncommitted candidate. Every independent command
     // still reconciles a pending CAS above using its exact signed original.

@@ -435,6 +435,7 @@ export class LocalControlHandler {
           const body = parsed.data;
           if (
             body.command.action !== 'logs' &&
+            body.command.action !== 'inspect' &&
             (!(await this.config.approvePluginAction?.(
               { machineId: this.config.machineId, ...body },
               request.signal

@@ -12526,6 +12526,7 @@ export class MessageHandler {
     agentClient?: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>
   ): Promise<RequestPermissionResponse> {
     const permissionTurnId = this.store.getTurnId(sessionId);
+    const permissionHold = this.executionService.capturePermissionWaitHandle(sessionId);
     const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
     const askUserQuestionMeta = isAskUserQuestionRequest
       ? parseAskUserQuestionPermissionMeta(request._meta)
@@ -12634,6 +12635,19 @@ export class MessageHandler {
       );
     }
 
+    if (
+      this.deletedSessionIds.has(sessionId) ||
+      (permissionHold && !permissionHold.isCurrentTurn())
+    ) {
+      this.logger.warn(
+        `[${sessionId}] Permission request ${requestId} owner turn ended before waiting; cancelling`
+      );
+      capturePermissionResolved('cancelled', {
+        resolutionSource: 'turn_ended',
+      });
+      return { outcome: { outcome: 'cancelled' } };
+    }
+
     if (!permissionRequestPersisted) {
       this.logger.warn(
         `[${sessionId}] Permission request ${requestId} for tool call ${request.toolCall.toolCallId} could not be attached to an active assistant entry; cancelling to avoid waiting for an unobservable permission outcome`
@@ -12669,7 +12683,7 @@ export class MessageHandler {
     const pendingRequests = this.pendingPermissionRequests.get(sessionId) ?? new Set<string>();
     pendingRequests.add(requestId);
     this.pendingPermissionRequests.set(sessionId, pendingRequests);
-    this.getTonboHold().beginWork(`permission:${requestId}`);
+    permissionHold?.beginPermissionWait(requestId);
 
     try {
       // The durable marker rides the same meta write as the status. Status is
@@ -12750,7 +12764,7 @@ export class MessageHandler {
       let resolving = false;
 
       const cleanup = () => {
-        this.getTonboHold().endWork(`permission:${requestId}`);
+        permissionHold?.endPermissionWait(requestId);
         unsubscribeConfig?.();
         unsubscribeConfig = undefined;
         if (unsubscribe) {
@@ -13907,11 +13921,6 @@ export class MessageHandler {
   }
 
   cancelPendingPermissionRequests(): void {
-    for (const requestIds of this.pendingPermissionRequests.values()) {
-      for (const requestId of requestIds) {
-        this.getTonboHold().endWork(`permission:${requestId}`);
-      }
-    }
     this.permissionRequestStartTimes.clear();
     this.pendingPermissionRequests.clear();
   }

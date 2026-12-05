@@ -1,4 +1,9 @@
-import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol'
+import {
+  deviceByTransportKey,
+  isEpochPublication,
+  transportKeyHex,
+  type DeviceIdHex
+} from '@lody/e2ee-core/protocol'
 import {
   makeLazyMachineSharingHost,
   MachineSharingError,
@@ -56,7 +61,6 @@ import {
   extendLedgerEffect,
   signExecutionIntent,
   signWriterPrefix,
-  isEpochPublication,
   type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
 import {
@@ -87,7 +91,7 @@ import {
   makeRealtimeContentBinding
 } from '@lody/e2ee-core/adapters/loro-streams'
 import { makeE2eeRpcNative, E2eeRpcOriginals } from '@lody/loro-streams-rpc/e2ee-native'
-import type { E2eeIntentSigningRequest } from '@lody/loro-streams-rpc/e2ee-client'
+import type { E2eeIntentSigningRequest, E2eeSignedIntent } from '@lody/loro-streams-rpc/e2ee-client'
 import { makeDesktopIrohClient, type DesktopIrohClient } from './e2ee-iroh.mjs'
 import type { IrohNative } from '@lody/iroh-native'
 import type { E2eeDispatchInput } from '@lody/shared/e2ee-rpc'
@@ -407,7 +411,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         sharing: Effect.Success<ReturnType<typeof makeLazyMachineSharingHost>>
         rpc: ReturnType<typeof makeE2eeRpcNative>
         /** This device's execution intent signature over one already-computed subject. */
-        signIntent: (request: E2eeIntentSigningRequest) => Effect.Effect<Uint8Array, unknown>
+        signIntent: (request: E2eeIntentSigningRequest) => Effect.Effect<E2eeSignedIntent, unknown>
         iroh: DesktopIrohClient | undefined
         ingest: (page: E2eeWorkspaceHistoryPage) => Effect.Effect<E2eeRuntimeStatus, unknown>
       }
@@ -1282,7 +1286,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                           .pipe(Effect.catch(() => Effect.succeed(null)))
                         if (
                           group?.envelopes.some(
-                            (row) => row.recipient === hex(device.publicKey.toBytes())
+                            (row) => row.recipient === hex(device.ledgerSigner.deviceId)
                           )
                         )
                           yield* currentReceiver.receiveStagedGroup(group)
@@ -1369,7 +1373,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             ),
           workspaceId,
           genesisHash: hex(genesis.toBytes()),
-          signer: device,
+          signer: device.ledgerSigner,
           ledger: () => verified.current(),
           readEpochKey: (epoch) => history.read(epoch),
           credential: () => options.bootstrap.deviceCredential(workspaceId),
@@ -1379,8 +1383,23 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         sharingOwner = sharing
         const signIntent = (request: E2eeIntentSigningRequest) =>
           verified.current().pipe(
-            Effect.andThen(signExecutionIntent({ ...request, genesis, signer: device })),
-            Effect.map((signature) => signature.toBytes())
+            Effect.flatMap((view) => {
+              const ledgerPosition = view.length - 1
+              return signExecutionIntent({
+                ...request,
+                genesis,
+                ledgerPosition,
+                ledgerHead: view.head,
+                signer: device.ledgerSigner
+              }).pipe(
+                Effect.map((signature) => ({
+                  signerDeviceId: device.deviceId,
+                  ledgerPosition,
+                  ledgerHead: view.head.toBytes(),
+                  signature
+                }))
+              )
+            })
           )
         const rpc = makeE2eeRpcNative({
           workspaceId,
@@ -1392,7 +1411,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             makeRealtimeContentBinding({
               genesis,
               resource,
-              signer: device,
+              signer: device.ledgerSigner,
               ledger: () => verified.current(),
               readEpochKey: (epoch) => history.read(epoch)
             })
@@ -1426,7 +1445,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               // Renderer epochs are stale hints, never encryption authority.
               // Core captures the verified current epoch when each seal starts.
               writeEpoch: 'current',
-              signer: device,
+              signer: device.ledgerSigner,
               ledger: () => verified.current(),
               readEpochKey: (epoch) => history.read(epoch)
             }).pipe(Effect.provideService(VerifiedLedger, verified), Scope.provide(scope))
@@ -1788,6 +1807,12 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                 personalCounts.get(hex(entry.membershipId.toBytes())) === 1,
               machineId: entry.machineId ?? null,
               self: transportKeyHex(entry) === ownKey,
+              mayRevokeAndRotate:
+                mayRotate &&
+                entry.kind !== 'recovery' &&
+                !!self &&
+                transportKeyHex(entry) !== ownKey &&
+                entry.membershipId.equals(self.membershipId),
               mayRevoke: Result.isSuccess(
                 checkLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(device.deviceId)), {
                   _tag: 'RevokeDevice',
@@ -2015,11 +2040,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                   : []
               )
             }),
-          // Same selection as KeyDistributor: an admitted device of an active member.
+          // Same selection as KeyDistributor: an admitted device (deviceId hex) of an active member.
           keyDeliveryTarget: (device: string) =>
             Effect.map(verified.current(), (view) => {
               const state = view.inspectState()
-              const admitted = deviceByTransportKey(state, device)
+              const admitted = state.devices.get(device as DeviceIdHex)
               return Boolean(admitted && state.members.has(hex(admitted.membershipId.toBytes())))
             }),
           // Local half of delivery evidence: a code when this device cannot have sent the
@@ -2028,7 +2053,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             Effect.gen(function* () {
               const view = yield* verified.current()
               const state = view.inspectState()
-              const admitted = deviceByTransportKey(state, recipient)
+              const admitted = state.devices.get(recipient as DeviceIdHex)
               if (!admitted || !state.members.has(hex(admitted.membershipId.toBytes())))
                 return 'e2ee_admission_not_ingested'
               // KeyDistributor's sender eligibility: a non-recovery device of an active member.
@@ -2479,16 +2504,14 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               try: () => scheduleDeclarationSubject(document, manualRunKey),
               catch: () => fail('invalid-input')
             })
-            const signature = yield* entry.signIntent({
+            const signed = yield* entry.signIntent({
               ...subject,
               workspaceId,
               contentDigest: Uint8Array.from(Buffer.from(subject.contentDigest, 'hex'))
             })
-            const status = yield* entry.status()
             return encodeE2eeIntentRecord({
               kind: subject.kind,
-              signer: Uint8Array.from(Buffer.from(status.signingPublicKey ?? '', 'hex')),
-              signature
+              ...signed
             })
           })
         ).pipe(boundary),

@@ -788,6 +788,38 @@ export function historicalDeviceIdentity(
 }
 
 /**
+ * The registered 97-byte device P-384 signing key of a device this view ever admitted,
+ * by deviceId (current or historical), for verifying its device signatures (formats-v1 §11.2).
+ * Grants nothing; `unauthorized` when the view never admitted the device.
+ */
+export function historicalDeviceSigningKey(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId
+): Result.Result<Uint8Array<ArrayBuffer>, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const record = stateGet(state.deviceHistory, keyId(deviceId.toBytes()));
+  return record ? Result.succeed(new Uint8Array(record.signingPublicKey)) : fail('unauthorized');
+}
+/** {@link contentPermissions} of the current device with this deviceId. */
+export function deviceContentPermissions(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId
+): Result.Result<ContentPermissions, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const active = activeDevice(state, keyId(deviceId.toBytes()));
+  const member = active && stateGet(state.members, keyId(active.membershipId.toBytes()));
+  const mayWriteDocument = !!(
+    active &&
+    CONTENT_WRITER_KINDS.has(active.kind) &&
+    member &&
+    member.role !== 'guest'
+  );
+  return Result.succeed(Object.freeze({ mayWriteDocument, maySealNewContent: mayWriteDocument }));
+}
+
+/**
  * Verify a composite control signature (formats-v1 §2.3) that a current device of this
  * genuine view made over `message` under the object domain `ctx`, using the control key
  * the ledger admitted for that deviceId. A retired or unknown device is `unauthorized`;

@@ -15,6 +15,7 @@ import {
   inspectContentFrame,
   isWebAssemblyCryptoAvailable,
   deviceIdHex,
+  deviceIdOf,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { ContentError } from '@lody/e2ee-core';
@@ -366,7 +367,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     const operation = decoded.success.body.operation;
     return operation.type === 'admitMember' &&
       toHex(operation.request.requestId.toBytes()) === requestId
-      ? toHex(operation.request.keyBundle.transportPublicKey)
+      ? deviceIdHex(deviceIdOf(operation.request.keyBundle))
       : undefined;
   };
   /** Whether a journaled original carries exactly this governance command. */

@@ -4,6 +4,7 @@ import { getLogger, rootLogger } from '../utils/logger';
 import { reportError } from '../utils/telemetry';
 import { AuthClient } from '@/lib/auth';
 import { flushTelemetry } from '@/instrument';
+import { setCliAnalyticsUserId } from '@/lib/analytics/posthog';
 import { captureAuthEvent } from './analytics-events';
 
 interface LogoutOptions {
@@ -24,6 +25,9 @@ export const logoutCommand = new Command('logout')
 
     const authClient = new AuthClient(logger);
     const logoutResult = authClient.logout();
+    if (logoutResult.success) {
+      setCliAnalyticsUserId(null);
+    }
     if (!logoutResult.success) {
       captureAuthEvent('logout_failed');
       await reportError('logout', logoutResult.error, {

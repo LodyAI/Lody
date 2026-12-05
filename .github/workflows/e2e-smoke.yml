@@ -26,7 +26,10 @@ jobs:
     # Unrelated label or description edits must neither start nor cancel a desktop run.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.action != 'labeled' && github.event.action != 'unlabeled' && github.event.action != 'edited') ||
+      (contains(fromJSON('["synchronize","opened","reopened"]'), github.event.action) &&
+       (contains(github.event.pull_request.body, 'E2E') ||
+        contains(github.event.pull_request.labels.*.name, 'e2e') ||
+        contains(github.event.pull_request.labels.*.name, 'e2e-full'))) ||
       github.event.label.name == 'e2e' || github.event.label.name == 'e2e-full' ||
       (github.event.action == 'edited' && github.event.changes.body != null)
     runs-on: ubuntu-latest

@@ -1723,7 +1723,18 @@ async function savesSignedSchedule(
   const declared = readScheduleAuthorization(docs.get(getScheduleRoomId('portable-schedule'))!);
   const record = decodeE2eeIntentRecord((declared?.value as { e2eeIntent?: string })?.e2eeIntent);
   expect(record?.kind).toBe(E2EE_INTENT_KIND.scheduleDeclaration);
-  expect(Buffer.from(record!.signer).toString('hex')).toBe(status.signingPublicKey);
+  const deviceKey = await page.evaluate(
+    (transportKeyHex) =>
+      (
+        globalThis as unknown as {
+          HostFixture: {
+            deviceSigningKeyP384: (hex: string) => { deviceId: string; signingPublicKey: string };
+          };
+        }
+      ).HostFixture.deviceSigningKeyP384(transportKeyHex),
+    status.signingPublicKey
+  );
+  expect(Buffer.from(record!.signerDeviceId).toString('hex')).toBe(deviceKey.deviceId);
   const subject = scheduleDeclarationSubject(document);
   const verified = verifyExecutionIntent(
     {
@@ -1731,8 +1742,10 @@ async function savesSignedSchedule(
       genesis: Result.getOrThrow(Bytes.genesisHash(Buffer.from(status.genesisHash, 'hex'))),
       workspaceId: status.workspaceId,
       contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+      ledgerPosition: record!.ledgerPosition,
+      ledgerHead: Result.getOrThrow(Bytes.recordHash(record!.ledgerHead)),
     },
-    record!.signer,
+    Buffer.from(deviceKey.signingPublicKey, 'hex'),
     record!.signature
   );
   expect(Result.isSuccess(verified)).toBe(true);

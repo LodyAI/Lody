@@ -634,7 +634,7 @@ export const recoveryFetchEnvelope =
         return staged ? { staged } : ({ pending: true } as const);
       }
       return {
-        sender: yield* Effect.fromResult(Bytes.signingPublicKey(fromHex(row.sender))),
+        sender: yield* Effect.fromResult(Bytes.deviceId(fromHex(row.sender))),
         frame: row.frame,
       };
     }).pipe(Effect.ensuring(Effect.sync(() => credential.fill(0))));

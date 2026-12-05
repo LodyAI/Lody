@@ -21,7 +21,7 @@ export type CloudMachineWorkspaceAccess = {
   activeMachineCount: number;
   defaultShape: CloudMachineShape;
   allowedShapes: CloudMachineShape[];
-  tonboRegion: string;
+  region: string;
   activatedAt: number | null;
 };
 
@@ -30,12 +30,11 @@ export type CloudMachineSummary = {
   workspaceId: string;
   lodyMachineId: string;
   displayName: string;
-  provider: 'tonbo';
   shape: CloudMachineShape;
   appliedShape: CloudMachineShape | null;
   lifecycleState: CloudMachineLifecycleState;
   powerState: CloudMachinePowerState;
-  tonboRegion: string;
+  region: string;
   lastWokenAt: number | null;
   lastError: string | null;
   createdAt: number;

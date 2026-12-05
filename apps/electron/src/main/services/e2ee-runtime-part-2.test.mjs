@@ -22,6 +22,7 @@ import {
   createDesktopE2eeContent,
   desktopE2eePorts,
   disposeEpochKey,
+  decodeRecord,
   encodeCbor,
   execute,
   existsSync,
@@ -52,8 +53,7 @@ import {
   workspaceId,
   ledgerId,
   declareThroughHost,
-  declaredRecords,
-  decodeRecord
+  declaredRecords
 } from './e2ee-runtime-test-helpers.mjs'
 
 for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admitted', 'revoked']) {
@@ -385,11 +385,21 @@ void test('a second personal desktop verifies its pinned snapshot, installs thro
       const firstDevice = yield* first.custody.openDevice(genesis)
       const secondDevice = yield* second.custody.openDevice(genesis)
       const firstMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, firstDevice.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(firstDevice.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const secondMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, secondDevice.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(secondDevice.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       yield* first.host.keyRound(workspaceId, () => firstMailbox)
@@ -720,11 +730,21 @@ void test('a snapshot-joined desktop installs only the current epoch and derives
       })
       const secondSigner = yield* second.custody.openDevice(genesis)
       const firstMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const secondMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, secondSigner.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(secondSigner.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       yield* first.host.keyRound(workspaceId, () => firstMailbox)
@@ -1030,17 +1050,17 @@ for (const source of ['staging', 'temporary-io'])
             context: {
               genesis,
               epoch: Result.getOrThrow(Bytes.epochNumber(1)),
-              sender: signer.publicKey,
-              recipient: signer.publicKey
+              sender: Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId)),
+              recipient: Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
             },
             key: next,
-            signer,
+            signer: signer.ledgerSigner,
             ledger: () => Effect.succeed(view)
           })
           group = {
             ...Result.getOrThrow(getCommittedEpochStagingKey(view, 1)),
             record,
-            envelopes: [{ recipient: hex(signer.publicKey.toBytes()), frame }]
+            envelopes: [{ recipient: hex(signer.ledgerSigner.deviceId), frame }]
           }
         } finally {
           disposeEpochKey(next)
@@ -1086,7 +1106,12 @@ for (const source of ['staging', 'temporary-io'])
           ledger: () => Effect.succeed(view)
         })
         const mailbox = Context.get(
-          yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+          yield* Layer.build(
+            referenceKeyMailbox(
+              mailboxHost,
+              Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+            )
+          ),
           KeyMailbox
         )
         let unavailable = true
@@ -1197,7 +1222,12 @@ for (const damaged of [false, true, 'header'])
             ledger: () => Effect.succeed(view)
           })
           const mailbox = Context.get(
-            yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+            yield* Layer.build(
+              referenceKeyMailbox(
+                mailboxHost,
+                Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+              )
+            ),
             KeyMailbox
           )
           const ports = () => ({
@@ -1503,7 +1533,6 @@ void test('a tag 16 whose reply was lost installs its new key after a restart, e
           appendCas: (_anchor, expected, record) =>
             Effect.suspend(() => {
               assert.equal(view.head.equals(expected.head), true)
-              // The append lands, but this process never sees its reply or a read of it.
               if (loseReply) {
                 landed = record
                 return Effect.fail(new Error('reply-lost'))
@@ -1552,8 +1581,6 @@ void test('a tag 16 whose reply was lost installs its new key after a restart, e
       const owner = yield* ownerWithHost(directory)
       yield* owner.host.open(workspaceId)
       const ports = yield* portsFor(owner)
-      // An unrelated command runs first; the pending tag 16 still settles through the
-      // publisher, which checks the commitment and installs the new epoch key.
       const stranger = yield* owner.custody.prepareDevice()
       const unknownDevice = hex(stranger.publicKey.toBytes())
       yield* owner.custody.discardDevice(stranger)
@@ -1642,7 +1669,12 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
         ledger: () => Effect.succeed(view)
       })
       const mailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const ports = () => ({
@@ -1706,6 +1738,128 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
       assert.equal(observeCalls, 1)
       assert.equal(readFromCalls, 1)
       assert.equal(readCalls, 0)
+    })
+  )
+})
+
+void test('revoke and update key publishes tag 12 that its publisher installs and reports, and rotates after an earlier plain revocation', async (t) => {
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      const prepared = yield* bind(owner)
+      let records = (yield* declaredRecords(owner.custody, prepared)).records
+      const genesis = Result.getOrThrow(
+        Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex'))
+      )
+      let view = Result.getOrThrow(
+        verifyLedger({
+          anchor: genesis,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+        })
+      )
+      const signer = yield* owner.custody.openDevice(genesis)
+      const append = (record) => {
+        records = [...records, record]
+        view = Result.getOrThrow(
+          extendLedger(view, [record], { head: hashRecordBytes(record), length: records.length })
+        )
+      }
+      const admitMachine = Effect.fnUntraced(function* (machineId) {
+        const machine = yield* owner.custody.prepareDevice()
+        const command = (yield* prepareDeviceAdmission({
+          genesis,
+          membershipId: view.inspectState().owner,
+          signer: machine.ledgerSigner,
+          kind: 'machine',
+          machineId
+        })).command
+        append(
+          yield* signLedgerRecord(
+            Result.getOrThrow(prepareLedgerCommand(view, ledgerId(signer), command)),
+            signer.ledgerSigner
+          )
+        )
+        const target = hex(machine.publicKey.toBytes())
+        yield* owner.custody.discardDevice(machine)
+        return target
+      })
+      const first = yield* admitMachine('synthetic-machine-a')
+      const second = yield* admitMachine('synthetic-machine-b')
+      yield* owner.host.open(workspaceId)
+      yield* owner.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 0))
+      const mailboxHost = yield* makeSqliteKeyMailbox({
+        path: join(directory, 'tag12-mailbox.sqlite'),
+        mode: 'create',
+        genesis,
+        ledger: () => Effect.succeed(view)
+      })
+      const self = Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+      const mailbox = Context.get(
+        yield* Layer.build(referenceKeyMailbox(mailboxHost, self)),
+        KeyMailbox
+      )
+      const groups = new Map()
+      const ports = () => ({
+        history: () => Effect.succeed(page(records, prepared.genesisHashHex, 0)),
+        mailbox: () => mailbox,
+        log: {
+          read: () =>
+            Effect.succeed({ records, checkpoint: { head: view.head, length: view.length } }),
+          appendCas: (_anchor, expected, record) =>
+            Effect.sync(() => {
+              assert.equal(view.head.equals(expected.head), true)
+              append(record)
+            })
+        },
+        staging: () => ({
+          stageGroup: (group) => Effect.sync(() => void groups.set(group.recordHash, group)),
+          readGroup: (key) => Effect.succeed(groups.get(key.recordHash) ?? null),
+          deleteGroup: () => Effect.void
+        })
+      })
+      const rows = (yield* owner.host.managementState(workspaceId)).devices
+      assert.deepEqual(
+        rows
+          .filter((row) => row.mayRevokeAndRotate)
+          .map((row) => row.key)
+          .sort(),
+        [first, second].sort()
+      )
+
+      assert.equal(
+        yield* owner.host.manage(workspaceId, { type: 'revokeAndRotate', target: first }, ports),
+        'Committed'
+      )
+      const tag12 = Result.getOrThrow(decodeRecord(records.at(-1))).body
+      assert.equal(tag12.operation.type, 'revokeDeviceAndPublishEpoch')
+      assert.equal(view.inspectState().epoch.number, 1)
+      assert.equal(deviceByTransportKey(view.inspectState(), first), undefined)
+      const group = groups.get(hex(hashRecordBytes(records.at(-1)).toBytes()))
+      assert.deepEqual(
+        group.envelopes.map((row) => row.recipient),
+        [...view.inspectState().devices.keys()].sort()
+      )
+      assert.ok(group.envelopes.some((row) => row.recipient === hex(self.toBytes())))
+      yield* owner.host.keyRound(workspaceId, () => mailbox)
+      const slot = (epoch) =>
+        mailbox.status({ genesis: prepared.genesisHashHex, epoch, recipient: hex(self.toBytes()) })
+      assert.equal((yield* slot(1)).status, 'InstallationReported')
+
+      assert.equal(
+        yield* owner.host.manage(workspaceId, { type: 'revoke', target: second }, ports),
+        'Committed'
+      )
+      assert.equal(view.inspectState().epoch.rotationRequired, true)
+      assert.equal(
+        yield* owner.host.manage(workspaceId, { type: 'revokeAndRotate', target: second }, ports),
+        'Committed'
+      )
+      assert.equal(view.inspectState().epoch.number, 2)
+      assert.equal(view.inspectState().epoch.rotationRequired, false)
+      yield* owner.host.keyRound(workspaceId, () => mailbox)
+      assert.equal((yield* slot(2)).status, 'InstallationReported')
     })
   )
 })

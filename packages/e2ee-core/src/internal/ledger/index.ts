@@ -70,6 +70,8 @@ export {
   deviceTransportKey,
   deviceIdOfTransportKey,
   historicalDeviceIdentity,
+  historicalDeviceSigningKey,
+  deviceContentPermissions,
   latestVerifiedCheckpoint,
   verifyDeviceControlSignature,
   verifiedRecordLength,

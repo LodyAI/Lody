@@ -22,6 +22,7 @@ import { z } from 'zod'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import type { E2eeRefreshKeyMode, E2eeRefreshOptions, E2eeWorkspaceRuntime } from '@lody/platform'
 import type { RecoveryVaultStore } from '@lody/e2ee-core/services'
+import { deviceIdOf } from '@lody/e2ee-core/protocol'
 import { isLocalPlatform } from '../../platform'
 import {
   validateDesktopE2eeCreationIntent,
@@ -322,7 +323,7 @@ const keyDeliveryCode = (cause: unknown) => {
 const keyDeliveryDevice = (keyPackageHex: string) => {
   try {
     return Buffer.from(
-      decodeMemberKeyPackage(keyPackageHex).request.keyBundle.transportPublicKey
+      deviceIdOf(decodeMemberKeyPackage(keyPackageHex).request.keyBundle)
     ).toString('hex')
   } catch {
     return ''
@@ -1606,12 +1607,7 @@ export class E2eeIpc extends ProductWindowIpcService {
           Effect.sync(() => {
             if (!this.personalApprovalLive(approval, owner))
               throw new Error('e2ee_account_mismatch')
-            this.trackKeyDelivery(
-              cloud.accountId,
-              workspaceId,
-              pending.requestId,
-              preview.signingPublicKey
-            )
+            this.trackKeyDelivery(cloud.accountId, workspaceId, pending.requestId, preview.deviceId)
           }),
         workspaceId,
         false
@@ -2983,6 +2979,14 @@ export class E2eeIpc extends ProductWindowIpcService {
       target: signingPublicKey,
       confirmedRecoveryOnly: confirmation?.confirmedRecoveryOnly === true
     })
+  }
+  /** Revoke another device of this member and publish the next key in one signed
+   * record (tag 12); `signingPublicKey` names the device's transport key. */
+  @IpcMethod()
+  async revokeDeviceAndRotate(workspaceId: string, signingPublicKey: string) {
+    if (typeof signingPublicKey !== 'string' || !/^[0-9a-f]{64}$/.test(signingPublicKey))
+      throw new Error('e2ee_invalid-input')
+    await this.manage(workspaceId, { type: 'revokeAndRotate', target: signingPublicKey })
   }
   /** The workspace's durable `upgrade-required` halt position, or null. One local pin read
    * for this window's open reader: no account turn, host queue, custody or state export. */

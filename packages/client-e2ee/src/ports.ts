@@ -295,7 +295,7 @@ export function personalCloudHostPorts(
                 store: openIndexedDbMachineSharingStore(names.machineSharing(binding)),
                 workspaceId: scope.workspaceId,
                 genesisHash: hex(scope.genesis.toBytes()),
-                signer: device.signer,
+                signer: device.ledgerSigner,
                 ledger: () => ledger.current(),
                 // Local originals only; core authenticates every position against the
                 // verified view. A missing admission refuses sharing, never execution.

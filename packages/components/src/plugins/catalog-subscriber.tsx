@@ -217,11 +217,14 @@ export function PluginCatalogSubscriber() {
       ),
       plugins: owner.installations().map((i) => {
         const lifecycle = i.inspection?.lifecycle.toLowerCase();
-        const state: InstalledPluginSummary['state'] = !i.enabled
-          ? 'disabled'
-          : lifecycle === 'running' || lifecycle === 'faulted' || lifecycle === 'stopping'
+        const state: InstalledPluginSummary['state'] =
+          lifecycle === 'stopping' || lifecycle === 'faulted'
             ? lifecycle
-            : 'starting';
+            : !i.enabled
+              ? 'disabled'
+              : lifecycle === 'running'
+                ? 'running'
+                : 'starting';
         return {
           pluginId: i.pluginId,
           title: i.dev.manifest.title,
