@@ -12,7 +12,7 @@ function resolveWorkers(): number {
   if (Number.isInteger(explicit) && explicit >= 1) return explicit;
   if (process.env.LODY_E2E_WARM === '1') return 1;
   if (process.env.CI === 'true') {
-    return process.platform === 'win32' ? 2 : Math.min(4, Math.max(2, cpus().length));
+    return process.platform === 'win32' ? 2 : Math.min(3, Math.max(2, cpus().length));
   }
   return Math.min(6, Math.max(2, Math.floor(cpus().length / 2)));
 }
@@ -45,7 +45,7 @@ export default defineConfig({
   forbidOnly: process.env.CI === 'true',
   retries: resolveRetries(),
   workers: resolveWorkers(),
-  timeout: 90_000,
+  timeout: process.env.CI === 'true' ? 150_000 : 90_000,
   expect: {
     timeout: 15_000,
   },

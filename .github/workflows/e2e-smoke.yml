@@ -116,7 +116,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p e2e/artifacts
-          xvfb-run -a pnpm --filter @lody/e2e ${{ steps.journeys.outputs.script }} 2>&1 | tee e2e/artifacts/playwright-output.log
+          xvfb-run -a -s "-screen 0 1440x900x24" pnpm --filter @lody/e2e ${{ steps.journeys.outputs.script }} 2>&1 | tee e2e/artifacts/playwright-output.log
 
       - name: Render failed journey videos
         if: failure()

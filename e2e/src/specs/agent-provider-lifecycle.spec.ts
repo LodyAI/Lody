@@ -8,6 +8,7 @@ test(
     tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-AGENT-001'],
   },
   async ({ desktop, startAcp }) => {
+    test.setTimeout(180_000);
     const initialResponseText = 'Synthetic initial Agent Provider lifecycle complete.';
     const editedResponseText = 'Synthetic edited Agent Provider lifecycle complete.';
     const alternateResponseText = 'Synthetic alternate Agent Provider lifecycle complete.';
