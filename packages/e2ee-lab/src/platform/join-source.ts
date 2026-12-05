@@ -49,7 +49,25 @@ export const labJoinSource = (input: {
       });
       const reader = yield* makeLedgerStreamReader({ read: sdk.read.bind(sdk) });
       const offsets: number[] = [0];
-      let knownTip: { readonly head: Bytes.RecordHash; readonly length: number } | null = null;
+      type ActiveLabDownload =
+        | {
+            readonly exhausted: false;
+            readonly manifest: ReturnType<typeof decodeSnapshotManifest> extends Result.Result<
+              infer M,
+              unknown
+            >
+              ? M
+              : never;
+            readonly download: ReturnType<typeof makeSnapshotDownload> extends Result.Result<
+              infer D,
+              unknown
+            >
+              ? D
+              : never;
+            readonly budget: number;
+          }
+        | { readonly exhausted: true; readonly consumed: number; readonly budget: number };
+      const snapshotDownloads = new Map<string, ActiveLabDownload>();
       const readWindow = (fromIndex: number, limit: number) =>
         Effect.gen(function* () {
           const slice: Uint8Array[] = [];
@@ -60,7 +78,7 @@ export const labJoinSource = (input: {
           let lastHash: Bytes.RecordHash | null = null;
           let offset = startIndex === 0 ? '-1' : String(byteOffset).padStart(20, '0');
           const wantEnd = fromIndex + limit;
-          const needTipScan = fromIndex === 0 && knownTip === null;
+          const needFreshTip = fromIndex === 0;
           for (let pages = 0; pages < 4096; pages++) {
             const page = yield* reader.readAfter(offset);
             for (const record of page.records) {
@@ -72,26 +90,23 @@ export const labJoinSource = (input: {
               lastHash = hashRecordBytes(record);
               index++;
               if (index >= offsets.length) offsets.push(byteOffset);
-              if (!needTipScan && index >= wantEnd) break;
+              if (!needFreshTip && index >= wantEnd) break;
             }
             offset = page.nextOffset;
-            if (page.upToDate && lastHash && index >= (knownTip?.length ?? 0)) {
-              knownTip = { head: lastHash, length: index };
+            if (needFreshTip && index >= wantEnd && index < offsets.length - 1) {
+              index = offsets.length - 1;
+              byteOffset = offsets[index]!;
+              offset = String(byteOffset).padStart(20, '0');
+              continue;
             }
-            const reachedWindow = !needTipScan && index >= wantEnd;
+            const reachedWindow = !needFreshTip && index >= wantEnd;
             if (page.upToDate || reachedWindow) {
-              const tip =
-                knownTip && knownTip.length >= index
-                  ? knownTip
-                  : index > 0 && lastHash
-                    ? { head: lastHash, length: index }
-                    : null;
-              if (!tip || (!reachedWindow && !offsetToken.test(offset)))
+              if (index === 0 || !lastHash || (!reachedWindow && !offsetToken.test(offset)))
                 return yield* refused(null, 'invalid-offset');
               const after = sliceEndByte ?? byteOffset;
               return {
                 records: slice,
-                tip,
+                tip: { head: lastHash, length: index },
                 nextOffset: String(after).padStart(20, '0'),
               };
             }
@@ -164,27 +179,79 @@ export const labJoinSource = (input: {
               digestHex = hex(digest);
             const step = <A>(result: Result.Result<A, { readonly code: string }>) =>
               Effect.fromResult(Result.mapError(result, (error) => refused(null, error.code)));
-            const manifest = yield* step(
-              decodeSnapshotManifest(
-                yield* fetchBody(
-                  e2eeSnapshotManifestPath(workspace, digestHex),
-                  maxSnapshotManifestBytes(budget)
-                ),
-                budget
-              )
-            );
-            const download = yield* step(makeSnapshotDownload(manifest, digest, budget));
-            for (let index = 0; index < manifest.totalChunks; index++) {
+            let active = snapshotDownloads.get(digestHex);
+            if (active?.exhausted) {
+              if (budget <= active.budget) return yield* refused(null, 'oversize');
+              const manifest = yield* step(
+                decodeSnapshotManifest(
+                  yield* fetchBody(
+                    e2eeSnapshotManifestPath(workspace, digestHex),
+                    maxSnapshotManifestBytes(budget)
+                  ),
+                  budget
+                )
+              );
+              const download = yield* step(makeSnapshotDownload(manifest, digest, budget));
+              if (active.consumed > 0) yield* step(download.charge(active.consumed));
+              active = { exhausted: false, manifest, download, budget };
+              snapshotDownloads.set(digestHex, active);
+            } else if (!active) {
+              const manifest = yield* step(
+                decodeSnapshotManifest(
+                  yield* fetchBody(
+                    e2eeSnapshotManifestPath(workspace, digestHex),
+                    maxSnapshotManifestBytes(budget)
+                  ),
+                  budget
+                )
+              );
+              const download = yield* step(makeSnapshotDownload(manifest, digest, budget));
+              active = { exhausted: false, manifest, download, budget };
+              snapshotDownloads.set(digestHex, active);
+            }
+            const { manifest, download } = active;
+            while (download.next() < manifest.totalChunks) {
+              const index = download.next();
               const expected = download.chunkLength(index);
-              if (download.remaining() < expected) return yield* refused(null, 'oversize');
+              if (
+                manifest.totalBytes > budget ||
+                download.consumed() + expected > budget ||
+                download.remaining() < expected
+              ) {
+                if (download.remaining() < expected) {
+                  snapshotDownloads.set(digestHex, {
+                    exhausted: true,
+                    consumed: download.consumed(),
+                    budget: active.budget,
+                  });
+                }
+                return yield* refused(null, 'oversize');
+              }
               const chunk = yield* fetchBody(
                 e2eeSnapshotChunkPath(workspace, digestHex, index),
                 expected
               );
               yield* step(download.charge(chunk.length));
-              yield* step(download.accept(index, chunk));
+              const accepted = yield* Effect.result(step(download.accept(index, chunk)));
+              if (Result.isFailure(accepted)) {
+                const nextIndex = download.next();
+                if (
+                  nextIndex < manifest.totalChunks &&
+                  download.remaining() < download.chunkLength(nextIndex)
+                ) {
+                  snapshotDownloads.set(digestHex, {
+                    exhausted: true,
+                    consumed: download.consumed(),
+                    budget: active.budget,
+                  });
+                }
+                return yield* accepted.failure;
+              }
             }
-            return yield* step(download.complete());
+            if (manifest.totalBytes > budget) return yield* refused(null, 'oversize');
+            const completed = yield* step(download.complete());
+            snapshotDownloads.delete(digestHex);
+            return completed;
           }),
       });
     })

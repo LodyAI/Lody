@@ -405,6 +405,32 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             expect(indexedRead.secondOffsets[0]).not.toBe('-1');
             expect(indexedRead.secondOffsets[0]).toMatch(/^[0-9]{20}$/);
             expect(Number(indexedRead.secondOffsets[0])).toBeGreaterThan(0);
+
+            const chunk0 = yield* get(
+              joinerAuth.fetch,
+              e2eeSnapshotChunkPath(workspace, stateDigest, 0)
+            );
+            const retryBudgetOutcome = yield* Effect.gen(function* () {
+              const src = yield* LedgerJoinSource;
+              const digest = ok(Bytes.stateDigest(Buffer.from(stateDigest, 'hex')));
+              const first = yield* Effect.result(src.readSnapshot(digest, chunk0.body.length));
+              const second = yield* Effect.result(src.readSnapshot(digest, chunk0.body.length));
+              return { first, second };
+            }).pipe(
+              Effect.provide(
+                labJoinSource({
+                  baseUrl: host.baseUrl,
+                  genesis: f.anchor,
+                  fetch: tampering,
+                })
+              )
+            );
+            expect(refusalOf(retryBudgetOutcome.first)).toEqual(
+              expect.objectContaining({ code: 'checkpoint-mismatch' })
+            );
+            expect(refusalOf(retryBudgetOutcome.second)).toEqual(
+              expect.objectContaining({ code: 'oversize' })
+            );
           })
         )
       );
