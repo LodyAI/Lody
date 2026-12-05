@@ -33,6 +33,8 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context, Data, Deferred, Effect, Exit, Layer, Result, Scope, Semaphore } from 'effect'
 import {
+  EngineKeyringSync,
+  type EngineKeyringReport,
   KeyDistributor,
   KeyReceiver,
   KeyRepair,
@@ -69,6 +71,9 @@ import {
   type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
 import {
+  DeviceIdentity,
+  EngineKeyringSink,
+  EngineKeyringSinkError,
   EpochPublicationSource,
   EpochStagingStore,
   KeyMailbox,
@@ -106,6 +111,7 @@ import {
 } from '@lody/shared/e2ee-execution-intent'
 import type { ScheduleDocument } from '@lody/shared'
 import { encryptedWorkspaceRoom } from '@lody/shared/workspace-streams-content'
+import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api'
 type E2eeWorkspaceHistoryPage = Parameters<E2eeWorkspaceRuntime['ingestLedgerRecords']>[1]
 import type { E2eeRuntimeLedgerView, E2eeRuntimeStatus } from '@lody/platform'
 import { originalAccountAdmission } from '@lody/e2ee-client/account-pairing'
@@ -317,6 +323,11 @@ export type DesktopWorkspaceRecoveryPorts = Pick<
   'vault' | 'local' | 'submitOriginal' | 'fetchCurrentEnvelope'
 >
 
+/** Engine keyring requests of one namespace; `installDeviceSigner` receives the derived P-384 key briefly. */
+export type DesktopEngineKeyringSink = Omit<EngineKeyringSink['Service'], 'installSigner'> & {
+  installDeviceSigner(deviceId: Uint8Array, signingKey: Uint8Array): Promise<unknown>
+}
+
 export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open')(
   function* (options: {
     readonly directory: string
@@ -329,8 +340,14 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       readonly relays: import('@lody/platform').E2eeIrohRelays
       readonly proxyUrl?: string
     }
+    /** A key round or ledger ingest succeeded: the native engine keyring reinstalls. */
+    readonly onVerifiedChange?: (workspaceId: string) => void
   }) {
     const serial = yield* Semaphore.make(1)
+    const verifiedChange =
+      (workspaceId: string) =>
+      <A, E, R>(self: Effect.Effect<A, E, R>) =>
+        Effect.tap(self, () => Effect.sync(() => options.onVerifiedChange?.(workspaceId)))
     let stopping = false
     const entries = new Map<
       string,
@@ -338,6 +355,10 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         installRecoveredKeys: (
           recovered: readonly (readonly [number, Bytes.EpochKey])[]
         ) => Effect.Effect<void, unknown>
+        hasVerifiedTip: (tip: {
+          readonly head: Bytes.RecordHash
+          readonly length: number
+        }) => Effect.Effect<boolean, unknown>
         recoveryOwner: (
           ports: DesktopWorkspaceRecoveryPorts
         ) => Effect.Effect<
@@ -422,6 +443,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           input: E2eeContentSeal
         ) => Effect.Effect<{ header: Uint8Array; sealed: Uint8Array }, unknown>
         openContent: (input: E2eeContentOpen) => Effect.Effect<Uint8Array, unknown>
+        syncEngineKeyring: (
+          sink: DesktopEngineKeyringSink
+        ) => Effect.Effect<EngineKeyringReport, unknown>
         refreshSharingLedger: (
           readHistory: DesktopE2eeManagementRemote['history']
         ) => Effect.Effect<void, unknown>
@@ -469,12 +493,17 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       })
       const openingObservation = observed ? yield* readObservation(observed) : undefined
       const invitation = creation.invitation
+      const retainedOrigin = 'retainedOrigin' in creation ? creation.retainedOrigin : undefined
       const initialOrigin: Parameters<typeof LedgerFeed.layer>[0]['origin'] = invitation
         ? { kind: 'snapshot', snapshot: invitation.snapshot }
-        : { kind: 'genesis', record: creation.record }
+        : retainedOrigin
+          ? { kind: 'retained', state: retainedOrigin.state, offset: retainedOrigin.offset }
+          : { kind: 'genesis', record: creation.record }
       const initialPoint = invitation
         ? { head: invitation.view.head, length: invitation.view.length }
-        : { head: hashRecordBytes(creation.record), length: 1 }
+        : retainedOrigin
+          ? { head: retainedOrigin.view.head, length: retainedOrigin.view.length }
+          : { head: hashRecordBytes(creation.record), length: 1 }
       const initialCount = initialPoint.length
       const directory = join(options.directory, 'workspaces', workspaceId)
       yield* Effect.tryPromise({
@@ -700,11 +729,19 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                   .map((row) => row.record),
                 endpoint
               )
-            : verifyLedgerEffect({
-                anchor: genesis,
-                records: rows().map((row) => row.record),
-                checkpoint: endpoint
-              })
+            : retainedOrigin
+              ? extendLedgerEffect(
+                  retainedOrigin.view,
+                  rows()
+                    .filter((row) => row.position >= initialCount)
+                    .map((row) => row.record),
+                  endpoint
+                )
+              : verifyLedgerEffect({
+                  anchor: genesis,
+                  records: rows().map((row) => row.record),
+                  checkpoint: endpoint
+                })
         const currentLocator = () => {
           const row = db
             .prepare(
@@ -713,7 +750,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             .get()
           return typeof row?.locator === 'string'
             ? row.locator
-            : (invitation?.snapshot.offset ?? null)
+            : (invitation?.snapshot.offset ?? retainedOrigin?.offset ?? null)
         }
         // Core calls append only after authenticating the complete page. Persist
         // its originals first so a crash can never leave the pin ahead of them.
@@ -812,7 +849,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             )
             compactedAt = origin.kind === 'retained' ? origin.state.length : initialCount
             // A retained cache ahead of the independent pin is invalid, never new authority.
-            if (origin.kind === 'retained' && (!pin || pin.length < origin.state.length))
+            if (
+              origin.kind === 'retained' &&
+              !retainedOrigin &&
+              (!pin || pin.length < origin.state.length)
+            )
               return yield* fail('corrupt')
             const opened = yield* openFeed(
               String(cache.name),
@@ -1654,9 +1695,10 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             !Number.isSafeInteger(page.startIndex) ||
             page.startIndex < 0 ||
             (!bootstrapGenesisSuffix && page.startIndex > start) ||
-            (invitation !== undefined && page.startIndex < initialCount) ||
+            ((invitation !== undefined || retainedOrigin !== undefined) &&
+              page.startIndex < initialCount) ||
             !Array.isArray(page.recordsHex) ||
-            page.recordsHex.length > 64 ||
+            page.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS ||
             !Number.isSafeInteger(page.checkpoint?.length) ||
             page.checkpoint.length < page.startIndex ||
             !/^[0-9a-f]{64}$/.test(page.checkpoint.headHash)
@@ -1844,21 +1886,49 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.gen(function* () {
             const after = (yield* status()).position ?? undefined
             let cursor: string | undefined
-            let checkpoint: E2eeWorkspaceHistoryPage['checkpoint'] | undefined
-            for (let pageNumber = 0; pageNumber < 256; pageNumber++) {
+            let pinned: { readonly headHash: string; readonly length: number } | undefined
+            let expectedStart: number | undefined
+            while (true) {
               if (closing) return yield* fail('closed')
               const page = yield* readHistory({
                 workspaceId,
-                ...(cursor ? { cursor, checkpoint } : after ? { after } : {})
+                ...(cursor
+                  ? { cursor }
+                  : {
+                      limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+                      ...(after ? { after } : { fromIndex: 0 })
+                    })
               })
-              checkpoint ??= page.checkpoint
-              yield* serial.withPermit(
-                Effect.suspend(() => (closing ? Effect.fail(fail('closed')) : ingest(page)))
+              if (!pinned) {
+                pinned = page.checkpoint
+              } else if (
+                page.checkpoint.length !== pinned.length ||
+                page.checkpoint.headHash !== pinned.headHash ||
+                (expectedStart !== undefined && page.startIndex !== expectedStart)
+              ) {
+                return yield* fail('invalid-ledger')
+              }
+              expectedStart = page.startIndex + page.recordsHex.length
+              const stateAfter = yield* serial.withPermit(
+                Effect.suspend(() =>
+                  closing
+                    ? Effect.fail(fail('closed'))
+                    : ingest(page).pipe(Effect.andThen(feed.current()))
+                )
               )
-              if (!page.nextCursor) return undefined
+              if (!page.nextCursor) {
+                if (
+                  expectedStart !== pinned.length ||
+                  stateAfter.view.length !== pinned.length ||
+                  hex(stateAfter.view.head.toBytes()) !== pinned.headHash
+                )
+                  return yield* fail('invalid-ledger')
+                return undefined
+              }
+              if (!page.recordsHex.length || page.nextCursor === cursor)
+                return yield* fail('invalid-ledger')
               cursor = page.nextCursor
             }
-            return yield* fail('invalid-ledger')
           })
         const manage = Effect.fnUntraced(function* (
           command: DesktopE2eeManagementCommand,
@@ -2003,8 +2073,16 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         ) {
           for (const [epoch, key] of recovered) yield* keys.saveAndReload(epoch, key)
         })
+        const hasVerifiedTipEntry = (tip: {
+          readonly head: Bytes.RecordHash
+          readonly length: number
+        }) =>
+          Effect.map(feed.current(), (state) =>
+            Result.getOrElse(hasVerifiedTip(state.view, tip), () => false)
+          )
         return {
           installRecoveredKeys,
+          hasVerifiedTip: hasVerifiedTipEntry,
           recoveryOwner,
           abandonRecovery,
           manage,
@@ -2062,7 +2140,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           keyDeliveryTarget: (device: string) =>
             Effect.map(verified.current(), (view) => {
               const state = view.inspectState()
-              const admitted = state.devices.get(device as DeviceIdHex)
+              const admitted =
+                state.devices.get(device as DeviceIdHex) ?? deviceByTransportKey(state, device)
               return Boolean(admitted && state.members.has(hex(admitted.membershipId.toBytes())))
             }),
           accountAdmissionOriginal: (row: { possessionEvidence: Uint8Array }) =>
@@ -2127,6 +2206,55 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               return { genesis: hex(genesis.toBytes()), epoch, signal: networkAbort.signal }
             }),
           keyRound,
+          /**
+           * Installs this device's verified state into the native engine keyring
+           * (core EngineKeyringSync). The derived P-384 device key reaches
+           * `installDeviceSigner` only through custody's purpose-limited
+           * `withEngineDeviceKey` and is wiped after it.
+           */
+          syncEngineKeyring: (sink: DesktopEngineKeyringSink) =>
+            Effect.scoped(
+              Effect.flatMap(
+                Layer.build(
+                  EngineKeyringSync.layer.pipe(
+                    Layer.provide(
+                      Layer.mergeAll(
+                        Layer.succeed(WorkspaceScope, { genesis }),
+                        Layer.succeed(DeviceIdentity, {
+                          signer: device,
+                          ledgerSigner: device.ledgerSigner,
+                          encryptionKeyPair: device.encryption
+                        }),
+                        Layer.succeed(VerifiedLedger, verified),
+                        Layer.succeed(InstalledEpochHistory, history),
+                        Layer.succeed(EngineKeyringSink, {
+                          ...sink,
+                          installSigner: () =>
+                            options.custody
+                              .withEngineDeviceKey(
+                                genesis,
+                                device.publicKey,
+                                ({ deviceId, signingKey }) =>
+                                  sink.installDeviceSigner(deviceId, signingKey)
+                              )
+                              .pipe(
+                                Effect.asVoid,
+                                Effect.mapError(
+                                  (cause) =>
+                                    new EngineKeyringSinkError({
+                                      operation: 'installSigner',
+                                      cause
+                                    })
+                                )
+                              )
+                        })
+                      )
+                    )
+                  )
+                ),
+                (built) => Context.get(built, EngineKeyringSync).sync()
+              )
+            ),
           prepareKeyDelivery,
           signForkClaimResolution: (input: {
             readonly targetMachineDeviceIdHex: string
@@ -2500,7 +2628,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             )
           ),
           (entry) => entry.keyRound(mailbox, staging, refreshLedger, mode, recipients)
-        ),
+        ).pipe(verifiedChange(workspaceId)),
       /** Fetch and install this device's current key only (no report flush, distribution or
        * repair), under the same single-flight as keyRound. A joining member uses it to reach
        * ready, then hands the remaining work to a full round. */
@@ -2518,7 +2646,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             )
           ),
           (entry) => entry.keyRound(mailbox, staging, undefined, 'receive')
-        ),
+        ).pipe(verifiedChange(workspaceId)),
       /** Reconcile and send this device's deliveries only, under the keyRound single-flight. */
       distributeKeys: (
         workspaceId: string,
@@ -2534,6 +2662,18 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             )
           ),
           (entry) => entry.keyRound(mailbox, undefined, undefined, 'distribute', recipients)
+        ),
+      /** An open entry only; the engine requests run outside the host lock, like keyRound. */
+      syncEngineKeyring: (workspaceId: string, sink: DesktopEngineKeyringSink) =>
+        Effect.flatMap(
+          run(
+            Effect.suspend(() =>
+              entries.has(workspaceId)
+                ? Effect.succeed(entries.get(workspaceId)!)
+                : Effect.fail(fail('closed'))
+            )
+          ),
+          (entry) => entry.syncEngineKeyring(sink)
         ),
       seal: (workspaceId: string, input: E2eeContentSeal) =>
         run(Effect.flatMap(openWorkspace(workspaceId), (entry) => entry.seal(input))),
@@ -2844,6 +2984,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         run(openWorkspace(workspaceId)).pipe(
           Effect.flatMap((entry) => entry.installRecoveredKeys(recovered))
         ),
+      hasVerifiedTip: (
+        workspaceId: string,
+        tip: { readonly head: Bytes.RecordHash; readonly length: number }
+      ) =>
+        run(openWorkspace(workspaceId)).pipe(Effect.flatMap((entry) => entry.hasVerifiedTip(tip))),
       /** Default-off: a recovery owner for one workspace, in the caller's Scope. */
       workspaceRecovery: (workspaceId: string, ports: DesktopWorkspaceRecoveryPorts) =>
         run(openWorkspace(workspaceId)).pipe(Effect.flatMap((entry) => entry.recoveryOwner(ports))),
@@ -2870,6 +3015,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             return entry && !entry.isClosing() ? entry.ingest(page) : Effect.fail(fail('closed'))
           })
         ).pipe(
+          verifiedChange(workspaceId),
           Effect.onError((cause) =>
             cause.reasons.every(
               (reason) =>

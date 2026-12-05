@@ -276,7 +276,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
         let retained: PreparedPersonalIdentity | undefined;
         if (current) {
           let cursor: string | null = null;
-          for (let page = 0; page < 256; page++) {
+          while (true) {
             const listed: Effect.Success<
               ReturnType<ClientPairingOriginalStore['Service']['list']>
             > = yield* pairings.list(current.binding, cursor, 64);
@@ -327,7 +327,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
               retained = { binding, offer, requestHex: saved.requestHex, wrapped, replacing };
             }
             if (listed.next === null) break;
-            if (page === 255 || listed.next === cursor) return yield* fail('corrupt');
+            if (listed.next === cursor) return yield* fail('corrupt');
             cursor = listed.next;
           }
           if (retained) {
@@ -348,7 +348,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           // Never fork a second candidate while an earlier request has an unknown result.
           let previous: PreparedPersonalIdentity | undefined;
           let guardCursor: string | null = null;
-          for (let page = 0; page < 256; page++) {
+          while (true) {
             const all: Effect.Success<ReturnType<ClientPairingOriginalStore['Service']['list']>> =
               yield* pairings.list(current.binding, guardCursor, 64);
             for (const row of all.entries) {
@@ -445,7 +445,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
               }
             }
             if (all.next === null) break;
-            if (page === 255 || all.next === guardCursor) return yield* fail('corrupt');
+            if (all.next === guardCursor) return yield* fail('corrupt');
             guardCursor = all.next;
           }
           if (!replacement) {

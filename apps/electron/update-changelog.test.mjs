@@ -47,6 +47,17 @@ void test('the effective Nightly builder config registers only Nightly and prese
   )
   assert.equal(config.mac.entitlementsInherit, 'build/entitlements.mac.inherit.plist')
   assert.equal(config.mac.notarize, true)
+  assert.equal(config.dmg.format, 'ULFO')
+  const cloudConfig = createElectronBuilderConfig({
+    baseConfigPath: path.join(repoRoot, 'apps/electron/electron-builder.cloud.yml'),
+    repoRoot,
+    version: profile.version,
+    releaseProfile: profile,
+    updateBaseUrl: 'https://updates.example.com/production/nightly',
+    updateChannel: 'nightly'
+  })
+  await validateConfiguration(cloudConfig, { isEnabled: false })
+  assert.equal(cloudConfig.dmg.format, 'ULFO')
   assert.equal(config.extraMetadata.version, profile.version)
   assert.equal(config.extraMetadata.desktopName, 'ai.lody.desktop.nightly.desktop')
   assert.equal(config.publish.channel, 'nightly')

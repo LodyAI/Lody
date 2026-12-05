@@ -121,6 +121,7 @@ describe('portable account pairing requester', () => {
           genesisRecordHex: hex(f.genesisRecord),
           membershipId,
           pairingSessionId: hex(recordHash).slice(0, 32),
+          admissionRecordHash: recordHash,
           pages: [expect.objectContaining({ startIndex: 0, nextCursor: null })],
         },
       },

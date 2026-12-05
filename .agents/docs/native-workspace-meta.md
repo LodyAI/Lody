@@ -8,12 +8,13 @@ the decisions and rejected alternatives are in the
 [decision note](../notes/implemented/architecture/2026-11-19-native-workspace-meta.md).
 
 The mode is opt-in with `LODY_NATIVE_WORKSPACE_META=1`, read by both the daemon and
-desktop main. It applies only to the local platform and unencrypted workspaces: the
-OSS desktop has no cloud Meta, and cloud replication of a native room is a separate,
-unstarted slice. The settings page does not enable the mode. Main registers the
-native service only when enabled and tells the product window's preload whether
-that service is present. With it off, the renderer uses its legacy Repo without
-calling native IPC.
+desktop main. It applies to the local platform's unencrypted workspaces, and, in
+the cloud composition, to encrypted workspaces as phase 1 of the
+[native engine cloud/E2EE Spec](../../specs/native-engine-cloud-e2ee.md) wires
+them in (see [Encrypted workspaces](#encrypted-workspaces)). The settings page does
+not enable the mode. Main registers the native service only when enabled and tells
+the product window's preload whether that service is present. With it off, the
+renderer uses its legacy Repo without calling native IPC.
 
 ## Processes and connections
 
@@ -34,6 +35,21 @@ flowchart LR
   calls `ensureEngineHost`, closes its own client and exits when the engine idles out
   sixty seconds after the last connection closes. A second launch loses `files.lock`
   and exits.
+  Before anything else, it closes the descriptors it inherited and calls the
+  engine's `hardenHostProcess`. That sets a zero core-file limit, and on Linux it
+  also makes the process undumpable, so a crash leaves no core file holding keys.
+  The result, with no key material, is appended to `host.log` in the data
+  directory; the launch ignores the host's stdio.
+  The host is started by `startDetachedProcessLegacy`, which gives it none of
+  the launcher's descriptors or handles. Otherwise the long-lived host would keep
+  whatever started Lody (a test runner, a script, an IDE) waiting for
+  end-of-file until it idles out. Electron main leaves what it inherited
+  without close-on-exec, and the host cannot tell those from its runtime's own.
+  On Linux and macOS the launch maps every descriptor slot from 3 up to the
+  launcher's highest open one to /dev/null. On Windows libuv starts every child
+  with handle inheritance on, so the host is started through PowerShell's
+  `Start-Process` (ShellExecuteEx), which passes no handles; PowerShell exits
+  once the host has started.
 - **Connection.** [`connectNativeRepo`](../../packages/shared/src/node/native-repo.ts)
   is process-wide and memoized per data directory. If no endpoint answers, it launches
   the host (the daemon with its own Node, desktop main with the embedded CLI runtime)
@@ -139,8 +155,10 @@ replica loads the room's raw snapshot (`exportLoroRaw`) and then receives binary
 updates from an update subscription (`observeLoroDoc`, the third load on the one
 observation lifecycle). Local changes commit as Loro updates with
 `importRoomState` on the existing persistence barriers. A reload after reconnect
-delivers the snapshot again, which imports as an update. The renderer opens and
-commits through main (`openDoc`/`commitDoc`), which admits only owned ids.
+delivers the snapshot again, which imports as an update. A renderer holds
+replicas only of Schedule and Preview comment documents: `openDoc`, `commitDoc`
+and the legacy-replica import admit those ids alone (`isNativeReplicaDocId`), so
+no raw Loro update from a renderer reaches a Session room.
 
 Writers merge as Loro CRDT updates: concurrent appends from the daemon and a
 renderer are both kept in every replica. A failed commit stays pending in the
@@ -192,8 +210,10 @@ ids instead of opening a replica.
   stay primitive, declared streaming fields are texts, and `mq` is a movable list
   whose items expose `$cid`. A test compares the containers and JSON with what the
   HistoryWriter and the Mirror write. Control changes (queue rows by `$cid`,
-  receipts, Stop) are diffed from an optimistic state and applied at the version
-  they were computed on (`rebase`). History commands the renderer uses
+  receipts, Stop) commit in order: each is diffed from the state the previous one's
+  reload confirmed and applied at the head that state was read at (`rebase`). The
+  optimistic state replays the writes not yet settled over the confirmed one, so a
+  refused write simply drops out. History commands the renderer uses
   (`appendTurn`, `replaceTurn`, `respondPermission`, `user-status`) reuse the
   HistoryWriter's planners and validation on the stored JSON of the turns they
   touch; appends are `rebase`, edits `cas` with bounded retries. Positional diffs
@@ -201,7 +221,10 @@ ids instead of opening a replica.
   `replaceEditableTail`, imports and stored copies are refused.
 - **Authorization and outcomes.** Main admits patches only to `history`, `mq`,
   `humanInputReceipts` and `cancelRequest`; a receipt only as a set for the current
-  local user (`authorizeSessionPatch`). A refused write rolls the optimistic state
+  local user (`authorizeSessionPatch`). In an encrypted workspace the writer must
+  also be allowed to edit the Session (below). A renderer's legacy replica of a
+  Session is not imported: it is a copy of what the daemon (local) or the cloud
+  (encrypted) already holds, and a raw import would bypass these checks. A refused write rolls the optimistic state
   back to the engine's; a lost reply is `RemoteWriteIndeterminateError` and is never
   treated as unwritten. Receipts are committed before the turn is written or
   activated (`commitSessionState`).
@@ -360,17 +383,198 @@ into an existing workspace), so the general export/import feature can call
 Turning the flag off writes native state back. Native mode leaves a
 `native-meta-published` file beside the CLI SQLite store. A legacy-mode daemon that
 finds it merges the native room's complete export (`exportFlockRaw`, with clocks
-and tombstones) into its legacy Meta Flock, persists it, and removes the
-`cli-sqlite` marker and the file. Renderers then receive the merged catalogue over
-the existing local data plane. Because the marker is gone, enabling the flag again
-re-imports the replica, including edits made while the flag was off. Native mode
-is developer-only. A never-enabled profile has no marker and neither creates
-the engine directory nor launches a host. A marked profile can restart the host
-for write-back. The daemon publishes the legacy Repo only after write-back and
-SQLite persistence succeed. The renderer's local workspace bootstrap also waits
-for the marker to clear before opening its legacy replica. Missing engine storage
-or a write-back error retains the marker and refuses the stale workspace, so the
-next start can retry.
+and tombstones) into its legacy Meta Flock and named Flock documents, and every
+owned document's body into the legacy store. The documents are those with a
+migration marker plus every owned id in the merged directory, because a Session
+written only through renderer patches has no marker. It then clears every
+migration marker, of every source, and removes the file. Renderers receive the
+merged catalogue over the existing local data plane. Because the markers are gone,
+enabling the flag again re-imports every replica, the CLI's and each renderer's,
+including edits made while the flag was off: a renderer asks main
+(`needsLegacy`) instead of remembering its import locally.
+
+A never-enabled profile has no marker and neither creates the engine directory
+nor launches a host. A marked profile can restart the host for write-back. The
+daemon publishes the legacy Repo only after write-back and SQLite persistence
+succeed. The renderer's local workspace bootstrap also waits for the marker to
+clear before opening its legacy replica. Missing engine storage or a write-back
+error retains the marker and refuses the stale workspace, so the next start can
+retry.
+
+An encrypted workspace is not written back: its legacy store re-syncs from the
+cloud. What the cloud lacks is the engine's outbox. Neither the daemon nor main
+can upload another process's rows, because only the connection that installed a
+writer's key may seal for it, so switching off does not take effect while the
+namespace still holds rows not yet uploaded (`nativeEncryptedPendingUpload`). That
+process keeps the workspace native, logs why, and uploads; a later start honors
+the switch. Nothing is started where the engine was never used.
+
+## Encrypted workspaces
+
+Each platform has its own engine directory (`nativeRepoDataDir(platform)`). An
+encrypted workspace's namespace is registered as encrypted before its first room
+exists, so every Meta, Flock and Loro room is created encrypted. Local migration
+markers stay plaintext and are routed off the remote.
+[`attachNativeEncryptedWorkspace`](../../packages/shared/src/node/native-encrypted-workspace.ts)
+then, after the caller's content-open admission:
+
+1. finishes a pending wipe if one is recorded, then opens a fresh namespace (the
+   caller passed admission again, which is a new pairing);
+2. registers this process's keyring writer for the namespace, installs keys through
+   core's `EngineKeyringSync` (the caller's `syncKeyring`), sets the encrypted
+   snapshot policy (writers only, 30 s quiet, 1 MiB minimum, 4 MiB forced) and
+   registers the content token with its expiry;
+3. configures the `e2ee-content` remote: the bucket and gateway from the content
+   token, `aadDomain: lody-e2ee:<genesis>`, and the Lody route table, so rooms map to
+   the same `<base>/ds/<bucket>/<ws>:s:<id>` streams legacy clients use.
+
+Opening never waits on the network. The engine persists the remote, and each
+install (attach, refresh or reconnect) configures it until a content token is
+issued; offline edits stay queued meanwhile. The host connection stays up while
+the network is down, so no reconnect follows the network's return. An
+unconfigured remote is therefore retried on its own backoff from 1 s, doubling to
+five minutes, until it is configured or the attachment closes. A refresh restarts
+the backoff.
+
+The engine answers reads from its local copy, so a room only another device wrote
+reads empty until something pulls it. Once the remote is configured, the
+attachment holds room interest in Meta, the Workspace Flock, the Schedule registry
+and (on the daemon) its own Machine Flock (`nativeLiveRooms`), which keeps them
+replicated while nothing observes them. Every other room is pulled on its first read
+(`syncNativeColdRooms`), bounded at 5 s:
+
+- the first observation of a Meta, Flock or Loro room in a process, before its
+  first snapshot, after which the live observation keeps it current;
+- every remote Session port (`createNativeRemoteHistoryPort`), because the daemon's
+  idle reader has no observation.
+
+A failed or timed-out pull reads local state and is retried by the next read. So
+loro-repo's `firstSyncedWithRemote`, which an external owner resolves on open,
+follows a pull attempt rather than an empty local room. An offline cold read
+still sees only local state.
+
+Live rooms read their remote over the engine's default WebSocket transport. When
+`LODY_LORO_STREAMS_WS_ENABLED` is set and not `1`/`true`
+(`isNativeLoroStreamsWebSocketEnabled`), each install also selects SSE with
+`setLiveTransport`, so the switch that turns WebSocket off for the JS clients turns
+it off here too. Desktop main uses the value it hands the embedded daemon, because
+both share the namespace on one engine.
+
+The keyring, snapshot policy and live transport live in engine memory, so they are reinstalled on
+every reconnect (host restart or build handoff). Until that reinstall, the engine refuses
+a local write to an encrypted room that names this process's writer
+(`WRITER_NOT_BOUND`), because only the connection that installed a seed may write
+as it. The attachment therefore tracks whether its writer is bound
+(`setNativeWriterState`). Every write that names the writer goes through
+`withNativeWriter`: it waits, bounded at 30 s, until the writer is bound, and on a
+`WRITER_NOT_BOUND` refusal it waits for the next install and writes again. A
+streamed turn or a renderer patch in a host-restart window therefore lands once
+the seed is back, instead of failing. A read-only or retired writer has no seed to
+wait for and fails at once. `refresh()` reruns the install
+for the Spec's notification table. Daemon and main share the namespace, and each
+installs its own writer. The engine seals a writer's rows only for the connection
+that installed its seed (K1), so every local write names this process's writer
+(`nativeWriteOptions`). A replica's local edits are imported with
+`enqueueOutbox` (`nativeLocalImportOptions`); without it the engine marks them
+synced and never uploads them. The writer that may write registers its token at
+a higher priority, so an append never uses a read-only token.
+
+When the engine holds a room it cannot open yet (an unknown key, or a writer the
+installed ledger does not admit, because the Streams data arrived before the
+ledger), `onOpenPending` asks the caller for the same spaced, single-flight
+catch-up a key-pending JS frame gets. The daemon calls `contentCatchUp.pending()`;
+main calls `nativeCatchUp`, which ingests the ledger and receives keys. Both end
+in the notification table's reinstall. Forged frames (`invalid_frame`) never
+trigger it.
+
+Credential-confirmed member removal calls `wipe()`, which removes the remote and
+then drops the namespace. The drop also clears the namespace's keyring, writer
+bindings and keyring participants, and any connection may send it. A separate
+`keyringClear` is refused to a connection that never configured the namespace while
+another process still does, so the wipe does not use one (loro-repo #351). Device revocation follows owner
+decision A (2026-11-22). It always retires the revoked writer, and it also wipes
+when no other identity of this installation is still current
+(`removeNativeLocalIdentity`). The namespace is shared, so a wipe triggered while
+the other identity is still current would destroy that identity's data and its
+unuploaded rows. Keeping the namespace after the last identity is revoked would
+leave decrypted content on a lost or stolen computer.
+
+Each attaching process records its writer in the engine data directory
+(`nativeLocalIdentities`): main records `personal:<key>`, the daemon records
+`machine:<key>`. A recorded entry is only a candidate. Whether its device is
+current (an admitted device of an active member) is decided against the revoked
+process's own verified ledger:
+
+- the daemon reads `executionLedger()`;
+- main reads its host's `keyDeliveryTarget`, inside the removal's account turn,
+  before the workspace closes.
+
+Each process decides only for its own identity, so neither needs the other's
+custody or ledger. The decision runs under a machine-wide file lock and removes
+the revoked entry in the same step. If both identities are revoked, the later
+decision therefore no longer finds the earlier one's entry and wipes, even if its
+ledger has not yet ingested the earlier revocation. An unknown entry counts as
+current, so a decision fails toward retiring rather than wiping. A wipe drops the
+registry with the namespace. With the host unreachable (removal while it is down),
+`wipeNativeNamespace` finishes the drop as soon as the connection is back. The
+pending-wipe marker (`nativePendingWipeMarker`) lives in the engine data
+directory, beside the namespace. The daemon writes it as soon as
+the removal is recorded. A removed workspace never attaches again, so the
+daemon's start-up refusal (`finishPendingNativeWipe`) finishes an interrupted
+wipe; only a completed drop clears the marker.
+
+The daemon attaches through `CliE2eeWorkspaceLegacy.attachNativeEngine`. It runs
+only in the cloud composition, with `LODY_NATIVE_WORKSPACE_META=1` and
+`LODY_NATIVE_E2EE=1`. Its writer is `machine:<signing public key>`, and the seed
+reaches the engine only through custody's purpose-limited `withEngineSeed`.
+Content-token refusals go to the same credential-failure handler as Streams
+tokens, and the install reruns after every verified background refresh.
+
+On the desktop, main attaches on the first native request a window makes while it
+holds the workspace's E2EE reader lease
+([`native-encrypted-access.ts`](../../apps/electron/src/main/services/native-encrypted-access.ts)).
+Its writer is `personal:<signing public key>`, and the desktop host's
+`syncEngineKeyring` installs the seed through the same `withEngineSeed`. The host
+reports every successful key round and ledger ingest, and main then reinstalls.
+When the last reader leaves, main stops reinstalling. Each Session document request
+is checked with the shared
+[`session-visibility.ts`](../../packages/shared/src/session-visibility.ts) rules,
+the same functions the renderer lists and edits Sessions with: reads need the
+Session to be visible, writes need it to be editable (`isSessionEditableToUser`)
+and a device the verified ledger lets write (a non-Guest member). A Preview
+comment document follows its Session. The inputs are the Session's Meta row, its
+parent, and the host's verified sharing view for its machine; the machine's owner
+is the view's verified owner membership compared with this device's, never a Meta
+field, which any writer can set and a paired machine leaves empty
+([`native-session-read.ts`](../../apps/electron/src/main/services/native-session-read.ts)).
+Every request is fenced by the workspace's access generation
+([`native-views.ts`](../../apps/electron/src/main/services/native-views.ts)): a view
+is registered only after it is established and only if access was not lost
+meanwhile, and a reply started before a loss is discarded. Once the removal receipt
+is durable, `removeLocalWorkspace` closes the workspace's views, then retires
+main's writer or drops the namespace. Main's first connection finishes any pending wipe
+(`finishPendingNativeWipes`). The renderer tries native Meta for protected
+content too. A window without a lease, or an attach that fails, stays on the
+legacy path, so the switch never blocks opening a workspace.
+
+Each client and namespace registers one token provider, because the client
+replays registrations and cannot remove one. It serves the current attachment's
+tokens, and a closed attachment (an account switch or a wipe) serves none.
+The engine asks the matching connections in rank order, and a provider that fails
+(throws, drops or times out) passes the request to the next one (loro-repo
+#350). A closed attachment's provider throws, and a revoked device's token request
+fails with its revoked credential, so another process on the same host still
+serves the namespace. The client sends one rule per connection, the union of its
+domains at its highest priority, so a role change cannot lower a registered
+priority. That only matters when two different members share one host and one is
+downgraded: the personal device and machine identity of one installation
+normally belong to the same member and change role together.
+
+Limits: an encrypted namespace does not import the legacy local store. It
+bootstraps from the cloud, because re-uploading imported state would sign
+other authors' ops as this device. Content tokens are per remote, not per writer;
+the gateway checks only the token's scope today, and per-writer tokens become an
+SDK gap if the host ever enforces submitter = signer.
 
 ## Slices and budgets
 
@@ -543,9 +747,15 @@ for a loaded room; RSS deltas below 20 MB are within measurement noise.
   Sessions read in cycles reached 412–699 MB against a live set of about 312 MB.
   The engine now trims after unloading rooms (loro-repo #326): 337–375 MB, flat
   across cycles. Other allocators were not measured.
-- A commit already sent when the host dies is an unknown outcome. Per the SDK
-  contract this latches that repo's metadata writes until it is recreated; reads
-  continue. Commits attempted while disconnected are certain non-commits.
+- A Meta commit is classified by whether its write was sent. Everything before it
+  (opening the observation, the read-set read, a disconnected client) is a certain
+  non-commit (`ExternalMetadataNotCommittedError`). An `ENGINE_HANDING_OFF` refusal
+  of the conditional batch applied nothing: the commit waits (30 s at most) for the
+  connection to the successor and retries. A batch that returned a transaction id is
+  committed; after a lost connection it is confirmed by the reload that follows,
+  rather than by the old subscription. Only a batch sent when the host dies, with no
+  reply, is an unknown outcome, which per the SDK contract latches that repo's
+  metadata writes until it is recreated; reads continue.
 - No signed installer, real-window acceptance or platforms other than Linux x64
   have been exercised (see Pending acceptance).
 

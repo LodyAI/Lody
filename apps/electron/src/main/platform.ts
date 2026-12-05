@@ -3,6 +3,7 @@ import { resolvePlatformKind, type PlatformKind } from '@lody/shared/platform-ki
 import { getLocalWorkspaceCatalogPath } from '@lody/shared/node/local-workspace-catalog'
 import {
   getInstallationProfile,
+  isNativeEncryptedWorkspaceEnabled,
   isNativeWorkspaceMetaEnabled
 } from '@lody/shared/node/installation-profile'
 import type { ElectronLocalPlatformSnapshot } from '@lody/shared/electron-ipc'
@@ -26,7 +27,8 @@ export function isLocalPlatform(): boolean {
   return mainPlatformKind === 'local'
 }
 
-export const nativeWorkspaceMetaEnabled = isLocalPlatform() && isNativeWorkspaceMetaEnabled()
+export const nativeWorkspaceMetaEnabled =
+  isNativeWorkspaceMetaEnabled() && (isLocalPlatform() || isNativeEncryptedWorkspaceEnabled())
 
 /**
  * Parses the one atomic local identity/workspace snapshot. A present malformed

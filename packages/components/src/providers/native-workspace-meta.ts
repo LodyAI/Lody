@@ -39,18 +39,17 @@ const RECEIPT_VISIBILITY_MS = 10_000;
 export async function openRendererNativeWorkspaceMeta(
   workspaceId: string,
   legacyStorage: StorageAdapter,
-  replicaName: string
+  replicaName: string,
+  /** Encrypted rooms bootstrap from the content bucket; nothing local is imported. */
+  encrypted = false
 ): Promise<IncrementalExternalMetadataAdapter<JsonObject> | null> {
   if (typeof window === 'undefined' || !window.ipc?.nativeWorkspaceMeta) return null;
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api || !(await api.available({ workspaceId }))) return null;
 
   const source = `renderer:${replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
-  const importedKey = `lody.nativeWorkspaceMeta.imported.v3.${workspaceId}.${source}`;
-  if (localStorage.getItem(importedKey) !== '1') {
+  if (!encrypted && (await api.needsLegacy({ workspaceId, source }))) {
     const empty = { version: 0, entries: {} };
-    const legacy = await legacyStorage.loadMeta();
-    await api.importLegacy({ workspaceId, source, bundle: legacy ? legacy.exportJson() : empty });
     const stored = (await legacyStorage.inventory?.())?.flockDocIds ?? [];
     for (const flockDocId of ownedLegacyFlockDocIds(workspaceId, stored)) {
       const body = await legacyStorage.loadFlockDoc?.(flockDocId);
@@ -61,7 +60,8 @@ export async function openRendererNativeWorkspaceMeta(
         bundle: body ? body.exportJson() : empty,
       });
     }
-    localStorage.setItem(importedKey, '1');
+    const legacy = await legacyStorage.loadMeta();
+    await api.importLegacy({ workspaceId, source, bundle: legacy ? legacy.exportJson() : empty });
   }
 
   let delivered = -1;
@@ -158,12 +158,8 @@ export function createRendererNativeFlockDocs(workspaceId: string): ExternalFloc
 }
 
 /**
- * Owned Loro documents (Sessions) for this renderer, through main. This
- * window's own IndexedDB replica of a document is imported once, on first open.
- */
-/**
- * Imports this window's own IndexedDB replica of one document, once. The legacy
- * replica is read only for this and never kept.
+ * Imports this window's own IndexedDB replica of one replica document (Schedule or
+ * Preview comment), once. The legacy replica is read only for this and never kept.
  */
 export async function migrateRendererLegacyDoc(
   workspaceId: string,
@@ -185,6 +181,11 @@ export async function migrateRendererLegacyDoc(
   });
 }
 
+/**
+ * Owned Loro documents for this renderer, through main. Sessions are owned too, so
+ * they never fall back to legacy storage, but main serves them only as remote
+ * documents: opening one here is refused.
+ */
 export function createRendererNativeDocs(
   workspaceId: string,
   legacyStorage: StorageAdapter,

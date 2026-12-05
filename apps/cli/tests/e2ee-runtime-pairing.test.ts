@@ -288,7 +288,6 @@ describe('machine E2EE local runtime', () => {
         if (damage === 'pin') pin.exec('UPDATE ledger_pin SET count=0');
         pin.close();
         const damaged = fixture.record.slice();
-        // Records hash their body only (formats-v1 §4.1): damage a body byte.
         damaged[8] ^= 1;
         const history = new DatabaseSync(join(directory, 'runtime', 'history.sqlite'));
         if (damage === 'history')
@@ -612,7 +611,6 @@ describe('machine E2EE local runtime', () => {
         ).rejects.toThrow();
       }
 
-      // The P-384 credential binding v2 verifies under the key the material's evidence names.
       const proofContext = {
         genesis: fixture.genesis.toBytes(),
         pairingSessionId: Buffer.from(material.pairingSessionId, 'hex'),
@@ -672,8 +670,6 @@ describe('machine E2EE local runtime', () => {
       );
       let history = Promise.withResolvers<E2eeWorkspaceHistoryPage>();
       resolveHistory = history.resolve;
-      // A v2 machine reads its genesis record once, from the first history page of its
-      // anchor; every later open, and the background read, use the retained bytes.
       let genesisReads = 0;
       const genesisPage = {
         ...page([fixture.genesisRecord]),
@@ -725,7 +721,6 @@ describe('machine E2EE local runtime', () => {
       const readsBeforeReopen = genesisReads;
       host = await openCliE2eePairingRuntimeLegacy(options);
       expect((await host.status()).length).toBe(3);
-      // Reopening reads no genesis: only the one pending background history request.
       expect(genesisReads).toBe(readsBeforeReopen + 1);
       history.resolve({
         ...page(records, 3),
@@ -736,7 +731,6 @@ describe('machine E2EE local runtime', () => {
       await host.close();
       host = undefined;
     } finally {
-      // Always resolve a scripted native owner before awaiting its close.
       if (host) {
         resolveHistory?.({
           workspaceId: 'workspace',
@@ -885,7 +879,6 @@ describe('machine E2EE local runtime', () => {
             expect(
               yield* desktop.stage({ ok: true, type: 'prepare', machineId: 'machine', ...material })
             ).toMatchObject({ admitted: true });
-            // Explicit B approval continues activation; it never duplicates A's admission.
             expect(yield* desktop.approve(material.pairingSessionId)).toBeNull();
             yield* desktop.confirmed(material.pairingSessionId);
             const confirm = (
@@ -899,7 +892,6 @@ describe('machine E2EE local runtime', () => {
                   yield* journal.confirm(input, candidateView, candidateRecords);
                 })
               );
-            // A did not complete journal.confirm or receive a key before interruption.
             const journalDb = new DatabaseSync(join(machineDirectory, 'pairings.sqlite'));
             try {
               journalDb.exec(
@@ -1050,7 +1042,6 @@ describe('machine E2EE local runtime', () => {
         ...fixture.context,
         deviceId: fixture.material.deviceId,
       });
-      // `activate` must echo the anchor `prepare` pinned (formats-v1 §16.2).
       for (const moved of [
         { checkpointPosition: 129, checkpointHash: fixture.context.checkpointHash },
         { checkpointPosition: 0, checkpointHash: 'ab'.repeat(32) },
@@ -1132,7 +1123,6 @@ describe('machine E2EE local runtime', () => {
       const cloud = {
         getHistory: async (input: Parameters<CloudE2eePort['getHistory']>[0]) => {
           if (input.cursor) {
-            // Mirror the backend's cursor contract instead of forgiving a missing checkpoint.
             if (
               input.cursor !== first.nextCursor ||
               input.after !== undefined ||
@@ -1459,7 +1449,6 @@ describe('machine E2EE local runtime', () => {
       try {
         const before = originalOpens();
         promoted = await activateAndPromoteCliE2eeWorkspaceLegacy(t.options);
-        // The genesis read, then the history in pages from the anchor; no other source.
         expect(t.historyReads.map((input) => input.cursor)).toEqual([undefined, 'cursor-64']);
         const activationOpens = originalOpens() - before;
         expect(activationOpens).toBeGreaterThan(0);
@@ -1472,7 +1461,6 @@ describe('machine E2EE local runtime', () => {
           genesisHash: t.options.genesisHash,
           signingPublicKey: materialTransport(t.prepared),
         });
-        // The promoted owner holds the identity lease: reset cannot archive under it.
         expect(await t.leaseFree()).toBe(false);
         let attached: unknown;
         const create = vi
@@ -1499,10 +1487,8 @@ describe('machine E2EE local runtime', () => {
         } finally {
           create.mockRestore();
         }
-        // Rooms attach to the activated owner; custody and SQLite opened exactly once.
         expect(attached).toBe(promoted);
         expect(originalOpens() - before).toBe(activationOpens);
-        // A failed start before Lody owns the workspace releases it for reset or retry.
         expect(await t.leaseFree()).toBe(true);
         await expect(promoted.status()).rejects.toThrow('e2ee_closed');
       } finally {
@@ -1519,7 +1505,6 @@ describe('machine E2EE local runtime', () => {
         | undefined;
       try {
         const genesisFile = join(t.identity, `genesis-${t.options.genesisHash}.record`);
-        // A relay that answers the anchor with another record is refused by its hash.
         t.serve(() => page(t.fixture.records.slice(1)));
         await expect(activateAndPromoteCliE2eeWorkspaceLegacy(t.options)).rejects.toThrow(
           'e2ee_binding_conflict'
@@ -1612,7 +1597,6 @@ describe('machine E2EE local runtime', () => {
               staging: { readGroup: () => Effect.fail(new Error(reason)) },
             });
             yield* runtime.ingest(page(records));
-            // A permanently denied source must neither stop mailbox polling nor invent a key.
             for (let attempt = 0; attempt < 2; attempt++) {
               yield* runtime.receiveKeys();
               expect((yield* runtime.status()).hasCurrentKey).toBe(false);
@@ -1655,7 +1639,6 @@ describe('machine E2EE local runtime', () => {
             expect(
               yield* binding.open({ ...input, ...sealed, additionalData: new Uint8Array([3]) })
             ).toEqual(input.plaintext);
-            // The late join installed K1 only; its cached write hint must be requalified.
             const recoveryKey = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(73)));
             const baseKey = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(20)));
             for (const op of [
@@ -1700,9 +1683,6 @@ describe('machine E2EE local runtime', () => {
     }
   );
 
-  // Opening an encrypted runtime with a mailbox must not create key-maintenance journals:
-  // receive.sqlite appears with the first key reception and repair.sqlite only when a
-  // repair is actually queued.
   it('creates the receive journal on first key reception and never opens an unused repair journal', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-lazy-journals-'));
     try {
@@ -2244,7 +2224,6 @@ it('records an exact device revocation so the next offer uses a fresh identity o
     for (const owner of otherRoots)
       expect(await fs.readFile(join(owner, 'catalog.json'), 'utf8')).toBe('[]');
     expect(removed).toEqual(['device-revoked']);
-    // Membership and local data stay; only this identity is retired.
     await expect(fs.readFile(join(root, 'removed.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(JSON.parse(await fs.readFile(join(root, 'revoked-device.json'), 'utf8'))).toEqual({
       genesisHash: binding.genesisHash,
@@ -2252,7 +2231,6 @@ it('records an exact device revocation so the next offer uses a fresh identity o
     });
     await host.close();
     host = undefined;
-    // Simulate an interrupted wipe. The receipt must finish it even with no backend.
     await fs.mkdir(history, { recursive: true });
     await fs.writeFile(join(history, 'history.sqlite3-wal'), 'pending');
     await expect(
@@ -2276,7 +2254,6 @@ it('records an exact device revocation so the next offer uses a fresh identity o
     });
     if ('superseded' in next) throw new Error('unexpected supersession');
     expect(materialTransport(next)).not.toBe(key);
-    // The retired original stays as historical evidence; it is never offered again.
     expect(
       await fs.readFile(
         join(root, 'custody', `${binding.genesisHash}-${key}.machine-revoked.device`)
@@ -2702,7 +2679,6 @@ it('fences a credential-confirmed revoked device when the verified ledger cannot
     authorityLength: 14,
     authorityGeneration: 0,
   });
-  // The exact refusal is scoped to this daemon's identity, not another requester.
   expect(observed.inspect('workspace', 'ef'.repeat(32))).toMatchObject({
     code: null,
     fence: null,
@@ -2839,7 +2815,6 @@ it.each(['history', 'renewal', 'account-race', 'close-race', 'receipt-error'] as
       });
       denied = true;
       await host.refresh();
-      // A single-device revoke or network error preserves all local originals.
       expect((await store.storageAdapter.loadDoc('original'))?.getText('text').toString()).toBe(
         'synthetic local content'
       );
@@ -2863,7 +2838,6 @@ it.each(['history', 'renewal', 'account-race', 'close-race', 'receipt-error'] as
         await host.refresh();
         await ownerEntered.promise;
         await expect(host.removalCleanup()).rejects.toBe(markerFailure);
-        // Even without the parent calling close, terminal cleanup releases custody.
         await Effect.runPromise(Effect.scoped(leaseE2eeIdentity(root, true)));
         await expect(host.close()).rejects.toBe(markerFailure);
         expect((await fs.stat(store.dbPath)).isFile()).toBe(true);
@@ -2878,7 +2852,6 @@ it.each(['history', 'renewal', 'account-race', 'close-race', 'receipt-error'] as
         historyReleased.resolve();
         await refreshing;
         await closing;
-        // This short durable phase must finish even though full erasure waits below.
         expect(JSON.parse(await fs.readFile(join(root, 'removed.json'), 'utf8'))).toMatchObject({
           signingPublicKey: key,
         });
@@ -3253,7 +3226,6 @@ describe('remote machine command', () => {
           };
         },
         show: (value) => statuses.push(value.status),
-        // Explicit signal: the desktop's refresh delivers the key during the second key wait.
         wait: async () => {
           polls += 1;
           if (statuses.filter((status) => status === 'waiting-for-key').length === 2)
@@ -3663,7 +3635,6 @@ describe('remote machine command', () => {
             deploymentUrl: 'https://cloud.synthetic.test',
             ingressUrl: 'https://edge.synthetic.test',
           };
-          // First pairing: admitted into the verified ledger.
           const first = yield* remote.offer(args);
           const original = yield* Effect.promise(() =>
             prepareCliE2eeMachineLegacy({ ...first, machineId: 'machine', keyring: noKeyring })
@@ -3682,7 +3653,6 @@ describe('remote machine command', () => {
           if (!request) throw new Error('expected admission');
           append(new Uint8Array(Buffer.from(request.recordHex, 'hex')));
           yield* remote.retire(first.pairingSessionId);
-          // The owner revokes the stopped machine; core keeps its keys in device history.
           append(
             yield* signLedgerRecord(
               Result.getOrThrow(
@@ -3698,8 +3668,6 @@ describe('remote machine command', () => {
               signer
             )
           );
-          // A machine that cannot learn its revocation still offers the old key:
-          // the desktop names the reason instead of a generic invalid input.
           const unknowing = yield* remote.offer(args);
           const reused = yield* Effect.promise(() =>
             prepareCliE2eeMachineLegacy({ ...unknowing, machineId: 'machine', keyring: noKeyring })
@@ -3713,7 +3681,6 @@ describe('remote machine command', () => {
             message: 'e2ee_pairing_key_revoked',
           });
           yield* remote.retire(unknowing.pairingSessionId, true);
-          // The real command path learns the exact revocation and offers a new identity.
           const next = yield* remote.offer(args);
           const probes: string[] = [];
           let staged: string | undefined;
@@ -3884,7 +3851,6 @@ describe('remote machine command', () => {
           expect((yield* Effect.result(remote.retire(offer.pairingSessionId)))._tag).toBe(
             'Failure'
           );
-          // Cancellation serialized before writer reservation proves no dispatch.
           yield* remote.retire(offer.pairingSessionId, true);
           const resumedOffer = yield* remote.offer(args);
           const resumed = yield* Effect.promise(() =>
@@ -3915,7 +3881,6 @@ describe('remote machine command', () => {
             machineDeviceId: material.deviceId,
           });
           yield* remote.retire(resumedOffer.pairingSessionId);
-          // Each retired session keeps its own original (composite signatures are randomized).
           expect(
             db
               .prepare('SELECT record FROM remote_pairing_archive WHERE session=?')
@@ -3970,8 +3935,6 @@ describe('encrypted queued input evidence', () => {
       })
     ));
 
-  // The signature covers the input config, never the displayed items, so a start
-  // runs exactly that signed input whatever another writer does to the items.
   it('runs the signed input, not rewritten items, under the owner signature', () =>
     run(false, (h) =>
       Effect.gen(function* () {
@@ -4043,7 +4006,6 @@ describe('encrypted queued input evidence', () => {
         yield* h.append({ _tag: 'DeclareCapabilities', capabilities: [1] });
         yield* h.append({ _tag: 'RemoveMember', membershipId: h.membershipId });
         h.machineClock.now += threeDays;
-        // The watcher must not keep such a message waiting before it reaches the claim.
         expect(
           yield* h.execution.resolveRequester({
             workspaceId: 'workspace',
@@ -4174,7 +4136,6 @@ describe('encrypted queued input evidence', () => {
         const turn = yield* h.promote();
         h.historyRow('relabelled-turn').set('userId', 'other-account');
         h.doc.commit();
-        // The display account cannot choose the requester; a direct claim naming it is refused.
         expect(yield* h.rawClaim({ ...turn, userId: 'other-account' })).toEqual({
           state: 'denied',
         });

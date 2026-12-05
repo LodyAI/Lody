@@ -284,6 +284,7 @@ export interface AccountPairingIdentityHost {
     readonly membershipId: string;
     readonly pairingSessionId: string;
     readonly pages: readonly E2eeWorkspaceHistoryPage[];
+    readonly admissionRecordHash?: Uint8Array;
     readonly endorser?: string;
   }): Effect.Effect<void, unknown>;
   /** Optional: open and receive keys from a preview before refreshing if needed. */
@@ -324,6 +325,7 @@ export function personalHostAccountPairing(
         genesisRecordHex: input.genesisRecordHex,
         membershipId: input.membershipId,
         pages: input.pages,
+        ...(input.admissionRecordHash ? { admissionRecordHash: input.admissionRecordHash } : {}),
       }),
   };
 }
@@ -618,6 +620,7 @@ export function makePortableAccountPairingRequester(input: {
               membershipId,
               pairingSessionId,
               pages: checked.history,
+              admissionRecordHash,
               ...endorserOf(checked.view, decoded.success.body.signer),
             });
             if (host.activate)

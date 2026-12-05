@@ -108,6 +108,7 @@ mac:
   notarize: true
   artifactName: ${productName}-${version}-${arch}.${ext}
 dmg:
+  format: ULFO
   artifactName: ${productName}-${version}-${arch}.${ext}
   writeUpdateInfo: false
 linux:
