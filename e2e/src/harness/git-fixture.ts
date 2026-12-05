@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -12,11 +13,12 @@ export type SyntheticGitRepo = {
 export function createSyntheticGitRepo(
   options: {
     prefix?: string;
+    repoName?: string;
     files?: Record<string, string>;
   } = {}
 ): SyntheticGitRepo {
   const baseDir = mkdtempSync(join(tmpdir(), options.prefix ?? 'lody-e2e-git-'));
-  const rootPath = join(baseDir, 'repo');
+  const rootPath = join(baseDir, options.repoName ?? `repo-${randomUUID().slice(0, 8)}`);
   mkdirSync(rootPath, { recursive: true });
 
   const files = options.files ?? {
@@ -44,7 +46,15 @@ export function createSyntheticGitRepo(
 
   git(['init', '-b', 'main']);
   git(['add', '.']);
-  git(['commit', '-m', 'Initial synthetic commit']);
+  git([
+    '-c',
+    'commit.gpgsign=false',
+    '-c',
+    'core.hooksPath=',
+    'commit',
+    '-m',
+    'Initial synthetic commit',
+  ]);
 
   return {
     rootPath,

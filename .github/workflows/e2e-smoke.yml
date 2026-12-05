@@ -99,9 +99,7 @@ jobs:
         run: pnpm --filter @lody/e2e check
 
       - name: Build OSS desktop and bundled CLI for E2E
-        env:
-          # Match the CLI's documented 2 GiB build budget instead of Node's host-derived default.
-          NODE_OPTIONS: --max-old-space-size=2048
+        # Keep electron-vite's renderer heap budget independent of the CLI's 2 GiB cap.
         run: pnpm --dir apps/electron build:e2e
 
       - name: Select desktop journeys

@@ -7,7 +7,7 @@ import { ProjectLifecyclePage } from '../support/pages/project-lifecycle-page.js
 test(
   'add, select, and remove a local project without deleting its directory',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-none', '@LODY-PROJECT-001'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-none', '@isolated', '@LODY-PROJECT-001'],
   },
   async ({ desktop }) => {
     const repo = createSyntheticGitRepo({

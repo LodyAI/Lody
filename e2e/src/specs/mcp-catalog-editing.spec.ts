@@ -5,7 +5,7 @@ import { McpCatalogEditingPage } from '../support/pages/mcp-catalog-editing-page
 test(
   'edit, disable, re-enable, and delete a workspace MCP catalog entry',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-none', '@LODY-MCP-002'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-none', '@isolated', '@LODY-MCP-002'],
   },
   async ({ desktop }) => {
     const fixture = new McpCatalogEditingFixture();

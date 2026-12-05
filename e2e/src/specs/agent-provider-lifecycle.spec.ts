@@ -5,7 +5,7 @@ import { AgentProviderLifecyclePage } from '../support/pages/agent-provider-life
 test(
   'manage custom command Agent Providers across Settings, reopen, and isolated Sessions',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@LODY-AGENT-001'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-AGENT-001'],
   },
   async ({ desktop, startAcp }) => {
     const initialResponseText = 'Synthetic initial Agent Provider lifecycle complete.';
@@ -90,6 +90,18 @@ test(
     expect(editedStart.sessionId).toBeTruthy();
     expect(alternateStart.sessionId).toBeTruthy();
     expect(editedStart.sessionId).not.toBe(alternateStart.sessionId);
+    const editedEnd = await acp.waitForEvent(
+      (e) => e.event === 'prompt-end' && e.sessionId === editedStart.sessionId,
+      30_000,
+      'edited provider prompt-end'
+    );
+    const alternateEnd = await acp.waitForEvent(
+      (e) => e.event === 'prompt-end' && e.sessionId === alternateStart.sessionId,
+      30_000,
+      'alternate provider prompt-end'
+    );
+    expect(editedEnd.stopReason).toBe('end_turn');
+    expect(alternateEnd.stopReason).toBe('end_turn');
     expect(
       acp.events.some(
         (e) =>

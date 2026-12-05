@@ -214,6 +214,29 @@ export class ElectronHarness {
     this.fatalErrors.length = 0;
   }
 
+  async resetForWarmReuse(trace?: ElectronLaunchOptions['trace']): Promise<void> {
+    this.fatalErrors.length = 0;
+    this.logs.length = 0;
+    this.snapshots.length = 0;
+    if (this.traceStarted) {
+      await this.stopTrace().catch(() => undefined);
+    }
+    if (this.app) {
+      const traceMode = resolveTraceMode(trace);
+      if (traceMode === 'full') {
+        await this.app
+          .context()
+          .tracing.start({ screenshots: true, snapshots: true, sources: true });
+        this.traceStarted = true;
+      } else if (traceMode === 'light') {
+        await this.app
+          .context()
+          .tracing.start({ screenshots: true, snapshots: false, sources: false });
+        this.traceStarted = true;
+      }
+    }
+  }
+
   private reportFatal(message: string): void {
     this.fatalErrors.push(message);
     if (this.allowPageErrors) return;
@@ -279,7 +302,9 @@ export class ElectronHarness {
     ];
     this.app = await _electron.launch({
       args: [
-        ...(options.telemetry ? ['--js-flags=--expose-gc'] : []),
+        ...(options.telemetry || process.env.LODY_ACCEPTANCE_ROUND_ID
+          ? ['--js-flags=--expose-gc']
+          : []),
         ...(process.platform === 'linux' && process.env.CI ? ['--no-sandbox'] : []),
         ...(options.remoteDebuggingPort
           ? [`--remote-debugging-port=${options.remoteDebuggingPort}`]
@@ -626,7 +651,9 @@ export class ElectronHarness {
     this.performanceSession = null;
     this.traceStarted = false;
     if (this.hostPort !== null) await assertTcpPortReleased(this.hostPort);
+    if (this.hostPipe !== null) await assertNamedPipeReleased(this.hostPipe);
     this.hostPort = null;
+    this.hostPipe = null;
     this.rendererPaintCount = 0;
     this.bootProfile = null;
   }

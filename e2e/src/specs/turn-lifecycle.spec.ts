@@ -94,7 +94,7 @@ function createTurnFixtureAdapter(acp: ScriptedAcpServer): TurnLifecycleFixture 
 test(
   'permission approval delivers once, agent crash releases the Turn, and follow-up recovers in a replacement process',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@LODY-TURN-001'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-TURN-001'],
   },
   async ({ desktop, startAcp }) => {
     const acp = await startAcp({

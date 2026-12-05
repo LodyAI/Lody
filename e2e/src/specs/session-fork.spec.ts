@@ -9,7 +9,7 @@ import { SessionForkPage } from '../support/pages/session-fork-page.js';
 test(
   'fork a completed Session into an independent worktree Session',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@LODY-FORK-001'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-FORK-001'],
   },
   async ({ desktop, startAcp }) => {
     const repo = createSyntheticGitRepo({ prefix: 'lody-e2e-fork-' });
@@ -27,7 +27,7 @@ test(
       const adapter = {
         projectName: repo.name,
         projectRoot: repo.rootPath,
-        eventLogPath: '',
+        eventLogPath: acp.url,
         agentCommandLine: acp.commandSpec().commandLine,
         readEvents: () => acp.events as unknown as SessionForkEvent[],
         waitForSourcePrompt: async () => {

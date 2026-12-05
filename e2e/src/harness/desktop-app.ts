@@ -149,7 +149,7 @@ export class DesktopApp {
     const byName = this.page.locator('[data-testid="chat-agent-option"]', {
       hasText: expectedLabel ?? agentIdOrName,
     });
-    const option = (await byId.count()) > 0 ? byId.first() : byName.first();
+    const option = byId.or(byName).first();
     await expect(option).toBeVisible({ timeout: 10_000 });
     await option.click();
     const openMenus = this.page.getByRole('menu');
@@ -173,18 +173,20 @@ export class DesktopApp {
     const selected = this.page.getByRole('button', { name: projectName, exact: true });
     if (await selected.isVisible().catch(() => false)) return;
     const picker = this.page
-      .getByRole('button', { name: /^(Select a project|选择项目)$/u })
+      .locator('[data-unified-project-row] button[aria-haspopup="menu"]')
+      .or(this.page.getByRole('button', { name: /^(Select a project|选择项目)$/u }))
       .first();
     await expect(picker).toBeVisible({ timeout: 15_000 });
     await picker.click();
     const search = this.page.getByPlaceholder(/^(Search projects|搜索项目)$/u);
-    if (await search.isVisible().catch(() => false)) {
-      await search.fill(projectName);
-    }
     const item = this.page
       .getByRole('menuitemradio', { name: projectName, exact: true })
       .or(this.page.getByRole('menuitem', { name: projectName, exact: true }))
       .first();
+    await expect(search.or(item).first()).toBeVisible({ timeout: 10_000 });
+    if (await search.isVisible().catch(() => false)) {
+      await search.fill(projectName);
+    }
     await expect(item).toBeVisible({ timeout: 10_000 });
     await item.click();
     await expect(selected).toBeVisible({ timeout: 10_000 });
@@ -273,8 +275,11 @@ export class DesktopApp {
       : this.page.locator('[data-id^="archive-session:"]').first();
     await expect(row).toBeVisible({ timeout: 15_000 });
     await row.hover();
-    const deleteBtn = this.page
-      .getByRole('button', { name: /^(Delete permanently|永久删除)$/u })
+    const scopedDeleteBtn = row.getByRole('button', {
+      name: /^(Delete permanently|永久删除)$/u,
+    });
+    const deleteBtn = scopedDeleteBtn
+      .or(this.page.getByRole('button', { name: /^(Delete permanently|永久删除)$/u }))
       .first();
     await expect(deleteBtn).toBeVisible({ timeout: 15_000 });
     await deleteBtn.click();
@@ -324,8 +329,4 @@ export class DesktopApp {
     }, idsToDelete);
     await this.waitForWorkspaceReady();
   }
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }

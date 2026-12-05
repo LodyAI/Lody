@@ -16,14 +16,20 @@ const SERVER_DESCRIPTION = 'Deterministic stdio MCP fixture for desktop E2E.';
 type McpProcessEvent = { pid: number; event: string };
 
 function readMcpEvents(logPath: string): McpProcessEvent[] {
+  let content: string;
   try {
-    return readFileSync(logPath, 'utf8')
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as McpProcessEvent);
+    content = readFileSync(logPath, 'utf8');
   } catch {
     return [];
   }
+  return content.split('\n').flatMap((line) => {
+    if (!line.trim()) return [];
+    try {
+      return [JSON.parse(line) as McpProcessEvent];
+    } catch {
+      return [];
+    }
+  });
 }
 
 function isAlive(pid: number): boolean {
@@ -116,7 +122,7 @@ async function deleteMcpServerInSettings(
 test(
   'create a workspace MCP server and preserve explicit turn selection through dispatch',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@LODY-MCP-001'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-MCP-001'],
   },
   async ({ desktop, startAcp, artifacts }) => {
     const mcpLogPath = join(artifacts.scenarioDir, 'synthetic-mcp-001.ndjson');
@@ -182,7 +188,7 @@ test(
 test(
   'retire ACP and remount edited MCP configuration on the next turn of the same Session',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@LODY-MCP-003'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-MCP-003'],
   },
   async ({ desktop, startAcp, artifacts }) => {
     const mcpLogPath = join(artifacts.scenarioDir, 'synthetic-mcp-003.ndjson');

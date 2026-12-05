@@ -266,11 +266,17 @@ export class ScriptedAcpServer {
       }, timeoutMs);
       timer.unref();
 
+      const onClose = () => {
+        cleanup();
+        rejectEvent(new Error(`ScriptedAcpServer closed while waiting for ${description}`));
+      };
       const cleanup = () => {
         clearTimeout(timer);
         this.emitter.off('event', onEvent);
+        this.emitter.off('close', onClose);
       };
       this.emitter.on('event', onEvent);
+      this.emitter.once('close', onClose);
     });
   }
 
@@ -300,6 +306,7 @@ export class ScriptedAcpServer {
   }
 
   async close(): Promise<void> {
+    this.emitter.emit('close');
     for (const key of [...this.holds.keys()]) {
       this.releaseHold(key, 'cancelled');
     }
@@ -379,20 +386,22 @@ export class ScriptedAcpServer {
         sendJson(res, 200, { reason: gate.reason });
         return;
       }
+      let closed = false;
       const reason = await new Promise<string>((resolveWait) => {
         const onClose = () => {
+          closed = true;
           const idx = gate.waiters.indexOf(onRelease);
           if (idx >= 0) gate.waiters.splice(idx, 1);
           resolveWait('cancelled');
         };
         const onRelease = (r: string) => {
-          req.off('close', onClose);
+          res.off('close', onClose);
           resolveWait(r);
         };
         gate.waiters.push(onRelease);
-        req.once('close', onClose);
+        res.once('close', onClose);
       });
-      if (!res.writableEnded) {
+      if (!closed && !res.writableEnded && !res.destroyed) {
         sendJson(res, 200, { reason });
       }
       return;

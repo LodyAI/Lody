@@ -2,10 +2,12 @@ import { pathToFileURL } from 'node:url';
 import type { DesktopApp } from './desktop-app.js';
 import type { ElectronHarness } from '../support/electron-harness.js';
 
+export type DesktopTargetCleanup = (outcome: { failed: boolean }) => Promise<void> | void;
+
 export type DesktopTargetContext = {
   harness: ElectronHarness;
   desktop: DesktopApp;
-  registerCleanup: (cleanup: () => Promise<void> | void) => void;
+  registerCleanup: (cleanup: DesktopTargetCleanup) => void;
 };
 
 export type DesktopTargetHandler = {

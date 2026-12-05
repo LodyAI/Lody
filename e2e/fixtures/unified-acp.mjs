@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js';
@@ -110,9 +111,12 @@ function finishPendingHold(sessionId, reason) {
   pending.resolve(reason);
 }
 
-async function awaitHoldOrCancel(sessionId, holdToken, signal) {
+function startHoldOrCancel(sessionId, holdToken, signal) {
+  if (signal?.aborted) {
+    return Promise.resolve({ reason: 'cancelled' });
+  }
   const controller = new AbortController();
-  return await new Promise((resolve) => {
+  return new Promise((resolve) => {
     let settled = false;
     const finish = (outcome) => {
       if (settled) return;
@@ -132,9 +136,7 @@ async function awaitHoldOrCancel(sessionId, holdToken, signal) {
       })
         .then((res) => (res.ok ? res.json() : { reason: 'released' }))
         .then((data) => finish({ reason: data.reason ?? 'released', data }))
-        .catch(() => {
-          // Aborted due to cancel/close or control server teardown.
-        });
+        .catch(() => finish({ reason: 'cancelled' }));
     }
   });
 }
@@ -208,19 +210,26 @@ const agent = acp
     });
     if (config.capabilities?.connectMcp) {
       const clients = [];
-      for (const server of params.mcpServers ?? []) {
-        if (!server.command) continue;
-        const client = new McpClient({ name: 'lody-unified-e2e-mcp-client', version: '1' });
-        const env = Object.fromEntries((server.env ?? []).map(({ name, value }) => [name, value]));
-        await client.connect(
-          new StdioClientTransport({
-            command: server.command,
-            args: server.args ?? [],
-            env: { ...process.env, ...env },
-          })
-        );
-        await client.listTools();
-        clients.push(client);
+      try {
+        for (const server of params.mcpServers ?? []) {
+          if (!server.command) continue;
+          const client = new McpClient({ name: 'lody-unified-e2e-mcp-client', version: '1' });
+          const env = Object.fromEntries(
+            (server.env ?? []).map(({ name, value }) => [name, value])
+          );
+          await client.connect(
+            new StdioClientTransport({
+              command: server.command,
+              args: server.args ?? [],
+              env: { ...process.env, ...env },
+            })
+          );
+          await client.listTools();
+          clients.push(client);
+        }
+      } catch (error) {
+        await Promise.allSettled(clients.map((client) => client.close()));
+        throw error;
       }
       mcpClientsBySession.set(sessionId, clients);
     }
@@ -283,7 +292,7 @@ const agent = acp
         (_, index) => `export const syntheticLine${index + 1} = ${index + session.revision};`
       );
       writeFileSync(
-        `${session.cwd}/${action.fileName ?? 'synthetic-large-diff.ts'}`,
+        join(session.cwd, action.fileName ?? 'synthetic-large-diff.ts'),
         `${lines.join('\n')}\n`,
         'utf8'
       );
@@ -308,23 +317,29 @@ const agent = acp
         sessionId,
         update: { sessionUpdate: 'tool_call', ...toolCall },
       });
+      const permissionOptions = action.options ?? [
+        { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+      ];
       const response = await client.request(acp.methods.client.session.requestPermission, {
         sessionId,
         toolCall,
-        options: action.options ?? [
-          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
-          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
-        ],
+        options: permissionOptions,
       });
       const outcome =
         response.outcome.outcome === 'selected' ? response.outcome.optionId : 'cancelled';
+      const selectedOption = permissionOptions.find((item) => item.optionId === outcome);
+      const allowed =
+        selectedOption?.kind === 'allow_once' ||
+        selectedOption?.kind === 'allow_always' ||
+        outcome.startsWith('allow');
       await record('permission-outcome', { sessionId, outcome });
       await client.notify(acp.methods.client.session.update, {
         sessionId,
         update: {
           sessionUpdate: 'tool_call_update',
           toolCallId,
-          status: outcome === 'allow-once' ? 'completed' : 'failed',
+          status: allowed ? 'completed' : 'failed',
         },
       });
       await emitText(
@@ -341,8 +356,9 @@ const agent = acp
       await publishGoal(client, sessionId, session.goal);
       if (action.text) await emitText(client, sessionId, action.text);
       if (action.holdToken) {
+        const holdPromise = startHoldOrCancel(sessionId, action.holdToken, signal);
         await record('hold-started', { sessionId, mode });
-        const result = await awaitHoldOrCancel(sessionId, action.holdToken, signal);
+        const result = await holdPromise;
         const stopReason = result.reason === 'cancelled' ? 'cancelled' : 'end_turn';
         await record('prompt-end', { sessionId, purpose, mode, stopReason });
         return { stopReason };
@@ -353,8 +369,9 @@ const agent = acp
 
     if (action.type === 'stream-and-hold') {
       if (action.prefix) await emitText(client, sessionId, action.prefix);
+      const holdPromise = startHoldOrCancel(sessionId, action.holdToken, signal);
       await record('hold-started', { sessionId, mode });
-      const result = await awaitHoldOrCancel(sessionId, action.holdToken, signal);
+      const result = await holdPromise;
       if (result.reason !== 'cancelled' && action.afterReleaseText) {
         await emitText(client, sessionId, action.afterReleaseText);
       }

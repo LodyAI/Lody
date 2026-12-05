@@ -7,7 +7,7 @@ const RETAINED_PROMPT = '[LODY-QUEUE-001:RETAINED] This queued message must run 
 test(
   'remove one queued follow-up and dispatch only the retained message',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@LODY-QUEUE-001'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-QUEUE-001'],
   },
   async ({ desktop, startAcp }) => {
     const acp = await startAcp({

@@ -67,7 +67,7 @@ test(
 test(
   'delete a worktree Session with ACP and Terminal resources',
   {
-    tag: ['@lody', '@essence', '@P0', '@runtime-simulator', '@LODY-WORK-001'],
+    tag: ['@lody', '@essence', '@P0', '@runtime-simulator', '@isolated', '@LODY-WORK-001'],
   },
   async ({ desktop, startAcp }) => {
     const repo = createSyntheticGitRepo({ prefix: 'lody-e2e-work-' });
@@ -106,7 +106,7 @@ test(
 test(
   'open, hide, and switch a synthetic large diff',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@LODY-REVIEW-001'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-REVIEW-001'],
   },
   async ({ desktop, startAcp }) => {
     const reviewRepo = createSyntheticReviewRepository();

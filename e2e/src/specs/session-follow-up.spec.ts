@@ -12,12 +12,18 @@ test(
     await desktop.seedAgent({ name: 'Scripted Follow-up Agent', server: acp });
 
     await desktop.sendPrompt('Start the deterministic conversation [MARK:first]');
+    await expect(desktop.page).toHaveURL(/#\/local\/sessions\/[^/?#]+(?:\?.*)?$/u, {
+      timeout: 30_000,
+    });
     const firstEnd = await acp.waitForEvent(
       (e) => e.event === 'prompt-end' && e.marker === 'first',
       30_000,
       'first turn prompt-end'
     );
     expect(firstEnd.stopReason).toBe('end_turn');
+    await expect(
+      desktop.page.getByText('Synthetic response complete.', { exact: true }).first()
+    ).toBeVisible({ timeout: 30_000 });
     await desktop.expectSessionIdle();
 
     const sessionId = firstEnd.sessionId!;

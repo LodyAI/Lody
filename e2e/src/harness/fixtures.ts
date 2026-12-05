@@ -4,7 +4,7 @@ import { test as base, expect, type TestInfo } from '@playwright/test';
 import { ElectronHarness, type ElectronLaunchOptions } from '../support/electron-harness.js';
 import type { ScenarioArtifacts } from '../support/world-utils.js';
 import { DesktopApp } from './desktop-app.js';
-import { resolvePlaywrightDesktopTarget } from './desktop-target.js';
+import { resolvePlaywrightDesktopTarget, type DesktopTargetCleanup } from './desktop-target.js';
 import { ScriptedAcpServer, type ScriptedAcpServerOptions } from './scripted-acp-server.js';
 
 const STABLE_ID_TAG = /^@LODY-[A-Z0-9-]+-\d{3}$/u;
@@ -31,6 +31,7 @@ function createArtifacts(stableId: string): ScenarioArtifacts {
 type WorkerWarmPool = {
   harness: ElectronHarness | null;
   desktop: DesktopApp | null;
+  cleanups: DesktopTargetCleanup[];
 };
 
 type DesktopLaunchOverride = {
@@ -46,6 +47,7 @@ type DesktopLaunchOverride = {
 
 type E2eFixtures = {
   desktopOptions: DesktopLaunchOverride;
+  acpPool: { servers: ScriptedAcpServer[]; eventsWritten: boolean };
   desktop: DesktopApp;
   harness: ElectronHarness;
   artifacts: ScenarioArtifacts;
@@ -56,13 +58,30 @@ type E2eWorkerFixtures = {
   warmPool: WorkerWarmPool;
 };
 
+function writeAcpEventLogs(servers: ScriptedAcpServer[], scenarioDir: string): void {
+  mkdirSync(scenarioDir, { recursive: true });
+  for (let i = 0; i < servers.length; i += 1) {
+    try {
+      servers[i]!.writeEventLog(
+        join(scenarioDir, i === 0 ? 'acp-events.ndjson' : `acp-events-${i + 1}.ndjson`)
+      );
+    } catch {
+      // Best-effort failure artifact.
+    }
+  }
+}
+
 export const test = base.extend<E2eFixtures, E2eWorkerFixtures>({
   desktopOptions: [{}, { option: true }],
 
   warmPool: [
     async ({}, use) => {
-      const pool: WorkerWarmPool = { harness: null, desktop: null };
+      const pool: WorkerWarmPool = { harness: null, desktop: null, cleanups: [] };
       await use(pool);
+      const pendingCleanups = pool.cleanups.splice(0);
+      for (const cleanup of pendingCleanups.reverse()) {
+        await Promise.resolve(cleanup({ failed: false })).catch(() => undefined);
+      }
       if (pool.harness) {
         await pool.harness.close().catch(() => undefined);
         pool.harness = null;
@@ -78,33 +97,30 @@ export const test = base.extend<E2eFixtures, E2eWorkerFixtures>({
     await use(artifacts);
   },
 
-  startAcp: async ({ artifacts }, use, testInfo) => {
-    const servers: ScriptedAcpServer[] = [];
-    await use(async (options?: ScriptedAcpServerOptions) => {
-      const server = await ScriptedAcpServer.start(options);
-      servers.push(server);
-      return server;
-    });
+  // Set up before `harness` so Playwright tears it down AFTER `harness` closes Electron,
+  // ensuring live ACP child processes never hit a prematurely closed control server.
+  acpPool: async ({ artifacts }, use, testInfo) => {
+    const pool = { servers: [] as ScriptedAcpServer[], eventsWritten: false };
+    await use(pool);
     const failed = testInfo.status !== testInfo.expectedStatus;
-    for (let i = 0; i < servers.length; i += 1) {
-      const server = servers[i]!;
-      if (failed) {
-        try {
-          server.writeEventLog(
-            join(
-              artifacts.scenarioDir,
-              i === 0 ? 'acp-events.ndjson' : `acp-events-${i + 1}.ndjson`
-            )
-          );
-        } catch {
-          // Best-effort failure artifact.
-        }
-      }
+    if (failed && !pool.eventsWritten && pool.servers.length > 0) {
+      writeAcpEventLogs(pool.servers, artifacts.scenarioDir);
+      pool.eventsWritten = true;
+    }
+    for (const server of pool.servers) {
       await server.close().catch(() => undefined);
     }
   },
 
-  harness: async ({ artifacts, desktopOptions, warmPool }, use, testInfo) => {
+  startAcp: async ({ acpPool }, use) => {
+    await use(async (options?: ScriptedAcpServerOptions) => {
+      const server = await ScriptedAcpServer.start(options);
+      acpPool.servers.push(server);
+      return server;
+    });
+  },
+
+  harness: async ({ artifacts, desktopOptions, warmPool, acpPool }, use, testInfo) => {
     const target = await resolvePlaywrightDesktopTarget();
     const warmRequested = process.env.LODY_E2E_WARM === '1';
     const isIsolatedTag =
@@ -115,112 +131,167 @@ export const test = base.extend<E2eFixtures, E2eWorkerFixtures>({
       Boolean(process.env.LODY_ACCEPTANCE_ROUND_ID) ||
       Boolean(desktopOptions.launchOptions?.safeMode);
     const useWarm = warmRequested && !isIsolatedTag && target.forceOnboarding !== true;
+    const trace =
+      testInfo.retry > 0 && !desktopOptions.launchOptions?.trace
+        ? 'full'
+        : desktopOptions.launchOptions?.trace;
 
-    const cleanups: Array<() => Promise<void> | void> = [];
-    let harness: ElectronHarness;
-    let desktop: DesktopApp;
+    const perTestCleanups: DesktopTargetCleanup[] = [];
+    let harness: ElectronHarness | null = null;
+    let desktop: DesktopApp | null = null;
+    let setupError: unknown;
+    let healthError: unknown;
 
-    if (useWarm && warmPool.harness?.app && warmPool.harness.page && warmPool.desktop) {
-      harness = warmPool.harness;
-      desktop = warmPool.desktop;
-      harness.clearFatalErrors();
-      await desktop.resetForWarmReuse();
-    } else {
-      harness = new ElectronHarness(artifacts);
-      desktop = new DesktopApp(harness);
-      const trace =
-        testInfo.retry > 0 && !desktopOptions.launchOptions?.trace
-          ? 'full'
-          : desktopOptions.launchOptions?.trace;
-      await harness.launch({
-        forceOnboarding: desktopOptions.forceOnboarding ?? target.forceOnboarding ?? false,
-        trace,
-        ...desktopOptions.launchOptions,
-      });
-      if (!desktopOptions.skipWorkspaceEntry) {
-        await target.enterWorkspace({
-          harness,
-          desktop,
-          registerCleanup: (fn) => cleanups.push(fn),
+    try {
+      if (useWarm && warmPool.harness?.app && warmPool.harness.page && warmPool.desktop) {
+        harness = warmPool.harness;
+        desktop = warmPool.desktop;
+        await harness.resetForWarmReuse(trace);
+        await desktop.resetForWarmReuse();
+      } else {
+        harness = new ElectronHarness(artifacts);
+        desktop = new DesktopApp(harness);
+        await harness.launch({
+          forceOnboarding: desktopOptions.forceOnboarding ?? target.forceOnboarding ?? false,
+          trace,
+          ...desktopOptions.launchOptions,
         });
+        if (!desktopOptions.skipWorkspaceEntry) {
+          await target.enterWorkspace({
+            harness,
+            desktop,
+            registerCleanup: (fn) => {
+              if (useWarm) warmPool.cleanups.push(fn);
+              else perTestCleanups.push(fn);
+            },
+          });
+        }
+        if (useWarm) {
+          warmPool.harness = harness;
+          warmPool.desktop = desktop;
+        }
       }
-      if (useWarm) {
-        warmPool.harness = harness;
-        warmPool.desktop = desktop;
+    } catch (error) {
+      setupError = error;
+    }
+
+    try {
+      if (setupError) throw setupError;
+      await use(harness!);
+      if (
+        testInfo.status === testInfo.expectedStatus &&
+        harness?.app &&
+        harness.page &&
+        !harness.page.isClosed()
+      ) {
+        harness.assertHealthy();
+        const boundary = await harness.checkErrorBoundary();
+        if (boundary) {
+          throw new Error(`ErrorBoundary rendered during test: ${boundary}`);
+        }
+      }
+    } catch (error) {
+      healthError = error;
+      throw error;
+    } finally {
+      const failed =
+        Boolean(setupError) || Boolean(healthError) || testInfo.status !== testInfo.expectedStatus;
+      const isAcceptance = Boolean(process.env.LODY_ACCEPTANCE_ROUND_ID);
+
+      if (harness) {
+        if (failed) {
+          mkdirSync(artifacts.scenarioDir, { recursive: true });
+          if (harness.app && harness.page && !harness.page.isClosed()) {
+            const screenshotPath = join(artifacts.scenarioDir, 'failure.png');
+            await harness.page
+              .screenshot({ path: screenshotPath, fullPage: true })
+              .then(() =>
+                testInfo.attach('failure-screenshot', {
+                  path: screenshotPath,
+                  contentType: 'image/png',
+                })
+              )
+              .catch(() => undefined);
+            await harness.captureSnapshot().catch(() => undefined);
+            const backlog = await harness.captureCliBacklog().catch(() => []);
+            writeFileSync(
+              join(artifacts.scenarioDir, 'cli-backlog.json'),
+              `${JSON.stringify(backlog, null, 2)}\n`,
+              'utf8'
+            );
+            await harness
+              .stopTrace(join(artifacts.scenarioDir, 'trace.zip'))
+              .catch(() => undefined);
+          }
+          harness.writeDiagnostics(artifacts.scenarioDir);
+          if (acpPool.servers.length > 0 && !acpPool.eventsWritten) {
+            writeAcpEventLogs(acpPool.servers, artifacts.scenarioDir);
+            acpPool.eventsWritten = true;
+          }
+        } else if (isAcceptance && harness.app && harness.page && !harness.page.isClosed()) {
+          mkdirSync(artifacts.scenarioDir, { recursive: true });
+          await harness.capturePostGcSnapshot().catch(() => undefined);
+          await harness.page
+            .screenshot({ path: join(artifacts.scenarioDir, 'checkpoint.png'), fullPage: true })
+            .catch(() => undefined);
+          const backlog = await harness.captureCliBacklog().catch(() => []);
+          writeFileSync(
+            join(artifacts.scenarioDir, 'cli-backlog.json'),
+            `${JSON.stringify(backlog, null, 2)}\n`,
+            'utf8'
+          );
+          await harness.stopTrace(join(artifacts.scenarioDir, 'trace.zip')).catch(() => undefined);
+          harness.writeDiagnostics(artifacts.scenarioDir);
+        }
+      }
+
+      const keepWarmAlive =
+        useWarm && !failed && Boolean(harness?.app && harness.page && !harness.page.isClosed());
+
+      let teardownError: unknown;
+      const cleanupsToRun = keepWarmAlive
+        ? perTestCleanups.splice(0)
+        : [
+            ...perTestCleanups.splice(0),
+            ...(warmPool.harness === harness ? warmPool.cleanups.splice(0) : []),
+          ];
+
+      try {
+        for (const cleanup of cleanupsToRun.reverse()) {
+          try {
+            await cleanup({ failed });
+          } catch (error) {
+            teardownError ??= error;
+          }
+        }
+      } finally {
+        if (keepWarmAlive) {
+          await harness?.stopTrace().catch(() => undefined);
+        } else {
+          if (warmPool.harness === harness) {
+            warmPool.harness = null;
+            warmPool.desktop = null;
+          }
+          if (harness) {
+            try {
+              await harness.close();
+            } catch (error) {
+              teardownError ??= error;
+            }
+          }
+        }
+      }
+
+      if (!failed && teardownError) {
+        throw teardownError;
       }
     }
-
-    await use(harness);
-
-    const failed = testInfo.status !== testInfo.expectedStatus;
-    const isAcceptance = Boolean(process.env.LODY_ACCEPTANCE_ROUND_ID);
-
-    if (failed) {
-      mkdirSync(artifacts.scenarioDir, { recursive: true });
-      if (harness.app && harness.page && !harness.page.isClosed()) {
-        const screenshotPath = join(artifacts.scenarioDir, 'failure.png');
-        await harness.page
-          .screenshot({ path: screenshotPath, fullPage: true })
-          .then(() =>
-            testInfo.attach('failure-screenshot', {
-              path: screenshotPath,
-              contentType: 'image/png',
-            })
-          )
-          .catch(() => undefined);
-        await harness.captureSnapshot().catch(() => undefined);
-        const backlog = await harness.captureCliBacklog().catch(() => []);
-        writeFileSync(
-          join(artifacts.scenarioDir, 'cli-backlog.json'),
-          `${JSON.stringify(backlog, null, 2)}\n`,
-          'utf8'
-        );
-        await harness.stopTrace(join(artifacts.scenarioDir, 'trace.zip')).catch(() => undefined);
-      }
-      harness.writeDiagnostics(artifacts.scenarioDir);
-    } else if (isAcceptance && harness.app && harness.page && !harness.page.isClosed()) {
-      mkdirSync(artifacts.scenarioDir, { recursive: true });
-      await harness.capturePostGcSnapshot().catch(() => undefined);
-      await harness.page
-        .screenshot({ path: join(artifacts.scenarioDir, 'checkpoint.png'), fullPage: true })
-        .catch(() => undefined);
-      const backlog = await harness.captureCliBacklog().catch(() => []);
-      writeFileSync(
-        join(artifacts.scenarioDir, 'cli-backlog.json'),
-        `${JSON.stringify(backlog, null, 2)}\n`,
-        'utf8'
-      );
-      await harness.stopTrace(join(artifacts.scenarioDir, 'trace.zip')).catch(() => undefined);
-      harness.writeDiagnostics(artifacts.scenarioDir);
-    }
-
-    for (const cleanup of cleanups.reverse()) {
-      await cleanup();
-    }
-
-    if (useWarm && !failed && harness.app && harness.page && !harness.page.isClosed()) {
-      // Keep warm worker alive for next test.
-      return;
-    }
-
-    if (warmPool.harness === harness) {
-      warmPool.harness = null;
-      warmPool.desktop = null;
-    }
-    await harness.close().catch(() => undefined);
   },
 
   desktop: async ({ harness, warmPool }, use) => {
     const desktop =
       warmPool.harness === harness && warmPool.desktop ? warmPool.desktop : new DesktopApp(harness);
     await use(desktop);
-    if (desktop.harness.app && desktop.harness.page && !desktop.harness.page.isClosed()) {
-      desktop.harness.assertHealthy();
-      const boundary = await desktop.harness.checkErrorBoundary();
-      if (boundary) {
-        throw new Error(`ErrorBoundary rendered during test: ${boundary}`);
-      }
-    }
   },
 });
 

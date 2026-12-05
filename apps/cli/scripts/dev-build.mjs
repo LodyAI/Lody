@@ -29,7 +29,7 @@
  */
 import { readdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build, context } from 'esbuild';
 import { copyDeepSeekPresets } from './copy-deepseek-presets.js';
 
@@ -155,7 +155,14 @@ async function resolveBareSpecifier(pluginBuild, args, deferredSpecifiers) {
   // transitive dependencies — a bare `@loro-dev/streams-client` resolves at build time
   // and then fails at runtime. Node imports absolute paths fine, and dist-dev is
   // per-machine dev output, so this costs nothing.
-  return { path: resolved.path, external: true };
+  if (resolved.external || !path.isAbsolute(resolved.path)) {
+    return { path: resolved.path, external: true };
+  }
+  const externalPath =
+    args.kind === 'import-statement' || args.kind === 'dynamic-import'
+      ? pathToFileURL(resolved.path).href
+      : resolved.path;
+  return { path: externalPath, external: true };
 }
 
 /** @returns {import('esbuild').BuildOptions} */
@@ -198,7 +205,9 @@ export function createDevBuildOptions(deferredSpecifiers = new Set()) {
       'process.env.LODY_PLATFORM': JSON.stringify(platform),
       'process.env.LODY_ENV': JSON.stringify(runtimeEnv),
       __LODY_LORO_STREAMS_WS_DEFAULT__: JSON.stringify(
-        cloud && process.env.LODY_LORO_STREAMS_WS_ENABLED === '1'
+        cloud &&
+          (process.env.LODY_LORO_STREAMS_WS_ENABLED === '1' ||
+            process.env.LODY_LORO_STREAMS_WS_ENABLED === 'true')
       ),
       __LODY_DESKTOP_BUILD_JSON__: JSON.stringify(null),
       'process.env.WS_NO_BUFFER_UTIL': JSON.stringify('true'),

@@ -21,7 +21,7 @@ test(
 test(
   'new-tab and shifted-punctuation shortcuts drive the conversation strip while sidebar digits do not select drafts',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@LODY-SHORTCUT-002'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-SHORTCUT-002'],
   },
   async ({ desktop, startAcp }) => {
     const acp = await startAcp();

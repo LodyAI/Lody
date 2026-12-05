@@ -5,7 +5,7 @@ import { ProjectReopenPage } from '../support/pages/project-reopen-page.js';
 test(
   'switch between local projects without duplicating a reopened folder',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-none', '@LODY-PROJECT-002'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-none', '@isolated', '@LODY-PROJECT-002'],
   },
   async ({ desktop }) => {
     const fixture = await ProjectReopenFixture.create();

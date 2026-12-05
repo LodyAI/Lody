@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { appendFileSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const FEATURE_NAME = /^[a-z0-9][a-z0-9-]*$/u;
@@ -51,7 +51,7 @@ export function readFeatures(specDir) {
     }));
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const env = process.env;
   const specDir = fileURLToPath(new URL('../src/specs', import.meta.url));
   const plan = planJourneys({

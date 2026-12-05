@@ -54,6 +54,12 @@ export type LodyE2eBridge = {
   resetForWarmReuse: (options?: { deleteAgentIds?: string[] }) => Promise<void>;
 };
 
+declare global {
+  interface Window {
+    __LODY_E2E_BRIDGE__?: LodyE2eBridge;
+  }
+}
+
 /**
  * Unpackaged `LODY_E2E=1` renderer test seam. Exercises the real production
  * Jotai + CLI writer + Loro Flock paths so scenarios can seed providers/projects
@@ -64,7 +70,11 @@ export function E2eBridgeMount() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    if (typeof window === 'undefined' || window.__LODY_E2E__ !== true) {
+    if (
+      typeof window === 'undefined' ||
+      window.__LODY_ELECTRON__ !== true ||
+      window.__LODY_E2E__ !== true
+    ) {
       return undefined;
     }
 
@@ -187,11 +197,4 @@ export function E2eBridgeMount() {
   }, [navigate, store]);
 
   return null;
-}
-
-declare global {
-  interface Window {
-    __LODY_E2E__?: boolean;
-    __LODY_E2E_BRIDGE__?: LodyE2eBridge;
-  }
 }

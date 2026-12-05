@@ -15,7 +15,7 @@
     "journey:validate": "node scripts/validate-journey-candidate.mjs",
     "scout:ablation": "tsx src/scout/scout-runner.ts --ablation --journey session",
     "smoke": "playwright test --grep @P0",
-    "warm": "LODY_E2E_WARM=1 playwright test"
+    "warm": "node scripts/run-warm.mjs"
   },
   "devDependencies": {
     "@agentclientprotocol/sdk": "catalog:",

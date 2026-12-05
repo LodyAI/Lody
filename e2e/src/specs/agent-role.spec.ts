@@ -27,7 +27,7 @@ type ActiveInvocationEvidence = {
 test(
   'create an Agent Role and freeze its execution target into a Session',
   {
-    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@LODY-ROLE-001'],
+    tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-ROLE-001'],
   },
   async ({ desktop, startAcp }) => {
     const acp = await startAcp({

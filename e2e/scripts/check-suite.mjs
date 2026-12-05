@@ -47,11 +47,17 @@ function lineNumberAt(source, offset) {
 function parseSpecScenarios(source, uri) {
   const scenarios = [];
   const pattern =
-    /\btest(?:\.(?:only|skip|fixme|fail|slow))?\s*\(\s*(['"`])((?:\\.|(?!\1)[\s\S])*?)\1\s*,\s*\{([\s\S]*?)\}\s*,/gu;
+    /\btest(?:\.(only|skip|fixme|fail|slow))?\s*\(\s*(['"`])((?:\\.|(?!\2)[\s\S])*?)\2\s*,\s*\{([\s\S]*?)\}\s*,/gu;
   for (const match of source.matchAll(pattern)) {
+    const modifier = match[1];
     const line = lineNumberAt(source, match.index ?? 0);
-    const name = match[2];
-    const optionsBlock = match[3] ?? '';
+    const name = match[3];
+    if (modifier && modifier !== 'slow') {
+      errors.push(
+        `${uri}:${line}: forbidden test.${modifier}() modifier on active journey "${name}"`
+      );
+    }
+    const optionsBlock = match[4] ?? '';
     const tagMatch = /\btag\s*:\s*(?:\[([^\]]*)\]|(['"`])([^'"`]+)\2)/u.exec(optionsBlock);
     const tags = [];
     if (tagMatch?.[1] !== undefined) {

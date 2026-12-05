@@ -102,7 +102,7 @@ git status --short
 
 The stable-id placeholder in the targeted command is replaced with the single
 candidate id. No pipes, redirects, command substitution, background processes,
-extra Cucumber flags, or shell operators may be appended. A failed validation
+extra Playwright flags, or shell operators may be appended. A failed validation
 removes the detached worktree and leaves the maintainer checkout unchanged. A
 passed validation freezes the exact checksummed patch and applies it only when
 the maintainer checkout is still clean and at the task's base commit.
