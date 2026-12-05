@@ -24,7 +24,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -84,7 +85,6 @@ impl ManagedRunRegistry {
     pub fn is_live(&self, wait_id: &str) -> bool {
         self.active
             .lock()
-            .expect("managed runs lock")
             .contains_key(wait_id)
     }
 
@@ -92,7 +92,6 @@ impl ManagedRunRegistry {
         if let Some(cancel_tx) = self
             .active
             .lock()
-            .expect("managed runs lock")
             .remove(wait_id)
         {
             cancel_tx.send(true).log_trace_if_err("automation.stop_send");
@@ -103,7 +102,6 @@ impl ManagedRunRegistry {
         let handles: Vec<watch::Sender<bool>> = self
             .active
             .lock()
-            .expect("managed runs lock")
             .drain()
             .map(|(_, tx)| tx)
             .collect();
@@ -122,7 +120,7 @@ impl ManagedRunRegistry {
     ) {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         {
-            let mut guard = self.active.lock().expect("managed runs lock");
+            let mut guard = self.active.lock();
             if guard.contains_key(&spec.wait_id) {
                 return;
             }
@@ -149,7 +147,6 @@ impl ManagedRunRegistry {
                 registry
                     .active
                     .lock()
-                    .expect("managed runs lock")
                     .remove(&wait_id);
                 return;
             }
@@ -174,7 +171,6 @@ impl ManagedRunRegistry {
                     registry
                         .active
                         .lock()
-                        .expect("managed runs lock")
                         .remove(&wait_id);
                     deps.automation_store
                         .record_run_exit(
@@ -277,10 +273,9 @@ impl ManagedRunRegistry {
                     registry
                         .active
                         .lock()
-                        .expect("managed runs lock")
                         .remove(&wait_id);
                     let ended_at = deps.clock.now_epoch_ms().as_i64();
-                    let (tail_bytes, _, truncated) = shared_buf.lock().expect("run buf").clone();
+                    let (tail_bytes, _, truncated) = shared_buf.lock().clone();
                     let tail = String::from_utf8_lossy(&tail_bytes)
                         .trim_start_matches('\u{fffd}')
                         .to_string();
@@ -318,7 +313,6 @@ impl ManagedRunRegistry {
                     registry
                         .active
                         .lock()
-                        .expect("managed runs lock")
                         .remove(&wait_id);
                 }
             }
@@ -338,7 +332,7 @@ fn extract_unix_signal(_status: &std::process::ExitStatus) -> Option<String> {
 }
 
 fn append_run_output(state: &Arc<Mutex<(Vec<u8>, usize, bool)>>, log_path: &Path, chunk: &[u8]) {
-    let mut guard = state.lock().expect("run buf lock");
+    let mut guard = state.lock();
     guard.0.extend_from_slice(chunk);
     if guard.0.len() > MANAGED_RUN_TAIL_BYTES {
         let drop_len = guard.0.len() - MANAGED_RUN_TAIL_BYTES;
@@ -417,7 +411,6 @@ impl Drop for ActiveCheckGuard {
     fn drop(&mut self) {
         self.set
             .lock()
-            .expect("active checks lock")
             .remove(&self.wait_id);
     }
 }
@@ -1053,7 +1046,7 @@ pub async fn tick_workspace_automations(
 
     for candidate in due {
         {
-            let mut guard = active_checks.lock().expect("active checks lock");
+            let mut guard = active_checks.lock();
             if !guard.insert(candidate.id.clone()) {
                 continue;
             }

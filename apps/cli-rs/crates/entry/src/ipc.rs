@@ -241,17 +241,18 @@ pub(crate) fn session_control_ok(headers: &HeaderMap, responses: &[Value]) -> ax
 }
 
 pub(crate) fn session_control_err(headers: &HeaderMap, msg: &str) -> axum::response::Response {
+    session_control_port_err(headers, &PortError::new(PortErrorKind::InvalidInput, msg))
+}
+
+pub(crate) fn session_control_port_err(
+    headers: &HeaderMap,
+    err: &PortError,
+) -> axum::response::Response {
     if wants_ndjson(headers) {
-        ndjson_error(msg).into_response()
+        crate::error_map::log_if_server_error(err);
+        ndjson_error(&err.message).into_response()
     } else {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": msg,
-            })),
-        )
-            .into_response()
+        crate::error_map::http_json_error(err)
     }
 }
 
@@ -430,7 +431,7 @@ async fn handle_session_control(
                         json!({ "type": "session/create_response", "sessionId": session_id_str, "success": true }),
                     ],
                 ),
-                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Ok(Err(e)) => session_control_port_err(&headers, &e),
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
@@ -464,7 +465,7 @@ async fn handle_session_control(
                         json!({ "type": "session/chat_response", "sessionId": session_id_str, "userTurnId": turn_id_str, "success": true }),
                     ],
                 ),
-                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Ok(Err(e)) => session_control_port_err(&headers, &e),
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
@@ -488,7 +489,7 @@ async fn handle_session_control(
                         "success": true
                     })],
                 ),
-                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Ok(Err(e)) => session_control_port_err(&headers, &e),
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
@@ -533,7 +534,7 @@ async fn handle_session_control(
                         "success": true
                     })],
                 ),
-                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Ok(Err(e)) => session_control_port_err(&headers, &e),
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
@@ -558,7 +559,7 @@ async fn handle_session_control(
                         "success": true
                     })],
                 ),
-                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Ok(Err(e)) => session_control_port_err(&headers, &e),
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
@@ -574,7 +575,7 @@ async fn handle_session_control(
                     session_control_ok(&headers, &[hist])
                 }
                 Ok(Ok(_)) => session_control_err(&headers, "unexpected query response"),
-                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Ok(Err(e)) => session_control_port_err(&headers, &e),
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
@@ -1201,7 +1202,7 @@ async fn handle_session_control(
                     })],
                 ),
                 Ok(Ok(_)) => session_control_err(&headers, "unexpected query response"),
-                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Ok(Err(e)) => session_control_port_err(&headers, &e),
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }

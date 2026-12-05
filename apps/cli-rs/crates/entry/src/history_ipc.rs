@@ -44,12 +44,11 @@ pub(crate) async fn execute_history_read_value(
         }
         let err = res.unwrap_err();
         if err.kind != lody_app::PortErrorKind::NotFound {
-            return Ok(json!({
-                "type": "session/history-read_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": err.to_string(),
-            }));
+            return Ok(crate::error_map::session_control_err_envelope(
+                "session/history-read_response",
+                &session_id_str,
+                &err,
+            ));
         }
     }
 
@@ -207,13 +206,17 @@ pub(crate) async fn execute_history_write_value(
             resp.insert("historyChange".to_string(), out.history_change);
             Ok(Value::Object(resp))
         }
-        Err(err) => Ok(json!({
-            "type": "session/history-write_response",
-            "sessionId": session_id_str,
-            "operation": operation,
-            "success": false,
-            "error": err.to_string(),
-        })),
+        Err(err) => {
+            crate::error_map::log_if_server_error(&err);
+            Ok(json!({
+                "type": "session/history-write_response",
+                "sessionId": session_id_str,
+                "operation": operation,
+                "success": false,
+                "code": err.code,
+                "error": err.message,
+            }))
+        }
     }
 }
 

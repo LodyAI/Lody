@@ -2,15 +2,16 @@ use crate::loro_streams::{StreamsHttpClient, machine_monitor_stream_url};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    ClockPort, LODY_MACHINE_MONITOR_STATE_TTL_MS, MachineMonitorObserverState,
+    ClockPort, ErrorDisposition, LODY_MACHINE_MONITOR_STATE_TTL_MS, MachineMonitorObserverState,
     MachineMonitorSampler, get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
 };
 use lody_telemetry::{ResultObserveExt as _, monitor_span};
 use loro::LoroValue;
 use loro::awareness::EphemeralStore;
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -155,7 +156,7 @@ impl CloudMachineMonitor {
                 let ws = workspace_id.clone();
                 let tok = token.clone();
                 let gw = gateway.clone();
-                monitor
+                let delay = match monitor
                     .streams
                     .open_sse_once(&sse_url, &token, &monitor.shutdown, move |ev| {
                         let m = Arc::clone(&m);
@@ -172,10 +173,35 @@ impl CloudMachineMonitor {
                         }
                     })
                     .await
-                    .log_debug_if_err("cloud_monitor.sse_stream");
+                {
+                    Ok(()) => SSE_RECONNECT_DELAY,
+                    Err(err) if err.disposition.is_auth_revoked() => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %workspace_id,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "cloud monitor sse auth revoked; stopping loop"
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::debug!(
+                            op = "cloud_monitor.sse_stream",
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "cloud monitor sse ended"
+                        );
+                        match err.disposition {
+                            ErrorDisposition::Retryable {
+                                retry_after_ms: Some(ms),
+                            } => Duration::from_millis(ms.max(100)),
+                            _ => SSE_RECONNECT_DELAY,
+                        }
+                    }
+                };
                 tokio::select! {
                     _ = monitor.shutdown.notified() => return,
-                    _ = tokio::time::sleep(SSE_RECONNECT_DELAY) => {}
+                    _ = tokio::time::sleep(delay) => {}
                 }
             }
         });
@@ -193,7 +219,7 @@ impl CloudMachineMonitor {
         }
         let now_ms = self.clock.now_epoch_ms().as_u64();
         let (should_spawn, force_notify) = {
-            let mut map = self.states.lock().expect("cloud mm lock");
+            let mut map = self.states.lock();
             let state = map
                 .entry(workspace_id.to_string())
                 .or_insert_with(WorkspaceMonitorState::new);
@@ -238,7 +264,7 @@ impl CloudMachineMonitor {
 
     fn has_active_observer(&self, workspace_id: &str) -> bool {
         let now_ms = self.clock.now_epoch_ms().as_u64();
-        let map = self.states.lock().expect("cloud mm lock");
+        let map = self.states.lock();
         let Some(state) = map.get(workspace_id) else {
             return false;
         };
@@ -252,14 +278,14 @@ impl CloudMachineMonitor {
     }
 
     fn mark_stopped(&self, workspace_id: &str) {
-        let mut map = self.states.lock().expect("cloud mm lock");
+        let mut map = self.states.lock();
         if let Some(state) = map.get_mut(workspace_id) {
             state.sampler_running = false;
         }
     }
 
     fn encode_snapshot(&self, workspace_id: &str, key: &str, val: &Value) -> Option<Vec<u8>> {
-        let mut map = self.states.lock().expect("cloud mm lock");
+        let mut map = self.states.lock();
         let state = map
             .entry(workspace_id.to_string())
             .or_insert_with(WorkspaceMonitorState::new);

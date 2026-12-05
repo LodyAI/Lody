@@ -63,7 +63,8 @@ use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use parking_lot::RwLock;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 pub use workspace::{DetachDisposition, DrainedSupervisor, FleetWorkspaceTable, WorkspaceMount};
@@ -232,7 +233,7 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> Option<SessionHandle> {
-        let guard = self.workspaces.read().expect("workspaces lock");
+        let guard = self.workspaces.read();
         if workspace_id.0.is_empty() || workspace_id.0 == "*" {
             return guard.find_session_by_id(session_id).map(|(_, h)| h);
         }
@@ -378,7 +379,6 @@ impl DaemonRuntime {
         let view = self
             .workspaces
             .write()
-            .expect("workspaces lock")
             .attach_or_update(workspace_id, mode)?;
         self.ensure_workspace_supervisor(workspace_id);
         Ok(view)
@@ -390,7 +390,7 @@ impl DaemonRuntime {
         {
             return;
         }
-        let mut guard = self.workspaces.write().expect("workspaces lock");
+        let mut guard = self.workspaces.write();
         let Some(mount) = guard.get_mount_mut(workspace_id) else {
             return;
         };
@@ -500,14 +500,13 @@ impl DaemonRuntime {
 
     fn wake_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
         if let Ok(mode) = self.resolve_workspace_mode(workspace_id) {
-            let mut guard = self.workspaces.write().expect("workspaces lock");
+            let mut guard = self.workspaces.write();
             drop(guard.get_or_insert_mount(workspace_id, mode));
         }
         self.ensure_workspace_supervisor(workspace_id);
         let wake_opt = self
             .workspaces
             .read()
-            .expect("workspaces lock")
             .get_mount(workspace_id)
             .map(|m| Arc::clone(&m.supervisor_wake));
         if let Some(wake) = wake_opt {
@@ -521,16 +520,15 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
     ) -> Option<(
         Arc<ManagedRunRegistry>,
-        Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
         Arc<Notify>,
     )> {
         if let Ok(mode) = self.resolve_workspace_mode(workspace_id) {
-            let mut guard = self.workspaces.write().expect("workspaces lock");
+            let mut guard = self.workspaces.write();
             drop(guard.get_or_insert_mount(workspace_id, mode));
         }
         self.workspaces
             .read()
-            .expect("workspaces lock")
             .get_mount(workspace_id)
             .map(|m| {
                 (
@@ -576,7 +574,6 @@ impl DaemonRuntime {
         let disposition = self
             .workspaces
             .write()
-            .expect("workspaces lock")
             .begin_detach(workspace_id);
 
         match disposition {
@@ -620,7 +617,6 @@ impl DaemonRuntime {
 
                 self.workspaces
                     .write()
-                    .expect("workspaces lock")
                     .finish_detach(workspace_id);
                 notify.notify_waiters();
 
@@ -677,7 +673,7 @@ impl DaemonRuntime {
                     .and_then(|m| m.base_branch)
             });
 
-        let mut guard = self.workspaces.write().expect("workspaces lock");
+        let mut guard = self.workspaces.write();
         let mount = guard.get_or_insert_mount(workspace_id, engine_mode)?;
         if let Some(existing) = mount.sessions.get(session_id) {
             return Ok(existing.clone());
@@ -959,7 +955,6 @@ impl DaemonRuntime {
         let handle_opt = self
             .workspaces
             .read()
-            .expect("workspaces lock")
             .find_session_by_id(session_id)
             .map(|(_, h)| h);
         if let Some(handle) = handle_opt
@@ -1428,7 +1423,6 @@ impl DaemonRuntime {
                 let removed = self
                     .workspaces
                     .write()
-                    .expect("workspaces lock")
                     .remove_session(&workspace_id, &session_id);
                 if let Some(handle) = removed {
                     handle.archive().await?;
@@ -1836,7 +1830,6 @@ impl DaemonRuntime {
                 }
                 self.preview_candidates
                     .write()
-                    .expect("preview candidates lock")
                     .insert(
                         (workspace_id, candidate.session_id.clone()),
                         candidate.clone(),
@@ -2129,7 +2122,6 @@ impl DaemonRuntime {
         let (handles, supervisors) = self
             .workspaces
             .write()
-            .expect("workspaces lock")
             .drain_all();
         for sup in supervisors {
             sup.managed_runs.stop_all();
@@ -2178,7 +2170,6 @@ impl DaemonRuntime {
                 let workspaces = self
                     .workspaces
                     .read()
-                    .expect("workspaces lock")
                     .list_views();
                 Ok(AppResponse::AttachedWorkspacesListed { workspaces })
             }
@@ -2524,7 +2515,6 @@ impl DaemonRuntime {
                 let candidates = self
                     .preview_candidates
                     .read()
-                    .expect("preview candidates lock")
                     .iter()
                     .filter(|((ws, _), _)| ws == &workspace_id)
                     .map(|(_, rec)| rec.clone())
@@ -2637,7 +2627,7 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn set_mcp_http_endpoint(&self, endpoint: McpHttpEndpointConfig) {
-        *self.mcp_endpoint.write().expect("mcp endpoint lock") = Some(endpoint);
+        *self.mcp_endpoint.write() = Some(endpoint);
     }
 
     fn register_terminal_sink(&self, sink_id: u64, sink: Arc<dyn TerminalEventSink>) {

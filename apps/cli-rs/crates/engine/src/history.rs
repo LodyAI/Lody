@@ -8,7 +8,8 @@ use lody_ports::{
 use loro_repo_engine::{ClientRequest, RoomKey, RoomKind, RoostWriteOp, RpcResult, V2Error};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock};
+use parking_lot::RwLock;
+use std::sync::Arc;
 
 #[derive(Clone)]
 struct TrackedRoostTurn {
@@ -111,7 +112,7 @@ impl RoostHistoryStore {
             return Ok(Vec::new());
         };
         let mut records = Vec::with_capacity(items.len());
-        let mut idx = self.turn_index.write().expect("turn_index lock");
+        let mut idx = self.turn_index.write();
         for item in items {
             if let Some((rec, tracked)) = decode_roost_turn(item) {
                 idx.insert(
@@ -144,7 +145,6 @@ impl HistoryPort for RoostHistoryStore {
         if self
             .turn_index
             .read()
-            .expect("turn_index lock")
             .contains_key(&key)
         {
             return Ok(true);
@@ -168,7 +168,6 @@ impl HistoryPort for RoostHistoryStore {
         if let Some(ws) = self
             .session_workspaces
             .read()
-            .expect("session_ws lock")
             .get(session_id)
             .cloned()
         {
@@ -200,7 +199,6 @@ impl HistoryPort for RoostHistoryStore {
     ) -> PortResult<()> {
         self.session_workspaces
             .write()
-            .expect("session_ws lock")
             .insert(session_id.clone(), workspace_id.clone());
         let room = roost_room(session_id);
         self.hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
@@ -213,7 +211,6 @@ impl HistoryPort for RoostHistoryStore {
         let mut tracked = self
             .turn_index
             .read()
-            .expect("turn_index lock")
             .get(&key)
             .cloned();
         if tracked.is_none() {
@@ -221,7 +218,6 @@ impl HistoryPort for RoostHistoryStore {
             tracked = self
                 .turn_index
                 .read()
-                .expect("turn_index lock")
                 .get(&key)
                 .cloned();
         }
@@ -266,7 +262,7 @@ impl HistoryPort for RoostHistoryStore {
                     next_seq = sealed_seq;
                     sealed = true;
                 }
-                self.turn_index.write().expect("turn_index lock").insert(
+                self.turn_index.write().insert(
                     key,
                     TrackedRoostTurn {
                         roost_turn_id_hex: turn_id_hex,
@@ -324,7 +320,6 @@ impl HistoryPort for RoostHistoryStore {
                 }
                 self.turn_index
                     .write()
-                    .expect("turn_index lock")
                     .insert(key, existing);
                 Ok(())
             }
@@ -334,11 +329,9 @@ impl HistoryPort for RoostHistoryStore {
     fn erase_workspace_turns(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         self.turn_index
             .write()
-            .expect("turn_index lock")
             .retain(|(ws, _, _), _| ws != workspace_id);
         self.session_workspaces
             .write()
-            .expect("session_ws lock")
             .retain(|_, ws| ws != workspace_id);
         self.hub.drop_workspace(workspace_id)
     }

@@ -1,9 +1,8 @@
 use crate::convex_client::build_async_http_client;
+use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_ports::{
-    BackendNetworkPolicy, PortError, PortErrorKind, PortResult, encode_uri_component,
-};
+use lody_ports::{BackendNetworkPolicy, PortResult, encode_uri_component};
 use reqwest::StatusCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -215,18 +214,16 @@ impl StreamsHttpClient {
             .body(Vec::<u8>::new())
             .send()
             .await
-            .map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    format!("stream PUT failed: {e}"),
-                )
-            })?;
+            .map_err(|e| classify_transport_error("stream PUT failed", e))?;
         if resp.status().is_success() || resp.status() == StatusCode::CONFLICT {
             return Ok(());
         }
-        Err(PortError::new(
-            PortErrorKind::Unavailable,
-            format!("stream PUT HTTP {}", resp.status()),
+        let retry_after = parse_retry_after_ms(resp.headers());
+        Err(classify_http_status_error(
+            "stream PUT",
+            resp.status(),
+            "",
+            retry_after,
         ))
     }
 
@@ -242,12 +239,7 @@ impl StreamsHttpClient {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    format!("stream bootstrap failed: {e}"),
-                )
-            })?;
+            .map_err(|e| classify_transport_error("stream bootstrap failed", e))?;
         if resp.status() == StatusCode::NOT_FOUND {
             lody_telemetry::ResultObserveExt::log_debug_if_err(
                 self.ensure_stream(stream_url, token).await,
@@ -259,9 +251,12 @@ impl StreamsHttpClient {
             });
         }
         if !resp.status().is_success() {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("stream bootstrap HTTP {}", resp.status()),
+            let retry_after = parse_retry_after_ms(resp.headers());
+            return Err(classify_http_status_error(
+                "stream bootstrap",
+                resp.status(),
+                "",
+                retry_after,
             ));
         }
         let next_offset = resp
@@ -276,12 +271,10 @@ impl StreamsHttpClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let body = resp.bytes().await.map_err(|e| {
-            PortError::new(
-                PortErrorKind::Unavailable,
-                format!("stream bootstrap body: {e}"),
-            )
-        })?;
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| classify_transport_error("stream bootstrap body", e))?;
         let parts = parse_multipart_parts(&content_type, &body);
         let mut items = Vec::new();
         for part in parts {
@@ -308,12 +301,7 @@ impl StreamsHttpClient {
             .body(framed.clone())
             .send()
             .await
-            .map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    format!("stream POST failed: {e}"),
-                )
-            })?;
+            .map_err(|e| classify_transport_error("stream POST failed", e))?;
         if resp.status() == StatusCode::NOT_FOUND {
             self.ensure_stream(stream_url, token).await?;
             let retry = self
@@ -324,26 +312,27 @@ impl StreamsHttpClient {
                 .body(framed)
                 .send()
                 .await
-                .map_err(|e| {
-                    PortError::new(
-                        PortErrorKind::Unavailable,
-                        format!("stream POST retry failed: {e}"),
-                    )
-                })?;
+                .map_err(|e| classify_transport_error("stream POST retry failed", e))?;
             if retry.status().is_success() {
                 return Ok(());
             }
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("stream POST retry HTTP {}", retry.status()),
+            let retry_after = parse_retry_after_ms(retry.headers());
+            return Err(classify_http_status_error(
+                "stream POST retry",
+                retry.status(),
+                "",
+                retry_after,
             ));
         }
         if resp.status().is_success() {
             return Ok(());
         }
-        Err(PortError::new(
-            PortErrorKind::Unavailable,
-            format!("stream POST HTTP {}", resp.status()),
+        let retry_after = parse_retry_after_ms(resp.headers());
+        Err(classify_http_status_error(
+            "stream POST",
+            resp.status(),
+            "",
+            retry_after,
         ))
     }
 
@@ -359,18 +348,16 @@ impl StreamsHttpClient {
             .body(bytes)
             .send()
             .await
-            .map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    format!("ephemeral POST failed: {e}"),
-                )
-            })?;
+            .map_err(|e| classify_transport_error("ephemeral POST failed", e))?;
         if resp.status().is_success() {
             return Ok(());
         }
-        Err(PortError::new(
-            PortErrorKind::Unavailable,
-            format!("ephemeral POST HTTP {}", resp.status()),
+        let retry_after = parse_retry_after_ms(resp.headers());
+        Err(classify_http_status_error(
+            "ephemeral POST",
+            resp.status(),
+            "",
+            retry_after,
         ))
     }
 
@@ -392,14 +379,15 @@ impl StreamsHttpClient {
             .header(reqwest::header::ACCEPT, "text/event-stream");
         let mut resp = tokio::select! {
             _ = shutdown.notified() => return Ok(()),
-            res = req.send() => res.map_err(|e| {
-                PortError::new(PortErrorKind::Unavailable, format!("sse connect failed: {e}"))
-            })?,
+            res = req.send() => res.map_err(|e| classify_transport_error("sse connect failed", e))?,
         };
         if !resp.status().is_success() {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("sse HTTP {}", resp.status()),
+            let retry_after = parse_retry_after_ms(resp.headers());
+            return Err(classify_http_status_error(
+                "sse",
+                resp.status(),
+                "",
+                retry_after,
             ));
         }
 
@@ -414,10 +402,7 @@ impl StreamsHttpClient {
                     Ok(Some(c)) => c,
                     Ok(None) => return Ok(()),
                     Err(e) => {
-                        return Err(PortError::new(
-                            PortErrorKind::Unavailable,
-                            format!("sse chunk read failed: {e}"),
-                        ));
+                        return Err(classify_transport_error("sse chunk read failed", e));
                     }
                 }
             };

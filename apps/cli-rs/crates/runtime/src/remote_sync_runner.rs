@@ -4,7 +4,8 @@ use lody_ports::{
     WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome,
     WorkspaceSecurityMode,
 };
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 pub const DEFAULT_CLOUD_REMOTE_ID: &str = "lody-cloud";
 const TOKEN_REFRESH_LEAD_MS: i64 = 60_000;
@@ -59,7 +60,7 @@ fn record_failure(
     health: Option<WorkspaceRemoteSyncHealth>,
     message: String,
 ) -> i64 {
-    let mut guard = sync_state.lock().expect("remote sync state lock");
+    let mut guard = sync_state.lock();
     guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
     let delay = failure_backoff_ms(guard.consecutive_failures);
     let retry_at = now_ms.saturating_add(delay);
@@ -152,7 +153,7 @@ pub async fn tick_workspace_remote_sync(
     }
 
     let (remote_id, mut expires_at_ms, needs_proactive_refresh, due_at) = {
-        let guard = sync_state.lock().expect("remote sync state lock");
+        let guard = sync_state.lock();
         let proactive = token_needs_refresh(guard.token_expires_at_ms, now_ms)
             || guard.configured_sync_url.is_none()
             || guard.last_health == Some(WorkspaceRemoteSyncHealth::AuthRequired);
@@ -174,7 +175,7 @@ pub async fn tick_workspace_remote_sync(
             Ok((url, exp)) => {
                 refreshed_in_tick = true;
                 expires_at_ms = Some(exp);
-                let mut guard = sync_state.lock().expect("remote sync state lock");
+                let mut guard = sync_state.lock();
                 guard.configured_sync_url = Some(url);
                 guard.token_expires_at_ms = Some(exp);
             }
@@ -200,7 +201,7 @@ pub async fn tick_workspace_remote_sync(
             Ok((url, exp)) => {
                 expires_at_ms = Some(exp);
                 {
-                    let mut guard = sync_state.lock().expect("remote sync state lock");
+                    let mut guard = sync_state.lock();
                     guard.configured_sync_url = Some(url);
                     guard.token_expires_at_ms = Some(exp);
                 }
@@ -242,7 +243,7 @@ pub async fn tick_workspace_remote_sync(
             let next_wake = steady_next
                 .min(refresh_next)
                 .max(now_ms.saturating_add(MIN_NEXT_WAKE_DELAY_MS));
-            let mut guard = sync_state.lock().expect("remote sync state lock");
+            let mut guard = sync_state.lock();
             guard.consecutive_failures = 0;
             guard.last_health = Some(outcome.health);
             guard.last_error = outcome.last_error;

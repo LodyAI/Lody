@@ -10,6 +10,7 @@ license.workspace = true
 hex.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+parking_lot.workspace = true
 portable-pty.workspace = true
 reqwest.workspace = true
 serde.workspace = true

@@ -4,7 +4,8 @@ use lody_ports::{
     ClockPort, IdGeneratorPort, MachineMonitorResourceUsage, MachineMonitorSampler,
     MachineMonitorSnapshot, PortResult,
 };
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 struct MonitorInner {
@@ -77,7 +78,7 @@ impl MachineMonitorSampler for HostMachineMonitorSampler {
             cli_cpu_pct,
             sample_window_ms,
         ) = {
-            let mut guard = self.inner.lock().expect("mm sys lock");
+            let mut guard = self.inner.lock();
             guard
                 .sys
                 .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());

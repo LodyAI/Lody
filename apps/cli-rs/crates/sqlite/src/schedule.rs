@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 const SCHEDULE_LEDGER_USER_VERSION: i64 = 1;
 
@@ -123,7 +123,7 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
         schedule_id: &str,
         activation_id: &str,
     ) -> PortResult<Option<ScheduleCursorRecord>> {
-        let conn = self.conn.lock().expect("schedule ledger lock");
+        let conn = self.conn.lock();
         conn.query_row(
             "SELECT fingerprint, last_slot, next_slot, updated_at
              FROM schedule_cursors
@@ -150,7 +150,7 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
         cursor: &ScheduleCursorRecord,
         run: Option<&ScheduleLedgerRunRecord>,
     ) -> PortResult<()> {
-        let mut conn = self.conn.lock().expect("schedule ledger lock");
+        let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -218,7 +218,7 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
     }
 
     fn get_run(&self, run_key: &str) -> PortResult<Option<ScheduleLedgerRunRecord>> {
-        let conn = self.conn.lock().expect("schedule ledger lock");
+        let conn = self.conn.lock();
         let row: Option<(String, String, String, i64, String)> = conn
             .query_row(
                 "SELECT workspace_id, schedule_id, state, planned_at, payload
@@ -252,7 +252,7 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Vec<ScheduleLedgerRunRecord>> {
-        let conn = self.conn.lock().expect("schedule ledger lock");
+        let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
                 "SELECT run_key, schedule_id, state, planned_at, payload
@@ -302,7 +302,7 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
         next_state: ScheduleRunState,
         updated_payload_json: &str,
     ) -> PortResult<()> {
-        let mut conn = self.conn.lock().expect("schedule ledger lock");
+        let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -349,7 +349,7 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
         workspace_id: &WorkspaceId,
         schedule_id: &str,
     ) -> PortResult<bool> {
-        let conn = self.conn.lock().expect("schedule ledger lock");
+        let conn = self.conn.lock();
         let found: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM schedule_runs
@@ -366,7 +366,7 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
     }
 
     fn erase_workspace_ledger(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        let mut conn = self.conn.lock().expect("schedule ledger lock");
+        let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;

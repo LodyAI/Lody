@@ -18,7 +18,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use parking_lot::RwLock;
+use std::sync::Arc;
 
 pub(crate) fn map_v2_err(err: V2Error) -> PortError {
     match err {
@@ -162,7 +163,6 @@ impl LoroEngineHub {
         if self
             .workspace_e2ee
             .read()
-            .expect("e2ee lock")
             .contains_key(workspace_id)
         {
             EncryptionPolicy::Encrypted
@@ -175,7 +175,6 @@ impl LoroEngineHub {
         if let Some(st) = self
             .workspace_e2ee
             .read()
-            .expect("e2ee lock")
             .get(workspace_id)
         {
             return WorkspaceSecurityMode::Encrypted {
@@ -219,7 +218,7 @@ impl LoroEngineHub {
             admitted.insert(*pk);
         }
         let genesis_hash_hex = hex_encode(&genesis);
-        self.workspace_e2ee.write().expect("e2ee lock").insert(
+        self.workspace_e2ee.write().insert(
             workspace_id.clone(),
             WorkspaceE2eeState {
                 genesis,
@@ -285,7 +284,6 @@ impl LoroEngineHub {
     pub fn workspace_e2ee_state(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceE2eeState> {
         self.workspace_e2ee
             .read()
-            .expect("e2ee lock")
             .get(workspace_id)
             .cloned()
     }
@@ -410,7 +408,6 @@ impl LoroEngineHub {
         if self
             .created_rooms
             .read()
-            .expect("rooms lock")
             .contains(&cache_key)
         {
             return Ok(());
@@ -427,14 +424,12 @@ impl LoroEngineHub {
             Ok(_) => {
                 self.created_rooms
                     .write()
-                    .expect("rooms lock")
                     .insert(cache_key);
                 Ok(())
             }
             Err(V2Error::EncryptionPolicyMismatch(_)) => {
                 self.created_rooms
                     .write()
-                    .expect("rooms lock")
                     .insert(cache_key);
                 Ok(())
             }
@@ -545,11 +540,9 @@ impl LoroEngineHub {
     pub fn drop_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         self.created_rooms
             .write()
-            .expect("rooms lock")
             .retain(|(ns, _, _)| ns != &workspace_id.0);
         self.workspace_e2ee
             .write()
-            .expect("e2ee lock")
             .remove(workspace_id);
         self.keyring.clear_namespace(&workspace_id.0);
         lody_telemetry::ResultObserveExt::log_warn_if_err(

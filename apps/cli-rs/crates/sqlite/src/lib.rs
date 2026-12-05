@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 pub fn sha256_hex(input: &str) -> String {
     hex::encode(Sha256::digest(input.as_bytes()))
@@ -238,7 +238,7 @@ impl InboxStorePort for SqliteStore {
         let cfg_json = serde_json::to_string(&cfg)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
 
-        let mut conn = self.conn.lock().expect("sqlite lock");
+        let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -303,7 +303,7 @@ impl InboxStorePort for SqliteStore {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<AdmittedTurnInput>> {
-        let mut conn = self.conn.lock().expect("sqlite lock");
+        let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -394,7 +394,7 @@ impl InboxStorePort for SqliteStore {
         turn_id: &TurnId,
         stage: SubmissionStage,
     ) -> PortResult<()> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock();
         conn.execute(
             "UPDATE inbox_batches SET state = ?1
              WHERE workspace_id = ?2 AND session_id = ?3 AND input_id = ?4",
@@ -423,7 +423,7 @@ impl InboxStorePort for SqliteStore {
         session_id: &SessionId,
         paused: bool,
     ) -> PortResult<()> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO inbox_sessions (workspace_id, session_id, user_id, paused)
              VALUES (?1, ?2, 'host', ?3)
@@ -440,7 +440,7 @@ impl InboxStorePort for SqliteStore {
         session_id: &SessionId,
         turn_id: &TurnId,
     ) -> PortResult<bool> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock();
         let ended: Option<i64> = conn
             .query_row(
                 "SELECT (canceled != 0 OR finished != 0)
@@ -459,7 +459,7 @@ impl InboxStorePort for SqliteStore {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Vec<TurnId>> {
-        let mut conn = self.conn.lock().expect("sqlite lock");
+        let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -510,7 +510,7 @@ impl InboxStorePort for SqliteStore {
         }))
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
 
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock();
         let inserted = conn
             .execute(
                 "INSERT OR IGNORE INTO inbox_results
@@ -536,7 +536,7 @@ impl InboxStorePort for SqliteStore {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Vec<lody_ports::PendingInboxInputSummary>> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
                 "SELECT i.input_id, i.kind, i.user_id, b.config_json
@@ -592,7 +592,7 @@ impl InboxStorePort for SqliteStore {
         session_id: &SessionId,
         turn_id: &TurnId,
     ) -> PortResult<bool> {
-        let mut conn = self.conn.lock().expect("sqlite lock");
+        let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -621,7 +621,7 @@ impl InboxStorePort for SqliteStore {
         parent_session_id: Option<&SessionId>,
         limit: usize,
     ) -> PortResult<Vec<DelegatedResultRecord>> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock();
         let bounded = limit.clamp(1, 100) as i64;
         let mut out = Vec::new();
         let mut collect_row = |ws: String,
@@ -721,7 +721,7 @@ impl InboxStorePort for SqliteStore {
         workspace_id: &WorkspaceId,
         operation_id: &str,
     ) -> PortResult<Option<DelegatedResultRecord>> {
-        let conn = self.conn.lock().expect("sqlite lock");
+        let conn = self.conn.lock();
         let row = conn
             .query_row(
                 "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
@@ -773,7 +773,7 @@ impl InboxStorePort for SqliteStore {
     }
 
     fn erase_workspace_inbox(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        let mut conn = self.conn.lock().expect("sqlite lock");
+        let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;

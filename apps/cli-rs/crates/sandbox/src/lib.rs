@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const SANDBOX_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -81,9 +82,7 @@ impl QuickJsAutomationSandbox {
         let deadline = clock.now_monotonic_ms().add_ms(timeout_ms);
         rt.set_interrupt_handler(Some(Box::new(move || {
             if clock.now_monotonic_ms() >= deadline {
-                if let Ok(mut guard) = flag.lock() {
-                    *guard = true;
-                }
+                *flag.lock() = true;
                 return true;
             }
             false
@@ -612,7 +611,7 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
                 })()
                 "#,
             );
-            let is_timeout = *timed_out.lock().expect("timeout lock");
+            let is_timeout = *timed_out.lock();
             let kind = extract_js_error(&qctx, eval_res, is_timeout)?;
             if kind != "function" {
                 return Err(PortError::new(
@@ -650,7 +649,7 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
                             let step = (|| -> PortResult<Value> {
                                 {
                                     let mut guard =
-                                        telemetry_for_host.lock().expect("telemetry lock");
+                                        telemetry_for_host.lock();
                                     if guard.tool_calls >= SANDBOX_MAX_TOOL_CALLS {
                                         return Err(PortError::new(
                                             PortErrorKind::InvalidInput,
@@ -684,13 +683,13 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
                                         };
                                         {
                                             let mut guard =
-                                                telemetry_for_host.lock().expect("telemetry lock");
+                                                telemetry_for_host.lock();
                                             guard.reads.insert(resource.to_string());
                                         }
                                         let obs = host_ops.read_resource(resource, &a2)?;
                                         if !obs.evidence.is_empty() {
                                             let mut guard =
-                                                telemetry_for_host.lock().expect("telemetry lock");
+                                                telemetry_for_host.lock();
                                             for item in obs.evidence {
                                                 if guard.evidence.len() >= SANDBOX_MAX_EVIDENCE_ITEMS
                                                 {
@@ -874,10 +873,10 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
                         })()
                         "#,
                     );
-                    let is_timeout = *timed_out.lock().expect("timeout lock");
+                    let is_timeout = *timed_out.lock();
                     let promise = extract_js_error(&qctx, eval_promise, is_timeout)?;
                     let finish_res = promise.finish::<String>();
-                    let is_timeout = *timed_out.lock().expect("timeout lock");
+                    let is_timeout = *timed_out.lock();
                     extract_js_error(&qctx, finish_res, is_timeout)
                 })
             })
@@ -914,7 +913,7 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
             .and_then(Value::as_str)
             .unwrap_or("");
         let matched = parse_and_validate_result(result_json)?;
-        let guard = telemetry.lock().expect("telemetry lock");
+        let guard = telemetry.lock();
         Ok(AutomationProgramEvaluation {
             matched,
             reads: guard.reads.iter().cloned().collect(),

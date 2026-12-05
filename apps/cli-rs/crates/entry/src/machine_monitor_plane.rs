@@ -8,7 +8,8 @@ use loro::LoroValue;
 use loro::awareness::EphemeralStore;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -143,7 +144,7 @@ impl MachineMonitorPlane {
         };
         let now_ms = self.clock.now_epoch_ms().as_u64();
         let (should_spawn, force_notify) = {
-            let mut map = self.workspaces.lock().expect("mm plane lock");
+            let mut map = self.workspaces.lock();
             let state = map
                 .entry(workspace_id.to_string())
                 .or_insert_with(WorkspaceMonitorState::new);
@@ -185,7 +186,7 @@ impl MachineMonitorPlane {
 
     fn has_active_observer(&self, workspace_id: &str) -> bool {
         let now_ms = self.clock.now_epoch_ms().as_u64();
-        let map = self.workspaces.lock().expect("mm plane lock");
+        let map = self.workspaces.lock();
         let Some(state) = map.get(workspace_id) else {
             return false;
         };
@@ -199,7 +200,7 @@ impl MachineMonitorPlane {
     }
 
     fn mark_sampler_stopped(&self, workspace_id: &str) {
-        let mut map = self.workspaces.lock().expect("mm plane lock");
+        let mut map = self.workspaces.lock();
         if let Some(state) = map.get_mut(workspace_id) {
             state.sampler_running = false;
         }
@@ -211,7 +212,7 @@ impl MachineMonitorPlane {
         key: &str,
         snapshot_val: &Value,
     ) -> Option<String> {
-        let mut map = self.workspaces.lock().expect("mm plane lock");
+        let mut map = self.workspaces.lock();
         let state = map
             .entry(workspace_id.to_string())
             .or_insert_with(WorkspaceMonitorState::new);

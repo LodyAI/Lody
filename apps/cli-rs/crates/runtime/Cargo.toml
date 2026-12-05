@@ -14,6 +14,7 @@ lody-app.workspace = true
 lody-kernel.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+parking_lot.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sysinfo.workspace = true

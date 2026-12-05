@@ -98,23 +98,57 @@ fn build_http_client(network: &BackendNetworkPolicy) -> PortResult<Client> {
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("http client: {e}")))
 }
 
-fn map_http_status_error(status: StatusCode, body: &str) -> PortError {
+pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    raw.parse::<u64>().ok().map(|secs| secs.saturating_mul(1000))
+}
+
+pub(crate) fn classify_http_status_error(
+    context: &str,
+    status: StatusCode,
+    body: &str,
+    retry_after_ms: Option<u64>,
+) -> PortError {
     let detail = if body.trim().is_empty() {
-        format!("control plane HTTP {status}")
+        format!("{context} HTTP {status}")
     } else {
         let bounded: String = body.trim().chars().take(240).collect();
-        format!("control plane HTTP {status}: {bounded}")
+        format!("{context} HTTP {status}: {bounded}")
     };
-    let kind = match status.as_u16() {
-        400 | 422 => PortErrorKind::InvalidInput,
-        401 => PortErrorKind::Unauthorized,
-        403 => PortErrorKind::Forbidden,
-        404 => PortErrorKind::NotFound,
-        409 => PortErrorKind::Conflict,
-        408 | 504 => PortErrorKind::Timeout,
-        _ => PortErrorKind::Unavailable,
-    };
-    PortError::new(kind, detail)
+    match status.as_u16() {
+        400 | 422 => lody_ports::PortError::with_code(lody_ports::ErrorCode::InvalidInput, detail),
+        401 => lody_ports::PortError::auth_revoked(detail),
+        403 => lody_ports::PortError::with_code(lody_ports::ErrorCode::Forbidden, detail)
+            .with_disposition(lody_ports::ErrorDisposition::AuthRevoked),
+        404 => lody_ports::PortError::with_code(lody_ports::ErrorCode::NotFound, detail),
+        409 => lody_ports::PortError::with_code(lody_ports::ErrorCode::Conflict, detail),
+        408 | 504 => lody_ports::PortError::with_code(lody_ports::ErrorCode::Timeout, detail)
+            .with_disposition(lody_ports::ErrorDisposition::Retryable { retry_after_ms }),
+        429 => lody_ports::PortError::with_code(lody_ports::ErrorCode::RateLimited, detail)
+            .with_disposition(lody_ports::ErrorDisposition::Retryable { retry_after_ms }),
+        500..=599 => lody_ports::PortError::retryable(detail, retry_after_ms),
+        _ => lody_ports::PortError::with_code(lody_ports::ErrorCode::UpstreamUnavailable, detail),
+    }
+}
+
+pub(crate) fn classify_transport_error(context: &str, err: reqwest::Error) -> PortError {
+    let detail = format!("{context}: {err}");
+    if err.is_timeout() {
+        lody_ports::PortError::with_code(lody_ports::ErrorCode::Timeout, detail)
+            .with_disposition(lody_ports::ErrorDisposition::Retryable {
+                retry_after_ms: None,
+            })
+            .with_source(err)
+    } else {
+        lody_ports::PortError::retryable(detail, None).with_source(err)
+    }
+}
+
+fn map_http_status_error(status: StatusCode, body: &str) -> PortError {
+    classify_http_status_error("control plane", status, body, None)
 }
 
 pub fn discover_backend_profile(

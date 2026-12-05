@@ -14,7 +14,8 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 pub const AUTOMATION_SCHEMA_VERSION: i32 = 4;
 
@@ -438,8 +439,7 @@ fn backfill_legacy_query_columns(tx: &Transaction<'_>) -> PortResult<()> {
                     .and_then(Value::as_i64)
                     .map_or(next_check, |exp| next_check.min(exp));
                 let run_pending = i64::from(w.get("run").is_some_and(|r| {
-                    r.get("startedAt").is_some()
-                        && !r.get("startedAt").unwrap().is_null()
+                    r.get("startedAt").is_some_and(|v| !v.is_null())
                         && r.get("exit").is_none_or(Value::is_null)
                 }));
                 tx.execute(
@@ -732,8 +732,7 @@ impl SqliteAutomationStore {
             automation_workspace_storage_key(&scope.machine_id.0, &scope.workspace_id.0);
         let mut map = self
             .connections
-            .lock()
-            .expect("automation connections lock");
+            .lock();
         if let Some(existing) = map.get(&storage_key) {
             return Ok(Arc::clone(existing));
         }
@@ -809,7 +808,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
     ) -> PortResult<AutomationWaitRecord> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -906,7 +905,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         let logs_dir = self.workspace_run_logs_dir(scope);
         ensure_private_dir(&logs_dir)?;
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -993,7 +992,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         wait_id: &str,
     ) -> PortResult<Option<AutomationWaitRecord>> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         let raw: Option<String> = conn
             .query_row(
                 "SELECT payload FROM waits WHERE id = ?1",
@@ -1016,7 +1015,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         session_id: Option<&SessionId>,
     ) -> PortResult<Vec<AutomationWaitRecord>> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         let payloads: Vec<String> = match (owner_user_id, session_id) {
             (Some(owner), Some(sid)) => {
                 let mut stmt = conn
@@ -1082,7 +1081,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         limit: usize,
     ) -> PortResult<Vec<AutomationWaitRecord>> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         let mut stmt = conn
             .prepare(
                 "SELECT payload FROM waits
@@ -1114,7 +1113,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
     ) -> PortResult<Option<AutomationWaitRecord>> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1143,7 +1142,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
     ) -> PortResult<bool> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1174,7 +1173,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
     ) -> PortResult<()> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1197,7 +1196,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
     ) -> PortResult<Option<AutomationWaitRecord>> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1229,7 +1228,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
     ) -> PortResult<usize> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1264,7 +1263,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         next_check_at: i64,
     ) -> PortResult<()> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1291,7 +1290,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         result: &AutomationMatchResult,
     ) -> PortResult<Option<AutomationReceiptRecord>> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1481,7 +1480,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
     ) -> PortResult<()> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1513,7 +1512,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
     ) -> PortResult<()> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1538,7 +1537,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         now_ms: i64,
     ) -> PortResult<Option<Value>> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1609,7 +1608,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         receipt_id: &str,
     ) -> PortResult<Option<AutomationReceiptRecord>> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         let raw: Option<String> = conn
             .query_row(
                 "SELECT payload FROM receipts WHERE id = ?1",
@@ -1632,7 +1631,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         limit: usize,
     ) -> PortResult<Vec<AutomationReceiptRecord>> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         let mut stmt = conn
             .prepare(
                 "SELECT payload FROM receipts
@@ -1666,7 +1665,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         patch: &AutomationReceiptPatch,
     ) -> PortResult<()> {
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1701,7 +1700,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         session_id: &SessionId,
     ) -> PortResult<Value> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         read_session_settings_conn(&conn, &session_id.0)
     }
 
@@ -1720,7 +1719,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             ));
         };
         let conn_arc = self.connection_for(scope)?;
-        let mut conn = conn_arc.lock().expect("automation db lock");
+        let mut conn = conn_arc.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
@@ -1847,7 +1846,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         before: Option<&AutomationActivityCursor>,
     ) -> PortResult<AutomationActivityPage> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         let bounded = limit.clamp(1, 100);
         let fetch_limit = (bounded + 1) as i64;
         let payloads: Vec<(i64, String, String)> = match (session_id, owner_user_id, before) {
@@ -1954,7 +1953,7 @@ impl AutomationStorePort for SqliteAutomationStore {
 
     fn next_due_at(&self, scope: &AutomationWorkspaceScope) -> PortResult<Option<i64>> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         let accepted_delivery: Option<i32> = conn
             .query_row(
                 "SELECT 1 FROM deliveries WHERE state = 'accepted' LIMIT 1",
@@ -1996,7 +1995,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         source_id: &str,
     ) -> PortResult<Option<Value>> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         let raw: Option<String> = conn
             .query_row(
                 "SELECT payload FROM sources WHERE id = ?1",
@@ -2021,7 +2020,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         let payload = serde_json::to_string(checkpoint)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         conn.execute(
             "INSERT OR REPLACE INTO sources (id, payload) VALUES (?1, ?2)",
             params![source_id, payload],
@@ -2036,7 +2035,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         binding_id: &str,
     ) -> PortResult<Option<Value>> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         let raw: Option<String> = conn
             .query_row(
                 "SELECT payload FROM capacity WHERE id = ?1",
@@ -2061,7 +2060,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         let payload = serde_json::to_string(snapshot)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         conn.execute(
             "INSERT OR REPLACE INTO capacity (id, payload) VALUES (?1, ?2)",
             params![binding_id, payload],
@@ -2078,7 +2077,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         limit: usize,
     ) -> PortResult<Vec<Value>> {
         let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock().expect("automation db lock");
+        let conn = conn_arc.lock();
         let bounded = limit.clamp(1, 100) as i64;
         let mut stmt = conn
             .prepare(
@@ -2110,8 +2109,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         {
             let mut map = self
                 .connections
-                .lock()
-                .expect("automation connections lock");
+                .lock();
             map.remove(&storage_key);
         }
         let db_path = self.layout.automation_workspace_db(&storage_key);

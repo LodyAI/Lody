@@ -9,6 +9,8 @@ const MAX_LINES_PER_FILE: usize = 3000;
 const MAX_PRODUCTION_SYSTEM_TIME_NOW: usize = 2;
 const MAX_PRODUCTION_INSTANT_NOW: usize = 2;
 const MAX_PRODUCTION_LET_UNDERSCORE: usize = 0;
+const MAX_PRODUCTION_UNWRAP: usize = 0;
+const MAX_PRODUCTION_EXPECT: usize = 42;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -237,6 +239,8 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
     let mut system_time_now = 0usize;
     let mut instant_now = 0usize;
     let mut let_underscore = 0usize;
+    let mut prod_unwrap = 0usize;
+    let mut prod_expect = 0usize;
     let mut clock_violations = Vec::new();
 
     for (_, file) in production_src_files(&root) {
@@ -253,6 +257,8 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
         system_time_now += file_system_time;
         instant_now += file_instant;
         let_underscore += prod.matches("let _ =").count();
+        prod_unwrap += prod.matches(".unwrap()").count();
+        prod_expect += prod.matches(".expect(").count();
     }
 
     assert!(
@@ -271,6 +277,14 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
     assert!(
         let_underscore == MAX_PRODUCTION_LET_UNDERSCORE,
         "let _ = swallow ratchet exceeded: {let_underscore} > {MAX_PRODUCTION_LET_UNDERSCORE}"
+    );
+    assert!(
+        prod_unwrap == MAX_PRODUCTION_UNWRAP,
+        "production .unwrap() ratchet exceeded: {prod_unwrap} > {MAX_PRODUCTION_UNWRAP}"
+    );
+    assert!(
+        prod_expect <= MAX_PRODUCTION_EXPECT,
+        "production .expect() ratchet exceeded: {prod_expect} > {MAX_PRODUCTION_EXPECT}"
     );
 }
 

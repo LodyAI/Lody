@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+parking_lot.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 rquickjs.workspace = true
 serde.workspace = true

@@ -9,7 +9,7 @@ use lody_telemetry::ResultObserveExt as _;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 const PR_POLLER_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS scopes (
@@ -102,7 +102,7 @@ impl SqlitePrPollerStore {
 
 impl PrPollerStorePort for SqlitePrPollerStore {
     fn read_scope(&self, scope: &str) -> PortResult<Option<PrPollerScopeBucket>> {
-        let conn = self.conn.lock().expect("pr poller sqlite lock");
+        let conn = self.conn.lock();
         conn.query_row(
             "SELECT tokens, updated_at_ms, frozen_until_ms FROM scopes WHERE scope = ?1",
             params![scope],
@@ -119,7 +119,7 @@ impl PrPollerStorePort for SqlitePrPollerStore {
     }
 
     fn write_scope(&self, scope: &str, bucket: &PrPollerScopeBucket) -> PortResult<()> {
-        let conn = self.conn.lock().expect("pr poller sqlite lock");
+        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO scopes (scope, tokens, updated_at_ms, frozen_until_ms)
              VALUES (?1, ?2, ?3, ?4)
@@ -139,7 +139,7 @@ impl PrPollerStorePort for SqlitePrPollerStore {
     }
 
     fn read_repo_cooldown(&self, key: &str) -> PortResult<Option<PrPollerRepoCooldown>> {
-        let conn = self.conn.lock().expect("pr poller sqlite lock");
+        let conn = self.conn.lock();
         conn.query_row(
             "SELECT consecutive_failures, next_retry_at_ms, last_error_kind
              FROM repo_cooldowns WHERE key = ?1",
@@ -157,7 +157,7 @@ impl PrPollerStorePort for SqlitePrPollerStore {
     }
 
     fn write_repo_cooldown(&self, key: &str, cooldown: &PrPollerRepoCooldown) -> PortResult<()> {
-        let conn = self.conn.lock().expect("pr poller sqlite lock");
+        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO repo_cooldowns (key, consecutive_failures, next_retry_at_ms, last_error_kind)
              VALUES (?1, ?2, ?3, ?4)
@@ -177,14 +177,14 @@ impl PrPollerStorePort for SqlitePrPollerStore {
     }
 
     fn clear_repo_cooldown(&self, key: &str) -> PortResult<()> {
-        let conn = self.conn.lock().expect("pr poller sqlite lock");
+        let conn = self.conn.lock();
         conn.execute("DELETE FROM repo_cooldowns WHERE key = ?1", params![key])
             .map_err(map_sql_err)?;
         Ok(())
     }
 
     fn read_target_last_success(&self, key: &str) -> PortResult<Option<i64>> {
-        let conn = self.conn.lock().expect("pr poller sqlite lock");
+        let conn = self.conn.lock();
         conn.query_row(
             "SELECT last_success_at_ms FROM targets WHERE key = ?1",
             params![key],
@@ -195,7 +195,7 @@ impl PrPollerStorePort for SqlitePrPollerStore {
     }
 
     fn write_target_last_success(&self, key: &str, at_ms: i64) -> PortResult<()> {
-        let conn = self.conn.lock().expect("pr poller sqlite lock");
+        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO targets (key, last_success_at_ms)
              VALUES (?1, ?2)
@@ -207,7 +207,7 @@ impl PrPollerStorePort for SqlitePrPollerStore {
     }
 
     fn read_discovery_fingerprint(&self, key: &str) -> PortResult<Option<String>> {
-        let conn = self.conn.lock().expect("pr poller sqlite lock");
+        let conn = self.conn.lock();
         conn.query_row(
             "SELECT fingerprint FROM discovery_fingerprints WHERE key = ?1",
             params![key],
@@ -218,7 +218,7 @@ impl PrPollerStorePort for SqlitePrPollerStore {
     }
 
     fn write_discovery_fingerprint(&self, key: &str, fingerprint: &str) -> PortResult<()> {
-        let conn = self.conn.lock().expect("pr poller sqlite lock");
+        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO discovery_fingerprints (key, fingerprint)
              VALUES (?1, ?2)
@@ -231,7 +231,7 @@ impl PrPollerStorePort for SqlitePrPollerStore {
 
     fn clear_workspace_state(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         let prefix = format!("{}:%", workspace_id.0);
-        let conn = self.conn.lock().expect("pr poller sqlite lock");
+        let conn = self.conn.lock();
         conn.execute("DELETE FROM targets WHERE key LIKE ?1", params![&prefix])
             .map_err(map_sql_err)?;
         conn.execute(

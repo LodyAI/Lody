@@ -102,12 +102,11 @@ pub(crate) async fn handle_session_image_prepare_local(
         ),
         Ok(Err(err)) => session_control_ok(
             headers,
-            &[json!({
-                "type": "session/image-prepare-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": err.to_string(),
-            })],
+            &[crate::error_map::session_control_err_envelope(
+                "session/image-prepare-local_response",
+                &session_id_str,
+                &err,
+            )],
         ),
         Err(err) => session_control_ok(
             headers,
@@ -185,12 +184,11 @@ pub(crate) async fn handle_session_image_resolve_local(
         ),
         Ok(Err(err)) => session_control_ok(
             headers,
-            &[json!({
-                "type": "session/image-resolve-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": err.to_string(),
-            })],
+            &[crate::error_map::session_control_err_envelope(
+                "session/image-resolve-local_response",
+                &session_id_str,
+                &err,
+            )],
         ),
         Err(err) => session_control_ok(
             headers,
@@ -278,12 +276,11 @@ pub(crate) async fn handle_session_attachment_prepare(
         ),
         Ok(Err(err)) => session_control_ok(
             headers,
-            &[json!({
-                "type": "session/attachment-prepare_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": err.to_string(),
-            })],
+            &[crate::error_map::session_control_err_envelope(
+                "session/attachment-prepare_response",
+                &session_id_str,
+                &err,
+            )],
         ),
         Err(err) => session_control_ok(
             headers,
@@ -368,12 +365,11 @@ pub(crate) async fn handle_session_file_send_local(
         }
         Ok(Err(err)) => session_control_ok(
             headers,
-            &[json!({
-                "type": "session/file-send-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": err.to_string(),
-            })],
+            &[crate::error_map::session_control_err_envelope(
+                "session/file-send-local_response",
+                &session_id_str,
+                &err,
+            )],
         ),
         Err(err) => session_control_ok(
             headers,

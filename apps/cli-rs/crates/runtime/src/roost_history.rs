@@ -5,7 +5,8 @@ use lody_ports::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, RwLock};
+use parking_lot::{Mutex, RwLock};
+use std::sync::Arc;
 
 struct ActiveSubscription {
     workspace_id: String,
@@ -29,13 +30,12 @@ impl RoostHistoryService {
     }
 
     pub(crate) fn attach_data_plane(&self, data_plane: Arc<dyn DataPlaneSyncPort>) {
-        *self.data_plane.write().expect("roost dp lock") = Some(data_plane);
+        *self.data_plane.write() = Some(data_plane);
     }
 
     fn require_dp(&self) -> PortResult<Arc<dyn DataPlaneSyncPort>> {
         self.data_plane
             .read()
-            .expect("roost dp lock")
             .clone()
             .ok_or_else(|| {
                 PortError::new(
@@ -46,7 +46,7 @@ impl RoostHistoryService {
     }
 
     fn current_revision(&self, workspace_id: &WorkspaceId, session_id: &SessionId, count: usize) -> u64 {
-        let mut revs = self.revisions.lock().expect("roost rev lock");
+        let mut revs = self.revisions.lock();
         let entry = revs
             .entry((workspace_id.0.clone(), session_id.0.clone()))
             .or_insert(count as u64);
@@ -57,7 +57,7 @@ impl RoostHistoryService {
     }
 
     fn bump_revision(&self, workspace_id: &WorkspaceId, session_id: &SessionId, count: usize) -> u64 {
-        let mut revs = self.revisions.lock().expect("roost rev lock");
+        let mut revs = self.revisions.lock();
         let entry = revs
             .entry((workspace_id.0.clone(), session_id.0.clone()))
             .or_insert(0);
@@ -67,7 +67,7 @@ impl RoostHistoryService {
 
     fn publish_revision(&self, workspace_id: &WorkspaceId, session_id: &SessionId, revision: u64) {
         let targets: Vec<(String, SessionHistorySubscriptionSink)> = {
-            let subs = self.subscriptions.lock().expect("roost sub lock");
+            let subs = self.subscriptions.lock();
             subs.iter()
                 .filter(|(_, sub)| {
                     sub.workspace_id == workspace_id.0 && sub.session_id == session_id.0
@@ -357,7 +357,7 @@ impl SessionHistoryRpcPort for RoostHistoryService {
             .unwrap_or(0);
         let revision = self.current_revision(workspace_id, session_id, count);
         {
-            let mut subs = self.subscriptions.lock().expect("roost sub lock");
+            let mut subs = self.subscriptions.lock();
             subs.insert(
                 subscription_id.to_string(),
                 ActiveSubscription {
@@ -379,7 +379,6 @@ impl SessionHistoryRpcPort for RoostHistoryService {
         let removed = self
             .subscriptions
             .lock()
-            .expect("roost sub lock")
             .remove(subscription_id);
         if let Some(sub) = removed {
             (sub.sink)(build_closed_frame(&session_id.0, subscription_id));

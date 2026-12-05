@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use parking_lot::{Mutex, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -34,13 +35,13 @@ impl RoutingAcpSink {
     }
 
     fn set_sender(&self, tx: Option<mpsc::UnboundedSender<AcpInboundEvent>>) {
-        *self.target.lock().expect("routing sink lock") = tx;
+        *self.target.lock() = tx;
     }
 }
 
 impl AcpEventSink for RoutingAcpSink {
     fn on_acp_event(&self, event: AcpInboundEvent) {
-        if let Some(tx) = self.target.lock().expect("routing sink lock").as_ref() {
+        if let Some(tx) = self.target.lock().as_ref() {
             tx.send(event)
                 .log_trace_if_err("loro_runner.acp_event_send");
         }
@@ -119,11 +120,11 @@ impl LoroSessionRunner {
     }
 
     pub(crate) fn set_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
-        *self.push_sink.write().expect("push sink lock") = Some(sink);
+        *self.push_sink.write() = Some(sink);
     }
 
     fn slot_for(&self, workspace_id: &str, session_id: &str) -> Arc<Mutex<SessionSlot>> {
-        let mut map = self.slots.lock().expect("loro slots lock");
+        let mut map = self.slots.lock();
         Arc::clone(
             map.entry((workspace_id.to_string(), session_id.to_string()))
                 .or_insert_with(|| Arc::new(Mutex::new(SessionSlot::default()))),
@@ -131,13 +132,13 @@ impl LoroSessionRunner {
     }
 
     fn notify_room(&self, workspace_id: &str, room: DataPlaneRoom) {
-        if let Some(sink) = self.push_sink.read().expect("push sink lock").clone() {
+        if let Some(sink) = self.push_sink.read().clone() {
             sink.notify_room_updated(workspace_id, room);
         }
     }
 
     fn push_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
-        if let Some(sink) = self.push_sink.read().expect("push sink lock").clone() {
+        if let Some(sink) = self.push_sink.read().clone() {
             sink.push_session_presence(workspace_id, session_id, status);
         }
     }
@@ -158,7 +159,6 @@ impl LoroSessionRunner {
             if workspace_id.0 == "*" || workspace_id.0.is_empty() {
                 self.slots
                     .lock()
-                    .expect("loro slots lock")
                     .iter()
                     .filter(|((_, sid), _)| sid == session_id)
                     .map(|(_, s)| Arc::clone(s))
@@ -169,7 +169,7 @@ impl LoroSessionRunner {
         let mut any = false;
         for slot in targets {
             let port = {
-                let guard = slot.lock().expect("slot lock");
+                let guard = slot.lock();
                 if !guard.busy && guard.warm.is_none() {
                     continue;
                 }
@@ -192,7 +192,7 @@ impl LoroSessionRunner {
     ) -> SessionLiveStatus {
         let now = self.deps.clock.now_epoch_ms().as_u64();
         let slot_opt = {
-            let map = self.slots.lock().expect("loro slots lock");
+            let map = self.slots.lock();
             if workspace_id.0 == "*" || workspace_id.0.is_empty() {
                 map.iter()
                     .find(|((_, sid), _)| sid == session_id)
@@ -205,7 +205,7 @@ impl LoroSessionRunner {
 
         let (resolved_ws, state, turn_started_at, last_output_at, current_action) =
             if let Some((ws, slot)) = slot_opt {
-                let guard = slot.lock().expect("slot lock");
+                let guard = slot.lock();
                 let st = if !guard.busy {
                     "idle".to_string()
                 } else if !guard.pending_permissions.is_empty() {
@@ -265,7 +265,6 @@ impl LoroSessionRunner {
             if workspace_id.0 == "*" || workspace_id.0.is_empty() {
                 self.slots
                     .lock()
-                    .expect("loro slots lock")
                     .iter()
                     .filter(|((_, sid), _)| sid == session_id)
                     .map(|((ws, _), s)| (WorkspaceId(ws.clone()), Arc::clone(s)))
@@ -278,7 +277,7 @@ impl LoroSessionRunner {
             };
         for (ws, slot) in targets {
             let port = {
-                let mut guard = slot.lock().expect("slot lock");
+                let mut guard = slot.lock();
                 guard.pending_permissions.remove(&decision.request_id);
                 if guard.pending_permissions.is_empty() && guard.busy {
                     guard.phase = "running".to_string();
@@ -314,12 +313,12 @@ impl LoroSessionRunner {
 
     pub(crate) fn shutdown(&self) {
         let slots: Vec<Arc<Mutex<SessionSlot>>> = {
-            let map = self.slots.lock().expect("loro slots lock");
+            let map = self.slots.lock();
             map.values().cloned().collect::<Vec<_>>()
         };
         for slot in slots {
             let warm = {
-                let mut guard = slot.lock().expect("slot lock");
+                let mut guard = slot.lock();
                 guard.cancel_requested.store(true, Ordering::SeqCst);
                 guard.warm.take()
             };
@@ -357,7 +356,7 @@ impl LoroSessionRunner {
                         };
                         let slot = self.slot_for(&workspace_id.0, &sid);
                         let warm = {
-                            let mut guard = slot.lock().expect("slot lock");
+                            let mut guard = slot.lock();
                             guard.cancel_requested.store(true, Ordering::SeqCst);
                             guard.warm.take()
                         };
@@ -397,12 +396,11 @@ impl LoroSessionRunner {
                         let slot_opt = self
                             .slots
                             .lock()
-                            .expect("loro slots lock")
                             .get(&(workspace_id.0.clone(), info.session_id.clone()))
                             .cloned();
                         if let Some(slot) = slot_opt {
                             let warm = {
-                                let mut guard = slot.lock().expect("slot lock");
+                                let mut guard = slot.lock();
                                 guard.cancel_requested.store(true, Ordering::SeqCst);
                                 guard.phase = "idle".to_string();
                                 guard.turn_started_at = None;
@@ -456,7 +454,6 @@ impl LoroSessionRunner {
                         let pending = {
                             let slot = self.slot_for(&workspace_id.0, &session_id);
                             slot.lock()
-                                .expect("slot lock")
                                 .pending_permissions
                                 .contains_key(&req_id)
                         };
@@ -496,7 +493,7 @@ impl LoroSessionRunner {
         }
         let slot = self.slot_for(&workspace_id.0, session_id);
         let should_cancel = {
-            let mut guard = slot.lock().expect("slot lock");
+            let mut guard = slot.lock();
             if guard.seen_cancel_markers.contains(marker) {
                 false
             } else {
@@ -512,7 +509,7 @@ impl LoroSessionRunner {
     fn schedule_session_drain(&self, workspace_id: WorkspaceId, session_id: String) {
         let slot = self.slot_for(&workspace_id.0, &session_id);
         {
-            let mut guard = slot.lock().expect("slot lock");
+            let mut guard = slot.lock();
             if guard.busy {
                 guard.dirty = true;
                 return;
@@ -562,7 +559,6 @@ impl LoroSessionRunner {
                     .await;
                 let was_cancelled = slot
                     .lock()
-                    .expect("slot lock")
                     .cancel_requested
                     .load(Ordering::SeqCst);
                 skip_auto_promote = was_cancelled;
@@ -576,7 +572,7 @@ impl LoroSessionRunner {
                 continue;
             }
 
-            let mut guard = slot.lock().expect("slot lock");
+            let mut guard = slot.lock();
             if guard.dirty {
                 guard.dirty = false;
                 skip_auto_promote = false;
@@ -587,7 +583,7 @@ impl LoroSessionRunner {
             return;
         }
 
-        let mut guard = slot.lock().expect("slot lock");
+        let mut guard = slot.lock();
         guard.busy = false;
         guard.dirty = false;
         guard.phase = "idle".to_string();
@@ -653,7 +649,7 @@ impl LoroSessionRunner {
         session_id: &str,
         cwd: &Path,
     ) -> Vec<McpServerMount> {
-        if let Some(endpoint) = self.mcp_endpoint.read().expect("mcp endpoint lock").clone() {
+        if let Some(endpoint) = self.mcp_endpoint.read().clone() {
             let workdir_b64 = URL_SAFE_NO_PAD.encode(cwd.to_string_lossy().as_bytes());
             let headers = vec![
                 McpHttpHeader {
@@ -782,7 +778,7 @@ impl LoroSessionRunner {
         let started_iso = self.deps.clock.now_iso_utc();
 
         {
-            let mut guard = slot.lock().expect("slot lock");
+            let mut guard = slot.lock();
             guard.active_turn_id = Some(turn_id.clone());
             guard.phase = "initializing".to_string();
             guard.turn_started_at = Some(started_ms);
@@ -910,7 +906,7 @@ impl LoroSessionRunner {
         .log_warn_if_err("loro_runner.apply_config_options_join");
 
         {
-            let mut guard = slot.lock().expect("slot lock");
+            let mut guard = slot.lock();
             guard.phase = "running".to_string();
             guard.current_action = Some("running".to_string());
             guard.last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
@@ -979,14 +975,14 @@ impl LoroSessionRunner {
                             if !thought_buf.is_empty() {
                                 self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             }
-                            slot.lock().expect("slot lock").last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
+                            slot.lock().last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
                             text_buf.push_str(&text);
                         }
                         AcpInboundEvent::ThoughtChunk { text } => {
                             if !text_buf.is_empty() {
                                 self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             }
-                            slot.lock().expect("slot lock").last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
+                            slot.lock().last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
                             thought_buf.push_str(&text);
                         }
                         AcpInboundEvent::ToolCallDetail {
@@ -1032,7 +1028,7 @@ impl LoroSessionRunner {
                             });
                             self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             {
-                                let mut guard = slot.lock().expect("slot lock");
+                                let mut guard = slot.lock();
                                 guard.pending_permissions.insert(request_id.clone(), tool_call_id.clone());
                                 guard.phase = "waiting".to_string();
                                 guard.current_action = Some("waiting_permission".to_string());
@@ -1071,7 +1067,7 @@ impl LoroSessionRunner {
                         AcpInboundEvent::PromptFinished { stop_reason } => {
                             self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             let cancelled = stop_reason == "cancelled"
-                                || slot.lock().expect("slot lock").cancel_requested.load(Ordering::SeqCst);
+                                || slot.lock().cancel_requested.load(Ordering::SeqCst);
                             if cancelled {
                                 break ("canceled", None);
                             }
@@ -1087,7 +1083,7 @@ impl LoroSessionRunner {
                         } => {
                             self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             self.drop_warm_agent(slot);
-                            if slot.lock().expect("slot lock").cancel_requested.load(Ordering::SeqCst) {
+                            if slot.lock().cancel_requested.load(Ordering::SeqCst) {
                                 break ("canceled", None);
                             }
                             if prompt_was_in_flight {
@@ -1134,7 +1130,7 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
     ) -> Result<(Arc<dyn AcpSessionPort>, Arc<RoutingAcpSink>), String> {
         let old_warm = {
-            let mut guard = slot.lock().expect("slot lock");
+            let mut guard = slot.lock();
             if let Some(existing) = &guard.warm
                 && existing.fingerprint == fingerprint
                 && existing.cwd == cwd
@@ -1180,7 +1176,7 @@ impl LoroSessionRunner {
 
         let port: Arc<dyn AcpSessionPort> = Arc::from(launched);
         {
-            let mut guard = slot.lock().expect("slot lock");
+            let mut guard = slot.lock();
             guard.warm = Some(WarmLoroAgent {
                 fingerprint: fingerprint.to_string(),
                 cwd: cwd.to_path_buf(),
@@ -1192,7 +1188,7 @@ impl LoroSessionRunner {
     }
 
     fn drop_warm_agent(&self, slot: &Arc<Mutex<SessionSlot>>) {
-        let warm = slot.lock().expect("slot lock").warm.take();
+        let warm = slot.lock().warm.take();
         if let Some(w) = warm {
             std::thread::spawn(move || {
                 w.port
@@ -1312,7 +1308,7 @@ impl LoroSessionRunner {
         );
         self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
 
-        let mut guard = slot.lock().expect("slot lock");
+        let mut guard = slot.lock();
         guard.active_turn_id = None;
         guard.phase = "idle".to_string();
         guard.turn_started_at = None;

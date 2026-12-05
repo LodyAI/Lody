@@ -1,4 +1,5 @@
 use crate::cloud_config::CloudSessionConfig;
+use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use lody_ports::{
     BackendNetworkPolicy, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
     RemoteCatalogWorkspace,
@@ -141,35 +142,33 @@ pub fn discover_cloud_catalog_blocking(
             "format": "json",
         }))
         .send()
-        .map_err(|e| {
-            PortError::new(
-                PortErrorKind::Unavailable,
-                format!("convex workspace query failed: {e}"),
-            )
-        })?;
+        .map_err(|e| classify_transport_error("convex workspace query failed", e))?;
     if !resp.status().is_success() {
-        return Err(PortError::new(
-            PortErrorKind::Unavailable,
-            format!("convex workspace query HTTP {}", resp.status()),
+        let status = resp.status();
+        let retry_after = parse_retry_after_ms(resp.headers());
+        let body = resp.text().unwrap_or_default();
+        return Err(classify_http_status_error(
+            "convex workspace query",
+            status,
+            &body,
+            retry_after,
         ));
     }
     let env: ConvexEnvelope = resp
         .json()
-        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("convex json: {e}")))?;
+        .map_err(|e| PortError::from_source(PortErrorKind::Internal, format!("convex json: {e}"), e))?;
     if env.status != "success" {
-        return Err(PortError::new(
-            PortErrorKind::Unauthorized,
+        return Err(PortError::auth_revoked(
             env.error_message
                 .unwrap_or_else(|| "convex query rejected".to_string()),
         ));
     }
     let parsed: WorkspaceListResponse = serde_json::from_value(env.value.unwrap_or(Value::Null))
-        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("workspace list: {e}")))?;
+        .map_err(|e| {
+            PortError::from_source(PortErrorKind::Internal, format!("workspace list: {e}"), e)
+        })?;
     if !parsed.valid {
-        return Err(PortError::new(
-            PortErrorKind::Unauthorized,
-            "cloud cli token is not valid",
-        ));
+        return Err(PortError::auth_revoked("cloud cli token is not valid"));
     }
     let user_id = parsed
         .user_id
@@ -243,16 +242,16 @@ impl ConvexAsyncClient {
             }))
             .send()
             .await
-            .map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    format!("convex upsert machine failed: {e}"),
-                )
-            })?;
+            .map_err(|e| classify_transport_error("convex upsert machine failed", e))?;
         if !resp.status().is_success() {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("convex upsert machine HTTP {}", resp.status()),
+            let status = resp.status();
+            let retry_after = parse_retry_after_ms(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            return Err(classify_http_status_error(
+                "convex upsert machine",
+                status,
+                &body,
+                retry_after,
             ));
         }
         Ok(())
@@ -273,22 +272,21 @@ impl ConvexAsyncClient {
             }))
             .send()
             .await
-            .map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    format!("loro-streams token request failed: {e}"),
-                )
-            })?;
+            .map_err(|e| classify_transport_error("loro-streams token request failed", e))?;
         if !resp.status().is_success() {
-            return Err(PortError::new(
-                PortErrorKind::Unauthorized,
-                format!("loro-streams token HTTP {}", resp.status()),
+            let status = resp.status();
+            let retry_after = parse_retry_after_ms(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            return Err(classify_http_status_error(
+                "loro-streams token",
+                status,
+                &body,
+                retry_after,
             ));
         }
-        let parsed: StreamsTokenResponse = resp
-            .json()
-            .await
-            .map_err(|e| PortError::new(PortErrorKind::Internal, format!("streams token: {e}")))?;
+        let parsed: StreamsTokenResponse = resp.json().await.map_err(|e| {
+            PortError::from_source(PortErrorKind::Internal, format!("streams token: {e}"), e)
+        })?;
         let gateway_base_url = parsed
             .gateway_base_url
             .map(|s| s.trim().trim_end_matches('/').to_string())

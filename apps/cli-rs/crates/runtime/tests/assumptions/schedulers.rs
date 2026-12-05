@@ -1938,7 +1938,7 @@ async fn local_first_remote_sync_configures_refreshes_on_401_and_backs_off_offli
         Duration::from_millis(100),
     );
 
-    let local_state = Arc::new(Mutex::new(WorkspaceRemoteSyncState::default()));
+    let local_state = Arc::new(parking_lot::Mutex::new(WorkspaceRemoteSyncState::default()));
     assert_eq!(
         tick_workspace_remote_sync(
             &runtime,
@@ -1952,7 +1952,7 @@ async fn local_first_remote_sync_configures_refreshes_on_401_and_backs_off_offli
     assert_eq!(cp.mint_count.load(Ordering::SeqCst), 0);
 
     let ws_cloud = WorkspaceId("ws_cloud_1".to_string());
-    let sync_state = Arc::new(Mutex::new(WorkspaceRemoteSyncState::default()));
+    let sync_state = Arc::new(parking_lot::Mutex::new(WorkspaceRemoteSyncState::default()));
     let next1 = tick_workspace_remote_sync(&runtime, &ws_cloud, &sync_state, 1_000_000)
         .await
         .expect("scheduled next wake");
@@ -2002,7 +2002,7 @@ async fn local_first_remote_sync_configures_refreshes_on_401_and_backs_off_offli
         .await
         .expect("offline backoff 2");
     assert_eq!(backoff2, 1_865_000);
-    assert_eq!(sync_state.lock().unwrap().consecutive_failures, 2);
+    assert_eq!(sync_state.lock().consecutive_failures, 2);
 
     runtime.shutdown().await;
 }

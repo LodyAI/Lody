@@ -168,12 +168,11 @@ pub(crate) async fn handle_preview_candidate_report(
     if let Ok(Err(err)) = exec_res {
         return session_control_ok(
             headers,
-            &[json!({
-                "type": "session/preview-candidate-report_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": err.to_string(),
-            })],
+            &[crate::error_map::session_control_err_envelope(
+                "session/preview-candidate-report_response",
+                &session_id_str,
+                &err,
+            )],
         );
     }
 

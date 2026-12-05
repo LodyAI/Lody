@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use parking_lot::RwLock;
+use std::sync::Arc;
 
 pub(crate) struct LocalWorkspaceBundleService {
     machine_id: String,
@@ -26,13 +27,12 @@ impl LocalWorkspaceBundleService {
     }
 
     pub(crate) fn attach_data_plane(&self, data_plane: Arc<dyn DataPlaneSyncPort>) {
-        *self.data_plane.write().expect("bundle dp lock") = Some(data_plane);
+        *self.data_plane.write() = Some(data_plane);
     }
 
     fn require_dp(&self) -> PortResult<Arc<dyn DataPlaneSyncPort>> {
         self.data_plane
             .read()
-            .expect("bundle dp lock")
             .clone()
             .ok_or_else(|| {
                 PortError::new(

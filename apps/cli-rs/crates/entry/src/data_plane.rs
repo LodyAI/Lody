@@ -15,7 +15,8 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
@@ -144,13 +145,13 @@ impl DataPlaneHub {
                 }
             });
             let plane = MachineMonitorPlane::new(machine_id, sampler, clock, shutdown, broadcast);
-            *hub.machine_monitor.lock().expect("dp mm lock") = Some(plane);
+            *hub.machine_monitor.lock() = Some(plane);
         }
         hub
     }
 
     fn fire_room_changed(&self, workspace_id: &str, room: &DataPlaneRoom) {
-        let cb = self.on_room_changed.lock().expect("dp cb lock").clone();
+        let cb = self.on_room_changed.lock().clone();
         if let Some(f) = cb {
             f(&WorkspaceId(workspace_id.to_string()), room);
         }
@@ -164,8 +165,7 @@ impl DataPlaneHub {
         {
             let mut active = self
                 .active_session_presence
-                .lock()
-                .expect("dp session presence lock");
+                .lock();
             let key = (workspace_id.to_string(), session_id.to_string());
             match &status {
                 Some(s) => {
@@ -186,7 +186,7 @@ impl DataPlaneHub {
             return;
         };
         let targets: Vec<mpsc::UnboundedSender<String>> = {
-            let map = self.presence_receivers.lock().expect("dp presence lock");
+            let map = self.presence_receivers.lock();
             map.iter()
                 .filter(|((_, ws), _)| ws == workspace_id)
                 .map(|(_, tx)| tx.clone())
@@ -218,7 +218,6 @@ impl DataPlaneHub {
         let already = self
             .registered_workspaces
             .lock()
-            .expect("dp reg lock")
             .contains(workspace_id);
         if already {
             return;
@@ -237,7 +236,6 @@ impl DataPlaneHub {
         if ok {
             self.registered_workspaces
                 .lock()
-                .expect("dp reg lock")
                 .insert(workspace_id.to_string());
             data_plane_span("register_local_machine", workspace_id, "meta").in_scope(|| {
                 emit_parity_event(&ParityTraceEvent::MachineRegistered {
@@ -288,7 +286,7 @@ impl DataPlaneHub {
         }
         let key = (conn_id, workspace_id.to_string());
         let is_new = {
-            let mut map = self.presence_receivers.lock().expect("dp presence lock");
+            let mut map = self.presence_receivers.lock();
             if let std::collections::btree_map::Entry::Vacant(e) = map.entry(key) {
                 e.insert(tx.clone());
                 true
@@ -307,7 +305,7 @@ impl DataPlaneHub {
             return;
         };
         let targets: Vec<(String, mpsc::UnboundedSender<String>)> = {
-            let map = self.presence_receivers.lock().expect("dp presence lock");
+            let map = self.presence_receivers.lock();
             map.iter()
                 .map(|((_, ws), tx)| (ws.clone(), tx.clone()))
                 .collect()
@@ -336,8 +334,7 @@ impl DataPlaneHub {
         let active_sessions: Vec<(String, String, Value)> = {
             let map = self
                 .active_session_presence
-                .lock()
-                .expect("dp session presence lock");
+                .lock();
             map.iter()
                 .map(|((ws, sid), st)| (ws.clone(), sid.clone(), st.clone()))
                 .collect()
@@ -376,20 +373,17 @@ impl DataPlaneHub {
     fn register_connection(&self, conn_id: u64, tx: mpsc::UnboundedSender<String>) {
         self.connections
             .lock()
-            .expect("dp conn lock")
             .insert(conn_id, tx);
     }
 
     fn unregister_connection(&self, conn_id: u64) {
         self.connections
             .lock()
-            .expect("dp conn lock")
             .remove(&conn_id);
         self.presence_receivers
             .lock()
-            .expect("dp presence lock")
             .retain(|(id, _), _| *id != conn_id);
-        let mut rooms = self.rooms.lock().expect("dp rooms lock");
+        let mut rooms = self.rooms.lock();
         rooms.retain(|_, subs| {
             subs.retain(|s| s.conn_id != conn_id);
             !subs.is_empty()
@@ -405,7 +399,7 @@ impl DataPlaneHub {
         last_sent_version: Option<String>,
         tx: mpsc::UnboundedSender<String>,
     ) {
-        let mut rooms = self.rooms.lock().expect("dp rooms lock");
+        let mut rooms = self.rooms.lock();
         let list = rooms
             .entry((workspace_id.to_string(), room.clone()))
             .or_default();
@@ -433,7 +427,7 @@ impl DataPlaneHub {
         room: &DataPlaneRoom,
         version: Option<String>,
     ) {
-        let mut rooms = self.rooms.lock().expect("dp rooms lock");
+        let mut rooms = self.rooms.lock();
         if let Some(list) = rooms.get_mut(&(workspace_id.to_string(), room.clone()))
             && let Some(sub) = list
                 .iter_mut()
@@ -444,7 +438,7 @@ impl DataPlaneHub {
     }
 
     fn leave(&self, conn_id: u64, workspace_id: &str, peer_id: &str, room: &DataPlaneRoom) {
-        let mut rooms = self.rooms.lock().expect("dp rooms lock");
+        let mut rooms = self.rooms.lock();
         if let Some(list) = rooms.get_mut(&(workspace_id.to_string(), room.clone())) {
             list.retain(|s| !(s.conn_id == conn_id && s.peer_id == peer_id));
             if list.is_empty() {
@@ -454,7 +448,7 @@ impl DataPlaneHub {
     }
 
     fn detach(&self, conn_id: u64, workspace_id: &str, peer_id: &str) {
-        let mut rooms = self.rooms.lock().expect("dp rooms lock");
+        let mut rooms = self.rooms.lock();
         rooms.retain(|(ws, _), list| {
             if ws == workspace_id {
                 list.retain(|s| !(s.conn_id == conn_id && s.peer_id == peer_id));
@@ -469,7 +463,7 @@ impl DataPlaneHub {
         room: &DataPlaneRoom,
         exclude_peer_id: &str,
     ) -> Vec<PeerSubscription> {
-        let rooms = self.rooms.lock().expect("dp rooms lock");
+        let rooms = self.rooms.lock();
         rooms
             .get(&(workspace_id.to_string(), room.clone()))
             .map(|list| {
@@ -486,7 +480,7 @@ impl DataPlaneHub {
         workspace_id: &str,
         room: &DataPlaneRoom,
     ) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.room_push_locks.lock().expect("dp room push lock");
+        let mut locks = self.room_push_locks.lock();
         Arc::clone(
             locks
                 .entry((workspace_id.to_string(), room.clone()))
@@ -495,7 +489,7 @@ impl DataPlaneHub {
     }
 
     fn all_subscribers(&self, workspace_id: &str, room: &DataPlaneRoom) -> Vec<PeerSubscription> {
-        let rooms = self.rooms.lock().expect("dp rooms lock");
+        let rooms = self.rooms.lock();
         rooms
             .get(&(workspace_id.to_string(), room.clone()))
             .cloned()
@@ -503,7 +497,7 @@ impl DataPlaneHub {
     }
 
     fn broadcast_raw(&self, line: &str) {
-        let conns = self.connections.lock().expect("dp conn lock");
+        let conns = self.connections.lock();
         for tx in conns.values() {
             tx.send(line.to_string())
                 .log_trace_if_err("data_plane.broadcast_line");
@@ -518,7 +512,7 @@ pub struct DataPlaneBroadcaster {
 
 impl DataPlaneBroadcaster {
     pub fn set_room_changed_callback(&self, cb: RoomChangedCallback) {
-        *self.hub.on_room_changed.lock().expect("dp cb lock") = Some(cb);
+        *self.hub.on_room_changed.lock() = Some(cb);
     }
 
     pub async fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
@@ -1343,7 +1337,7 @@ async fn handle_client_line(
                     line.push('\n');
                     hub.broadcast_raw(&line);
                 }
-                let plane = hub.machine_monitor.lock().expect("dp mm lock").clone();
+                let plane = hub.machine_monitor.lock().clone();
                 if let Some(plane) = plane {
                     plane.handle_incoming(workspace_id, data_b64);
                 }

@@ -465,19 +465,8 @@ fn mcp_tool_result(payload: &Value, is_error: bool) -> Value {
     })
 }
 
-fn mcp_error_code(kind: PortErrorKind) -> &'static str {
-    match kind {
-        PortErrorKind::InvalidInput => "INVALID_INPUT",
-        PortErrorKind::Unauthorized => "UNAUTHORIZED",
-        PortErrorKind::Forbidden => "FORBIDDEN",
-        PortErrorKind::NotFound => "NOT_FOUND",
-        PortErrorKind::Conflict => "CONFLICT",
-        PortErrorKind::CapabilityUnavailable => "CAPABILITY_UNAVAILABLE",
-        PortErrorKind::EntitlementReadOnly => "ENTITLEMENT_READ_ONLY",
-        PortErrorKind::Timeout => "TIMEOUT",
-        PortErrorKind::Unavailable => "UNAVAILABLE",
-        PortErrorKind::Internal => "INTERNAL",
-    }
+fn mcp_error_code(err: &PortError) -> &'static str {
+    crate::error_map::mcp_tool_error_code(err)
 }
 
 async fn execute_tool_call(
@@ -795,7 +784,7 @@ async fn execute_tool_call(
                         Ok(Err(err)) => mcp_tool_result(
                             &json!({
                                 "ok": false,
-                                "code": mcp_error_code(err.kind),
+                                "code": mcp_error_code(&err),
                                 "error": err.message,
                             }),
                             true,
@@ -832,7 +821,7 @@ async fn execute_tool_call(
                     Ok(Err(err)) => mcp_tool_result(
                         &json!({
                             "ok": false,
-                            "code": mcp_error_code(err.kind),
+                            "code": mcp_error_code(&err),
                             "error": err.message,
                         }),
                         true,
@@ -852,7 +841,7 @@ async fn execute_tool_call(
                 Ok(Err(err)) => mcp_tool_result(
                     &json!({
                         "ok": false,
-                        "code": mcp_error_code(err.kind),
+                        "code": mcp_error_code(&err),
                         "error": err.message,
                     }),
                     true,
@@ -971,7 +960,7 @@ async fn execute_tool_call(
                 Ok(Err(err)) => mcp_tool_result(
                     &json!({
                         "ok": false,
-                        "code": mcp_error_code(err.kind),
+                        "code": mcp_error_code(&err),
                         "error": err.message,
                     }),
                     true,
@@ -1038,7 +1027,7 @@ async fn execute_tool_call(
                             mcp_tool_result(&json!({ "error": "unexpected response" }), true)
                         }
                         Ok(Err(err)) => mcp_tool_result(
-                            &json!({ "ok": false, "code": mcp_error_code(err.kind), "error": err.message }),
+                            &json!({ "ok": false, "code": mcp_error_code(&err), "error": err.message }),
                             true,
                         ),
                         Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
@@ -1065,7 +1054,7 @@ async fn execute_tool_call(
                             mcp_tool_result(&json!({ "error": "unexpected response" }), true)
                         }
                         Ok(Err(err)) => mcp_tool_result(
-                            &json!({ "ok": false, "code": mcp_error_code(err.kind), "error": err.message }),
+                            &json!({ "ok": false, "code": mcp_error_code(&err), "error": err.message }),
                             true,
                         ),
                         Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
@@ -1109,7 +1098,7 @@ async fn execute_tool_call(
                             mcp_tool_result(&json!({ "error": "unexpected response" }), true)
                         }
                         Ok(Err(err)) => mcp_tool_result(
-                            &json!({ "ok": false, "code": mcp_error_code(err.kind), "error": err.message }),
+                            &json!({ "ok": false, "code": mcp_error_code(&err), "error": err.message }),
                             true,
                         ),
                         Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
@@ -1146,7 +1135,7 @@ async fn execute_tool_call(
                             mcp_tool_result(&json!({ "error": "unexpected response" }), true)
                         }
                         Ok(Err(err)) => mcp_tool_result(
-                            &json!({ "ok": false, "code": mcp_error_code(err.kind), "error": err.message }),
+                            &json!({ "ok": false, "code": mcp_error_code(&err), "error": err.message }),
                             true,
                         ),
                         Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
@@ -1223,7 +1212,7 @@ async fn execute_tool_call(
                 }
                 Ok(Ok(_)) => mcp_tool_result(&json!({ "error": "unexpected response" }), true),
                 Ok(Err(err)) => mcp_tool_result(
-                    &json!({ "ok": false, "code": mcp_error_code(err.kind), "error": err.message }),
+                    &json!({ "ok": false, "code": mcp_error_code(&err), "error": err.message }),
                     true,
                 ),
                 Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
@@ -1658,11 +1647,10 @@ async fn process_single_jsonrpc(
         })),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32602, "message": "missing tool name" }
-                }));
+                return Some(crate::error_map::mcp_jsonrpc_error(
+                    id,
+                    &PortError::new(PortErrorKind::InvalidInput, "missing tool name"),
+                ));
             };
             let args = params
                 .get("arguments")
@@ -1675,11 +1663,10 @@ async fn process_single_jsonrpc(
                 "result": tool_res,
             }))
         }
-        _ => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") }
-        })),
+        _ => Some(crate::error_map::mcp_jsonrpc_error(
+            id,
+            &PortError::new(PortErrorKind::NotFound, format!("Method not found: {method}")),
+        )),
     }
 }
 

@@ -1,11 +1,12 @@
+use crate::error_map;
 use crate::ipc::{ServerState, check_token};
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, ScheduleEditPatch, SessionId, UserId, VerifiedPrincipal,
-    WorkspaceId,
+    AppCommand, AppQuery, AppResponse, ErrorCode, PortError, PortErrorKind, ScheduleEditPatch,
+    SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -31,14 +32,10 @@ pub(crate) async fn handle_schedule_control(
         .and_then(Value::as_str)
         .unwrap_or("");
     if !req_machine.is_empty() && req_machine != st.machine_id {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "ok": false,
-                "error": "SCHEDULE_MACHINE_MISMATCH",
-            })),
-        )
-            .into_response();
+        return error_map::http_json_error(&PortError::with_code(
+            ErrorCode::MachineIdMismatch,
+            "SCHEDULE_MACHINE_MISMATCH",
+        ));
     }
     let Some(ws_str) = payload
         .get("workspaceId")
@@ -121,22 +118,11 @@ pub(crate) async fn handle_schedule_control(
                     })),
                 )
                     .into_response(),
-                Ok(Err(err)) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "ok": false,
-                        "error": err.message,
-                    })),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
-                        "ok": false,
-                        "error": err.to_string(),
-                    })),
-                )
-                    .into_response(),
+                Ok(Err(err)) => error_map::ok_false_envelope(&err),
+                Err(err) => error_map::http_json_error(&PortError::new(
+                    PortErrorKind::Internal,
+                    err.to_string(),
+                )),
             }
         }
         "show" => {
@@ -166,16 +152,11 @@ pub(crate) async fn handle_schedule_control(
                     Json(json!({ "ok": false, "error": "unexpected schedule response" })),
                 )
                     .into_response(),
-                Ok(Err(err)) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": false, "error": err.message })),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": err.to_string() })),
-                )
-                    .into_response(),
+                Ok(Err(err)) => error_map::ok_false_envelope(&err),
+                Err(err) => error_map::http_json_error(&PortError::new(
+                    PortErrorKind::Internal,
+                    err.to_string(),
+                )),
             }
         }
         "pause" => {
@@ -215,16 +196,11 @@ pub(crate) async fn handle_schedule_control(
                     Json(json!({ "ok": false, "error": "unexpected schedule response" })),
                 )
                     .into_response(),
-                Ok(Err(err)) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": false, "error": err.message })),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": err.to_string() })),
-                )
-                    .into_response(),
+                Ok(Err(err)) => error_map::ok_false_envelope(&err),
+                Err(err) => error_map::http_json_error(&PortError::new(
+                    PortErrorKind::Internal,
+                    err.to_string(),
+                )),
             }
         }
         "propose" => {
@@ -267,16 +243,11 @@ pub(crate) async fn handle_schedule_control(
                     Json(json!({ "ok": false, "error": "unexpected schedule response" })),
                 )
                     .into_response(),
-                Ok(Err(err)) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": false, "error": err.message })),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": err.to_string() })),
-                )
-                    .into_response(),
+                Ok(Err(err)) => error_map::ok_false_envelope(&err),
+                Err(err) => error_map::http_json_error(&PortError::new(
+                    PortErrorKind::Internal,
+                    err.to_string(),
+                )),
             }
         }
         "propose_edit" => {
@@ -326,16 +297,11 @@ pub(crate) async fn handle_schedule_control(
                     Json(json!({ "ok": false, "error": "unexpected schedule response" })),
                 )
                     .into_response(),
-                Ok(Err(err)) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": false, "error": err.message })),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": err.to_string() })),
-                )
-                    .into_response(),
+                Ok(Err(err)) => error_map::ok_false_envelope(&err),
+                Err(err) => error_map::http_json_error(&PortError::new(
+                    PortErrorKind::Internal,
+                    err.to_string(),
+                )),
             }
         }
         other => (
@@ -362,14 +328,10 @@ pub(crate) async fn handle_automation_control(
         .and_then(Value::as_str)
         .unwrap_or("");
     if !req_machine.is_empty() && req_machine != st.machine_id {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "ok": false,
-                "error": "AUTOMATION_MACHINE_MISMATCH",
-            })),
-        )
-            .into_response();
+        return error_map::http_json_error(&PortError::with_code(
+            ErrorCode::MachineIdMismatch,
+            "AUTOMATION_MACHINE_MISMATCH",
+        ));
     }
     let Some(ws_str) = payload
         .get("workspaceId")
@@ -419,14 +381,7 @@ pub(crate) async fn handle_automation_control(
             })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": false,
-                "error": err.message,
-            })),
-        )
-            .into_response(),
+        Err(err) => error_map::ok_false_envelope(&err),
     }
 }
 
@@ -443,14 +398,10 @@ pub(crate) async fn handle_workspace_bundle(
         .and_then(Value::as_str)
         .unwrap_or("");
     if !req_machine.is_empty() && req_machine != st.machine_id {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "ok": false,
-                "error": "WORKSPACE_BUNDLE_MACHINE_MISMATCH",
-            })),
-        )
-            .into_response();
+        return error_map::http_json_error(&PortError::with_code(
+            ErrorCode::MachineIdMismatch,
+            "WORKSPACE_BUNDLE_MACHINE_MISMATCH",
+        ));
     }
     let Some(ws_str) = payload
         .get("workspaceId")
@@ -511,16 +462,11 @@ pub(crate) async fn handle_workspace_bundle(
                     })),
                 )
                     .into_response(),
-                Ok(Err(err)) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": false, "error": err.message })),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": err.to_string() })),
-                )
-                    .into_response(),
+                Ok(Err(err)) => error_map::ok_false_envelope(&err),
+                Err(err) => error_map::http_json_error(&PortError::new(
+                    PortErrorKind::Internal,
+                    err.to_string(),
+                )),
             }
         }
         "import" => {
@@ -554,16 +500,11 @@ pub(crate) async fn handle_workspace_bundle(
                     })),
                 )
                     .into_response(),
-                Ok(Err(err)) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": false, "error": err.message })),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": err.to_string() })),
-                )
-                    .into_response(),
+                Ok(Err(err)) => error_map::ok_false_envelope(&err),
+                Err(err) => error_map::http_json_error(&PortError::new(
+                    PortErrorKind::Internal,
+                    err.to_string(),
+                )),
             }
         }
         other => (

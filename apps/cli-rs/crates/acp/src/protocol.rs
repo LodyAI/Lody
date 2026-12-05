@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::process::{Child, ChildStdin};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::time::Duration;
 
 #[derive(Debug, Default)]
@@ -26,7 +26,6 @@ impl ProtocolVersionCache {
         let key = Self::cache_key(agent_identity_key, version_key);
         self.entries
             .lock()
-            .expect("proto cache lock")
             .get(&key)
             .copied()
     }
@@ -40,7 +39,6 @@ impl ProtocolVersionCache {
         let key = Self::cache_key(agent_identity_key, version_key);
         self.entries
             .lock()
-            .expect("proto cache lock")
             .insert(key, version);
     }
 }

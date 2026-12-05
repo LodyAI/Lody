@@ -1946,6 +1946,7 @@ dependencies = [
  "hex",
  "lody-ports",
  "lody-telemetry",
+ "parking_lot",
  "portable-pty",
  "reqwest 0.13.5",
  "serde",
@@ -1983,6 +1984,7 @@ dependencies = [
  "lody-ports",
  "lody-telemetry",
  "loro",
+ "parking_lot",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -2017,6 +2019,7 @@ dependencies = [
  "loro-repo-crypto",
  "loro-repo-engine",
  "loro-repo-types",
+ "parking_lot",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2036,6 +2039,7 @@ dependencies = [
  "lody-app",
  "lody-telemetry",
  "loro",
+ "parking_lot",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2058,6 +2062,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2067,6 +2072,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2080,6 +2086,7 @@ dependencies = [
  "lody-kernel",
  "lody-ports",
  "lody-telemetry",
+ "parking_lot",
  "serde_json",
  "sha2 0.11.1",
  "sysinfo",
@@ -2094,6 +2101,7 @@ version = "0.1.0"
 dependencies = [
  "lody-ports",
  "lody-telemetry",
+ "parking_lot",
  "reqwest 0.13.5",
  "rquickjs",
  "serde",
@@ -2118,6 +2126,7 @@ dependencies = [
  "hex",
  "lody-ports",
  "lody-telemetry",
+ "parking_lot",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2149,6 +2158,7 @@ dependencies = [
  "ignore",
  "lody-ports",
  "lody-telemetry",
+ "parking_lot",
  "rusqlite",
  "serde",
  "serde_json",

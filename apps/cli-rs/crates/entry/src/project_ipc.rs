@@ -15,22 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn map_project_control_error(err: &PortError) -> (&'static str, String) {
-    if let Some(stripped) = err.message.strip_prefix("path_invalid:") {
-        return ("path_invalid", stripped.trim().to_string());
-    }
-    let code = match err.kind {
-        PortErrorKind::InvalidInput => "invalid_request",
-        PortErrorKind::Unauthorized
-        | PortErrorKind::Forbidden
-        | PortErrorKind::EntitlementReadOnly => "access_denied",
-        PortErrorKind::NotFound => "local_project_not_found",
-        PortErrorKind::Conflict => "already_exists",
-        PortErrorKind::Unavailable
-        | PortErrorKind::CapabilityUnavailable
-        | PortErrorKind::Timeout => "daemon_unavailable",
-        PortErrorKind::Internal => "execution_failed",
-    };
-    (code, err.message.clone())
+    crate::error_map::project_control_error_code(err)
 }
 
 fn project_control_err_json(kind: &str, err: &PortError) -> Json<Value> {

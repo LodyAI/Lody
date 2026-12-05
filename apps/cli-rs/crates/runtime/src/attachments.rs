@@ -10,7 +10,8 @@ use lody_ports::{
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use parking_lot::RwLock;
+use std::sync::Arc;
 
 const ALLOWED_IMAGE_MIME_TYPES: &[(&str, &str)] = &[
     ("image/png", "png"),
@@ -42,13 +43,12 @@ impl LocalSessionAttachmentStore {
     }
 
     pub(crate) fn set_data_dir(&self, data_dir: PathBuf) {
-        *self.data_dir.write().expect("attachments data_dir lock") = data_dir;
+        *self.data_dir.write() = data_dir;
     }
 
     fn root_dir(&self) -> PathBuf {
         self.data_dir
             .read()
-            .expect("attachments data_dir lock")
             .clone()
     }
 }

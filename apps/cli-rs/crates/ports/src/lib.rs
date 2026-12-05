@@ -45,7 +45,7 @@ pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
     encode_uri_component,
 };
-pub use error::{PortError, PortErrorKind, PortResult};
+pub use error::{ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult};
 pub use execution::{
     AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,

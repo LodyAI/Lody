@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod automation;
+pub mod error;
 pub mod inbox;
 pub mod pr_poller;
 pub mod schedule;
@@ -18,6 +19,7 @@ pub use automation::{
     format_managed_run_summary, next_supervisor_wake_deadline_ms, parse_github_pr_url,
     pull_request_checkpoint_id, workflow_checkpoint_id,
 };
+pub use error::KernelError;
 pub use inbox::{InboxAdmitOutcome, InboxEntry, InboxState};
 pub use pr_poller::{
     PR_POLLER_BASE_COOLDOWN_MS, PR_POLLER_DEFAULT_CAPACITY, PR_POLLER_DEFAULT_REFILL_PER_SEC,

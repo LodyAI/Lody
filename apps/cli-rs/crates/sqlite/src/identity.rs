@@ -11,7 +11,8 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use uuid::Uuid;
 
 const MACHINE_ID_FILE_NAME: &str = "machine-id";
@@ -420,7 +421,6 @@ impl LocalMachineIdentityStore {
         if let Some(cached) = self
             .cached_probe
             .lock()
-            .expect("hardware probe lock")
             .clone()
         {
             return cached;
@@ -428,11 +428,11 @@ impl LocalMachineIdentityStore {
         match (self.probe)() {
             HardwareProbeResult::Ok(raw) => {
                 let normalized = normalize_hardware_id(&raw);
-                *self.cached_probe.lock().expect("hardware probe lock") = Some(normalized.clone());
+                *self.cached_probe.lock() = Some(normalized.clone());
                 normalized
             }
             HardwareProbeResult::Unavailable => {
-                *self.cached_probe.lock().expect("hardware probe lock") = Some(None);
+                *self.cached_probe.lock() = Some(None);
                 None
             }
             HardwareProbeResult::TransientError => None,

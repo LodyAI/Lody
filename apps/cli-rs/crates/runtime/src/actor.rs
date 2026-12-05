@@ -18,10 +18,11 @@ use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, ResultOpaqueObserveExt as _, emit_parity_event,
     session_turn_span,
 };
+use parking_lot::RwLock;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -1038,7 +1039,7 @@ impl SessionActor {
     }
 
     fn build_mcp_mounts(&self, cwd: &std::path::Path) -> Vec<McpServerMount> {
-        let ep_opt = self.mcp_endpoint.read().expect("mcp endpoint lock").clone();
+        let ep_opt = self.mcp_endpoint.read().clone();
         if let Some(ep) = ep_opt {
             let workdir_b64 = URL_SAFE_NO_PAD.encode(cwd.to_string_lossy().as_bytes());
             let headers = vec![

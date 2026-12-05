@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::thread;
 
 const SCROLLBACK_MAX_BYTES: usize = 512 * 1024;
@@ -194,7 +195,7 @@ fn decode_streaming_utf8(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
 
 impl PtyPort for PortablePtyManager {
     fn list_session_terminals(&self, session_id: &SessionId) -> Vec<TerminalSnapshot> {
-        let guard = self.shared.lock().expect("pty lock");
+        let guard = self.shared.lock();
         let Some(ids) = guard.session_index.get(&session_id.0) else {
             return Vec::new();
         };
@@ -219,7 +220,7 @@ impl PtyPort for PortablePtyManager {
         }
 
         {
-            let guard = self.shared.lock().expect("pty lock");
+            let guard = self.shared.lock();
             let current_count = guard
                 .session_index
                 .get(&spec.session_id.0)
@@ -276,7 +277,7 @@ impl PtyPort for PortablePtyManager {
         let initial_title = basename_for_title(&spec.cwd);
 
         {
-            let mut guard = self.shared.lock().expect("pty lock");
+            let mut guard = self.shared.lock();
             let current_count = guard
                 .session_index
                 .get(&spec.session_id.0)
@@ -328,7 +329,7 @@ impl PtyPort for PortablePtyManager {
                             continue;
                         }
                         let (sinks, title_update) = {
-                            let mut guard = reader_shared.lock().expect("pty lock");
+                            let mut guard = reader_shared.lock();
                             let sinks: Vec<Arc<dyn TerminalEventSink>> =
                                 guard.sinks.values().cloned().collect();
                             let mut title_changed = None;
@@ -384,7 +385,7 @@ impl PtyPort for PortablePtyManager {
                 .and_then(|s| s.signal().map(ToOwned::to_owned));
 
             let sinks = {
-                let mut guard = reader_shared.lock().expect("pty lock");
+                let mut guard = reader_shared.lock();
                 if let Some(removed) = guard.records.remove(&reader_tid)
                     && let Some(set) = guard.session_index.get_mut(&removed.session_id.0)
                 {
@@ -418,7 +419,7 @@ impl PtyPort for PortablePtyManager {
         cols: u16,
         rows: u16,
     ) -> PortResult<TerminalAttachReplay> {
-        let guard = self.shared.lock().expect("pty lock");
+        let guard = self.shared.lock();
         let entry = guard.records.get(terminal_id).ok_or_else(|| {
             PortError::new(
                 PortErrorKind::NotFound,
@@ -441,7 +442,7 @@ impl PtyPort for PortablePtyManager {
     }
 
     fn write_terminal_input(&self, terminal_id: &str, data: &str) -> PortResult<()> {
-        let mut guard = self.shared.lock().expect("pty lock");
+        let mut guard = self.shared.lock();
         let entry = guard.records.get_mut(terminal_id).ok_or_else(|| {
             PortError::new(
                 PortErrorKind::NotFound,
@@ -461,7 +462,7 @@ impl PtyPort for PortablePtyManager {
     }
 
     fn resize_terminal(&self, terminal_id: &str, cols: u16, rows: u16) -> PortResult<()> {
-        let guard = self.shared.lock().expect("pty lock");
+        let guard = self.shared.lock();
         let entry = guard.records.get(terminal_id).ok_or_else(|| {
             PortError::new(
                 PortErrorKind::NotFound,
@@ -481,7 +482,7 @@ impl PtyPort for PortablePtyManager {
 
     fn close_terminal(&self, terminal_id: &str) -> PortResult<()> {
         let removed = {
-            let mut guard = self.shared.lock().expect("pty lock");
+            let mut guard = self.shared.lock();
             let entry = guard.records.remove(terminal_id);
             if let Some(ref e) = entry
                 && let Some(set) = guard.session_index.get_mut(&e.session_id.0)
@@ -501,7 +502,7 @@ impl PtyPort for PortablePtyManager {
 
     fn close_session_terminals(&self, session_id: &SessionId) {
         let entries = {
-            let mut guard = self.shared.lock().expect("pty lock");
+            let mut guard = self.shared.lock();
             let Some(ids) = guard.session_index.remove(&session_id.0) else {
                 return;
             };
@@ -516,7 +517,7 @@ impl PtyPort for PortablePtyManager {
 
     fn close_all_terminals(&self) {
         let entries = {
-            let mut guard = self.shared.lock().expect("pty lock");
+            let mut guard = self.shared.lock();
             guard.session_index.clear();
             guard.records.drain().map(|(_, v)| v).collect::<Vec<_>>()
         };
@@ -528,12 +529,11 @@ impl PtyPort for PortablePtyManager {
     fn register_sink(&self, sink_id: u64, sink: Arc<dyn TerminalEventSink>) {
         self.shared
             .lock()
-            .expect("pty lock")
             .sinks
             .insert(sink_id, sink);
     }
 
     fn unregister_sink(&self, sink_id: u64) {
-        self.shared.lock().expect("pty lock").sinks.remove(&sink_id);
+        self.shared.lock().sinks.remove(&sink_id);
     }
 }

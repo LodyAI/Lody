@@ -17,7 +17,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 pub const TURN_DIFF_APPLICATION_ID: i32 = 0x4c54_4431;
 pub const TURN_DIFF_SCHEMA_VERSION: i32 = 2;
@@ -511,7 +512,7 @@ impl SqliteTurnDiffStore {
                 "Turn-diff store is read-only.",
             ));
         }
-        let mut conn = self.conn.lock().expect("turn-diff lock");
+        let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql)?;
@@ -579,7 +580,7 @@ impl SqliteTurnDiffStore {
         };
         let expires_at_ms = captured_at_ms.saturating_add(self.cfg.retention_days * DAY_MS);
 
-        let mut conn = self.conn.lock().expect("turn-diff lock");
+        let mut conn = self.conn.lock();
 
         let existing_turn: Option<(i64, i64, i64)> = conn
             .query_row(
@@ -740,7 +741,7 @@ impl SqliteTurnDiffStore {
         turn_id: &str,
         now_ms: i64,
     ) -> PortResult<Vec<DiffFileEntry>> {
-        let conn = self.conn.lock().expect("turn-diff lock");
+        let conn = self.conn.lock();
         query_turn_files(&conn, owner_id, turn_id, now_ms)
     }
 
@@ -752,7 +753,7 @@ impl SqliteTurnDiffStore {
         now_ms: i64,
         max_raw_bytes: Option<usize>,
     ) -> PortResult<ReconstructedSnapshotPair> {
-        let conn = self.conn.lock().expect("turn-diff lock");
+        let conn = self.conn.lock();
         let row: Option<(Option<i64>, Option<i64>, i64, i64)> = conn
             .query_row(
                 "SELECT tf.old_snapshot_id, tf.new_snapshot_id,
@@ -797,7 +798,7 @@ impl SqliteTurnDiffStore {
         path: &str,
         max_raw_bytes: Option<usize>,
     ) -> PortResult<TrackedLatestText> {
-        let conn = self.conn.lock().expect("turn-diff lock");
+        let conn = self.conn.lock();
         let row: Option<(Option<i64>, i64)> = conn
             .query_row(
                 "SELECT ph.snapshot_id, COALESCE(s.raw_size, 0)
@@ -833,7 +834,7 @@ impl SqliteTurnDiffStore {
                 "Turn-diff store is read-only.",
             ));
         }
-        let mut conn = self.conn.lock().expect("turn-diff lock");
+        let mut conn = self.conn.lock();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .log_warn_if_err("turn_diff.wal_checkpoint");
         let size_gc_triggered = self.total_storage_bytes() > self.cfg.max_storage_bytes;
@@ -915,7 +916,7 @@ impl SqliteTurnDiffStore {
     }
 
     pub fn stats(&self) -> PortResult<TurnDiffIntegrityStats> {
-        let conn = self.conn.lock().expect("turn-diff lock");
+        let conn = self.conn.lock();
         conn.query_row(
             "SELECT
                (SELECT COUNT(*) FROM turns WHERE evicted = 0),
@@ -1771,7 +1772,6 @@ impl LocalTurnDiffStore {
         if let Some(existing) = self
             .stores
             .lock()
-            .expect("diff stores lock")
             .get(workspace_id)
             .cloned()
         {
@@ -1781,7 +1781,7 @@ impl LocalTurnDiffStore {
         let store = Arc::new(SqliteTurnDiffStore::open(TurnDiffStoreConfig::new(
             db_path,
         ))?);
-        let mut guard = self.stores.lock().expect("diff stores lock");
+        let mut guard = self.stores.lock();
         Ok(Arc::clone(
             guard
                 .entry(workspace_id.to_string())
@@ -1907,7 +1907,6 @@ impl DiffStorePort for LocalTurnDiffStore {
         drop(
             self.stores
                 .lock()
-                .expect("diff stores lock")
                 .remove(&workspace_id.0),
         );
         let dir = self

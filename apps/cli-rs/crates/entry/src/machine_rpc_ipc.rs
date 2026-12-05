@@ -1,11 +1,12 @@
 use crate::acp_ipc::format_acp_binary_status_response;
+use crate::error_map;
 use crate::history_ipc::{execute_history_read_value, execute_history_write_value};
 use crate::ipc::{ServerState, check_token};
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use lody_app::{AppCommand, SessionId, VerifiedPrincipal, WorkspaceId};
+use lody_app::{AppCommand, ErrorCode, PortError, PortErrorKind, SessionId, VerifiedPrincipal, WorkspaceId};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -20,15 +21,8 @@ fn rpc_ok(result: Value) -> axum::response::Response {
         .into_response()
 }
 
-fn rpc_err(status: StatusCode, error: &str) -> axum::response::Response {
-    (
-        status,
-        Json(json!({
-            "ok": false,
-            "error": error,
-        })),
-    )
-        .into_response()
+fn rpc_port_err(err: &PortError) -> axum::response::Response {
+    error_map::http_json_error(err)
 }
 
 pub(crate) async fn handle_machine_rpc(
@@ -45,7 +39,10 @@ pub(crate) async fn handle_machine_rpc(
         .unwrap_or("")
         .trim();
     if !req_machine.is_empty() && req_machine != st.machine_id {
-        return rpc_err(StatusCode::FORBIDDEN, "machine_id_mismatch");
+        return rpc_port_err(&PortError::with_code(
+            ErrorCode::MachineIdMismatch,
+            "machine_id_mismatch",
+        ));
     }
     let method = payload
         .get("method")
@@ -53,7 +50,7 @@ pub(crate) async fn handle_machine_rpc(
         .unwrap_or("")
         .trim();
     if method.is_empty() {
-        return rpc_err(StatusCode::BAD_REQUEST, "missing method");
+        return rpc_port_err(&PortError::new(PortErrorKind::InvalidInput, "missing method"));
     }
     let ws_str = payload
         .get("workspaceId")
@@ -77,7 +74,10 @@ pub(crate) async fn handle_machine_rpc(
                 .unwrap_or("")
                 .to_string();
             if sid_str.is_empty() {
-                return rpc_err(StatusCode::BAD_REQUEST, "missing params.sessionId");
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "missing params.sessionId",
+                ));
             }
             let include_activity = params
                 .get("includeActivity")
@@ -117,7 +117,7 @@ pub(crate) async fn handle_machine_rpc(
                     "state": "unknown",
                     "error": err.to_string(),
                 })),
-                Err(err) => rpc_err(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
             }
         }
         "session/cancel" => {
@@ -128,7 +128,10 @@ pub(crate) async fn handle_machine_rpc(
                 .unwrap_or("")
                 .to_string();
             if sid_str.is_empty() {
-                return rpc_err(StatusCode::BAD_REQUEST, "missing params.sessionId");
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "missing params.sessionId",
+                ));
             }
             let service = Arc::clone(&st.service);
             let cmd = AppCommand::CancelSession {
@@ -149,7 +152,7 @@ pub(crate) async fn handle_machine_rpc(
                     "success": false,
                     "error": err.to_string(),
                 })),
-                Err(err) => rpc_err(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
             }
         }
         "machine/ping" => {
@@ -179,7 +182,10 @@ pub(crate) async fn handle_machine_rpc(
                 .unwrap_or("")
                 .to_string();
             if agent_type.is_empty() {
-                return rpc_err(StatusCode::BAD_REQUEST, "missing params.agentType");
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "missing params.agentType",
+                ));
             }
             let service = Arc::clone(&st.service);
             let agent_owned = agent_type.clone();
@@ -197,7 +203,7 @@ pub(crate) async fn handle_machine_rpc(
                     "status": "not-installed",
                     "error": err.to_string(),
                 })),
-                Err(err) => rpc_err(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
             }
         }
         "session/history-read" => {
@@ -208,7 +214,10 @@ pub(crate) async fn handle_machine_rpc(
                 .unwrap_or("")
                 .to_string();
             if sid_str.is_empty() {
-                return rpc_err(StatusCode::BAD_REQUEST, "missing params.sessionId");
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "missing params.sessionId",
+                ));
             }
             let query_obj = params.get("query").cloned().unwrap_or_else(|| json!({}));
             match execute_history_read_value(
@@ -221,7 +230,7 @@ pub(crate) async fn handle_machine_rpc(
             .await
             {
                 Ok(val) => rpc_ok(val),
-                Err(e) => rpc_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                Err(e) => rpc_port_err(&PortError::new(PortErrorKind::Internal, e)),
             }
         }
         "session/history-write" => {
@@ -238,10 +247,10 @@ pub(crate) async fn handle_machine_rpc(
                 .unwrap_or("")
                 .to_string();
             if sid_str.is_empty() || operation.is_empty() {
-                return rpc_err(
-                    StatusCode::BAD_REQUEST,
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::InvalidInput,
                     "missing params.sessionId or params.operation",
-                );
+                ));
             }
             let write_payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
             match execute_history_write_value(
@@ -254,12 +263,12 @@ pub(crate) async fn handle_machine_rpc(
             .await
             {
                 Ok(val) => rpc_ok(val),
-                Err(e) => rpc_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                Err(e) => rpc_port_err(&PortError::new(PortErrorKind::Internal, e)),
             }
         }
-        other => rpc_err(
-            StatusCode::BAD_REQUEST,
-            &format!("unsupported machine-rpc method '{other}'"),
-        ),
+        other => rpc_port_err(&PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("unsupported machine-rpc method '{other}'"),
+        )),
     }
 }

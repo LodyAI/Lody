@@ -31,7 +31,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use parking_lot::Mutex;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -608,7 +609,7 @@ struct SharedProcessState {
 
 impl SharedProcessState {
     fn write_json(&self, payload: &Value) -> PortResult<()> {
-        let mut guard = self.stdin.lock().expect("acp stdin lock");
+        let mut guard = self.stdin.lock();
         let Some(stdin) = guard.as_mut() else {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -640,7 +641,6 @@ impl SharedProcessState {
         let (tx, rx) = mpsc::channel();
         self.pending_rpc
             .lock()
-            .expect("pending_rpc lock")
             .insert(req_id, tx);
         if let Err(err) = self.write_json(&json!({
             "jsonrpc": "2.0",
@@ -650,7 +650,6 @@ impl SharedProcessState {
         })) {
             self.pending_rpc
                 .lock()
-                .expect("pending_rpc lock")
                 .remove(&req_id);
             return Err(Err(err));
         }
@@ -660,7 +659,6 @@ impl SharedProcessState {
             Err(_) => {
                 self.pending_rpc
                     .lock()
-                    .expect("pending_rpc lock")
                     .remove(&req_id);
                 Err(Err(PortError::new(
                     PortErrorKind::Timeout,
@@ -688,11 +686,9 @@ impl SharedProcessState {
         if self.terminated.swap(true, Ordering::SeqCst) {
             return;
         }
-        drop(self.stdin.lock().expect("acp stdin lock").take());
+        drop(self.stdin.lock().take());
         for _ in 0..10 {
-            if let Ok(mut child) = self.child.lock()
-                && let Ok(Some(_)) = child.try_wait()
-            {
+            if let Ok(Some(_)) = self.child.lock().try_wait() {
                 return;
             }
             thread::sleep(Duration::from_millis(15));
@@ -708,7 +704,8 @@ impl SharedProcessState {
                 .status()
                 .log_trace_if_err("acp.kill_pgid");
         }
-        if let Ok(mut child) = self.child.lock() {
+        {
+            let mut child = self.child.lock();
             child.kill().log_trace_if_err("acp.child_kill");
             child.wait().log_trace_if_err("acp.child_wait");
         }
@@ -1007,8 +1004,7 @@ impl StdioAcpSession {
             };
             *shared
                 .current_acp_session_id
-                .lock()
-                .expect("current_acp_session_id lock") = Some(sid.clone());
+                .lock() = Some(sid.clone());
             Ok((sid, protocol_version, advertises_activity, steer_capability))
         })();
 
@@ -1202,7 +1198,6 @@ impl AcpSessionPort for StdioAcpSession {
         self.shared
             .steer_waiters
             .lock()
-            .expect("steer_waiters lock")
             .insert(
                 steer_id.clone(),
                 SteerWaiter {
@@ -1251,7 +1246,6 @@ impl AcpSessionPort for StdioAcpSession {
             self.shared
                 .steer_waiters
                 .lock()
-                .expect("steer_waiters lock")
                 .remove(&steer_id);
             return Ok(SteerVerdict::NotApplied);
         }
@@ -1262,7 +1256,6 @@ impl AcpSessionPort for StdioAcpSession {
                 self.shared
                     .steer_waiters
                     .lock()
-                    .expect("steer_waiters lock")
                     .remove(&steer_id);
                 Ok(SteerVerdict::Unknown)
             }
@@ -1274,7 +1267,6 @@ impl AcpSessionPort for StdioAcpSession {
             .shared
             .pending_permissions
             .lock()
-            .expect("pending_permissions lock")
             .remove(&decision.request_id)
             .unwrap_or_else(|| json!(decision.request_id));
 
@@ -1342,7 +1334,7 @@ fn is_jsonrpc_invalid_request(err: &Value) -> bool {
 }
 
 fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Value) -> bool {
-    let mut guard = shared.steer_waiters.lock().expect("steer_waiters lock");
+    let mut guard = shared.steer_waiters.lock();
     let Some(key) = guard
         .iter()
         .find_map(|(k, w)| (w.rpc_id == rpc_id).then(|| k.clone()))
@@ -1413,7 +1405,7 @@ fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Val
 }
 
 fn notify_steer_waiters_on_turn_end(shared: &SharedProcessState, finished_prompt_id: u64) {
-    let mut guard = shared.steer_waiters.lock().expect("steer_waiters lock");
+    let mut guard = shared.steer_waiters.lock();
     let mut ready_unknown = Vec::new();
     for (key, waiter) in guard.iter_mut() {
         if !waiter.is_prompt_transport && waiter.target_prompt_id == finished_prompt_id {
@@ -1434,7 +1426,7 @@ fn notify_steer_waiters_on_turn_end(shared: &SharedProcessState, finished_prompt
 }
 
 fn drain_steer_waiters_as_unknown(shared: &SharedProcessState) {
-    let mut guard = shared.steer_waiters.lock().expect("steer_waiters lock");
+    let mut guard = shared.steer_waiters.lock();
     for (_, waiter) in guard.drain() {
         waiter
             .verdict_tx
@@ -1463,7 +1455,7 @@ fn try_apply_steer_notification(
         return false;
     };
 
-    let mut guard = shared.steer_waiters.lock().expect("steer_waiters lock");
+    let mut guard = shared.steer_waiters.lock();
     let matches_waiter = guard.get(steer_id).is_some_and(|w| {
         w.session_id == session_id && w.applied_notification_method == normalized_method
     });
@@ -1519,8 +1511,7 @@ fn run_stdout_reader(
                     {
                         *shared
                             .current_acp_session_id
-                            .lock()
-                            .expect("current_acp_session_id lock") = Some(sid.to_string());
+                            .lock() = Some(sid.to_string());
                     }
                 }
 
@@ -1531,7 +1522,6 @@ fn run_stdout_reader(
                 if let Some(tx) = shared
                     .pending_rpc
                     .lock()
-                    .expect("pending_rpc lock")
                     .remove(&id_num)
                 {
                     if let Some(err) = msg.get("error") {
@@ -1601,7 +1591,6 @@ fn run_stdout_reader(
                     let current_sid = shared
                         .current_acp_session_id
                         .lock()
-                        .expect("current_acp_session_id lock")
                         .clone();
                     if let Some(expected_sid) = current_sid
                         && let Some(activity) =
@@ -1621,14 +1610,12 @@ fn run_stdout_reader(
                     let target = shared
                         .mcp_http_bridges
                         .lock()
-                        .expect("mcp_http_bridges lock")
                         .get(&server_id)
                         .cloned()
                         .or_else(|| {
                             shared
                                 .mcp_http_bridges
                                 .lock()
-                                .expect("mcp_http_bridges lock")
                                 .values()
                                 .next()
                                 .cloned()
@@ -1697,7 +1684,6 @@ fn run_stdout_reader(
                     shared
                         .pending_permissions
                         .lock()
-                        .expect("pending_permissions lock")
                         .insert(req_id.clone(), raw_id);
                     sink.on_acp_event(AcpInboundEvent::PermissionRequest {
                         request_id: req_id.clone(),
@@ -1724,8 +1710,8 @@ fn run_stdout_reader(
     let exit_code = shared
         .child
         .lock()
+        .wait()
         .ok()
-        .and_then(|mut c| c.wait().ok())
         .and_then(|s| s.code());
     sink.on_acp_event(AcpInboundEvent::ProcessExited {
         exit_code,
@@ -1800,7 +1786,6 @@ fn dispatch_session_update(
                         shared
                             .current_acp_session_id
                             .lock()
-                            .expect("current_acp_session_id lock")
                             .as_deref(),
                     ) {
                         (Some(got), Some(expected)) => got == expected,

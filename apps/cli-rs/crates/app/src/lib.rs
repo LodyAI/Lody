@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+pub mod error;
+
+pub use error::{IntoPortError, kernel_error_to_port_error};
+pub use lody_kernel::KernelError;
 pub use lody_ports::{
     AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
@@ -12,7 +16,8 @@ pub use lody_ports::{
     BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
     ClockPort, CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
     DataPlaneSyncPort, DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
-    DirectoryChildEntry, DirectoryListPage, EntitlementStatus, EpochMs, FileSearchResult,
+    DirectoryChildEntry, DirectoryListPage, EntitlementStatus, EpochMs, ErrorCode, ErrorDisposition,
+    FileSearchResult,
     HistoryBlock, HistoryTurnRecord, IdGeneratorPort, InboxCategory, LocalImageSource,
     LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId, LocalProjectRecord,
     LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, LoroMetaSessionInfo,

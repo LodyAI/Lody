@@ -4,6 +4,7 @@ mod acp_ipc;
 mod attachments_ipc;
 mod controls_ipc;
 pub mod data_plane;
+pub mod error_map;
 mod history_ipc;
 pub mod ipc;
 mod machine_monitor_plane;
