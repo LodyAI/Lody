@@ -39,6 +39,7 @@ export function hasE2eeRemoteMachinePairing(
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
 const styles = stylex.create({
   disclosure: { display: 'flex', flexDirection: 'column', gap: space[2] },
+  dialog: { overflowY: 'auto', overscrollBehavior: 'contain' },
   body: { display: 'flex', flexDirection: 'column', gap: space[3] },
   actions: { display: 'flex', flexWrap: 'wrap', gap: space[2] },
   // One command line on dark ground, as it will look in the machine's terminal.
@@ -338,6 +339,7 @@ export function E2eeRemoteMachinePairingDialog({
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content
         width="36rem"
+        xstyle={styles.dialog}
         closeLabel={t('common.close', 'Close')}
         data-testid="e2ee-remote-machine-pairing-dialog"
       >
