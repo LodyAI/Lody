@@ -12669,7 +12669,7 @@ export class MessageHandler {
     const pendingRequests = this.pendingPermissionRequests.get(sessionId) ?? new Set<string>();
     pendingRequests.add(requestId);
     this.pendingPermissionRequests.set(sessionId, pendingRequests);
-    this.getTonboHold().beginWork(`permission:${requestId}`);
+    this.executionService.beginPermissionWait(sessionId, requestId);
 
     try {
       // The durable marker rides the same meta write as the status. Status is
@@ -12750,7 +12750,7 @@ export class MessageHandler {
       let resolving = false;
 
       const cleanup = () => {
-        this.getTonboHold().endWork(`permission:${requestId}`);
+        this.executionService.endPermissionWait(sessionId, requestId);
         unsubscribeConfig?.();
         unsubscribeConfig = undefined;
         if (unsubscribe) {
@@ -13907,11 +13907,6 @@ export class MessageHandler {
   }
 
   cancelPendingPermissionRequests(): void {
-    for (const requestIds of this.pendingPermissionRequests.values()) {
-      for (const requestId of requestIds) {
-        this.getTonboHold().endWork(`permission:${requestId}`);
-      }
-    }
     this.permissionRequestStartTimes.clear();
     this.pendingPermissionRequests.clear();
   }

@@ -1,8 +1,9 @@
 import { ConvexHttpClient } from 'convex/browser';
+import { makeFunctionReference } from 'convex/server';
 import { CloudE2eeDeviceRevoked } from './cloud-e2ee-errors';
 import { z } from 'zod';
 import { api } from '@lody/cloud-api';
-import { BILLING_PLAN_TIERS } from '@lody/shared';
+import { BILLING_PLAN_TIERS, type ScheduleTrigger } from '@lody/shared';
 import { LODY_AUTH_URL } from '@/utils/const';
 
 export const WorkspaceSummarySchema = z.object({
@@ -263,6 +264,38 @@ export async function canUseMachineForCliToken(input: {
 // Convex's reply when a deploy predates a public function, so a newer CLI can
 // keep its older conservative check until the backend rolls out.
 const MISSING_PUBLIC_FUNCTION_ERROR = /Could not find (public )?function/;
+
+export function isMissingPublicFunctionError(error: unknown): boolean {
+  return error instanceof Error && MISSING_PUBLIC_FUNCTION_ERROR.test(error.message);
+}
+
+export type CloudMachineScheduleAlarm = {
+  scheduleId: string;
+  enabled: boolean;
+  trigger: ScheduleTrigger;
+  activeFrom: number;
+};
+
+const reconcileMachineScheduleAlarmsMutation = makeFunctionReference<
+  'mutation',
+  {
+    cliToken: string;
+    workspaceId: string;
+    lodyMachineId: string;
+    alarms: CloudMachineScheduleAlarm[];
+  },
+  unknown
+>('cloudMachines:reconcileMachineScheduleAlarmsForCli');
+
+export async function reconcileMachineScheduleAlarmsForCliToken(input: {
+  cliToken: string;
+  workspaceId: string;
+  lodyMachineId: string;
+  alarms: CloudMachineScheduleAlarm[];
+}): Promise<void> {
+  const client = createAuthConvexClient();
+  await client.mutation(reconcileMachineScheduleAlarmsMutation, input);
+}
 
 /**
  * Delegated access: the token user (the executing machine's owner) and the

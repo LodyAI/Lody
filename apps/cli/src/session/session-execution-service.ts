@@ -473,6 +473,9 @@ type TurnRuntimeState = {
    */
   readonly interruptedByProcessEnd: boolean;
   readonly pendingInputOnCancel: PendingInputCancellationPolicy;
+  readonly workHoldId: string;
+  workHoldActive: boolean;
+  readonly awaitingPermissionRequestIds: Set<string>;
   releaseFailure?: unknown;
   releaseParentAdmission?: () => void;
   rawPromptCompletion?: Promise<void>;
@@ -3435,6 +3438,9 @@ export class SessionExecutionService {
       get pendingInputOnCancel() {
         return handle.pendingInputOnCancel;
       },
+      workHoldId: `turn:${options.sessionId}:${handle.turnId}`,
+      workHoldActive: false,
+      awaitingPermissionRequestIds: new Set<string>(),
       cancelFinalized: false,
       interruptRequested: false,
       terminateSessionOnCancel: false,
@@ -3457,6 +3463,35 @@ export class SessionExecutionService {
     return !runtime.finalizeCompleted;
   }
 
+  private syncTurnWorkHold(runtime: TurnRuntimeState): void {
+    const waitingCount = runtime.awaitingPermissionRequestIds?.size ?? 0;
+    const shouldHold = !runtime.handle.isReleased && waitingCount === 0;
+    if (shouldHold && !runtime.workHoldActive) {
+      this.deps.tonboHold?.beginWork(runtime.workHoldId);
+      runtime.workHoldActive = true;
+    } else if (!shouldHold && runtime.workHoldActive) {
+      this.deps.tonboHold?.endWork(runtime.workHoldId);
+      runtime.workHoldActive = false;
+    }
+  }
+
+  /** Pause the active turn's wake hold while waiting on user approval or elicitation. */
+  beginPermissionWait(sessionId: SessionId, requestId: string): void {
+    const runtime = this.turnControl.get(sessionId)?.data;
+    if (!runtime) return;
+    const waiting = runtime.awaitingPermissionRequestIds;
+    if (waiting.has(requestId)) return;
+    waiting.add(requestId);
+    this.syncTurnWorkHold(runtime);
+  }
+
+  /** Resume the active turn's wake hold once all pending approval waits settle. */
+  endPermissionWait(sessionId: SessionId, requestId: string): void {
+    const runtime = this.turnControl.get(sessionId)?.data;
+    if (!runtime || !runtime.awaitingPermissionRequestIds.delete(requestId)) return;
+    this.syncTurnWorkHold(runtime);
+  }
+
   private registerTurnRuntime(
     options: Pick<
       VisibleSessionTurnOptions,
@@ -3469,7 +3504,7 @@ export class SessionExecutionService {
       )
     );
     if (!handle) return undefined;
-    this.deps.tonboHold?.beginWork(`turn:${options.sessionId}:${options.turnId}`);
+    this.syncTurnWorkHold(handle.data);
     this.releasedTurnBySession.delete(options.sessionId);
     // A newer Turn owns the Session's completion signals from here on.
     this.withdrawNativeWorkCompletion(options.sessionId);
@@ -3614,7 +3649,8 @@ export class SessionExecutionService {
     const { sessionId, turnId } = runtime;
     const releasedOwner = Effect.runSync(runtime.handle.release());
     if (releasedOwner) {
-      this.deps.tonboHold?.endWork(`turn:${sessionId}:${turnId}`);
+      runtime.awaitingPermissionRequestIds?.clear();
+      this.syncTurnWorkHold(runtime);
       const rawPrompt =
         runtime.session?.agentClient?.pendingPromptCompletion ?? runtime.rawPromptCompletion;
       if (runtime.releaseFailure && rawPrompt) {
@@ -8861,6 +8897,7 @@ export class SessionExecutionService {
                   // The same fact that puts the shim on PATH: managed broker credentials.
                   managedGhShim: session.getGitHubCredentials().mode === 'managed',
                   firstAcpTurn: !hasPriorAcpSession,
+                  cloudMachine: Boolean(self.deps.tonboHold?.isEnabled),
                 }
               ),
             });

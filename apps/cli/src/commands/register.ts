@@ -173,6 +173,13 @@ const commands = [
     load: async () => (await import('./e2ee')).e2eeCommand,
     hidden: true,
   },
+  {
+    name: 'cloud-keepalive',
+    description: 'Run a command with an active cloud machine wake hold (max 2h)',
+    usage: '[options] -- <command...>',
+    load: async () => (await import('./cloud-keepalive')).cloudKeepaliveCommand,
+    hidden: true,
+  },
 ];
 
 export function registerCommands(program: Command): void {
