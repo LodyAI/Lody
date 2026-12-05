@@ -272,7 +272,6 @@ export class ScheduleRepository {
         documentMoved,
         rowMoved,
         replayStaleRow,
-        lastEntry,
       } = evaluate(await this.read(row.scheduleId), published);
       if (documentMoved || rowMoved || replayStaleRow)
         throw new ScheduleChangedError('Schedule changed since this edit was started');
