@@ -2,6 +2,7 @@ import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'n
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
+import { pageHref } from '../lib/site-url.mjs';
 import { localePrefix, SITE_LOCALES, slugFromMdxFile } from './site-paths.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -58,7 +59,7 @@ const entries = SITE_LOCALES.flatMap((locale) => {
   return listMdxFiles(localeRoot).map((file) => {
     const { frontmatter, body } = parseMdx(file);
     const slug = slugFromMdxFile(file, localeRoot);
-    const url = slug.length === 0 ? baseUrl : `${baseUrl}/${slug}`;
+    const url = pageHref(slug.length === 0 ? baseUrl : `${baseUrl}/${slug}`);
 
     return {
       id: `${locale}:${slug || 'index'}`,

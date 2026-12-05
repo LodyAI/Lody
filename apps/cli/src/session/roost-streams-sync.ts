@@ -93,6 +93,20 @@ export function isRoostHandleReleaseUnconfirmed(error: unknown): boolean {
   return error.phases.some((phase) => UNCONFIRMED_ROOST_HANDLE_RELEASE_PHASES.has(phase));
 }
 
+export function pendingRoostHandleRelease(error: unknown): Promise<boolean> | undefined {
+  if (
+    error instanceof RoostSyncDrainIncompleteError &&
+    error.cause === undefined &&
+    isRoostHandleReleaseUnconfirmed(error) &&
+    error.phases.length > 0 &&
+    !error.phases.includes('scope-close') &&
+    !error.phases.includes('runtime-dispose')
+  ) {
+    return error.releaseSettled;
+  }
+  return undefined;
+}
+
 function awaitBounded(
   effect: Effect.Effect<unknown, unknown>,
   timeoutMs: number

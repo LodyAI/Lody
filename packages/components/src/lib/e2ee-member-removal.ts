@@ -75,6 +75,8 @@ export async function removeEncryptedWorkspaceLocalData(input: E2eeLocalDataScop
     remove(roostHistoryDatabase(encryptedLocalInstance(input))),
     remove(encryptedRoostReplicaDbName(encryptedLocalInstance(input))),
     remove(`lody:roost-history-v3:${encryptedLocalInstance(input)}`),
+    remove('lody-plugin-releases:' + encryptedLocalInstance(input)),
+    remove('lody-plugin-storage:' + encryptedLocalInstance(input)),
     remove(`lody-loro-repo-db-${namespace}`),
     remove(`lody-loro-stream-cursors-${namespace}`),
     removeEagerSyncHighWaterNamespace(namespace),

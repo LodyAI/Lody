@@ -12,6 +12,7 @@ import {
 import {
   getCommittedEpochStagingKey,
   hashRecordBytes,
+  type DeviceKeySigner,
   type DeviceSigner
 } from '@lody/e2ee-core/protocol'
 import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
@@ -409,6 +410,7 @@ export interface RecoveryWorkspaceTarget {
     readonly workspaceId: string
     readonly requestId: string
     readonly recordHex: string
+    readonly evidenceHex?: string
     readonly credentialHash?: string
     readonly signerCredential?: string
   }) => Effect.Effect<{ readonly status: 'committed' | 'conflict' }, unknown>
@@ -846,7 +848,10 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     readonly membershipId: string
   }) => Effect.Effect<
     {
-      readonly device: DeviceSigner & { readonly enc: Bytes.EncryptionPublicKey }
+      readonly device: DeviceSigner & {
+        readonly enc: Bytes.EncryptionPublicKey
+        readonly ledgerSigner: DeviceKeySigner
+      }
       readonly credentialHash: string
     },
     unknown
@@ -902,7 +907,7 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
           .digest('hex')
           .slice(0, 32)
         return {
-          personalSigner: device,
+          personalSigner: device.ledgerSigner,
           personal: { ...device, encryptionPublicKey: device.enc },
           ledger,
           installed: keys,
@@ -918,7 +923,7 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
                   : Effect.succeed(null)
               })
           }),
-          submitOriginalAsRecovery: (record, _identity, credential) =>
+          submitOriginalAsRecovery: (record, _identity, credential, evidence) =>
             Effect.gen(function* () {
               const admission = hexOf(hashRecordBytes(record).toBytes())
               // A retry after a failed install: the admission already landed.
@@ -931,7 +936,7 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
                 workspaceId: input.id,
                 requestId: admission,
                 recordHex: hexOf(record),
-                credentialHash,
+                ...(evidence ? { evidenceHex: hexOf(evidence), credentialHash } : {}),
                 signerCredential: hexOf(credential)
               })
               credential.fill(0)

@@ -14,6 +14,11 @@ let container: HTMLDivElement | null = null;
 
 function pointer(type: string, target: EventTarget, init: MouseEventInit = {}) {
   target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, ...init }));
+  if (type === 'pointerover') target.dispatchEvent(new MouseEvent('mouseenter', init));
+  if (type === 'pointerout') {
+    target.dispatchEvent(new MouseEvent('mouseleave', init));
+    document.dispatchEvent(new MouseEvent('mousemove', { clientX: -100, clientY: -100 }));
+  }
 }
 
 const cardIsOpen = () => document.body.textContent?.includes(TITLE) ?? false;

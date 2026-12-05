@@ -1,5 +1,4 @@
 import { Result } from 'effect';
-import { signingPublicKey } from './bytes';
 import { copyBytes } from './cbor';
 import { ContentError } from './errors';
 import { keyId } from './identifiers';
@@ -35,16 +34,18 @@ export interface ContentScope extends DocumentScope {
 /** Caller context plus signing device. Constructing this value does not verify it. */
 export interface ContentHeader extends ContentScope {
   readonly docEpoch: 0;
-  readonly device: string;
+  /** Lowercase hex of the signing device's deviceId. */
+  readonly signerDeviceId: string;
   /** Snapshot continuation position; absent for updates and other purposes. */
   readonly continuationOffset?: string;
 }
 /** Unverified routing fields read from a content frame by `inspectContentFrame`; never authority. */
 export interface ContentMetadata {
-  readonly version: 0;
+  readonly version: 1;
   readonly docEpoch: 0;
   readonly epoch: number;
-  readonly device: string;
+  /** Lowercase hex of the claimed signing device's deviceId. */
+  readonly signerDeviceId: string;
   /** Snapshot continuation position; absent for updates and other purposes. */
   readonly continuationOffset?: string;
 }
@@ -54,17 +55,18 @@ export interface ParsedContentFrame {
   /** ciphertext || 16-byte AEAD tag. */
   readonly ciphertext: Uint8Array;
   readonly unsigned: Uint8Array;
-  readonly signatureHex: string;
+  /** 96-byte device P-384 signature (`r || s`). */
+  readonly signature: Uint8Array;
 }
 export const MAX_CONTENT_BYTES = 16 * 1024 * 1024;
 export const CONTENT_NONCE_BYTES = 24;
 export const CONTENT_TAG_BYTES = 16;
-export const CONTENT_SIGNATURE_BYTES = 64;
+export const CONTENT_SIGNATURE_BYTES = 96;
 export const CONTENT_KEY_BYTES = 32;
 export const CONTENT_PREFIX_BYTES = 39;
-export const CONTENT_OVERHEAD_BYTES = 143;
+export const CONTENT_OVERHEAD_BYTES = 175;
 export const MAX_SNAPSHOT_OFFSET_BYTES = 0xffff;
-export const CONTENT_VERSION = 0;
+export const CONTENT_VERSION = 1;
 export const MAX_CONTENT_ADDITIONAL_DATA_BYTES = 1024;
 const encoder = new TextEncoder();
 const PURPOSES: readonly ContentPurpose[] = [
@@ -80,7 +82,7 @@ const PURPOSES: readonly ContentPurpose[] = [
   'roost-update',
 ];
 const fail = (code: string) => Result.fail(new ContentError({ code }));
-const domain = (name: string) => encoder.encode(`lody-content-${name}/v0\0`);
+const domain = (name: string) => encoder.encode(`lody-content-${name}/v1\0`);
 /** Fresh copy of the fixed content HKDF salt. */
 export const contentHkdfSalt = (): Uint8Array<ArrayBuffer> => domain('hkdf');
 function u32(value: number): Uint8Array<ArrayBuffer> {
@@ -96,16 +98,11 @@ function u16(value: number): Uint8Array<ArrayBuffer> {
 function fromHex(value: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(value.match(/../g)!, (byte) => Number.parseInt(byte, 16));
 }
-export function checkContentSigningKey(value: unknown): Result.Result<string, ContentError> {
-  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value))
-    return fail('invalid-signing-key');
-  return Result.map(
-    Result.mapError(
-      signingPublicKey(fromHex(value)),
-      () => new ContentError({ code: 'invalid-signing-key' })
-    ),
-    () => value
-  );
+/** A signer deviceId as 64 lowercase hex characters. */
+export function checkSignerDeviceId(value: unknown): Result.Result<string, ContentError> {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+    ? Result.succeed(value)
+    : fail('invalid-signer-device');
 }
 /** Raw genesis(32), org epoch(u32be), doc epoch(u16be), resource length(u16be), ASCII resource. */
 export function encodeDocumentContext(
@@ -162,13 +159,13 @@ export function encodeSnapshotContinuationOffset(
   const bytes = encoder.encode(offset);
   return Result.succeed(concat([u16(bytes.length), bytes]));
 }
-/** Canonical content v0 header bytes for a trusted `ContentHeader`. */
+/** Canonical content v1 header bytes for a trusted `ContentHeader`. */
 export function encodeContentHeader(
   header: ContentHeader
 ): Result.Result<Uint8Array<ArrayBuffer>, ContentError> {
   return Result.gen(function* () {
     yield* encodeContentContext(header);
-    yield* checkContentSigningKey(header.device);
+    yield* checkSignerDeviceId(header.signerDeviceId);
     const continuation = isSnapshotPurpose(header.purpose)
       ? yield* encodeSnapshotContinuationOffset(header.continuationOffset)
       : header.continuationOffset === undefined
@@ -178,7 +175,7 @@ export function encodeContentHeader(
       new Uint8Array([CONTENT_VERSION]),
       u32(header.epoch),
       u16(0),
-      fromHex(header.device),
+      fromHex(header.signerDeviceId),
       continuation,
     ]);
   });
@@ -189,7 +186,7 @@ export function contentKeyInfo(
 ): Result.Result<Uint8Array<ArrayBuffer>, ContentError> {
   return isDocumentPurpose(scope.purpose)
     ? Result.map(encodeDocumentContext(scope), (context) =>
-        concat([encoder.encode('lody-document-key/v0\0'), context])
+        concat([encoder.encode('lody-document-key/v1\0'), context])
       )
     : Result.map(encodeContentContext(scope), (context) => concat([domain('key'), context]));
 }
@@ -202,22 +199,35 @@ export function copyContentAdditionalData(
     : fail('invalid-content-additional-data');
 }
 
+function authenticatedParts(
+  name: 'aad' | 'signature',
+  scope: ContentScope,
+  bytes: Uint8Array,
+  additionalData: Uint8Array | undefined
+): Result.Result<
+  { readonly domain: Uint8Array<ArrayBuffer>; readonly encoding: Uint8Array<ArrayBuffer> },
+  ContentError
+> {
+  return Result.gen(function* () {
+    const context = yield* encodeContentContext(scope);
+    const binding = yield* copyContentAdditionalData(additionalData);
+    if (binding.byteLength === 0)
+      return { domain: domain(name), encoding: concat([context, bytes]) };
+    return {
+      domain: domain(`${name}-bound`),
+      encoding: concat([context, u16(binding.byteLength), binding, bytes]),
+    };
+  });
+}
 function authenticatedBytes(
   name: 'aad' | 'signature',
   scope: ContentScope,
   bytes: Uint8Array,
   additionalData: Uint8Array | undefined
 ): Result.Result<Uint8Array<ArrayBuffer>, ContentError> {
-  return Result.gen(function* () {
-    const context = yield* encodeContentContext(scope);
-    const binding = yield* copyContentAdditionalData(additionalData);
-    // Empty binding retains generic v0. A separate domain and length avoid
-    // ambiguity between unbound content and SDK-bound content.
-    if (binding.byteLength === 0) return concat([domain(name), context, bytes]);
-    const length = new Uint8Array(2);
-    new DataView(length.buffer).setUint16(0, binding.byteLength, false);
-    return concat([domain(`${name}-bound`), context, length, binding, bytes]);
-  });
+  return Result.map(authenticatedParts(name, scope, bytes, additionalData), (parts) =>
+    concat([parts.domain, parts.encoding])
+  );
 }
 /** AEAD additional data binding a content header to its trusted scope (and optional binding bytes). */
 export function contentAad(
@@ -227,6 +237,14 @@ export function contentAad(
 ): Result.Result<Uint8Array<ArrayBuffer>, ContentError> {
   return authenticatedBytes('aad', scope, prefix, additionalData);
 }
+/** The device signature's domain and encoding for a content frame (it signs `domain || encoding`). */
+export function contentSignatureInput(
+  scope: ContentScope,
+  unsigned: Uint8Array,
+  additionalData?: Uint8Array
+) {
+  return authenticatedParts('signature', scope, unsigned, additionalData);
+}
 /** Exact bytes a device signs for a content frame. */
 export function contentSigningBytes(
   scope: ContentScope,
@@ -235,7 +253,7 @@ export function contentSigningBytes(
 ): Result.Result<Uint8Array<ArrayBuffer>, ContentError> {
   return authenticatedBytes('signature', scope, unsigned, additionalData);
 }
-/** Parsing needs the caller-selected purpose because v0 carries no purpose tag. */
+/** Parsing needs the caller-selected purpose because the frame carries no purpose tag. */
 export function parseContentFrame(
   frame: Uint8Array,
   purpose: ContentPurpose = 'doc-update'
@@ -271,20 +289,18 @@ export function parseContentFrame(
       MAX_CONTENT_BYTES
     )
       return yield* fail('invalid-content-frame');
-    const device = keyId(wire.subarray(7, CONTENT_PREFIX_BYTES));
-    yield* checkContentSigningKey(device);
     return {
       header: Object.freeze({
         version: CONTENT_VERSION,
         docEpoch: 0,
         epoch: new DataView(wire.buffer).getUint32(1, false),
-        device,
+        signerDeviceId: keyId(wire.subarray(7, CONTENT_PREFIX_BYTES)),
         ...(snapshot ? { continuationOffset } : {}),
       }),
       nonce: wire.subarray(prefixBytes, prefixBytes + CONTENT_NONCE_BYTES),
       ciphertext: wire.subarray(prefixBytes + CONTENT_NONCE_BYTES, -CONTENT_SIGNATURE_BYTES),
       unsigned: wire.subarray(0, -CONTENT_SIGNATURE_BYTES),
-      signatureHex: keyId(wire.subarray(-CONTENT_SIGNATURE_BYTES)),
+      signature: wire.subarray(-CONTENT_SIGNATURE_BYTES),
     };
   });
 }

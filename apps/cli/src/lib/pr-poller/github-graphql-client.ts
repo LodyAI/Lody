@@ -33,6 +33,7 @@ export type PrObservation = {
   ciState: SessionPullRequestCiState | null;
   /** Merge/conflict state; null while GitHub is still computing it (or for drafts). */
   mergeState: SessionPullRequestMergeState | null;
+  queuedForMerge?: true;
 };
 
 export type ParsedPrPollBatch = {
@@ -151,6 +152,7 @@ const PullRequestNodeSchema = Schema.Struct({
   headRepository: Schema.optional(Schema.NullOr(Schema.Struct({ nameWithOwner: Schema.String }))),
   mergeable: Schema.NullOr(Schema.String),
   mergeStateStatus: Schema.NullOr(Schema.String),
+  mergeQueueEntry: Schema.optional(Schema.NullOr(Schema.Struct({ id: Schema.String }))),
   commits: Schema.Struct({
     nodes: Schema.Array(
       Schema.Struct({
@@ -211,6 +213,7 @@ function projectPullRequestNode(
     headRepository: node.headRepository?.nameWithOwner.toLowerCase(),
     updatedAt: node.updatedAt,
     ciState: mapStatusCheckRollupState(rollupState),
+    ...(status === 'open' && node.mergeQueueEntry ? { queuedForMerge: true as const } : {}),
     mergeState: mapMergeState({
       mergeStateStatus: node.mergeStateStatus,
       mergeable: node.mergeable,

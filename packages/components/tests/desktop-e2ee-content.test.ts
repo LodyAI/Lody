@@ -104,6 +104,28 @@ describe('desktop E2EE content epoch safety', () => {
       }
     }
   );
+  it('checks each send against the host halt read alone, never the full status', async () => {
+    let halted: number | null = null;
+    const access = createDesktopE2eeContent({
+      runtime: {
+        status: async () => {
+          throw new Error('status unavailable');
+        },
+        upgradeHalt: async () => halted,
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'workspace',
+      genesisHash: '11'.repeat(32),
+      epoch: 0,
+      authToken: () => null,
+    });
+    try {
+      await expect(access.e2ee.admitSend!()).resolves.toBeUndefined();
+      halted = 3;
+      await expect(access.e2ee.admitSend!()).rejects.toThrow('e2ee_upgrade-required');
+    } finally {
+      await access.close();
+    }
+  });
   it('derives the file write role from verified ledger status and drops it on close', async () => {
     const access = createDesktopE2eeContent({
       runtime: {} as unknown as E2eeWorkspaceRuntime,

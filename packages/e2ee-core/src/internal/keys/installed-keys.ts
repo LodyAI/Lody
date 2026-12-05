@@ -48,7 +48,9 @@ export class InstalledKeyError extends Schema.TaggedError<InstalledKeyError>()(
 ) {}
 const fail = (reason: InstalledKeyError['reason']) => new InstalledKeyError({ reason });
 const fromLedger = (error: VerifiedLedgerError) =>
-  fail(error.reason === 'source' ? 'unauthorized' : error.reason);
+  fail(
+    error.reason === 'source' || error.reason === 'upgrade-required' ? 'unauthorized' : error.reason
+  );
 const fromStore = (error: LocalStoreError) =>
   fail(error.reason === 'corrupt' ? 'corrupt' : error.reason === 'closed' ? 'closed' : 'storage');
 

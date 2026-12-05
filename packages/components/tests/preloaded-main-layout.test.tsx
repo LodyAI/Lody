@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import type { SessionId } from '@lody/shared';
 import React, { act, useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -80,4 +81,98 @@ it('prepares without mounting, renders ready code immediately, and retains cold 
   act(() => warmRoot.render(tree('warm')));
   expect(warmContainer.querySelector('button')?.textContent).toBe('0:warm');
   expect(warmContainer.querySelector('[data-lody-boot-shell]')).toBeNull();
+});
+
+vi.mock('../src/components/sessions/session-detail', () => ({
+  default: ({ sessionId }: { sessionId: string }) => <article>{sessionId}</article>,
+}));
+
+it('can commit the destination session synchronously after the desktop idle warm-up', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const { getSessionDetailComponent, preloadSessionDetail } =
+    await import('../src/components/session-detail-code');
+  await preloadSessionDetail();
+  const Detail = getSessionDetailComponent();
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  roots.push(root);
+  act(() =>
+    root.render(
+      <React.Suspense fallback={null}>
+        <Detail sessionId={'new-session' as SessionId} />
+      </React.Suspense>
+    )
+  );
+  expect(container.querySelector('article')?.textContent).toBe('new-session');
+});
+
+const warmup = vi.hoisted(() => ({
+  pending: new Set<() => Promise<void>>(),
+  visits: [] as string[],
+  guard: () => {
+    throw new Error('Route data must not run during code warm-up');
+  },
+}));
+vi.mock('../src/lib/idle-task', () => ({
+  scheduleIdleTask: (run: () => Promise<void>) => {
+    warmup.pending.add(run);
+    return () => warmup.pending.delete(run);
+  },
+}));
+vi.mock('@tanstack/react-router', () => ({
+  useRouter: () => ({
+    routesById: {
+      schedule: {
+        lazyFn: async () => {
+          warmup.visits.push('schedule');
+        },
+        options: { beforeLoad: warmup.guard },
+      },
+      split: {
+        options: {
+          component: Object.assign(() => null, {
+            preload: async () => {
+              warmup.visits.push('split');
+            },
+          }),
+          loader: warmup.guard,
+        },
+      },
+    },
+  }),
+}));
+vi.mock('../src/components/today/today-page', () => {
+  throw new Error('offline');
+});
+vi.mock('../src/components/archive/archive-view', () => ({ ArchiveView: () => null }));
+vi.mock('../src/lib/desktop-window', () => ({ isAuxiliaryWindow: () => false }));
+vi.mock('../src/lib/electron', () => ({ isElectronRenderer: () => false }));
+vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
+vi.mock('../src/components/workspace-surface-code', () => ({
+  workspaceSurfaceCode: ({ electron }: { electron: boolean }) => [
+    async () => {
+      warmup.visits.push(electron ? 'electron' : 'web');
+    },
+  ],
+}));
+
+it('warms Web route and surface code between idle turns, survives a failed chunk, and stops on unmount', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const { WorkspaceCodeWarmup } = await import('../src/components/workspace-code-warmup');
+  const root = createRoot(document.createElement('div'));
+  roots.push(root);
+  await act(async () => root.render(<WorkspaceCodeWarmup />));
+  expect(warmup.visits).toEqual([]);
+  while (warmup.pending.size) {
+    expect(warmup.pending.size).toBe(1);
+    const task = [...warmup.pending][0]!;
+    warmup.pending.delete(task);
+    await task();
+  }
+  expect(warmup.visits).toEqual(['schedule', 'split', 'web']);
+  await act(async () => root.render(null));
+  await act(async () => root.render(<WorkspaceCodeWarmup />));
+  expect(warmup.pending.size).toBe(1);
+  await act(async () => root.render(null));
+  expect(warmup.pending.size).toBe(0);
 });

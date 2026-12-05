@@ -44,16 +44,14 @@ import { Command } from 'commander';
 import { randomUUID } from 'node:crypto';
 import { version } from '@/pkg';
 import {
-  appendOutputTail,
-  CliSupervisor,
-  fetchCliRuntimeState,
-  isV8OutOfMemoryExit,
-  type LaunchHandle,
-  type CliRunResult,
-  type SupervisorState,
-  parseWorkerMaxOldSpaceOverride,
-  WORKER_MAX_OLD_SPACE_ENV,
-} from '@lody/cli-supervisor';
+  acquireLocalCliHostLease,
+  type LocalCliHostEndpoint,
+  type LocalCliHostLease,
+} from '@lody/shared/node/local-cli-host-lease';
+import {
+  isLocalCliWorkerAlive,
+  type LocalCliWorkerEndpoint,
+} from '@lody/shared/node/local-cli-worker-lease';
 import {
   LOCAL_CLI_SUPERVISOR_CONTRACT_VERSION,
   LODY_SUPERVISOR_CONTRACT_ENV,
@@ -62,9 +60,18 @@ import {
   LODY_SUPERVISOR_TOKEN_ENV,
 } from '@lody/shared/node/local-cli-supervisor';
 import {
-  acquireLocalCliHostLease,
-  type LocalCliHostLease,
-} from '@lody/shared/node/local-cli-host-lease';
+  appendOutputTail,
+  CliSupervisor,
+  fetchCliRuntimeState,
+  isV8OutOfMemoryExit,
+  type LaunchHandle,
+  type CliRunResult,
+  type SupervisorExitDecision,
+  type SupervisorOptions,
+  type SupervisorState,
+  parseWorkerMaxOldSpaceOverride,
+  WORKER_MAX_OLD_SPACE_ENV,
+} from '@lody/cli-supervisor';
 import { createHybridLogger, getLogger } from '../utils/logger';
 import { withDaemonMallocArenaLimit } from '../utils/malloc-arena';
 import {
@@ -72,6 +79,7 @@ import {
   DAEMON_RUNNER_READY_FD_ENV,
   removePidFile,
   reportDaemonRunnerLaunchOutcome,
+  type DaemonRunnerLaunchOutcome,
   resolveLodyBin,
   spawnDaemonRunnerAndAwaitReady,
   writePidFile,
@@ -82,7 +90,11 @@ import { normalizeCurrentProcessResourceProfile } from '@/utils/process-resource
 import { flushTelemetry } from '@/instrument';
 import { captureSupervisorEvent } from './analytics-events';
 import { getRuntimeDiagnostics } from '@/utils/runtime-diagnostics';
-import { startProcessLegacy, type ProcessHandleLegacy } from '@lody/shared/node/process';
+import {
+  startProcessLegacy,
+  type NodeProcessApi,
+  type ProcessHandleLegacy,
+} from '@lody/shared/node/process';
 
 import {
   EXIT_CODE_REMOTE_RESTART,
@@ -274,678 +286,766 @@ function launchLodyStart(
   };
 }
 
-/**
- * Internal command: daemon watchdog process.
- * Not intended to be called directly by users — use `lody daemon start` instead.
- */
-export const daemonRunnerCommand = new Command('daemon-runner')
-  .description('(internal) daemon watchdog process')
-  .allowUnknownOption(true)
-  .helpOption(false)
-  .action(async (_options: unknown, cmd: Command) => {
-    createHybridLogger({ level: 'info' });
-    const logger = getLogger('daemon-runner');
-    const sea = getSeaContext();
-    // A POSIX npm installation speaks the managed Worker protocol so a remote
-    // update can relay it to the managed service. Windows lacks containment.
-    const npmMigration =
-      !sea &&
-      canRelayNpmInstallation(process.env, process.platform, readOwnCgroup(process.platform));
-    const npmProduct = getCliPlatformKind() === 'cloud' ? 'lody-cloud' : 'lody-oss';
-    const releaseTrust = (upgrade?: ManagedDaemonUpgradeOptions): ReleaseTrust =>
-      sea ?? npmMigrationTrust(npmProduct, upgrade?.channel ?? 'stable');
-    let installation: ManagedInstallation | undefined = sea
-      ? await readSelectedInstallation(sea)
-      : npmMigration
-        ? {
-            version,
-            channel: npmInstallationChannel(version),
-            bin: resolveLodyBin(),
-            node: getCliNodeExecutable(),
-          }
-        : undefined;
-    let previousInstallation = installation;
-    let drainConfirmed = false;
-    let observing = false;
-    let rollingBack = false;
-    let committing = false;
-    let commitTask: Promise<void> | undefined;
-    let candidateDeadline: ReturnType<typeof startManagedWorkerReadinessDeadline> | undefined;
-    let deadlineTask: Promise<void> | undefined;
-    let managedChild: LaunchHandle['child'] | undefined;
-    let preparing: Promise<string> | null = null;
-    let preparationId: string | null = null;
-    let preparationIntent: string | null = null;
-    const preparationAbort = new AbortController();
-    let localUpgrade:
-      | ((request: {
-          requestId: string;
-          targetVersion: string;
-          upgrade: ManagedDaemonUpgradeOptions;
-        }) => Promise<void>)
-      | undefined;
-    const supervisorIdentity = {
-      instanceId: randomUUID(),
-      token: `${randomUUID()}${randomUUID()}`,
-    };
-    let launchOutcomePending = process.env[DAEMON_RUNNER_READY_FD_ENV] !== undefined;
-    const reportLaunchOutcome = (
-      outcome: Parameters<typeof reportDaemonRunnerLaunchOutcome>[0]
-    ): void => {
-      if (!launchOutcomePending) return;
-      launchOutcomePending = false;
-      reportDaemonRunnerLaunchOutcome(outcome);
-    };
-    let hostShutdownRequested = false;
-    let hostShutdownHandler: (() => void) | null = null;
-    // A stop during an npm relay must not race it: the relay checks this before
-    // moving ownership, and `finish` waits for the bounded relay to settle.
-    const relayStop = new AbortController();
-    let relayTask: Promise<unknown> | undefined;
-    const requestHostShutdown = () => {
-      relayStop.abort();
-      if (hostShutdownRequested) return;
-      hostShutdownRequested = true;
-      hostShutdownHandler?.();
-    };
+export type DaemonRunnerDeps = {
+  seaContext?: ReturnType<typeof getSeaContext>;
+  hostEndpoint?: LocalCliHostEndpoint;
+  workerEndpoint?: LocalCliWorkerEndpoint;
+  pidFilePath?: string;
+  launchWorker?: typeof launchLodyStart;
+  fetchRuntimeState?: SupervisorOptions['fetchRuntimeState'];
+  isWorkerAlive?: SupervisorOptions['isWorkerAlive'];
+  processOptions?: SupervisorOptions['processOptions'];
+  terminationGraceMs?: number;
+  forceKillWaitMs?: number;
+  launchOutcomePending?: boolean;
+  reportLaunchOutcome?: (outcome: DaemonRunnerLaunchOutcome) => void;
+  exit?: (code: number) => void;
+  registerSignalHandlers?: boolean;
+  keepAlive?: boolean;
+  verifyRelease?: typeof verifyDaemonRelease;
+  checkReleaseFiles?: typeof checkInstallationFiles;
+};
 
-    // The OS-backed Host lease is the canonical ownership boundary. The PID
-    // record is only published after this runner is eligible to spawn Workers.
-    const initialLease = await acquireLocalCliHostLease({
-      instanceId: supervisorIdentity.instanceId,
-      mode: 'daemon',
-      shutdownControl: {
-        token: supervisorIdentity.token,
-        onRequest: () => requestHostShutdown(),
-        ...(sea
-          ? {
-              onUpgrade: (request: {
-                requestId: string;
-                targetVersion: string;
-                upgrade: ManagedDaemonUpgradeOptions;
-              }) =>
-                localUpgrade
-                  ? localUpgrade(request)
-                  : Promise.reject(new Error('Managed service is not ready')),
-            }
-          : {}),
-      },
-    });
-    if (initialLease.status === 'occupied') {
-      const owner = initialLease.record
-        ? `${initialLease.record.mode} process ${initialLease.record.pid}`
-        : 'another local CLI host';
-      logger.error(`Cannot start daemon: ${owner} already owns the local agent runtime.`);
-      reportLaunchOutcome({
-        status: 'occupied',
-        ...(initialLease.record
-          ? { ownerMode: initialLease.record.mode, ownerPid: initialLease.record.pid }
-          : {}),
-      });
-      await flushTelemetry();
-      process.exit(1);
-    }
-    let hostLease: LocalCliHostLease | null = initialLease.lease;
-    const recordedStartArgs = buildDaemonStartPassthroughArgs({}, cmd.args);
-    let pidRecord: DaemonPidRecord;
-    try {
-      pidRecord = writePidFile(
-        process.pid,
-        supervisorIdentity.instanceId,
-        supervisorIdentity.token,
-        DAEMON_PID_FILE,
-        recordedStartArgs
-      );
-    } catch (error) {
-      await hostLease.close();
-      hostLease = null;
-      const message = error instanceof Error ? error.message : String(error);
-      logger.error(`Failed to claim daemon ownership: ${message}`);
-      reportLaunchOutcome({ status: 'error', message });
-      await flushTelemetry();
-      process.exit(1);
-    }
-    logger.info(`Daemon watchdog started (PID ${process.pid})`);
-    const workerHeapOverride = process.env[WORKER_MAX_OLD_SPACE_ENV];
-    if (
-      workerHeapOverride !== undefined &&
-      parseWorkerMaxOldSpaceOverride(workerHeapOverride) === undefined
-    )
-      logger.warn(
-        `Ignoring ${WORKER_MAX_OLD_SPACE_ENV}=${JSON.stringify(workerHeapOverride.slice(0, 32))}: ` +
-          `expected whole MiB from 256 to 65536; Worker heap limit is ${DAEMON_WORKER_MAX_OLD_SPACE_MB} MiB`
-      );
+export type DaemonRunnerHandle = {
+  shutdown: (signal?: string) => Promise<void>;
+  supervisor: CliSupervisor;
+  hasHostLease: () => boolean;
+  waitForExit: Promise<number>;
+};
 
-    await normalizeCurrentProcessResourceProfile(logger);
-    for (const diagnostic of getRuntimeDiagnostics(version)) {
-      logger.info(diagnostic);
-    }
-
-    // Everything after `daemon-runner` is passthrough to `lody start`
-    const passthroughArgs = cmd.args;
-
-    // Track supervisor transitions so crash/restart/circuit-breaker analytics
-    // fire once per edge instead of on every state publish. The supervisor
-    // republishes state on each probe tick, so edge-detection here is required.
-    let lastExitAtMs: number | undefined;
-    let lastRetryAttempt = 0;
-    let fatalReported = false;
-    const reportSupervisorAnalytics = (state: SupervisorState): void => {
-      // A new process exit timestamp means the worker crashed/exited.
-      if (state.lastExitAtMs !== undefined && state.lastExitAtMs !== lastExitAtMs) {
-        lastExitAtMs = state.lastExitAtMs;
-        if (
-          state.lastExitCode !== EXIT_CODE_REMOTE_RESTART &&
-          state.lastExitCode !== EXIT_CODE_REMOTE_UPGRADE
-        ) {
-          captureSupervisorEvent('worker_crashed', {
-            exit_code: state.lastExitCode ?? null,
-            crash_count_consecutive: state.retryAttempt ?? 0,
-            backoff_delay_ms: state.retryInMs ?? null,
-            phase: state.phase,
-          });
-        }
-      }
-      // A higher retry attempt means a restart is being scheduled/attempted.
-      if (typeof state.retryAttempt === 'number' && state.retryAttempt > lastRetryAttempt) {
-        lastRetryAttempt = state.retryAttempt;
-        captureSupervisorEvent('worker_restart_attempt', {
-          restart_attempt: state.retryAttempt,
-          backoff_delay_ms: state.retryInMs ?? null,
-        });
-      }
-      // Fatal phase = circuit breaker, but only the crash-loop variant. The
-      // supervisor also goes fatal on ownership conflicts and auth failures;
-      // those are not circuit-breaker
-      // trips, so key on the failure-window message the supervisor emits.
-      if (state.phase === 'fatal' && !fatalReported) {
-        fatalReported = true;
-        const isCrashLoop = (state.message ?? '').includes('times within');
-        if (isCrashLoop) {
-          captureSupervisorEvent('circuit_breaker_tripped', {
-            last_exit_code: state.lastExitCode ?? null,
-            crash_count_consecutive: state.retryAttempt ?? lastRetryAttempt,
-          });
-        }
-      }
-    };
-
-    let terminating = false;
-    const finish = async (code: number) => {
-      if (terminating) return;
-      terminating = true;
-      relayStop.abort();
-      await relayTask?.catch(() => {});
-      removePidFile(pidRecord);
-      const lease = hostLease;
-      hostLease = null;
-      await lease?.close();
-      await flushTelemetry();
+export async function runDaemonRunner(
+  rawArgs: string[],
+  deps: DaemonRunnerDeps = {}
+): Promise<DaemonRunnerHandle | undefined> {
+  createHybridLogger({ level: 'info' });
+  const logger = getLogger('daemon-runner');
+  const sea = deps.seaContext !== undefined ? deps.seaContext : getSeaContext();
+  const pidFilePath = deps.pidFilePath ?? DAEMON_PID_FILE;
+  const launchWorker = deps.launchWorker ?? launchLodyStart;
+  const verifyRelease = deps.verifyRelease ?? verifyDaemonRelease;
+  const checkReleaseFiles = deps.checkReleaseFiles ?? checkInstallationFiles;
+  let resolveExit!: (code: number) => void;
+  const waitForExit = new Promise<number>((resolve) => {
+    resolveExit = resolve;
+  });
+  const exitProcess = (code: number) => {
+    resolveExit(code);
+    if (deps.exit) {
+      deps.exit(code);
+    } else {
       process.exit(code);
-    };
+    }
+  };
 
-    const prepare = async (
-      requestId: string,
-      target: string,
-      upgrade?: ManagedDaemonUpgradeOptions
-    ): Promise<string> => {
-      if ((!sea && !npmMigration) || !installation || process.platform === 'win32')
-        throw new Error('Managed update is unsupported on this installation');
-      if (committing) throw new Error('An update commit is still in progress');
-      const intent = JSON.stringify({ target, upgrade });
-      if (preparing) {
-        if (requestId !== preparationId) throw new Error('Another machine update is pending');
-        if (intent !== preparationIntent)
-          throw new Error('Update operation ID is bound to a different intent');
-        return preparing;
-      }
-      preparationId = requestId;
-      preparationIntent = intent;
-      preparing = (async () => {
-        const prior = await readManagedOperation(requestId);
-        if (
-          prior &&
-          (prior.requestedTarget !== target ||
-            JSON.stringify(prior.upgrade) !== JSON.stringify(upgrade))
-        )
-          throw new Error('Update operation ID is bound to a different intent');
-        if (prior && ['applied', 'rolled-back', 'failed', 'blocked'].includes(prior.phase))
-          throw new Error(
-            'This update operation already has a durable outcome; query it instead of replaying'
-          );
-        const existing = await readManagedOperation();
-        if (existing && !['applied', 'rolled-back', 'failed'].includes(existing.phase)) {
-          if (existing.requestId === requestId && existing.phase === 'waiting')
-            return existing.targetVersion;
-          throw new Error('A durable machine update is pending; inspect daemon update status');
+  // A POSIX npm installation speaks the managed Worker protocol so a remote
+  // update can relay it to the managed service. Windows lacks containment.
+  const npmMigration =
+    !sea && canRelayNpmInstallation(process.env, process.platform, readOwnCgroup(process.platform));
+  const npmProduct = getCliPlatformKind() === 'cloud' ? 'lody-cloud' : 'lody-oss';
+  const releaseTrust = (upgrade?: ManagedDaemonUpgradeOptions): ReleaseTrust =>
+    sea ?? npmMigrationTrust(npmProduct, upgrade?.channel ?? 'stable');
+  let installation: ManagedInstallation | undefined = sea
+    ? await readSelectedInstallation(sea)
+    : npmMigration
+      ? {
+          version,
+          channel: npmInstallationChannel(version),
+          bin: resolveLodyBin(),
+          node: getCliNodeExecutable(),
         }
-        const preparationChild = managedChild;
-        const preparationSignal = AbortSignal.any([
-          preparationAbort.signal,
-          AbortSignal.timeout(8 * 60_000),
-        ]);
-        const expiresAtMs = Date.now() + 24 * 60 * 60_000;
-        const ownerState = await fetchCliRuntimeState({ timeoutMs: 1500 });
-        if (
-          !ownerState?.machineId ||
-          ownerState.pid !== managedChild?.pid ||
-          ownerState.supervisor?.instanceId !== supervisorIdentity.instanceId
-        )
-          throw new Error('Current daemon ownership could not be confirmed before preparation');
-        const machineId = ownerState.machineId;
-        const result = await prepareManagedRelease(releaseTrust(upgrade), target, {
-          baseUrl: process.env.LODY_RUNTIME_BASE_URL,
-          signal: preparationSignal,
-          onResolved: async (release) => {
-            // These options were bound into the requester proof before preparation.
-            if (upgrade && upgrade.channel !== release.channel)
-              throw new Error('Authorized channel differs from release');
-            if (
-              release.channel !==
-                (installation?.channel ?? sea?.metadata.channel ?? release.channel) &&
-              !upgrade?.confirmChannelChange
-            )
-              throw new Error('Channel change requires explicit confirmation');
-            if (
-              installation &&
-              isDaemonVersionDowngrade(installation.version, release.version) &&
-              !upgrade?.confirmDowngrade
-            )
-              throw new Error('Downgrade requires explicit confirmation and compatible data');
-            await saveManagedOperation({
-              format: 1,
-              requestId,
-              machineId,
-              serviceInstanceId: supervisorIdentity.instanceId,
-              targetVersion: release.version,
-              releaseDigest: release.capsule.contentSha256,
-              previousVersion: installation?.version ?? version,
-              requestedTarget: target,
-              upgrade,
-              expiresAtMs,
-              phase: 'preparing',
-            });
-          },
+      : undefined;
+  let previousInstallation = installation;
+  let drainConfirmed = false;
+  let observing = false;
+  let rollingBack = false;
+  let committing = false;
+  let commitTask: Promise<void> | undefined;
+  let decideExitTask: Promise<void> | undefined;
+  let terminationUnconfirmed = false;
+  let candidateDeadline: ReturnType<typeof startManagedWorkerReadinessDeadline> | undefined;
+  let deadlineTask: Promise<void> | undefined;
+  let managedChild: LaunchHandle['child'] | undefined;
+  let preparing: Promise<string> | null = null;
+  let preparationId: string | null = null;
+  let preparationIntent: string | null = null;
+  const preparationAbort = new AbortController();
+  let localUpgrade:
+    | ((request: {
+        requestId: string;
+        targetVersion: string;
+        upgrade: ManagedDaemonUpgradeOptions;
+      }) => Promise<void>)
+    | undefined;
+  const supervisorIdentity = {
+    instanceId: randomUUID(),
+    token: `${randomUUID()}${randomUUID()}`,
+  };
+  let launchOutcomePending =
+    deps.launchOutcomePending ?? process.env[DAEMON_RUNNER_READY_FD_ENV] !== undefined;
+  const reportLaunchOutcome = (outcome: DaemonRunnerLaunchOutcome): void => {
+    if (!launchOutcomePending) return;
+    launchOutcomePending = false;
+    (deps.reportLaunchOutcome ?? reportDaemonRunnerLaunchOutcome)(outcome);
+  };
+  let hostShutdownRequested = false;
+  let hostShutdownHandler: (() => void) | null = null;
+  // A stop during an npm relay must not race it: the relay checks this before
+  // moving ownership, and `finish` waits for the bounded relay to settle.
+  const relayStop = new AbortController();
+  let relayTask: Promise<unknown> | undefined;
+  const requestHostShutdown = () => {
+    relayStop.abort();
+    if (hostShutdownRequested) return;
+    hostShutdownRequested = true;
+    hostShutdownHandler?.();
+  };
+
+  // The OS-backed Host lease is the canonical ownership boundary. The PID
+  // record is only published after this runner is eligible to spawn Workers.
+  const initialLease = await acquireLocalCliHostLease({
+    instanceId: supervisorIdentity.instanceId,
+    mode: 'daemon',
+    endpoint: deps.hostEndpoint,
+    shutdownControl: {
+      token: supervisorIdentity.token,
+      onRequest: () => requestHostShutdown(),
+      ...(sea
+        ? {
+            onUpgrade: (request: {
+              requestId: string;
+              targetVersion: string;
+              upgrade: ManagedDaemonUpgradeOptions;
+            }) =>
+              localUpgrade
+                ? localUpgrade(request)
+                : Promise.reject(new Error('Managed service is not ready')),
+          }
+        : {}),
+    },
+  });
+  if (initialLease.status === 'occupied') {
+    const owner = initialLease.record
+      ? `${initialLease.record.mode} process ${initialLease.record.pid}`
+      : 'another local CLI host';
+    logger.error(`Cannot start daemon: ${owner} already owns the local agent runtime.`);
+    reportLaunchOutcome({
+      status: 'occupied',
+      ...(initialLease.record
+        ? { ownerMode: initialLease.record.mode, ownerPid: initialLease.record.pid }
+        : {}),
+    });
+    await flushTelemetry();
+    exitProcess(1);
+    return undefined;
+  }
+  let hostLease: LocalCliHostLease | null = initialLease.lease;
+  const recordedStartArgs = buildDaemonStartPassthroughArgs({}, rawArgs);
+  let pidRecord: DaemonPidRecord;
+  try {
+    pidRecord = writePidFile(
+      process.pid,
+      supervisorIdentity.instanceId,
+      supervisorIdentity.token,
+      pidFilePath,
+      recordedStartArgs
+    );
+  } catch (error) {
+    await hostLease.close();
+    hostLease = null;
+    const message = error instanceof Error ? error.message : String(error);
+    logger.error(`Failed to claim daemon ownership: ${message}`);
+    reportLaunchOutcome({ status: 'error', message });
+    await flushTelemetry();
+    exitProcess(1);
+    return undefined;
+  }
+  logger.info(`Daemon watchdog started (PID ${process.pid})`);
+  const workerHeapOverride = process.env[WORKER_MAX_OLD_SPACE_ENV];
+  if (
+    workerHeapOverride !== undefined &&
+    parseWorkerMaxOldSpaceOverride(workerHeapOverride) === undefined
+  )
+    logger.warn(
+      `Ignoring ${WORKER_MAX_OLD_SPACE_ENV}=${JSON.stringify(workerHeapOverride.slice(0, 32))}: ` +
+        `expected whole MiB from 256 to 65536; Worker heap limit is ${DAEMON_WORKER_MAX_OLD_SPACE_MB} MiB`
+    );
+
+  await normalizeCurrentProcessResourceProfile(logger);
+  for (const diagnostic of getRuntimeDiagnostics(version)) {
+    logger.info(diagnostic);
+  }
+
+  // Everything after `daemon-runner` is passthrough to `lody start`,
+  // excluding any credential flags that must never enter child argv.
+  const passthroughArgs = recordedStartArgs;
+
+  // Track supervisor transitions so crash/restart/circuit-breaker analytics
+  // fire once per edge instead of on every state publish. The supervisor
+  // republishes state on each probe tick, so edge-detection here is required.
+  let lastExitAtMs: number | undefined;
+  let lastRetryAttempt = 0;
+  let fatalReported = false;
+  const reportSupervisorAnalytics = (state: SupervisorState): void => {
+    // A new process exit timestamp means the worker crashed/exited.
+    if (state.lastExitAtMs !== undefined && state.lastExitAtMs !== lastExitAtMs) {
+      lastExitAtMs = state.lastExitAtMs;
+      if (
+        state.lastExitCode !== EXIT_CODE_REMOTE_RESTART &&
+        state.lastExitCode !== EXIT_CODE_REMOTE_UPGRADE
+      ) {
+        captureSupervisorEvent('worker_crashed', {
+          exit_code: state.lastExitCode ?? null,
+          crash_count_consecutive: state.retryAttempt ?? 0,
+          backoff_delay_ms: state.retryInMs ?? null,
+          phase: state.phase,
         });
-        const extracted = await runCommandTextLegacy(
+      }
+    }
+    // A higher retry attempt means a restart is being scheduled/attempted.
+    if (typeof state.retryAttempt === 'number' && state.retryAttempt > lastRetryAttempt) {
+      lastRetryAttempt = state.retryAttempt;
+      captureSupervisorEvent('worker_restart_attempt', {
+        restart_attempt: state.retryAttempt,
+        backoff_delay_ms: state.retryInMs ?? null,
+      });
+    }
+    // Fatal phase = circuit breaker, but only the crash-loop variant. The
+    // supervisor also goes fatal on ownership conflicts and auth failures;
+    // those are not circuit-breaker
+    // trips, so key on the failure-window message the supervisor emits.
+    if (state.phase === 'fatal' && !fatalReported) {
+      fatalReported = true;
+      const isCrashLoop = (state.message ?? '').includes('times within');
+      if (isCrashLoop) {
+        captureSupervisorEvent('circuit_breaker_tripped', {
+          last_exit_code: state.lastExitCode ?? null,
+          crash_count_consecutive: state.retryAttempt ?? lastRetryAttempt,
+        });
+      }
+    }
+  };
+
+  let terminating = false;
+  const finish = async (code: number) => {
+    if (terminating) return;
+    terminating = true;
+    relayStop.abort();
+    await relayTask?.catch(() => {});
+    await decideExitTask?.catch(() => {});
+    await commitTask?.catch(() => {});
+    await deadlineTask?.catch(() => {});
+    if ((sea || npmMigration) && !terminationUnconfirmed) {
+      const pending = await readManagedOperation().catch(() => null);
+      if (pending && pending.serviceInstanceId === supervisorIdentity.instanceId) {
+        if (pending.phase === 'rollback-stop') {
+          await saveManagedOperation({ ...pending, phase: 'rolled-back' }).catch(() => {});
+        } else if (
+          ['preparing', 'prepared', 'waiting', 'switching', 'observing'].includes(pending.phase)
+        ) {
+          await saveManagedOperation({ ...pending, phase: 'failed' }).catch(() => {});
+        }
+      }
+    }
+    reportLaunchOutcome({
+      status: 'error',
+      message: 'Daemon stopped before its worker became ready',
+    });
+    removePidFile(pidRecord, pidFilePath);
+    const lease = hostLease;
+    hostLease = null;
+    await lease?.close();
+    await flushTelemetry();
+    exitProcess(code);
+  };
+
+  const prepare = async (
+    requestId: string,
+    target: string,
+    upgrade?: ManagedDaemonUpgradeOptions
+  ): Promise<string> => {
+    if ((!sea && !npmMigration) || !installation || process.platform === 'win32')
+      throw new Error('Managed update is unsupported on this installation');
+    if (committing) throw new Error('An update commit is still in progress');
+    const intent = JSON.stringify({ target, upgrade });
+    if (preparing) {
+      if (requestId !== preparationId) throw new Error('Another machine update is pending');
+      if (intent !== preparationIntent)
+        throw new Error('Update operation ID is bound to a different intent');
+      return preparing;
+    }
+    preparationId = requestId;
+    preparationIntent = intent;
+    preparing = (async () => {
+      const prior = await readManagedOperation(requestId);
+      if (
+        prior &&
+        (prior.requestedTarget !== target ||
+          JSON.stringify(prior.upgrade) !== JSON.stringify(upgrade))
+      )
+        throw new Error('Update operation ID is bound to a different intent');
+      if (prior && ['applied', 'rolled-back', 'failed', 'blocked'].includes(prior.phase))
+        throw new Error(
+          'This update operation already has a durable outcome; query it instead of replaying'
+        );
+      const existing = await readManagedOperation();
+      if (existing && !['applied', 'rolled-back', 'failed'].includes(existing.phase)) {
+        if (existing.requestId === requestId && existing.phase === 'waiting')
+          return existing.targetVersion;
+        throw new Error('A durable machine update is pending; inspect daemon update status');
+      }
+      const preparationChild = managedChild;
+      const preparationSignal = AbortSignal.any([
+        preparationAbort.signal,
+        AbortSignal.timeout(8 * 60_000),
+      ]);
+      const expiresAtMs = Date.now() + 24 * 60 * 60_000;
+      const ownerState = await fetchCliRuntimeState({ timeoutMs: 1500 });
+      if (
+        !ownerState?.machineId ||
+        ownerState.pid !== managedChild?.pid ||
+        ownerState.supervisor?.instanceId !== supervisorIdentity.instanceId
+      )
+        throw new Error('Current daemon ownership could not be confirmed before preparation');
+      const machineId = ownerState.machineId;
+      const result = await prepareManagedRelease(releaseTrust(upgrade), target, {
+        baseUrl: process.env.LODY_RUNTIME_BASE_URL,
+        signal: preparationSignal,
+        onResolved: async (release) => {
+          // These options were bound into the requester proof before preparation.
+          if (upgrade && upgrade.channel !== release.channel)
+            throw new Error('Authorized channel differs from release');
+          if (
+            release.channel !==
+              (installation?.channel ?? sea?.metadata.channel ?? release.channel) &&
+            !upgrade?.confirmChannelChange
+          )
+            throw new Error('Channel change requires explicit confirmation');
+          if (
+            installation &&
+            isDaemonVersionDowngrade(installation.version, release.version) &&
+            !upgrade?.confirmDowngrade
+          )
+            throw new Error('Downgrade requires explicit confirmation and compatible data');
+          await saveManagedOperation({
+            format: 1,
+            requestId,
+            machineId,
+            serviceInstanceId: supervisorIdentity.instanceId,
+            targetVersion: release.version,
+            releaseDigest: release.capsule.contentSha256,
+            previousVersion: installation?.version ?? version,
+            requestedTarget: target,
+            upgrade,
+            expiresAtMs,
+            phase: 'preparing',
+          });
+        },
+      });
+      const extracted = await runCommandTextLegacy(
+        {
+          command: result.capsule,
+          args: ['__sea-extract'],
+          timeout: 60000,
+          maxOutputBytes: 65536,
+          abandonPolicy: { graceMs: 2000, killWaitMs: 5000 },
+          check: 'exit-0',
+          env: process.env,
+        },
+        toShared({ signal: preparationSignal })
+      );
+      const details = z
+        .object({
+          releaseDir: z.string(),
+          metadata: z.object({
+            product: z.string(),
+            version: z.string(),
+            platform: z.string(),
+            payloadSha256: z.string(),
+            node: z.object({ sha256: z.string() }),
+          }),
+        })
+        .parse(JSON.parse(extracted.stdout));
+      const expected = installationForRelease(result.release);
+      if (
+        details.releaseDir !== path.dirname(expected.bin) ||
+        details.metadata.product !== result.release.product ||
+        details.metadata.version !== result.release.version ||
+        details.metadata.platform !== result.release.platform ||
+        details.metadata.payloadSha256 !== result.release.payloadSha256 ||
+        details.metadata.node.sha256 !== result.release.node.contentSha256
+      )
+        throw new Error('Extracted release identity mismatch');
+      await checkInstallationFiles(result.release);
+      await runCommandTextLegacy(
+        {
+          command: result.capsule,
+          args: ['__sea-native-probe'],
+          timeout: 30000,
+          maxOutputBytes: 8192,
+          abandonPolicy: { graceMs: 2000, killWaitMs: 5000 },
+          check: 'exit-0',
+          env: process.env,
+        },
+        toShared({ signal: preparationSignal })
+      );
+      const probeDirectory = await fs.mkdtemp(path.join(managedDaemonRoot(), 'probe-'));
+      try {
+        const probeEnv = { ...process.env, LODY_DATA_DIR: probeDirectory };
+        const nodeProbe = await runCommandTextLegacy(
           {
-            command: result.capsule,
-            args: ['__sea-extract'],
-            timeout: 60000,
-            maxOutputBytes: 65536,
+            command: expected.node,
+            args: ['--version'],
+            timeout: 5000,
+            maxOutputBytes: 8192,
             abandonPolicy: { graceMs: 2000, killWaitMs: 5000 },
             check: 'exit-0',
-            env: process.env,
+            env: probeEnv,
           },
           toShared({ signal: preparationSignal })
         );
-        const details = z
-          .object({
-            releaseDir: z.string(),
-            metadata: z.object({
-              product: z.string(),
-              version: z.string(),
-              platform: z.string(),
-              payloadSha256: z.string(),
-              node: z.object({ sha256: z.string() }),
-            }),
-          })
-          .parse(JSON.parse(extracted.stdout));
-        const expected = installationForRelease(result.release);
-        if (
-          details.releaseDir !== path.dirname(expected.bin) ||
-          details.metadata.product !== result.release.product ||
-          details.metadata.version !== result.release.version ||
-          details.metadata.platform !== result.release.platform ||
-          details.metadata.payloadSha256 !== result.release.payloadSha256 ||
-          details.metadata.node.sha256 !== result.release.node.contentSha256
-        )
-          throw new Error('Extracted release identity mismatch');
-        await checkInstallationFiles(result.release);
-        await runCommandTextLegacy(
+        if (nodeProbe.stdout.trim() !== `v${result.release.nodeVersion}`)
+          throw new Error('Managed Node version mismatch');
+        const cliProbe = await runCommandTextLegacy(
           {
-            command: result.capsule,
-            args: ['__sea-native-probe'],
+            command: expected.node,
+            args: [expected.bin, '--version'],
             timeout: 30000,
             maxOutputBytes: 8192,
             abandonPolicy: { graceMs: 2000, killWaitMs: 5000 },
             check: 'exit-0',
-            env: process.env,
+            env: probeEnv,
           },
           toShared({ signal: preparationSignal })
         );
-        const probeDirectory = await fs.mkdtemp(path.join(managedDaemonRoot(), 'probe-'));
-        try {
-          const probeEnv = { ...process.env, LODY_DATA_DIR: probeDirectory };
-          const nodeProbe = await runCommandTextLegacy(
-            {
-              command: expected.node,
-              args: ['--version'],
-              timeout: 5000,
-              maxOutputBytes: 8192,
-              abandonPolicy: { graceMs: 2000, killWaitMs: 5000 },
-              check: 'exit-0',
-              env: probeEnv,
-            },
-            toShared({ signal: preparationSignal })
-          );
-          if (nodeProbe.stdout.trim() !== `v${result.release.nodeVersion}`)
-            throw new Error('Managed Node version mismatch');
-          const cliProbe = await runCommandTextLegacy(
-            {
-              command: expected.node,
-              args: [expected.bin, '--version'],
-              timeout: 30000,
-              maxOutputBytes: 8192,
-              abandonPolicy: { graceMs: 2000, killWaitMs: 5000 },
-              check: 'exit-0',
-              env: probeEnv,
-            },
-            toShared({ signal: preparationSignal })
-          );
-          if (cliProbe.stdout.trim() !== result.release.version)
-            throw new Error('Bundled CLI version mismatch');
-          await runCommandTextLegacy(
-            {
-              command: expected.node,
-              args: [path.join(path.dirname(expected.bin), '__managed-probe.mjs')],
-              timeout: 30000,
-              maxOutputBytes: 8192,
-              abandonPolicy: { graceMs: 2000, killWaitMs: 5000 },
-              check: 'exit-0',
-              env: probeEnv,
-            },
-            toShared({ signal: preparationSignal })
-          );
-        } finally {
-          await fs.rm(probeDirectory, { recursive: true, force: true });
-        }
-        preparationSignal.throwIfAborted();
-        if (
-          !preparationChild ||
-          managedChild !== preparationChild ||
-          preparationChild.exitCode !== null ||
-          preparationChild.signalCode !== null
-        )
-          throw new Error(
-            'Preparing Worker exited; the old operation cannot switch a replacement Worker'
-          );
-        await saveManagedOperation({
-          format: 1,
-          requestId,
-          machineId,
-          serviceInstanceId: supervisorIdentity.instanceId,
-          targetVersion: result.release.version,
-          releaseDigest: result.release.capsule.contentSha256,
-          previousVersion: installation?.version ?? version,
-          requestedTarget: target,
-          upgrade,
-          expiresAtMs,
-          phase: 'waiting',
-        });
-        return result.release.version;
-      })();
-      try {
-        return await preparing;
-      } catch (error) {
-        const operation = await readManagedOperation(requestId);
-        if (operation?.phase === 'preparing')
-          await saveManagedOperation({ ...operation, phase: 'failed' });
-        throw error;
-      } finally {
-        preparing = null;
-        preparationId = null;
-        preparationIntent = null;
-      }
-    };
-    localUpgrade = async (request) => {
-      await prepare(request.requestId, request.targetVersion, request.upgrade);
-      if (!managedChild?.connected)
-        throw new Error('Managed Worker is unavailable; prepared update was not applied');
-      const child = managedChild;
-      await new Promise<void>((resolve, reject) =>
-        child.send(
+        if (cliProbe.stdout.trim() !== result.release.version)
+          throw new Error('Bundled CLI version mismatch');
+        await runCommandTextLegacy(
           {
-            type: 'lody/managed-local-upgrade',
-            token: supervisorIdentity.token,
-            requestId: request.requestId,
-            upgrade: request.upgrade,
+            command: expected.node,
+            args: [path.join(path.dirname(expected.bin), '__managed-probe.mjs')],
+            timeout: 30000,
+            maxOutputBytes: 8192,
+            abandonPolicy: { graceMs: 2000, killWaitMs: 5000 },
+            check: 'exit-0',
+            env: probeEnv,
           },
-          (error) => (error ? reject(error) : resolve())
-        )
-      );
-    };
-    const previousOperation = sea || npmMigration ? await readManagedOperation() : null;
-    if (!sea && previousOperation && npmStartupOperationPhase(previousOperation.phase))
-      await saveManagedOperation({ ...previousOperation, phase: 'failed' });
-    if (
-      sea &&
-      previousOperation &&
-      ['preparing', 'waiting', 'prepared'].includes(previousOperation.phase)
-    )
-      await saveManagedOperation({ ...previousOperation, phase: 'failed' });
-    if (
-      sea &&
-      previousOperation &&
-      ['switching', 'observing', 'rollback-stop', 'blocked'].includes(previousOperation.phase)
-    ) {
-      await saveManagedOperation({ ...previousOperation, phase: 'blocked' });
-      logger.error(
-        'Interrupted managed update: descendant ownership needs explicit recovery; no replacement was started.'
-      );
-      hostShutdownHandler = () =>
-        logger.error(
-          'Recovery remains blocked; disable autostart and follow the documented local reboot-and-archive recovery before reinstalling.'
+          toShared({ signal: preparationSignal })
         );
-      return;
-    }
-    /** npm → managed relay after an authorized, drained remote update. See managed-daemon-migration.ts. */
-    const relayNpmInstallation = async (): Promise<{
-      action: 'stop' | 'restart' | 'fatal';
-      message: string;
-    }> => {
-      const operation = await readManagedOperation();
+      } finally {
+        await fs.rm(probeDirectory, { recursive: true, force: true });
+      }
+      preparationSignal.throwIfAborted();
       if (
-        operation?.phase === 'waiting' &&
-        operation.expiresAtMs !== undefined &&
-        Date.now() >= operation.expiresAtMs
-      ) {
-        await saveManagedOperation({ ...operation, phase: 'failed' });
-        return { action: 'restart', message: 'Prepared update expired; npm daemon keeps running' };
-      }
-      if (!operation || operation.phase !== 'waiting' || !drainConfirmed) {
-        if (operation) await saveManagedOperation({ ...operation, phase: 'failed' });
-        return {
-          action: 'restart',
-          message: 'Update has no confirmed drain; npm daemon keeps running',
-        };
-      }
-      const releaseDir = path.join(managedDaemonRoot(), 'releases', operation.releaseDigest);
-      let targetVersion: string;
-      try {
-        const release = verifyDaemonRelease(
-          await fs.readFile(path.join(releaseDir, 'manifest.json'), 'utf8'),
-          releaseTrust(operation.upgrade).metadata
+        !preparationChild ||
+        managedChild !== preparationChild ||
+        preparationChild.exitCode !== null ||
+        preparationChild.signalCode !== null
+      )
+        throw new Error(
+          'Preparing Worker exited; the old operation cannot switch a replacement Worker'
         );
-        await checkInstallationFiles(release);
-        targetVersion = release.version;
-      } catch (error) {
+      await saveManagedOperation({
+        format: 1,
+        requestId,
+        machineId,
+        serviceInstanceId: supervisorIdentity.instanceId,
+        targetVersion: result.release.version,
+        releaseDigest: result.release.capsule.contentSha256,
+        previousVersion: installation?.version ?? version,
+        requestedTarget: target,
+        upgrade,
+        expiresAtMs,
+        phase: 'waiting',
+      });
+      return result.release.version;
+    })();
+    try {
+      return await preparing;
+    } catch (error) {
+      const operation = await readManagedOperation(requestId);
+      if (operation?.phase === 'preparing')
         await saveManagedOperation({ ...operation, phase: 'failed' });
-        return {
-          action: 'restart',
-          message: `Prepared release is unusable; npm daemon keeps running: ${error instanceof Error ? error.message : String(error)}`,
-        };
-      }
-      const relay = relayToManagedService(
+      throw error;
+    } finally {
+      preparing = null;
+      preparationId = null;
+      preparationIntent = null;
+    }
+  };
+  localUpgrade = async (request) => {
+    await prepare(request.requestId, request.targetVersion, request.upgrade);
+    if (!managedChild?.connected)
+      throw new Error('Managed Worker is unavailable; prepared update was not applied');
+    const child = managedChild;
+    await new Promise<void>((resolve, reject) =>
+      child.send(
         {
-          installFixedEntry: () =>
-            installFixedServiceEntry(
-              path.join(releaseDir, process.platform === 'win32' ? 'daemon.exe' : 'daemon')
-            ),
-          selectRelease: () =>
-            writeManagedRecord(path.join(managedDaemonRoot(), 'selected.json'), {
-              format: 1,
-              digest: operation.releaseDigest,
-            }),
-          recordPhase: (phase) => saveManagedOperation({ ...operation, phase }),
-          releaseOwnership: async () => {
-            removePidFile(pidRecord);
-            const lease = hostLease;
-            hostLease = null;
-            await lease?.close();
-          },
-          reclaimOwnership: async () => {
-            const result = await acquireLocalCliHostLease({
-              instanceId: supervisorIdentity.instanceId,
-              mode: 'daemon',
-              shutdownControl: {
-                token: supervisorIdentity.token,
-                onRequest: () => requestHostShutdown(),
-              },
-            });
-            if (result.status === 'occupied') return false;
-            hostLease = result.lease;
-            pidRecord = writePidFile(
-              process.pid,
-              supervisorIdentity.instanceId,
-              supervisorIdentity.token,
-              DAEMON_PID_FILE,
-              recordedStartArgs
-            );
-            return true;
-          },
-          launch: (service) =>
-            spawnDaemonRunnerAndAwaitReady(passthroughArgs, {
-              service,
-              expectedVersion: targetVersion,
-            }),
-          publish: (service) =>
-            publishManagedInstallation(npmProduct, service).catch((error: unknown) => {
-              logger.error('Managed installation was not published; npm launchers keep npm', error);
-              throw error;
-            }),
+          type: 'lody/managed-local-upgrade',
+          token: supervisorIdentity.token,
+          requestId: request.requestId,
+          upgrade: request.upgrade,
         },
-        relayStop.signal
+        (error) => (error ? reject(error) : resolve())
+      )
+    );
+  };
+  const previousOperation = sea || npmMigration ? await readManagedOperation() : null;
+  if (!sea && previousOperation && npmStartupOperationPhase(previousOperation.phase))
+    await saveManagedOperation({ ...previousOperation, phase: 'failed' });
+  if (
+    sea &&
+    previousOperation &&
+    ['preparing', 'waiting', 'prepared'].includes(previousOperation.phase)
+  )
+    await saveManagedOperation({ ...previousOperation, phase: 'failed' });
+  if (
+    sea &&
+    previousOperation &&
+    ['switching', 'observing', 'rollback-stop', 'blocked'].includes(previousOperation.phase)
+  ) {
+    await saveManagedOperation({ ...previousOperation, phase: 'blocked' });
+    const message =
+      'Interrupted managed update: descendant ownership needs explicit recovery; no replacement was started.';
+    logger.error(message);
+    reportLaunchOutcome({ status: 'error', message });
+    hostShutdownHandler = () =>
+      logger.error(
+        'Recovery remains blocked; disable autostart and follow the documented local reboot-and-archive recovery before reinstalling.'
       );
-      relayTask = relay;
-      const outcome = await relay;
-      if (outcome.kind === 'migrated') {
-        logger.info(`Relayed to managed daemon ${targetVersion}; npm watchdog exiting.`);
-        return { action: 'stop', message: 'Migrated to the managed daemon service' };
-      }
-      if (outcome.kind === 'restored') {
-        logger.error(`Managed migration failed; npm daemon keeps running: ${outcome.reason}`);
-        return { action: 'restart', message: `Managed migration failed: ${outcome.reason}` };
-      }
-      logger.error(`Managed migration blocked: ${outcome.reason}`);
-      return { action: 'fatal', message: `Managed migration blocked: ${outcome.reason}` };
-    };
-    const supervisor = new CliSupervisor({
-      prepareLaunch: async (signal) => {
-        if (signal.aborted) throw new DOMException('Worker launch canceled', 'AbortError');
-        return {
-          spawn: () => {
-            drainConfirmed = false;
-            const handle = launchLodyStart(
-              passthroughArgs,
-              supervisorIdentity,
-              installation
-                ? {
-                    installation,
-                    prepare,
-                    drained: () => {
-                      if (managedChild === handle.child) drainConfirmed = true;
-                    },
-                    terminationFailed: () => {
-                      if (managedChild === handle.child) drainConfirmed = false;
-                    },
-                    candidate: observing || rollingBack,
-                  }
-                : undefined
-            );
-            managedChild = handle.child;
-            candidateDeadline?.clear();
-            candidateDeadline = undefined;
-            deadlineTask = undefined;
-            if (sea && (observing || rollingBack)) {
-              const deadline = startManagedWorkerReadinessDeadline({
-                timeoutMs: 3 * 60_000,
-                shutdownGraceMs: 8_000,
-                requestShutdown: () => handle.requestShutdown?.(),
-                terminate: () => handle.terminate({ graceMs: 0, killWaitMs: 5_000 }),
-                onExpired: () => {
-                  logger.error('Managed Worker readiness timed out; stopping the exact candidate.');
-                  deadlineTask = (async () => {
-                    await commitTask?.catch(() => {});
-                    const operation = await readManagedOperation();
-                    if (operation && managedChild === handle.child)
-                      await saveManagedOperation({ ...operation, phase: 'blocked' });
-                  })();
-                  void deadlineTask.catch((error) =>
-                    logger.error('Could not persist readiness timeout', error)
-                  );
-                },
-                onTerminationFailure: (error) => {
-                  if (managedChild === handle.child) drainConfirmed = false;
-                  logger.error(
-                    'Candidate termination is unconfirmed; recovery remains blocked',
-                    error
-                  );
-                },
-              });
-              candidateDeadline = deadline;
-              void handle.result.then(
-                () => deadline.clear(),
-                () => deadline.clear()
-              );
-            }
-            return handle;
-          },
-        };
-      },
-      fetchRuntimeState: async ({ timeoutMs }) => await fetchCliRuntimeState({ timeoutMs }),
-      existingRuntimePolicy: 'reject',
-      ownership: {
-        acquire: async (signal) => {
-          if (hostLease) return { status: 'acquired' };
+    if (deps.keepAlive === false) {
+      return undefined;
+    }
+    await new Promise<void>(() => {});
+    return undefined;
+  }
+  /** npm → managed relay after an authorized, drained remote update. See managed-daemon-migration.ts. */
+  const relayNpmInstallation = async (): Promise<{
+    action: 'stop' | 'restart' | 'fatal';
+    message: string;
+  }> => {
+    const operation = await readManagedOperation();
+    if (
+      operation?.phase === 'waiting' &&
+      operation.expiresAtMs !== undefined &&
+      Date.now() >= operation.expiresAtMs
+    ) {
+      await saveManagedOperation({ ...operation, phase: 'failed' });
+      return { action: 'restart', message: 'Prepared update expired; npm daemon keeps running' };
+    }
+    if (!operation || operation.phase !== 'waiting' || !drainConfirmed) {
+      if (operation) await saveManagedOperation({ ...operation, phase: 'failed' });
+      return {
+        action: 'restart',
+        message: 'Update has no confirmed drain; npm daemon keeps running',
+      };
+    }
+    const releaseDir = path.join(managedDaemonRoot(), 'releases', operation.releaseDigest);
+    let targetVersion: string;
+    try {
+      const release = verifyDaemonRelease(
+        await fs.readFile(path.join(releaseDir, 'manifest.json'), 'utf8'),
+        releaseTrust(operation.upgrade).metadata
+      );
+      await checkInstallationFiles(release);
+      targetVersion = release.version;
+    } catch (error) {
+      await saveManagedOperation({ ...operation, phase: 'failed' });
+      return {
+        action: 'restart',
+        message: `Prepared release is unusable; npm daemon keeps running: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    const relay = relayToManagedService(
+      {
+        installFixedEntry: () =>
+          installFixedServiceEntry(
+            path.join(releaseDir, process.platform === 'win32' ? 'daemon.exe' : 'daemon')
+          ),
+        selectRelease: () =>
+          writeManagedRecord(path.join(managedDaemonRoot(), 'selected.json'), {
+            format: 1,
+            digest: operation.releaseDigest,
+          }),
+        recordPhase: (phase) => saveManagedOperation({ ...operation, phase }),
+        releaseOwnership: async () => {
+          removePidFile(pidRecord, pidFilePath);
+          const lease = hostLease;
+          hostLease = null;
+          await lease?.close();
+        },
+        reclaimOwnership: async () => {
           const result = await acquireLocalCliHostLease({
             instanceId: supervisorIdentity.instanceId,
             mode: 'daemon',
-            signal,
+            endpoint: deps.hostEndpoint,
             shutdownControl: {
               token: supervisorIdentity.token,
               onRequest: () => requestHostShutdown(),
             },
           });
-          if (result.status === 'occupied') {
-            return {
-              status: 'occupied',
-              owner: result.record ?? undefined,
-              description: result.record
-                ? `Local CLI host is owned by ${result.record.mode} process ${result.record.pid}`
-                : 'Another local CLI host owns the runtime',
-            };
-          }
+          if (result.status === 'occupied') return false;
           hostLease = result.lease;
-          return { status: 'acquired' };
+          pidRecord = writePidFile(
+            process.pid,
+            supervisorIdentity.instanceId,
+            supervisorIdentity.token,
+            pidFilePath,
+            recordedStartArgs
+          );
+          return true;
         },
-        release: async () => {
-          if (sea) return; // Fixed entry owns the lease across Worker replacement.
-          const lease = hostLease;
-          hostLease = null;
-          await lease?.close();
-        },
+        launch: (service) =>
+          spawnDaemonRunnerAndAwaitReady(passthroughArgs, {
+            service,
+            expectedVersion: targetVersion,
+          }),
+        publish: (service) =>
+          publishManagedInstallation(npmProduct, service).catch((error: unknown) => {
+            logger.error('Managed installation was not published; npm launchers keep npm', error);
+            throw error;
+          }),
       },
-      decideExit: async (result) => {
+      relayStop.signal
+    );
+    relayTask = relay;
+    const outcome = await relay;
+    if (outcome.kind === 'migrated') {
+      logger.info(`Relayed to managed daemon ${targetVersion}; npm watchdog exiting.`);
+      return { action: 'stop', message: 'Migrated to the managed daemon service' };
+    }
+    if (outcome.kind === 'restored') {
+      logger.error(`Managed migration failed; npm daemon keeps running: ${outcome.reason}`);
+      return { action: 'restart', message: `Managed migration failed: ${outcome.reason}` };
+    }
+    logger.error(`Managed migration blocked: ${outcome.reason}`);
+    return { action: 'fatal', message: `Managed migration blocked: ${outcome.reason}` };
+  };
+  const supervisor = new CliSupervisor({
+    prepareLaunch: async (signal) => {
+      if (signal.aborted) throw new DOMException('Worker launch canceled', 'AbortError');
+      return {
+        spawn: () => {
+          drainConfirmed = false;
+          const handle = launchWorker(
+            passthroughArgs,
+            supervisorIdentity,
+            installation
+              ? {
+                  installation,
+                  prepare,
+                  drained: () => {
+                    if (managedChild === handle.child) drainConfirmed = true;
+                  },
+                  terminationFailed: () => {
+                    if (managedChild === handle.child) drainConfirmed = false;
+                  },
+                  candidate: observing || rollingBack,
+                }
+              : undefined
+          );
+          managedChild = handle.child;
+          candidateDeadline?.clear();
+          candidateDeadline = undefined;
+          deadlineTask = undefined;
+          if (sea && (observing || rollingBack)) {
+            const deadline = startManagedWorkerReadinessDeadline({
+              timeoutMs: 3 * 60_000,
+              shutdownGraceMs: 8_000,
+              requestShutdown: () => handle.requestShutdown?.(),
+              terminate: () => handle.terminate({ graceMs: 0, killWaitMs: 5_000 }),
+              onExpired: () => {
+                logger.error('Managed Worker readiness timed out; stopping the exact candidate.');
+                deadlineTask = (async () => {
+                  await commitTask?.catch(() => {});
+                  const operation = await readManagedOperation();
+                  if (operation && managedChild === handle.child)
+                    await saveManagedOperation({ ...operation, phase: 'blocked' });
+                })();
+                void deadlineTask.catch((error) =>
+                  logger.error('Could not persist readiness timeout', error)
+                );
+              },
+              onTerminationFailure: (error) => {
+                if (managedChild === handle.child) drainConfirmed = false;
+                logger.error(
+                  'Candidate termination is unconfirmed; recovery remains blocked',
+                  error
+                );
+              },
+            });
+            candidateDeadline = deadline;
+            void handle.result.then(
+              () => deadline.clear(),
+              () => deadline.clear()
+            );
+          }
+          return handle;
+        },
+      };
+    },
+    fetchRuntimeState:
+      deps.fetchRuntimeState ??
+      (async ({ timeoutMs }) => await fetchCliRuntimeState({ timeoutMs })),
+    isWorkerAlive:
+      deps.isWorkerAlive ??
+      (async ({ timeoutMs }) =>
+        await isLocalCliWorkerAlive({
+          endpoint: deps.workerEndpoint,
+          timeoutMs,
+          platform: getCliPlatformKind(),
+        })),
+    processOptions: deps.processOptions,
+    terminationGraceMs: deps.terminationGraceMs,
+    forceKillWaitMs: deps.forceKillWaitMs,
+    existingRuntimePolicy: 'reject',
+    ownership: {
+      acquire: async (signal) => {
+        if (hostLease) return { status: 'acquired' };
+        const result = await acquireLocalCliHostLease({
+          instanceId: supervisorIdentity.instanceId,
+          mode: 'daemon',
+          endpoint: deps.hostEndpoint,
+          signal,
+          shutdownControl: {
+            token: supervisorIdentity.token,
+            onRequest: () => requestHostShutdown(),
+          },
+        });
+        if (result.status === 'occupied') {
+          return {
+            status: 'occupied',
+            owner: result.record ?? undefined,
+            description: result.record
+              ? `Local CLI host is owned by ${result.record.mode} process ${result.record.pid}`
+              : 'Another local CLI host owns the runtime',
+          };
+        }
+        hostLease = result.lease;
+        return { status: 'acquired' };
+      },
+      release: async () => {
+        if (sea) return; // Fixed entry owns the lease across Worker replacement.
+        const lease = hostLease;
+        hostLease = null;
+        await lease?.close();
+      },
+    },
+    decideExit: async (result, signal) => {
+      const task = (async (): Promise<SupervisorExitDecision> => {
         await commitTask?.catch(() => {});
         await deadlineTask?.catch(() => {});
+        if (signal.aborted) {
+          return { action: 'stop', message: 'Daemon shutdown requested' };
+        }
         if (sea && rollingBack) {
           const operation = await readManagedOperation();
+          if (signal.aborted) return { action: 'stop', message: 'Daemon shutdown requested' };
           if (operation) await saveManagedOperation({ ...operation, phase: 'blocked' });
           return { action: 'fatal', message: 'Retained release failed; recovery blocked' };
         }
         if (sea && observing) {
           const operation = await readManagedOperation();
+          if (signal.aborted) return { action: 'stop', message: 'Daemon shutdown requested' };
           if (!operation) return { action: 'fatal', message: 'Managed update record missing' };
           if (!drainConfirmed) {
             await saveManagedOperation({ ...operation, phase: 'blocked' });
@@ -973,6 +1073,7 @@ export const daemonRunnerCommand = new Command('daemon-runner')
         }
         if ((sea || npmMigration) && result.code !== EXIT_CODE_REMOTE_UPGRADE) {
           const pending = await readManagedOperation();
+          if (signal.aborted) return { action: 'stop', message: 'Daemon shutdown requested' };
           if (pending && ['preparing', 'waiting'].includes(pending.phase))
             await saveManagedOperation({ ...pending, phase: 'failed' });
         }
@@ -986,6 +1087,7 @@ export const daemonRunnerCommand = new Command('daemon-runner')
         if (result.code === EXIT_CODE_REMOTE_UPGRADE) {
           if (sea) {
             const operation = await readManagedOperation();
+            if (signal.aborted) return { action: 'stop', message: 'Daemon shutdown requested' };
             if (
               operation?.phase === 'waiting' &&
               operation.expiresAtMs !== undefined &&
@@ -1005,17 +1107,16 @@ export const daemonRunnerCommand = new Command('daemon-runner')
                 message: 'Managed update has no confirmed drain; replacement blocked',
               };
             }
-            const envelope = await (
-              await import('node:fs/promises')
-            ).readFile(
+            const envelope = await fs.readFile(
               path.join(managedDaemonRoot(), 'releases', operation.releaseDigest, 'manifest.json'),
               'utf8'
             );
-            const { verifyDaemonRelease } = await import('@/lib/managed-daemon-release');
-            const release = verifyDaemonRelease(envelope, sea.metadata);
-            await checkInstallationFiles(release);
+            const release = verifyRelease(envelope, sea.metadata);
+            await checkReleaseFiles(release);
+            if (signal.aborted) return { action: 'stop', message: 'Daemon shutdown requested' };
             previousInstallation = installation;
             await saveManagedOperation({ ...operation, phase: 'switching' });
+            if (signal.aborted) return { action: 'stop', message: 'Daemon shutdown requested' };
             installation = installationForRelease(release);
             observing = true;
             await saveManagedOperation({ ...operation, phase: 'observing' });
@@ -1065,128 +1166,166 @@ export const daemonRunnerCommand = new Command('daemon-runner')
           countFailure: true,
           message: `Worker crashed with exit code ${result.code ?? 'signal'}`,
         };
-      },
-      onStateChange: (state) => {
-        reportSupervisorAnalytics(state);
-        if (
-          sea &&
-          !committing &&
-          !candidateDeadline?.expired &&
-          isDaemonWorkerReady(state) &&
-          (observing || rollingBack)
-        ) {
-          const expected = installation;
-          if (
-            !expected ||
-            state.runtime?.cliVersion !== expected.version ||
-            state.runtime.pid !== managedChild?.pid
-          )
-            return;
-          const wasRollback = rollingBack;
-          committing = true;
-          const committingChild = managedChild;
-          commitTask = (async () => {
-            const ensureCandidateAlive = () => {
-              if (
-                candidateDeadline?.expired ||
-                managedChild !== committingChild ||
-                !committingChild ||
-                committingChild.exitCode !== null ||
-                committingChild.signalCode !== null
-              )
-                throw new Error('Candidate exited before update commit');
-            };
-            ensureCandidateAlive();
-            const operation = await readManagedOperation();
-            if (
-              !operation ||
-              state.runtime?.machineId !== operation.machineId ||
-              operation.serviceInstanceId !== supervisorIdentity.instanceId
-            )
-              throw new Error('Managed operation identity mismatch');
-            ensureCandidateAlive();
-            await writeManagedRecord(path.join(managedDaemonRoot(), 'selected.json'), {
-              format: 1,
-              digest: wasRollback ? (expected.releaseDigest ?? null) : operation.releaseDigest,
-            });
-            ensureCandidateAlive();
-            await saveManagedOperation({
-              ...operation,
-              phase: wasRollback ? 'rolled-back' : 'applied',
-            });
-            ensureCandidateAlive();
-            candidateDeadline?.clear();
-            observing = false;
-            rollingBack = false;
-            if (managedChild?.connected)
-              managedChild.send(
-                { type: 'lody/managed-resume', token: supervisorIdentity.token },
-                (error) => {
-                  if (error) logger.error('Could not resume committed daemon', error);
-                }
-              );
-          })()
-            .catch((error) => {
-              logger.error('Managed result persistence failed; outcome remains unconfirmed', error);
-              throw error;
-            })
-            .finally(() => {
-              committing = false;
-            });
-          void commitTask.catch(() => {});
-        }
-        if (launchOutcomePending && isDaemonWorkerReady(state)) {
-          reportLaunchOutcome({
-            status: 'ready',
-            pid: process.pid,
-            instanceId: supervisorIdentity.instanceId,
-            cliVersion: installation?.version ?? version,
-          });
-        }
-        if (state.phase === 'fatal') {
-          logger.error(`Fatal: ${state.message ?? 'unknown'}`);
-        } else if (state.message) {
-          logger.debug(`[${state.phase}] ${state.message}`);
-        }
-      },
-      onTerminal: (termination) => {
-        if (sea && termination.reason !== 'clean_exit') {
-          logger.error(
-            'Managed service retained ownership after failure; inspect update status before recovery.'
-          );
-          return;
-        }
-        void finish(termination.reason === 'clean_exit' ? 0 : 1);
-      },
-    });
-
-    const shutdown = async (signal?: string) => {
-      logger.info(signal ? `Received ${signal}, shutting down...` : 'Shutting down...');
-      preparationAbort.abort();
-      candidateDeadline?.clear();
+      })();
+      const settledTask = task.then(
+        () => undefined,
+        () => undefined
+      );
+      decideExitTask = settledTask;
       try {
-        await supervisor.stop();
-      } catch (error) {
+        return await task;
+      } finally {
+        if (decideExitTask === settledTask) {
+          decideExitTask = undefined;
+        }
+      }
+    },
+    onStateChange: (state) => {
+      reportSupervisorAnalytics(state);
+      if (
+        sea &&
+        !committing &&
+        !candidateDeadline?.expired &&
+        isDaemonWorkerReady(state) &&
+        (observing || rollingBack)
+      ) {
+        const expected = installation;
+        if (
+          !expected ||
+          state.runtime?.cliVersion !== expected.version ||
+          state.runtime.pid !== managedChild?.pid
+        )
+          return;
+        const wasRollback = rollingBack;
+        committing = true;
+        const committingChild = managedChild;
+        commitTask = (async () => {
+          const ensureCandidateAlive = () => {
+            if (
+              candidateDeadline?.expired ||
+              managedChild !== committingChild ||
+              !committingChild ||
+              committingChild.exitCode !== null ||
+              committingChild.signalCode !== null
+            )
+              throw new Error('Candidate exited before update commit');
+          };
+          ensureCandidateAlive();
+          const operation = await readManagedOperation();
+          if (
+            !operation ||
+            state.runtime?.machineId !== operation.machineId ||
+            operation.serviceInstanceId !== supervisorIdentity.instanceId
+          )
+            throw new Error('Managed operation identity mismatch');
+          ensureCandidateAlive();
+          await writeManagedRecord(path.join(managedDaemonRoot(), 'selected.json'), {
+            format: 1,
+            digest: wasRollback ? (expected.releaseDigest ?? null) : operation.releaseDigest,
+          });
+          ensureCandidateAlive();
+          await saveManagedOperation({
+            ...operation,
+            phase: wasRollback ? 'rolled-back' : 'applied',
+          });
+          ensureCandidateAlive();
+          candidateDeadline?.clear();
+          observing = false;
+          rollingBack = false;
+          if (managedChild?.connected)
+            managedChild.send(
+              { type: 'lody/managed-resume', token: supervisorIdentity.token },
+              (error) => {
+                if (error) logger.error('Could not resume committed daemon', error);
+              }
+            );
+        })()
+          .catch((error) => {
+            logger.error('Managed result persistence failed; outcome remains unconfirmed', error);
+            throw error;
+          })
+          .finally(() => {
+            committing = false;
+          });
+        void commitTask.catch(() => {});
+      }
+      if (launchOutcomePending && isDaemonWorkerReady(state)) {
+        reportLaunchOutcome({
+          status: 'ready',
+          pid: process.pid,
+          instanceId: supervisorIdentity.instanceId,
+          cliVersion: installation?.version ?? version,
+        });
+      }
+      if (state.phase === 'fatal') {
+        logger.error(`Fatal: ${state.message ?? 'unknown'}`);
+      } else if (state.message) {
+        logger.debug(`[${state.phase}] ${state.message}`);
+      }
+    },
+    onTerminal: (termination) => {
+      if (terminationUnconfirmed) return;
+      if (sea && termination.reason !== 'clean_exit') {
         logger.error(
-          `Worker termination failed during shutdown: ${error instanceof Error ? error.message : String(error)}`
+          'Managed service retained ownership after failure; inspect update status before recovery.'
         );
-        if (sea) return; // Retain the root and lease when termination is unconfirmed.
-        await finish(1);
         return;
       }
-      await finish(0);
-    };
-    hostShutdownHandler = () => void shutdown('Host control request');
-    if (hostShutdownRequested) hostShutdownHandler();
+      void finish(termination.reason === 'clean_exit' ? 0 : 1);
+    },
+  });
 
+  const shutdown = async (signal?: string) => {
+    logger.info(signal ? `Received ${signal}, shutting down...` : 'Shutting down...');
+    preparationAbort.abort();
+    candidateDeadline?.clear();
+    relayStop.abort();
+    try {
+      await supervisor.stop();
+    } catch (error) {
+      terminationUnconfirmed = true;
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error(`Worker termination failed during shutdown: ${message}`);
+      reportLaunchOutcome({ status: 'error', message });
+      return; // Retain the runner and Host lease when termination is unconfirmed.
+    }
+    await finish(0);
+  };
+  hostShutdownHandler = () => void shutdown('Host control request');
+  if (hostShutdownRequested) hostShutdownHandler();
+
+  if (deps.registerSignalHandlers !== false) {
     process.on('SIGINT', () => void shutdown('SIGINT'));
     process.on('SIGTERM', () => void shutdown('SIGTERM'));
     if (process.platform !== 'win32') {
       process.on('SIGHUP', () => void shutdown('SIGHUP'));
     }
+  }
 
-    await supervisor.start();
+  await supervisor.start();
 
-    // Keep process alive
-    await new Promise<void>(() => {});
+  if (deps.keepAlive === false) {
+    return {
+      shutdown,
+      supervisor,
+      hasHostLease: () => hostLease !== null,
+      waitForExit,
+    };
+  }
+
+  // Keep process alive
+  await new Promise<void>(() => {});
+  return undefined;
+}
+
+/**
+ * Internal command: daemon watchdog process.
+ * Not intended to be called directly by users — use `lody daemon start` instead.
+ */
+export const daemonRunnerCommand = new Command('daemon-runner')
+  .description('(internal) daemon watchdog process')
+  .allowUnknownOption(true)
+  .helpOption(false)
+  .action(async (_options: unknown, cmd: Command) => {
+    await runDaemonRunner(cmd.args);
   });

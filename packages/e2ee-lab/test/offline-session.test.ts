@@ -16,7 +16,7 @@ import { Data, Effect, Exit, Result, Scope } from 'effect';
 import { expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
 import { inspectContentFrame } from '@lody/e2ee-core/protocol';
-import { prepareJoinRequest } from '@lody/e2ee-core/protocol';
+import { prepareMemberJoin } from '@lody/e2ee-core/protocol';
 import { generateDevice, type DemoDevice } from '../src/platform/device';
 import { makeLabScenarioFixture } from '../src/platform/scenario-fixture';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
@@ -51,12 +51,11 @@ it('merges three independent members after durable offline edits/reopen, seals q
             [bobDevice, bobMembership, 23],
             [carolDevice, carolMembership, 24],
           ] as const) {
-            const request = yield* prepareJoinRequest({
+            const request = yield* prepareMemberJoin({
               genesis: f.genesis,
-              signer: device,
+              signer: device.ledgerSigner,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(seed))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(seed))),
-              encryptionPublicKey: device.enc,
               expiresAt: null,
             });
             const result = yield* owner.approveJoin(request, membershipId);
@@ -171,7 +170,7 @@ it('merges three independent members after durable offline edits/reopen, seals q
           yield* bob.editOffline('loro', ' / queued across rotation');
           offline = false;
           expect(yield* bob.cursor('loro')).toEqual(syncedCursor);
-          const retired = yield* owner.submit({ _tag: 'RevokeDevice', target: f.peer.publicKey });
+          const retired = yield* owner.submit({ _tag: 'RevokeDevice', target: f.peer.deviceId });
           yield* owner.acknowledge(retired);
           const rotation = yield* owner.rotateEpoch();
           expect(rotation.epoch).toBe(1);
@@ -306,7 +305,7 @@ it.each(['loro', 'flock'] as const)(
                 genesis: f.anchor,
                 resource: 'native-edit-replay',
                 writeEpoch: 'current' as const,
-                signer: f.owner,
+                signer: f.owner.ledgerSigner,
                 ledger: () => Effect.succeed(f.view),
                 readEpochKey: () => Effect.die('offline edits must not read keys'),
               };

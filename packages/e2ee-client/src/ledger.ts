@@ -232,6 +232,7 @@ export const personalLedgerControl = (input: {
         ingest: (page, checkpoint) => feed.accept(page, checkpoint),
       }).pipe(
         Context.add(LedgerPinStore, pins),
+        Context.add(LedgerFeedStore, store),
         Context.add(SubmissionJournal, submissions),
         Context.add(LedgerLog, {
           read: readLog,

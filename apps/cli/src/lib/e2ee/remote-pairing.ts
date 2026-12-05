@@ -1,14 +1,12 @@
 import { setTimeout as pause } from 'node:timers/promises';
 import { Data, Effect, Result } from 'effect';
-import { verifySignature } from '@lody/e2ee-core/protocol';
 import {
-  RemoteMachineOfferSchema,
-  RemoteMachineStatusSchema,
-  remoteMachineOfferBytes,
-  remoteMachineSummary,
-  type RemoteMachineOffer,
+  RemoteMachineStatusV2Schema,
+  remoteMachineSummaryV2,
+  verifyRemoteMachineOfferV2,
+  type RemoteMachineOfferV2,
 } from '@lody/shared/e2ee-remote-pairing';
-import { LocalE2eePrepareResponseSchema } from '@lody/shared/e2ee-local-pairing';
+import { LocalE2eePrepareResponseV2Schema } from '@lody/shared/e2ee-local-pairing';
 import { isTransientHttpStatus, isTransportInterruption } from '../cloud-e2ee-errors';
 import {
   prepareCliE2eeMachineLegacy,
@@ -18,7 +16,6 @@ import {
 import type { CloudE2eePort } from '@lody/platform';
 import type { MachineKeyring } from './custody';
 
-const raw = (s: string) => new Uint8Array(Buffer.from(s, 'hex'));
 const POLL_MS = 1500;
 const KEY_RETRY_MAX_MS = 15_000;
 // Admission precedes key delivery: the approving desktop's refresh sends the current
@@ -131,28 +128,23 @@ const retryBounded = <A>(
     }
   });
 
-/** Verify the executable command before any custody access or network operation. */
-export function decodeRemoteMachineOffer(encoded: string) {
+/**
+ * Verify the executable command (formats-v1 §16.1, `version: 2`) before any custody access or
+ * network operation: its approver's P-384 signature over the pins. Whether that deviceId and key
+ * are a current personal device of the member, and the checkpoint pin, are checked against the
+ * history this machine verifies from the genesis hash once it is admitted.
+ */
+export async function decodeRemoteMachineOffer(encoded: string): Promise<RemoteMachineOfferV2> {
   if (encoded.length > 32768 || !/^[A-Za-z0-9_-]+$/.test(encoded))
     throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command' });
-  let offer: RemoteMachineOffer;
+  let input: unknown;
   try {
-    offer = RemoteMachineOfferSchema.parse(
-      JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
-    );
+    input = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
   } catch (cause) {
     throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command', cause });
   }
-  if (
-    Result.isFailure(
-      verifySignature(
-        raw(offer.frontendSigningPublicKey),
-        remoteMachineOfferBytes(offer),
-        raw(offer.signature)
-      )
-    )
-  )
-    throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command' });
+  const offer = await Effect.runPromise(verifyRemoteMachineOfferV2(input));
+  if (!offer) throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command' });
   return offer;
 }
 
@@ -175,22 +167,30 @@ export async function pairRemoteMachineLegacy(options: {
 }) {
   const wait = options.wait ?? ((signal, delayMs) => pause(delayMs, undefined, { signal }));
   const now = options.now ?? Date.now;
-  const offer = decodeRemoteMachineOffer(options.encodedOffer);
+  const offer = await decodeRemoteMachineOffer(options.encodedOffer);
   const prepared = await prepareCliE2eeMachineLegacy({
-    ...offer,
     machineId: options.machineId,
+    accountId: offer.accountId,
+    workspaceId: offer.workspaceId,
+    genesisHash: offer.genesisHash,
+    approverDeviceId: offer.approverDeviceId,
+    approverSigningPublicKey: offer.approverSigningPublicKey,
+    checkpointPosition: offer.checkpointPosition,
+    checkpointHash: offer.checkpointHash,
+    membershipId: offer.membershipId,
+    pairingSessionId: offer.pairingSessionId,
     keyring: options.keyring,
     cloud: options.cloud,
   });
   if ('superseded' in prepared)
     throw new FatalPairingError({ code: 'e2ee_pairing_superseded_create_new_command' });
-  const material = LocalE2eePrepareResponseSchema.parse({
+  const material = LocalE2eePrepareResponseV2Schema.parse({
     ...prepared,
     machineId: options.machineId,
     ok: true,
     type: 'prepare',
   });
-  const summary = await remoteMachineSummary(offer, material);
+  const summary = await remoteMachineSummaryV2(offer, material);
   options.show({ summary, protection: material.protection, status: 'connecting' });
   const body = JSON.stringify({
     workspaceId: offer.workspaceId,
@@ -220,7 +220,7 @@ export async function pairRemoteMachineLegacy(options: {
             wait,
           }
         );
-        const status = RemoteMachineStatusSchema.parse(rawStatus);
+        const status = RemoteMachineStatusV2Schema.parse(rawStatus);
         if (status.pairingSessionId !== offer.pairingSessionId)
           return yield* Effect.fail(new FatalPairingError({ code: 'e2ee_pairing_conflict' }));
         // Another machine's claim on the same command, before or after ours; never admit it.
@@ -257,8 +257,8 @@ export async function pairRemoteMachineLegacy(options: {
                     workspaceId: offer.workspaceId,
                     genesisHash: offer.genesisHash,
                     pairingSessionId: offer.pairingSessionId,
-                    frontendSigningPublicKey: offer.frontendSigningPublicKey,
-                    expectedSigningPublicKey: material.signingPublicKey,
+                    approverDeviceId: offer.approverDeviceId,
+                    expectedDeviceId: material.deviceId,
                     cloud: options.cloud,
                     onUnavailable: () => undefined,
                     keyring: options.keyring,
@@ -296,7 +296,7 @@ export async function pairRemoteMachineLegacy(options: {
                   accountId: offer.accountId,
                   workspaceId: offer.workspaceId,
                   genesisHash: offer.genesisHash,
-                  signingPublicKey: material.signingPublicKey,
+                  deviceId: material.deviceId,
                   machineId: options.machineId,
                   deploymentUrl: offer.deploymentUrl,
                   ingressUrl: offer.ingressUrl,

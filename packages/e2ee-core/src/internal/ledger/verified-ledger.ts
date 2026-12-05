@@ -1,10 +1,11 @@
 import { own } from '../lifecycle';
 import { Clock, Context, Effect, Layer, Result, Schema, Semaphore } from 'effect';
-import { LedgerPinStore, LedgerViewSource } from '../../services/ledger';
+import { LedgerPinStore, LedgerViewSource, type UpgradeHalt } from '../../services/ledger';
+import { recordHash } from '../foundation/bytes';
 import { epochHistoryPacket } from './replay';
 import { makeEpochWriteGrace } from './epoch-write-grace';
 import { WorkspaceScope } from '../../services/workspace';
-import { hasVerifiedCheckpoint, requireLedgerContinuation, type LedgerView } from './index';
+import { hasVerifiedTip, requireLedgerContinuation, type LedgerView } from './index';
 
 /**
  * The ledger view a workflow may act on was rejected.
@@ -14,19 +15,41 @@ import { hasVerifiedCheckpoint, requireLedgerContinuation, type LedgerView } fro
  *   another workspace. Treat as a possible attack; never act on the view.
  * - `source`: the {@link LedgerViewSource} failed to produce a view.
  * - `storage`/`corrupt`: the pin store failed.
+ * - `upgrade-required`: verification durably stopped at a capability this code does
+ *   not support; nothing may be authorized until an upgraded client verifies past it.
  *
  * @category Errors
  */
 export class VerifiedLedgerError extends Schema.TaggedError<VerifiedLedgerError>()(
   'VerifiedLedgerError',
   {
-    reason: Schema.Literals(['rollback', 'source', 'storage', 'corrupt']),
+    reason: Schema.Literals(['rollback', 'source', 'storage', 'corrupt', 'upgrade-required']),
     cause: Schema.optional(Schema.Defect()),
   }
 ) {}
 
 const reject = (reason: VerifiedLedgerError['reason'], cause?: unknown) =>
   new VerifiedLedgerError({ reason, cause });
+
+/**
+ * The halt an `upgrade-required` verdict anywhere in a failure's cause chain names:
+ * `undefined` when there is no such verdict, `null` when it carries no record hash.
+ */
+export function upgradeHaltOf(cause: unknown): UpgradeHalt | null | undefined {
+  for (let depth = 0, at = cause; at && typeof at === 'object' && depth < 8; depth++) {
+    const value = at as { code?: unknown; position?: unknown; head?: unknown; cause?: unknown };
+    if (value.code === 'upgrade-required') {
+      const head = recordHash(value.head);
+      return typeof value.position === 'number' &&
+        Number.isSafeInteger(value.position) &&
+        Result.isSuccess(head)
+        ? { position: value.position, head: head.success }
+        : null;
+    }
+    at = value.cause;
+  }
+  return undefined;
+}
 
 /**
  * The single rollback/fork guard every workflow uses before acting on ledger
@@ -49,11 +72,14 @@ export class VerifiedLedger extends Context.Service<
   {
     /** Verify workspace, continuation and the durable pin before returning a view; source failures leave the pin unchanged. */
     current(): Effect.Effect<LedgerView, VerifiedLedgerError>;
-    /** Reject a view superseded by this process's observed history; performs no source read or pin write. */
+    /** Reject a view superseded by this process's observed history, or any view while the durable
+     * authorization halt stands (re-read on every call); performs no source read or pin write. */
     ensureCurrent(view: LedgerView): Effect.Effect<void, VerifiedLedgerError>;
     /** Local, durable <=15 minute budget after observing a newer published epoch. No source/network read
      * and no write permission; missing storage/clock continuity refuses retained-key writes. */
     readonly canWriteRetainedEpoch?: (epoch: number) => Effect.Effect<boolean>;
+    /** The durable `upgrade-required` stop position, or `null`; no source read. Hosts show "update Lody" while set. */
+    upgradeRequired(): Effect.Effect<number | null, VerifiedLedgerError>;
   }
 >()('@lody/e2ee-core/VerifiedLedger') {
   /** Requires {@link WorkspaceScope}, {@link LedgerViewSource} and {@link LedgerPinStore}. */
@@ -73,11 +99,6 @@ export class VerifiedLedger extends Context.Service<
         view.genesis.equals(genesis) &&
         (!observed || Result.isSuccess(requireLedgerContinuation(observed, view)));
 
-      const ensureCurrent = Effect.fnUntraced(function* (view: LedgerView) {
-        if (!continues(view)) return yield* reject('rollback');
-        return undefined;
-      });
-
       const accept = Effect.fnUntraced(function* (view: LedgerView) {
         if (!continues(view)) return yield* reject('rollback');
         yield* grace.capture(view.inspectState().epoch.number);
@@ -91,7 +112,7 @@ export class VerifiedLedger extends Context.Service<
             )
           );
         if (pin) {
-          const contained = hasVerifiedCheckpoint(view, pin);
+          const contained = hasVerifiedTip(view, pin);
           if (Result.isFailure(contained) || !contained.success) return yield* reject('rollback');
         }
         yield* grace.observe(view.inspectState().epoch.number, firstPinRead && pin !== null);
@@ -107,7 +128,53 @@ export class VerifiedLedger extends Context.Service<
         return undefined;
       });
 
+      const haltRead = () =>
+        pins.upgradeRequired
+          .read()
+          .pipe(
+            Effect.mapError((error) =>
+              reject(error.reason === 'corrupt' ? 'corrupt' : 'storage', error)
+            )
+          );
+      /** Refuses while any durable halt stands. Only a freshly accepted view (`clear`) removes
+       * halts, earliest first and each only once `view` verifies its exact record; a halt
+       * recorded meanwhile stays. `ensureCurrent` removes none, so any remaining halt refuses.
+       * Read on every call, never cached per instance. */
+      const admitHalt = Effect.fnUntraced(function* (view: LedgerView, clear: boolean) {
+        for (let cleared = 0; cleared < 1024; cleared++) {
+          const halt = yield* haltRead();
+          if (halt === null) return undefined;
+          const verifiedPast = hasVerifiedTip(view, {
+            head: halt.head,
+            length: halt.position + 1,
+          });
+          if (!clear || Result.isFailure(verifiedPast) || !verifiedPast.success)
+            return yield* reject('upgrade-required');
+          yield* pins.upgradeRequired
+            .clear(halt)
+            .pipe(Effect.mapError((error) => reject('storage', error)));
+        }
+        return yield* reject('upgrade-required');
+      });
+      const ensureCurrent = Effect.fnUntraced(function* (view: LedgerView) {
+        if (!continues(view)) return yield* reject('rollback');
+        return yield* admitHalt(view, false);
+      });
+      /** A source failure that is itself an `upgrade-required` verdict records the halt. */
+      const stoppedSource = (cause: unknown) =>
+        Effect.gen(function* () {
+          const halt = upgradeHaltOf(cause);
+          if (halt === undefined) return reject('source', cause);
+          if (halt !== null)
+            yield* pins.upgradeRequired
+              .record(halt)
+              .pipe(Effect.mapError((error) => reject('storage', error)));
+          return reject('upgrade-required', cause);
+        });
       return VerifiedLedger.of({
+        upgradeRequired: Effect.fn('@lody/e2ee-core/VerifiedLedger.upgradeRequired')(function* () {
+          return (yield* haltRead())?.position ?? null;
+        }),
         canWriteRetainedEpoch: Effect.fn('@lody/e2ee-core/VerifiedLedger.canWriteRetainedEpoch')(
           (epoch: number) =>
             serial.withPermit(
@@ -125,10 +192,15 @@ export class VerifiedLedger extends Context.Service<
         current: Effect.fn('@lody/e2ee-core/VerifiedLedger.current')(function* () {
           const view = yield* source
             .current()
-            .pipe(Effect.mapError((cause) => reject('source', cause)));
+            .pipe(
+              Effect.catch((cause) =>
+                stoppedSource(cause).pipe(Effect.flatMap((error) => Effect.fail(error)))
+              )
+            );
           // Start at genuine observation, before waiting for another local pin operation.
           if (continues(view)) yield* grace.capture(view.inspectState().epoch.number);
           yield* serial.withPermit(accept(view));
+          yield* admitHalt(view, true);
           return view;
         }),
         ensureCurrent: Effect.fn('@lody/e2ee-core/VerifiedLedger.ensureCurrent')(function* (view) {

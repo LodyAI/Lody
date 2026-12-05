@@ -11,7 +11,7 @@ export const LODY_OPERATION_DEFAULT_DEADLINE_SECONDS = 86_400;
 export const LODY_OPERATION_MIN_DEADLINE_SECONDS = 60;
 export const LODY_OPERATION_MAX_DEADLINE_SECONDS = 604_800;
 export const LODY_OPERATION_COMMAND_MAX_BYTES = 256 * 1024;
-export const LODY_OPERATION_COMPLETION_MAX_BYTES = 64 * 1024;
+export const LODY_OPERATION_COMPLETION_MAX_BYTES = 128 * 1024;
 export const LODY_MAX_CHAIN_DEPTH = 16;
 /** Dispatches from a Turn at or beyond this depth report the remaining chain budget. */
 export const LODY_CHAIN_DEPTH_SOFT_LIMIT = 8;
@@ -36,7 +36,7 @@ export const describeLodyChainBudget = (
     hop,
     max: LODY_MAX_CHAIN_DEPTH,
     remaining,
-    warning: `This delegation chain is at hop ${hop} of ${LODY_MAX_CHAIN_DEPTH}; ${remaining} hops remain. Each delegated Turn and each result returned to a Session uses one hop, and a Turn at hop ${LODY_MAX_CHAIN_DEPTH} cannot create Sessions or send chats.`,
+    warning: `This delegation chain is at hop ${hop} of ${LODY_MAX_CHAIN_DEPTH}; ${remaining} hops remain. Each delegated Turn uses one hop, and a Turn at hop ${LODY_MAX_CHAIN_DEPTH} cannot create Sessions or send chats.`,
   };
 };
 

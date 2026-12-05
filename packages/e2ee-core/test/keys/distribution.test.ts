@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -5,7 +6,13 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
 import { Effect, Result } from 'effect';
-import { authenticateEpochEnvelope, ContentError } from '@lody/e2ee-core/protocol';
+import {
+  authenticateEpochEnvelope,
+  ContentError,
+  hashRecordBytes,
+  verifyLedger,
+} from '@lody/e2ee-core/protocol';
+import { admitDeviceOperation } from '../ledger-devices';
 import { afterEach, describe, expect, it } from 'vitest';
 import { makeSqliteKeyDistribution, type DistributionMailboxRemote } from './harness';
 import { makeSqliteProtectedEpochKeys } from './harness';
@@ -77,6 +84,7 @@ async function setup(kind: 0 | 1 | 2 = 0) {
     mode: 'create' as 'create' | 'open',
     genesis: f.context.genesis,
     signer: f.owner.signer,
+    ledgerSigner: f.owner.ledgerSigner,
     pair,
     ledger: f.ledger,
     keyStore: { path: file('keys'), mode: 'open' as const, protector: protect },
@@ -96,6 +104,86 @@ async function setup(kind: 0 | 1 | 2 = 0) {
 }
 
 describe('verified targets and durable finite distribution', () => {
+  it.each(['upgrade-required', 'stale-view'] as const)(
+    'never sends the epoch key to a device admitted after an unsupported capability declaration (%s)',
+    async (lookupMode) => {
+      const { f, file, config } = await setup();
+      const before = f.view();
+      const late = f.ed(40);
+      // A genuine Owner-signed declaration of capability 3, which this code does not implement, then a later admission.
+      f.append([9, [3]]);
+      f.append(
+        admitDeviceOperation(late, {
+          genesis: f.context.genesis.toBytes(),
+          membershipId: before.inspectState().owner.toBytes(),
+          kind: 'personal',
+        })
+      );
+      const records = f.records();
+      const latest = verifyLedger({
+        anchor: f.context.genesis,
+        records,
+        checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
+      });
+      expect(Result.isFailure(latest) && latest.failure.code).toBe('upgrade-required');
+      // The refreshing host fails at the declaration; a stale host keeps its last genuine view.
+      const ledger = () =>
+        lookupMode === 'upgrade-required' ? Effect.fromResult(latest) : Effect.succeed(before);
+      const sent: Uint8Array[] = [];
+      const outcomes = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const host = yield* makeSqliteKeyMailbox({
+              path: file('host'),
+              mode: 'create',
+              genesis: f.context.genesis,
+              ledger: () => Effect.succeed(before),
+            });
+            const owner = ok(host.bind(f.owner.deviceId));
+            const client = yield* makeSqliteKeyDistribution({
+              ...config,
+              ledger,
+              remote: {
+                ...owner,
+                put: (id: string, frame: Uint8Array) => {
+                  sent.push(new Uint8Array(frame));
+                  return owner.put(id, frame);
+                },
+                list: () => Effect.succeed({ items: [], next: null }),
+              } as DistributionMailboxRemote,
+            });
+            return {
+              // Redistribution to every current device.
+              redistribute: Result.isSuccess(
+                yield* Effect.result(
+                  client
+                    .reconcileCurrentEpoch()
+                    .pipe(Effect.andThen(client.resumePendingDeliveries()))
+                )
+              ),
+              // Join key package / account pairing approval for the new device.
+              join: Result.isSuccess(
+                yield* Effect.result(client.prepareDelivery!(hex(late.deviceId.toBytes())))
+              ),
+            };
+          })
+        )
+      );
+      expect(outcomes).toEqual({
+        redistribute: lookupMode === 'stale-view',
+        join: false,
+      });
+      const toLate = (frame: Uint8Array) =>
+        Buffer.from(frame).includes(Buffer.from(late.deviceId.toBytes()));
+      expect([...sent, ...saved(file('outbox')).map((row) => row.frame)].some(toLate)).toBe(false);
+      if (lookupMode === 'upgrade-required') {
+        expect(sent).toEqual([]);
+        expect(saved(file('outbox'))).toEqual([]);
+        // The stale host still serves devices of its last genuine view.
+      } else expect(sent.length).toBeGreaterThan(0);
+    }
+  );
+
   it('prepares an authenticated original without mailbox access and reuses it after reopen', async () => {
     const { f, file, config, reopen } = await setup();
     const prepare = (configuration: typeof config) =>
@@ -107,7 +195,7 @@ describe('verified targets and durable finite distribution', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const owner = ok(host.bind(f.owner.publicKey));
+          const owner = ok(host.bind(f.owner.deviceId));
           const forbidden = () =>
             Effect.die(new Error('local preparation must not access the mailbox'));
           const client = yield* makeSqliteKeyDistribution({
@@ -120,7 +208,7 @@ describe('verified targets and durable finite distribution', () => {
               list: forbidden,
             } as DistributionMailboxRemote,
           });
-          return yield* client.prepareDelivery!(hex(f.phone.raw));
+          return yield* client.prepareDelivery!(hex(f.phone.deviceId.toBytes()));
         })
       );
     const first = await Effect.runPromise(prepare(config));
@@ -135,7 +223,7 @@ describe('verified targets and durable finite distribution', () => {
 
   it('registered Recovery receives but cannot schedule or send epoch keys', async () => {
     const { f, file, config, protect } = await setup(2);
-    expect(f.view().inspectState().devices.get(hex(f.phone.raw))!.kind).toBe('recovery');
+    expect(deviceByTransportKey(f.view().inspectState(), f.phone.raw)!.kind).toBe('recovery');
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -154,10 +242,11 @@ describe('verified targets and durable finite distribution', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            remote = ok(host.bind(f.phone.publicKey));
+            remote = ok(host.bind(f.phone.deviceId));
           const client = yield* makeSqliteKeyDistribution({
             ...config,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             keyStore: { ...config.keyStore, path: file('recovery-keys') },
             currentPublication: () => Effect.succeed(null),
             remote,
@@ -191,8 +280,8 @@ describe('verified targets and durable finite distribution', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             });
-            const owner = ok(host.bind(f.owner.publicKey)),
-              phone = ok(host.bind(f.phone.publicKey));
+            const owner = ok(host.bind(f.owner.deviceId)),
+              phone = ok(host.bind(f.phone.deviceId));
             const client = yield* makeSqliteKeyDistribution({
               ...config,
               remote: {
@@ -218,7 +307,7 @@ describe('verified targets and durable finite distribution', () => {
               (yield* owner.status({
                 genesis: hex(f.context.genesis.toBytes()),
                 epoch: 0,
-                recipient: hex(f.owner.raw),
+                recipient: hex(f.owner.deviceId.toBytes()),
               })).status
             ).toBe('InstallationReported');
             const receiver = yield* makeSqliteRecipientMailbox({
@@ -226,6 +315,7 @@ describe('verified targets and durable finite distribution', () => {
               mode: 'create',
               genesis: f.context.genesis,
               signer: f.phone.signer,
+              ledgerSigner: f.phone.ledgerSigner,
               pair,
               ledger: f.ledger,
               remote: phone,
@@ -238,7 +328,7 @@ describe('verified targets and durable finite distribution', () => {
               (yield* phone.status({
                 genesis: hex(f.context.genesis.toBytes()),
                 epoch: 0,
-                recipient: hex(f.phone.raw),
+                recipient: hex(f.phone.deviceId.toBytes()),
               })).status
             ).toBe('InstallationReported');
             const original = saved(file('outbox'));
@@ -264,7 +354,7 @@ describe('verified targets and durable finite distribution', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const owner = ok(host.bind(f.owner.publicKey));
+          const owner = ok(host.bind(f.owner.deviceId));
           const client = yield* makeSqliteKeyDistribution({
             ...config,
             remote: { ...owner, read: () => Effect.succeed(null) },
@@ -289,8 +379,8 @@ describe('verified targets and durable finite distribution', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const owner = ok(host.bind(f.owner.publicKey)),
-            phone = ok(host.bind(f.phone.publicKey));
+          const owner = ok(host.bind(f.owner.deviceId)),
+            phone = ok(host.bind(f.phone.deviceId));
           const client = yield* makeSqliteKeyDistribution({
             ...reopen(),
             signer: noSign,
@@ -301,7 +391,11 @@ describe('verified targets and durable finite distribution', () => {
           yield* client.acknowledgeDelivery(first.id);
           expect((yield* client.deliveryResults()).items).toEqual([]);
           yield* phone.repair(
-            { genesis: hex(f.context.genesis.toBytes()), epoch: 0, recipient: hex(f.phone.raw) },
+            {
+              genesis: hex(f.context.genesis.toBytes()),
+              epoch: 0,
+              recipient: hex(f.phone.deviceId.toBytes()),
+            },
             'repair-one'
           );
           // Hint may trigger another attempt, but never replaces the old result or ciphertext.
@@ -335,7 +429,7 @@ describe('verified targets and durable finite distribution', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            owner = ok(host.bind(f.owner.publicKey));
+            owner = ok(host.bind(f.owner.deviceId));
           const client = yield* makeSqliteKeyDistribution({
             ...config,
             remote: { ...owner, read: () => Effect.succeed(null) },
@@ -374,7 +468,7 @@ describe('verified targets and durable finite distribution', () => {
               genesis: f.context.genesis,
               ledger: () => Effect.succeed(initial),
             }),
-            owner = ok(host.bind(f.owner.publicKey));
+            owner = ok(host.bind(f.owner.deviceId));
           const client = yield* makeSqliteKeyDistribution({
             ...config,
             ledger: () => Effect.succeed(view),
@@ -388,7 +482,7 @@ describe('verified targets and durable finite distribution', () => {
           yield* client.reconcileCurrentEpoch();
           expect((yield* client.resumePendingDeliveries()).blocked).toHaveLength(1);
           expect(rows(file('send'))[0]!.phase).toBe('Pending');
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           view = f.view();
           expect((yield* client.resumePendingDeliveries()).blocked).toEqual([]);
           expect((yield* client.deliveryResults()).items[0]!.outcome).toBe('Revoked');
@@ -413,7 +507,7 @@ describe('verified targets and durable finite distribution', () => {
                 genesis: f.context.genesis,
                 ledger: f.ledger,
               }),
-              owner = ok(host.bind(f.owner.publicKey));
+              owner = ok(host.bind(f.owner.deviceId));
             const client = yield* makeSqliteKeyDistribution({ ...config, remote: owner });
             yield* client.reconcileCurrentEpoch();
             const db = new Database(file('send'));
@@ -458,8 +552,8 @@ it('bounds unacknowledged tasks while acknowledgements free capacity without del
           genesis: f.context.genesis,
           ledger: f.ledger,
         });
-        const owner = ok(host.bind(f.owner.publicKey)),
-          phone = ok(host.bind(f.phone.publicKey));
+        const owner = ok(host.bind(f.owner.deviceId)),
+          phone = ok(host.bind(f.phone.deviceId));
         const client = yield* makeSqliteKeyDistribution({
           ...config,
           remote: owner,
@@ -471,13 +565,17 @@ it('bounds unacknowledged tasks while acknowledgements free capacity without del
         const ciphertext = saved(file('outbox'));
         for (let revision = 1; revision <= 3; revision++) {
           yield* phone.repair(
-            { genesis: hex(f.context.genesis.toBytes()), epoch: 0, recipient: hex(f.phone.raw) },
+            {
+              genesis: hex(f.context.genesis.toBytes()),
+              epoch: 0,
+              recipient: hex(f.phone.deviceId.toBytes()),
+            },
             `bounded-repair-${revision}`
           );
           const before = rows(file('send'));
           expect(yield* client.reconcileCurrentEpoch()).toMatchObject({
             scheduled: 0,
-            blocked: [hex(f.phone.raw)],
+            blocked: [hex(f.phone.deviceId.toBytes())],
           });
           expect(rows(file('send'))).toEqual(before);
           yield* client.acknowledgeDelivery(result.id);
@@ -509,8 +607,8 @@ it('bounds unacknowledged tasks while acknowledgements free capacity without del
           genesis: f.context.genesis,
           ledger: f.ledger,
         });
-        const owner = ok(host.bind(f.owner.publicKey)),
-          phone = ok(host.bind(f.phone.publicKey));
+        const owner = ok(host.bind(f.owner.deviceId)),
+          phone = ok(host.bind(f.phone.deviceId));
         const client = yield* makeSqliteKeyDistribution({
           ...reopen(),
           remote: owner,
@@ -520,7 +618,11 @@ it('bounds unacknowledged tasks while acknowledgements free capacity without del
         expect(previous.revision).toBe(3);
         yield* client.acknowledgeDelivery(previous.id);
         yield* phone.repair(
-          { genesis: hex(f.context.genesis.toBytes()), epoch: 0, recipient: hex(f.phone.raw) },
+          {
+            genesis: hex(f.context.genesis.toBytes()),
+            epoch: 0,
+            recipient: hex(f.phone.deviceId.toBytes()),
+          },
           'bounded-repair-after-reopen'
         );
         expect((yield* client.reconcileCurrentEpoch()).scheduled).toBe(1);
@@ -548,12 +650,12 @@ it('reconcileCurrentEpoch narrows to ledger-verified recipients and never grants
           genesis: f.context.genesis,
           ledger: f.ledger,
         });
-        const owner = ok(host.bind(f.owner.publicKey));
+        const owner = ok(host.bind(f.owner.deviceId));
         const queried: string[] = [];
         const tracked: DistributionMailboxRemote = {
           ...owner,
           status: (slot) => {
-            if (slot.recipient !== hex(f.owner.raw)) queried.push(slot.recipient);
+            if (slot.recipient !== hex(f.owner.deviceId.toBytes())) queried.push(slot.recipient);
             return owner.status(slot);
           },
         };
@@ -569,12 +671,14 @@ it('reconcileCurrentEpoch narrows to ledger-verified recipients and never grants
         });
         expect(queried).toEqual([]);
         // Intersecting with an eligible ledger target schedules only that verified device.
-        expect(yield* client.reconcileCurrentEpoch(100, null, [hex(f.phone.raw), bogus])).toEqual({
+        expect(
+          yield* client.reconcileCurrentEpoch(100, null, [hex(f.phone.deviceId.toBytes()), bogus])
+        ).toEqual({
           scheduled: 1,
           blocked: [],
           next: null,
         });
-        expect(queried).toEqual([hex(f.phone.raw)]);
+        expect(queried).toEqual([hex(f.phone.deviceId.toBytes())]);
       })
     )
   );

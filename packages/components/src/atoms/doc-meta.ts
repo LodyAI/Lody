@@ -145,6 +145,7 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'latestUserMsgId',
   'lastHandledUserMsgId',
   'lastFailedUserMsgId',
+  'lastSeenFailedUserMsgId',
   'awaitingUserSince',
   'lastCanceledTurn',
 ] as const;
@@ -734,9 +735,10 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   };
 
   const hasCachedDocMeta = (docId: string): boolean => {
-    if (isSessionDocRoomId(docId)) return !!getCachedSessionMeta(get, docId);
-    if (isMachineDocRoomId(docId)) return !!get(machineMetaCacheAtom)[docId];
-    if (isAgentConfigDocRoomId(docId)) return !!get(agentConfigMetaCacheAtom)[docId];
+    // A watch callback needs the current projection, not a dependency that restarts the workspace scan on publication.
+    if (isSessionDocRoomId(docId)) return !!getCachedSessionMeta(get.peek, docId);
+    if (isMachineDocRoomId(docId)) return !!get.peek(machineMetaCacheAtom)[docId];
+    if (isAgentConfigDocRoomId(docId)) return !!get.peek(agentConfigMetaCacheAtom)[docId];
     return false;
   };
 

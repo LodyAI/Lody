@@ -22,7 +22,10 @@ import {
   getDevinSubagentContextId,
 } from '@lody/shared';
 import type { ModelInfo } from '@lody/shared';
-import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
+import type {
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+} from '@/agent/drivers/protocol-driver';
 import type { Logger } from '@/utils/logger';
 import { captureMessage } from '@/instrument';
 import type { SessionDocument } from '@/lib/loro/doc';

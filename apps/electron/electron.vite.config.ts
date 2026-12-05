@@ -182,6 +182,9 @@ export default defineConfig((context) => {
           output: {
             onlyExplicitManualChunks: true,
             manualChunks(id) {
+              if (id.replaceAll('\\', '/').includes('/node_modules/decimal.js-light/')) {
+                return 'decimal'
+              }
               // Keep the Pele diagram runtime in one guarded chunk.
               // Rejected: letting Rollup freely hoist these deps can mix
               // diagram-only runtime into ordinary renderer chunks.

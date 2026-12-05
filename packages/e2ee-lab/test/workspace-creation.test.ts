@@ -105,9 +105,21 @@ describe('current signed-genesis workspace publication', () => {
             });
             const first = yield* Effect.promise(() => sdk.read({ offset: '-1' }));
             expect(first.ok && first.result.payload.body).toEqual(ok(frameLedgerRecord(f.genesis)));
-            const append = yield* Effect.promise(() =>
+            const declared = yield* Effect.promise(() =>
               sdk.appendCas({
                 expectedOffset: receipt.offset,
+                part: {
+                  contentType: 'application/octet-stream',
+                  body: ok(frameLedgerRecord(f.declaration)),
+                },
+              })
+            );
+            if (!declared.ok || declared.result.kind !== 'ok')
+              throw new Error('declaration append refused');
+            const afterDeclaration = declared.result.value.nextOffset;
+            const append = yield* Effect.promise(() =>
+              sdk.appendCas({
+                expectedOffset: afterDeclaration,
                 part: {
                   contentType: 'application/octet-stream',
                   body: ok(frameLedgerRecord(f.rotate)),
@@ -118,9 +130,9 @@ describe('current signed-genesis workspace publication', () => {
             // A real remote write happened while the old durable host floor remains.
             expect((yield* owner.current()).view.length).toBe(1);
             const recovered = yield* owner.refresh();
-            expect(recovered.view.length).toBe(2);
+            expect(recovered.view.length).toBe(3);
             expect(recovered.view.head.equals(f.checkpoint.head)).toBe(true);
-            expect((yield* owner.create(credential)).count).toBe(2);
+            expect((yield* owner.create(credential)).count).toBe(3);
             expect(
               Result.isFailure(
                 yield* Effect.result(
@@ -141,11 +153,11 @@ describe('current signed-genesis workspace publication', () => {
           server.baseUrl,
           Buffer.from(f.genesis).toString('hex'),
           Buffer.from(f.checkpoint.head.toBytes()).toString('hex'),
-          '2',
+          '3',
         ])
       );
       expect(JSON.parse(output)).toEqual({
-        count: 2,
+        count: 3,
         head: Buffer.from(f.checkpoint.head.toBytes()).toString('hex'),
         original: Buffer.from(f.genesis).toString('hex'),
       });
@@ -226,10 +238,22 @@ describe('current signed-genesis workspace publication', () => {
                 url: `${server.baseUrl}/ds/${receipt.genesisHex}/control`,
                 retry: { maxAttempts: 1 },
               });
+              const declared = yield* Effect.promise(() =>
+                sdk.appendCas({
+                  expectedOffset: receipt.offset,
+                  part: {
+                    contentType: 'application/octet-stream',
+                    body: ok(frameLedgerRecord(f.declaration)),
+                  },
+                })
+              );
+              if (!declared.ok || declared.result.kind !== 'ok')
+                throw new Error('declaration append refused');
+              const afterDeclaration = declared.result.value.nextOffset;
               expect(
                 (yield* Effect.promise(() =>
                   sdk.appendCas({
-                    expectedOffset: receipt.offset,
+                    expectedOffset: afterDeclaration,
                     part: {
                       contentType: 'application/octet-stream',
                       body: ok(frameLedgerRecord(f.rotate)),
@@ -243,7 +267,7 @@ describe('current signed-genesis workspace publication', () => {
                 .get();
               rollback = true;
               expect(Result.isFailure(yield* Effect.result(owner.refresh()))).toBe(true);
-              expect((yield* owner.current()).view.length).toBe(2);
+              expect((yield* owner.current()).view.length).toBe(3);
               expect(
                 db.prepare('SELECT original,phase,head,count,offset FROM creation').get()
               ).toEqual(before);
@@ -292,9 +316,8 @@ describe('current signed-genesis workspace publication', () => {
       signGenesisRecord({
         userId: ok(Bytes.userId(new Uint8Array(32).fill(32))),
         membershipId,
-        encryptionPublicKey: device.enc,
         initialKey,
-        signer: device,
+        signer: device.ledgerSigner,
       })
     );
     const f = {
@@ -341,6 +364,8 @@ describe('current signed-genesis workspace publication', () => {
             });
             let failAfterNativeCas = true;
             let witnessedPublication: Uint8Array | undefined;
+            // The creator's first writer declares [9, [1, 2]] at position 1 before the admission.
+            const witnessedPrefix: Uint8Array[] = [];
             const creation = yield* makeLabWorkspaceCreation({
               path: join(dir, 'creation.sqlite'),
               mode: 'create',
@@ -356,8 +381,28 @@ describe('current signed-genesis workspace publication', () => {
                     ? new Uint8Array(await outgoing.clone().arrayBuffer())
                     : undefined;
                 const response = await fetch(outgoing);
+                const admission =
+                  publication !== undefined &&
+                  publication.length > 4 &&
+                  (() => {
+                    const decoded = decodeRecord(publication.slice(4));
+                    return (
+                      Result.isSuccess(decoded) &&
+                      decoded.success.body.type === 'ordinary' &&
+                      decoded.success.body.operation.type === 'admitDevice'
+                    );
+                  })();
                 if (
                   failAfterNativeCas &&
+                  !admission &&
+                  publication !== undefined &&
+                  publication.length > 4 &&
+                  response.ok
+                )
+                  witnessedPrefix.push(publication.slice(4));
+                if (
+                  failAfterNativeCas &&
+                  admission &&
                   outgoing.method === 'POST' &&
                   new URL(outgoing.url).pathname.endsWith('/append-cas')
                 ) {
@@ -494,7 +539,16 @@ describe('current signed-genesis workspace publication', () => {
               path: join(dir, 'local-feed.sqlite'),
               journalPath: join(dir, 'local-p09.sqlite'),
               mode: 'create',
-              checkpoint: () => Effect.succeed(initialPoint),
+              // Independently witnessed endpoint: advances once the initial [9, [1, 2]] is acknowledged.
+              checkpoint: () =>
+                Effect.succeed(
+                  witnessedPrefix.length === 0
+                    ? initialPoint
+                    : {
+                        head: hashRecordBytes(witnessedPrefix.at(-1)!),
+                        length: 1 + witnessedPrefix.length,
+                      }
+                ),
               budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
             });
             expect((yield* workspace.control.current()).view.head.equals(initialPoint.head)).toBe(
@@ -532,11 +586,14 @@ describe('current signed-genesis workspace publication', () => {
               genesis: f.anchor,
               membershipId,
               kind: 'personal',
-              encryptionPublicKey: newDevice.enc,
-              signer: newDevice,
+              signer: newDevice.ledgerSigner,
             });
             expect(
-              Result.isFailure(yield* Effect.result(workspace.control.execute(admission)))
+              Result.isFailure(
+                yield* Effect.result(
+                  workspace.control.execute(admission.command, admission.evidence)
+                )
+              )
             ).toBe(true);
             const actual = yield* Effect.promise(() =>
               new StreamsClient({
@@ -549,7 +606,8 @@ describe('current signed-genesis workspace publication', () => {
             );
             const durable = new Database(join(dir, 'creation.sqlite'));
             try {
-              expect(durable.prepare('SELECT count FROM creation').get()).toEqual({ count: 1 });
+              // The acknowledged declaration advanced the journal; the lost admission ACK did not.
+              expect(durable.prepare('SELECT count FROM creation').get()).toEqual({ count: 2 });
               durable.exec('DROP TRIGGER ignore_after_cas');
             } finally {
               durable.close();
@@ -559,15 +617,20 @@ describe('current signed-genesis workspace publication', () => {
             // host receipt is never used as the client's independent checkpoint.
             if (!witnessedPublication)
               throw new Error('independently captured actual original publication required');
-            const resumedPoint = { head: hashRecordBytes(witnessedPublication), length: 2 };
+            const witnessedRecords = [f.genesis, ...witnessedPrefix, witnessedPublication];
+            const resumedPoint = {
+              head: hashRecordBytes(witnessedPublication),
+              length: witnessedRecords.length,
+            };
             const witnessed = ok(
               verifyLedger({
                 anchor: f.anchor,
-                records: [f.genesis, witnessedPublication],
+                records: witnessedRecords,
                 checkpoint: resumedPoint,
               })
             );
-            expect(witnessed.length).toBe(2);
+            expect(witnessed.length).toBe(3);
+            expect(witnessed.inspectState().capabilities).toEqual([1, 2]);
             const witnessedRecord = ok(decodeRecord(witnessedPublication));
             if (
               witnessedRecord.body.type !== 'ordinary' ||
@@ -575,7 +638,9 @@ describe('current signed-genesis workspace publication', () => {
             )
               throw new Error('witnessed admission required');
             expect(
-              witnessedRecord.body.operation.signingPublicKey.equals(newDevice.publicKey)
+              Buffer.from(witnessedRecord.body.operation.keyBundle.transportPublicKey).equals(
+                Buffer.from(newDevice.publicKey.toBytes())
+              )
             ).toBe(true);
             yield* workspace.close();
             const reopenedWorkspace = yield* openLabExistingWorkspace({
@@ -585,13 +650,14 @@ describe('current signed-genesis workspace publication', () => {
               path: join(dir, 'local-feed.sqlite'),
               journalPath: join(dir, 'local-p09.sqlite'),
               mode: 'open',
-              expected: initialPoint,
+              // The local feed already holds the acknowledged declaration.
+              expected: { head: hashRecordBytes(witnessedPrefix.at(-1)!), length: 2 },
               checkpoint: () => Effect.succeed(resumedPoint),
               budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
             });
             const committed = yield* reopenedWorkspace.control.resume();
             expect(committed?.outcome).toBe('Committed');
-            expect((yield* reopenedWorkspace.control.current()).view.length).toBe(2);
+            expect((yield* reopenedWorkspace.control.current()).view.length).toBe(3);
             if (committed) yield* reopenedWorkspace.control.acknowledge(committed);
             const finalRead = yield* Effect.promise(() =>
               new StreamsClient({
@@ -708,7 +774,7 @@ describe('current signed-genesis workspace publication', () => {
               resource: 'document-A',
               model: 'loro',
               writeEpoch: 0,
-              signer: f.peer,
+              signer: f.peer.ledgerSigner,
               ledger: f.ledger,
               readEpochKey: () => Effect.succeed(ok(Bytes.epochKey(new Uint8Array(32).fill(117)))),
             });
@@ -727,12 +793,12 @@ describe('current signed-genesis workspace publication', () => {
             body.set(sealed.sealed, 4 + prefix.length);
             const record = yield* signLedgerRecord(
               ok(
-                prepareLedgerCommand(f.view(), f.owner.publicKey, {
+                prepareLedgerCommand(f.view(), f.owner.deviceId, {
                   _tag: 'RevokeDevice',
-                  target: f.peer.publicKey,
+                  target: f.peer.deviceId,
                 })
               ),
-              f.owner
+              f.owner.ledgerSigner
             );
             const native = new StreamsClient({
               url: `${f.server.baseUrl}/ds/${Buffer.from(f.genesis.toBytes()).toString('hex')}/loro`,
@@ -773,13 +839,13 @@ describe('current signed-genesis workspace publication', () => {
               yield* Effect.promise(() => refused.body?.cancel() ?? Promise.resolve());
               expect(Result.isFailure(yield* Effect.result(creation.current()))).toBe(true);
               expect(Result.isFailure(yield* Effect.result(creation.checkpoint()))).toBe(true);
-              expect(db.prepare('SELECT count FROM creation').get()).toEqual({ count: 2 });
+              expect(db.prepare('SELECT count FROM creation').get()).toEqual({ count: 3 });
               replayOldPrefix = true;
               expect(Result.isFailure(yield* Effect.result(creation.refresh()))).toBe(true);
               expect(Result.isFailure(yield* Effect.result(creation.current()))).toBe(true);
               db.exec('DROP TRIGGER ignore_revocation_checkpoint');
               replayOldPrefix = false;
-              expect((yield* creation.refresh()).view.length).toBe(3);
+              expect((yield* creation.refresh()).view.length).toBe(4);
               const stillRefused = yield* Effect.promise(() =>
                 peerAuth.fetch(streamUrl, {
                   method: 'POST',

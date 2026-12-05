@@ -2,12 +2,18 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { Context, Effect, Exit, Layer, Tracer, type Scope } from 'effect';
+import { Context, Effect, Exit, Layer, Result, Tracer, type Scope } from 'effect';
 import { afterEach, describe, expect, it } from 'vitest';
 import { VerifiedLedger } from '@lody/e2ee-core';
-import { LedgerViewSource, LedgerViewSourceError, WorkspaceScope } from '@lody/e2ee-core/services';
+import {
+  LedgerPinStore,
+  LedgerViewSource,
+  LedgerViewSourceError,
+  WorkspaceScope,
+} from '@lody/e2ee-core/services';
 import { sqliteLedgerPinStore } from '@lody/e2ee-core/adapters/node-sqlite';
 import { envelopeFixture } from '../keys/fixture';
+import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 
 const dirs: string[] = [];
 const pinFile = () => {
@@ -58,30 +64,224 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
     const f = envelopeFixture(),
       file = pinFile(),
       old = f.view();
-    f.append([5, f.owner.raw]);
+    f.append([5, f.owner.deviceId.toBytes()]);
     const high = f.view();
     let current = old;
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const ledger = yield* open(f, file, () => Effect.succeed(current));
-          expect((yield* ledger.current()).length).toBe(2);
-          current = high;
           expect((yield* ledger.current()).length).toBe(3);
+          current = high;
+          expect((yield* ledger.current()).length).toBe(4);
           current = old;
           expect(failure(yield* Effect.exit(ledger.current()))).toBe('rollback');
           expect(failure(yield* Effect.exit(ledger.ensureCurrent(old)))).toBe('rollback');
         })
       )
     );
-    expect(pin(file)).toEqual({ genesis: hex(f.context.genesis.toBytes()), count: 3 });
+    expect(pin(file)).toEqual({ genesis: hex(f.context.genesis.toBytes()), count: 4 });
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const restarted = yield* open(f, file, () => Effect.succeed(current));
           expect(failure(yield* Effect.exit(restarted.current()))).toBe('rollback');
           current = high;
-          expect((yield* restarted.current()).length).toBe(3);
+          expect((yield* restarted.current()).length).toBe(4);
+        })
+      )
+    );
+  });
+
+  it('stops authorizing durably after an unsupported capability declaration, even from an older view and after restart', async () => {
+    const f = envelopeFixture(),
+      file = pinFile(),
+      before = f.view();
+    f.append([9, [3]]);
+    const records = f.records();
+    const refreshed = verifyLedger({
+      anchor: f.context.genesis,
+      records,
+      checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
+    });
+    expect(Result.isFailure(refreshed) && refreshed.failure).toMatchObject({
+      code: 'upgrade-required',
+      position: 3,
+    });
+    let source: LedgerViewSource['Service']['current'] = () =>
+      Effect.fail(
+        new LedgerViewSourceError({ cause: Result.isFailure(refreshed) ? refreshed.failure : null })
+      );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ledger = yield* open(f, file, () => source());
+          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
+          source = () => Effect.succeed(before);
+          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
+          expect(yield* ledger.upgradeRequired()).toBe(3);
+        })
+      )
+    );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ledger = yield* open(f, file, () => Effect.succeed(before));
+          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
+          expect(yield* ledger.upgradeRequired()).toBe(3);
+        })
+      )
+    );
+    const fork = envelopeFixture();
+    fork.append([5, fork.phone.deviceId.toBytes()]);
+    fork.append([7, 1, new Uint8Array(32).fill(61), new Uint8Array(72).fill(62)]);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ledger = yield* open(fork, file, () => Effect.succeed(fork.view()));
+          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
+          expect(yield* ledger.upgradeRequired()).toBe(3);
+        })
+      )
+    );
+  });
+
+  it('clears the halt only once a view verifies the exact record that raised it', async () => {
+    const f = envelopeFixture(),
+      file = pinFile();
+    f.append([5, f.phone.deviceId.toBytes()]);
+    const records = f.records();
+    const store = sqliteLedgerPinStore({ path: file, mode: 'create-or-open' });
+    const before = f.view();
+    f.append([7, 1, new Uint8Array(32).fill(61), new Uint8Array(72).fill(62)]);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const pins = Context.get(
+            yield* Layer.build(
+              store.pipe(
+                Layer.provide(Layer.succeed(WorkspaceScope, { genesis: f.context.genesis }))
+              )
+            ),
+            LedgerPinStore
+          );
+          yield* pins.upgradeRequired.record({
+            position: 3,
+            head: hashRecordBytes(records[3]!),
+          });
+        })
+      )
+    );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const short = yield* open(f, file, () => Effect.succeed(envelopeFixture().view()));
+          expect(failure(yield* Effect.exit(short.current()))).toBe('upgrade-required');
+          const ledger = yield* open(f, file, () => Effect.succeed(f.view()));
+          expect((yield* ledger.current()).length).toBe(5);
+          expect(yield* ledger.upgradeRequired()).toBe(null);
+          expect(before.length).toBe(4);
+        })
+      )
+    );
+  });
+
+  it('clearing a verified earlier halt keeps a later halt recorded behind it', async () => {
+    const f = envelopeFixture(),
+      file = pinFile();
+    f.append([5, f.phone.deviceId.toBytes()]);
+    const records = f.records();
+    const verified = f.view();
+    const pinsOf = () =>
+      Effect.map(
+        Layer.build(
+          sqliteLedgerPinStore({ path: file, mode: 'create-or-open' }).pipe(
+            Layer.provide(Layer.succeed(WorkspaceScope, { genesis: f.context.genesis }))
+          )
+        ),
+        (context) => Context.get(context, LedgerPinStore)
+      );
+    const earlier = { position: 3, head: hashRecordBytes(records[3]!) };
+    const later = { position: 4, head: hashRecordBytes(records[0]!) };
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const pins = yield* pinsOf();
+          yield* pins.upgradeRequired.record(earlier);
+          yield* pins.upgradeRequired.record(later);
+          const ledger = yield* open(f, file, () => Effect.succeed(verified));
+          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
+          expect(yield* ledger.upgradeRequired()).toBe(4);
+          yield* pins.upgradeRequired.clear(earlier);
+          expect(yield* pins.upgradeRequired.read()).toMatchObject({ position: 4 });
+        })
+      )
+    );
+  });
+
+  it('carries a single-slot halt from an earlier build into the halt list', async () => {
+    const f = envelopeFixture(),
+      file = pinFile();
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ledger = yield* open(f, file, () => Effect.succeed(f.view()));
+          expect((yield* ledger.current()).length).toBe(3);
+        })
+      )
+    );
+    const db = new Database(file);
+    try {
+      db.exec(
+        'CREATE TABLE upgrade_halt(id INTEGER PRIMARY KEY CHECK(id=1),position INTEGER NOT NULL,head BLOB NOT NULL CHECK(length(head)=32))'
+      );
+      db.prepare('INSERT INTO upgrade_halt(id,position,head) VALUES(1,?,?)').run(
+        7,
+        Buffer.alloc(32, 9)
+      );
+    } finally {
+      db.close();
+    }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ledger = yield* open(f, file, () => Effect.succeed(f.view()));
+          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
+          expect(yield* ledger.upgradeRequired()).toBe(7);
+        })
+      )
+    );
+  });
+
+  it('a halt raised through one instance stops every other instance over the same pin', async () => {
+    const f = envelopeFixture(),
+      file = pinFile(),
+      view = f.view();
+    const unsupported = envelopeFixture();
+    unsupported.append([9, [3]]);
+    const all = unsupported.records();
+    const refused = verifyLedger({
+      anchor: unsupported.context.genesis,
+      records: all,
+      checkpoint: { head: hashRecordBytes(all.at(-1)!), length: all.length },
+    });
+    let aSource: LedgerViewSource['Service']['current'] = () => Effect.succeed(view);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const a = yield* open(f, file, () => aSource());
+          const b = yield* open(f, file, () => Effect.succeed(view));
+          expect((yield* a.current()).length).toBe(3);
+          expect((yield* b.current()).length).toBe(3);
+          aSource = () =>
+            Effect.fail(
+              new LedgerViewSourceError({
+                cause: Result.isFailure(refused) ? refused.failure : null,
+              })
+            );
+          expect(failure(yield* Effect.exit(a.current()))).toBe('upgrade-required');
+          expect(failure(yield* Effect.exit(b.current()))).toBe('upgrade-required');
+          expect(failure(yield* Effect.exit(b.ensureCurrent(view)))).toBe('upgrade-required');
         })
       )
     );
@@ -100,8 +300,8 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
       )
     );
     const fork = envelopeFixture();
-    f.append([5, f.owner.raw]);
-    fork.append([5, fork.phone.raw]);
+    f.append([5, f.owner.deviceId.toBytes()]);
+    fork.append([5, fork.phone.deviceId.toBytes()]);
     await Effect.runPromise(
       Effect.scoped(
         Effect.flatMap(
@@ -137,25 +337,25 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
               db.exec(
                 fault === 'abort' || fault === 'ignore'
                   ? `CREATE TRIGGER fail_pin BEFORE UPDATE ON ledger_pin BEGIN SELECT RAISE(${fault === 'abort' ? "ABORT,'fault'" : 'IGNORE'}); END`
-                  : `CREATE TRIGGER fail_pin AFTER UPDATE ON ledger_pin BEGIN UPDATE ledger_pin SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=2` : `genesis='${'00'.repeat(32)}'`} WHERE id=1; END`
+                  : `CREATE TRIGGER fail_pin AFTER UPDATE ON ledger_pin BEGIN UPDATE ledger_pin SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=3` : `genesis='${'00'.repeat(32)}'`} WHERE id=1; END`
               );
-              f.append([5, f.owner.raw]);
+              f.append([5, f.owner.deviceId.toBytes()]);
               const high = f.view();
               current = high;
               const read = yield* Effect.exit(ledger.current());
               expect(failure(read)).toBe(fault === 'abort' ? 'storage' : 'corrupt');
               expect(db.prepare('SELECT genesis,count FROM ledger_pin WHERE id=1').get()).toEqual({
                 genesis: hex(f.context.genesis.toBytes()),
-                count: 2,
+                count: 3,
               });
               db.exec('DROP TRIGGER fail_pin');
               // The genuine newer view was observed even though persisting it failed.
               current = old;
               expect(failure(yield* Effect.exit(ledger.current()))).toBe('rollback');
               current = high;
-              expect((yield* ledger.current()).length).toBe(3);
+              expect((yield* ledger.current()).length).toBe(4);
               expect(db.prepare('SELECT count FROM ledger_pin WHERE id=1').get()).toEqual({
-                count: 3,
+                count: 4,
               });
             } finally {
               db.close();
@@ -228,8 +428,8 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
             db.exec(
               "CREATE TRIGGER no_write BEFORE UPDATE ON ledger_pin BEGIN SELECT RAISE(ABORT,'unexpected write'); END"
             );
-            expect((yield* ledger.current()).length).toBe(2);
-            expect((yield* ledger.current()).length).toBe(2);
+            expect((yield* ledger.current()).length).toBe(3);
+            expect((yield* ledger.current()).length).toBe(3);
           } finally {
             db.close();
           }

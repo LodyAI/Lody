@@ -16,10 +16,20 @@ import {
   type MachineId,
 } from '@lody/shared';
 import { userAtom } from '@/atoms';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
 import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import {
+  canMachineRunScheduledMessages,
+  canUserRunScheduleOnMachine,
+  isHostedCloudMachineTarget,
+} from '@/lib/cloud-machines';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useWorkspaceFeatureReason } from '@/hooks/use-workspace-feature';
+import {
+  CloudMachineScheduleAlarmError,
+  useCloudMachineScheduleAlarms,
+} from '@/hooks/use-cloud-machine-schedule-alarms';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { toast } from '@/lib/toast';
 import {
@@ -95,6 +105,7 @@ export function useScheduledMessageDraft(
   const scope = useResolvedWorkspaceScope();
   const runtime = scope.enabled && scope.workspaceId === active?.workspaceId ? active : null;
   const user = useAtomValue(userAtom);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
   const featureReason = useWorkspaceFeatureReason('schedules');
   const key = `${PREFIX}${runtime?.accountId ?? user?.id}:${runtime?.workspaceId}:${session.id}`;
   const [draft, updateDraft] = useAtom(draftAtoms(key));
@@ -103,10 +114,28 @@ export function useScheduledMessageDraft(
     featureReason ??
     (!runtime || !user
       ? t('scheduledMessage.workspaceNotReady')
-      : session.userId !== user.id || machine?.ownerUserId !== user.id
+      : session.userId !== user.id ||
+          !canUserRunScheduleOnMachine({
+            machine,
+            userId: user.id,
+            cloudMachinesById,
+            isE2eeWorkspace: runtime.contentMode === 'e2ee',
+          })
         ? t('scheduledMessage.ownMachine')
-        : !machineSupportsScheduledMessagesProtocol(machine)
-          ? t('scheduledMessage.upgrade')
+        : !canMachineRunScheduledMessages({
+              machine,
+              workspaceId: runtime.workspaceId,
+              cloudMachinesById,
+            })
+          ? machine &&
+            isHostedCloudMachineTarget({
+              machine,
+              workspaceId: runtime.workspaceId,
+              cloudMachinesById,
+            }) &&
+            machineSupportsScheduledMessagesProtocol(machine)
+            ? t('cloudMachines.schedules.upgrade', 'Update this Cloud Machine to use schedules.')
+            : t('scheduledMessage.upgrade')
           : session.isArchived
             ? t('scheduledMessage.archived')
             : undefined);
@@ -154,6 +183,7 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
   const { key, runtime, user, draft, disabledReason } = shared;
   const token = useAtomValue(authTokenAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm } = useCloudMachineScheduleAlarms();
   const [pickerKey, setPickerKey] = useState<string | null>(null);
   const owner = useRef<{ key: string; controller: AbortController } | null>(null);
   useEffect(() => {
@@ -234,22 +264,51 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
           });
           signal.throwIfAborted();
           const prompt = scheduledMessagePrompt(message);
-          await saveScheduledMessage({
-            runtime,
-            actorId: user.id,
-            ...draft,
-            create: true,
-            draft: {
-              title: prompt.trim().split('\n')[0]?.slice(0, 200) || t('scheduledMessage.title'),
-              prompt,
-              message,
-              trigger: { kind: 'once', at: draft.at },
-              destination: { kind: 'existing_session', sessionId: session.id },
-              machineId: session.machineId,
-              agent: args.agent,
-              ...SCHEDULED_MESSAGE_POLICY,
-            },
-          });
+          const savedWorkspaceId = runtime.workspaceId;
+          const isEncrypted = runtime.contentMode === 'e2ee';
+          const trigger = { kind: 'once' as const, at: draft.at };
+          const activeFrom = Date.parse(draft.at);
+          const didSyncAlarm = !isEncrypted
+            ? await syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: session.machineId,
+                machineOwnerUserId: machine?.ownerUserId,
+                scheduleId: draft.scheduleId,
+                enabled: true,
+                trigger,
+                activeFrom,
+              })
+            : false;
+          try {
+            await saveScheduledMessage({
+              runtime,
+              actorId: user.id,
+              ...draft,
+              create: true,
+              draft: {
+                title: prompt.trim().split('\n')[0]?.slice(0, 200) || t('scheduledMessage.title'),
+                prompt,
+                message,
+                trigger,
+                destination: { kind: 'existing_session', sessionId: session.id },
+                machineId: session.machineId,
+                agent: args.agent,
+                ...SCHEDULED_MESSAGE_POLICY,
+              },
+            });
+          } catch (saveError) {
+            if (didSyncAlarm) {
+              void syncDeleteScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: session.machineId,
+                machineOwnerUserId: machine?.ownerUserId,
+                scheduleId: draft.scheduleId,
+              }).catch(() => {});
+            }
+            throw saveError;
+          }
         }, owned.controller.signal);
         // The write may have completed after navigation; retire only this draft identity.
         shared.clearAccepted(draft.activityId);
@@ -265,7 +324,8 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
           toast.error(
             error instanceof Error && error.message === 'SCHEDULE_TIME_PASSED'
               ? t('scheduledMessage.futureTime')
-              : error instanceof WorkspaceFeatureUnavailableError
+              : error instanceof WorkspaceFeatureUnavailableError ||
+                  error instanceof CloudMachineScheduleAlarmError
                 ? error.message
                 : t('scheduledMessage.saveError')
           );

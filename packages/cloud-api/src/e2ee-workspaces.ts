@@ -41,13 +41,13 @@ export type E2eeWorkspaceCreateResult = Extract<
 > & { name: string; slug: string };
 
 /** A server-advertised history boundary, not a trusted cryptographic checkpoint. */
-export type E2eeLedgerCheckpoint = { headHash: string; length: number };
+export type E2eeLedgerTip = { headHash: string; length: number };
 
 /** Lightweight, untrusted change hint. Fetch and verify original records before use. */
 export type E2eeWorkspaceLedgerHead = {
   workspaceId: string;
   genesisHash: string;
-  checkpoint: E2eeLedgerCheckpoint;
+  checkpoint: E2eeLedgerTip;
 };
 
 export type E2eeWorkspaceHistoryRequest = {
@@ -60,14 +60,14 @@ export type E2eeWorkspaceHistoryRequest = {
   /** Endpoint-independent position from an earlier response; mutually exclusive with cursor. */
   after?: string;
   /** Keep the first page's boundary unchanged on every subsequent page. */
-  checkpoint?: E2eeLedgerCheckpoint;
+  checkpoint?: E2eeLedgerTip;
 };
 
 /** Raw records in ledger order. Verify against a locally pinned genesis before trusting. */
 export type E2eeWorkspaceHistoryPage = {
   workspaceId: string;
   genesisHash: string;
-  checkpoint: E2eeLedgerCheckpoint;
+  checkpoint: E2eeLedgerTip;
   startIndex: number;
   recordsHex: string[];
   /** Opaque position after the last returned record, also present at an empty suffix; usable as after at a newer endpoint. */

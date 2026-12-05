@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
 import { expect, it } from 'vitest';
+import { setXWingHpkeWasmEnabled } from '@lody/e2ee-core/internal';
 import {
   RecoveryVaultSection,
   preferredRecoveryUnlock,
@@ -239,7 +240,9 @@ it('identifies the blocking workspace when vault replacement returns Pending and
     listPasskeys: never,
     removePasskey: never,
     restore: never,
-  };
+    securityEvents: async () => [],
+    passkeyAvailable: async () => false,
+  } as unknown as RecoveryPort;
   const host = { port };
   const i18n = createTestI18n({ keyLabels: true, exposeValues: true });
   const container = document.createElement('div');
@@ -287,6 +290,73 @@ it('identifies the blocking workspace when vault replacement returns Pending and
     expect(container.textContent).toContain('e2ee.recovery.replacePending');
     expect(container.textContent).not.toContain('e2ee.recovery.replacePendingWorkspace');
   } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('shows WebAssembly guidance card in recovery vault when WebAssembly is unavailable', async () => {
+  const store = createStore();
+  store.set(e2eeRecoveryVaultEnabledAtom, true);
+  const never = () => new Promise<never>(() => {});
+  const port: RecoveryPort = {
+    plan: async () => ({
+      exists: false,
+      setupTargets: [],
+      restoreTargets: [],
+      workspaces: [],
+      capabilities: {
+        file: true,
+        password: true,
+        passkey: false,
+        setup: true,
+        restore: true,
+      },
+    }),
+    createWithFile: never,
+    createWithPassword: never,
+    createWithPasskey: never,
+    openWithFile: never,
+    openWithPassword: never,
+    openWithPasskey: never,
+    addPassword: never,
+    removePassword: never,
+    setupWorkspace: never,
+    setupWorkspaces: never,
+    passkeyDefaultLabel: never,
+    addPasskey: never,
+    listPasskeys: never,
+    removePasskey: never,
+    restore: never,
+    securityEvents: async () => [],
+    passkeyAvailable: async () => false,
+  } as unknown as RecoveryPort;
+  const i18n = createTestI18n({ keyLabels: true });
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  setXWingHpkeWasmEnabled(false);
+  try {
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <TestCloudPlatformProvider>
+            <Provider store={store}>
+              <E2eeRecoveryHostContext.Provider value={{ port }}>
+                <RecoveryVaultSection accountId="account-a" />
+              </E2eeRecoveryHostContext.Provider>
+            </Provider>
+          </TestCloudPlatformProvider>,
+          i18n
+        )
+      )
+    );
+    const card = container.querySelector('[data-testid="e2ee-wasm-unavailable-card"]');
+    expect(card).not.toBeNull();
+    expect(card!.textContent).toContain('e2ee.failure.wasmUnavailable.title');
+    expect(card!.textContent).toContain('e2ee.failure.wasmUnavailable.body');
+  } finally {
+    setXWingHpkeWasmEnabled(true);
     await act(async () => root.unmount());
     container.remove();
   }

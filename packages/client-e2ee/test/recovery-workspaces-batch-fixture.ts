@@ -1,5 +1,6 @@
 // Real controller, vault, crypto, registry and IndexedDB; synthetic service I/O.
 import { Clock, Deferred, Duration, Effect, Exit, Result, Scope } from 'effect';
+import { ledgerSignerFor } from './ledger-signer';
 import { ConvexHttpClient } from 'convex/browser';
 import { makeWorkspaceRecovery, memoryRecoveryEpochKeys } from '@lody/e2ee-core';
 import { importBrowserDevice, type BrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
@@ -8,18 +9,26 @@ import {
   accountUserId,
   Bytes,
   signGenesisRecord,
+  decodeRecord,
+  extendLedger,
   hashRecordBytes,
   verifyLedger,
   prepareEpochEnvelope,
   encodeCbor,
   prepareLedgerRecord,
   prepareLedgerCommand,
+  evidenceKeyBundle,
+  possessionDigestOf,
   signLedgerRecord,
   commitEpochKey,
   sealHistoryPacket,
   getCommittedEpochStagingKey,
   authenticateEpochStagedGroup,
+  deviceByTransportKey,
+  transportKeyHex,
+  type DeviceIdHex,
   type EpochStagedGroup,
+  type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { encodeEpochStagedGroup, ownEpochStagedGroupKey } from '@lody/e2ee-core/host';
 import { personalEntryRecovery } from '@lody/client-e2ee';
@@ -47,11 +56,16 @@ import type { RecoveryVaultCiphertextDto } from '@lody/cloud-api';
 type Workspace = {
   id: string;
   owner: BrowserDevice;
+  /** The owner's ledger signer; records name the owner by its deviceId. */
+  ownerLedger: import('@lody/e2ee-core/protocol').DeviceKeySigner;
   records: Uint8Array[];
   credentials: Map<string, string>;
   genesisHash: string;
 };
 const workspaces = new Map<string, Workspace>();
+/** Owns the synthetic owners' ledger signers for the whole fixture. */
+const signerScope = Effect.runSync(Scope.make());
+const ownerId = (w: Workspace) => Result.getOrThrow(Bytes.deviceId(w.ownerLedger.deviceId));
 const entries = new Map<string, RecoveryVaultCiphertextDto>();
 const entryWorkspaces = new Map<string, string>();
 let index: RecoveryVaultCiphertextDto | null = null,
@@ -72,6 +86,7 @@ let historyReads = 0;
 let entryReads = 0;
 let stagingReads = 0;
 let inlineAppendHistory: 'none' | 'contiguous' | 'gap' = 'none';
+let appends: Array<{ position: number; type: string; credentialHash: boolean }> = [];
 let mailboxFetches: Array<{ workspaceId: string; recipient: string; kind?: string }> = [];
 let mailboxStatuses: Array<{ workspaceId: string; recipient: string }> = [];
 const stagedGroups = new Map<string, EpochStagedGroup>();
@@ -93,11 +108,13 @@ const view = (w: Workspace) =>
       checkpoint: { head: hashRecordBytes(w.records.at(-1)!), length: w.records.length },
     })
   );
+/** Key-delivery recipients: current deviceIds, as lowercase hex. */
+const deviceIds = (v: LedgerView): string[] => [...v.inspectState().devices.keys()];
 const append = (w: Workspace, record: Uint8Array, credentialHash?: string) => {
   if (!w.records.some((old) => hex(old) === hex(record))) {
-    const before = new Set(view(w).inspectState().devices.keys());
+    const before = new Set(deviceIds(view(w)));
     w.records.push(record.slice());
-    for (const id of view(w).inspectState().devices.keys())
+    for (const id of deviceIds(view(w)))
       if (!before.has(id) && credentialHash) w.credentials.set(credentialHash, id);
   }
 };
@@ -110,6 +127,11 @@ async function server(path: string, args: Record<string, unknown>) {
     }
   };
   if (path === 'e2eeWorkspaces:appendRecord') {
+    const operation = Result.getOrThrow(decodeRecord(raw(String(args.recordHex)))).body;
+    const type = operation.type === 'ordinary' ? operation.operation.type : 'genesis';
+    appends.push({ position: w!.records.length, type, credentialHash: 'credentialHash' in args });
+    if ('credentialHash' in args && type !== 'admitMember' && type !== 'admitDevice')
+      throw new Error('e2ee_invalid_credential');
     const startIndex = w!.records.length;
     append(w!, raw(String(args.recordHex)), args.credentialHash as string | undefined);
     if (loseAppendReply) {
@@ -166,15 +188,24 @@ async function server(path: string, args: Record<string, unknown>) {
   }
   if (path === 'e2eeWorkspaces:history') {
     historyReads++;
-    const at = args.after ? Number(String(args.after).split(':')[2]) : 0;
+    const at = args.after
+      ? Number(String(args.after).split(':')[2])
+      : args.cursor
+        ? Number(args.cursor)
+        : 0;
+    const end = Math.min(w!.records.length, at + 64);
+    const checkpoint = args.checkpoint ?? {
+      headHash: hex(view(w!).head.toBytes()),
+      length: w!.records.length,
+    };
     return {
       workspaceId: w!.id,
       genesisHash: w!.genesisHash,
-      checkpoint: { headHash: hex(view(w!).head.toBytes()), length: w!.records.length },
+      checkpoint,
       startIndex: at,
-      recordsHex: w!.records.slice(at).map(hex),
-      position: `p1:${w!.id}:${w!.records.length}:opaque:0`,
-      nextCursor: null,
+      recordsHex: w!.records.slice(at, end).map(hex),
+      position: `p1:${w!.id}:${end}:opaque:0`,
+      nextCursor: end < w!.records.length ? String(end) : null,
       ...(historyMetadata
         ? {
             ledgerCapacity: {
@@ -200,7 +231,9 @@ async function server(path: string, args: Record<string, unknown>) {
     mailboxFetches.push({
       workspaceId: w!.id,
       recipient,
-      kind: view(w!).inspectState().devices.get(recipient)?.kind,
+      kind: view(w!)
+        .inspectState()
+        .devices.get(recipient as DeviceIdHex)?.kind,
     });
     const retained = epochZero.get(`${w!.id}:${recipient}`);
     const frame =
@@ -210,16 +243,16 @@ async function server(path: string, args: Record<string, unknown>) {
           context: {
             genesis: view(w!).genesis,
             epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-            sender: w!.owner.publicKey,
-            recipient: Result.getOrThrow(Bytes.signingPublicKey(raw(recipient))),
+            sender: ownerId(w!),
+            recipient: Result.getOrThrow(Bytes.deviceId(raw(recipient))),
           },
           key,
-          signer: w!.owner,
+          signer: w!.ownerLedger,
           ledger: () => Effect.succeed(view(w!)),
         })
       ));
     return {
-      items: [{ sender: hex(w!.owner.publicKey.toBytes()), frameHex: hex(frame) }],
+      items: [{ sender: hex(w!.ownerLedger.deviceId), frameHex: hex(frame) }],
       next: null,
     };
   }
@@ -298,10 +331,10 @@ export async function boot() {
         encryptionPrivate: new Uint8Array(32).fill(20 + i),
       })
     );
+    const ownerLedger = await run(Scope.provide(ledgerSignerFor(owner), signerScope));
     const genesis = await run(
       signGenesisRecord({
-        signer: owner,
-        encryptionPublicKey: owner.enc,
+        signer: ownerLedger,
         initialKey: key,
         membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10 + i))),
         userId: Result.getOrThrow(accountUserId('abc')),
@@ -310,6 +343,7 @@ export async function boot() {
     workspaces.set('ABC'[i], {
       id: 'ABC'[i],
       owner,
+      ownerLedger,
       records: [genesis.record],
       genesisHash: hex(genesis.genesis.toBytes()),
       credentials: new Map(),
@@ -414,7 +448,7 @@ export async function boot() {
               membershipId: Result.getOrThrow(
                 Bytes.membershipId(new Uint8Array(16).fill(10 + 'ABC'.indexOf(w.id)))
               ),
-              personalSigner: w.owner,
+              personalSigner: w.ownerLedger,
               ledger: () => Effect.succeed(view(w)),
               installed,
               trust: {
@@ -428,14 +462,14 @@ export async function boot() {
                   context: {
                     genesis: view(w).genesis,
                     epoch: Result.getOrThrow(Bytes.epochNumber(epoch)),
-                    sender: w.owner.publicKey,
+                    sender: ownerId(w),
                     recipient,
                   },
                   key,
-                  signer: w.owner,
+                  signer: w.ownerLedger,
                   ledger: () => Effect.succeed(view(w)),
                 }).pipe(
-                  Effect.map((frame) => ({ sender: w.owner.publicKey, frame })),
+                  Effect.map((frame) => ({ sender: ownerId(w), frame })),
                   Effect.ensuring(Effect.sync(() => credential.fill(0)))
                 ),
               submitOriginal: (record, registration) =>
@@ -492,6 +526,24 @@ export async function admitted() {
     })
   );
 }
+/** Every append the relay received, in order. */
+export const appendLog = () => appends;
+/** The owner appends capability declarations until the ledger holds `length` records,
+ * so the next record is due at that position. */
+export async function padLedger(workspaceId: string, length: number) {
+  const w = workspaces.get(workspaceId)!;
+  let current = view(w);
+  while (w.records.length < length) {
+    const proposal = Result.getOrThrow(
+      prepareLedgerCommand(current, ownerId(w), { _tag: 'DeclareCapabilities', capabilities: [1] })
+    );
+    const record = await run(signLedgerRecord(proposal, w.ownerLedger));
+    w.records.push(record);
+    current = Result.getOrThrow(
+      extendLedger(current, [record], { head: hashRecordBytes(record), length: w.records.length })
+    );
+  }
+}
 export function setInlineAppendHistory(mode: 'none' | 'contiguous' | 'gap') {
   inlineAppendHistory = mode;
 }
@@ -520,7 +572,11 @@ export function state() {
     records: [...workspaces].map(([id, w]) => ({
       id,
       records: w.records.map(hex),
-      devices: [...view(w).inspectState().devices].map(([id, row]) => ({ id, kind: row.kind })),
+      devices: [...view(w).inspectState().devices.values()].map((row) => ({
+        id: transportKeyHex(row),
+        deviceId: hex(row.deviceId.toBytes()),
+        kind: row.kind,
+      })),
     })),
   };
 }
@@ -602,25 +658,25 @@ export async function commitStagedEpoch(options: { publish?: boolean } = {}) {
       for (const w of workspaces.values()) {
         const before = view(w);
         if (options.publish === false)
-          for (const device of before.inspectState().devices.keys())
+          for (const device of deviceIds(before))
             epochZero.set(
               `${w.id}:${device}`,
               yield* prepareEpochEnvelope({
                 context: {
                   genesis: before.genesis,
                   epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-                  sender: w.owner.publicKey,
-                  recipient: Result.getOrThrow(Bytes.signingPublicKey(raw(device))),
+                  sender: ownerId(w),
+                  recipient: Result.getOrThrow(Bytes.deviceId(raw(device))),
                 },
                 key,
-                signer: w.owner,
+                signer: w.ownerLedger,
                 ledger: () => Effect.succeed(before),
               })
             );
         const body = Result.getOrThrow(
           encodeCbor([
             before.head.toBytes(),
-            w.owner.publicKey.toBytes(),
+            w.ownerLedger.deviceId,
             [
               7,
               1,
@@ -638,7 +694,7 @@ export async function commitStagedEpoch(options: { publish?: boolean } = {}) {
         );
         const record = yield* signLedgerRecord(
           Result.getOrThrow(prepareLedgerRecord(before, body)),
-          w.owner
+          w.ownerLedger
         );
         append(w, record);
         const committed = view(w);
@@ -646,17 +702,17 @@ export async function commitStagedEpoch(options: { publish?: boolean } = {}) {
         const group: EpochStagedGroup = {
           ...Result.getOrThrow(ownEpochStagedGroupKey(locator)),
           record,
-          envelopes: yield* Effect.forEach([...committed.inspectState().devices.keys()], (device) =>
+          envelopes: yield* Effect.forEach(deviceIds(committed), (device) =>
             Effect.map(
               prepareEpochEnvelope({
                 context: {
                   genesis: committed.genesis,
                   epoch: Result.getOrThrow(Bytes.epochNumber(1)),
-                  sender: w.owner.publicKey,
-                  recipient: Result.getOrThrow(Bytes.signingPublicKey(raw(device))),
+                  sender: ownerId(w),
+                  recipient: Result.getOrThrow(Bytes.deviceId(raw(device))),
                 },
                 key: next,
-                signer: w.owner,
+                signer: w.ownerLedger,
                 ledger: () => Effect.succeed(view(w)),
               }),
               (frame) => ({ recipient: device, frame })
@@ -702,17 +758,17 @@ export const pinPhase = async (workspaceId: string) =>
 export async function revokePersonalDevices(workspaceId: string) {
   const w = workspaces.get(workspaceId)!;
   const owner = hex(w.owner.publicKey.toBytes());
-  const targets = [...view(w).inspectState().devices]
-    .filter(([id, row]) => row.kind === 'personal' && id !== owner)
-    .map(([id]) => id);
+  const targets = [...view(w).inspectState().devices.values()]
+    .filter((row) => row.kind === 'personal' && transportKeyHex(row) !== owner)
+    .map(transportKeyHex);
   for (const target of targets) {
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(view(w), w.owner.publicKey, {
+      prepareLedgerCommand(view(w), ownerId(w), {
         _tag: 'RevokeDevice',
-        target: Result.getOrThrow(Bytes.signingPublicKey(raw(target))),
+        target: deviceByTransportKey(view(w).inspectState(), target)!.deviceId,
       })
     );
-    append(w, await run(signLedgerRecord(proposal, w.owner)));
+    append(w, await run(signLedgerRecord(proposal, w.ownerLedger)));
   }
   return targets;
 }
@@ -760,27 +816,22 @@ export async function seedRevokedPendingOrdinaryPin(workspaceId: string) {
   const prepared = await runtime.preparePersonalJoin!(ordinaryOffer);
   if (!lastBeginRequestHex) throw new Error('expected begin requestHex');
   const req = Result.getOrThrow(verifyPersonalRequest(ordinaryOffer, lastBeginRequestHex));
-  const signingPublicKey = Result.getOrThrow(Bytes.signingPublicKey(raw(req.signingPublicKey)));
-  const encryptionPublicKey = Result.getOrThrow(
-    Bytes.encryptionPublicKey(raw(req.encryptionPublicKey))
-  );
-  const possessionSignature = Result.getOrThrow(Bytes.signature(raw(req.possessionSignature)));
+  const evidence = raw(req.possessionEvidence);
   const admit = Result.getOrThrow(
-    prepareLedgerCommand(view(w), w.owner.publicKey, {
+    prepareLedgerCommand(view(w), ownerId(w), {
       _tag: 'AdmitDevice',
       kind: 'personal',
-      signingPublicKey,
-      encryptionPublicKey,
-      possessionSignature,
+      keyBundle: Result.getOrThrow(evidenceKeyBundle(evidence)),
+      possessionDigest: possessionDigestOf(evidence),
     })
   );
-  append(w, await run(signLedgerRecord(admit, w.owner)));
+  append(w, await run(signLedgerRecord(admit, w.ownerLedger)));
   const revoke = Result.getOrThrow(
-    prepareLedgerCommand(view(w), w.owner.publicKey, {
+    prepareLedgerCommand(view(w), ownerId(w), {
       _tag: 'RevokeDevice',
-      target: signingPublicKey,
+      target: Result.getOrThrow(Bytes.deviceId(raw(req.deviceId))),
     })
   );
-  append(w, await run(signLedgerRecord(revoke, w.owner)));
+  append(w, await run(signLedgerRecord(revoke, w.ownerLedger)));
   return [prepared.signingPublicKey];
 }

@@ -1,19 +1,13 @@
-import { createPrivateKey, createPublicKey, sign as cryptoSign } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Cause, Duration, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it, vi } from 'vitest';
-import {
-  Bytes,
-  commitEpochKey,
-  encodeCbor,
-  hashRecordBytes,
-  verifyLedger,
-  type DeviceSigner,
-} from '@lody/e2ee-core/protocol';
+import { Bytes } from '@lody/e2ee-core/protocol';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
+import type { DeviceKeySigner } from '@lody/e2ee-core/protocol';
+import { makeRoostTestLedger } from '../../../../packages/e2ee-core/test/ledger-devices';
 import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import { Identity } from '@loro-dev/roost';
 import { NodeLodyHistory, toApplicationJson } from '@loro-dev/roost/lody-history';
@@ -1962,12 +1956,17 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
 
       let offline = true;
       let maxObservedRooms = 0;
-      const offlineFailedStreams = new Set<string>();
       const onlineUploadedStreams = new Set<string>();
       const allOnlineUploaded = Promise.withResolvers<void>();
-      let offlineFetchSignal = Promise.withResolvers<void>();
-      let offlineClosedCount = 0;
-      const allOfflineClosed = Promise.withResolvers<void>();
+      const unsettledFetched = Promise.withResolvers<void>();
+      const fetched = new Map(offlineIds.map((id) => [id, Promise.withResolvers<void>()]));
+      const offlineRoomClosed = new Map(
+        offlineIds.map((id) => [id, Promise.withResolvers<void>()])
+      );
+      const retirementIds = ['probe-retirement-a', 'probe-retirement-b'] as SessionId[];
+      const retirementEntered = retirementIds.map(() => Promise.withResolvers<void>());
+      const releaseRetirement = Promise.withResolvers<void>();
+      const releaseSecondJoin = Promise.withResolvers<void>();
       let onlineClosedCount = 0;
       const allOnlineClosed = Promise.withResolvers<void>();
       const offlineStreamIds = new Set(offlineIds.map((sid) => `lody-session:${sid}`));
@@ -1985,8 +1984,9 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
                 unsub();
                 if (!offlineStreamIds.has(streamId)) return;
                 if (offline) {
-                  offlineClosedCount += 1;
-                  if (offlineClosedCount >= offlineIds.length) allOfflineClosed.resolve();
+                  offlineRoomClosed
+                    .get(streamId.slice('lody-session:'.length) as SessionId)
+                    ?.resolve();
                 } else {
                   onlineClosedCount += 1;
                   if (onlineClosedCount >= offlineIds.length) allOnlineClosed.resolve();
@@ -2003,8 +2003,18 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
           typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
         );
         if (offline) {
-          offlineFailedStreams.add(url.pathname);
-          offlineFetchSignal.resolve();
+          if (
+            url.pathname ===
+            `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, unsettledId))}`
+          )
+            unsettledFetched.resolve();
+          for (const sid of offlineIds) {
+            if (
+              url.pathname ===
+              `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, sid))}`
+            )
+              fetched.get(sid)!.resolve();
+          }
           return new Response('unavailable', { status: 503 });
         }
         const response = await server.fetch(input, init);
@@ -2028,13 +2038,21 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
             streamsBaseUrl: server.baseUrl,
             webSocketEnabled: false,
             auth: () => Effect.succeed('tok-offline-probe'),
-            isOwned: async () => true,
+            isOwned: async (sid) => {
+              const index = retirementIds.indexOf(sid);
+              if (index < 0) return true;
+              retirementEntered[index]!.resolve();
+              await releaseRetirement.promise;
+              return false;
+            },
             acquireOwner: async () => ({
               client: trackedOwnerClient,
               owner: owner.owner,
               release: async () => {},
             }),
             resolveLocalStream: async (_c, _o, sid) => {
+              // Hold one native join behind its sibling's fetch to exercise uneven worker progress.
+              if (sid === offlineIds[1]) await releaseSecondJoin.promise;
               maxObservedRooms = Math.max(maxObservedRooms, sync.activeRoomCount());
               return `lody-session:${sid}`;
             },
@@ -2046,14 +2064,28 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
           }).pipe(Scope.provide(scope));
 
           for (const sid of offlineIds) yield* sync.enqueueIfPendingLocal(sid);
-          while (offlineClosedCount < offlineIds.length) {
-            yield* Effect.promise(() => offlineFetchSignal.promise);
-            offlineFetchSignal = Promise.withResolvers<void>();
+          for (const sid of retirementIds) yield* sync.enqueueIfPendingLocal(sid);
+          // Both native joins must reach transport before either shared-clock deadline advances.
+          for (let start = 0; start < offlineIds.length; start += 2) {
+            const wave = offlineIds.slice(start, start + 2);
+            if (start === 0) {
+              yield* Effect.promise(() => fetched.get(wave[0]!)!.promise);
+              releaseSecondJoin.resolve();
+            }
+            yield* Effect.promise(() => Promise.all(wave.map((sid) => fetched.get(sid)!.promise)));
             maxObservedRooms = Math.max(maxObservedRooms, sync.activeRoomCount());
             yield* TestClock.adjust(Duration.millis(60));
+            yield* Effect.promise(() =>
+              Promise.all(wave.map((sid) => offlineRoomClosed.get(sid)!.promise))
+            );
           }
-          yield* Effect.promise(() => allOfflineClosed.promise);
-          yield* Effect.yieldNow;
+          // Occupying both queue workers proves the preceding probes finished their retry handoff,
+          // unlike room unsubscribe, which occurs before probe retirement.
+          yield* Effect.promise(() => Promise.all(retirementEntered.map((entry) => entry.promise)));
+          releaseRetirement.resolve();
+          while (retirementIds.some((id) => sync.pendingBacklogProbes().has(id))) {
+            yield* Effect.yieldNow;
+          }
           expect(maxObservedRooms).toBeLessThanOrEqual(2);
           expect(sync.activeRoomCount()).toBe(0);
           expect(sync.pendingBacklogProbes().size).toBe(offlineIds.length);
@@ -2065,7 +2097,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
           const unsettledFiber = yield* Effect.forkChild(
             sync.syncSession(unsettledId, { timeoutMs: 50 })
           );
-          yield* Effect.promise(() => offlineFetchSignal.promise);
+          yield* Effect.promise(() => unsettledFetched.promise);
           yield* TestClock.adjust(Duration.millis(60));
           expect(yield* Fiber.join(unsettledFiber)).toBe(false);
           expect(sync.activeRoomCount()).toBe(1);
@@ -2306,81 +2338,12 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
     const workspaceId = 'ws-e2ee-roost' as WorkspaceId;
     const sessionId = 'sess-e2ee-roost' as SessionId;
     const canonicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
-    const ok = <A, E>(r: Result.Result<A, E>): A => Result.getOrThrow(r);
-    const makeEd = (seedByte: number) => {
-      const privateKey = createPrivateKey({
-        key: Buffer.concat([
-          Buffer.from('302e020100300506032b657004220420', 'hex'),
-          Buffer.alloc(32, seedByte),
-        ]),
-        format: 'der',
-        type: 'pkcs8',
-      });
-      const raw = new Uint8Array(
-        createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-      );
-      const publicKey = ok(Bytes.signingPublicKey(raw));
-      const signBytes = (msg: Uint8Array) => new Uint8Array(cryptoSign(null, msg, privateKey));
-      const signer: DeviceSigner = {
-        publicKey,
-        sign: (msg) => Effect.sync(() => ok(Bytes.signature(signBytes(msg)))),
-      };
-      return { raw, publicKey, signBytes, signer };
-    };
-    const tag = (name: string, body: Uint8Array) =>
-      new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), body]));
-    const owner = makeEd(10);
-    const peer = makeEd(11);
     const epochKeyBytes = new Uint8Array(32).fill(0x55);
-    const member = new Uint8Array(16).fill(10);
-    const commitment = ok(
-      commitEpochKey(
-        ok(Bytes.genesisHash(new Uint8Array(32))),
-        0,
-        ok(Bytes.epochKey(epochKeyBytes))
-      )
+    const { owner, peer, genesis, ledger } = await Effect.runPromise(
+      makeRoostTestLedger(10, epochKeyBytes, 11)
     );
-    const signRecord = (body: unknown) =>
-      ok(
-        encodeCbor([body as never, owner.signBytes(tag('sig/v1', ok(encodeCbor(body as never))))])
-      );
-    const records = [
-      signRecord([
-        1,
-        owner.raw,
-        new Uint8Array(32).fill(10),
-        member,
-        new Uint8Array(32).fill(100),
-        commitment.toBytes(),
-      ]),
-    ];
-    const genesis = ok(Bytes.genesisHash(hashRecordBytes(records[0]!).toBytes()));
-    const encPub = new Uint8Array(32).fill(102);
-    const proof = peer.signBytes(
-      tag('possess/v2', ok(encodeCbor([genesis.toBytes(), member, peer.raw, encPub, 0])))
-    );
-    records.push(
-      signRecord([
-        hashRecordBytes(records[0]!).toBytes(),
-        owner.raw,
-        [4, 0, peer.raw, encPub, proof],
-      ])
-    );
-    const ledger = () =>
-      Effect.sync(() =>
-        ok(
-          verifyLedger({
-            anchor: genesis,
-            records,
-            checkpoint: {
-              head: hashRecordBytes(records[records.length - 1]!),
-              length: records.length,
-            },
-          })
-        )
-      );
     const scope = Effect.runSync(Scope.make());
-    const makeProvider = (signer: DeviceSigner): PayloadProtectionProvider => {
+    const makeProvider = (signer: DeviceKeySigner): PayloadProtectionProvider => {
       const descriptor = encryptedRoostHistoryRoom(workspaceId, sessionId);
       const binding = Effect.runSync(
         makeStreamsUpdateBinding({
@@ -2403,10 +2366,9 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       };
     };
 
-    const ownerProvider = makeProvider(owner.signer);
-    const peerProvider = makeProvider(peer.signer);
+    const ownerProvider = makeProvider(owner.ledgerSigner);
+    const peerProvider = makeProvider(peer!.ledgerSigner);
 
-    // Fail-closed: encrypted payloadProtection must reject bucketId 'lody'.
     expect(
       () =>
         new RoostStreamsSyncLegacy({
@@ -2526,7 +2488,6 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       );
       await expect(ownerSync.syncSession(sessionId)).resolves.toBe(true);
 
-      // Zero plaintext bucket hits, LSCE v2 wire framing, and zero plaintext canary bytes on the wire.
       expect(server.requests.some((r) => r.path.startsWith('/ds/lody/'))).toBe(false);
       const ecPath = `/ds/lody-ec/${encodeURIComponent(canonicalStreamId)}`;
       const storedBodies = server.streams.get(ecPath)?.bodies ?? [];
@@ -2537,7 +2498,6 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
         expect(Buffer.from(body).includes(Buffer.from(ownerCanary))).toBe(false);
       }
 
-      // Remote read replica decrypts the owner turn over lody-ec.
       const remoteTexts = await remoteReadSync.withRoom(sessionId, async (handle) => {
         await handle.ensureBackfilledToStart();
         await handle.history.catchUpIndex();
@@ -2548,7 +2508,6 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
         { id: 'e2ee-turn-owner-1', items: [{ type: 'text', text: ownerCanary }] },
       ]);
 
-      // Peer writes a user turn over lody-ec -> owner pulls and decrypts it.
       const peerHistory = new NodeLodyHistory(
         peerPool.client.stream(canonicalStreamId),
         peerPool.owner
@@ -2583,7 +2542,6 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
         items: [{ type: 'text', text: peerCanary }],
       });
 
-      // Direct encrypted CLI remote write factory: refuses pre-Streams owner, writes via ephemeral DB over lody-ec, and deletes ephemeral files on dispose.
       const directWriteDir = join(dir, 'direct-write-repo');
       let ownerCaps: Record<string, number> = { sessionHistory: 5 };
       const trackedAuxSyncs = new Map<RoostStreamsSyncLegacy, (() => void) | undefined>();
@@ -2646,7 +2604,6 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
         } as never);
         expect(trackedAuxSyncs.size).toBe(1);
 
-        // Simulate detachRemoteStreamsTransport -> reconnect (closes tracked auxiliary sync and invalidates old token provider).
         transportIncarnation += 1;
         const detached = [...trackedAuxSyncs.entries()];
         trackedAuxSyncs.clear();
@@ -2885,60 +2842,10 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       const server = createFakeStreamServer();
       const wsId = 'ws-e2ee-direct-drain' as WorkspaceId;
       const sessId = 'sess-e2ee-direct-drain' as SessionId;
-      const ok = <A, E>(r: Result.Result<A, E>): A => Result.getOrThrow(r);
-      const privateKey = createPrivateKey({
-        key: Buffer.concat([
-          Buffer.from('302e020100300506032b657004220420', 'hex'),
-          Buffer.alloc(32, 71),
-        ]),
-        format: 'der',
-        type: 'pkcs8',
-      });
-      const raw = new Uint8Array(
-        createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-      );
-      const publicKey = ok(Bytes.signingPublicKey(raw));
-      const signBytes = (msg: Uint8Array) => new Uint8Array(cryptoSign(null, msg, privateKey));
-      const signer: DeviceSigner = {
-        publicKey,
-        sign: (msg) => Effect.sync(() => ok(Bytes.signature(signBytes(msg)))),
-      };
-      const tag = (name: string, body: Uint8Array) =>
-        new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), body]));
       const epochKeyBytes = new Uint8Array(32).fill(0x77);
-      const member = new Uint8Array(16).fill(71);
-      const commitment = ok(
-        commitEpochKey(
-          ok(Bytes.genesisHash(new Uint8Array(32))),
-          0,
-          ok(Bytes.epochKey(epochKeyBytes))
-        )
+      const { owner, genesis, ledger } = await Effect.runPromise(
+        makeRoostTestLedger(71, epochKeyBytes)
       );
-      const recordBody = [
-        1,
-        raw,
-        new Uint8Array(32).fill(71),
-        member,
-        new Uint8Array(32).fill(100),
-        commitment.toBytes(),
-      ];
-      const genesisRecord = ok(
-        encodeCbor([
-          recordBody as never,
-          signBytes(tag('sig/v1', ok(encodeCbor(recordBody as never)))),
-        ])
-      );
-      const genesis = ok(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()));
-      const ledger = () =>
-        Effect.sync(() =>
-          ok(
-            verifyLedger({
-              anchor: genesis,
-              records: [genesisRecord],
-              checkpoint: { head: hashRecordBytes(genesisRecord), length: 1 },
-            })
-          )
-        );
       const scope = Effect.runSync(Scope.make());
       const descriptor = encryptedRoostHistoryRoom(wsId, sessId);
       const binding = Effect.runSync(
@@ -2947,7 +2854,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
           resource: descriptor.resource,
           model: descriptor.model,
           writeEpoch: 0,
-          signer,
+          signer: owner.ledgerSigner,
           ledger,
           readEpochKey: () =>
             Effect.succeed(Result.getOrThrow(Bytes.epochKey(epochKeyBytes.slice()))),
@@ -3192,14 +3099,34 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       expect(resolveCountC).toBe(2);
       expect(reportedC).toEqual([]);
 
-      const [[syncC2]] = [...trackedC.entries()];
-      const origCloseC2 = syncC2!.close.bind(syncC2!);
-      syncC2!.close = async () => {
-        await origCloseC2();
-        throw new RoostSyncDrainIncompleteError(['rooms']);
-      };
+      const [[syncC2, onDetachC2]] = [...trackedC.entries()];
+      trackedC.clear();
+      const released = Promise.withResolvers<boolean>();
+      const closeFailure = new RoostSyncDrainIncompleteError(['lease-release'], undefined, {
+        releaseSettled: released.promise,
+      });
+      const lateDrain = syncC2!.close().then(() => {
+        throw closeFailure;
+      });
+      onDetachC2?.(lateDrain);
+      const retriedTurn = {
+        id: 'e2ee-direct-after-late-release',
+        role: 'user',
+        userId: 'member-1',
+        timestamp: '2026-12-03T00:00:07.000Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'recovers-after-native-release' }],
+        fileDiff: [],
+      } as const;
+      await expect(backendC.appendHistoryTurn(retriedTurn as never)).rejects.toBe(closeFailure);
+      expect(resolveCountC).toBe(2);
+      released.resolve(true);
+      await backendC.appendHistoryTurn(retriedTurn as never);
+      expect(resolveCountC).toBe(3);
+
       await backendC.dispose?.();
-      expect(reportedC).toEqual([]);
+      expect(reportedC).toEqual([closeFailure]);
       expect(readdirSync(join(repoDirC, 'roost'))).toEqual([]);
 
       const closeSpy = vi.spyOn(RoostStreamsSyncLegacy.prototype, 'close');

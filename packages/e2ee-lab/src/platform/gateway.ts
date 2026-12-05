@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Data, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
 import { historicalContentIdentity } from '@lody/e2ee-core/protocol';
@@ -60,7 +61,7 @@ export function authorizeLabStream(input: {
         if (!view.genesis.equals(request) || (bound !== null && !bound.equals(request)))
           return yield* deny('unauthorized');
         const state = view.inspectState();
-        const active = state.devices.get(hex(device));
+        const active = deviceByTransportKey(state, device);
         if (!active || !state.members.has(hex(active.membershipId))) {
           // A bound, genuinely historical device may learn its own revocation by
           // reading public signed control bytes. This grants no mailbox, content,
@@ -84,9 +85,8 @@ export function authorizeLabStream(input: {
           (sub === undefined || sub === 'snapshot' || sub === 'bootstrap')
         )
           return undefined;
-        // The settled exception is R authorizing its own new personal device.
-        // Core derives ownership from the actor's member instance and verifies
-        // the new device's bound PoP; this route screening is never admission.
+        // R may append only its own new personal device or a due checkpoint
+        // (proposal §8); this route screening is never admission.
         if (active.kind === 'recovery') {
           if (
             method !== 'POST' ||
@@ -99,11 +99,14 @@ export function authorizeLabStream(input: {
             decodeRecord(input.controlRecord),
             () => new LabGatewayError({ status: 403, code: 'unauthorized' })
           );
+          const operation = decoded.body.type === 'ordinary' ? decoded.body.operation : undefined;
           if (
             decoded.body.type !== 'ordinary' ||
-            !decoded.body.signer.equals(device) ||
-            decoded.body.operation.type !== 'admitDevice' ||
-            decoded.body.operation.kind !== 'personal'
+            !decoded.body.signer.equals(active.deviceId) ||
+            !(
+              operation?.type === 'checkpoint' ||
+              (operation?.type === 'admitDevice' && operation.kind === 'personal')
+            )
           )
             return yield* deny('unauthorized');
           return undefined;

@@ -1,8 +1,8 @@
 import { openSqliteStore } from '@lody/e2ee-core/internal';
 import { isAbsolute } from 'node:path';
 import { Data, Effect, Result, Schema } from 'effect';
-import { type LedgerCheckpoint, type LedgerView } from '@lody/e2ee-core';
-import { hasVerifiedCheckpoint } from '@lody/e2ee-core/protocol';
+import { type LedgerTip, type LedgerView } from '@lody/e2ee-core';
+import { hasVerifiedTip } from '@lody/e2ee-core/protocol';
 import { LedgerFeedError } from '@lody/e2ee-core';
 import { Bytes } from '@lody/e2ee-core';
 import { verifyLedgerSnapshot, type SnapshotTrust } from '@lody/e2ee-core/protocol';
@@ -157,7 +157,7 @@ export const makeLabSnapshotCache = Effect.fnUntraced(function* (input: {
 export const restoreLabLedgerFromCacheOrHistory = Effect.fnUntraced(function* <E, R>(input: {
   readonly cache: Effect.Success<ReturnType<typeof makeLabSnapshotCache>>;
   readonly trust: SnapshotTrust;
-  readonly expected: LedgerCheckpoint;
+  readonly expected: LedgerTip;
   readonly history: () => Effect.Effect<LedgerView, E, R>;
 }) {
   const trust = yield* Effect.fromResult(ownTrust(input.trust));
@@ -180,7 +180,7 @@ export const restoreLabLedgerFromCacheOrHistory = Effect.fnUntraced(function* <E
   } else if (cached.success) {
     const view = cached.success.view;
     // Query module provenance BEFORE inspecting even apparently legitimate fields.
-    const qualified = yield* Effect.fromResult(hasVerifiedCheckpoint(view, expected));
+    const qualified = yield* Effect.fromResult(hasVerifiedTip(view, expected));
     if (
       qualified &&
       view.genesis.equals(trust.genesis) &&
@@ -190,7 +190,7 @@ export const restoreLabLedgerFromCacheOrHistory = Effect.fnUntraced(function* <E
       return Object.freeze({ source: 'endorsed-cache' as const, view });
   }
   const view = yield* history();
-  const qualified = yield* Effect.fromResult(hasVerifiedCheckpoint(view, expected));
+  const qualified = yield* Effect.fromResult(hasVerifiedTip(view, expected));
   if (
     !qualified ||
     !view.genesis.equals(trust.genesis) ||

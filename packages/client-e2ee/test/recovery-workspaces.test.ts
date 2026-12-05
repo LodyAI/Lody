@@ -214,7 +214,7 @@ it('ingests appendRecord historyPage to skip redundant history refresh, falls ba
   const recoveryDevicesA = s1.records
     .find((row) => row.id === 'A')!
     .devices.filter((d) => d.kind === 'recovery')
-    .map((d) => d.id);
+    .map((d) => d.deviceId);
   expect(s1.mailboxStatuses.length).toBeGreaterThan(0);
   expect(s1.mailboxStatuses.every((row) => recoveryDevicesA.includes(row.recipient))).toBe(true);
 
@@ -237,3 +237,67 @@ it('deduplicates history and vault entry reads during single-workspace disaster 
   expect(io.entryReads).toBeLessThanOrEqual(2);
   expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
 }, 60_000);
+
+it('restores through R alone when its next record is the due checkpoint at position 129', async () => {
+  const f = await load();
+  await f.padLedger('A', 129);
+  const from = f.appendLog().length;
+  const rows = await f.execute()(
+    f.controller().restore({ file: new Uint8Array(f.fileBytes()) }, ['A'])
+  );
+  expect(rows).toEqual([{ workspaceId: 'A', name: 'A', outcome: 'Committed' }]);
+  expect(f.appendLog().slice(from)).toEqual([
+    { position: 129, type: 'checkpoint', credentialHash: false },
+    { position: 130, type: 'admitDevice', credentialHash: true },
+  ]);
+  expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
+}, 60_000);
+
+it('resumes the original an earlier attempt landed instead of resubmitting a fresh signature', async () => {
+  const { Effect, Result } = await import('effect');
+  const { importBrowserDevice } = await import('@lody/e2ee-core/adapters/browser-crypto');
+  const P = await import('@lody/e2ee-core/protocol');
+  const { landedOriginal } = await import('../src/recovery-workspaces');
+  const { ledgerSignerFor } = await import('./ledger-signer');
+  const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+  const [first, second, genesisRecord] = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const device = yield* importBrowserDevice({
+          signingPrivate: new Uint8Array(32).fill(31),
+          encryptionPrivate: new Uint8Array(32).fill(32),
+        });
+        const signer = yield* ledgerSignerFor(device);
+        const genesis = yield* P.signGenesisRecord({
+          signer,
+          initialKey: Result.getOrThrow(P.Bytes.epochKey(new Uint8Array(32).fill(33))),
+          membershipId: Result.getOrThrow(P.Bytes.membershipId(new Uint8Array(16).fill(34))),
+          userId: Result.getOrThrow(P.Bytes.userId(new Uint8Array(32).fill(35))),
+        });
+        const view = Result.getOrThrow(
+          P.verifyLedger({
+            anchor: genesis.genesis,
+            records: [genesis.record],
+            checkpoint: { head: P.hashRecordBytes(genesis.record), length: 1 },
+          })
+        );
+        const proposal = Result.getOrThrow(
+          P.prepareLedgerCommand(view, Result.getOrThrow(P.Bytes.deviceId(signer.deviceId)), {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1, 2],
+          })
+        );
+        return [
+          yield* P.signLedgerRecord(proposal, signer),
+          yield* P.signLedgerRecord(proposal, signer),
+          genesis.record,
+        ] as const;
+      })
+    )
+  );
+  expect(toHex(first)).not.toBe(toHex(second));
+  expect(P.hashRecordBytes(first).equals(P.hashRecordBytes(second))).toBe(true);
+  const pages = [{ recordsHex: [toHex(genesisRecord), toHex(first)] }];
+  expect(toHex(landedOriginal(pages, second)!)).toBe(toHex(first));
+  expect(landedOriginal([{ recordsHex: [toHex(genesisRecord)] }], second)).toBeUndefined();
+});

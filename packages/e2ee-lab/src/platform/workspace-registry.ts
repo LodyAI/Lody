@@ -68,7 +68,11 @@ export function makeLabWorkspaceRegistry(input: {
           checkpoint: { head: hashRecordBytes(record), length: 1 },
         })
       );
-      return { anchor, owner: decoded.body.signer, record };
+      return {
+        anchor,
+        owner: Result.getOrThrow(Bytes.signingPublicKey(decoded.body.keyBundle.transportPublicKey)),
+        record,
+      };
     };
     const read = (anchor: Bytes.GenesisHash) => {
       const key = hex(anchor.toBytes());
