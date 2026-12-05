@@ -1,5 +1,3 @@
-// Starts a long-lived sleeper through startDetachedProcessLegacy and exits. The
-// sleeper must not keep any handle this launcher inherited (see process.test.ts).
 const { startDetachedProcessLegacy } = await import(process.argv[2]);
 startDetachedProcessLegacy({
   command: process.execPath,

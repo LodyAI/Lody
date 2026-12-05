@@ -40,11 +40,11 @@ async function logHostStart(dataDir: string, entry: Record<string, unknown>) {
 export async function runNativeRepoHost(
   dataDir: string,
   addon: Parameters<typeof ensureEngineHost>[0]['addon'] & {
-    readonly closeInheritedDescriptors: () => number;
+    readonly closeInheritedDescriptors?: () => number;
     readonly hardenHostProcess: () => NativeHostHardening;
   }
 ): Promise<void> {
-  const closedDescriptors = addon.closeInheritedDescriptors();
+  const closedDescriptors = addon.closeInheritedDescriptors?.() ?? 0;
   /** Before any key reaches this process: no core file, and on Linux no ptrace or memory reads. */
   const hardening = addon.hardenHostProcess();
   await mkdir(dataDir, { recursive: true, mode: 0o700 });

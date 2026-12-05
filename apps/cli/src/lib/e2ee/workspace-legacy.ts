@@ -1346,14 +1346,17 @@ async function openWorkspaceOwned(
           catch: (cause) => new EngineKeyringSinkError({ operation, cause }),
         }).pipe(Effect.asVoid);
     const sink: EngineKeyringSink['Service'] = {
-      configure: (value) => call('configure', () => client.keyringConfigure(ws, value))(),
-      admit: (keys) => call('admit', () => client.keyringAdmit(ws, keys))(),
+      configure: (value) =>
+        call('configure', () => client.keyringConfigure(ws, value, { contentVersion: 1 }))(),
+      admit: (devices) => call('admit', () => client.keyringAdmitDevices(ws, devices))(),
       installEpoch: (epoch, value) =>
         call('installEpoch', () => client.keyringInstallEpoch(ws, epoch, value))(),
       setSealEpoch: (epoch) => call('setSealEpoch', () => client.keyringSetSealEpoch(ws, epoch))(),
       installSigner: () =>
         opened.custody
-          .withEngineSeed(genesis, key, (seed) => client.keyringSetSigner(ws, nativeWriter, seed))
+          .withEngineDeviceKey(genesis, key, ({ deviceId, signingKey }) =>
+            client.keyringSetDeviceSigner(ws, nativeWriter, deviceId, signingKey)
+          )
           .pipe(
             Effect.asVoid,
             Effect.mapError(
@@ -1522,10 +1525,14 @@ async function openWorkspaceOwned(
       /** Owner decision A: the last current identity of this installation wipes. */
       let wipeRevoked = false;
       if (recorded && deviceRevoked && native) {
+        const { deviceByTransportKey } = await import('@lody/e2ee-core/protocol');
         const stillCurrent = async (writers: readonly string[]) => {
           const state = (await run(opened.runtime.executionLedger())).inspectState();
           return writers.some((writer) => {
-            const device = state.devices.get(nativeWriterSigningKey(writer));
+            const key = nativeWriterSigningKey(writer);
+            const device =
+              state.devices.get(key as import('@lody/e2ee-core/protocol').DeviceIdHex) ??
+              deviceByTransportKey(state, key);
             return !!device && state.members.has(hex(device.membershipId.toBytes()));
           });
         };

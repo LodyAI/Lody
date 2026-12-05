@@ -29,16 +29,13 @@ import type { MachineId, WorkspaceId } from '../ids';
  * admission; nothing here decides authority.
  */
 
-/** A content token for this device, as the cloud issues it (`E2eeContentToken`). */
 export interface NativeContentToken {
   readonly token: string;
   readonly bucketId: string;
   readonly gatewayBaseUrl: string;
-  /** Seconds until the token expires. */
   readonly expiresIn: number;
 }
 
-/** The durable "pending wipe" marker kept beside the workspace's identity records. */
 export interface NativePendingWipe {
   read(): Promise<boolean>;
   write(): Promise<void>;
@@ -47,18 +44,12 @@ export interface NativePendingWipe {
 
 export interface NativeEncryptedWorkspaceOptions {
   readonly client: RepoClient;
-  /** Engine namespace: the workspace id. */
   readonly workspaceId: string;
-  /** Pinned genesis hash (hex), which names the content AAD domain. */
   readonly genesisHash: string;
-  /** This process's keyring writer (its seed is installed by `syncKeyring`); every local write names it. */
   readonly writer: string;
-  /** This device's content token. Called for the first configuration and every refresh. */
   readonly contentToken: (rejectedToken?: string) => Promise<NativeContentToken>;
-  /** Runs core's EngineKeyringSync for this device; idempotent. */
   readonly syncKeyring: () => Promise<{ readonly mayWrite: boolean }>;
   readonly pendingWipe: NativePendingWipe;
-  /** This installation's identities using the namespace; the attachment records its writer. */
   readonly identities: NativeLocalIdentities;
   /**
    * The engine holds a room it cannot open yet: an unknown key or a writer the
@@ -78,11 +69,6 @@ export interface NativeEncryptedWorkspaceOptions {
   readonly webSocket?: boolean;
 }
 
-/**
- * Rooms kept live while the workspace is attached, whether or not anything here
- * observes them: Meta, the Workspace Flock, the Schedule registry and the own
- * Machine Flock. Other rooms are pulled when first read.
- */
 export function nativeLiveRooms(workspaceId: string, machineId?: string): RoomKey[] {
   const flocks = nativeFlockDocIds(workspaceId);
   if (machineId)
@@ -90,27 +76,20 @@ export function nativeLiveRooms(workspaceId: string, machineId?: string): RoomKe
   return [META_ROOM, ...flocks.map((id) => ({ kind: 'flock' as const, id }))];
 }
 
-/** Open holds a ledger or key catch-up can clear (not `invalid_frame`). */
 const OPEN_PENDING_KINDS: ReadonlySet<string> = new Set([
   'unknown_key',
   'unauthorized',
   'missing_provider',
 ]);
 
-/** The remote every encrypted workspace's native namespace uses. */
 export const NATIVE_CONTENT_REMOTE_ID = 'e2ee-content';
 
-/** Today's encrypted snapshot policy: writers only, 30 s quiet, at least 1 MiB, forced at 4 MiB. */
 export const NATIVE_ENCRYPTED_SNAPSHOT_POLICY = {
   quietMs: 30_000,
   minUpdateBytes: 1024 * 1024,
   maxUpdateBytes: 4 * 1024 * 1024,
 } as const;
 
-/**
- * An unconfigured remote (no content token yet: offline, or a refused grant) is
- * retried on this backoff while attached, doubling up to five minutes.
- */
 const REMOTE_RETRY_FIRST_MS = 1_000;
 const REMOTE_RETRY_MAX_MS = 5 * 60_000;
 const timerRetry = (retry: () => void, delayMs: number) => {
@@ -457,7 +436,6 @@ export async function attachNativeEncryptedWorkspace(
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
       enabled: mayWrite,
     });
-    // Memory only in the engine, like the snapshot policy: every install sets it again.
     if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
     if (!closed) slot ??= await serveTokens(client, workspaceId, options.contentToken, mayWrite);
     if (!closed && !remoteConfigured) await configureContentRemote().catch(() => {});

@@ -8,6 +8,7 @@ import { Data, Effect, Layer, Result } from 'effect';
 import { Bytes, ContentError } from '../../protocol/index';
 import { deriveDeviceKeySet, type DeviceKeyBundle } from '../../internal/crypto/device-keys';
 import { openDeviceKeySigner, type DeviceKeySigner } from '../../internal/crypto/device-signer';
+import { wasmP384Key } from '../../internal/crypto/pq-signature-wasm';
 import {
   deriveXWingPublicKey,
   openXWingHpkeBase,
@@ -858,38 +859,6 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       opened.body.fill(0);
     }
   };
-  /** The one place a retained seed is opened; its callers are purpose-limited handoffs. */
-  const withRetainedSeed = <A>(
-    inputGenesis: Bytes.GenesisHash,
-    key: Bytes.SigningPublicKey,
-    open: (seed: Uint8Array) => Promise<A>,
-    kind: 'personal' | 'machine'
-  ) =>
-    native(() =>
-      track(async () => {
-        if (!validKind(kind)) throw fail('invalid-input');
-        const genesis = ownGenesis(inputGenesis);
-        const opened = unseal(await readOwned(pathFor(genesis, kind), 32768));
-        const seed = new Uint8Array(32);
-        try {
-          const at = devicePurpose.length + 32;
-          const retainedKey = opened.aad.slice(at, at + 32);
-          const enc = opened.aad.slice(at + 32, at + 64);
-          if (
-            !equal(opened.aad, deviceContext(genesis, retainedKey, enc, kind)) ||
-            opened.body.length !== 96 ||
-            !equal(opened.body.subarray(0, 16), ed25519Pkcs8Prefix)
-          )
-            throw fail('corrupt');
-          if (!equal(retainedKey, key.toBytes())) throw fail('invalid-input');
-          seed.set(opened.body.subarray(16, 48));
-          return await open(seed);
-        } finally {
-          seed.fill(0);
-          opened.body.fill(0);
-        }
-      })
-    );
 
   return Object.freeze({
     protection,
@@ -1008,13 +977,18 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         })
       ),
     /**
-     * Hands this retained device's seed to the local native engine keyring as this
-     * process's content writer and wipes it after `install` settles.
+     * Hands this retained device's derived P-384 device signing key (`content-v1`,
+     * never the signature seed or ML-DSA-65 key) and 32-byte `deviceId` to the local
+     * native engine keyring (`keyringSetDeviceSigner`) and wipes the PKCS#8 bytes
+     * after `install` settles. Purpose-limited like {@link withTransportSeed}.
      */
-    withEngineSeed: <A>(
+    withEngineDeviceKey: <A>(
       inputGenesis: Bytes.GenesisHash,
       key: Bytes.SigningPublicKey,
-      install: (seed: Uint8Array) => Promise<A>,
+      install: (device: {
+        readonly deviceId: Uint8Array;
+        readonly signingKey: Uint8Array;
+      }) => Promise<A>,
       kind: 'personal' | 'machine' = 'personal'
     ) =>
       native(() =>
@@ -1022,15 +996,21 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
           if (!validKind(kind)) throw fail('invalid-input');
           const genesis = ownGenesis(inputGenesis);
           const opened = unseal(await readOwned(pathFor(genesis, kind), 32768));
-          const seed = new Uint8Array(32);
+          let signingKey: Uint8Array | undefined;
           try {
-            const { keySet } = checkDevice(genesis, kind, opened);
+            const { deviceId, keySet } = checkDevice(genesis, kind, opened);
             if (!equal(keySet.bundle.transportPublicKey, key.toBytes()))
               throw fail('invalid-input');
-            seed.set(opened.body.subarray(16, 48));
-            return await install(seed);
+            const derived = wasmP384Key(opened.body.subarray(80), 'device');
+            if (derived === undefined) throw fail('wasm-unavailable');
+            if (derived === null) throw fail('corrupt');
+            signingKey = derived.pkcs8;
+            return await install({
+              deviceId: new Uint8Array(deviceId),
+              signingKey,
+            });
           } finally {
-            seed.fill(0);
+            signingKey?.fill(0);
             opened.body.fill(0);
           }
         })

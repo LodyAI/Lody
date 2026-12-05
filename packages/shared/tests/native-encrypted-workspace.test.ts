@@ -608,15 +608,9 @@ describe('native encrypted workspace', () => {
       };
       await readsLive('live-before-restart', true);
 
-      // The engine keeps the transport in memory only: a restarted host needs it again.
       const before = a.syncs();
       process.kill(await hostPid(a.dataDir), 'SIGKILL');
       await expect.poll(() => a.syncs() > before, { timeout: 30_000 }).toBe(true);
-      // Known SDK window in 0.2.0-next.1: after a host restart the client replays
-      // room interest before this install reapplies the transport, so the engine may
-      // briefly try its WebSocket default. next.1 guarantees only that live reads go
-      // over SSE once reinstalled. loro-repo #363 (0.2.0-next.2) replays the transport
-      // first; restore `exclusive` here after upgrading.
       await readsLive('live-after-restart', false);
     },
     90_000

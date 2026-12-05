@@ -93,9 +93,10 @@ export class EngineKeyringSync extends Context.Service<
         yield* sink.configure(genesis.toBytes());
         if (!mayWriteDocument) yield* sink.holdSealing();
 
-        const devices = [...HashMap.values(state.deviceHistory)].map((record) =>
-          record.signingPublicKey.toBytes()
-        );
+        const devices = [...HashMap.values(state.deviceHistory)].map((record) => ({
+          deviceId: record.deviceId.toBytes(),
+          publicKey: new Uint8Array(record.signingPublicKey),
+        }));
         yield* sink.admit(devices);
 
         const current = state.epoch.number;

@@ -73,7 +73,7 @@ export {
   type RepairTaskRow,
 } from './stores';
 export { DeviceIdentity, WorkspaceScope } from './workspace';
-export { EngineKeyringSink } from './engine-keyring';
+export { EngineKeyringSink, type EngineKeyringDevice } from './engine-keyring';
 export { RecoveryVaultLocalStore, RecoveryVaultStore } from './recovery';
 export {
   ClientCustodyError,

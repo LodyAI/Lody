@@ -180,10 +180,6 @@ describe('process tree termination (real processes)', () => {
       }).pipe(Effect.scoped, Effect.provide(processLayer({})))
   );
 
-  // A launcher whose own parent waits on a pipe (Playwright on Electron, a script)
-  // must not see that wait outlive it through a detached child. bash duplicates
-  // the pipe to descriptor 50, which Node leaves without close-on-exec, as
-  // Electron main leaves the descriptors it inherited.
   it.live.skipIf(process.platform === 'win32')(
     "starts a detached process that keeps none of its launcher's descriptors",
     () =>
@@ -206,7 +202,6 @@ describe('process tree termination (real processes)', () => {
           },
           FORCED
         );
-        // End-of-file arrives only once no process holds the pipe.
         const output = yield* Effect.promise(async () => {
           let text = '';
           for await (const chunk of managed.child.stdout!) text += String(chunk);

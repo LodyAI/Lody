@@ -51,7 +51,11 @@ import {
   type NativeMetaCommand
 } from '@lody/shared/native-workspace-meta-ipc'
 import { ProductWindowIpcService } from '../product-window-ipc-service'
-import { nativeWorkspaceMetaEnabled, readLocalPlatformSnapshot } from '../../platform'
+import {
+  isLocalPlatform,
+  nativeWorkspaceMetaEnabled,
+  readLocalPlatformSnapshot
+} from '../../platform'
 import { bundledNativeRepoHostLauncher } from '../../services/cli-service'
 import {
   admitNativeEncryptedReader,
@@ -75,6 +79,7 @@ const encryptedMode = (workspaceId?: string) =>
   !isLocalPlatform() &&
   (isNativeEncryptedWorkspaceEnabled() || (!!workspaceId && uploading.has(workspaceId)))
 const enabled = (workspaceId?: string) =>
+  nativeWorkspaceMetaEnabled ||
   (isNativeWorkspaceMetaEnabled() && (isLocalPlatform() || isNativeEncryptedWorkspaceEnabled())) ||
   (!isLocalPlatform() && !!workspaceId && uploading.has(workspaceId))
 

@@ -5,6 +5,7 @@ import {
   getInstallationProfile,
   isNativeWorkspaceMetaEnabled
 } from '@lody/shared/node/installation-profile'
+import { isNativeEncryptedWorkspaceEnabled } from '@lody/shared/node/native-repo'
 import type { ElectronLocalPlatformSnapshot } from '@lody/shared/electron-ipc'
 import { parseLocalPlatformSnapshot } from './local-platform-snapshot'
 import { resolveDesktopProfile } from './desktop-channel'
@@ -26,7 +27,8 @@ export function isLocalPlatform(): boolean {
   return mainPlatformKind === 'local'
 }
 
-export const nativeWorkspaceMetaEnabled = isLocalPlatform() && isNativeWorkspaceMetaEnabled()
+export const nativeWorkspaceMetaEnabled =
+  isNativeWorkspaceMetaEnabled() && (isLocalPlatform() || isNativeEncryptedWorkspaceEnabled())
 
 /**
  * Parses the one atomic local identity/workspace snapshot. A present malformed

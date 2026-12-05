@@ -215,22 +215,30 @@ describe('machine E2EE local runtime', () => {
               keyring: noKeyring,
             });
             const machine = yield* custody.createDevice(signed.genesis);
-            const keyring = new ContentKeyring();
-            keyring.configureNamespace('ws', signed.genesis.toBytes());
+            const keyring = new ContentKeyring() as ContentKeyring & {
+              configureNamespaceV1(namespace: string, genesis: Uint8Array): void;
+              configureWriterDeviceSigner(
+                namespace: string,
+                writer: string,
+                deviceId: Uint8Array,
+                signingKey: Uint8Array
+              ): Uint8Array;
+            };
+            keyring.configureNamespaceV1('ws', signed.genesis.toBytes());
             let handed: Uint8Array | undefined;
-            const installed = yield* custody.withEngineSeed(
+            const installed = yield* custody.withEngineDeviceKey(
               signed.genesis,
               machine.publicKey,
-              async (seed) => {
-                handed = seed;
-                return keyring.configureWriterSigner('ws', 'machine', seed);
+              async ({ deviceId, signingKey }) => {
+                handed = signingKey;
+                return keyring.configureWriterDeviceSigner('ws', 'machine', deviceId, signingKey);
               }
             );
-            expect(installed).toEqual(machine.publicKey.toBytes());
+            expect(installed).toEqual(machine.ledgerSigner.keyBundle.signingPublicKey);
             expect(handed && handed.every((byte) => byte === 0)).toBe(true);
             let opened = false;
             const refused = yield* Effect.exit(
-              custody.withEngineSeed(signed.genesis, prepared.publicKey, async () => {
+              custody.withEngineDeviceKey(signed.genesis, prepared.publicKey, async () => {
                 opened = true;
               })
             );
@@ -293,13 +301,17 @@ describe('machine E2EE local runtime', () => {
           genesisRecordHex: hex(fixture.genesisRecord),
         };
         await retainCliE2eeWorkspaceBinding(accountId, binding);
-        const signingPublicKey = await execute(
+        const { signingPublicKey, deviceId } = await execute(
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(root, 'custody'),
               keyring: noKeyring,
             });
-            return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
+            const openedDevice = yield* custody.openDevice(fixture.genesis);
+            return {
+              signingPublicKey: hex(openedDevice.publicKey.toBytes()),
+              deviceId: hex(openedDevice.ledgerSigner.deviceId),
+            };
           })
         );
         await fs.writeFile(
@@ -336,7 +348,7 @@ describe('machine E2EE local runtime', () => {
             ) => {
               if (method === 'fetch')
                 return {
-                  items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+                  items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
                   next: null,
                 };
               if (method === 'status')
@@ -371,7 +383,7 @@ describe('machine E2EE local runtime', () => {
         const body = Buffer.from(await (await fetch(`${url}?offset=-1`)).arrayBuffer());
         expect(body.includes(Buffer.from('LSCE'))).toBe(true);
         expect(body.includes('native-daemon-plaintext')).toBe(false);
-        expect(body.includes(Buffer.from(signingPublicKey, 'hex'))).toBe(true);
+        expect(body.includes(Buffer.from(deviceId, 'hex'))).toBe(true);
 
         const namespaceFile = join(
           dataDir,
@@ -439,7 +451,9 @@ describe('machine E2EE local runtime', () => {
         await host?.close().catch(() => undefined);
         for (const cleanup of cleanups.reverse()) await cleanup().catch(() => undefined);
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     },
     90_000
@@ -1157,7 +1171,9 @@ describe('machine E2EE local runtime', () => {
         doc.free();
         vi.unstubAllGlobals();
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     }
   );
@@ -1185,13 +1201,17 @@ describe('machine E2EE local runtime', () => {
           genesisHash: hex(fixture.genesis.toBytes()),
           genesisRecordHex: hex(fixture.genesisRecord),
         });
-        const signingPublicKey = await execute(
+        const { signingPublicKey, deviceId } = await execute(
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(root, 'custody'),
               keyring: noKeyring,
             });
-            return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
+            const openedDevice = yield* custody.openDevice(fixture.genesis);
+            return {
+              signingPublicKey: hex(openedDevice.publicKey.toBytes()),
+              deviceId: hex(openedDevice.ledgerSigner.deviceId),
+            };
           })
         );
         await fs.writeFile(
@@ -1386,7 +1406,9 @@ describe('machine E2EE local runtime', () => {
         await host?.close();
         vi.useRealTimers();
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     }
   );
@@ -1774,7 +1796,9 @@ describe('machine E2EE local runtime', () => {
         await host?.close();
         vi.useRealTimers();
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     }
   );
@@ -1995,7 +2019,9 @@ describe('machine E2EE local runtime', () => {
       } finally {
         await host?.close();
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     }
   );
@@ -2955,7 +2981,9 @@ describe('machine E2EE local runtime', () => {
         expect(await snapshot(root)).toEqual(beforeRetry);
       } finally {
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     }
   );

@@ -1962,19 +1962,25 @@ void test('after workspace creation (verified length 1, no prior cursor), ingest
   )
 })
 
-void test('the host installs verified keys and the personal seed into the native engine keyring, then wipes them', async (t) => {
+void test('the host installs verified keys and the derived P-384 device key into the native engine keyring, then wipes them', async (t) => {
   const { createPrivateKey, createPublicKey } = await import('node:crypto')
   const directory = await fixture(t)
   const calls = []
-  let seed, borrowed, epochKey
+  let deviceId, signingKey, borrowed, epochKey
   await execute(
     Effect.gen(function* () {
       const owner = yield* ownerWithHost(directory)
       const prepared = yield* bind(owner)
-      const status = yield* owner.host.open(workspaceId)
+      yield* owner.host.open(workspaceId)
       const report = yield* owner.host.syncEngineKeyring(workspaceId, {
         configure: (genesis) => Effect.sync(() => calls.push(['configure', hex(genesis)])),
-        admit: (keys) => Effect.sync(() => calls.push(['admit', keys.map(hex)])),
+        admit: (devices) =>
+          Effect.sync(() =>
+            calls.push([
+              'admit',
+              devices.map((d) => ({ deviceId: hex(d.deviceId), publicKey: hex(d.publicKey) }))
+            ])
+          ),
         installEpoch: (epoch, key) =>
           Effect.sync(() => {
             epochKey = key
@@ -1983,10 +1989,11 @@ void test('the host installs verified keys and the personal seed into the native
         setSealEpoch: (epoch) => Effect.sync(() => calls.push(['seal', epoch])),
         holdSealing: () => Effect.sync(() => calls.push(['hold'])),
         releaseSealing: () => Effect.sync(() => calls.push(['release'])),
-        installSeed: async (value) => {
-          borrowed = value
-          seed = new Uint8Array(value)
-          calls.push(['seed'])
+        installDeviceSigner: async (id, key) => {
+          deviceId = new Uint8Array(id)
+          borrowed = key
+          signingKey = new Uint8Array(key)
+          calls.push(['deviceSigner'])
         }
       })
       assert.deepEqual(report, {
@@ -1996,21 +2003,19 @@ void test('the host installs verified keys and the personal seed into the native
         mayWrite: true,
         admittedDevices: 1
       })
-      assert.deepEqual(calls.slice(0, 5), [
-        ['configure', prepared.genesisHashHex],
-        ['admit', [status.signingPublicKey]],
-        ['installEpoch', 0, 32],
-        ['seal', 0],
-        ['seed']
-      ])
-      assert.equal(calls[5][0], 'release')
-      const der = Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed])
       const publicKey = createPublicKey(
-        createPrivateKey({ key: der, format: 'der', type: 'pkcs8' })
+        createPrivateKey({ key: Buffer.from(signingKey), format: 'der', type: 'pkcs8' })
       )
         .export({ format: 'der', type: 'spki' })
-        .subarray(-32)
-      assert.equal(hex(publicKey), status.signingPublicKey)
+        .subarray(-97)
+      assert.deepEqual(calls.slice(0, 5), [
+        ['configure', prepared.genesisHashHex],
+        ['admit', [{ deviceId: hex(deviceId), publicKey: hex(publicKey) }]],
+        ['installEpoch', 0, 32],
+        ['seal', 0],
+        ['deviceSigner']
+      ])
+      assert.equal(calls[5][0], 'release')
       assert.ok(epochKey.every((byte) => byte === 0))
       assert.ok(borrowed.every((byte) => byte === 0))
     })

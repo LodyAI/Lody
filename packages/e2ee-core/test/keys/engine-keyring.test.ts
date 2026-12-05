@@ -6,7 +6,6 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { ContentKeyring } from '@loro-dev/loro-repo-engine';
 import { Clock, Effect, Layer, Result } from 'effect';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -27,9 +26,18 @@ import {
 import { sqliteLedgerPinStore } from '@lody/e2ee-core/adapters/node-sqlite';
 import * as Ledger from '@lody/e2ee-core/protocol';
 import { Bytes } from '@lody/e2ee-core/protocol';
-import type * as Signing from '@lody/e2ee-core/protocol';
-import { encodeCbor, type CborValue } from '../../src/internal/foundation/cbor';
+import { type CborValue } from '../../src/internal/foundation/cbor';
 import { disposeEpochKey } from '../../src/internal/foundation/epoch-key';
+import { wasmP384Key } from '../../src/internal/crypto/pq-signature-wasm';
+import {
+  admitDeviceOperation,
+  genesisBody,
+  initialDeclaration,
+  ordinaryBody,
+  signRecord,
+  testDevice,
+  type TestDevice,
+} from '../ledger-devices';
 
 const read = <A, E>(result: Result.Result<A, E>): A => Result.getOrThrow(result);
 const NS = 'ws';
@@ -39,48 +47,29 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function identity(seed: number) {
-  const seedBytes = new Uint8Array(32).fill(seed);
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seedBytes]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  const raw = new Uint8Array(
-    createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-  );
-  const signBytes = (message: Uint8Array) => new Uint8Array(sign(null, message, privateKey));
-  const signer: Signing.DeviceSigner = {
-    publicKey: read(Bytes.signingPublicKey(raw)),
-    sign: (message) => Effect.succeed(read(Bytes.signature(signBytes(message)))),
-  };
-  return { seed: seedBytes, raw, signBytes, signer };
+function p384Pkcs8(device: TestDevice): Uint8Array {
+  const derived = wasmP384Key(new Uint8Array(32).fill(device.seed), 'device');
+  if (!derived) throw new Error('wasmP384Key unavailable');
+  return derived.pkcs8;
 }
 
 /** Owner genesis at epoch 0; optional phone, a published epoch 1, and revocation. */
 function workspace() {
-  const owner = identity(1),
-    phone = identity(2);
-  const tag = (name: string, payload: Uint8Array) =>
-    new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), payload]));
-  const record = (body: readonly CborValue[]) =>
-    read(encodeCbor([body, owner.signBytes(tag('sig/v1', read(encodeCbor(body))))]));
-  const rows = [
-    record([
-      1,
-      owner.raw,
-      new Uint8Array(32).fill(10),
-      new Uint8Array(16).fill(10),
-      new Uint8Array(32).fill(100),
-      read(
-        Ledger.commitEpochKey(
-          read(Bytes.genesisHash(new Uint8Array(32))),
-          0,
-          read(Bytes.epochKey(KEYS[0]!))
-        )
-      ).toBytes(),
-    ]),
-  ];
+  const owner = testDevice(1),
+    phone = testDevice(2);
+  const member = new Uint8Array(16).fill(10);
+  const commitment = read(
+    Ledger.commitEpochKey(
+      read(Bytes.genesisHash(new Uint8Array(32))),
+      0,
+      read(Bytes.epochKey(KEYS[0]!))
+    )
+  ).toBytes();
+  const genesisRecord = signRecord(
+    owner,
+    genesisBody(owner, new Uint8Array(32).fill(10), member, commitment)
+  );
+  const rows = [genesisRecord, initialDeclaration(genesisRecord, owner)];
   const anchor = read(Bytes.genesisHash(Ledger.hashRecordBytes(rows[0]!).toBytes()));
   const view = () =>
     read(
@@ -90,17 +79,18 @@ function workspace() {
         checkpoint: { head: Ledger.hashRecordBytes(rows.at(-1)!), length: rows.length },
       })
     );
-  const append = (op: readonly CborValue[]) =>
-    rows.push(record([Ledger.hashRecordBytes(rows.at(-1)!).toBytes(), owner.raw, op]));
-  const addPhone = () => {
-    const enc = new Uint8Array(32).fill(102);
-    const proof = phone.signBytes(
-      tag(
-        'possess/v2',
-        read(encodeCbor([anchor.toBytes(), new Uint8Array(16).fill(10), phone.raw, enc, 0]))
-      )
+  const append = (op: CborValue) =>
+    rows.push(
+      signRecord(owner, ordinaryBody(Ledger.hashRecordBytes(rows.at(-1)!).toBytes(), owner, op))
     );
-    append([4, 0, phone.raw, enc, proof]);
+  const addPhone = () => {
+    append(
+      admitDeviceOperation(phone, {
+        genesis: anchor.toBytes(),
+        membershipId: member,
+        kind: 'personal',
+      })
+    );
   };
   const rotate = () => {
     const previousKey = read(Bytes.epochKey(KEYS[0]!));
@@ -124,7 +114,7 @@ function workspace() {
     view,
     addPhone,
     rotate,
-    revokePhone: () => append([5, phone.raw]),
+    revokePhone: () => append([5, phone.deviceId.toBytes()]),
   };
 }
 
@@ -144,28 +134,51 @@ function testClock() {
   return { clock, advance: (ms: number) => void (time.ms += ms) };
 }
 
+type ContentKeyringV1 = ContentKeyring & {
+  configureNamespaceV1(namespace: string, genesis: Uint8Array): void;
+  admitDevicePubkey(namespace: string, deviceId: Uint8Array, publicKey: Uint8Array): void;
+  configureWriterDeviceSigner(
+    namespace: string,
+    writer: string,
+    deviceId: Uint8Array,
+    signingKey: Uint8Array
+  ): Uint8Array;
+};
+
 function syncInto(
   f: Workspace,
   keyring: ContentKeyring,
-  device: ReturnType<typeof identity>,
+  device: TestDevice,
   held: readonly number[],
   options: { dir?: string; clock?: Clock.Clock } = {}
 ) {
+  const keyringV1 = keyring as ContentKeyringV1;
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), 'engine-keyring-'));
   if (!options.dir) dirs.push(dir);
   const call = (operation: string, run: () => void) =>
     Effect.try({ try: run, catch: (cause) => new EngineKeyringSinkError({ operation, cause }) });
   const sink = Layer.succeed(EngineKeyringSink, {
-    configure: (genesis) => call('configure', () => void keyring.configureNamespace(NS, genesis)),
-    admit: (keys) =>
+    configure: (genesis) =>
+      call('configure', () => void keyringV1.configureNamespaceV1(NS, genesis)),
+    admit: (devices) =>
       call('admit', () => {
-        for (const key of keys) keyring.admitWriterPubkey(NS, key);
+        for (const entry of devices)
+          keyringV1.admitDevicePubkey(NS, entry.deviceId, entry.publicKey);
       }),
     installEpoch: (epoch, key) =>
       call('installEpoch', () => keyring.installEpochKey(NS, epoch, key)),
     setSealEpoch: (epoch) => call('setSealEpoch', () => keyring.setSealEpoch(NS, epoch)),
     installSigner: () =>
-      call('installSigner', () => void keyring.configureWriterSigner(NS, 'self', device.seed)),
+      call(
+        'installSigner',
+        () =>
+          void keyringV1.configureWriterDeviceSigner(
+            NS,
+            'self',
+            device.deviceId.toBytes(),
+            p384Pkcs8(device)
+          )
+      ),
     holdSealing: () => call('holdSealing', () => keyring.holdSealing(NS, 'self')),
     releaseSealing: () => call('releaseSealing', () => keyring.releaseSealing(NS, 'self')),
   });
@@ -185,6 +198,7 @@ function syncInto(
     Layer.succeed(LedgerViewSource, { current: () => Effect.succeed(f.view()) }),
     Layer.succeed(DeviceIdentity, {
       signer: device.signer,
+      ledgerSigner: device.ledgerSigner,
       encryptionKeyPair: undefined as unknown as CryptoKeyPair,
     }),
     sink,

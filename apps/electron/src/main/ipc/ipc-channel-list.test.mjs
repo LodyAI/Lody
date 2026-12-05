@@ -179,6 +179,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     'electron-ipc-decorator': decoratorExports,
     '../product-window-ipc-service': service,
     '../../platform': {
+      isLocalPlatform: () => true,
       nativeWorkspaceMetaEnabled: true,
       readLocalPlatformSnapshot: async () => ({
         userId: 'local:me',

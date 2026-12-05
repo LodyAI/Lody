@@ -321,9 +321,9 @@ export type DesktopWorkspaceRecoveryPorts = Pick<
   'vault' | 'local' | 'submitOriginal' | 'fetchCurrentEnvelope'
 >
 
-/** Engine keyring requests of one namespace; `installSeed` receives the custody seed briefly. */
+/** Engine keyring requests of one namespace; `installDeviceSigner` receives the derived P-384 key briefly. */
 export type DesktopEngineKeyringSink = Omit<EngineKeyringSink['Service'], 'installSigner'> & {
-  installSeed(seed: Uint8Array): Promise<unknown>
+  installDeviceSigner(deviceId: Uint8Array, signingKey: Uint8Array): Promise<unknown>
 }
 
 export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open')(
@@ -2072,7 +2072,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           keyDeliveryTarget: (device: string) =>
             Effect.map(verified.current(), (view) => {
               const state = view.inspectState()
-              const admitted = state.devices.get(device as DeviceIdHex)
+              const admitted =
+                state.devices.get(device as DeviceIdHex) ?? deviceByTransportKey(state, device)
               return Boolean(admitted && state.members.has(hex(admitted.membershipId.toBytes())))
             }),
           accountAdmissionOriginal: (row: { possessionEvidence: Uint8Array }) =>
@@ -2139,8 +2140,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           keyRound,
           /**
            * Installs this device's verified state into the native engine keyring
-           * (core EngineKeyringSync). The personal seed reaches `installSeed` only
-           * through custody's purpose-limited `withEngineSeed` and is wiped after it.
+           * (core EngineKeyringSync). The derived P-384 device key reaches
+           * `installDeviceSigner` only through custody's purpose-limited
+           * `withEngineDeviceKey` and is wiped after it.
            */
           syncEngineKeyring: (sink: DesktopEngineKeyringSink) =>
             Effect.scoped(
@@ -2152,6 +2154,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                         Layer.succeed(WorkspaceScope, { genesis }),
                         Layer.succeed(DeviceIdentity, {
                           signer: device,
+                          ledgerSigner: device.ledgerSigner,
                           encryptionKeyPair: device.encryption
                         }),
                         Layer.succeed(VerifiedLedger, verified),
@@ -2160,7 +2163,12 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                           ...sink,
                           installSigner: () =>
                             options.custody
-                              .withEngineSeed(genesis, device.publicKey, sink.installSeed)
+                              .withEngineDeviceKey(
+                                genesis,
+                                device.publicKey,
+                                ({ deviceId, signingKey }) =>
+                                  sink.installDeviceSigner(deviceId, signingKey)
+                              )
                               .pipe(
                                 Effect.asVoid,
                                 Effect.mapError(

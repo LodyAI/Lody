@@ -95,8 +95,9 @@ function attach(
       catch: (cause) => new EngineKeyringSinkError({ operation, cause })
     }).pipe(Effect.asVoid)
   const sink: DesktopEngineKeyringSink = {
-    configure: (genesis) => call('configure', () => client.keyringConfigure(workspaceId, genesis)),
-    admit: (keys) => call('admit', () => client.keyringAdmit(workspaceId, keys)),
+    configure: (genesis) =>
+      call('configure', () => client.keyringConfigure(workspaceId, genesis, { contentVersion: 1 })),
+    admit: (devices) => call('admit', () => client.keyringAdmitDevices(workspaceId, devices)),
     installEpoch: (epoch, key) =>
       call('installEpoch', () => client.keyringInstallEpoch(workspaceId, epoch, key)),
     setSealEpoch: (epoch) =>
@@ -104,7 +105,8 @@ function attach(
     holdSealing: () => call('holdSealing', () => client.keyringHoldSealing(workspaceId, writer)),
     releaseSealing: () =>
       call('releaseSealing', () => client.keyringReleaseSealing(workspaceId, writer)),
-    installSeed: (seed) => client.keyringSetSigner(workspaceId, writer, seed)
+    installDeviceSigner: (deviceId, signingKey) =>
+      client.keyringSetDeviceSigner(workspaceId, writer, deviceId, signingKey)
   }
   /** Main-owned operations need a live reader of this account, not a particular window. */
   const leased = <A>(

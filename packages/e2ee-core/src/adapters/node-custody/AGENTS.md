@@ -19,8 +19,8 @@
 - An explicit Scope owns the KEK and native promises. Stop admission, await actual
   in-flight operations, then release stores and wipe owned buffers. No timers/PID lock takeover.
 - No arbitrary signing or secret export in IPC. Expose only purpose-limited product operations.
-  The two seed handoffs are `withTransportSeed`, for the native iroh opener
-  ([transport rules](../../../../iroh-native/AGENTS.md)), and `withEngineSeed`, for the
+  The two key handoffs are `withTransportSeed`, for the native iroh opener
+  ([transport rules](../../../../iroh-native/AGENTS.md)), and `withEngineDeviceKey`, for the
   local native engine keyring's content writer. Each passes the retained device seed
   only to that one consumer in the same host and wipes it after the consumer settles.
   Missing/corrupt originals are not permission to replace a device or key.
