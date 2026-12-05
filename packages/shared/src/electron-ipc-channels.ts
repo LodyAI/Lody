@@ -45,8 +45,9 @@ export type IpcPushMap = {
   'app.activatePreparedWindow': PreparedWindowTarget;
   /** The parked Today window's next day to show, or null to park (leave its workspace). */
   'app.todayWindowTarget': { member?: string; date?: string; bindingId: number } | null;
-  /** Re-read hint only: the renderer learns the exact reason from its own refresh. */
-  'e2ee.accessLost': { workspaceId: string };
+  /** Re-read hint only: the renderer learns the exact reason from its own refresh.
+   * `reader-dropped`: the window's reader closed with its account owner; open it again. */
+  'e2ee.accessLost': { workspaceId: string; reason?: 'reader-dropped' };
   /** OS sleep/lock transitions; lock events exist on macOS and Windows only. */
   'app.powerState': ElectronPowerState;
   /** Only the requesting document receives these adopted, non-secret outcomes. */
