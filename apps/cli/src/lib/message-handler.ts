@@ -5613,7 +5613,9 @@ export class MessageHandler {
       this.iosSimulatorService.closeSession(sessionId),
       this.androidEmulatorService.closeSession(sessionId),
     ]);
-    await this.finalizeACPState(sessionId);
+    if (this.store.has(sessionId) || this.sessionManager.hasSession(sessionId)) {
+      await this.finalizeACPState(sessionId);
+    }
     await this.previewService.closeSessionPreviewForCleanup(sessionId, 'Session archived');
     await this.terminateActiveChildSessions(sessionId, 'Parent session archived');
 
@@ -5637,7 +5639,9 @@ export class MessageHandler {
       async () => (await this.workspaceDocument.getOrCreateSessionDoc(sessionId)).getMetaState(),
       async () => ({ type: 'session.archived' })
     );
-    this.store.get(sessionId).logger = null;
+    if (this.store.has(sessionId)) {
+      this.store.get(sessionId).logger = null;
+    }
     this.logger.debug(`[${sessionId}] Archived session runtime released`);
   }
 
