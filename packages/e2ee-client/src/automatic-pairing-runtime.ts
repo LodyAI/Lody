@@ -524,12 +524,16 @@ export function makeAutomaticPairingRuntime(options: {
     advanceApprover(value, value.state._tag, { _tag: 'Terminal', outcome });
   };
 
+  const isRequesterUpgradeHalted = (state: RequesterState) =>
+    state._tag === 'Terminal' && state.outcome === 'upgrade-required';
+
   const expiresRequester = Effect.fnUntraced(function* (value: RequesterEntry) {
     yield* check();
     // An access loss stays the reported outcome; expiry never relabels it.
     if (
       !isRequesterAdmitted(value.state) &&
       !isRequesterLost(value.state) &&
+      !isRequesterUpgradeHalted(value.state) &&
       (yield* now) >= value.context.expiresAt
     ) {
       settleRequesterTerminal(value, 'expired');
@@ -683,14 +687,51 @@ export function makeAutomaticPairingRuntime(options: {
     const hint = workspace(value.context.workspaceId);
     if (!hint || hint.genesisHash !== value.context.genesisHash || !runtime.requestAccountPairing)
       return yield* Effect.fail(refuse('pairing-unavailable'));
+    const stateTargetsWorkspace = (state: E2eeAccountPairingRequestState | null | undefined) =>
+      Boolean(
+        state?.workspaces.some(
+          (w) => w.workspaceId === hint.workspaceId || w.workspaceId === hint.genesisHash
+        )
+      );
+    const stateJoinedWorkspace = (state: E2eeAccountPairingRequestState | null | undefined) =>
+      Boolean(
+        state?.workspaces.some(
+          (w) =>
+            (w.workspaceId === hint.workspaceId || w.workspaceId === hint.genesisHash) &&
+            w.state === 'joined'
+        )
+      );
+    const completeJoinedWorkspace = (state: E2eeAccountPairingRequestState) =>
+      Effect.gen(function* () {
+        const lookupId = requesterLookupIdOf(value.state) ?? state.lookupId;
+        toAdmittedSyncing(value);
+        yield* updateKeys(value);
+        if (lookupId) {
+          if (hasPendingApprovedSiblings(state, hint.workspaceId))
+            ensureSiblingSettlement(lookupId, value.context.expiresAt, hint.workspaceId);
+          else yield* releaseSettledPartialApproval(lookupId, state);
+        }
+        return snapshotRequester(value);
+      });
     if (value.state._tag === 'Preparing') {
+      let targetOnly = false;
       if (!value.state.attempted) {
         const retained = yield* promise(
           () => runtime.accountPairingRequest?.() ?? Promise.resolve(null)
         );
+        if (retained && stateJoinedWorkspace(retained))
+          return yield* completeJoinedWorkspace(retained);
         if (retained?.status === 'upgrade-required') {
-          settleRequesterTerminal(value, 'upgrade-required');
-          return snapshotRequester(value);
+          if (stateTargetsWorkspace(retained)) {
+            settleRequesterTerminal(value, 'upgrade-required');
+            return snapshotRequester(value);
+          }
+          if (retained.lookupId && runtime.cancelAccountPairing) {
+            yield* Effect.result(
+              promise(() => runtime.cancelAccountPairing!({ expectedLookupId: retained.lookupId! }))
+            );
+          }
+          targetOnly = true;
         }
         if (retained?.status === 'waiting') return yield* Effect.fail(refuse('pairing-elsewhere'));
         advanceRequester(value, 'Preparing', { _tag: 'Preparing', attempted: true });
@@ -699,10 +740,12 @@ export function makeAutomaticPairingRuntime(options: {
         runtime.requestAccountPairing!({
           expiresAt: value.context.expiresAt,
           preserveExisting: true,
+          ...(targetOnly ? { workspaceId: hint.workspaceId } : {}),
         })
       );
       yield* check();
-      if (submitted.status === 'upgrade-required') {
+      if (stateJoinedWorkspace(submitted)) return yield* completeJoinedWorkspace(submitted);
+      if (submitted.status === 'upgrade-required' && stateTargetsWorkspace(submitted)) {
         settleRequesterTerminal(value, 'upgrade-required');
         return snapshotRequester(value);
       }
@@ -729,28 +772,19 @@ export function makeAutomaticPairingRuntime(options: {
       yield* announce(value);
       return snapshotRequester(value);
     }
-    if (!(yield* announce(value))) return snapshotRequester(value);
-    if (yield* expiresRequester(value)) return snapshotRequester(value);
     const state = yield* promise(() => runtime.accountPairingRequest!());
     yield* check();
-    if (
-      state?.status === 'declined' ||
-      state?.status === 'expired' ||
-      state?.status === 'upgrade-required'
-    ) {
+    if (state && stateJoinedWorkspace(state)) return yield* completeJoinedWorkspace(state);
+    if (state?.status === 'upgrade-required' && stateTargetsWorkspace(state)) {
+      settleRequesterTerminal(value, 'upgrade-required');
+      return snapshotRequester(value);
+    }
+    if (state?.status === 'declined' || state?.status === 'expired') {
       settleRequesterTerminal(value, state.status);
       return snapshotRequester(value);
     }
-    if (state?.workspaces.some((w) => w.workspaceId === hint.workspaceId && w.state === 'joined')) {
-      const lookupId = requesterLookupIdOf(value.state);
-      toAdmittedSyncing(value);
-      yield* updateKeys(value);
-      if (lookupId) {
-        if (hasPendingApprovedSiblings(state, hint.workspaceId))
-          ensureSiblingSettlement(lookupId, value.context.expiresAt, hint.workspaceId);
-        else yield* releaseSettledPartialApproval(lookupId, state);
-      }
-    }
+    if (!(yield* announce(value))) return snapshotRequester(value);
+    if (yield* expiresRequester(value)) return snapshotRequester(value);
     return snapshotRequester(value);
   });
 
@@ -825,7 +859,8 @@ export function makeAutomaticPairingRuntime(options: {
           (yield* expiresRequester(retained)) &&
           isRequesterAttempted(retained.state) &&
           !isRequesterAdmitted(retained.state) &&
-          !isRequesterLost(retained.state)
+          !isRequesterLost(retained.state) &&
+          !isRequesterUpgradeHalted(retained.state)
         ) {
           const expectedLookupId = requesterLookupIdOf(retained.state);
           if (expectedLookupId)

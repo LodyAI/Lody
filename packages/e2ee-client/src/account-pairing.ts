@@ -729,19 +729,36 @@ export function makeAccountPairing(input: {
             withKeys(secret, (keys) => Effect.succeed(hex(keys.lookupId) === current.lookup_id))
           )
         : false;
-    const haltedMatchesTarget = (row: RequestRow) => {
-      if (!targetWorkspaceId) return true;
-      const decoded = decodePairingRequest(row.request);
-      if (Result.isFailure(decoded)) return false;
-      return decoded.success.rows.some(
-        (item) => listedByGenesis.get(hex(item.genesis))?.workspaceId === targetWorkspaceId
-      );
-    };
+    const haltedMatchesTarget = (row: RequestRow) =>
+      Effect.gen(function* () {
+        if (!targetWorkspaceId) return true;
+        const decoded = decodePairingRequest(row.request);
+        if (Result.isFailure(decoded)) return false;
+        const rowGeneses = new Set(decoded.success.rows.map((item) => hex(item.genesis)));
+        if (options.workspace?.genesisHash) return rowGeneses.has(options.workspace.genesisHash);
+        for (const genesisHex of rowGeneses) {
+          if (listedByGenesis.get(genesisHex)?.workspaceId === targetWorkspaceId) return true;
+        }
+        const joined = yield* sql(joinedSet(row.lookup_id));
+        for (const entry of joined) {
+          if (entry.startsWith('genesis:') && entry.length > 73 && entry[72] === ':') {
+            if (rowGeneses.has(entry.slice(8, 72)) && entry.slice(73) === targetWorkspaceId)
+              return true;
+          }
+        }
+        const resolved = yield* requesterWorkspaces(hints, {
+          workspaceId: targetWorkspaceId,
+        }).pipe(Effect.catch(() => Effect.succeed(null)));
+        if (resolved === null) return true;
+        return resolved.some(
+          (w) => w.workspaceId === targetWorkspaceId && rowGeneses.has(hex(w.genesis))
+        );
+      });
     if (
       current &&
       currentHalted &&
       (options.pairingString === undefined || sameCode) &&
-      haltedMatchesTarget(current)
+      (yield* haltedMatchesTarget(current))
     ) {
       return yield* stateOf(current, []);
     }
@@ -919,10 +936,16 @@ export function makeAccountPairing(input: {
             const workspace = workspaces.find(
               (item) => hex(item.genesis) === hex(approved.genesis)
             );
+            if (!workspace || seenWorkspaces.has(workspace.workspaceId)) continue;
+            const genesisEntry = `genesis:${hex(approved.genesis)}:${workspace.workspaceId}`;
+            if (alreadyJoined.has(workspace.workspaceId)) {
+              seenWorkspaces.add(workspace.workspaceId);
+              if (!alreadyJoined.has(genesisEntry)) {
+                yield* sql(store.addJoined(row.lookup_id, genesisEntry));
+              }
+              continue;
+            }
             if (
-              !workspace ||
-              seenWorkspaces.has(workspace.workspaceId) ||
-              alreadyJoined.has(workspace.workspaceId) ||
               permanentlyFailed.get(row.lookup_id)?.has(workspace.workspaceId) ||
               !request.rows.some((item) => hex(item.genesis) === hex(approved.genesis))
             )
@@ -974,13 +997,13 @@ export function makeAccountPairing(input: {
             }
             blocked.get(row.lookup_id)?.delete(workspace.workspaceId);
             permanentlyFailed.get(row.lookup_id)?.delete(workspace.workspaceId);
-            yield* sql(store.addJoined(row.lookup_id, workspace.workspaceId));
             yield* sql(
               store.addJoined(
                 row.lookup_id,
                 `genesis:${hex(workspace.genesis)}:${workspace.workspaceId}`
               )
             );
+            yield* sql(store.addJoined(row.lookup_id, workspace.workspaceId));
           }
           if (sawUpgradeRequired) {
             yield* recordHalt(row.lookup_id);
