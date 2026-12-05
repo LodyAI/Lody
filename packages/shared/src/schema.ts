@@ -1032,6 +1032,8 @@ export type SessionAcpRuntimeConfigSnapshot = {
   configOptionValues?: Record<string, AcpConfigOptionValue>;
   /** Actual commands for this ACP session; an empty list clears the menu. */
   availableCommands?: AcpCommandSummary[];
+  /** Image prompt support negotiated by this session's ACP connection. */
+  imagePrompts?: boolean;
 };
 
 export type SessionAcpRuntimeConfigPatch = Omit<

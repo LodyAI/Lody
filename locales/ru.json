@@ -2956,6 +2956,7 @@
   "sessions.history": "История",
   "sessions.historyLoadFailed": "Не удалось загрузить диалог {{provider}}",
   "sessions.imageCountLimit": "Допускается не более {{count}} изображений",
+  "sessions.imageInputUnsupported": "Этот Agent или модель не поддерживает ввод изображений.",
   "sessions.imageLoadFailed": "Не удалось загрузить изображение",
   "sessions.imageLoadUnavailable": "Невозможно загрузить изображение",
   "sessions.imagePreview": "Предпросмотр изображения",

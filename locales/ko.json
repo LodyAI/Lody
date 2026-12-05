@@ -2956,6 +2956,7 @@
   "sessions.history": "기록",
   "sessions.historyLoadFailed": "{{provider}} 대화를 불러오지 못했습니다",
   "sessions.imageCountLimit": "이미지는 최대 {{count}}개까지 허용됩니다",
+  "sessions.imageInputUnsupported": "이 Agent 또는 모델은 이미지 입력을 지원하지 않습니다.",
   "sessions.imageLoadFailed": "이미지를 불러오지 못했습니다",
   "sessions.imageLoadUnavailable": "이미지를 불러올 수 없습니다",
   "sessions.imagePreview": "이미지 미리보기",

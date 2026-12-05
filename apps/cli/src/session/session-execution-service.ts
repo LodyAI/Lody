@@ -883,6 +883,8 @@ export type SessionExecutionServiceDeps = {
     sessionFork: boolean;
     acknowledgedSteer: boolean;
     sessionTitle?: boolean;
+    /** Explicit `promptCapabilities.image: false` from `initialize`. */
+    imagePrompts?: boolean;
     rateLimits?: LodyRateLimitsCapability;
     goalActions?: SessionGoalAction[];
     modelReasoningEfforts?: Record<string, string[]>;
@@ -9640,6 +9642,7 @@ export class SessionExecutionService {
         capabilities.goalActions,
         {
           sessionTitle: capabilities.sessionTitle,
+          imagePrompts: capabilities.imagePrompts,
           rateLimits: capabilities.rateLimits,
           modelCapabilities: capabilities.modelCapabilities,
         }
@@ -10162,6 +10165,7 @@ export class SessionExecutionService {
         sessionFork,
         acknowledgedSteer,
         sessionTitle,
+        imagePrompts,
         rateLimits,
         goalActions,
         modelReasoningEfforts,
@@ -10248,6 +10252,7 @@ export class SessionExecutionService {
         {
           signal: options.signal,
           sessionTitle,
+          imagePrompts,
           rateLimits,
           modelCapabilities,
           authMethods: advertisedAuthMethods,

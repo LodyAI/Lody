@@ -252,6 +252,7 @@ export interface ChatLandingViewProps {
   imageItems?: ChatComposerImageItem[];
   /** Whether the unified attachment picker should be disabled */
   attachmentAddDisabled?: boolean;
+  imageUnsupportedReason?: string;
   /** Callback when the unified attachment picker is clicked */
   onAttachmentAddClick?: () => void;
   /** Callback when a pending image is removed */
@@ -398,6 +399,7 @@ export function ChatLandingView({
   persistedMentions,
   imageItems = [],
   attachmentAddDisabled = false,
+  imageUnsupportedReason,
   onAttachmentAddClick,
   onImageRemove,
   onImageRetry,
@@ -684,6 +686,7 @@ export function ChatLandingView({
         persistedMentions={persistedMentions}
         imageItems={submissionPending ? [] : imageItems}
         attachmentAddDisabled={submissionPending || attachmentAddDisabled}
+        imageUnsupportedReason={imageUnsupportedReason}
         onAttachmentAddClick={onAttachmentAddClick}
         onImageRemove={submissionPending ? undefined : onImageRemove}
         onImageRetry={submissionPending ? undefined : onImageRetry}
