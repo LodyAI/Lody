@@ -69,6 +69,12 @@ they reach every channel; a publishing run rejects any `harness_ref` other than 
 The gate's iOS job runs only the stub-backed Simulator smoke; the authenticated
 self-host iOS smoke is not a release gate
 ([decision](../.agents/notes/implemented/testing/2026-12-02-ios-auth-smoke-out-of-release-gate.md)).
+For `cloud-nightly`, the gate skips the software-GPU Android Emulator startup smoke
+(retaining `mobile-ios-smoke` for the shared web bundle and `build-android` for APK
+compilation) and runs the self-host harness in `SELFHOST_MODE=cloud` (lockfile,
+fast Convex E2EE contract check, and Cloud Electron journeys) instead of the full
+20-shard chaos/scale E2EE matrix; `cloud-staging` and `cloud-production` retain
+the full `SELFHOST_MODE=all` matrix and Android Emulator smoke.
 `release-runner-retry.yml` reruns a failed run's jobs, at most to attempt 3, only
 when every failed job either never reached a hosted runner and ran no step, or is a
 publisher whose only failed step was waiting for that run's gate.
