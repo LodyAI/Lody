@@ -4,6 +4,7 @@ import { Data, Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
 import { type LedgerTip } from '@lody/e2ee-core';
 import {
+  buildSnapshotArchive,
   selfServiceChargeBytes,
   selfServiceRetryAt,
   verifyAppendEvidence,
@@ -11,6 +12,7 @@ import {
 import {
   decodeRecord,
   deviceIdHex,
+  verifyCheckpointJoin,
   deviceTransportKey,
   extendLedger,
   hashRecordBytes,
@@ -20,7 +22,12 @@ import {
   makeStreamsLedgerLog,
   type LedgerSubmissionStream,
 } from '@lody/e2ee-core/adapters/loro-streams';
-import { authorizeLabStream } from './gateway';
+import { authorizeLabCheckpointSnapshot, authorizeLabStream } from './gateway';
+import {
+  LabCheckpointSnapshotError,
+  LabSnapshotReply,
+  makeLabCheckpointSnapshots,
+} from './checkpoint-snapshots';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { makeLabOperations } from './operation-scope';
 
@@ -32,7 +39,8 @@ export class LabControlGatewayError extends Data.TaggedError('LabControlGatewayE
     | 'transport'
     | 'closed'
     | 'self-service-rate-limited'
-    | 'quota-storage';
+    | 'quota-storage'
+    | 'snapshot-storage';
   readonly retryAt?: number;
 }> {}
 /** Host consumer only. Authentication and independently selected durable checkpoints
@@ -47,6 +55,8 @@ export function makeLabControlGateway(input: {
   /** Persist the host's newly observed signed suffix before replying. A failed
    * confirmation leaves the caller's original P09 operation recoverable. */
   readonly afterAppend?: () => Effect.Effect<void, unknown>;
+  /** Owned SQLite file of each due checkpoint's snapshot archive, stored before its CAS. */
+  readonly snapshotPath: string;
   readonly now: () => number;
   readonly budget: Parameters<typeof makeStreamsLedgerLog>[0]['budget'];
 }) {
@@ -148,6 +158,10 @@ export function makeLabControlGateway(input: {
       if (saved?.member !== membership || saved.issued_at !== time)
         throw new LabControlGatewayError({ code: 'quota-storage' });
     };
+    const snapshots = yield* makeLabCheckpointSnapshots({
+      path: input.snapshotPath,
+      mode: 'create-or-open',
+    }).pipe(Effect.mapError(() => new LabControlGatewayError({ code: 'snapshot-storage' })));
     const operations = yield* makeLabOperations();
     const guard = () =>
       operations.signal.aborted
@@ -243,6 +257,18 @@ export function makeLabControlGateway(input: {
             yield* Effect.fromResult(verifyAppendEvidence(history.view, record, evidence)).pipe(
               Effect.mapError(() => new LabControlGatewayError({ code: 'invalid-record' }))
             );
+            if (operation.type === 'checkpoint') {
+              const archive = yield* Effect.fromResult(buildSnapshotArchive(history.view)).pipe(
+                Effect.mapError(() => new LabControlGatewayError({ code: 'snapshot-storage' }))
+              );
+              if (!Buffer.from(archive.stateDigest).equals(operation.stateDigest.toBytes()))
+                return yield* new LabControlGatewayError({ code: 'invalid-record' });
+              yield* snapshots
+                .store(anchor, archive)
+                .pipe(
+                  Effect.mapError(() => new LabControlGatewayError({ code: 'snapshot-storage' }))
+                );
+            }
             yield* reserve(history.view, record, evidence);
             const attempted = yield* Effect.result(
               remote.appendCas(anchor, history.checkpoint, record, evidence)
@@ -254,6 +280,105 @@ export function makeLabControlGateway(input: {
             if (!result?.ok || result.result.kind !== 'ok')
               return yield* new LabControlGatewayError({ code: 'transport' });
             return { nextOffset: result.result.value.nextOffset };
+          })
+        ),
+      /** One snapshot route read (packages/cloud-api `e2eeSnapshotManifestPath`), authorized
+       * against the freshly verified full history. A stored archive whose digest the committed
+       * checkpoint does not carry is absent; a revoked device reads only checkpoints strictly
+       * before its invalidating record. */
+      readSnapshot: (request: {
+        readonly authenticatedCredential: Parameters<
+          typeof authorizeLabStream
+        >[0]['authenticatedCredential'];
+        readonly requestGenesis: Bytes.GenesisHash;
+        readonly stateDigest: Uint8Array;
+        /** `null` for the manifest. */
+        readonly chunk: number | null;
+      }) =>
+        operations.run(
+          Effect.gen(function* () {
+            const refuse = (status: LabCheckpointSnapshotError['status'], code: string) =>
+              new LabCheckpointSnapshotError({ status, code });
+            const digest = new Uint8Array(request.stateDigest),
+              index = request.chunk;
+            if (digest.length !== 32 || (index !== null && !Number.isSafeInteger(index)))
+              return yield* refuse(400, 'e2ee_invalid_request');
+            const remote = yield* makeStreamsLedgerLog({
+              genesis: anchor,
+              checkpoint,
+              budget,
+              stream: {
+                read: (readRequest) =>
+                  read({
+                    ...readRequest,
+                    signal: AbortSignal.any([readRequest.signal, operations.signal]),
+                  }),
+                appendCas: () => Promise.reject(new LabControlGatewayError({ code: 'closed' })),
+              },
+            });
+            const history = yield* remote
+              .read(anchor)
+              .pipe(Effect.mapError(() => refuse(503, 'e2ee_unavailable')));
+            const access = yield* Effect.fromResult(
+              authorizeLabCheckpointSnapshot({
+                view: history.view,
+                authenticatedCredential: request.authenticatedCredential,
+                requestGenesis: request.requestGenesis,
+              })
+            );
+            const saved = yield* snapshots.get(anchor, digest);
+            const committed = saved && history.records[saved.position];
+            const decoded = committed ? decodeRecord(committed) : undefined;
+            const operation =
+              decoded && Result.isSuccess(decoded) && decoded.success.body.type === 'ordinary'
+                ? decoded.success.body.operation
+                : undefined;
+            if (
+              !saved ||
+              !committed ||
+              operation?.type !== 'checkpoint' ||
+              !Buffer.from(digest).equals(operation.stateDigest.toBytes())
+            )
+              return yield* refuse(404, 'e2ee_snapshot_not_found');
+            if (access.historical !== null) {
+              const parts: Uint8Array[] = [];
+              for (let part = 0; part < saved.chunks; part++) {
+                const bytes = yield* snapshots.chunk(anchor, digest, part);
+                if (!bytes) return yield* refuse(500, 'corrupt');
+                parts.push(bytes);
+              }
+              const snapshot = new Uint8Array(Buffer.concat(parts));
+              const atCheckpoint = yield* Effect.fromResult(
+                verifyCheckpointJoin({
+                  genesis: anchor,
+                  position: saved.position,
+                  checkpointRecord: committed,
+                  checkpointHash: hashRecordBytes(committed),
+                  snapshot,
+                  budget: snapshot.length,
+                })
+              ).pipe(Effect.mapError(() => refuse(500, 'corrupt')));
+              const status = atCheckpoint.classifyDevice?.(deviceIdHex(access.historical));
+              if (status !== 'active' && status !== 'unknown')
+                return yield* refuse(403, 'e2ee_device_revoked');
+            }
+            if (operations.signal.aborted) return yield* refuse(503, 'e2ee_unavailable');
+            if (index === null)
+              return new LabSnapshotReply({
+                status: 200,
+                contentType: 'application/octet-stream',
+                body: saved.manifest,
+              });
+            const body =
+              index >= 0 && index < saved.chunks
+                ? yield* snapshots.chunk(anchor, digest, index)
+                : undefined;
+            if (!body) return yield* refuse(404, 'e2ee_snapshot_not_found');
+            return new LabSnapshotReply({
+              status: 200,
+              contentType: 'application/octet-stream',
+              body,
+            });
           })
         ),
     });

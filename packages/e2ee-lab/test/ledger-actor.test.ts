@@ -242,6 +242,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
           });
           const gateway = yield* makeLabControlGateway({
             quotaPath: join(f.dir, 'ledger-quota.sqlite'),
+            snapshotPath: join(f.dir, 'checkpoint-snapshots.sqlite'),
             genesis: f.anchor,
             now: () => 0,
             checkpoint: () => Effect.sync(() => checkpoint(originals)),
