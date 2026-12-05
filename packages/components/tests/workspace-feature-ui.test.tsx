@@ -12,7 +12,15 @@ import {
   MachineProvidersSection,
 } from '../src/components/settings/machine-detail-pane';
 import { LoroRepo } from 'loro-repo';
-import { type WorkspaceId } from '@lody/shared';
+import {
+  CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  type MachineMeta,
+  type SessionMeta,
+  type WorkspaceId,
+} from '@lody/shared';
+import { userAtom } from '../src/atoms';
+import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { initI18n } from '../src/i18n';
@@ -29,7 +37,6 @@ import { runtimeAtom } from '../src/atoms/runtime';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
 import type { SessionAttachmentDraft } from '../src/lib/session-attachment-draft';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
-import type { SessionMeta } from '@lody/shared';
 import { useWorkspaceFeature } from '../src/hooks/use-workspace-feature';
 import { useCodeCollabRequestedRole } from '../src/hooks/use-code-collab-requested-role';
 import { TestCloudPlatformProvider } from './test-platform';
@@ -336,4 +343,95 @@ it('shares a scheduled draft through observer replacement and preserves it after
   await renderObservers(false, false);
   await renderObservers(true, false);
   expect(container.querySelector('output')!.textContent).toBe(`${at}:false`);
+});
+
+it('enables scheduled messages on a hosted Cloud Machine owned by a workspace service account while blocking unowned private machines', async () => {
+  const store = createStore();
+  const workspaceId = 'ws-1' as WorkspaceId;
+  store.set(currentWorkspaceIdAtom, workspaceId);
+  store.set(userAtom, { id: 'owner' } as never);
+  store.set(runtimeAtom, {
+    workspaceId,
+    accountId: 'owner',
+    contentMode: 'plaintext',
+  } as unknown as WorkspaceRuntime);
+  store.set(setWorkspaceCloudMachinesAtom, {
+    workspaceId,
+    machines: [
+      {
+        id: 'cm-1',
+        workspaceId,
+        lodyMachineId: 'cloud-1',
+        displayName: 'Cloud Box',
+        shape: 'm-4',
+        appliedShape: 'm-4',
+        lifecycleState: 'ready',
+        powerState: 'asleep',
+        region: 'iad',
+        lastWokenAt: null,
+        lastError: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+  });
+
+  const session = { id: 'sess-cloud-msg', userId: 'owner' } as SessionMeta;
+  const hostedCloudMachine = {
+    id: 'cloud-1',
+    name: 'Cloud Box',
+    ownerUserId: `svc_ws_${workspaceId}`,
+    protocolCapabilities: {
+      ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      managedCloudSchedules: 1,
+    },
+  } as unknown as MachineMeta;
+  const { managedCloudSchedules: _omitted, ...legacyProtocolCapabilities } =
+    CURRENT_MACHINE_PROTOCOL_CAPABILITIES;
+  const legacyHostedCloudMachine = {
+    id: 'cloud-1',
+    name: 'Cloud Box',
+    ownerUserId: `svc_ws_${workspaceId}`,
+    protocolCapabilities: legacyProtocolCapabilities,
+  } as unknown as MachineMeta;
+  const unownedPrivateMachine = {
+    id: 'private-other',
+    name: 'Other Mac',
+    ownerUserId: 'other-user',
+    protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  } as unknown as MachineMeta;
+
+  function Probe({ machine }: { machine: MachineMeta }) {
+    const state = useScheduledMessageDraft(session, machine);
+    return <output>{state.disabledReason ?? 'enabled'}</output>;
+  }
+
+  await act(async () =>
+    root.render(
+      <Provider store={store}>
+        <Probe machine={hostedCloudMachine} />
+      </Provider>
+    )
+  );
+  expect(container.querySelector('output')!.textContent).toBe('enabled');
+
+  await act(async () =>
+    root.render(
+      <Provider store={store}>
+        <Probe machine={legacyHostedCloudMachine} />
+      </Provider>
+    )
+  );
+  expect(container.querySelector('output')!.textContent).toBe(
+    'Update this Cloud Machine to use schedules.'
+  );
+
+  await act(async () =>
+    root.render(
+      <Provider store={store}>
+        <Probe machine={unownedPrivateMachine} />
+      </Provider>
+    )
+  );
+  expect(container.querySelector('output')!.textContent).not.toBe('enabled');
 });

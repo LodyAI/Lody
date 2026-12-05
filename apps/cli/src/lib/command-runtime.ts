@@ -837,8 +837,11 @@ export async function withWorkspaceManager<T>(
                 genesisHash: workspace.genesisHash ?? '',
                 cloud: createCloudE2eePort({ token: commandAuth.token, authBaseUrl, logger }),
                 onUnavailable: () => logger.debug('e2ee_background_unavailable'),
-                onRemoved: async () => {
-                  await (await removalOwner)?.cleanUp();
+                onRemoved: async (_reason, recorded) => {
+                  const owner = await removalOwner;
+                  if (!owner) return;
+                  if (recorded) await owner.drainForEncryptedRemoval(() => owner.cleanUp());
+                  else await owner.cleanUp();
                 },
               })
               .catch((error: unknown) => {

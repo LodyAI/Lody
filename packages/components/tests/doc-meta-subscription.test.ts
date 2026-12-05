@@ -2,7 +2,14 @@ import { createStore } from 'jotai';
 
 import { describe, expect, it, vi } from 'vitest';
 import { LoroRepo } from 'loro-repo';
-import { getMachineRoomId, getSessionRoomId, type MachineId, type SessionId } from '@lody/shared';
+import {
+  getAgentConfigRoomId,
+  getMachineRoomId,
+  getSessionRoomId,
+  type AgentConfigId,
+  type MachineId,
+  type SessionId,
+} from '@lody/shared';
 
 vi.mock('@/lib/auth-bootstrap', () => ({
   readStoredAuthToken: () => null,
@@ -12,6 +19,8 @@ import {
   DOC_META_SCAN_RETRY_DELAYS_MS,
   archivedSessionListAtom,
   docMetaCacheReadyAtom,
+  docMetaCacheAtom,
+  setDocMetaByRoomIdAtom,
   sessionMetaCacheSettledAtomFamily,
   sessionMetaIdentityAtomFamily,
   pendingSendSessionMetasAtom,
@@ -525,6 +534,40 @@ describe('docMetaSubscriptionAtom', () => {
     } finally {
       await left.destroy();
       await right.destroy();
+    }
+  });
+
+  it.each([
+    getSessionRoomId('created' as SessionId),
+    getMachineRoomId('local' as MachineId),
+    getAgentConfigRoomId('assistant' as AgentConfigId),
+  ])('keeps the workspace ready when publishing a watched local write to %s', async (roomId) => {
+    const repo = await LoroRepo.create({});
+    const store = createStore();
+    const unmountCache = store.sub(docMetaCacheAtom, () => {});
+    const unmountWatch = store.sub(docMetaSubscriptionAtom, () => {});
+    store.set(runtimeAtom, createRuntime(repo));
+    try {
+      await waitForDocMetaCache(store, repo);
+      const readinessChanges: boolean[] = [];
+      const stop = store.sub(docMetaCacheReadyAtom, () =>
+        readinessChanges.push(store.get(docMetaCacheReadyAtom))
+      );
+      try {
+        const meta = { title: 'Initial' };
+        await repo.upsertDocMeta(roomId, meta);
+        // Session creation publishes locally before navigating, without waiting for watch batching.
+        store.set(setDocMetaByRoomIdAtom, roomId, meta);
+        await repo.upsertDocMeta(roomId, { title: 'Updated' });
+        expect(store.get(docMetaCacheAtom)[roomId]).toMatchObject({ title: 'Updated' });
+        expect(readinessChanges).not.toContain(false);
+      } finally {
+        stop();
+      }
+    } finally {
+      unmountWatch();
+      unmountCache();
+      await repo.destroy();
     }
   });
 

@@ -159,7 +159,7 @@ export function SessionHistoryAccessBoundary({
   const readerSessionId = validTab ? selectedId : rootId;
   return (
     <SessionHistoryReader
-      key={`${runtime?.workspaceId}:${runtime?.accountId}:${rootId}:${readerSessionId}`}
+      key={`${runtime?.workspaceId}:${runtime?.accountId}:${rootId}`}
       rootSessionId={rootId}
       sessionId={readerSessionId}
       onMobileBack={onMobileBack}

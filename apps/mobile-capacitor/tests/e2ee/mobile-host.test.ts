@@ -1,4 +1,6 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import type { RemoteMachineOffer } from '@lody/shared/e2ee-remote-pairing';
+import { ledgerSignerFor } from './ledger-signer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Effect, Exit, Result, Scope, ManagedRuntime } from 'effect';
 import { TestClock } from 'effect/testing';
@@ -18,6 +20,8 @@ import {
   verifyLedger,
   hashRecordBytes,
   prepareLedgerCommand,
+  evidenceKeyBundle,
+  possessionDigestOf,
   signLedgerRecord,
   signLedgerSnapshot,
   prepareEpochEnvelope,
@@ -151,11 +155,12 @@ async function fixture() {
       encryptionPrivate: new Uint8Array(32).fill(9),
     })
   );
+  const desktopLedger = await run(ledgerSignerFor(desktop));
+  const desktopId = Result.getOrThrow(Bytes.deviceId(desktopLedger.deviceId));
   const epoch = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(42)));
   const signed = await run(
     signGenesisRecord({
-      signer: desktop,
-      encryptionPublicKey: desktop.enc,
+      signer: desktopLedger,
       initialKey: epoch,
       membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
       // The ledger user of the account that signs in on a new phone (account pairing).
@@ -201,12 +206,38 @@ async function fixture() {
         checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
       })
     );
+  records.push(
+    await run(
+      signLedgerRecord(
+        Result.getOrThrow(
+          prepareLedgerCommand(current(), desktopId, {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1, 2],
+          })
+        ),
+        desktopLedger
+      )
+    )
+  );
   const position = () => `p1:workspace-A:${records.length}:synthetic:0`;
+  records.push(
+    await run(
+      signLedgerRecord(
+        Result.getOrThrow(
+          prepareLedgerCommand(current(), desktopId, {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1, 2],
+          })
+        ),
+        desktopLedger
+      )
+    )
+  );
   // Ledger user IDs are canonical base32 account IDs.
   const memberAccount = 'a1b2';
   const memberKey = () =>
     submitted
-      ? hex(decodeMemberKeyPackage(submitted).request.signingPublicKey.toBytes())
+      ? hex(decodeMemberKeyPackage(submitted).request.keyBundle.transportPublicKey)
       : undefined;
   const submissions: string[] = [];
   const rejected = new Set<string>();
@@ -214,7 +245,7 @@ async function fixture() {
   /** What the relay records for a package; `committed` follows the ledger. */
   const memberRequest = (keyPackageHex = submitted!): E2eeMemberRequest => {
     const { request: joining } = decodeMemberKeyPackage(keyPackageHex);
-    const signingPublicKey = hex(joining.signingPublicKey.toBytes());
+    const signingPublicKey = hex(joining.keyBundle.transportPublicKey);
     const requestId = hex(joining.requestId.toBytes());
     return {
       id: 'relay-join',
@@ -224,11 +255,12 @@ async function fixture() {
       signingPublicKey,
       requestId,
       source: 'link',
-      state: current().inspectState().devices.has(signingPublicKey)
-        ? 'committed'
-        : rejected.has(requestId)
-          ? 'rejected'
-          : 'pending',
+      state:
+        deviceByTransportKey(current().inspectState(), signingPublicKey) !== undefined
+          ? 'committed'
+          : rejected.has(requestId)
+            ? 'rejected'
+            : 'pending',
       expiresAt: joining.expiresAt ?? 0,
       // The relay's copy of the invitation this request answered (#4287).
       offer: memberInvitation,
@@ -353,22 +385,24 @@ async function fixture() {
     }
     const recipient = request?.signingPublicKey ?? pairedDevice ?? memberKey();
     if (!recipient) throw new Error('missing request');
+    const recipientId = () => deviceByTransportKey(current().inspectState(), recipient)?.deviceId;
     if (name === 'e2eeMailbox:fetch') {
-      if (!current().inspectState().devices.has(recipient)) throw new Error('not approved');
+      const target = recipientId();
+      if (!target) throw new Error('not approved');
       const frame = await run(
         prepareEpochEnvelope({
           context: {
             genesis: signed.genesis,
             epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-            sender: desktop.publicKey,
-            recipient: Result.getOrThrow(Bytes.signingPublicKey(raw(recipient))),
+            sender: desktopId,
+            recipient: target,
           },
           key: epoch,
-          signer: desktop,
+          signer: desktopLedger,
           ledger: () => Effect.succeed(current()),
         })
       );
-      return { items: [{ sender: offer.endorser, frameHex: hex(frame) }], next: null };
+      return { items: [{ sender: hex(desktopId.toBytes()), frameHex: hex(frame) }], next: null };
     }
     if (name === 'e2eeMailbox:report') {
       await run(
@@ -376,7 +410,7 @@ async function fixture() {
           authenticateInstallationReport({
             view: current(),
             genesis: signed.genesis,
-            authenticatedRecipient: Result.getOrThrow(Bytes.signingPublicKey(raw(recipient))),
+            authenticatedRecipient: recipientId()!,
             report: raw(String(input.reportHex)),
           })
         )
@@ -440,17 +474,14 @@ async function fixture() {
     if (!request) throw new Error('missing request');
     const r = request;
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitDevice',
         kind: 'personal',
-        signingPublicKey: Result.getOrThrow(Bytes.signingPublicKey(raw(r.signingPublicKey))),
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(raw(r.encryptionPublicKey))
-        ),
-        possessionSignature: Result.getOrThrow(Bytes.signature(raw(r.possessionSignature))),
+        keyBundle: Result.getOrThrow(evidenceKeyBundle(raw(r.possessionEvidence))),
+        possessionDigest: possessionDigestOf(raw(r.possessionEvidence)),
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
     const receipt = await run(
       signLedgerSnapshot({ signer: desktop, ledger: () => Effect.succeed(current()) })
     );
@@ -473,17 +504,18 @@ async function fixture() {
     Result.getOrThrow(verifyPairingRequestTag(keys, pairing, raw(submitted.requestTagHex)));
     const row = pairing.rows.find((item) => hex(item.genesis) === offer.genesisHash)!;
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitDevice',
         kind: 'personal',
-        signingPublicKey: Result.getOrThrow(Bytes.signingPublicKey(row.signingPublicKey)),
-        encryptionPublicKey: Result.getOrThrow(Bytes.encryptionPublicKey(row.encryptionPublicKey)),
-        possessionSignature: Result.getOrThrow(Bytes.signature(row.possessionProof)),
+        keyBundle: Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)),
+        possessionDigest: possessionDigestOf(row.possessionEvidence),
       })
     );
-    const record = await run(signLedgerRecord(proposal, desktop));
+    const record = await run(signLedgerRecord(proposal, desktopLedger));
     records.push(record);
-    pairedDevice = hex(row.signingPublicKey);
+    pairedDevice = hex(
+      Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)).transportPublicKey
+    );
     let invitationBytes = Uint8Array.of(0);
     if (delivery === 'snapshot') {
       const receipt = await run(
@@ -495,7 +527,7 @@ async function fixture() {
     }
     const approval = {
       requestDigest: Result.getOrThrow(pairingRequestDigest(pairing)),
-      approverSigningPublicKey: desktop.publicKey.toBytes(),
+      approverDeviceId: desktopLedger.deviceId,
       rows: [
         {
           genesis: row.genesis,
@@ -523,12 +555,12 @@ async function fixture() {
   const revokePhone = async () => {
     if (!request) throw new Error('missing request');
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'RevokeDevice',
-        target: Result.getOrThrow(Bytes.signingPublicKey(raw(request.signingPublicKey))),
+        target: Result.getOrThrow(Bytes.deviceId(raw(request.deviceId))),
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
     credentialRefusal = 'e2ee_device_revoked';
   };
   /** Admits a synthetic machine device; returns its ledger key (the iroh EndpointId). */
@@ -543,29 +575,27 @@ async function fixture() {
       prepareDeviceAdmission({
         genesis: signed.genesis,
         membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
-        encryptionPublicKey: machine.enc,
         kind: 'machine',
         machineId,
-        signer: machine,
+        signer: await run(ledgerSignerFor(machine)),
       })
     );
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitDevice',
         kind: 'machine',
         machineId,
         replaces: null,
-        signingPublicKey: machine.publicKey,
-        encryptionPublicKey: machine.enc,
-        possessionSignature: proof.possessionSignature,
+        keyBundle: proof.command.keyBundle,
+        possessionDigest: proof.command.possessionDigest,
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
     return hex(machine.publicKey.toBytes());
   };
   /** A link invitation from the genesis owner for this account to join the team. */
   const memberInvitation: E2eeMemberOffer = {
-    version: 1,
+    version: 2,
     workspaceId: offer.workspaceId,
     genesisHash: offer.genesisHash,
     genesisRecordHex: offer.genesisRecordHex,
@@ -573,18 +603,20 @@ async function fixture() {
     token: 'cd'.repeat(32),
     mode: 'link',
     expiresAt: 9000000000000,
+    checkpointPosition: 0,
+    checkpointHash: offer.genesisHash,
   };
   /** The genesis owner signs the real AdmitMember for exactly the submitted package. */
   const admitMember = async () => {
     const { request: joining } = decodeMemberKeyPackage(submitted!);
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitMember',
         membershipId: Result.getOrThrow(Bytes.membershipId(joining.requestId.toBytes())),
         request: joining,
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
   };
   return {
     client,
@@ -666,7 +698,7 @@ it('assembles the real public host with native custody through approval, keys, c
   await expect(first.runtime.preparePersonalJoin!(f.offer)).resolves.toMatchObject({
     status: 'pending',
   });
-  expect(f.plugin.wraps).toBe(3);
+  expect(f.plugin.wraps).toBe(4);
   await expect(first.runtime.open(id)).rejects.toBeDefined();
   await f.approve();
   await expect(
@@ -733,7 +765,7 @@ it('assembles the real public host with native custody through approval, keys, c
     })
   );
   expect(declaration?.kind).toBe(E2EE_INTENT_KIND.scheduleDeclaration);
-  expect(declaration?.signature).toHaveLength(64);
+  expect(declaration?.signature).toHaveLength(96);
   // Machine sharing is the shared host every Web/mobile runtime carries (#4303, #4306).
   expect(first.runtime.readMachineSharing).toBeTypeOf('function');
   // Without a native iroh port the facade offers no route, so sends stay on Streams.
@@ -743,7 +775,7 @@ it('assembles the real public host with native custody through approval, keys, c
   f.offline();
   const reopened = f.boot();
   await expect(reopened.runtime.open(id)).resolves.toMatchObject({ hasCurrentKey: true });
-  expect(f.plugin.wraps).toBe(4);
+  expect(f.plugin.wraps).toBe(5);
   const offlinePlain = await reopened.runtime.openContent(id, {
     room,
     context,
@@ -940,7 +972,7 @@ it('reopens immediately after a pending native reader is confirmed closed withou
   await expect(
     reopened.runtime.open(id, undefined, 'account-A', 'new-reader')
   ).resolves.toMatchObject({ workspaceId: id });
-  expect(f.plugin.wraps).toBe(3);
+  expect(f.plugin.wraps).toBe(4);
 });
 
 it('keeps an incomplete native-close owner until actual drain and then allows the exact scope to reopen', async () => {
@@ -1032,7 +1064,7 @@ it('forgets a fenced reader after incomplete close and can reopen after a later 
       epochEntered.resolve();
       await epochRelease.promise;
     }
-    if (holdSigning && input.purpose === 'signing-private-key') {
+    if (holdSigning && input.purpose === 'transport-private-key') {
       holdSigning = false;
       signingEntered.resolve();
       await signingRelease.promise;
@@ -1092,7 +1124,7 @@ it('forgets a fenced reader after incomplete close and can reopen after a later 
     await expect(app.runtime.open(id, undefined, 'account-A', 'reader-D')).resolves.toMatchObject({
       workspaceId: id,
     });
-    expect(f.plugin.wraps).toBe(4);
+    expect(f.plugin.wraps).toBe(5);
   } finally {
     epochRelease.resolve();
     signingRelease.resolve();
@@ -1194,7 +1226,7 @@ it('reacquires only after confirmed close when a queued reader becomes the next 
     native = f.plugin.unwrap.bind(f.plugin);
   let signing = 0;
   f.plugin.unwrap = async (input) => {
-    if (input.purpose === 'signing-private-key') {
+    if (input.purpose === 'transport-private-key') {
       signing++;
       if (signing === 1) {
         aEntered.resolve();

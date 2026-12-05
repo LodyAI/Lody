@@ -1,7 +1,7 @@
 import { Cause, Context, Effect, Exit, Layer, Schema, Scope, Semaphore, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import type { DeviceSigner } from '../foundation/signing';
-import { contentPermissions, type LedgerView } from '../ledger';
+import { contentPermissions, deviceByTransportKey, type LedgerView } from '../ledger';
 import { keyId } from '../foundation/identifiers';
 import { comparisonNote } from '../ledger/snapshot';
 import { VerifiedLedger } from '../ledger/verified-ledger';
@@ -24,7 +24,9 @@ import { disposeEpochKey } from '../foundation/epoch-key';
 import { E2eeWorkflows } from '../../workflows';
 import { EpochStagingStore } from '../../services/keys';
 import { LedgerViewSourceError } from '../../services/errors';
-import { LedgerSync, LedgerViewSource } from '../../services/ledger';
+import { LedgerSync, LedgerViewSource, type SubmissionResult } from '../../services/ledger';
+import { bytesEqual } from '../foundation/cbor';
+import { isWriterPrefixRecord } from '../submission/checkpoint';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
 export { WorkspaceControl, WorkspaceControlError } from './control';
 export {
@@ -131,6 +133,52 @@ export interface WorkspaceRestorePlan {
   /** Opens the personal device's own storage and identity only after verified admission. */
   readonly acquirePersonal: () => Effect.Effect<WorkspaceResources, unknown, Scope.Scope>;
 }
+/**
+ * How a workspace submits the recovery workflow's originals through its own
+ * control port. A journaled original is always finished first: a pending
+ * checkpoint (possibly signed in an earlier attempt, with different bytes) is
+ * resumed and acknowledged, so the workflow adopts it instead of re-signing;
+ * any other different pending original refuses with `mismatch()`.
+ */
+export const recoverySubmitOriginal =
+  <E>(
+    control: {
+      readonly resume: () => Effect.Effect<SubmissionResult | null, unknown>;
+      readonly executeOriginal: (
+        record: Uint8Array,
+        evidence: Uint8Array | null
+      ) => Effect.Effect<SubmissionResult, unknown>;
+      readonly acknowledge: (result: SubmissionResult) => Effect.Effect<void, unknown>;
+    },
+    register: WorkspaceRecoveryConfiguration['registerRecoveryCredential'],
+    mismatch: () => E
+  ) =>
+  (
+    record: Uint8Array,
+    registration: RecoveryCredentialRegistration | null,
+    evidence: Uint8Array | null
+  ) =>
+    Effect.gen(function* () {
+      if (registration)
+        yield* register({
+          record: new Uint8Array(record),
+          recoveryCredentialHash: new Uint8Array(registration.recoveryCredentialHash),
+        });
+      const resumed = yield* control.resume();
+      if (resumed && !bytesEqual(resumed.record, record)) {
+        if (!isWriterPrefixRecord(resumed.record)) return yield* Effect.fail(mismatch());
+        yield* control.acknowledge(resumed);
+        if (isWriterPrefixRecord(record)) return resumed;
+      }
+      const result =
+        resumed && bytesEqual(resumed.record, record)
+          ? resumed
+          : yield* control.executeOriginal(record, evidence);
+      if (!bytesEqual(result.record, record)) return yield* Effect.fail(mismatch());
+      yield* control.acknowledge(result);
+      return result;
+    });
+
 /**
  * The platform behind {@link E2eeWorkspace}: opens a workspace's ports
  * (Streams, mailbox, staging, stores, protectors, identity, local paths) in
@@ -242,6 +290,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
         Context.get(services, tag);
       const genesis = get(WorkspaceScope).genesis;
       const signer: DeviceSigner = get(DeviceIdentity).signer;
+      const ledgerSigner = get(DeviceIdentity).ledgerSigner;
       const control = get(WorkspaceControl),
         verified = get(VerifiedLedger),
         installed = get(InstalledEpochKeys),
@@ -268,7 +317,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
         // Authenticate runtime provenance before inspecting the detached facts.
         yield* Effect.fromResult(contentPermissions(view, signer.publicKey));
         const state = view.inspectState(),
-          device = state.devices.get(keyId(signer.publicKey.toBytes())),
+          device = deviceByTransportKey(state, signer.publicKey.toBytes()),
           member = device && state.members.get(keyId(device.membershipId.toBytes()));
         return Object.freeze({
           rotationRequired: state.epoch.rotationRequired,
@@ -291,7 +340,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
         const key = yield* Effect.fromResult(located),
           group = yield* staging.readGroup(key);
         if (!group) return { staged: false, installed: false } as const;
-        const self = keyId(signer.publicKey.toBytes());
+        const self = keyId(ledgerSigner.deviceId);
         if (!group.envelopes.some((row) => row.recipient === self))
           return { staged: true, installed: false } as const;
         yield* receiver.receiveStagedGroup(group);
@@ -316,7 +365,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
               resource,
               model,
               writeEpoch: 'current',
-              signer,
+              signer: ledgerSigner,
               ledger,
               readEpochKey: (epoch) => history.read(epoch),
             }).pipe(Effect.provideService(VerifiedLedger, verified)),
@@ -350,28 +399,14 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
         ? yield* makeWorkspaceRecovery({
             ...recoveryConfiguration,
             genesis,
-            personalSigner: signer,
+            personalSigner: ledgerSigner,
             ledger,
             installed,
-            submitOriginal: Effect.fnUntraced(function* (
-              record: Uint8Array,
-              registration: RecoveryCredentialRegistration | null
-            ) {
-              if (registration)
-                yield* recoveryConfiguration.registerRecoveryCredential({
-                  record: new Uint8Array(record),
-                  recoveryCredentialHash: new Uint8Array(registration.recoveryCredentialHash),
-                });
-              const resumed = yield* control.resume();
-              const result = resumed ?? (yield* control.executeOriginal(record));
-              if (
-                result.record.length !== record.length ||
-                result.record.some((byte, index) => byte !== record[index])
-              )
-                return yield* refuse('configuration');
-              yield* control.acknowledge(result);
-              return result;
-            }),
+            submitOriginal: recoverySubmitOriginal(
+              control,
+              recoveryConfiguration.registerRecoveryCredential,
+              () => refuse('configuration')
+            ),
           })
         : unavailableWorkspaceRecovery;
       return Object.freeze({
@@ -383,9 +418,10 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
         current: () => run(control.current()),
         refresh: () => ordered(control.refresh()),
         rotationStatus: () => ordered(rotationStatus()),
-        execute: (command: Parameters<typeof control.execute>[0]) =>
-          ordered(control.execute(command)),
-        executeOriginal: (record: Uint8Array) => ordered(control.executeOriginal(record)),
+        execute: (command: Parameters<typeof control.execute>[0], evidence?: Uint8Array | null) =>
+          ordered(control.execute(command, evidence)),
+        executeOriginal: (record: Uint8Array, evidence?: Uint8Array | null) =>
+          ordered(control.executeOriginal(record, evidence)),
         resume: () => ordered(control.resume()),
         acknowledge: (result: Parameters<typeof control.acknowledge>[0]) =>
           ordered(control.acknowledge(result)),
@@ -502,9 +538,10 @@ export class E2eeWorkspace {
               )
                 return yield* refuse('configuration');
               const current = yield* Context.get(services, WorkspaceControl).refresh();
-              const device = current.view
-                .inspectState()
-                .devices.get(keyId(input.personal.publicKey.toBytes()));
+              const device = deviceByTransportKey(
+                current.view.inspectState(),
+                input.personal.publicKey.toBytes()
+              );
               if (
                 !device ||
                 device.kind !== 'personal' ||

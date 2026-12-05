@@ -1,4 +1,8 @@
 import {
+  pluginControlEnvelope,
+  type PluginControlEnvelope,
+} from '../plugins/plugin-control-approval';
+import {
   LOCAL_E2EE_PAIRING_PATH,
   LOCAL_E2EE_RESET_PATH,
   LocalE2eeResetRequestSchema,
@@ -7,11 +11,11 @@ import {
   LocalE2eeRecoveryFailureSchema,
   type LocalE2eeResetRequest,
   type LocalE2eeResetResponse,
-  LocalE2eePairingRequestSchema,
-  LocalE2eePrepareReplySchema,
+  LocalE2eePairingRequestV2Schema,
+  LocalE2eePrepareReplyV2Schema,
   LocalE2eeActivateResponseSchema,
-  type LocalE2eePairingRequest,
-  type LocalE2eePrepareReply,
+  type LocalE2eePairingRequestV2,
+  type LocalE2eePrepareReplyV2,
   type LocalE2eeActivateResponse,
 } from '@lody/shared/e2ee-local-pairing';
 import {
@@ -67,14 +71,16 @@ const PROJECT_CONTROL_TYPES: ReadonlyArray<LocalProjectControlRequestValidated['
   LocalProjectControlRequestSchema.options.map((option) => option.shape.type.value);
 
 export interface LocalSessionControlConfig {
+  approvePluginAction?: (request: object, signal?: AbortSignal) => Promise<boolean>;
+  dispatchPlugin?: (message: PluginControlEnvelope) => Promise<Record<string, unknown>>;
   dispatchAutomation?: (message: AutomationControlRequest) => Promise<AutomationControlResponse>;
   dispatchSessionInboxDeliver?: (
     message: SessionInboxDeliverRequest
   ) => Promise<SessionInboxDeliverResponse>;
   dispatchE2eeReset?: (message: LocalE2eeResetRequest) => Promise<LocalE2eeResetResponse>;
   dispatchE2eePairing?: (
-    message: LocalE2eePairingRequest
-  ) => Promise<LocalE2eePrepareReply | LocalE2eeActivateResponse>;
+    message: LocalE2eePairingRequestV2
+  ) => Promise<LocalE2eePrepareReplyV2 | LocalE2eeActivateResponse>;
   dispatchSchedule?: (message: ScheduleControlRequest) => Promise<ScheduleControlResponse>;
   dispatchWorkspaceBundle?: (
     message: WorkspaceBundleControlRequest
@@ -322,6 +328,10 @@ async function handleMachineRpcRequest(
   }
 
   try {
+    if (message.method === 'plugin/control' && message.params.action !== 'inspect') {
+      if (!(await config.approvePluginAction?.(message, signal)) || signal?.aborted)
+        return handlerResponse(403, { ok: false, error: 'plugin_approval_required' });
+    }
     const response = await config.dispatchMachineRpc(message, signal);
     const validated = LocalMachineRpcResponseSchema.safeParse(response).success;
     if (!validated) {
@@ -415,6 +425,32 @@ export class LocalControlHandler {
     onSessionResponse?: (response: LocalSessionControlResponse) => void;
     signal?: AbortSignal;
   }): Promise<LocalControlHandlerResponse> {
+    if (request.path === '/plugin/control')
+      return (async () => {
+        if (!this.config.dispatchPlugin)
+          return handlerResponse(503, { ok: false, error: 'plugin_host_unavailable' });
+        try {
+          const parsed = pluginControlEnvelope.safeParse(JSON.parse(request.rawBody));
+          if (!parsed.success) return handlerResponse(400, { ok: false, error: 'invalid_request' });
+          const body = parsed.data;
+          if (
+            body.command.action !== 'logs' &&
+            body.command.action !== 'inspect' &&
+            (!(await this.config.approvePluginAction?.(
+              { machineId: this.config.machineId, ...body },
+              request.signal
+            )) ||
+              request.signal?.aborted)
+          )
+            return handlerResponse(403, { ok: false, error: 'plugin_approval_required' });
+          return handlerResponse(200, {
+            ok: true,
+            ...(await this.config.dispatchPlugin(body)),
+          });
+        } catch {
+          return handlerResponse(400, { ok: false, error: 'plugin_control_failed' });
+        }
+      })();
     if (request.path === AUTOMATION_CONTROL_PATH) {
       return (async () => {
         let raw: unknown;
@@ -471,7 +507,7 @@ export class LocalControlHandler {
         } catch {
           return handlerResponse(400, { ok: false, error: 'e2ee_invalid_input' });
         }
-        const parsed = LocalE2eePairingRequestSchema.safeParse(raw);
+        const parsed = LocalE2eePairingRequestV2Schema.safeParse(raw);
         if (!parsed.success)
           return handlerResponse(400, { ok: false, error: 'e2ee_invalid_input' });
         if (parsed.data.machineId !== this.config.machineId)
@@ -482,7 +518,7 @@ export class LocalControlHandler {
           const response = await this.config.dispatchE2eePairing(parsed.data);
           const valid =
             parsed.data.type === 'prepare'
-              ? LocalE2eePrepareReplySchema.safeParse(response)
+              ? LocalE2eePrepareReplyV2Schema.safeParse(response)
               : LocalE2eeActivateResponseSchema.safeParse(response);
           if (!valid.success)
             return handlerResponse(500, { ok: false, error: 'e2ee_invalid_response' });

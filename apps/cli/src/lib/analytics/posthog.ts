@@ -16,6 +16,7 @@ const DEFAULT_HOST = 'https://us.i.posthog.com';
 const FLUSH_INTERVAL_MS = 30_000;
 const MAX_BUFFER = 100;
 const DEFAULT_FLUSH_TIMEOUT_MS = 2000;
+const VALID_ACCOUNT_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 
 interface CliAnalyticsEvent {
   event: string;
@@ -28,12 +29,25 @@ interface CliAnalyticsState {
   apiKey: string;
   host: string;
   defaultDistinctId: string;
+  accountUserId: string | null;
   revision: string | null;
   buffer: CliAnalyticsEvent[];
   timer: ReturnType<typeof setInterval> | null;
 }
 
 let state: CliAnalyticsState | null = null;
+let configuredAccountUserId: string | null = null;
+
+function normalizeAccountUserId(userId: string | null | undefined): string | null {
+  return typeof userId === 'string' && VALID_ACCOUNT_ID.test(userId) ? userId : null;
+}
+
+function coarseOsName(platform: NodeJS.Platform): string | undefined {
+  if (platform === 'darwin') return 'macOS';
+  if (platform === 'win32') return 'Windows';
+  if (platform === 'linux') return 'Linux';
+  return undefined;
+}
 
 function resolveApiKey(): string | undefined {
   if (resolvePlatformKind(process.env.LODY_PLATFORM) === 'local') return undefined;
@@ -45,8 +59,35 @@ function resolveApiKey(): string | undefined {
 }
 
 function resolveHost(): string {
-  const host = process.env.POSTHOG_HOST;
+  const host = process.env.POSTHOG_HOST || process.env.VITE_PUBLIC_POSTHOG_HOST;
   return host && host.trim() ? host.trim().replace(/\/+$/, '') : DEFAULT_HOST;
+}
+
+/**
+ * Bind an authenticated opaque account ID so CLI product events deduplicate
+ * with Web, Desktop and Mobile in PostHog. Passing null clears identity on logout.
+ */
+export function setCliAnalyticsUserId(userId: string | null | undefined): void {
+  const next = normalizeAccountUserId(userId);
+  const changed = configuredAccountUserId !== next;
+  configuredAccountUserId = next;
+  if (!state) return;
+  if (changed || state.accountUserId !== next) {
+    state.buffer = [];
+    state.accountUserId = next;
+    state.defaultDistinctId = randomUUID();
+  }
+}
+
+/**
+ * Drop any buffered CLI analytics events immediately (e.g. when account-level
+ * usage sharing flips to disabled).
+ */
+export function clearCliAnalyticsBuffer(): void {
+  if (!state) return;
+  state.buffer = [];
+  state.revision = usageSharingRevision();
+  state.defaultDistinctId = randomUUID();
 }
 
 /**
@@ -70,6 +111,7 @@ export function initCliAnalytics(): void {
       apiKey,
       host: resolveHost(),
       defaultDistinctId: randomUUID(),
+      accountUserId: configuredAccountUserId,
       revision: usageSharingRevision(),
       buffer: [],
       timer,
@@ -105,11 +147,14 @@ export function captureCli(
     if (!shouldSampleEvent(tier, opts?.sampleRate)) return;
 
     const serverNow = getServerNow();
+    const osName = coarseOsName(process.platform);
     const props: Record<string, unknown> = {
       $lib: 'lody-cli',
       $lib_version: pkg.version,
+      ...(osName ? { $os: osName } : {}),
       $process_person_profile: false,
       platform: 'cli',
+      ...(state.accountUserId ? { user_id: state.accountUserId } : {}),
     };
     if (isAgentProviderTelemetryEvent(eventName) && properties) {
       if (isTelemetryCliType(properties.cli_type)) {
@@ -123,7 +168,7 @@ export function captureCli(
 
     state.buffer.push({
       event: eventName,
-      distinctId: state.defaultDistinctId,
+      distinctId: state.accountUserId ?? state.defaultDistinctId,
       properties: props,
       timestamp: new Date(serverNow).toISOString(),
     });

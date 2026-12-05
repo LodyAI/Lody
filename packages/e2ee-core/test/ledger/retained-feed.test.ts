@@ -14,13 +14,14 @@ import {
   type CborValue,
 } from '../../src/internal/foundation/cbor';
 import { describe, expect, it, vi } from 'vitest';
+import { ordinaryBody, signRecord } from '../ledger-devices';
 import { LedgerFeed, VerifiedLedger } from '../../src/index';
 import {
   Bytes,
   exportVerifiedState,
   restoreVerifiedState,
   hashRecordBytes,
-  recordSigningBytes,
+  latestVerifiedCheckpoint,
   ledgerStateDigest,
   epochPublicationRecord,
   signLedgerSnapshot,
@@ -38,7 +39,11 @@ import {
 } from '../../src/services';
 import { sqliteLedgerFeedStore, sqliteLedgerPinStore } from '../../src/adapters/node-sqlite';
 import { envelopeFixture } from '../keys/fixture';
-import { setEd25519WasmEnabled } from '../../src/internal/foundation/ed25519-wasm';
+import {
+  providePqSignatureWasmModule,
+  resetPqSignatureWasmForTests,
+} from '../../src/internal/crypto/pq-signature-wasm';
+const EMPTY_WASM = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
 const ok = Result.getOrThrow;
 
 describe('retained ledger feed', () => {
@@ -71,7 +76,7 @@ describe('retained ledger feed', () => {
       );
     // Lengths, order and inclusion must be checked before accepting a binary table.
     const root = ok(decodeRetainedCbor(saved.bytes)) as CborValue[];
-    const table = root[8] as Uint8Array;
+    const table = root[6] as Uint8Array;
     for (const fault of ['truncated', 'length', 'order', 'hash'] as const) {
       const bad = new Uint8Array(
         table.subarray(0, fault === 'truncated' ? table.length - 1 : table.length)
@@ -80,7 +85,7 @@ describe('retained ledger feed', () => {
       if (fault === 'length') fields.setUint16(4, 8193);
       if (fault === 'order') fields.setUint32(6 + fields.getUint16(4), 1);
       if (fault === 'hash') bad[6] ^= 1;
-      root[8] = bad;
+      root[6] = bad;
       expect(
         Result.isFailure(restoreVerifiedState({ ...saved, bytes: ok(encodeRetainedCbor(root)) })),
         fault
@@ -157,7 +162,6 @@ describe('retained ledger feed', () => {
 
   it('catches up a nonempty genesis-origin cache at three records to its independent pin at five', async () => {
     const f = envelopeFixture();
-    f.append([9, [1]]);
     const prefix = { head: f.view().head, length: 3 };
     f.append([7, 1, new Uint8Array(32).fill(31), new Uint8Array(72)]);
     f.append([7, 2, new Uint8Array(32).fill(32), new Uint8Array(72)]);
@@ -240,18 +244,32 @@ describe('retained ledger feed', () => {
     };
     const snapshot = ok(decodeSnapshotCbor(signed.snapshot)) as CborValue[],
       body = snapshot[0] as CborValue[];
-    (body[5] as CborValue[])[7] = [3];
+    const inner = ok(decodeRetainedCbor(body[5])) as CborValue[];
+    inner[6] = [3];
+    body[5] = ok(encodeRetainedCbor(inner));
     const unsupported = ok(
       encodeSnapshotCbor([
         body,
         f.owner.signBytes(snapshotSigningBytes(ok(encodeSnapshotCbor(body)))),
       ])
     );
+    const newerBody = [
+      ...((ok(decodeSnapshotCbor(signed.snapshot)) as CborValue[])[0] as CborValue[]),
+    ];
+    const newerInner = ok(decodeRetainedCbor(newerBody[5])) as CborValue[];
+    newerInner[0] = 8;
+    newerBody[5] = ok(encodeRetainedCbor(newerInner));
+    const newer = ok(
+      encodeSnapshotCbor([
+        newerBody,
+        f.owner.signBytes(snapshotSigningBytes(ok(encodeSnapshotCbor(newerBody)))),
+      ])
+    );
     const badGenesis = new Uint8Array(f.genesisRecord);
     badGenesis[badGenesis.length - 1] ^= 1;
     const saved = ok(exportVerifiedState(f.view())),
       root = ok(decodeRetainedCbor(saved.bytes)) as CborValue[];
-    (root[4] as CborValue[])[7] = [3];
+    (root[1] as CborValue[])[6] = [3];
     const variants = [
       { origin: { kind: 'genesis' as const, record: badGenesis }, code: 'wrong-parent' },
       {
@@ -270,6 +288,13 @@ describe('retained ledger feed', () => {
       },
       {
         origin: {
+          kind: 'snapshot' as const,
+          snapshot: { bytes: newer, trust, offset: 'two' },
+        },
+        code: 'upgrade-required',
+      },
+      {
+        origin: {
           kind: 'retained' as const,
           state: { ...saved, bytes: ok(encodeRetainedCbor(root)) },
           offset: 'two',
@@ -279,10 +304,10 @@ describe('retained ledger feed', () => {
     ];
     for (const variant of variants) {
       const directory = mkdtempSync(join(tmpdir(), 'feed-origin-refusal-'));
-      const stores = sqliteLedgerFeedStore({
-        path: join(directory, 'feed.sqlite'),
-        mode: 'create-or-open',
-      }).pipe(Layer.provideMerge(Layer.succeed(WorkspaceScope, { genesis: f.context.genesis })));
+      const stores = Layer.mergeAll(
+        sqliteLedgerFeedStore({ path: join(directory, 'feed.sqlite'), mode: 'create-or-open' }),
+        sqliteLedgerPinStore({ path: join(directory, 'pin.sqlite'), mode: 'create-or-open' })
+      ).pipe(Layer.provideMerge(Layer.succeed(WorkspaceScope, { genesis: f.context.genesis })));
       try {
         await Effect.runPromise(
           Effect.scoped(
@@ -315,6 +340,9 @@ describe('retained ledger feed', () => {
               expect(
                 Result.isFailure(result) && 'code' in result.failure && result.failure.code
               ).toBe(variant.code);
+              expect(
+                (yield* Context.get(ctx, LedgerPinStore).upgradeRequired.read()) !== null
+              ).toBe(variant.code === 'upgrade-required');
               expect((yield* Context.get(ctx, LedgerFeedStore).load(100))?.origin).toEqual(
                 saved.bytes
               );
@@ -362,13 +390,11 @@ describe('retained ledger feed', () => {
                 bootstrap: false,
               });
               const before = yield* store.load(100);
-              const native =
-                failure === 'native-unavailable'
-                  ? vi
-                      .spyOn(globalThis.crypto.subtle, 'verify')
-                      .mockRejectedValue(new Error('injected native failure'))
-                  : undefined;
-              if (native) setEd25519WasmEnabled(false);
+              const native = failure === 'native-unavailable';
+              if (native) {
+                resetPqSignatureWasmForTests();
+                providePqSignatureWasmModule(new WebAssembly.Module(EMPTY_WASM));
+              }
               try {
                 const result = yield* Effect.result(
                   Layer.build(
@@ -395,11 +421,10 @@ describe('retained ledger feed', () => {
                     Result.isFailure(result) &&
                       'position' in result.failure &&
                       result.failure.position
-                  ).toBe(2);
+                  ).toBe(3);
                 expect(yield* store.load(100)).toEqual(before);
               } finally {
-                native?.mockRestore();
-                setEd25519WasmEnabled(true);
+                if (native) resetPqSignatureWasmForTests();
               }
             })
           )
@@ -464,17 +489,30 @@ describe('retained ledger feed', () => {
     }
   });
 
-  it('accepts a bounded suffix beyond sequence 16384 from an independently verified retained origin', async () => {
+  it('names the latest verified checkpoint an invitation carries, from replay and retained state', () => {
+    const f = envelopeFixture();
+    const genesis = ok(latestVerifiedCheckpoint(f.view()));
+    expect(genesis.position).toBe(0);
+    expect(genesis.hash.toBytes()).toEqual(f.context.genesis.toBytes());
+    for (let i = 0; i < 300; i++) f.append([9, [1]]);
+    const replayed = ok(latestVerifiedCheckpoint(f.view()));
+    expect(replayed.position).toBe(258);
+    expect(replayed.hash.equals(hashRecordBytes(f.records()[258]!))).toBe(true);
+    const restored = ok(restoreVerifiedState(ok(exportVerifiedState(f.view()))));
+    expect(ok(latestVerifiedCheckpoint(restored))).toEqual(replayed);
+  });
+
+  it('accepts a bounded suffix after a long independently verified retained origin', async () => {
     const f = envelopeFixture();
     const checkpoint = () => ({
       head: hashRecordBytes(f.records().at(-1)!),
       length: f.records().length,
     });
-    for (let i = 0; i < 16384; i++) f.append([9, [1]]);
+    for (let i = 0; i < 300; i++) f.append([9, [1]]);
     const base = f.view(),
       saved = ok(exportVerifiedState(base));
     const dir = mkdtempSync(join(tmpdir(), 'long-retained-feed-'));
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     const next = checkpoint();
     const scope = Layer.succeed(WorkspaceScope, { genesis: f.context.genesis });
     const stores = sqliteLedgerFeedStore({
@@ -595,7 +633,7 @@ describe('retained ledger feed', () => {
           })
         )
       );
-      f.append([5, f.phone.raw]);
+      f.append([5, f.phone.deviceId.toBytes()]);
       const view = f.view();
       await Effect.runPromise(
         Effect.scoped(
@@ -614,7 +652,7 @@ describe('retained ledger feed', () => {
               {
                 requestOffset: 'after:2',
                 nextOffset: 'after:3',
-                records: f.records().slice(2),
+                records: f.records().slice(3),
                 upToDate: true,
               },
               { head: view.head, length: view.length }
@@ -692,17 +730,17 @@ describe('retained ledger feed', () => {
             );
             const feed = Context.get(ctx, LedgerFeed);
             expect((yield* feed.current()).view.head.equals(f.view().head)).toBe(true);
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             yield* feed.accept(
               {
                 requestOffset: 'after:2',
                 nextOffset: 'after:3',
-                records: f.records().slice(2),
+                records: f.records().slice(3),
                 upToDate: true,
               },
               { head: f.view().head, length: f.view().length }
             );
-            expect((yield* feed.current()).view.length).toBe(3);
+            expect((yield* feed.current()).view.length).toBe(4);
           })
         )
       );
@@ -768,13 +806,9 @@ describe('retained ledger feed', () => {
           disk.close();
           const originals = f.records();
           if (response === 'fork') {
-            const body = [
-              hashRecordBytes(f.genesisRecord).toBytes(),
-              f.owner.raw,
-              [9, [1]],
-            ] as CborValue[];
-            originals[1] = ok(
-              encodeCbor([body, f.owner.signBytes(recordSigningBytes(ok(encodeCbor(body))))])
+            originals[1] = signRecord(
+              f.owner,
+              ordinaryBody(hashRecordBytes(f.genesisRecord).toBytes(), f.owner, [9, [1]])
             );
           }
           const source = Layer.succeed(LedgerFeedSource, {
@@ -883,7 +917,7 @@ describe('retained ledger feed', () => {
   it('recovers a pin ahead of the saved origin and rejects an incorrect pinned hash without appending', async () => {
     const f = envelopeFixture();
     const saved = ok(exportVerifiedState(f.view()));
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     const endpoint = { head: f.view().head, length: f.view().length };
     for (const bad of [false, true]) {
       const directory = mkdtempSync(join(tmpdir(), 'retained-crash-'));
@@ -912,7 +946,7 @@ describe('retained ledger feed', () => {
                             return {
                               requestOffset: offset,
                               nextOffset: 'after:3',
-                              records: f.records().slice(2),
+                              records: f.records().slice(3),
                               upToDate: true,
                             };
                           }),
@@ -933,7 +967,7 @@ describe('retained ledger feed', () => {
           const disk = new Database(join(directory, 'feed.sqlite'));
           try {
             expect(disk.prepare('SELECT count,offset FROM feed_meta').get()).toEqual({
-              count: 2,
+              count: 3,
               offset: 'after:2',
             });
           } finally {
@@ -1033,7 +1067,7 @@ describe('retained ledger feed', () => {
             const feed = Context.get(context, LedgerFeed);
             const before = yield* feed.current();
             expect(before.view.verification).toBe(snapshotView.verification);
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             const record = f.records().at(-1)!;
             record[record.length - 1] ^= 1;
             const result = yield* Effect.result(
@@ -1128,6 +1162,11 @@ describe('retained ledger feed', () => {
                     Effect.fail(
                       new LocalStoreError({ store: 'LedgerPinStore', reason: 'storage' })
                     ),
+                  upgradeRequired: {
+                    read: () => Effect.succeed(null),
+                    record: () => Effect.void,
+                    clear: () => Effect.void,
+                  },
                 })
               )
             );

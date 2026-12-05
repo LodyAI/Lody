@@ -7,13 +7,13 @@ description: "実行中タスクのステアリング、スラッシュコマン
 
 Lody は選択された Agent Config からランタイムの機能（ケイパビリティ）を検出し、サポートされている Claude Code および Codex の機能を会話 UI に直接表示します。
 
-エージェントの設定を変更した後に機能が表示されない場合は、**Settings** -> **Agent Config** から該当する Agent Config の機能を再読み込みするか、その設定を所有するマシン上で `lody agent-config refresh-capabilities <idOrName>` を実行してください。
+エージェントの設定を変更した後に機能が表示されない場合は、**Settings** -> **AI Providers** から該当する Agent Config の機能を再読み込みするか、その設定を所有するマシン上で `lody agent-config refresh-capabilities <idOrName>` を実行してください。
 
 ## Claude Code
 
 ### 実行中タスクのステアリング
 
-Claude Code の作業中に、実行中のタスクを停止して最初からやり直すことなく方向性を変更するには、**Steer** を使用します。エージェントの稼働中に送信したメッセージでステアリングを行うには、**Settings** -> **General** -> **Queued message behavior** を **Guide** に設定するか、キュー内の最初のメッセージで **Steer** を選択します。Lody は、Claude Code が新しい指示を適用したことを確認するまでそのメッセージを保留状態に保ち、確認後にステアされたターンへ応答を続けてストリーミングします。
+Claude Code の作業中に、実行中のタスクを停止して最初からやり直すことなく方向性を変更するには、**Steer** を使用します。エージェントの稼働中に送信したメッセージでステアリングを行うには、**Settings** -> **Preferences** -> **Queued message behavior** を **Guide** に設定するか、キュー内の最初のメッセージで **Steer** を選択します。Lody は、Claude Code が新しい指示を適用したことを確認するまでそのメッセージを保留状態に保ち、確認後にステアされたターンへ応答を続けてストリーミングします。
 
 メインタスクをステアリングしても、Claude Code のバックグラウンドタスクが自動的にキャンセルされることはありません。それらのタスクが新しい方針になお適合するかどうかは Claude Code 側が判断するため、有益な並列作業の進捗を失うことなくメインの作業の方向性を切り替えられます。
 

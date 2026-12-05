@@ -1,10 +1,6 @@
 import { Cause, Data, Effect, Exit, Result } from 'effect'
-import { decodeRecord } from '@lody/e2ee-core/protocol'
-import {
-  LOCAL_E2EE_LEDGER_HANDOFF_MAX_HEX_CHARS,
-  LOCAL_E2EE_LEDGER_HANDOFF_MAX_RECORDS,
-  LocalE2eeRecoveryFailureSchema
-} from '@lody/shared/e2ee-local-pairing'
+import { decodeRecord, deviceIdOf, evidenceKeyBundle } from '@lody/e2ee-core/protocol'
+import { LocalE2eeRecoveryFailureSchema } from '@lody/shared/e2ee-local-pairing'
 import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing'
 import type { E2eeRefreshOptions } from '@lody/platform'
 import type { CliService } from './cli-service'
@@ -48,50 +44,21 @@ export interface DesktopAgentPairingPorts {
   remoteMachineEndpoints(): { deploymentUrl: string; ingressUrl: string } | null
 }
 
-/** The local agent's optional ledger handoff: this host's complete verified originals
- * from genesis and their resume position, only within the local IPC bounds. */
-function localLedgerHandoff(view: {
-  status: { length: number; position: string | null }
-  recordsHex: readonly string[]
-  recordPositions?: readonly number[]
-}) {
-  const { recordsHex, recordPositions, status } = view
-  if (
-    !status.position ||
-    status.position.length > 1024 ||
-    !/^p1:\S+$/.test(status.position) ||
-    recordsHex.length === 0 ||
-    recordsHex.length !== status.length ||
-    recordsHex.length > LOCAL_E2EE_LEDGER_HANDOFF_MAX_RECORDS ||
-    recordsHex.reduce((total, record) => total + record.length, 0) >
-      LOCAL_E2EE_LEDGER_HANDOFF_MAX_HEX_CHARS ||
-    (recordPositions !== undefined && recordPositions.some((position, index) => position !== index))
-  )
-    return undefined
-  return { ledgerRecordsHex: [...recordsHex], ledgerPosition: status.position }
-}
-
 /** A refusal whose stable public code is the only thing that crosses IPC. Its
  * `diagnostic`, if any, is retained in main by `runPublic`; it is never attached. */
 class AgentPairingPublicError extends Data.TaggedError('AgentPairingPublicError')<{
   readonly code: string
   readonly diagnostic?: unknown
 }> {}
-/** An older local agent's strict schema refused the optional ledger handoff. */
-class LegacyHandoffRefused extends Data.TaggedError('LegacyHandoffRefused')<{
-  readonly cause: unknown
-}> {}
 const publicError = (code: string, diagnostic?: unknown) =>
   new AgentPairingPublicError(diagnostic === undefined ? { code } : { code, diagnostic })
-/** The older CLI wraps its schema refusal as `{ cause: Error('e2ee_invalid_input') }`. */
-export function isLegacyInvalidInputRejection(error: unknown): boolean {
-  if (!error || typeof error !== 'object' || !('cause' in error)) return false
-  const cause = (error as { cause?: unknown }).cause
-  return (
-    !!cause &&
-    typeof cause === 'object' &&
-    (cause as { message?: unknown }).message === 'e2ee_invalid_input'
+/** The machine's deviceId hex (the key-delivery recipient), from the key bundle its evidence names. */
+function machineDeviceId(material: { possessionEvidenceHex: string } | null | undefined) {
+  if (!material) return null
+  const bundle = evidenceKeyBundle(
+    new Uint8Array(Buffer.from(material.possessionEvidenceHex, 'hex'))
   )
+  return Result.isSuccess(bundle) ? Buffer.from(deviceIdOf(bundle.success)).toString('hex') : null
 }
 /** Public code for a failed local prepare: a typed recovery code, a pending agent, or
  * unavailable. */
@@ -230,6 +197,7 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       const current = yield* inspectRemoteMachineEffect(workspaceId, pairingSessionId, id)
       if (current.summary !== summary || !REMOTE_STAGED.includes(current.status))
         return yield* Effect.fail(new Error('e2ee_conflict'))
+      yield* appendWriterPrefix(workspaceId, id)
       const pending = yield* opened(workspaceId, id, (owner) =>
         Effect.map(
           owner.host.approveRemoteMachine(workspaceId, pairingSessionId, summary),
@@ -257,8 +225,8 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       yield* promised(() =>
         ports.refresh(workspaceId, {
           keyMode: holdsKey ? 'distribute' : 'full',
-          ...(current.material?.signingPublicKey
-            ? { recipients: [current.material.signingPublicKey] }
+          ...(machineDeviceId(current.material)
+            ? { recipients: [machineDeviceId(current.material)!] }
             : {})
         })
       )
@@ -307,7 +275,7 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       const { cli, machineId } = yield* localMachine
       // The original stays in main; attaching it would leak raw causes through the IPC logger.
       const material = yield* promised(() =>
-        cli.prepareLocalE2eeDevice({ type: 'prepare', machineId, ...context })
+        cli.prepareLocalE2eeDevice({ version: 2, type: 'prepare', machineId, ...context })
       ).pipe(Effect.mapError((error) => publicError(prepareFailureCode(error), error)))
       if (
         material.machineId !== machineId ||
@@ -351,8 +319,28 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
         owner.host.stageLocalPairing(workspaceId, material)
       )
     })
+  /** Appends the position-1 declaration or a due checkpoint before a directly signed admission. */
+  const appendWriterPrefix = (workspaceId: string, id: number) =>
+    Effect.gen(function* () {
+      for (let step = 0; step < 2; step++) {
+        const prefix = yield* opened(workspaceId, id, (owner) =>
+          Effect.map(owner.host.prepareWriterPrefix(workspaceId), (request) => ({
+            accountId: owner.accountId,
+            request
+          }))
+        )
+        if (!prefix.request) return
+        const cloud = yield* cloudOf(prefix.accountId)
+        const appended = yield* Effect.exit(cloud.client.appendRecord(prefix.request))
+        if (Exit.isFailure(appended)) ports.remember(Cause.squash(appended.cause))
+        else if (appended.value?.status === 'committed')
+          ports.retainInlineHistory?.(workspaceId, appended.value.historyPage)
+        yield* promised(() => ports.refresh(workspaceId, { keyMode: 'none' }))
+      }
+    })
   const admitLocalAgentEffect = (workspaceId: string, pairingSessionId: string, id: number) =>
     Effect.gen(function* () {
+      yield* appendWriterPrefix(workspaceId, id)
       const pending = yield* opened(workspaceId, id, (owner) =>
         Effect.map(owner.host.approveLocalPairing(workspaceId, pairingSessionId), (request) => ({
           accountId: owner.accountId,
@@ -369,7 +357,7 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
           decoded.success.body.operation.type === 'admitDevice'
         ) {
           admittedRecipients = [
-            Buffer.from(decoded.success.body.operation.signingPublicKey.toBytes()).toString('hex')
+            Buffer.from(deviceIdOf(decoded.success.body.operation.keyBundle)).toString('hex')
           ]
         }
         const cloud = yield* cloudOf(pending.accountId)
@@ -423,35 +411,16 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       }
       if (!distributed) return { admitted: true as const, ready: false }
       const confirmed = verified.success
-      // The CLI verifies these same originals from its own pinned genesis instead of
-      // replaying history from the network. The view has its own turn, after the
-      // confirmation, so an unavailable or oversized view only omits the handoff.
-      const view = yield* Effect.exit(
-        same(pending.accountId, workspaceId, id, (owner) => owner.host.ledgerView(workspaceId))
-      )
-      const handoff = Exit.isSuccess(view) ? localLedgerHandoff(view.value) : undefined
-      const activate = (ledger?: { ledgerRecordsHex: string[]; ledgerPosition: string }) =>
+      // The local agent reads the ledger from its pinned genesis like any other open.
+      const activated = yield* Effect.exit(
         promised(() =>
           ports.cli().activateLocalE2eeDevice({
+            version: 2,
             type: 'activate',
             accountId: pending.accountId,
             workspaceId,
-            ...confirmed,
-            ...ledger
+            ...confirmed
           })
-        )
-      const activated = yield* Effect.exit(
-        activate(handoff).pipe(
-          Effect.mapError((error) =>
-            handoff && isLegacyInvalidInputRejection(error)
-              ? new LegacyHandoffRefused({ cause: error })
-              : error
-          ),
-          // An older local agent's strict schema refuses the optional handoff fields.
-          Effect.catchIf(
-            (error): error is LegacyHandoffRefused => error instanceof LegacyHandoffRefused,
-            () => activate()
-          )
         )
       )
       if (Exit.isSuccess(activated)) return { admitted: true as const, ready: true }

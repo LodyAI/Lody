@@ -1,0 +1,98 @@
+import { LocalMachineRpcRequestSchema } from '../src/local-machine-rpc';
+import { isE2eeFeatureMethod } from '../src/e2ee-rpc';
+import { pluginInspectionSchema, pluginRpcResultSchema } from '../src/plugins/machine-rpc';
+import { describe, it, expect } from 'vitest';
+import { pluginManifestSchema } from '../src/plugins/manifest-schema';
+const manifest = {
+  id: 'sample',
+  sdk: '^1.0.0' as const,
+  version: '1.0.0',
+  title: 'Sample',
+  machine: 'machine.js',
+};
+describe('plugin wire boundaries', () => {
+  it('admits built-in catalogs and refuses executable distribution across machine transports', () => {
+    const catalog = (source: unknown) => ({
+      type: 'plugin/catalog',
+      installations: [{ source, manifest, enabled: true }],
+    });
+    expect(pluginRpcResultSchema.safeParse(catalog({ kind: 'builtin' })).success).toBe(true);
+    expect(pluginRpcResultSchema.safeParse(catalog({ kind: 'local', origin: 'dir' })).success).toBe(
+      false
+    );
+    const base = { workspaceId: 'workspace', machineId: 'machine' };
+    expect(
+      LocalMachineRpcRequestSchema.safeParse({ ...base, method: 'plugin/catalog', params: {} })
+        .success
+    ).toBe(true);
+    expect(
+      LocalMachineRpcRequestSchema.safeParse({
+        ...base,
+        method: 'plugin/bundle-chunk',
+        params: { pluginId: 'sample', clientDigest: 'a'.repeat(64), offset: 0 },
+      }).success
+    ).toBe(false);
+    expect(isE2eeFeatureMethod('plugin/bundle-chunk')).toBe(false);
+    expect(
+      LocalMachineRpcRequestSchema.safeParse({
+        ...base,
+        method: 'plugin/control',
+        params: {
+          action: 'resolve-proposal',
+          decision: {
+            sessionId: 'session',
+            requestId: 'request',
+            sha256: 'a'.repeat(64),
+            decision: 'approve',
+          },
+        },
+      }).success
+    ).toBe(false);
+  });
+  it('normalizes package-relative fixture entries before digest or file reads', () => {
+    expect(pluginManifestSchema.parse({ ...manifest, client: './client.tsx' }).client).toBe(
+      'client.tsx'
+    );
+  });
+  it('rejects client-readable secrets and paths outside custody', () => {
+    for (const extra of [
+      { config: { token: { type: 'secret', label: 'Token', scope: 'both' } } },
+      { assets: ['../secret'] },
+      { client: 'C:\\secret' },
+    ])
+      expect(pluginManifestSchema.safeParse({ ...manifest, ...extra }).success).toBe(false);
+  });
+  it('accepts legacy and structured host inspection diagnostics while rejecting unknown enums', () => {
+    const legacy = {
+      lifecycle: 'Running',
+      registrations: ['query: status'],
+      diagnostics: [],
+      logs: [],
+      preferences: {},
+      configured: [],
+    };
+    expect(pluginInspectionSchema.safeParse(legacy).success).toBe(true);
+    expect(
+      pluginInspectionSchema.safeParse({
+        ...legacy,
+        lifecycle: 'Stopping',
+        phase: 'draining',
+        pendingWork: ['event: session.turn.completed'],
+        lastError: {
+          stage: 'cleanup',
+          message: 'Handle busy',
+          code: 'EBUSY',
+          at: '2026-12-05T10:00:00.000Z',
+        },
+        restartBlocker: { code: 'pending_work' },
+        recoveryActions: ['wait_pending_work', 'restart_daemon'],
+      }).success
+    ).toBe(true);
+    expect(
+      pluginInspectionSchema.safeParse({
+        ...legacy,
+        phase: 'unknown_phase',
+      }).success
+    ).toBe(false);
+  });
+});

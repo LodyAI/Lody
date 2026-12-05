@@ -1,4 +1,5 @@
 import { mkdtemp, writeFile, rm, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { withHistoryPort } from '../../tests/history-port-fixture';
@@ -242,9 +243,10 @@ function createHarness(
       events.push('wait-release');
     }),
   };
-  const logger = { error: vi.fn(), debug: vi.fn() };
+  const logger = { error: vi.fn(), warn: vi.fn(), debug: vi.fn() };
   const service = new SessionEditAndResendService({
     workspaceDocument: {
+      pluginResultRepository: path.join(tmpdir(), `resend-artifacts-${randomUUID()}`),
       repo,
       getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
       getAgentConfigById: vi.fn(async () => ({
@@ -301,9 +303,9 @@ function createHarness(
   });
 }
 
-/** A well-formed 131-character record standing in for a signature over `digest`. */
+/** A well-formed 227-character v2 record standing in for a signature over `digest`. */
 const fakeIntentRecord = (digest: string | undefined) =>
-  digest ? digest.repeat(3).slice(0, 131) : undefined;
+  digest ? digest.repeat(4).slice(0, 227) : undefined;
 
 const spec = {
   sessionId,

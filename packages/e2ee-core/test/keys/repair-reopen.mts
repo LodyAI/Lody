@@ -13,12 +13,13 @@ const result = await Effect.runPromise(
         genesis: f.context.genesis,
         ledger: f.ledger,
       });
-      const remote = Result.getOrThrow(host.bind(f.phone.publicKey));
+      const remote = Result.getOrThrow(host.bind(f.phone.deviceId));
       const queue = yield* makeSqliteMailboxRepair({
         path: dir + '/repair.sqlite',
         mode: 'open',
         genesis: f.context.genesis,
         recipient: f.phone.publicKey,
+        ledgerSigner: f.phone.ledgerSigner,
         ledger: f.ledger,
         remote,
       });
@@ -26,7 +27,7 @@ const result = await Effect.runPromise(
       const status = yield* remote.status({
         genesis: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
         epoch: 0,
-        recipient: Buffer.from(f.phone.raw).toString('hex'),
+        recipient: Buffer.from(f.phone.deviceId.toBytes()).toString('hex'),
       });
       return {
         pid: process.pid,

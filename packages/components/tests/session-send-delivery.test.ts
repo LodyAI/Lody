@@ -15,6 +15,7 @@ import {
   type SessionSendRuntime,
 } from '../src/lib/session-send-delivery';
 import { SessionInputNotSentError } from '../src/lib/session-accepted-inputs';
+import { createEncryptedDispatchLegacy } from '../src/providers/encrypted-dispatch-legacy';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -85,6 +86,51 @@ describe('prepareSignedIntent error classification', () => {
         },
       })
     ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeRevoked'));
+  });
+});
+
+describe('a host halted after upgrade-required asks to update Lody instead of a generic send error', () => {
+  it.each([
+    ['portable host', Object.assign(new Error('PersonalHostError'), { code: 'upgrade-required' })],
+    [
+      'desktop host',
+      new Error(
+        "Error invoking remote method 'e2ee.prepareDispatch': Error: e2ee_upgrade-required"
+      ),
+    ],
+  ])('%s', async (_host, halt) => {
+    vi.spyOn(i18next, 't').mockImplementation((key) => String(key));
+    const dispatcher = createEncryptedDispatchLegacy({
+      workspaceId: 'workspace-halted',
+      prepare: async () => {
+        throw halt;
+      },
+      accept: async () => ({}) as never,
+      client: async () => {
+        throw new Error('no Streams client is needed');
+      },
+    });
+    try {
+      const runtime = {
+        ...makeRuntime(null),
+        prepareEncryptedDispatch: dispatcher.prepare,
+      } as unknown as SessionSendRuntime;
+      await expect(
+        prepareSignedIntent(runtime, 'sess-1' as SessionId, {
+          id: 'turn-1',
+          userId: 'user-1',
+          timestamp: '2026-11-26T00:00:00.000Z',
+          machineId: 'machine-1' as MachineId,
+          inputConfig: {
+            cliType: 'builtin',
+            agentType: 'codex',
+            inputBlocks: [{ type: 'text', text: 'hello' }],
+          },
+        })
+      ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeUpgradeRequired'));
+    } finally {
+      await dispatcher.close();
+    }
   });
 });
 
@@ -165,10 +211,7 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
         withSessionStore: async (_sessionId: SessionId, fn: (s: typeof store) => unknown) =>
           fn(store),
       } as unknown as SessionSendRuntime['sendResources'],
-      requestSessionDispatchTurn: async (
-        machineId: MachineId,
-        args: Record<string, unknown>
-      ) => {
+      requestSessionDispatchTurn: async (machineId: MachineId, args: Record<string, unknown>) => {
         dispatchCalls.push({ machineId, args });
         return options.dispatchResponse ?? { accepted: true };
       },
@@ -234,13 +277,19 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
       historyBackend: 'loro',
     });
     const origWithStore = loro.runtime.sendResources.withSessionStore;
-    loro.runtime.sendResources.withSessionStore = (async (_id: SessionId, fn: (s: unknown) => unknown) =>
+    loro.runtime.sendResources.withSessionStore = (async (
+      _id: SessionId,
+      fn: (s: unknown) => unknown
+    ) =>
       origWithStore(_id, (s: unknown) => {
         const store = s as {
           sessionData: {
             history: {
               count: () => Promise<number>;
-              readDirectory: (from: number, to: number) => Promise<Array<{ turnId: string; position: number }>>;
+              readDirectory: (
+                from: number,
+                to: number
+              ) => Promise<Array<{ turnId: string; position: number }>>;
             };
           };
         };
@@ -257,7 +306,10 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
     await activateUserTurn(loro.runtime, 'sess-roost' as SessionId, 'u-new-tail');
     expect(readDirectoryCalls).toBe(1);
     expect(loro.upserts).toEqual([
-      { roomId: getSessionRoomId('sess-roost' as SessionId), patch: { latestUserMsgId: 'u-new-tail' } },
+      {
+        roomId: getSessionRoomId('sess-roost' as SessionId),
+        patch: { latestUserMsgId: 'u-new-tail' },
+      },
     ]);
   });
 
@@ -350,9 +402,15 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
       steerResponse: { applied: true },
     });
     expect(
-      await steerUserTurn(missingInReader.runtime, 'sess-roost' as SessionId, 'a-running', turn.id, {
-        entry: turn,
-      })
+      await steerUserTurn(
+        missingInReader.runtime,
+        'sess-roost' as SessionId,
+        'a-running',
+        turn.id,
+        {
+          entry: turn,
+        }
+      )
     ).toBe(true);
     expect(missingInReader.steerCalls).toHaveLength(1);
   });
@@ -398,20 +456,14 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
       steerResponse: { applied: true },
     });
     expect(
-      await steerUserTurn(
-        appliedSteer.runtime,
-        'sess-roost' as SessionId,
-        'a-running',
-        turn.id,
-        {
-          waitForUploadAck: (_timeoutMs, signal) => {
-            signal?.addEventListener('abort', () => {
-              ackSignalAborted = true;
-            });
-            return neverSettlingUpload;
-          },
-        }
-      )
+      await steerUserTurn(appliedSteer.runtime, 'sess-roost' as SessionId, 'a-running', turn.id, {
+        waitForUploadAck: (_timeoutMs, signal) => {
+          signal?.addEventListener('abort', () => {
+            ackSignalAborted = true;
+          });
+          return neverSettlingUpload;
+        },
+      })
     ).toBe(true);
     expect(appliedSteer.steerCalls).toHaveLength(1);
     expect(ackSignalAborted).toBe(true);

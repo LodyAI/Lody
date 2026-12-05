@@ -1,17 +1,20 @@
-import { historicalContentIdentity } from '../ledger/snapshot';
 import { Effect, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { ContentError } from '../foundation/errors';
 import { concat } from '../foundation/concat';
+import { bytesEqual } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
 import {
-  contentPermissions,
+  deviceContentPermissions,
+  deviceIdOfTransportKey,
+  historicalDeviceIdentity,
+  historicalDeviceSigningKey,
   requireLedgerContinuation,
   epochHistoryPacket,
   type LedgerView,
 } from '../ledger';
 import {
-  contentSigningBytes,
+  contentSignatureInput,
   encodeContentHeader,
   parseContentFrame,
   copyContentAdditionalData,
@@ -23,7 +26,8 @@ import {
 } from '../foundation/content-format';
 import { sealContentAead, openContentAead } from '../crypto/content';
 import { verifyParsedContentSignature } from '../foundation/signature';
-import { signVerified, type DeviceSigner } from '../foundation/signing';
+import type { DeviceKeySigner } from '../crypto/device-signer';
+import { verifyDeviceSignatureEffect } from '../crypto/p384';
 import { documentKeyForScope, type DocumentKey } from './document-key';
 export {
   deriveDocumentKey,
@@ -38,7 +42,7 @@ const fail = (code: string) => Result.fail(new ContentError({ code }));
 function boundAuthority(
   view: LedgerView,
   scope: ContentScope,
-  signer: Bytes.SigningPublicKey,
+  signer: Bytes.DeviceId,
   mode: 'authenticate' | 'admit' | 'seal'
 ) {
   return Result.gen(function* () {
@@ -52,12 +56,12 @@ function boundAuthority(
       return yield* fail('content-context-mismatch');
     if (!isDocumentPurpose(scope.purpose)) return yield* fail('invalid-document-purpose');
     const author = yield* Result.mapError(
-      historicalContentIdentity(view, signer),
+      historicalDeviceIdentity(view, signer),
       () => new ContentError({ code: 'unauthorized' })
     );
     if (mode !== 'authenticate') {
       const permissions = yield* Result.mapError(
-        contentPermissions(view, signer),
+        deviceContentPermissions(view, signer),
         () => new ContentError({ code: 'unauthorized' })
       );
       const currentEpoch = view.inspectState().epoch.number;
@@ -71,7 +75,8 @@ function boundAuthority(
 export function sealDocument(input: {
   readonly scope: ContentScope;
   readonly documentKey: DocumentKey;
-  readonly signer: DeviceSigner;
+  /** The device's post-quantum signer; frames name its deviceId and carry its P-384 signature. */
+  readonly signer: DeviceKeySigner;
   /** Caller-owned synchronized genuine view lookup, with explicit full/endorsed provenance. */
   readonly ledger: () => Effect.Effect<LedgerView, ContentError>;
   readonly plaintext: Uint8Array;
@@ -87,12 +92,14 @@ export function sealDocument(input: {
       if (!(source instanceof Uint8Array) || source.byteLength > MAX_CONTENT_BYTES)
         return yield* Effect.fail(new ContentError({ code: 'content-too-large' }));
       const binding = yield* Effect.fromResult(copyContentAdditionalData(input.additionalData));
-      const borrowed = input.signer;
-      const signer = yield* Effect.fromResult(Bytes.signingPublicKey(borrowed.publicKey.toBytes()));
-      const capability: DeviceSigner = Object.freeze({
-        publicKey: signer,
-        sign: borrowed.sign.bind(borrowed),
-      });
+      const capability = input.signer;
+      const signer = yield* Effect.fromResult(
+        Result.mapError(
+          Bytes.deviceId(capability.deviceId),
+          () => new ContentError({ code: 'invalid-signer-device' })
+        )
+      );
+      const claimedKey = new Uint8Array(capability.keyBundle.signingPublicKey);
       const lookup = input.ledger;
       const continuationOffset = input.continuationOffset;
       return yield* Effect.acquireUseRelease(
@@ -101,10 +108,18 @@ export function sealDocument(input: {
           Effect.gen(function* () {
             const view = yield* lookup();
             yield* Effect.fromResult(boundAuthority(view, scope, signer, 'seal'));
+            const signingKey = yield* Effect.fromResult(
+              Result.mapError(
+                historicalDeviceSigningKey(view, signer),
+                () => new ContentError({ code: 'unauthorized' })
+              )
+            );
+            if (!bytesEqual(signingKey, claimedKey))
+              return yield* new ContentError({ code: 'invalid-signer-device' });
             const header: ContentHeader = {
               ...scope,
               docEpoch: 0,
-              device: keyId(signer.toBytes()),
+              signerDeviceId: keyId(signer.toBytes()),
               ...(continuationOffset === undefined ? {} : { continuationOffset }),
             };
             const prefix = yield* Effect.fromResult(encodeContentHeader(header));
@@ -113,9 +128,28 @@ export function sealDocument(input: {
             );
             plaintext.fill(0);
             const unsigned = concat([prefix, sealed.nonce, sealed.ciphertext]);
-            const message = yield* Effect.fromResult(contentSigningBytes(scope, unsigned, binding));
-            const signature = yield* signVerified(capability, message);
-            const frame = concat([unsigned, signature.toBytes()]);
+            const input = yield* Effect.fromResult(contentSignatureInput(scope, unsigned, binding));
+            const signature = yield* capability.signDevice(input.domain, input.encoding).pipe(
+              Effect.tap((signature) =>
+                verifyDeviceSignatureEffect(
+                  signingKey,
+                  input.domain,
+                  input.encoding,
+                  signature
+                ).pipe(
+                  Effect.mapError(
+                    (error) =>
+                      new ContentError({
+                        code:
+                          error._tag === 'NativeSignatureError'
+                            ? 'native-unavailable'
+                            : 'sign-failed',
+                      })
+                  )
+                )
+              )
+            );
+            const frame = concat([unsigned, signature]);
             const latest = yield* lookup();
             yield* Effect.fromResult(
               Result.mapError(
@@ -137,9 +171,15 @@ export function authenticateDocument(
   scope: ContentScope,
   frame: Uint8Array,
   additionalData?: Uint8Array
-) {
-  return Result.flatMap(parseContentFrame(frame, scope.purpose), (parsed) =>
-    authenticateParsed(view, scope, parsed, additionalData)
+): Effect.Effect<AuthenticatedContent, ContentError> {
+  const owned = Result.gen(function* () {
+    const ownedScope: ContentScope = Object.freeze({ ...scope });
+    const binding = yield* copyContentAdditionalData(additionalData);
+    const parsed = yield* parseContentFrame(frame, ownedScope.purpose);
+    return { ownedScope, binding, parsed };
+  });
+  return Effect.flatMap(Effect.fromResult(owned), ({ ownedScope, binding, parsed }) =>
+    authenticateParsed(view, ownedScope, parsed, binding)
   );
 }
 
@@ -148,7 +188,7 @@ declare const authenticatedContentBrand: unique symbol;
 export type AuthenticatedContent = Readonly<{
   readonly [authenticatedContentBrand]: true;
   readonly header: Readonly<ContentHeader>;
-  readonly author: ReturnType<typeof historicalContentIdentity> extends Result.Result<
+  readonly author: ReturnType<typeof historicalDeviceIdentity> extends Result.Result<
     infer A,
     unknown
   >
@@ -164,23 +204,37 @@ const authenticatedProofs = new WeakMap<
   }
 >();
 
+/** `scope`, `parsed` and `additionalData` are owned by the caller's entry point, never a borrowed argument. */
 function authenticateParsed(
   view: LedgerView,
-  scope: ContentScope,
+  scope: Readonly<ContentScope>,
   parsed: ParsedContentFrame,
-  additionalData?: Uint8Array
-): Result.Result<AuthenticatedContent, ContentError> {
-  return Result.gen(function* () {
-    const signer = yield* Result.mapError(
-      Bytes.signingPublicKey(parsed.unsigned.subarray(7, 39)),
-      () => new ContentError({ code: 'invalid-signing-key' })
+  additionalData: Uint8Array
+): Effect.Effect<AuthenticatedContent, ContentError> {
+  return Effect.gen(function* () {
+    const signer = yield* Effect.fromResult(
+      Result.mapError(
+        Bytes.deviceId(parsed.unsigned.subarray(7, 39)),
+        () => new ContentError({ code: 'invalid-signer-device' })
+      )
     );
-    const author = yield* boundAuthority(view, scope, signer, 'authenticate');
-    const metadata = yield* verifyParsedContentSignature(parsed, scope, signer, additionalData);
+    const author = yield* Effect.fromResult(boundAuthority(view, scope, signer, 'authenticate'));
+    const signingPublicKey = yield* Effect.fromResult(
+      Result.mapError(
+        historicalDeviceSigningKey(view, signer),
+        () => new ContentError({ code: 'unauthorized' })
+      )
+    );
+    const metadata = yield* verifyParsedContentSignature(
+      parsed,
+      scope,
+      { deviceId: keyId(signer.toBytes()), signingPublicKey },
+      additionalData
+    );
     const result = Object.freeze({
       header: Object.freeze({
         ...scope,
-        device: metadata.device,
+        signerDeviceId: metadata.signerDeviceId,
         docEpoch: 0 as const,
         ...(metadata.continuationOffset === undefined
           ? {}
@@ -189,7 +243,7 @@ function authenticateParsed(
       author,
     }) as AuthenticatedContent;
     authenticatedProofs.set(result, {
-      scope: Object.freeze({ ...scope }),
+      scope,
       parsed,
       additionalData,
     });
@@ -216,7 +270,8 @@ export function openAuthenticatedDocument(
   });
 }
 /** Host upload admission, distinct from new sealing, historical authentication and AEAD open.
- * The caller selects current genuine view, exact scope and authenticated principal.
+ * The caller selects current genuine view, exact scope and authenticated principal (its
+ * Ed25519 transport key until credentials move to deviceIds), which must have signed the frame.
  * Admission proves signature/current writing permission, never valid plaintext. */
 export function admitDocument(
   view: LedgerView,
@@ -224,13 +279,26 @@ export function admitDocument(
   frame: Uint8Array,
   authenticatedDevice: Bytes.SigningPublicKey,
   additionalData?: Uint8Array
-) {
-  return Result.gen(function* () {
-    const principal = yield* Bytes.signingPublicKey(authenticatedDevice.toBytes());
-    yield* boundAuthority(view, scope, principal, 'admit');
+): Effect.Effect<AuthenticatedContent, ContentError> {
+  return Effect.gen(function* () {
+    const transport = yield* Effect.fromResult(
+      Result.mapError(
+        Bytes.signingPublicKey(authenticatedDevice.toBytes()),
+        () => new ContentError({ code: 'invalid-signing-key' })
+      )
+    );
+    const principalHex = deviceIdOfTransportKey(view, transport);
+    if (principalHex === undefined) return yield* new ContentError({ code: 'unauthorized' });
+    const principal = yield* Effect.fromResult(
+      Result.mapError(
+        Bytes.deviceId(Uint8Array.from(principalHex.match(/../g)!, (byte) => parseInt(byte, 16))),
+        () => new ContentError({ code: 'unauthorized' })
+      )
+    );
+    yield* Effect.fromResult(boundAuthority(view, scope, principal, 'admit'));
     const authenticated = yield* authenticateDocument(view, scope, frame, additionalData);
-    if (authenticated.header.device !== keyId(principal.toBytes()))
-      return yield* fail('unauthorized');
+    if (authenticated.header.signerDeviceId !== keyId(principal.toBytes()))
+      return yield* new ContentError({ code: 'unauthorized' });
     return authenticated;
   });
 }
@@ -242,7 +310,7 @@ export function openDocument(
   frame: Uint8Array,
   additionalData?: Uint8Array
 ) {
-  return Result.flatMap(authenticateDocument(view, scope, frame, additionalData), (authenticated) =>
-    openAuthenticatedDocument(authenticated, documentKey)
+  return Effect.flatMap(authenticateDocument(view, scope, frame, additionalData), (authenticated) =>
+    Effect.fromResult(openAuthenticatedDocument(authenticated, documentKey))
   );
 }

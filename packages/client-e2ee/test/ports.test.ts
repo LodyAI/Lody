@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { ledgerSignerFor } from './ledger-signer';
 import { Effect, Layer, Result } from 'effect';
 import { Bytes, signGenesisRecord } from '@lody/e2ee-core/protocol';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
@@ -19,8 +20,7 @@ async function options(): Promise<PersonalCloudHostOptions> {
           encryptionPrivate: new Uint8Array(32).fill(9),
         });
         const signed = yield* signGenesisRecord({
-          signer: desktop,
-          encryptionPublicKey: desktop.enc,
+          signer: yield* ledgerSignerFor(desktop),
           initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(42))),
           membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
           userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(8))),

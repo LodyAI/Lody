@@ -185,11 +185,18 @@ _Requires `WorkspaceScope`, `DeviceIdentity`, `VerifiedLedger`,
 `LedgerSubmission`, `EpochCandidateStore`._
 
 Rotates the epoch key (`publish`), or removes a member and rotates in one
-signed record (`publishRemoving`, owner only).
+signed record (`publishRemoving`, owner only). `publishRevokingDevice(deviceId)`
+revokes another device of the signer's own membership and rotates in one tag 12
+record (owner or admin personal device); its envelopes go to the devices left
+after the revocation, the publisher included.
 
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
-envelopes and 2 MiB encoded bytes. Ledger records and endorsed snapshots keep
-their 32-item array limit.
+envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep
+their 32-item array limit. An endorsed snapshot has no fixed total size: the
+2 MiB of formats-v1 §7.2 limits each chunk. `verifyLedgerSnapshot`,
+`verifyWorkspaceInvitationSnapshot` and `decodeSnapshotV7` take the receiver's
+download `budget` (default: the bytes already held); a snapshot-origin `LedgerFeed`
+uses its `budget.maxBytes`; encoders accept an optional `budget`.
 
 `publishAbandoning(baseEpoch)` requires capability 2 and an Owner personal device. It reads the held, non-abandoned base key and signs tag11 through the same candidate/staging flow, skipping abandoned epochs in history recovery. The caller owns explicit confirmation. Every retry retains original bytes. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).
 
@@ -277,12 +284,18 @@ current (setup, test, replace, skip) and performs a restore. `revokeOtherRecover
 revokes every other recovery device of the membership from the verified ledger, for
 whole-vault replacement. A restore stops unless the
 ledger contains the package's `head` and `length` checkpoint. A recovery device
-admits a new personal device after installing authenticated epoch keys. It tries the current epoch first, then the highest available committed epoch and its complete history chain. Missing or invalid envelopes do not prevent admission when an older committed key is available; at epoch zero the authenticated recovery identity alone permits admission. `partialEpochKey` distinguishes this governance recovery from current-key readiness; `epoch` is the highest recovered epoch, or null if none. Newer epochs still need repair or abandonment; account restore retains a retryable `partial` marker until current-key recovery finishes. An epoch-zero envelope still in flight remains `Pending` without admitting a zero-key device. Ledger, native-crypto and storage failures remain failures. Each private package is canonical CBOR with `formatVersion: 1`; a missing or
-other version, or private keys that are not the exact 48-byte RFC 8410 PKCS#8
-Ed25519/X25519 encodings, fail with `invalid-input` before upload and on read.
+admits a new personal device after installing authenticated epoch keys. It tries the current epoch first, then the highest available committed epoch and its complete history chain. Missing or invalid envelopes do not prevent admission when an older committed key is available; at epoch zero the authenticated recovery identity alone permits admission. `partialEpochKey` distinguishes this governance recovery from current-key readiness; `epoch` is the highest recovered epoch, or null if none. Newer epochs still need repair or abandonment; account restore retains a retryable `partial` marker until current-key recovery finishes. An epoch-zero envelope still in flight remains `Pending` without admitting a zero-key device. Ledger, native-crypto and storage failures remain failures. Each private package is canonical CBOR with `formatVersion: 2`; a missing or
+other version, a `deviceId` that is not 64 lowercase hex characters, a `signatureSeed` that is
+not 32 bytes, a `transportPrivate` that is not the exact 48-byte RFC 8410 PKCS#8
+Ed25519 encoding, an `encryptionPublic` that is not a valid 1,216-byte X-Wing
+public key, an `encryptionPrivate` that is not a 32-byte X-Wing seed, or a
+`credentialSecret` that is not 32 bytes fail with `invalid-input` before upload and on read.
+Importing R derives its key set from `signatureSeed`, the X-Wing seed and the transport key, and
+fails with `authentication` unless the recomputed deviceId, `transportPublic` and `encryptionPublic`
+all match (formats-v1 §9).
 `deriveRecoveryAccessCredential` derives R's service access credential (HKDF-SHA256
-over R's seed, salt genesis, info `lody-e2ee/recovery-credential/v1\0` plus R's
-public key). Setup passes its SHA-256 to `submitOriginal` with R's admission and
+over R's independent 32-byte `credentialSecret`, salt genesis, info
+`lody-e2ee/recovery-credential/v2\0` plus `membershipId`). Setup passes its SHA-256 to `submitOriginal` with R's admission and
 `null` with every other record; `E2eeWorkspace` hands it to the platform's
 `registerRecoveryCredential` before submitting, because its ledger port carries no credential. The
 scheme is specified in the whitepaper's backup and recovery section and
@@ -305,8 +318,9 @@ journals its own admission by CAS.
 
 ## Documents
 
-Document content uses content v0: a signed header, XChaCha20-Poly1305 under a
-document key derived from the epoch key, and purpose-bound AAD.
+Document content uses content frame v1: a header naming the signer's deviceId,
+XChaCha20-Poly1305 under a document key derived from the epoch key, purpose-bound
+AAD and a device P-384 signature.
 
 - **Loro / streams-crdt**: `streamsDocumentBinding({ resource, model, writeEpoch })`
   (`@lody/e2ee-core/adapters/loro-streams`) is the payload-protection binding
@@ -335,14 +349,14 @@ failures propagate.
 
 ### Retained feed origin
 
-A retained origin contains this caller's local v5 export and source `offset`.
+A retained origin contains this caller's local v6 export and source `offset`.
 It preserves provenance, every verified hash already held by that view, and original
 epoch publications as a length-delimited binary table, without the CBOR array count limit.
 The retained codec and feed adapters share a 64 MiB ceiling; each feed still enforces
 its configured byte budget. Rebase therefore cannot discard anchors used by pending submissions,
 candidates or installations. These retained facts remain bounded by the feed byte budget;
 capacity failure preserves the existing cache and journals. Remote snapshots, comparison
-digests and local retained envelopes use v5. Snapshot imports invent no older hashes or
+digests and local retained envelopes use v6. Snapshot imports invent no older hashes or
 publications: current keys can arrive through the ordinary authenticated mailbox, and
 later ledger publications enable staging discovery normally.
 
@@ -369,12 +383,14 @@ commitment, disposing its temporary material instead of returning a secret to a 
 ## Execution intent
 
 `executionIntentBytes`, `signExecutionIntent` and `verifyExecutionIntent` sign what an
-encrypted input will run (owner decision 2026-11-10). The bytes are UTF-8
-`lody-e2ee/execution-intent/v1` followed by a zero byte, then the kind (1 member input,
+encrypted input will run (formats-v1 §14). The bytes are UTF-8
+`lody-e2ee/execution-intent/v2` followed by a zero byte, then the kind (1 member input,
 2 machine input, 3 schedule declaration, 4 permission response), the pinned genesis (32 bytes), four
 u16be-length-prefixed UTF-8 fields (workspace ID, target machine ID, scope, message ID,
-each at most 1,024 bytes) and the 32-byte SHA-256 of the canonical content. Nothing
-depends on a document operation, frame or epoch. A valid signature proves authorship
+each at most 1,024 bytes), the 32-byte SHA-256 of the canonical content, and the signer's
+40-byte verified ledger claim (`ledgerPosition` u64be in `0..2^53-1` followed by the
+32-byte `ledgerHead`). Signed with the device's ECDSA-P384/SHA-384 low-S key (`96 B`).
+Nothing depends on a document operation, frame or epoch. A valid signature proves authorship
 only; the verifier still checks the signer's current membership and permissions, and
 the execution journal still starts each message ID once.
 

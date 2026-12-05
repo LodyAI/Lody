@@ -1088,7 +1088,6 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
         } as never,
       });
 
-    // Path A: sync.close() rejects immediately before catalogSync.close() resolves.
     const fastFailManager = makeEncryptedManager();
     const releaseCatalog = Promise.withResolvers<void>();
     Object.assign(fastFailManager, {
@@ -1113,7 +1112,6 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     releaseCatalog.resolve();
     await expect(fastCleanup).rejects.toThrow(/Roost cloud history drain/);
 
-    // Path B: prior pauseRoostCloudHistory() fails drain, then cleanUp() runs later.
     const priorFailManager = makeEncryptedManager();
     Object.assign(priorFailManager, {
       roostCloudHistory: {
@@ -2641,7 +2639,6 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     await expect(sessionFailManager.cleanUp()).rejects.toThrow(/Session sess-roost-fail/);
     expect(sessionFailStopRpc).toBe(1);
     expect(sessionFailClosed).toBe(0);
-    // Unconfirmed Roost backend disposal latches fail-closed across retries so leaseE2eeIdentity is never released early.
     failBackendDestroy = false;
     await expect(sessionFailManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
     expect(sessionFailClosed).toBe(0);
@@ -2705,7 +2702,6 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     await Promise.resolve();
     expect(transientReadClosed).toBe(1);
 
-    // Recoverable slow native lease-release timeout holds encryptedWorkspace until releaseSettled resolves true.
     let recoverableClosed = 0;
     const releaseSettledGate = Promise.withResolvers<boolean>();
     const recoverableManager = makeManager({
@@ -2728,16 +2724,23 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
         unsubscribe: () => {},
       },
     });
-    await expect(recoverableManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    const boundedStop = Promise.withResolvers<unknown>();
+    const removalDrain = recoverableManager.drainForEncryptedRemoval(async () => {
+      try {
+        await recoverableManager.cleanUp();
+      } catch (error) {
+        boundedStop.resolve(error);
+        throw error;
+      }
+    });
+    expect(await boundedStop.promise).toMatchObject({
+      message: expect.stringContaining('Roost cloud history drain'),
+    });
     expect(recoverableClosed).toBe(0);
     releaseSettledGate.resolve(true);
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await removalDrain;
     expect(recoverableClosed).toBe(1);
 
-    // createSessionBackend refuses destroyed SessionDocuments and deduplicates disposal when destroyed mid-creation.
     const { createSessionBackend, disposeSessionBackend } =
       await import('../src/session/session-backend');
     await expect(
@@ -2771,7 +2774,6 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     await disposePromise;
     expect(disposeCalls).toBe(1);
 
-    // Recoverable releaseSettled that already resolved true before cleanUp finishes still closes encryptedWorkspace.
     let alreadySettledClosed = 0;
     const alreadySettledManager = makeManager({
       drainBudgetMs: 100,
@@ -2796,7 +2798,6 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     await alreadySettledManager.cleanUp();
     expect(alreadySettledClosed).toBe(1);
 
-    // Recoverable releaseSettled that resolves true before pauseRoostCloudHistory resumes sync without stranding it.
     let resumedSyncCount = 0;
     const pauseRecoveryManager = makeManager({
       drainBudgetMs: 100,

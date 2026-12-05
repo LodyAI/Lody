@@ -328,6 +328,50 @@ describe('schedule-save-blockers', () => {
       ).toContain(en['schedules.requireOwnedMachine']);
       expect(
         collectScheduleSaveBlockers(
+          ready({
+            machine: {
+              ...machine!,
+              ownerUserId: 'svc_ws_ws-1',
+              protocolCapabilities: {
+                ...machine!.protocolCapabilities,
+                managedCloudSchedules: 1,
+              },
+            },
+            machineIsReadyCloudMachine: true,
+          }),
+          t
+        )
+      ).toEqual([]);
+      const { managedCloudSchedules: _omitted, ...legacyProtocolCapabilities } =
+        machine!.protocolCapabilities ?? {};
+      expect(
+        collectScheduleSaveBlockers(
+          ready({
+            machine: {
+              ...machine!,
+              ownerUserId: 'svc_ws_ws-1',
+              protocolCapabilities: legacyProtocolCapabilities,
+            },
+            machineIsReadyCloudMachine: true,
+          }),
+          t
+        )
+      ).toContain(en['cloudMachines.schedules.upgrade']);
+      expect(
+        collectScheduleSaveBlockers(
+          ready({
+            machine: {
+              ...machine!,
+              ownerUserId: 'owner',
+              protocolCapabilities: legacyProtocolCapabilities,
+            },
+            machineIsCloudMachine: true,
+          }),
+          t
+        )
+      ).toContain(en['cloudMachines.schedules.upgrade']);
+      expect(
+        collectScheduleSaveBlockers(
           ready({ machine: { ...machine!, protocolCapabilities: {} } }),
           t
         )

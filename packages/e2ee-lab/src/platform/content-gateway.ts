@@ -3,10 +3,8 @@ import { Bytes } from '@lody/e2ee-core';
 import { type LedgerView } from '@lody/e2ee-core';
 import { contentPermissions, requireLedgerContinuation } from '@lody/e2ee-core/protocol';
 import {
-  admitStreamsSnapshot,
   admitStreamsSnapshotEffect,
   authenticateStreamsSnapshotEffect,
-  admitStreamsUpdateBatch,
   admitStreamsUpdateBatchEffect,
 } from '@lody/e2ee-core/host';
 import {
@@ -177,6 +175,19 @@ export const makeLabContentGateway = Effect.fnUntraced(function* (input: {
       headers: accepted ? [['stream-snapshot-offset', accepted.offset]] : [],
     });
   });
+  /** After every awaited signature check: the genuine current view continues the admitted one
+   * and still lets the principal write. Callers dispatch with no await in between. */
+  const writable = (admitted: LedgerView, principal: Bytes.SigningPublicKey) =>
+    Effect.gen(function* () {
+      const fresh = yield* current();
+      yield* Effect.fromResult(requireLedgerContinuation(admitted, fresh)).pipe(
+        Effect.mapError(() => new LabContentGatewayError({ status: 403 }))
+      );
+      const permission = yield* Effect.fromResult(contentPermissions(fresh, principal)).pipe(
+        Effect.mapError(() => new LabContentGatewayError({ status: 403 }))
+      );
+      if (!permission.mayWriteDocument) return yield* new LabContentGatewayError({ status: 403 });
+    });
   const write = (request: Request & { readonly method: 'PUT' | 'POST' }) =>
     operations.run(
       serial.withPermit(
@@ -185,20 +196,12 @@ export const makeLabContentGateway = Effect.fnUntraced(function* (input: {
             method = request.method;
           if (!['PUT', 'POST'].includes(method) || (method === 'PUT' && body.length))
             return yield* new LabContentGatewayError({ status: 403 });
-          const authorize = Effect.fnUntraced(function* (nativeSignature: boolean) {
-            const view = yield* current(),
-              permission = yield* Effect.fromResult(contentPermissions(view, principal));
-            if (!permission.mayWriteDocument)
-              return yield* new LabContentGatewayError({ status: 403 });
-            if (method === 'POST') {
-              const admission = { genesis: anchor, resource, model, view, device: principal, body };
-              if (nativeSignature) yield* admitStreamsUpdateBatchEffect(admission);
-              else yield* Effect.fromResult(admitStreamsUpdateBatch(admission));
-            }
-            return undefined;
-          });
-          yield* authorize(true);
-          yield* authorize(false);
+          const view = yield* current();
+          if (method === 'POST') {
+            const admission = { genesis: anchor, resource, model, view, device: principal, body };
+            yield* admitStreamsUpdateBatchEffect(admission);
+          }
+          yield* writable(view, principal);
           return yield* invoke(url, method, method === 'POST' ? body : undefined);
         })
       )
@@ -254,11 +257,10 @@ export const makeLabContentGateway = Effect.fnUntraced(function* (input: {
             if (!row) {
               // Importing an unrecorded native snapshot is a new admission, not an old
               // receipt. Require current permission and the original credential cutoff.
+              const admitted = yield* current();
+              yield* admitStreamsSnapshotEffect(admission(admitted));
+              yield* writable(admitted, principal);
               yield* credentialsValid();
-              yield* admitStreamsSnapshotEffect(admission(yield* current()));
-              const fresh = yield* current();
-              yield* credentialsValid();
-              yield* Effect.fromResult(admitStreamsSnapshot(admission(fresh)));
               row = yield* store.reserve({ offset, signer, body, issuedAt, expiresAt });
             }
             yield* store.accept(row);
@@ -271,12 +273,13 @@ export const makeLabContentGateway = Effect.fnUntraced(function* (input: {
           if (tail.status !== 200 || !(yield* snapshotBoundary(offset)))
             return yield* new LabContentGatewayError({ status: 409 });
           if (!row) row = yield* store.reserve({ offset, signer, body, issuedAt, expiresAt });
-          // HEAD and fixed native verification awaited: recheck the genuine current
-          // epoch/writer and original credential window immediately before dispatch.
-          const fresh = yield* current();
+          const admitted = yield* current();
+          yield* admitStreamsSnapshotEffect(admission(admitted));
+          // After the last signature verification only `writable` awaits (ledger refresh);
+          // permission and both credential windows are then checked synchronously before dispatch.
+          yield* writable(admitted, principal);
           yield* credentialsValid();
           yield* credentialsValid(row);
-          yield* Effect.fromResult(admitStreamsSnapshot(admission(fresh)));
           if (row.body === null) return yield* new LabContentGatewayError({ status: 409 });
           const reply = yield* invoke(
             `${url}/snapshot/${encodeURIComponent(offset)}`,

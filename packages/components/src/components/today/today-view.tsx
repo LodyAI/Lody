@@ -358,6 +358,7 @@ export function TodayView(props: {
     const created = new TodayEditorController(cache);
     const workspaceId = runtime?.workspaceId ?? null;
     created.workspaceId = workspaceId;
+    created.workspaceSlug = runtime?.workspaceSlug ?? workspaceSlug ?? null;
     created.mentionText = (mention) =>
       todayMentionMarkdown(mention, {
         workspaceId,
@@ -381,6 +382,9 @@ export function TodayView(props: {
       setController(null);
     };
   }, [cache, jotai]);
+  useEffect(() => {
+    if (controller) controller.workspaceSlug = runtime?.workspaceSlug ?? workspaceSlug ?? null;
+  }, [controller, runtime?.workspaceSlug, workspaceSlug]);
   useEffect(() => {
     if (controller) controller.mobile = isMobile;
   }, [controller, isMobile]);

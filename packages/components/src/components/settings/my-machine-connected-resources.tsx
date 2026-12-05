@@ -222,7 +222,7 @@ function MachineConnectedResourcesContent({
       size="small"
       onClick={onManageAgents}
     >
-      {t('settings.machines.manageAgents', 'Manage in Agents')}
+      {t('settings.machines.manageAgents', 'Manage in AI Providers')}
     </Button>
   ) : null;
 
@@ -401,7 +401,7 @@ function MachineConnectedResourcesContent({
                 size="small"
                 onClick={onManageAgents}
               >
-                {t('settings.machines.manageAgents', 'Manage in Agents')}
+                {t('settings.machines.manageAgents', 'Manage in AI Providers')}
               </Button>
             ) : null}
           </div>

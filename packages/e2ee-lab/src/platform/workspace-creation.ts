@@ -3,11 +3,11 @@ import { isAbsolute } from 'node:path';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Data, Effect, Result, Semaphore } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { type LedgerCheckpoint } from '@lody/e2ee-core';
+import { type LedgerTip } from '@lody/e2ee-core';
 import {
   decodeRecord,
   hashRecordBytes,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   requireLedgerContinuation,
   verifyLedgerEffect,
 } from '@lody/e2ee-core/protocol';
@@ -40,7 +40,7 @@ export const makeLabWorkspaceCreation = Effect.fnUntraced(function* (input: {
   readonly path: string;
   readonly mode: 'create' | 'open';
   readonly genesisRecord: Uint8Array;
-  readonly minimum?: LedgerCheckpoint;
+  readonly minimum?: LedgerTip;
   readonly baseUrl: string;
   readonly registry: Effect.Success<ReturnType<typeof makeLabWorkspaceRegistry>>;
   readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
@@ -72,7 +72,9 @@ export const makeLabWorkspaceCreation = Effect.fnUntraced(function* (input: {
   const original = new Uint8Array(input.genesisRecord);
   const decoded = yield* Effect.fromResult(decodeRecord(original));
   if (decoded.body.type !== 'genesis') return yield* fail('invalid-input');
-  const signer = decoded.body.signer;
+  const signer = yield* Effect.fromResult(
+    Bytes.signingPublicKey(decoded.body.keyBundle.transportPublicKey)
+  );
   const genesis = yield* Effect.fromResult(Bytes.genesisHash(hashRecordBytes(original).toBytes()));
   const initial = { head: hashRecordBytes(original), length: 1 };
   let view = yield* verifyLedgerEffect({
@@ -236,9 +238,7 @@ export const makeLabWorkspaceCreation = Effect.fnUntraced(function* (input: {
       length: loaded.count,
     },
   });
-  const minimumObserved = minimum
-    ? yield* Effect.fromResult(hasVerifiedCheckpoint(view, minimum))
-    : true;
+  const minimumObserved = minimum ? yield* Effect.fromResult(hasVerifiedTip(view, minimum)) : true;
   let saved = loaded;
   // A genuine suffix can be known before its checkpoint is durable. Keep that
   // knowledge even if SQL fails: the older durable prefix must not authorize
@@ -290,7 +290,7 @@ export const makeLabWorkspaceCreation = Effect.fnUntraced(function* (input: {
         checkpoint: { head, length: records.length },
       });
       yield* Effect.fromResult(requireLedgerContinuation(observedFloor, next));
-      if (minimum && !(yield* Effect.fromResult(hasVerifiedCheckpoint(next, minimum))))
+      if (minimum && !(yield* Effect.fromResult(hasVerifiedTip(next, minimum))))
         return yield* fail('corrupt');
       observedFloor = next;
       const candidate: typeof saved = {

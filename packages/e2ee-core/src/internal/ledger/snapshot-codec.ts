@@ -1,46 +1,50 @@
 import { Chunk, HashMap, HashSet, Result } from 'effect';
-import { sha256 } from '@noble/hashes/sha2.js';
 import * as Bytes from '../foundation/bytes';
 import { concat } from '../foundation/concat';
 import {
   bytesEqual,
-  decodeRetainedCbor,
   decodeSnapshotCbor,
-  encodeRetainedCbor,
   encodeSnapshotCbor,
   type CborValue,
 } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
-import { retainedSigningPublicKey } from '../foundation/owned-bytes';
 import { verifySignature } from '../foundation/signature';
+import { deviceKeyBundle } from '../crypto/device-keys';
 import { LedgerError } from './errors';
 import { decodeMachineId, encodeMachineId } from './machine-id';
-import { hashRecordBytes, fail, type DeviceKind, type Role } from './records';
+import { fail } from './records';
 import {
-  SUPPORTED_CAPABILITIES,
+  activeDevice,
   hashAt,
   stateGet,
-  type InternalState,
-  type Member,
+  transportKeyOf,
+  type ComponentKeyDigests,
   type Device,
   type DeviceRecord,
   type EpochHistoryPacket,
+  type InternalState,
+  type Member,
 } from './policy';
+import {
+  authorizationStateDigest,
+  decodeRetainedStateV7,
+  decodeSnapshotV7,
+  encodeRetainedStateV7,
+  encodeSnapshotV7,
+  type AuthorizationTables,
+  type DeviceEntry,
+  type MembershipEntry,
+} from './state-v7';
 
 const domain = (name: string) => new TextEncoder().encode(`lody-e2ee/${name}\0`);
 const lift = <A>(r: Result.Result<A, { readonly code: LedgerError['code'] }>) =>
   Result.mapError(r, (e) => new LedgerError({ code: e.code }));
 /**
- * Format versions of the compact authorization-state encoding `S`. Current-only:
- * decoders reject every other version as `unknown-version`. Version 5 also preserves declared capabilities; older layouts
- * cannot restore those facts and are rejected without migration.
+ * Endorsed snapshot envelope version. Until checkpoints replace endorsements,
+ * the endorsement wraps a snapshot v7 body (formats-v1 §7.1) and is still
+ * signed with the endorser's Ed25519 transport key under `snapshot/v1`.
  */
-const SNAPSHOT_BODY_VERSION = 5;
-/** Local-only 9-element retained envelope version; snapshot bodies and digests also use v5. */
-const RETAINED_VERSION = 5;
-const DIGEST_DOMAIN = 'snapshot-digest/v5';
-const digestOfBody = (body: Uint8Array) =>
-  lift(Bytes.recordHash(sha256(concat([domain(DIGEST_DOMAIN), body]))));
+const SNAPSHOT_ENVELOPE_VERSION = 7;
 const array = (v: CborValue | undefined): Result.Result<readonly CborValue[], LedgerError> =>
   Array.isArray(v) ? Result.succeed(v) : fail('canonical');
 const uint = (v: CborValue | undefined): Result.Result<number, LedgerError> =>
@@ -49,15 +53,7 @@ const uint = (v: CborValue | undefined): Result.Result<number, LedgerError> =>
     : fail('canonical');
 const exact = (v: CborValue | undefined, n: number): Result.Result<Uint8Array, LedgerError> =>
   v instanceof Uint8Array && v.length === n ? Result.succeed(v) : fail('canonical');
-const cmp = (a: Uint8Array, b: Uint8Array) => {
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    const n = a[i]! - b[i]!;
-    if (n) return n;
-  }
-  return a.length - b.length;
-};
 const id = (v: { toBytes(): Uint8Array }) => keyId(v.toBytes());
-// Lowercase hex digit value: '0'-'9' keep their low nibble, 'a'-'f' add 9.
 const nibble = (c: number) => (c & 0xf) + (c >> 6) * 9;
 const raw = (s: string) => {
   const bytes = new Uint8Array(s.length / 2);
@@ -65,10 +61,6 @@ const raw = (s: string) => {
     bytes[i] = (nibble(s.charCodeAt(2 * i)) << 4) | nibble(s.charCodeAt(2 * i + 1));
   return bytes;
 };
-// Same-length lowercase hex sorts exactly like its bytes.
-const byKey = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-const roles: readonly Role[] = ['owner', 'admin', 'member', 'guest'];
-const kinds: readonly DeviceKind[] = ['personal', 'machine', 'recovery'];
 
 /** Independent authenticated contact and expected position; never obtained from the snapshot/journal itself. */
 export interface SnapshotIdentityPin {
@@ -145,106 +137,234 @@ export const snapshotSigningBytes = (body: Uint8Array) => concat([domain('snapsh
 /** Exact bytes an endorser signs to attest a head. */
 export const headAttestationSigningBytes = (genesis: Bytes.GenesisHash, head: Bytes.RecordHash) =>
   concat([domain('head-attest/v1'), genesis.toBytes(), head.toBytes()]);
-/**
- * Fixed-width rows of the authorization state `S`, concatenated per table:
- *
- * - memberships, by membership ID: ID (16) | user ID (32) | role (1),
- *   role 0 = removed, 1 owner, 2 admin, 3 member, 4 guest;
- * - devices, by signing key: signing key (32) | encryption key (32) |
- *   membership index (u32 BE) | kind (1: 0 personal, 1 machine, 2 recovery) |
- *   active (1: 0 retired, 1 current);
- * - machine bindings for every historical machine, by device index: device index
- *   (u32 BE) | UTF-8 byte length (u16 BE) | exact UTF-8 (1..256 bytes);
- * - joins, by device index: device index (u32 BE) | request ID (16);
- * - epoch commitments 0..n (32 each) and history packets 1..n (72 each).
- *
- * Each fact is stored once. Used keys, membership IDs, closed joins and
- * commitments are the tables themselves; current members and devices are the
- * rows with a nonzero role or active flag.
- */
-const MEMBERSHIP_ROW = 49;
-const DEVICE_ROW = 70;
-const JOIN_ROW = 20;
-const COMMITMENT_ROW = 32;
-const PACKET_ROW = 72;
-const writeIndex = (out: Uint8Array, at: number, value: number) =>
-  new DataView(out.buffer, out.byteOffset).setUint32(at, value);
-const readIndex = (bytes: Uint8Array, at: number) =>
-  new DataView(bytes.buffer, bytes.byteOffset).getUint32(at);
-function authState(s: InternalState): CborValue {
-  const membershipKeys = [...HashMap.keys(s.membershipUsers)].sort(byKey);
-  const membershipIndex = new Map(membershipKeys.map((key, index) => [key, index]));
-  const memberships = new Uint8Array(membershipKeys.length * MEMBERSHIP_ROW);
-  membershipKeys.forEach((key, index) => {
-    const at = index * MEMBERSHIP_ROW;
-    memberships.set(raw(key), at);
-    memberships.set(stateGet(s.membershipUsers, key)!.toBytes(), at + 16);
-    const member = stateGet(s.members, key);
-    memberships[at + 48] = member ? roles.indexOf(member.role) + 1 : 0;
-  });
-  const deviceKeys = [...HashMap.keys(s.deviceHistory)].sort(byKey);
-  const deviceIndex = new Map(deviceKeys.map((key, index) => [key, index]));
-  const devices = new Uint8Array(deviceKeys.length * DEVICE_ROW);
-  const machineRows: Uint8Array[] = [];
-  deviceKeys.forEach((key, index) => {
-    const at = index * DEVICE_ROW;
-    const record = stateGet(s.deviceHistory, key)!;
-    devices.set(raw(key), at);
-    devices.set(record.encryptionPublicKey.toBytes(), at + 32);
-    writeIndex(devices, at + 64, membershipIndex.get(id(record.membershipId))!);
-    const current = stateGet(s.devices, key);
-    devices[at + 68] = kinds.indexOf(record.kind);
-    devices[at + 69] = current ? 1 : 0;
-    if (record.kind === 'machine') {
-      const machineId = Result.getOrThrow(encodeMachineId(record.machineId));
-      const binding = new Uint8Array(6 + machineId.length);
-      writeIndex(binding, 0, index);
-      new DataView(binding.buffer).setUint16(4, machineId.length);
-      binding.set(machineId, 6);
-      machineRows.push(binding);
+
+const ROLE_OF: Readonly<Record<Member['role'], MembershipEntry['role']>> = {
+  owner: 'owner',
+  admin: 'admin',
+  member: 'member',
+  guest: 'guest',
+};
+/** The canonical authorization tables of a state (formats-v1 §6.2, §7.1). */
+export function tablesOf(s: InternalState): Result.Result<AuthorizationTables, LedgerError> {
+  return Result.gen(function* () {
+    const memberships: MembershipEntry[] = [];
+    for (const [key, userId] of s.membershipUsers) {
+      const member = stateGet(s.members, key);
+      memberships.push({
+        membershipId: raw(key),
+        userId: userId.toBytes(),
+        role: member ? ROLE_OF[member.role] : 'removed',
+      });
     }
+    const devices: DeviceEntry[] = [];
+    for (const [key, row] of s.deviceHistory) {
+      const active = activeDevice(s, key);
+      const machine =
+        row.kind === 'machine'
+          ? {
+              generationId: (row.generationId ?? row.deviceId).toBytes(),
+              machineId: yield* encodeMachineId(row.machineId),
+            }
+          : undefined;
+      devices.push({
+        deviceId: row.deviceId.toBytes(),
+        membershipId: row.membershipId.toBytes(),
+        kind: row.kind,
+        active: !!active,
+        mlDsaKeyDigest: row.digests.mlDsa.toBytes(),
+        controlP384KeyDigest: row.digests.controlP384.toBytes(),
+        signingP384KeyDigest: row.digests.signingP384.toBytes(),
+        encryptionKeyDigest: row.digests.encryption.toBytes(),
+        transportKeyDigest: row.digests.transport.toBytes(),
+        machine,
+        signingPublicKey: row.signingPublicKey,
+        ...(active
+          ? {
+              controlPublicKey: active.keyBundle.controlPublicKey,
+              encryptionPublicKey: active.keyBundle.encryptionPublicKey,
+              transportPublicKey: active.keyBundle.transportPublicKey,
+            }
+          : {}),
+      });
+    }
+    const closedJoins = [...s.closedJoins].map((join) => {
+      const [device, request] = join.split(':');
+      return { deviceId: raw(device!), requestId: raw(request!) };
+    });
+    const epochs = [...s.historyPackets].map(([, row]) => ({
+      epoch: row.epoch,
+      commitment: row.commitment.toBytes(),
+      ...(row.epoch === 0 ? {} : { packet: row.packet }),
+      ...(row.baseEpoch !== undefined ? { baseEpoch: row.baseEpoch } : {}),
+    }));
+    return {
+      genesis: s.genesis.toBytes(),
+      position: s.hashesOffset + s.hashes.length - 1,
+      head: hashAt(s, s.hashes.length - 1)!.toBytes(),
+      rotationRequired: s.epoch.rotationRequired,
+      capabilities: [...s.capabilities].sort((a, b) => a - b),
+      memberships,
+      devices,
+      closedJoins,
+      epochs,
+    };
   });
-  const joinRows = [...s.closedJoins]
-    .map((join) => {
-      const split = join.indexOf(':');
-      return [deviceIndex.get(join.slice(0, split))!, raw(join.slice(split + 1))] as const;
-    })
-    .sort(([a], [b]) => a - b);
-  const joins = new Uint8Array(joinRows.length * JOIN_ROW);
-  joinRows.forEach(([device, request], index) => {
-    writeIndex(joins, index * JOIN_ROW, device);
-    joins.set(request, index * JOIN_ROW + 4);
-  });
-  const epochs = s.epoch.number + 1;
-  const commitments = new Uint8Array(epochs * COMMITMENT_ROW);
-  const packets = new Uint8Array((epochs - 1) * PACKET_ROW);
-  for (let epoch = 0; epoch < epochs; epoch++) {
-    const row = stateGet(s.historyPackets, epoch)!;
-    commitments.set(row.commitment.toBytes(), epoch * COMMITMENT_ROW);
-    if (epoch > 0) packets.set(row.packet, (epoch - 1) * PACKET_ROW);
-  }
-  return [
-    memberships,
-    devices,
-    joins,
-    commitments,
-    packets,
-    s.epoch.rotationRequired,
-    concat(machineRows),
-    [...s.capabilities].sort((a, b) => a - b),
-    concat(
-      [...s.historyPackets]
-        .filter(([, row]) => row.baseEpoch !== undefined)
-        .sort(([a], [b]) => a - b)
-        .map(([epoch, row]) => {
-          const bytes = new Uint8Array(8);
-          writeIndex(bytes, 0, epoch);
-          writeIndex(bytes, 4, row.baseEpoch!);
-          return bytes;
-        })
-    ),
-  ];
 }
+/** Canonical authorization-state digest (formats-v1 §6.3) of a state at its own head. */
+export function stateDigestOf(s: InternalState): Result.Result<Bytes.RecordHash, LedgerError> {
+  return Result.gen(function* () {
+    const digest = yield* authorizationStateDigest(yield* tablesOf(s));
+    return yield* lift(Bytes.recordHash(digest.stateDigest));
+  });
+}
+/** The digest a checkpoint after this state's head must carry (formats-v1 §4.7). */
+export function checkpointStateDigest(
+  s: InternalState
+): Result.Result<Bytes.StateDigest, LedgerError> {
+  return Result.flatMap(stateDigestOf(s), (digest) => lift(Bytes.stateDigest(digest.toBytes())));
+}
+
+/** Rebuilds private replay state from verified tables; the caller sets hashes and provenance. */
+function stateFromTables(
+  tables: AuthorizationTables,
+  genesis: Bytes.GenesisHash,
+  verification: InternalState['verification']
+): Result.Result<InternalState, LedgerError> {
+  return Result.gen(function* () {
+    let members = HashMap.empty<string, Member>(),
+      membershipUsers = HashMap.empty<string, Bytes.UserId>(),
+      memberUsers = HashSet.empty<string>();
+    let owner: Bytes.MembershipId | undefined;
+    for (const row of tables.memberships) {
+      const membershipId = yield* lift(Bytes.membershipId(row.membershipId));
+      const userId = yield* lift(Bytes.userId(row.userId));
+      membershipUsers = HashMap.set(membershipUsers, id(membershipId), userId);
+      if (row.role === 'removed') continue;
+      members = HashMap.set(members, id(membershipId), Object.freeze({ userId, role: row.role }));
+      memberUsers = HashSet.add(memberUsers, id(userId));
+      if (row.role === 'owner') owner = membershipId;
+    }
+    if (!owner) return yield* fail('canonical');
+    let deviceHistory = HashMap.empty<string, DeviceRecord>(),
+      transportIndex = HashMap.empty<string, string>(),
+      usedComponentKeys = HashSet.empty<string>(),
+      devices = HashMap.empty<string, Device>(),
+      activeDeviceIds = HashMap.empty<string, string>(),
+      machineDevices = HashMap.empty<string, string>();
+    for (const row of tables.devices) {
+      const deviceId = yield* lift(Bytes.deviceId(row.deviceId));
+      const membershipId = yield* lift(Bytes.membershipId(row.membershipId));
+      const digests: ComponentKeyDigests = Object.freeze({
+        mlDsa: yield* lift(Bytes.recordHash(row.mlDsaKeyDigest)),
+        controlP384: yield* lift(Bytes.recordHash(row.controlP384KeyDigest)),
+        signingP384: yield* lift(Bytes.recordHash(row.signingP384KeyDigest)),
+        encryption: yield* lift(Bytes.recordHash(row.encryptionKeyDigest)),
+        transport: yield* lift(Bytes.recordHash(row.transportKeyDigest)),
+      });
+      const machine = row.machine
+        ? {
+            machineId: yield* decodeMachineId(row.machine.machineId),
+            generationId: yield* lift(Bytes.deviceId(row.machine.generationId)),
+          }
+        : undefined;
+      let transportPublicKey: Bytes.SigningPublicKey | undefined;
+      if (row.active) {
+        const bundle = yield* lift(
+          deviceKeyBundle({
+            controlPublicKey: row.controlPublicKey,
+            signingPublicKey: row.signingPublicKey,
+            encryptionPublicKey: row.encryptionPublicKey,
+            transportPublicKey: row.transportPublicKey,
+          })
+        );
+        transportPublicKey = transportKeyOf(bundle);
+        const transport = keyId(bundle.transportPublicKey);
+        devices = HashMap.set(
+          devices,
+          transport,
+          Object.freeze({
+            deviceId,
+            keyBundle: bundle,
+            membershipId,
+            kind: row.kind,
+            encryptionPublicKey: yield* lift(Bytes.encryptionPublicKey(bundle.encryptionPublicKey)),
+            ...(machine ? { machineId: machine.machineId } : {}),
+          })
+        );
+        activeDeviceIds = HashMap.set(activeDeviceIds, id(deviceId), transport);
+        if (machine) machineDevices = HashMap.set(machineDevices, machine.machineId, id(deviceId));
+      }
+      deviceHistory = HashMap.set(
+        deviceHistory,
+        id(deviceId),
+        Object.freeze({
+          deviceId,
+          kind: row.kind,
+          ...(machine ?? {}),
+          membershipId,
+          digests,
+          signingPublicKey: new Uint8Array(row.signingPublicKey),
+          ...(transportPublicKey ? { transportPublicKey } : {}),
+        })
+      );
+      transportIndex = HashMap.set(transportIndex, id(digests.transport), id(deviceId));
+      usedComponentKeys = HashSet.union(
+        usedComponentKeys,
+        HashSet.fromIterable([
+          'mldsa:' + id(digests.mlDsa),
+          'p384:' + id(digests.controlP384),
+          'p384:' + id(digests.signingP384),
+          'xwing:' + id(digests.encryption),
+          'transport:' + id(digests.transport),
+        ])
+      );
+    }
+    let historyPackets = HashMap.empty<number, EpochHistoryPacket>(),
+      usedCommitments = HashSet.empty<string>();
+    let current: EpochHistoryPacket | undefined;
+    for (const row of tables.epochs) {
+      const commitment = yield* lift(Bytes.epochCommitment(row.commitment));
+      const packet: EpochHistoryPacket = Object.freeze({
+        epoch: row.epoch,
+        ...(row.baseEpoch !== undefined ? { baseEpoch: row.baseEpoch } : {}),
+        commitment,
+        packet: new Uint8Array(row.packet ?? new Uint8Array()),
+      });
+      historyPackets = HashMap.set(historyPackets, row.epoch, packet);
+      usedCommitments = HashSet.add(usedCommitments, id(commitment));
+      if (!current || row.epoch > current.epoch) current = packet;
+    }
+    if (!current) return yield* fail('canonical');
+    return {
+      historyPackets,
+      genesis,
+      owner,
+      capabilities: HashSet.fromIterable(tables.capabilities),
+      members,
+      devices,
+      activeDeviceIds,
+      machineDevices,
+      epoch: Object.freeze({
+        number: current.epoch,
+        keyCommitment: current.commitment,
+        rotationRequired: tables.rotationRequired,
+      }),
+      membershipUsers,
+      deviceHistory,
+      transportIndex,
+      usedComponentKeys,
+      memberUsers,
+      closedJoins: HashSet.fromIterable(
+        tables.closedJoins.map((row) => `${keyId(row.deviceId)}:${keyId(row.requestId)}`)
+      ),
+      usedCommitments,
+      hashes: Chunk.empty(),
+      hashesOffset: 0,
+      verification,
+    };
+  });
+}
+
 function eligible(s: InternalState, signer: Bytes.SigningPublicKey) {
   const device = stateGet(s.devices, id(signer));
   const member = device && stateGet(s.members, id(device.membershipId));
@@ -257,14 +377,15 @@ export function proposalOf(
   return Result.gen(function* () {
     if (!eligible(s, signer)) return yield* fail('unauthorized');
     const head = hashAt(s, s.hashes.length - 1)!;
+    const snapshot = yield* encodeSnapshotV7(yield* tablesOf(s));
     const bodyBytes = yield* lift(
       encodeSnapshotCbor([
-        SNAPSHOT_BODY_VERSION,
+        SNAPSHOT_ENVELOPE_VERSION,
         s.genesis.toBytes(),
         s.hashesOffset + s.hashes.length,
         head.toBytes(),
         signer.toBytes(),
-        authState(s),
+        snapshot,
       ])
     );
     return {
@@ -272,22 +393,6 @@ export function proposalOf(
       signingBytes: snapshotSigningBytes(bodyBytes),
       headAttestationSigningBytes: headAttestationSigningBytes(s.genesis, head),
     };
-  });
-}
-/** Digest of protocol, genesis, length, head and actual authorization state; it names no signer. */
-export function stateDigestOf(s: InternalState): Result.Result<Bytes.RecordHash, LedgerError> {
-  return Result.gen(function* () {
-    const head = hashAt(s, s.hashes.length - 1)!;
-    const body = yield* lift(
-      encodeSnapshotCbor([
-        SNAPSHOT_BODY_VERSION,
-        s.genesis.toBytes(),
-        s.hashesOffset + s.hashes.length,
-        head.toBytes(),
-        authState(s),
-      ])
-    );
-    return yield* digestOfBody(body);
   });
 }
 export function noteOf(
@@ -317,47 +422,36 @@ export function encodeSignedSnapshot(
     return yield* lift(encodeSnapshotCbor([body, sig.toBytes()]));
   });
 }
-const verifications: readonly InternalState['verification'][] = [
-  'full-history',
-  'endorsed-snapshot',
-];
-/** A party's own retained state bytes and the state digest of its comparison note. */
+/** A party's own retained state bytes (retained state v7) and the canonical state digest. */
 export function encodeRetainedState(
   s: InternalState
 ): Result.Result<{ bytes: Uint8Array; stateDigest: Bytes.RecordHash }, LedgerError> {
   return Result.gen(function* () {
-    const head = hashAt(s, s.hashes.length - 1)!;
-    const bytes = yield* lift(
-      encodeRetainedCbor([
-        RETAINED_VERSION,
-        s.genesis.toBytes(),
-        s.hashesOffset + s.hashes.length,
-        head.toBytes(),
-        authState(s),
-        verifications.indexOf(s.verification),
-        s.hashesOffset,
-        concat(Array.from(s.hashes, (hash) => hash.toBytes())),
-        concat(
-          Array.from(s.epochPublications ?? HashMap.empty<number, Uint8Array>())
-            .sort(([a], [b]) => a - b)
-            .map(([epoch, record]) => {
-              const row = new Uint8Array(6 + record.length);
-              const fields = new DataView(row.buffer);
-              fields.setUint32(0, epoch);
-              fields.setUint16(4, record.length);
-              row.set(record, 6);
-              return row;
-            })
-        ),
-      ])
-    );
+    const origin = s.verification === 'endorsed-snapshot' ? s.origin : undefined;
+    if (s.verification === 'endorsed-snapshot' && !origin) return yield* fail('canonical');
+    const bytes = yield* encodeRetainedStateV7({
+      tables: yield* tablesOf(s),
+      source: origin
+        ? {
+            kind: 'checkpoint-join',
+            anchorPosition: origin.position,
+            anchorHead: origin.head.toBytes(),
+            anchorStateDigest: origin.stateDigest.toBytes(),
+          }
+        : { kind: 'full-history' },
+      hashesOffset: s.hashesOffset,
+      hashes: Array.from(s.hashes, (hash) => hash.toBytes()),
+      epochPublications: Array.from(s.epochPublications ?? HashMap.empty<number, Uint8Array>())
+        .sort(([a], [b]) => a - b)
+        .map(([epoch, record]) => ({ epoch, record })),
+    });
     return { bytes, stateDigest: yield* stateDigestOf(s) };
   });
 }
 /**
  * Decode only: no signature check. The caller vouches that these are its own
- * exported bytes. A supplied `stateDigest` is recomputed from the bytes after
- * they decode (so an older version still reports `unknown-version`) and must match.
+ * exported bytes. A supplied `stateDigest` is recomputed from the decoded
+ * tables and must match.
  */
 export function decodeRetainedState(
   bytes: Uint8Array,
@@ -371,334 +465,43 @@ export function decodeRetainedState(
   return safely(() =>
     Result.gen(function* () {
       const genesis = yield* lift(Bytes.genesisHash(expected.genesis.toBytes()));
-      const head = yield* lift(Bytes.recordHash(expected.head.toBytes()));
       const length = expected.length;
       if (!Number.isSafeInteger(length) || length < 1) return yield* fail('checkpoint-mismatch');
-      const root = yield* array(yield* lift(decodeRetainedCbor(bytes)));
-      const version = yield* uint(root[0]);
-      if (version !== RETAINED_VERSION) return yield* fail('unknown-version');
-      if (root.length !== 9) return yield* fail('canonical');
-      if (!bytesEqual(yield* exact(root[1], 32), genesis.toBytes()))
-        return yield* fail('wrong-anchor');
-      if (
-        (yield* uint(root[2])) !== length ||
-        !bytesEqual(yield* exact(root[3], 32), head.toBytes())
-      )
-        return yield* fail('checkpoint-mismatch');
-      const verification = verifications[yield* uint(root[5])];
-      if (!verification) return yield* fail('canonical');
-      const state = yield* decodeAuthState(root[4], {
-        genesis,
-        length,
-        head,
-        verification,
-        retained: true,
+      const retained = yield* decodeRetainedStateV7(bytes, {
+        genesis: genesis.toBytes(),
+        position: length - 1,
+        head: expected.head.toBytes(),
+        stateDigest: expected.stateDigest?.toBytes(),
       });
-      const offset = yield* uint(root[6]);
-      const hashes = root[7];
-      if (
-        !(hashes instanceof Uint8Array) ||
-        hashes.length === 0 ||
-        hashes.length % 32 !== 0 ||
-        offset + hashes.length / 32 !== length
-      )
-        return yield* fail('canonical');
-      const restored: Bytes.RecordHash[] = [];
-      for (let index = 0; index < hashes.length; index += 32)
-        restored.push(yield* lift(Bytes.recordHash(hashes.subarray(index, index + 32))));
-      if (
-        !restored.at(-1)!.equals(head) ||
-        (offset === 0 && !bytesEqual(restored[0]!.toBytes(), genesis.toBytes()))
-      )
-        return yield* fail('checkpoint-mismatch');
-      const knownHashes = new Set(restored.map(id));
-      state.hashesOffset = offset;
-      state.hashes = Chunk.fromIterable(restored);
-      const publications = root[8];
-      if (!(publications instanceof Uint8Array)) return yield* fail('canonical');
-      const fields = new DataView(
-        publications.buffer,
-        publications.byteOffset,
-        publications.byteLength
+      const source = retained.source;
+      const state = yield* stateFromTables(
+        retained.tables,
+        genesis,
+        source.kind === 'full-history' ? 'full-history' : 'endorsed-snapshot'
       );
-      let previous = 0;
+      if (source.kind === 'checkpoint-join')
+        state.origin = Object.freeze({
+          position: source.anchorPosition,
+          head: yield* lift(Bytes.recordHash(source.anchorHead)),
+          stateDigest: yield* lift(Bytes.recordHash(source.anchorStateDigest)),
+        });
+      state.hashesOffset = retained.hashesOffset;
+      state.hashes = Chunk.fromIterable(
+        retained.hashes.map((hash) => Result.getOrThrow(Bytes.recordHash(hash)))
+      );
       let records = HashMap.empty<number, Uint8Array>();
-      for (let at = 0; at < publications.length;) {
-        if (publications.length - at < 6) return yield* fail('canonical');
-        const epoch = fields.getUint32(at),
-          size = fields.getUint16(at + 4);
-        at += 6;
-        if (
-          epoch <= previous ||
-          epoch > state.epoch.number ||
-          size < 1 ||
-          size > 8192 ||
-          size > publications.length - at
-        )
-          return yield* fail('canonical');
-        const record = publications.slice(at, at + size);
-        if (!knownHashes.has(id(hashRecordBytes(record))))
-          return yield* fail('checkpoint-mismatch');
-        previous = epoch;
-        records = HashMap.set(records, epoch, record);
-        at += size;
-      }
+      for (const row of retained.epochPublications)
+        records = HashMap.set(records, row.epoch, new Uint8Array(row.record));
       state.epochPublications = records;
-      if (expected.stateDigest) {
-        const stored = yield* lift(Bytes.recordHash(expected.stateDigest.toBytes()));
-        if (!stored.equals(yield* stateDigestOf(state)))
-          return yield* fail('state-digest-mismatch');
-      }
       return state;
     })
   );
 }
-/** Structural decode of an encoded authorization state at a known position. Establishes no authority by itself. */
-function decodeAuthState(
-  value: CborValue | undefined,
-  at: {
-    readonly genesis: Bytes.GenesisHash;
-    readonly length: number;
-    readonly head: Bytes.RecordHash;
-    readonly verification: InternalState['verification'];
-    /** The caller's own retained state: its keys passed the curve check when first verified. */
-    readonly retained: boolean;
-  }
-): Result.Result<InternalState, LedgerError> {
-  const signingKey = (bytes: Uint8Array) =>
-    at.retained
-      ? Result.succeed(retainedSigningPublicKey(bytes))
-      : lift(Bytes.signingPublicKey(bytes));
-  const table = (v: CborValue | undefined, row: number) =>
-    v instanceof Uint8Array && v.length % row === 0 ? Result.succeed(v) : fail('canonical');
-  return Result.gen(function* () {
-    const fields = yield* array(value);
-    if (fields.length !== 9) return yield* fail('canonical');
-    const capabilities = yield* array(fields[7]);
-    if (capabilities.length > 16) return yield* fail('canonical');
-    let previousCapability = 0;
-    const declared: number[] = [];
-    for (const capability of capabilities) {
-      const code = yield* uint(capability);
-      if (code <= previousCapability || code > 0xffff_ffff) return yield* fail('canonical');
-      if (!SUPPORTED_CAPABILITIES.has(code)) return yield* fail('upgrade-required');
-      previousCapability = code;
-      declared.push(code);
-    }
-    const membershipBytes = yield* table(fields[0], MEMBERSHIP_ROW),
-      deviceBytes = yield* table(fields[1], DEVICE_ROW),
-      joinBytes = yield* table(fields[2], JOIN_ROW),
-      commitmentBytes = yield* table(fields[3], COMMITMENT_ROW),
-      packetBytes = yield* table(fields[4], PACKET_ROW);
-    const rotationRequired = fields[5];
-    if (typeof rotationRequired !== 'boolean') return yield* fail('canonical');
-
-    const membershipCount = membershipBytes.length / MEMBERSHIP_ROW;
-    const membershipIds: Bytes.MembershipId[] = [];
-    const membershipUsers = new Map<string, Bytes.UserId>();
-    const members = new Map<string, Member>();
-    const users = new Set<string>();
-    let owner: Bytes.MembershipId | undefined;
-    for (let index = 0; index < membershipCount; index++) {
-      const row = membershipBytes.subarray(index * MEMBERSHIP_ROW, (index + 1) * MEMBERSHIP_ROW);
-      if (index > 0 && cmp(membershipIds[index - 1]!.toBytes(), row.subarray(0, 16)) >= 0)
-        return yield* fail('canonical');
-      const key = yield* lift(Bytes.membershipId(row.subarray(0, 16)));
-      const userId = yield* lift(Bytes.userId(row.subarray(16, 48)));
-      const roleByte = row[48]!;
-      if (roleByte > roles.length) return yield* fail('canonical');
-      membershipIds.push(key);
-      membershipUsers.set(id(key), userId);
-      if (roleByte === 0) continue;
-      const role = roles[roleByte - 1]!;
-      if (users.has(id(userId))) return yield* fail('replay');
-      users.add(id(userId));
-      members.set(id(key), Object.freeze({ userId, role }));
-      if (role === 'owner') {
-        if (owner) return yield* fail('canonical');
-        owner = key;
-      }
-    }
-    if (!owner) return yield* fail('canonical');
-
-    const deviceCount = deviceBytes.length / DEVICE_ROW;
-    const machineBytes = fields[6];
-    if (!(machineBytes instanceof Uint8Array)) return yield* fail('canonical');
-    const bindings = new Map<number, string>();
-    let previousMachine = -1;
-    for (let offset = 0; offset < machineBytes.length;) {
-      if (offset + 6 > machineBytes.length) return yield* fail('canonical');
-      const device = readIndex(machineBytes, offset);
-      const length = new DataView(machineBytes.buffer, machineBytes.byteOffset).getUint16(
-        offset + 4
-      );
-      if (
-        device <= previousMachine ||
-        device >= deviceCount ||
-        offset + 6 + length > machineBytes.length
-      )
-        return yield* fail('canonical');
-      bindings.set(
-        device,
-        yield* decodeMachineId(machineBytes.subarray(offset + 6, offset + 6 + length))
-      );
-      previousMachine = device;
-      offset += 6 + length;
-    }
-    const machineDevices = new Map<string, string>();
-    const deviceKeys: Bytes.SigningPublicKey[] = [];
-    const deviceHistory = new Map<string, DeviceRecord>();
-    const devices = new Map<string, Device>();
-    const encryptionKeys = new Set<string>();
-    const founded = new Set<number>();
-    for (let index = 0; index < deviceCount; index++) {
-      const row = deviceBytes.subarray(index * DEVICE_ROW, (index + 1) * DEVICE_ROW);
-      if (index > 0 && cmp(deviceKeys[index - 1]!.toBytes(), row.subarray(0, 32)) >= 0)
-        return yield* fail('canonical');
-      const key = yield* signingKey(row.slice(0, 32));
-      const encryptionPublicKey = yield* lift(Bytes.encryptionPublicKey(row.subarray(32, 64)));
-      if (encryptionKeys.has(id(encryptionPublicKey))) return yield* fail('replay');
-      encryptionKeys.add(id(encryptionPublicKey));
-      const membership = readIndex(row, 64);
-      const kind = kinds[row[68]!];
-      const status = row[69]!;
-      if (membership >= membershipCount || !kind || status > 1) return yield* fail('canonical');
-      const machineId = bindings.get(index);
-      if ((kind === 'machine') !== (machineId !== undefined)) return yield* fail('canonical');
-      const binding = kind === 'machine' ? { machineId } : {};
-      if (kind === 'personal') founded.add(membership);
-      const membershipId = membershipIds[membership]!;
-      deviceKeys.push(key);
-      deviceHistory.set(
-        id(key),
-        Object.freeze({
-          signingPublicKey: key,
-          encryptionPublicKey,
-          membershipId,
-          kind,
-          ...binding,
-        })
-      );
-      if (status === 0) continue;
-      // A current device belongs to a current member.
-      if (!members.has(id(membershipId))) return yield* fail('canonical');
-      if (kind === 'machine' && machineId !== undefined) {
-        if (machineDevices.has(machineId)) return yield* fail('canonical');
-        machineDevices.set(machineId, id(key));
-      }
-      devices.set(id(key), Object.freeze({ membershipId, kind, encryptionPublicKey, ...binding }));
-    }
-    // Every membership was admitted with a device.
-    if (founded.size !== membershipCount) return yield* fail('canonical');
-    // A signed endorsement cannot make structurally unreachable Owner custody valid.
-    if (![...devices.values()].some((d) => d.membershipId.equals(owner) && d.kind !== 'machine'))
-      return yield* fail('unauthorized');
-
-    // One join per membership but the genesis one, each naming that membership's founding device.
-    const joinCount = joinBytes.length / JOIN_ROW;
-    if (joinCount !== membershipCount - 1) return yield* fail('canonical');
-    const closedJoins = new Set<string>();
-    const joinedMemberships = new Set<string>();
-    let lastDevice = -1;
-    for (let index = 0; index < joinCount; index++) {
-      const row = joinBytes.subarray(index * JOIN_ROW, (index + 1) * JOIN_ROW);
-      const device = readIndex(row, 0);
-      if (device <= lastDevice || device >= deviceCount) return yield* fail('canonical');
-      lastDevice = device;
-      const key = deviceKeys[device]!;
-      const founding = deviceHistory.get(id(key))!;
-      if (founding.kind !== 'personal') return yield* fail('canonical');
-      const membership = id(founding.membershipId);
-      if (joinedMemberships.has(membership)) return yield* fail('canonical');
-      joinedMemberships.add(membership);
-      closedJoins.add(`${id(key)}:${keyId(row.subarray(4, 20))}`);
-    }
-
-    const epochCount = commitmentBytes.length / COMMITMENT_ROW;
-    if (epochCount < 1 || packetBytes.length !== (epochCount - 1) * PACKET_ROW)
-      return yield* fail('canonical');
-    const number = epochCount - 1;
-    if (number > 0xffffffff) return yield* fail('canonical');
-    const historyPackets = new Map<number, EpochHistoryPacket>();
-    const usedCommitments = new Set<string>();
-    for (let epoch = 0; epoch < epochCount; epoch++) {
-      const commitment = yield* lift(
-        Bytes.epochCommitment(
-          commitmentBytes.subarray(epoch * COMMITMENT_ROW, (epoch + 1) * COMMITMENT_ROW)
-        )
-      );
-      if (usedCommitments.has(id(commitment))) return yield* fail('replay');
-      usedCommitments.add(id(commitment));
-      const packet =
-        epoch === 0
-          ? new Uint8Array()
-          : packetBytes.slice((epoch - 1) * PACKET_ROW, epoch * PACKET_ROW);
-      historyPackets.set(epoch, Object.freeze({ epoch, commitment, packet }));
-    }
-    const abandonmentLinks = yield* table(fields[8], 8);
-    if (abandonmentLinks.length > 0 && !declared.includes(2)) return yield* fail('canonical');
-    let lastAbandonment = 0;
-    for (let index = 0; index < abandonmentLinks.length; index += 8) {
-      const epoch = readIndex(abandonmentLinks, index),
-        baseEpoch = readIndex(abandonmentLinks, index + 4);
-      if (
-        epoch <= lastAbandonment ||
-        epoch > number ||
-        baseEpoch >= epoch - 1 ||
-        [...historyPackets.values()].some(
-          (row) => row.baseEpoch !== undefined && baseEpoch > row.baseEpoch && baseEpoch < row.epoch
-        )
-      )
-        return yield* fail('canonical');
-      historyPackets.set(epoch, Object.freeze({ ...historyPackets.get(epoch)!, baseEpoch }));
-      lastAbandonment = epoch;
-    }
-    const keyCommitment = historyPackets.get(number)!.commitment;
-
-    if ((at.length === 1) !== bytesEqual(at.genesis.toBytes(), at.head.toBytes()))
-      return yield* fail('canonical');
-    // Bounds that follow from the existing supported record grammar, not an audit claim.
-    if (
-      number >= at.length ||
-      membershipCount > at.length ||
-      deviceCount > at.length ||
-      joinCount >= at.length
-    )
-      return yield* fail('canonical');
-    if (
-      at.length === 1 &&
-      (membershipCount !== 1 ||
-        deviceCount !== 1 ||
-        [...devices.values()][0]?.kind !== 'personal' ||
-        rotationRequired ||
-        declared.length !== 0)
-    )
-      return yield* fail('canonical');
-    return {
-      genesis: at.genesis,
-      owner,
-      capabilities: HashSet.fromIterable(declared),
-      members: HashMap.fromIterable(members),
-      devices: HashMap.fromIterable(devices),
-      machineDevices: HashMap.fromIterable(machineDevices),
-      epoch: Object.freeze({ number, keyCommitment, rotationRequired }),
-      membershipUsers: HashMap.fromIterable(membershipUsers),
-      deviceHistory: HashMap.fromIterable(deviceHistory),
-      usedEncKeys: HashSet.fromIterable(encryptionKeys),
-      memberUsers: HashSet.fromIterable(users),
-      closedJoins: HashSet.fromIterable(closedJoins),
-      usedCommitments: HashSet.fromIterable(usedCommitments),
-      hashes: Chunk.of(at.head),
-      hashesOffset: at.length - 1,
-      verification: at.verification,
-      historyPackets: HashMap.fromIterable(historyPackets),
-    };
-  });
-}
 /** Internal parser only. Authority creation is performed by replay's module-private view factory. */
 function claimedSnapshotState(
   inputBytes: Uint8Array,
-  trust: SnapshotIdentityPin
+  trust: SnapshotIdentityPin,
+  budget?: number
 ): Result.Result<InternalState, LedgerError> {
   return Result.gen(function* () {
     // Snapshot/journal metadata cannot replace this independently supplied anchor/contact/position.
@@ -712,11 +515,13 @@ function claimedSnapshotState(
       trust.length > Number.MAX_SAFE_INTEGER
     )
       return yield* fail('oversize');
-    const root = yield* array(yield* lift(decodeSnapshotCbor(inputBytes)));
+    const root = yield* array(yield* lift(decodeSnapshotCbor(inputBytes, budget)));
     if (root.length !== 2) return yield* fail('canonical');
     const body = yield* array(root[0]);
+    const envelopeVersion = yield* uint(body[0]);
+    if (envelopeVersion > SNAPSHOT_ENVELOPE_VERSION) return yield* fail('upgrade-required');
+    if (envelopeVersion !== SNAPSHOT_ENVELOPE_VERSION) return yield* fail('unknown-version');
     if (body.length !== 6) return yield* fail('canonical');
-    if ((yield* uint(body[0])) !== SNAPSHOT_BODY_VERSION) return yield* fail('unknown-version');
     if (!bytesEqual(yield* exact(body[1], 32), genesis.toBytes()))
       return yield* fail('wrong-anchor');
     if (
@@ -736,12 +541,22 @@ function claimedSnapshotState(
       )
     );
     yield* lift(verifySignature(signer.toBytes(), snapshotSigningBytes(bodyBytes), sig));
-    const state = yield* decodeAuthState(body[5], {
-      genesis,
-      length: trust.length,
+    if (!(body[5] instanceof Uint8Array)) return yield* fail('canonical');
+    const decoded = yield* decodeSnapshotV7(body[5], { budget });
+    const tables = decoded.tables;
+    if (
+      !bytesEqual(tables.genesis, genesis.toBytes()) ||
+      tables.position !== trust.length - 1 ||
+      !bytesEqual(tables.head, head.toBytes())
+    )
+      return yield* fail('checkpoint-mismatch');
+    const state = yield* stateFromTables(tables, genesis, 'endorsed-snapshot');
+    state.hashesOffset = trust.length - 1;
+    state.hashes = Chunk.of(head);
+    state.origin = Object.freeze({
+      position: trust.length - 1,
       head,
-      verification: 'endorsed-snapshot',
-      retained: false,
+      stateDigest: yield* lift(Bytes.recordHash(decoded.stateDigest)),
     });
     if (!eligible(state, signer)) return yield* fail('unauthorized');
     return state;
@@ -750,7 +565,9 @@ function claimedSnapshotState(
 /** External independent role facts are mandatory; no role inference from signed self-claims. */
 export function verifiedSnapshotState(
   bytes: Uint8Array,
-  trust: SnapshotTrust
+  trust: SnapshotTrust,
+  /** Receiver's download budget in bytes; absent, the held bytes bound decoding. */
+  budget?: number
 ): Result.Result<InternalState, LedgerError> {
   return safely(() =>
     Result.gen(function* () {
@@ -768,7 +585,7 @@ export function verifiedSnapshotState(
       const digest = trust.stateDigest
         ? yield* lift(Bytes.recordHash(trust.stateDigest.toBytes()))
         : undefined;
-      const state = yield* claimedSnapshotState(bytes, pin);
+      const state = yield* claimedSnapshotState(bytes, pin, budget);
       const device = stateGet(state.devices, id(pin.endorser))!;
       if (
         !device.membershipId.equals(membership) ||
@@ -798,15 +615,17 @@ export interface SnapshotEvidence {
     readonly kind: 'personal';
   };
 }
-/** Role remains a claim. This result is neither LedgerView nor an authority constructor. */
+/** Role remains a claim. This result is neither LedgerView nor an authority constructor.
+ * `budget` bounds the snapshot bytes as in `verifyLedgerSnapshot`. */
 export function authenticateLedgerSnapshotEvidence(
   bytes: Uint8Array,
-  pin: SnapshotIdentityPin
+  pin: SnapshotIdentityPin,
+  budget?: number
 ): Result.Result<SnapshotEvidence, LedgerError> {
   return safely(() =>
     Result.gen(function* () {
       const owned = yield* ownedPin(pin),
-        state = yield* claimedSnapshotState(bytes, owned),
+        state = yield* claimedSnapshotState(bytes, owned, budget),
         note = yield* noteOf(state, owned.endorser);
       const device = stateGet(state.devices, id(owned.endorser))!,
         member = stateGet(state.members, id(device.membershipId))!;

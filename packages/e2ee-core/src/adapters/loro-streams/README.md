@@ -6,9 +6,9 @@ released streams-client 0.9 shape structurally: the caller owns the SDK
 package and client, URL, credentials and timeouts. Nothing here starts a
 Runtime, timer or background fiber.
 
-| Export | Port | File |
-| --- | --- | --- |
-| `streamsLedgerLog(options)` / `makeStreamsLedgerLog` | `LedgerLog` | `ledger-log.ts` |
+| Export                                                       | Port               | File                    |
+| ------------------------------------------------------------ | ------------------ | ----------------------- |
+| `streamsLedgerLog(options)` / `makeStreamsLedgerLog`         | `LedgerLog`        | `ledger-log.ts`         |
 | `streamsLedgerFeedSource(stream)` / `makeLedgerStreamReader` | `LedgerFeedSource` | `ledger-feed-source.ts` |
 
 ## LedgerLog: full audit and CAS

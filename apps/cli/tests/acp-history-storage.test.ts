@@ -303,7 +303,10 @@ describe('session history storage (integration)', () => {
     });
     Object.assign(client, {
       acpSessionId: 'root-acp',
-      lodyExtensionCapabilities: { subagentEvents: { version: 1 } },
+      transport: {
+        kind: 'v1',
+        lodyCapabilities: { subagentEvents: { version: 1 } },
+      },
     });
     const snapshot: LodySubagentSnapshot = {
       state: 'running',
@@ -405,7 +408,12 @@ describe('session history storage (integration)', () => {
           }),
         }),
       ]);
-      Object.assign(client, { lodyExtensionCapabilities: {} });
+      Object.assign(client, {
+        transport: {
+          kind: 'v1',
+          lodyCapabilities: {},
+        },
+      });
       await send({ ...base, runId: 'unnegotiated', type: 'snapshot', snapshot });
       expect(queued).toEqual([]);
     } finally {

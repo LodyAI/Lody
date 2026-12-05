@@ -8,6 +8,8 @@ import {
   developerModeEnabledAtom,
   inboxBetaEnabledAtom,
   inboxFeatureEnabledAtom,
+  internalExtensionsBetaEnabledAtom,
+  internalExtensionsFeatureEnabledAtom,
 } from '../src/atoms/settings';
 import { MobileAboutSettings } from '../src/components/mobile/mobile-about-settings';
 
@@ -206,4 +208,83 @@ describe('MobileAboutSettings developer mode', () => {
     expect(store.get(inboxFeatureEnabledAtom)).toBe(true);
     expect(switchLabelled('Inbox')?.getAttribute('aria-checked')).toBe('true');
   });
+});
+
+it('requires both developer and internal-extension opt-ins for settings discovery', () => {
+  const store = createStore();
+  function Entries() {
+    return (
+      <>
+        {useVisibleSettingsTabs().map((tab) => (
+          <span key={tab.id}>{tab.id}</span>
+        ))}
+      </>
+    );
+  }
+  act(() =>
+    root.render(
+      <TestCloudPlatformProvider>
+        <Provider store={store}>
+          <Entries />
+        </Provider>
+      </TestCloudPlatformProvider>
+    )
+  );
+  expect(store.get(internalExtensionsBetaEnabledAtom)).toBe(false);
+  expect(container.textContent).not.toContain('plugins');
+  act(() => store.set(developerModeEnabledAtom, true));
+  expect(container.textContent).not.toContain('plugins');
+  act(() => store.set(internalExtensionsBetaEnabledAtom, true));
+  expect(container.textContent).toContain('plugins');
+  expect(store.get(internalExtensionsFeatureEnabledAtom)).toBe(true);
+  act(() => store.set(developerModeEnabledAtom, false));
+  expect(container.textContent).not.toContain('plugins');
+  expect(store.get(internalExtensionsBetaEnabledAtom)).toBe(true);
+});
+
+it('does not let extension deep links or retained workflow catalogs bypass the disabled master switch', async () => {
+  const { PluginRoute } = await import('../src/plugins/plugin-route');
+  const { PluginsSettings } = await import('../src/components/settings/plugin-inspector');
+  const { workflowCatalogAtom } = await import('../src/atoms/agents');
+  const store = createStore();
+  store.set(internalExtensionsBetaEnabledAtom, true);
+  const catalog = { workspaceId: 'w', providers: [], servers: [] };
+  store.set(workflowCatalogAtom, catalog);
+  act(() =>
+    root.render(
+      <Provider store={store}>
+        <PluginsSettings pluginId="worktrees" />
+        <PluginRoute
+          workspaceName="w"
+          pluginId="worktrees"
+          id="worktrees"
+          kind="project"
+          machineId="m"
+          projectId="p"
+          params={{}}
+        />
+      </Provider>
+    )
+  );
+  expect(container.textContent).toBe('');
+  expect(store.get(workflowCatalogAtom)).toBeNull();
+  act(() => root.render(null));
+  store.set(developerModeEnabledAtom, true);
+  expect(store.get(workflowCatalogAtom)).toBe(catalog);
+  store.set(developerModeEnabledAtom, false);
+  expect(store.get(workflowCatalogAtom)).toBeNull();
+});
+
+it('opts into Internal extensions through the Beta switch without enabling other beta features', () => {
+  const store = createStore();
+  store.set(developerModeEnabledAtom, true);
+  render(store);
+  const toggle = switchLabelled('Internal extensions');
+  expect(toggle).not.toBeNull();
+  expect(store.get(internalExtensionsFeatureEnabledAtom)).toBe(false);
+  act(() => toggle?.click());
+  expect(store.get(internalExtensionsFeatureEnabledAtom)).toBe(true);
+  expect(store.get(inboxBetaEnabledAtom)).toBe(false);
+  act(() => toggle?.click());
+  expect(store.get(internalExtensionsFeatureEnabledAtom)).toBe(false);
 });

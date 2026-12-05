@@ -41,6 +41,8 @@ function harness(
     publishedTip?: string;
     mergeBase?: string;
     report?: 'linked' | 'refused' | 'throw';
+    realpaths?: Record<string, string>;
+    miseWhich?: string;
   } = {}
 ) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -51,7 +53,9 @@ function harness(
     token: string;
     metadata: string[];
   }> = [];
-  const spawn = vi.fn((_command: string, args: string[], init: { env: Record<string, string> }) => {
+  const launches: Array<{ command: string; args: string[]; env: Record<string, string> }> = [];
+  const spawn = vi.fn((command: string, args: string[], init: { env: Record<string, string> }) => {
+    launches.push({ command, args, env: init.env });
     const child = Object.assign(new EventEmitter(), {
       stdout: new EventEmitter(),
       stderr: new EventEmitter(),
@@ -62,7 +66,10 @@ function harness(
       if (args[0] === 'remote')
         child.stdout.emit('data', options.remote ?? 'git@github.com:cwd/project.git');
       else if (args[0] === 'symbolic-ref') child.stdout.emit('data', 'feature');
-      else if (args[0] === 'rev-parse') child.stdout.emit('data', 'abc123');
+      else if (args[0] === 'which') {
+        if (options.miseWhich) child.stdout.emit('data', options.miseWhich);
+        else status = 1;
+      } else if (args[0] === 'rev-parse') child.stdout.emit('data', 'abc123');
       else if (args[0] === 'config') {
         if (options.mergeBase) child.stdout.emit('data', options.mergeBase);
         else status = 1;
@@ -159,7 +166,8 @@ function harness(
     .replace(
       /main\(\)\.catch\([\s\S]*$/,
       'globalThis.build = async (...args) => (await ghEnvironments(...args).next()).value; globalThis.execute = main;'
-    );
+    )
+    .replace(/const REAL_GH_PATH = '.*';/, "const REAL_GH_PATH = '/native/bin/gh';");
   const context = vm.createContext({
     require: (name: string) => {
       if (name === 'child_process') return { spawn };
@@ -168,7 +176,7 @@ function harness(
           ...fs,
           accessSync: () => {},
           statSync: () => ({ isFile: () => true }),
-          realpathSync: { native: (p: string) => p },
+          realpathSync: { native: (p: string) => options.realpaths?.[p] ?? p },
           readFileSync: (p: string | number) => {
             if (options.bodyFiles && String(p) in options.bodyFiles)
               return options.bodyFiles[String(p)];
@@ -211,6 +219,7 @@ function harness(
     calls,
     actual,
     identities,
+    launches,
     pullRequests,
     stdout: context.process.stdout.write,
     stderr: context.console.error,
@@ -594,5 +603,47 @@ describe('generated gh command boundary', () => {
     const h = harness({ personal: true, localToken: 'local' });
     expect((await h.build(['some-extension', 'write'])).env.GH_TOKEN).toBeUndefined();
     expect(h.calls).toEqual([]);
+  });
+});
+
+describe('version-manager gh shims', () => {
+  const shim = '/native/bin/gh';
+  const mise = '/home/u/.local/bin/mise';
+  const native = '/home/u/.local/share/mise/installs/gh/2.106.0/bin/gh';
+  const userEnv = { XDG_DATA_HOME: '/home/u/.local/share', MISE_SHIMS_DIR: '/home/u/shims' };
+  const miseShim = { realpaths: { [shim]: mise }, miseWhich: native + '\n', env: userEnv };
+  const ghLaunches = (h: ReturnType<typeof harness>) =>
+    h.launches.filter((launch) => launch.command !== mise);
+
+  it('runs managed-credential gh through the binary mise resolves in the user environment', async () => {
+    const h = harness({ personal: true, ...miseShim });
+    expect(await h.execute(['pr', 'list', '-R', 'owner/repo'])).toBe(0);
+    const [resolution] = h.launches.filter((launch) => launch.command === mise);
+    expect(resolution).toMatchObject({ args: ['which', 'gh'], env: userEnv });
+    expect(resolution?.env.GH_TOKEN).toBeUndefined();
+    expect(ghLaunches(h)).toEqual([
+      expect.objectContaining({ command: native, args: ['pr', 'list', '-R', 'owner/repo'] }),
+    ]);
+    expect(ghLaunches(h)[0]?.env.XDG_DATA_HOME).not.toBe(userEnv.XDG_DATA_HOME);
+
+    const help = harness(miseShim);
+    expect(await help.execute(['pr', 'create', '--help'])).toBe(0);
+    expect(ghLaunches(help).map((launch) => launch.command)).toEqual([native]);
+  });
+
+  it('keeps local credentials on the shim and its unmodified environment', async () => {
+    const h = harness({ localToken: 'local', ...miseShim });
+    expect(await h.execute(['pr', 'list'])).toBe(0);
+    expect(h.launches.some((launch) => launch.command === mise)).toBe(false);
+    expect(h.launches.at(-1)).toMatchObject({ command: shim, args: ['pr', 'list'] });
+    expect(h.launches.at(-1)?.env.XDG_DATA_HOME).toBe(userEnv.XDG_DATA_HOME);
+  });
+
+  it('never runs the shim under the isolated environment when mise cannot resolve gh', async () => {
+    const h = harness({ personal: true, ...miseShim, miseWhich: undefined });
+    await expect(h.execute(['pr', 'list', '-R', 'owner/repo'])).rejects.toThrow(
+      'gh_shim_unresolved'
+    );
+    expect(ghLaunches(h)).toEqual([]);
   });
 });

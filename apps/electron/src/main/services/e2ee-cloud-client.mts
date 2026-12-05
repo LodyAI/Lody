@@ -2,7 +2,7 @@ import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview'
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas'
 import type { SharingRemote } from '@lody/e2ee-machine-sharing'
 import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mjs'
-import { RemoteMachineStatusSchema } from '@lody/shared/e2ee-remote-pairing'
+import { RemoteMachineStatusV2Schema } from '@lody/shared/e2ee-remote-pairing'
 import {
   isTransientGatewayStatus,
   TRANSIENT_GATEWAY_RETRY_DELAYS_MS
@@ -73,7 +73,7 @@ const status = slot.extend({
   ])
 })
 const envelopes = z.object({
-  items: z.array(z.object({ sender: hash, frameHex: bytesHex(512) })).max(100),
+  items: z.array(z.object({ sender: hash, frameHex: bytesHex(2048) })).max(100),
   next: z
     .string()
     .regex(/^[0-9a-f]{64}:[0-9a-f]{64}$/)
@@ -141,7 +141,7 @@ const pairingWorkspaces = z
   .max(PAIRING_MAX_WORKSPACES)
 const pairingRecord = pairingSummary.extend({
   lookupId: z.string().regex(/^[0-9a-f]{32}$/),
-  requestHex: bytesHex(64 * 1024),
+  requestHex: bytesHex(256 * 1024),
   requestTagHex: hash,
   workspaces: pairingWorkspaces
 })
@@ -164,7 +164,7 @@ const pairingClaim = z
                 mailboxPreview: z
                   .object({
                     epoch: nonnegative,
-                    items: z.array(z.object({ sender: hash, frameHex: bytesHex(512) })).max(100),
+                    items: z.array(z.object({ sender: hash, frameHex: bytesHex(2048) })).max(100),
                     next: z.null(),
                     slot: status
                   })
@@ -178,6 +178,8 @@ const pairingClaim = z
       .max(8)
   })
   .nullable()
+/** Pairing request bytes the relay accepts: 131,072 hex characters. */
+export const PAIRING_REQUEST_MAX_BYTES = 65_536
 const joinSession = z.object({
   workspaceId: z.string().min(1),
   accountId: z.string().min(1),
@@ -185,14 +187,15 @@ const joinSession = z.object({
   genesisHash: hash,
   signingPublicKey: hash,
   credentialHash: hash,
-  requestHex: bytesHex(8192),
+  requestHex: bytesHex(PAIRING_REQUEST_MAX_BYTES),
   status: z.enum(['pending', 'cancelled', 'admitting', 'admitted', 'conflict', 'published'])
 })
 const memberRequest = z.object({
   id: z.string().min(1),
   workspaceId: z.string().min(1),
   accountId: z.string().min(1),
-  keyPackageHex: bytesHex(4096),
+  /** Member key package v2: one JSON object, at most 40,960 characters (formats-v1 §18.1). */
+  keyPackageHex: z.string().min(1).max(40_960),
   signingPublicKey: hash,
   requestId: z.string().regex(/^[0-9a-f]{32}$/),
   source: z.enum(['email', 'link']),
@@ -727,7 +730,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
               inlineMailboxPut({ ...device, id, frameHex }, (args) =>
                 client.mutation(api.e2eeMailbox.put, args)
               ),
-            z.union([z.null(), z.object({ frameHex: bytesHex(512), slot: status })])
+            z.union([z.null(), z.object({ frameHex: bytesHex(2048), slot: status })])
           )
         }).pipe(
           Effect.tap((receipt) =>
@@ -757,7 +760,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
           }
           return boundRequest(
             (client) => client.query(api.e2eeMailbox.read, { ...device, id }),
-            bytesHex(512).nullable()
+            bytesHex(2048).nullable()
           ).pipe(Effect.map((value) => (value === null ? null : raw(value))))
         }),
       fetch: (epoch, cursor, limit) =>
@@ -1107,28 +1110,28 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
     machineBegin: (requestInput: E2eeMachinePairingRequests['begin']) =>
       request(
         (client) => client.mutation(api.e2eeMachinePairing.begin, requestInput),
-        RemoteMachineStatusSchema,
+        RemoteMachineStatusV2Schema,
         undefined,
         true
       ),
     machineInspect: (requestInput: E2eeMachinePairingRequests['inspect']) =>
       request(
         (client) => client.query(api.e2eeMachinePairing.inspect, requestInput),
-        RemoteMachineStatusSchema,
+        RemoteMachineStatusV2Schema,
         undefined,
         true
       ),
     machineAuthorizeExisting: (requestInput: E2eeMachinePairingRequests['inspect']) =>
       request(
         (client) => client.mutation(api.e2eeMachinePairing.authorizeExisting, requestInput),
-        RemoteMachineStatusSchema,
+        RemoteMachineStatusV2Schema,
         undefined,
         true
       ),
     machineCancel: (requestInput: E2eeMachinePairingRequests['cancel']) =>
       request(
         (client) => client.mutation(api.e2eeMachinePairing.cancel, requestInput),
-        RemoteMachineStatusSchema,
+        RemoteMachineStatusV2Schema,
         undefined,
         true
       ),
@@ -1289,9 +1292,10 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             ),
             Effect.mapError((cause) => new LedgerLogError({ cause }))
           ),
-        appendCas: (_anchor, point, source) => {
+        appendCas: (_anchor, point, source, evidence) => {
           const expected = { ...point },
-            record = new Uint8Array(source)
+            record = new Uint8Array(source),
+            evidenceHex = evidence ? hex(evidence) : undefined
           return Effect.gen(function* () {
             const parsed = yield* Effect.fromResult(decodeRecord(record))
             if (
@@ -1307,7 +1311,8 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 client.action(api.e2eeWorkspaces.appendRecord, {
                   workspaceId,
                   requestId: recordHash,
-                  recordHex: hex(record)
+                  recordHex: hex(record),
+                  ...(evidenceHex ? { evidenceHex } : {})
                 }),
               appended,
               signal

@@ -376,41 +376,44 @@ describe('ProviderSetupManager', () => {
     harness.manager.stop();
   });
 
-  it('waits for UI authentication and resumes from the durable row', async () => {
-    const refresh = vi
-      .fn()
-      .mockResolvedValueOnce({
-        type: 'machine/acp-capabilities-refresh_response',
-        machineId,
-        configId: setupId,
-        cliType: 'builtin',
-        agentType: 'codex',
-        success: false,
-        authRequired: true,
-      })
-      .mockResolvedValueOnce({
-        type: 'machine/acp-capabilities-refresh_response',
-        machineId,
-        configId: setupId,
-        cliType: 'builtin',
-        agentType: 'codex',
-        success: true,
-        modes: [],
-        models: [],
-      });
-    const harness = createHarness({ refreshMachineAcpCapabilities: refresh });
-    seedSetup(harness.flock);
+  it.each(['codex', 'sorbet'] as const)(
+    'waits for %s authentication and resumes the same durable config',
+    async (agentType) => {
+      const refresh = vi
+        .fn()
+        .mockResolvedValueOnce({
+          type: 'machine/acp-capabilities-refresh_response',
+          machineId,
+          configId: setupId,
+          cliType: 'builtin',
+          agentType,
+          success: false,
+          authRequired: true,
+        })
+        .mockResolvedValueOnce({
+          type: 'machine/acp-capabilities-refresh_response',
+          machineId,
+          configId: setupId,
+          cliType: 'builtin',
+          agentType,
+          success: true,
+          modes: [],
+          models: [],
+        });
+      const harness = createHarness({ refreshMachineAcpCapabilities: refresh });
+      seedSetup(harness.flock, createSetup('queued', { agentType }));
 
-    await harness.manager.kick();
-    expect(readState(harness.flock).setup?.status).toBe('awaiting-auth');
-    expect(readState(harness.flock).config).toBeUndefined();
+      await harness.manager.kick();
+      expect(readState(harness.flock).setup?.status).toBe('awaiting-auth');
+      expect(readState(harness.flock).config).toBeUndefined();
 
-    await harness.manager.resumeAfterAuthentication(setupId);
-    await harness.manager.kick();
-    expect(readState(harness.flock).config).toBeDefined();
-    expect(refresh).toHaveBeenCalledTimes(2);
-    harness.manager.stop();
-  });
+      await harness.manager.resumeAfterAuthentication(setupId);
+      await harness.manager.kick();
+      expect(readState(harness.flock).config).toBeDefined();
+      expect(refresh).toHaveBeenCalledTimes(2);
+      harness.manager.stop();
+    }
+  );
 
   it('recovers a task left in a non-interactive state after restart', async () => {
     const harness = createHarness();
