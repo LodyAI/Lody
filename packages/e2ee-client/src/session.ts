@@ -1028,14 +1028,23 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             // Every outbound intent rechecks admission, so a halted ledger signs nothing.
             signIntent: (request) =>
               admitted().pipe(
-                Effect.andThen(
-                  signExecutionIntent({
+                Effect.flatMap((view) => {
+                  const ledgerPosition = view.length - 1;
+                  return signExecutionIntent({
                     ...request,
                     genesis: prepared.binding.genesis,
-                    signer: device,
-                  })
-                ),
-                Effect.map((signature) => signature.toBytes())
+                    ledgerPosition,
+                    ledgerHead: view.head,
+                    signer: ledgerSigner,
+                  }).pipe(
+                    Effect.map((signature) => ({
+                      signerDeviceId: ledgerSigner.deviceId,
+                      ledgerPosition,
+                      ledgerHead: view.head.toBytes(),
+                      signature,
+                    }))
+                  );
+                })
               ),
             binding: (resource) =>
               makeRealtimeContentBinding({
@@ -1944,22 +1953,27 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       ) =>
         run(
           Effect.gen(function* () {
-            yield* admitted();
+            const view = yield* admitted();
             const subject = yield* Effect.try({
               try: () => scheduleDeclarationSubject(document, manualRunKey),
               catch: () => fail('invalid-input'),
             });
+            const ledgerPosition = view.length - 1;
             const signature = yield* signExecutionIntent({
               ...subject,
               genesis: prepared.binding.genesis,
               workspaceId: prepared.binding.workspaceId,
               contentDigest: fromHex(subject.contentDigest),
-              signer: device,
+              ledgerPosition,
+              ledgerHead: view.head,
+              signer: ledgerSigner,
             });
             return encodeE2eeIntentRecord({
               kind: subject.kind,
-              signer: device.publicKey.toBytes(),
-              signature: signature.toBytes(),
+              signerDeviceId: ledgerSigner.deviceId,
+              ledgerPosition,
+              ledgerHead: view.head.toBytes(),
+              signature,
             });
           })
         ),

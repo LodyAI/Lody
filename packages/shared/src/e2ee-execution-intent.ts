@@ -20,12 +20,11 @@ export const E2EE_INTENT_KIND = {
   /** An input this machine wrote itself: derived work, a scheduled run, an automation. */
   machineInput: 2,
   /** A schedule's definition or manual run, signed by whoever set it. */
-  pluginOwnerSync: 4,
   scheduleDeclaration: 3,
 } as const;
 export type E2eeIntentKind = (typeof E2EE_INTENT_KIND)[keyof typeof E2EE_INTENT_KIND];
 
-/** Everything a signature binds. Hex fields are lowercase. */
+/** Everything a v2 signature binds (formats-v1 §14.1). Hex fields are lowercase. */
 export type E2eeIntentSubject = {
   readonly kind: E2eeIntentKind;
   /** Workspace genesis hash, 64 hex. */
@@ -39,14 +38,17 @@ export type E2eeIntentSubject = {
   readonly messageId: string;
   /** SHA-256 of the canonical content, 64 hex. */
   readonly contentDigest: string;
+  /** Zero-based verified ledger position (0..2^53-1). */
+  readonly ledgerPosition: number;
+  /** Verified recordHash at ledgerPosition, 64 hex. */
+  readonly ledgerHead: string;
 };
 
-export const E2EE_INTENT_RECORD_VERSION = 1;
-/** version:u8, kind:u8, signer:32, Ed25519 signature:64. Stored as unpadded base64url
- * (131 characters): the document mirror has no binary value type, and a byte array
- * written through it would become a per-byte object, larger than hex. */
-export const E2EE_INTENT_RECORD_BYTES = 98;
-export const E2EE_INTENT_RECORD_PATTERN = /^[A-Za-z0-9_-]{131}$/;
+export const E2EE_INTENT_RECORD_VERSION = 2;
+/** version:u8, kind:u8, signerDeviceId:32, ledgerPosition:u64be, ledgerHead:32,
+ * ECDSA-P384 signature:96 (formats-v1 §14.2). Stored as canonical unpadded base64url (227 chars). */
+export const E2EE_INTENT_RECORD_BYTES = 170;
+export const E2EE_INTENT_RECORD_PATTERN = /^[A-Za-z0-9_-]{227}$/;
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 function toBase64Url(bytes: Uint8Array): string {
   let out = '';
@@ -81,33 +83,56 @@ function fromBase64Url(text: string): Uint8Array | undefined {
 }
 export type E2eeIntentRecord = {
   readonly kind: E2eeIntentKind;
-  readonly signer: Uint8Array;
+  readonly signerDeviceId: Uint8Array;
+  readonly ledgerPosition: number;
+  readonly ledgerHead: Uint8Array;
   readonly signature: Uint8Array;
 };
 
 const kinds = new Set<number>(Object.values(E2EE_INTENT_KIND));
+const MAX_LEDGER_POSITION = BigInt(Number.MAX_SAFE_INTEGER);
 
 export function encodeE2eeIntentRecord(record: E2eeIntentRecord): string {
-  if (!kinds.has(record.kind) || record.signer.length !== 32 || record.signature.length !== 64)
+  if (
+    !kinds.has(record.kind) ||
+    !(record.signerDeviceId instanceof Uint8Array) ||
+    record.signerDeviceId.length !== 32 ||
+    typeof record.ledgerPosition !== 'number' ||
+    !Number.isSafeInteger(record.ledgerPosition) ||
+    record.ledgerPosition < 0 ||
+    !(record.ledgerHead instanceof Uint8Array) ||
+    record.ledgerHead.length !== 32 ||
+    !(record.signature instanceof Uint8Array) ||
+    record.signature.length !== 96
+  )
     throw new Error('e2ee_intent_record_invalid');
   const out = new Uint8Array(E2EE_INTENT_RECORD_BYTES);
   out[0] = E2EE_INTENT_RECORD_VERSION;
   out[1] = record.kind;
-  out.set(record.signer, 2);
-  out.set(record.signature, 34);
+  out.set(record.signerDeviceId, 2);
+  new DataView(out.buffer).setBigUint64(34, BigInt(record.ledgerPosition), false);
+  out.set(record.ledgerHead, 42);
+  out.set(record.signature, 74);
   return toBase64Url(out);
 }
 
-/** Strict: any other encoding, length, version or kind is not a record. */
+/** Strict: any other encoding, length, version, kind or position above 2^53-1 is not a record. */
 export function decodeE2eeIntentRecord(text: unknown): E2eeIntentRecord | undefined {
   if (typeof text !== 'string' || !E2EE_INTENT_RECORD_PATTERN.test(text)) return undefined;
   const value = fromBase64Url(text);
   if (!value || value.length !== E2EE_INTENT_RECORD_BYTES) return undefined;
   if (value[0] !== E2EE_INTENT_RECORD_VERSION || !kinds.has(value[1]!)) return undefined;
+  const pos = new DataView(value.buffer, value.byteOffset, value.byteLength).getBigUint64(
+    34,
+    false
+  );
+  if (pos > MAX_LEDGER_POSITION) return undefined;
   return {
     kind: value[1] as E2eeIntentKind,
-    signer: value.slice(2, 34),
-    signature: value.slice(34, 98),
+    signerDeviceId: value.slice(2, 34),
+    ledgerPosition: Number(pos),
+    ledgerHead: value.slice(42, 74),
+    signature: value.slice(74, 170),
   };
 }
 
