@@ -386,11 +386,13 @@ it('enables scheduled messages on a hosted Cloud Machine owned by a workspace se
       managedCloudSchedules: 1,
     },
   } as unknown as MachineMeta;
+  const { managedCloudSchedules: _omitted, ...legacyProtocolCapabilities } =
+    CURRENT_MACHINE_PROTOCOL_CAPABILITIES;
   const legacyHostedCloudMachine = {
     id: 'cloud-1',
     name: 'Cloud Box',
     ownerUserId: `svc_ws_${workspaceId}`,
-    protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    protocolCapabilities: legacyProtocolCapabilities,
   } as unknown as MachineMeta;
   const unownedPrivateMachine = {
     id: 'private-other',

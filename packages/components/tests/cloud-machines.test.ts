@@ -863,9 +863,11 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
       })
     ).toBe(false);
 
+    const { managedCloudSchedules: _omitted, ...legacyProtocolCapabilities } =
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES;
     const legacyCloudMachine = {
       id: cloudId,
-      protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      protocolCapabilities: legacyProtocolCapabilities,
     };
     const capableCloudMachine = {
       id: cloudId,
@@ -882,7 +884,7 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
     const unloadedServiceCloudMachine = {
       id: 'cloud-unloaded' as MachineId,
       ownerUserId: 'svc_ws_ws-1',
-      protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      protocolCapabilities: legacyProtocolCapabilities,
     };
 
     expect(isWorkspaceServicePrincipalForWorkspace('svc_ws_ws-1', 'ws-1')).toBe(true);

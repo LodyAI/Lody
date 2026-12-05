@@ -342,10 +342,16 @@ describe('schedule-save-blockers', () => {
           t
         )
       ).toEqual([]);
+      const { managedCloudSchedules: _omitted, ...legacyProtocolCapabilities } =
+        machine!.protocolCapabilities ?? {};
       expect(
         collectScheduleSaveBlockers(
           ready({
-            machine: { ...machine!, ownerUserId: 'svc_ws_ws-1' },
+            machine: {
+              ...machine!,
+              ownerUserId: 'svc_ws_ws-1',
+              protocolCapabilities: legacyProtocolCapabilities,
+            },
             machineIsReadyCloudMachine: true,
           }),
           t
@@ -354,7 +360,11 @@ describe('schedule-save-blockers', () => {
       expect(
         collectScheduleSaveBlockers(
           ready({
-            machine: { ...machine!, ownerUserId: 'owner' },
+            machine: {
+              ...machine!,
+              ownerUserId: 'owner',
+              protocolCapabilities: legacyProtocolCapabilities,
+            },
             machineIsCloudMachine: true,
           }),
           t

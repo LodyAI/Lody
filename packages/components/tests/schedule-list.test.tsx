@@ -2082,6 +2082,8 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
 
   it('blocks creating, running, and resuming schedules on a hosted Cloud Machine that lacks managedCloudSchedules even before catalog loads', async () => {
     const legacyCloudId = 'legacy-cloud-machine' as MachineId;
+    const { managedCloudSchedules: _omitted, ...legacyProtocolCapabilities } =
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES;
     workspaceHarness.machines = new Map([
       [
         legacyCloudId,
@@ -2090,7 +2092,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
           name: 'Legacy Cloud Box',
           ownerUserId: `svc_ws_${workspaceId}`,
           hostType: 'cloud',
-          protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+          protocolCapabilities: legacyProtocolCapabilities,
         } as MachineViewMeta,
       ],
     ]);
