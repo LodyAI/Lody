@@ -162,6 +162,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
   const nativeFlockDocs = await import('@lody/shared/node/native-flock-docs')
   const nativeDocs = await import('@lody/shared/node/native-docs')
+  const shortcutHandoff = await import('@lody/shared/node/native-shortcut-handoff')
   const { LoroDoc } = createRequire(
     new URL('../../../../../packages/shared/package.json', import.meta.url)
   )('loro-crdt')
@@ -172,6 +173,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   }
   const fixtureDir = await mkdtemp(join(tmpdir(), 'lody-native-meta-ipc-'))
   const nativeDir = join(fixtureDir, 'engine')
+  const handoffDir = join(fixtureDir, 'shortcut-handoff')
   const hostScript = fileURLToPath(
     new URL('../../../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
   )
@@ -197,11 +199,18 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     '@lody/shared/node/native-workspace-meta': nativeMeta,
     '@lody/shared/node/native-flock-docs': nativeFlockDocs,
     '@lody/shared/node/native-docs': nativeDocs,
+    '@lody/shared/node/native-shortcut-handoff': {
+      ...shortcutHandoff,
+      nativeShortcutHandoffDir: () => handoffDir
+    },
     '@lody/shared/native-workspace-meta-ipc': nativeIpc,
     '@lody/shared/node/native-encrypted-workspace':
       await import('@lody/shared/node/native-encrypted-workspace'),
     '../../services/native-encrypted-access': {},
-    '../../services/native-session-read': {},
+    '../../services/native-session-read': {
+      authorizeNativeShortcutRoom: (await import('../services/native-session-read.ts'))
+        .authorizeNativeShortcutRoom
+    },
     '../../services/native-views': await import('../services/native-views.ts'),
     '../../services/native-encrypted-workspaces': { onNativeAccessLost: () => () => {} }
   })
@@ -437,6 +446,150 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     assert.ok(reopened[0].file.byteLength < later.export({ mode: 'snapshot' }).byteLength)
     replica.import(reopened[0].file)
     assert.deepEqual(replica.getMap('meta').toJSON(), { sessionId: 'b' })
+    const ledger = 'shortcut-local:lw_test:local%3Ame'
+    const rows = {
+      version: 0,
+      entries: { '["shortcut","sc-1"]': { c: '1,0,renderer', d: { slug: 'review' } } }
+    }
+    await handlers.get('nativeWorkspaceMeta.commitFlockDoc')(primary, {
+      ...scope,
+      flockDocId: ledger,
+      payloads: [new TextEncoder().encode(JSON.stringify(rows))]
+    })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.commitFlockDoc')(primary, {
+        ...scope,
+        flockDocId: 'shortcut-local:lw_test:local%3Aother',
+        payloads: [new TextEncoder().encode(JSON.stringify(rows))]
+      }),
+      /scope_denied/
+    )
+    const body = new LoroDoc()
+    body.getMap('revisions').set('rev-1', { parents: [] })
+    body.commit()
+    await handlers.get('nativeWorkspaceMeta.commitDoc')(primary, {
+      ...scope,
+      docId: 'lw_test:shortcut:sc-1',
+      updates: [body.export({ mode: 'update' })]
+    })
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.syncShortcutRoom')(primary, {
+        ...scope,
+        room: { kind: 'loro_doc', id: 'lw_test:shortcut:sc-1' }
+      }),
+      false
+    )
+    const daemon = await nativeRepo.connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+      dataDir: nativeDir
+    })
+    try {
+      assert.deepEqual(
+        await shortcutHandoff.writeNativeShortcutHandoffs(daemon.client, 'lw_test', handoffDir),
+        ['local:me']
+      )
+    } finally {
+      await daemon.close()
+    }
+    const handoff = await handlers.get('nativeWorkspaceMeta.readShortcutHandoff')(auxiliary, scope)
+    assert.deepEqual(
+      handoff.flocks.map((room) => room.id),
+      [ledger]
+    )
+    assert.deepEqual(
+      handoff.docs.map((doc) => doc.id),
+      ['lw_test:shortcut:sc-1']
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.ackShortcutHandoff')(auxiliary, {
+        ...scope,
+        digest: '0'.repeat(64)
+      }),
+      false
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.ackShortcutHandoff')(auxiliary, {
+        ...scope,
+        digest: handoff.digest
+      }),
+      true
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.readShortcutHandoff')(primary, scope),
+      null
+    )
+    assert.equal(await handlers.get('nativeWorkspaceMeta.ownsTodayPages')(primary, scope), true)
+    const todayEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_DOC_CHANNEL, (event) => {
+      if (event.observationId === '00000000-0000-4000-8000-00000000000d') todayEvents.push(event)
+    })
+    const todayPage = new LoroDoc()
+    todayPage.getTree('outline').createNode()
+    todayPage.commit()
+    await handlers.get('nativeWorkspaceMeta.commitDoc')(primary, {
+      ...scope,
+      docId: 'today-local%3Ame-2026-12-05',
+      updates: [todayPage.export({ mode: 'update' })]
+    })
+    await handlers.get('nativeWorkspaceMeta.openDoc')(auxiliary, {
+      ...scope,
+      docId: 'today-local%3Ame-2026-12-05',
+      observationId: '00000000-0000-4000-8000-00000000000d'
+    })
+    const opened = new LoroDoc()
+    opened.import(todayEvents[0].event.file)
+    assert.equal(opened.getTree('outline').getNodes().length, 1)
+    const fileIndexId = 'lw_test:fi:s1'
+    for (const method of ['openFlockDoc', 'commitFlockDoc'])
+      await assert.rejects(
+        handlers.get(`nativeWorkspaceMeta.${method}`)(primary, {
+          ...scope,
+          flockDocId: fileIndexId,
+          ...(method === 'openFlockDoc'
+            ? { observationId: '00000000-0000-4000-8000-00000000000a' }
+            : { payloads: [new Uint8Array([0x7b, 0x7d])] })
+        }),
+        /scope_denied/
+      )
+    const writer = await nativeRepo.connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+      dataDir: nativeDir
+    })
+    const fileIndexEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_FILE_INDEX_CHANNEL, (event) => fileIndexEvents.push(event))
+    try {
+      const room = { kind: 'flock', id: fileIndexId }
+      await writer.client.createRoom('lw_test', room, 'plaintext')
+      await writer.client.flockBatch('lw_test', room, [
+        { op: 'put', key: ['src/a.ts'], value: true }
+      ])
+      await handlers.get('nativeWorkspaceMeta.observeFileIndex')(auxiliary, {
+        ...scope,
+        flockDocId: fileIndexId,
+        observationId: '00000000-0000-4000-8000-00000000000b'
+      })
+      assert.deepEqual(JSON.parse(JSON.stringify(fileIndexEvents[0].event)), {
+        kind: 'snapshot',
+        entries: [{ key: ['src/a.ts'], value: true, deleted: false }]
+      })
+      await writer.client.flockBatch('lw_test', room, [{ op: 'delete', key: ['src/a.ts'] }])
+      while (!fileIndexEvents.some((event) => event.event.kind === 'changes'))
+        await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(
+        fileIndexEvents.find((event) => event.event.kind === 'changes').event.entries[0].deleted,
+        true
+      )
+    } finally {
+      await writer.close()
+    }
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.observeFileIndex')(auxiliary, {
+        ...scope,
+        flockDocId: 'lw_foreign:fi:s1',
+        observationId: '00000000-0000-4000-8000-00000000000c'
+      }),
+      /scope_denied/
+    )
     const remote = { ...scope, docId: 'session-remote' }
     const pathEvents = []
     auxiliary.sender.on(nativeIpc.NATIVE_DOC_PATHS_CHANNEL, (event) => pathEvents.push(event))

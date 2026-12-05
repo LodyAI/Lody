@@ -19,12 +19,23 @@ import {
   nativeLocalIdentities,
   nativeWriterSigningKey
 } from '@lody/shared/node/native-encrypted-workspace'
-import { commitFlockPayloads, observeNativeFlockDoc } from '@lody/shared/node/native-flock-docs'
+import {
+  commitFlockPayloads,
+  observeNativeFlockDoc,
+  observeNativeFlockRows
+} from '@lody/shared/node/native-flock-docs'
+import {
+  nativeShortcutHandoffDir,
+  readNativeShortcutHandoff,
+  recordNativeShortcutRoom,
+  removeNativeShortcutHandoff
+} from '@lody/shared/node/native-shortcut-handoff'
 import {
   commitDocUpdates,
   createNativeRemoteHistoryPort,
   importLegacyDoc,
   isLegacyDocPublished,
+  nativeRoutesTodayPages,
   observeNativeDoc,
   createDocRoom
 } from '@lody/shared/node/native-docs'
@@ -53,7 +64,17 @@ import {
   NATIVE_META_CHANNEL,
   NativeFlockCommitSchema,
   NativeFlockOpenSchema,
+  fileIndexSessionDocId,
+  isNativeFileIndexFlockDocId,
   isNativeFlockDocId,
+  isNativeShortcutDocId,
+  NATIVE_FILE_INDEX_CHANNEL,
+  NativeFileIndexObserveSchema,
+  isNativeShortcutFlockDocId,
+  isNativeTodayDocId,
+  NativeShortcutHandoffAckSchema,
+  NativeShortcutHandoffReadSchema,
+  NativeShortcutSyncSchema,
   NativeMetaCommitSchema,
   NativeMetaImportSchema,
   NativeMetaLegacyCheckSchema,
@@ -70,10 +91,14 @@ import {
 import { bundledNativeRepoHostLauncher } from '../../services/cli-service'
 import {
   admitNativeEncryptedReader,
+  encryptedReaderAccount,
   removeNativeEncryptedWorkspace,
   type NativeEncryptedAccess
 } from '../../services/native-encrypted-access'
-import { authorizeNativeSessionAccess } from '../../services/native-session-read'
+import {
+  authorizeNativeSessionAccess,
+  authorizeNativeShortcutRoom
+} from '../../services/native-session-read'
 import { createNativeViews } from '../../services/native-views'
 import { onNativeAccessLost } from '../../services/native-encrypted-workspaces'
 
@@ -113,9 +138,23 @@ async function admit(
   return undefined
 }
 
+/**
+ * Whether the engine owns this workspace's Today pages. An encrypted workspace
+ * needs an engine that routes them to their streams (`route_tail`); until then
+ * they stay on the legacy path, so the engine never uploads one to a wrong stream.
+ */
+async function ownsTodayPages(access: NativeEncryptedAccess | undefined) {
+  if (!access) return true
+  return nativeRoutesTodayPages((await connect()).client)
+}
+
 /** Admission plus, in an encrypted workspace, the session read or edit rules for `docId`. */
 async function admitDoc(workspaceId: string, docId: string, mode: 'read' | 'write' = 'read') {
   const access = await admit(workspaceId)
+  if (isNativeTodayDocId(docId)) {
+    if (!(await ownsTodayPages(access))) throw new Error('native_today_unrouted')
+    if (mode === 'write' && access && !access.mayWrite) throw new Error('native_doc_write_denied')
+  }
   if (access)
     await authorizeNativeSessionAccess(
       access,
@@ -125,6 +164,42 @@ async function admitDoc(workspaceId: string, docId: string, mode: 'read' | 'writ
       mode
     )
   return access
+}
+
+/** A renderer never holds or writes a file index replica: it reads through `observeFileIndex`. */
+function refuseFileIndexReplica(workspaceId: string, flockDocId: string) {
+  if (isNativeFileIndexFlockDocId(workspaceId, flockDocId))
+    throw new Error('native_meta_scope_denied')
+}
+
+async function authorizeShortcutRoom(
+  workspaceId: string,
+  access: NativeEncryptedAccess | undefined,
+  room: { kind: 'flock' | 'loro_doc'; id: string },
+  mode: 'read' | 'write'
+) {
+  if (
+    room.kind === 'flock'
+      ? !isNativeShortcutFlockDocId(workspaceId, room.id)
+      : !isNativeShortcutDocId(room.id)
+  )
+    return
+  const userId = access?.accountId ?? (await readLocalPlatformSnapshot())?.userId
+  authorizeNativeShortcutRoom(access, userId, workspaceId, room, mode)
+  const { client } = await connect()
+  await recordNativeShortcutRoom(client, workspaceId, room)
+}
+
+/** The member a window acts for, without the engine: the handoff is read with the switch off. */
+async function handoffMember(workspaceId: string) {
+  if (isLocalPlatform()) {
+    const snapshot = await readLocalPlatformSnapshot()
+    if (snapshot?.workspace.workspaceId !== workspaceId || !snapshot.userId)
+      throw new Error('native_meta_scope_denied')
+    return { dir: nativeShortcutHandoffDir('local'), userId: snapshot.userId }
+  }
+  const userId = await encryptedReaderAccount(getIpcContext().event.sender.id, workspaceId)
+  return { dir: nativeShortcutHandoffDir('cloud'), userId }
 }
 
 /** A renderer's replica is never imported into an encrypted namespace (the daemon imports its own). */
@@ -333,8 +408,10 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   @IpcMethod()
   async openFlockDoc(input: unknown) {
     const { workspaceId, flockDocId, observationId } = NativeFlockOpenSchema.parse(input)
+    refuseFileIndexReplica(workspaceId, flockDocId)
     const generation = views.generation(workspaceId)
-    await admit(workspaceId, flockDocId)
+    const access = await admit(workspaceId, flockDocId)
+    await authorizeShortcutRoom(workspaceId, access, { kind: 'flock', id: flockDocId }, 'read')
     const sender = viewOwner()
     await views.establish({
       owner: sender,
@@ -374,8 +451,10 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   @IpcMethod()
   async commitFlockDoc(input: unknown) {
     const { workspaceId, flockDocId, payloads } = NativeFlockCommitSchema.parse(input)
+    refuseFileIndexReplica(workspaceId, flockDocId)
     await views.fenced(workspaceId, async (check) => {
-      await admit(workspaceId, flockDocId)
+      const access = await admit(workspaceId, flockDocId)
+      await authorizeShortcutRoom(workspaceId, access, { kind: 'flock', id: flockDocId }, 'write')
       const { client } = await connect()
       check()
       await commitFlockPayloads(client, workspaceId, flockDocId, payloads)
@@ -387,7 +466,8 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   async openDoc(input: unknown) {
     const { workspaceId, docId, observationId, since } = NativeDocOpenSchema.parse(input)
     const generation = views.generation(workspaceId)
-    await admitDoc(workspaceId, docId)
+    const access = await admitDoc(workspaceId, docId)
+    await authorizeShortcutRoom(workspaceId, access, { kind: 'loro_doc', id: docId }, 'read')
     const sender = viewOwner()
     await views.establish({
       owner: sender,
@@ -420,7 +500,8 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   async commitDoc(input: unknown) {
     const { workspaceId, docId, updates } = NativeDocCommitSchema.parse(input)
     await views.fenced(workspaceId, async (check) => {
-      await admitDoc(workspaceId, docId, 'write')
+      const access = await admitDoc(workspaceId, docId, 'write')
+      await authorizeShortcutRoom(workspaceId, access, { kind: 'loro_doc', id: docId }, 'write')
       const { client } = await connect()
       check()
       await commitDocUpdates(client, workspaceId, docId, updates)
@@ -537,6 +618,96 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
       version: (await client.inspectDocCausal(workspaceId, room)).version,
       deleted: (await (await workspaceMeta(workspaceId)).readDoc(docId))?.deleted === true
     }
+  }
+
+  /**
+   * A window's key-state view of one Session's Code Collab file index or signal,
+   * read from the engine without a replica. In an encrypted workspace the Session
+   * must be readable under the session read rules.
+   */
+  @IpcMethod()
+  async observeFileIndex(input: unknown) {
+    const { workspaceId, flockDocId, observationId } = NativeFileIndexObserveSchema.parse(input)
+    const sessionDocId = fileIndexSessionDocId(workspaceId, flockDocId)
+    if (!sessionDocId) throw new Error('native_meta_scope_denied')
+    const generation = views.generation(workspaceId)
+    await admitDoc(workspaceId, sessionDocId)
+    const sender = viewOwner()
+    await views.establish({
+      owner: sender,
+      workspaceId,
+      generation,
+      observationId,
+      limit: 16,
+      start: async () => {
+        const { client } = await connect()
+        const observation = await observeNativeFlockRows(
+          client,
+          workspaceId,
+          flockDocId,
+          (event) => {
+            if (sender.isDestroyed()) return
+            sender.send(NATIVE_FILE_INDEX_CHANNEL, {
+              observationId,
+              event:
+                event.kind === 'invalidated'
+                  ? event
+                  : {
+                      kind: event.kind,
+                      entries: event.entries.map((entry) => ({
+                        key: entry.key,
+                        value: entry.value,
+                        deleted: entry.deleted
+                      }))
+                    }
+            })
+          }
+        )
+        return {
+          release: () => void observation.release().catch(() => {}),
+          ready: observation.ready,
+          value: undefined
+        }
+      }
+    })
+  }
+
+  /** Whether this window's Today pages are engine replicas (see `ownsTodayPages`). */
+  @IpcMethod()
+  async ownsTodayPages(input: unknown) {
+    const { workspaceId } = NativeMetaOpenSchema.pick({ workspaceId: true }).parse(input)
+    return ownsTodayPages(await admit(workspaceId))
+  }
+
+  /** A bounded pull of one Prompt Shortcut room; false when it did not complete. */
+  @IpcMethod()
+  async syncShortcutRoom(input: unknown) {
+    const { workspaceId, room } = NativeShortcutSyncSchema.parse(input)
+    return views.fenced(workspaceId, async () => {
+      const access = await admit(workspaceId, room.kind === 'flock' ? room.id : undefined)
+      if (room.kind === 'flock' && !isNativeShortcutFlockDocId(workspaceId, room.id))
+        throw new Error('native_meta_scope_denied')
+      await authorizeShortcutRoom(workspaceId, access, room, 'read')
+      const { client } = await connect()
+      if (room.kind === 'loro_doc') await createDocRoom(client, workspaceId, room.id)
+      return pullNativeRooms(client, workspaceId, [room])
+    })
+  }
+
+  /** This member's Prompt Shortcut write-back: a file read, so it works with the switch off. */
+  @IpcMethod()
+  async readShortcutHandoff(input: unknown) {
+    const { workspaceId } = NativeShortcutHandoffReadSchema.parse(input)
+    const { dir, userId } = await handoffMember(workspaceId)
+    return readNativeShortcutHandoff(dir, workspaceId, userId)
+  }
+
+  /** Removes the merged handoff, only if it is still the one that was read. */
+  @IpcMethod()
+  async ackShortcutHandoff(input: unknown) {
+    const { workspaceId, digest } = NativeShortcutHandoffAckSchema.parse(input)
+    const { dir, userId } = await handoffMember(workspaceId)
+    return removeNativeShortcutHandoff(dir, workspaceId, userId, digest)
   }
 
   /** Resolves true once the workspace's content remote replicates, false after `timeoutMs`. */

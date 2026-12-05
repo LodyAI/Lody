@@ -1,4 +1,9 @@
-import { RepoRpcError, type RepoClient, type RoomKey } from '@loro-dev/loro-repo-client';
+import {
+  RepoRpcError,
+  type DocSchema,
+  type RepoClient,
+  type RoomKey,
+} from '@loro-dev/loro-repo-client';
 import type { ExternalDocFeed, ExternalDocsAdapter } from 'loro-repo';
 import {
   RemoteWriteConflictError,
@@ -8,7 +13,12 @@ import {
 import { engineDocSchemaFromMirror } from '../session-data/engine-doc-schema';
 import { sessionDocSchema } from '../session-doc-schemas';
 import { scheduleDocSchema } from '../schedule-schema';
-import { isNativePreviewCommentDocId, isNativeScheduleDocId } from '../native-workspace-meta-ipc';
+import {
+  isNativePreviewCommentDocId,
+  isNativeScheduleDocId,
+  isNativeShortcutDocId,
+  isNativeTodayDocId,
+} from '../native-workspace-meta-ipc';
 import { previewVisualCommentDocSchema } from '../preview-comment-schema';
 import {
   MIGRATIONS_ROOM,
@@ -62,13 +72,46 @@ export function forgetDeclaredDocRooms(client: RepoClient, namespace: string) {
 export const SESSION_ENGINE_DOC_SCHEMA = engineDocSchemaFromMirror(sessionDocSchema);
 const SCHEDULE_ENGINE_DOC_SCHEMA = engineDocSchemaFromMirror(scheduleDocSchema);
 const PREVIEW_COMMENT_ENGINE_DOC_SCHEMA = engineDocSchemaFromMirror(previewVisualCommentDocSchema);
+/** A Prompt Shortcut body (`PromptShortcutDocument`): two maps of plain values. */
+const SHORTCUT_ENGINE_DOC_SCHEMA: DocSchema = {
+  roots: { revisions: 'map', contents: 'map' },
+  rules: [],
+  defaultObject: 'map',
+  defaultArray: 'list',
+  defaultString: 'value',
+  cidPatterns: [],
+};
+/**
+ * A Today page: its outline is a `LoroTree`, which engine patches cannot write.
+ * Only raw updates from the renderer's replica reach it, so no root is declared.
+ */
+const TODAY_ENGINE_DOC_SCHEMA: DocSchema = { ...SHORTCUT_ENGINE_DOC_SCHEMA, roots: {} };
 /** Each owned document type declares the roots and containers of its Mirror. */
 const engineDocSchemaFor = (docId: string) =>
   isNativeScheduleDocId(docId)
     ? SCHEDULE_ENGINE_DOC_SCHEMA
     : isNativePreviewCommentDocId(docId)
       ? PREVIEW_COMMENT_ENGINE_DOC_SCHEMA
-      : SESSION_ENGINE_DOC_SCHEMA;
+      : isNativeShortcutDocId(docId)
+        ? SHORTCUT_ENGINE_DOC_SCHEMA
+        : isNativeTodayDocId(docId)
+          ? TODAY_ENGINE_DOC_SCHEMA
+          : SESSION_ENGINE_DOC_SCHEMA;
+
+const todayRoutes = new WeakMap<RepoClient, Promise<boolean>>();
+/**
+ * Whether this engine routes Today pages to their streams (`route_tail`). A
+ * workspace without a remote (local) needs no routing.
+ */
+export function nativeRoutesTodayPages(client: RepoClient): Promise<boolean> {
+  let routes = todayRoutes.get(client);
+  if (!routes) {
+    routes = client.engineInfo().then((info) => info.capabilities.includes('route_tail'));
+    todayRoutes.set(client, routes);
+    routes.catch(() => todayRoutes.delete(client));
+  }
+  return routes;
+}
 /** Migration and native-write markers share one prefix per document. */
 const marker = (docId: string, source: string) => ['loro_doc', docId, source];
 export const NATIVE_WRITE_SOURCE = 'native';
@@ -175,6 +218,7 @@ export async function commitDocUpdates(
   docId: string,
   updates: readonly Uint8Array[]
 ) {
+  await createDocRoom(client, namespace, docId);
   const local = nativeLocalImportOptions(client, namespace);
   for (const update of updates)
     await withNativeWriter(client, namespace, () =>

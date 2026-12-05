@@ -9,6 +9,7 @@ import { Provider, createStore } from 'jotai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
+  readCodeCollabFileIndexSnapshotFromFlock,
   getSessionRoomId,
   getMachineRoomId,
   type MachineMeta,
@@ -28,10 +29,24 @@ import {
   createCodeCollabFileIndexCache,
   type CodeCollabFileIndexCache,
 } from '../src/lib/code-collab-file-index-cache';
+import { nativeCodeCollabFileIndexOpener } from '../src/lib/code-collab-file-index-native';
+import { NATIVE_FILE_INDEX_CHANNEL } from '@lody/shared/native-workspace-meta-ipc';
 import { SessionAgentFileLinkMenuProvider } from '../src/components/sessions/session-agent-file-link-menu';
 import { useSessionDiffSummary } from '../src/components/sessions/use-session-diff-summary';
 import { useAgentFileLinkMatch } from '../src/components/ai-gui/agent-file-link-context';
 
+const nativeIpc = vi.hoisted(() => ({
+  api: undefined as Record<string, (input: never) => Promise<unknown>> | undefined,
+  listeners: new Map<string, (message: never) => void>(),
+}));
+vi.mock('../src/lib/electron-ipc-client', async (original) => ({
+  ...(await original<typeof import('../src/lib/electron-ipc-client')>()),
+  getIpcServices: () => (nativeIpc.api ? { nativeWorkspaceMeta: nativeIpc.api } : undefined),
+  onIpcEvent: (channel: string, listener: (message: never) => void) => {
+    nativeIpc.listeners.set(channel, listener);
+    return () => nativeIpc.listeners.delete(channel);
+  },
+}));
 vi.mock('../src/hooks/use-session-file-actions', () => ({
   useSessionFileActions: () => ({ buildMarkdownLinkMenuItems: () => [] }),
 }));
@@ -174,6 +189,61 @@ describe('file-index generation replication', () => {
       expect(second.snapshot.revision).toBeGreaterThan(first.snapshot.revision);
     } finally {
       await lease.release();
+    }
+  });
+});
+
+describe('native file-index reader', () => {
+  it('projects the rows main sends exactly as a Flock replica of the same room reads them', async () => {
+    const replica = new Flock('daemon');
+    replica.set(['src/a.ts'], { kind: 'text', change: { diff: [3, 1] } });
+    replica.set(['src/a.ts', 'v'], { g: 'epoch.1' });
+    replica.set(['src/b.ts'], true);
+    replica.commit();
+    const rows = (keys?: unknown[][]) =>
+      [...replica.scan()]
+        .filter((row) => !keys || keys.some((key) => JSON.stringify(key) === JSON.stringify(row.key)))
+        .map((row) => ({ key: row.key, value: row.value, deleted: row.value === undefined }));
+    let observationId = '';
+    const released: unknown[] = [];
+    nativeIpc.api = {
+      observeFileIndex: async (input: never) => {
+        observationId = (input as { observationId: string }).observationId;
+        nativeIpc.listeners.get(NATIVE_FILE_INDEX_CHANNEL)?.({
+          observationId,
+          event: { kind: 'snapshot', entries: rows() },
+        } as never);
+      },
+      release: async (input: never) => void released.push(input),
+    };
+    try {
+      const open = nativeCodeCollabFileIndexOpener('workspace');
+      const resource = await open('workspace:fi:owner', () => {});
+      const read = () => {
+        const state = resource.getSnapshot();
+        if (state.status !== 'ready') throw new Error('Index not ready.');
+        return { fileIndex: state.snapshot.fileIndex, generations: state.snapshot.generations };
+      };
+      expect(read()).toEqual(readCodeCollabFileIndexSnapshotFromFlock(replica));
+
+      replica.delete(['src/b.ts']);
+      replica.set(['src/a.ts', 'v'], { g: 'epoch.2' });
+      replica.commit();
+      nativeIpc.listeners.get(NATIVE_FILE_INDEX_CHANNEL)?.({
+        observationId,
+        event: {
+          kind: 'changes',
+          entries: [
+            { key: ['src/b.ts'], deleted: true },
+            ...rows([['src/a.ts', 'v']]),
+          ],
+        },
+      } as never);
+      expect(read()).toEqual(readCodeCollabFileIndexSnapshotFromFlock(replica));
+      await resource.dispose();
+      expect(released).toEqual([{ observationId }]);
+    } finally {
+      nativeIpc.api = undefined;
     }
   });
 });
