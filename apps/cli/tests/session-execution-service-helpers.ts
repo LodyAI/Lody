@@ -842,11 +842,11 @@ const runProductionSignedTurn = async (
           context: {
             genesis: genesis.genesis,
             epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-            sender: owner.publicKey,
-            recipient: machine.publicKey,
+            sender: Result.getOrThrow(Bytes.deviceId(owner.ledgerSigner.deviceId)),
+            recipient: Result.getOrThrow(Bytes.deviceId(machine.ledgerSigner.deviceId)),
           },
           key: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(20))),
-          signer: owner,
+          signer: owner.ledgerSigner,
           ledger: () => Effect.succeed(view),
         });
         const binding = yield* makeStreamsUpdateBinding({
@@ -1018,6 +1018,7 @@ const runProductionSignedTurn = async (
           },
           frame,
           sender: hex(owner.publicKey.toBytes()),
+          senderDeviceId: hex(owner.ledgerSigner.deviceId),
           machine: hex(machine.publicKey.toBytes()),
           sealed,
           context,
@@ -1080,7 +1081,7 @@ const runProductionSignedTurn = async (
       mailboxCall: async (method: string, input: { slot?: unknown }) => {
         if (method === 'fetch')
           return {
-            items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+            items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
             next: null,
           };
         if (method === 'status')

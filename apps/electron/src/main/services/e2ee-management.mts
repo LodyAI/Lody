@@ -320,19 +320,8 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
           parsed.body.operation.type === 'removeMemberAndPublishEpoch' ||
           parsed.body.operation.type === 'revokeDeviceAndPublishEpoch')
       ) {
-        const operation = parsed.body.operation
         const outcome = yield* finishRotation(false)
-        if (
-          command.type === 'rotate' ||
-          outcome === 'Conflict' ||
-          (command.type === 'revokeAndRotate' &&
-            operation.type === 'revokeDeviceAndPublishEpoch' &&
-            deviceByTransportKey(
-              (yield* input.verified.current()).inspectState(),
-              command.target
-            ) === undefined)
-        )
-          return outcome
+        if (command.type === 'rotate' || outcome === 'Conflict') return outcome
       } else {
         const result = yield* control.resume()
         if (result) {
@@ -381,12 +370,10 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
       yield* Effect.fromResult(
         Bytes.signingPublicKey(new Uint8Array(Buffer.from(command.target, 'hex')))
       )
-      const entry = deviceByTransportKey(
-        (yield* input.verified.current()).inspectState(),
-        command.target
-      )
-      if (!entry) return 'Committed'
-      return yield* finishRotation(true, entry.deviceId)
+      const state = (yield* input.verified.current()).inspectState()
+      const entry = deviceByTransportKey(state, command.target)
+      if (entry) return yield* finishRotation(true, entry.deviceId)
+      return state.epoch.rotationRequired ? yield* finishRotation(true) : 'Committed'
     }
     // Only rotate recovers an uncommitted candidate. Every independent command
     // still reconciles a pending CAS above using its exact signed original.

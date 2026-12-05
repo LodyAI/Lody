@@ -44,7 +44,7 @@ import type { HpkePrimitiveError } from '../crypto/hpke';
 import type { EpochKeyError } from './history';
 import type { EpochStagingError } from './staging';
 import type { BackendError, LocalStoreError } from '../../services/errors';
-import { CandidateProtector, EpochStagingStore } from '../../services/keys';
+import { CandidateProtector, EpochStagingStore, LocalCryptoWork } from '../../services/keys';
 import type { SubmissionResult } from '../../services/ledger';
 import { EpochCandidateStore, type EpochCandidateRow } from '../../services/stores';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
@@ -53,7 +53,7 @@ import { commitEpochKey, openHistoryPacket, sealHistoryPacket } from './history'
 import { InstalledEpochKeys, type InstalledKeyError } from './installed-keys';
 import {
   getCommittedEpochStagingKey,
-  authenticateEpochStagedGroup,
+  authenticateEpochStagedGroupEffect,
   obsoleteEpochStagedGroup,
   ownEpochStagedGroup,
   sameEpochStagedGroup,
@@ -140,6 +140,10 @@ const MAX_ENVELOPES = MAX_CANDIDATE_ENVELOPES_BYTES;
 const purpose = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0');
 const HEADER = purpose.length + 32 * 6 + 4 * 3;
 const publication = isEpochPublication;
+const localCrypto = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(Effect.serviceOption(LocalCryptoWork), (port) =>
+    Option.isSome(port) ? port.value.run(work) : work
+  );
 /** What a rotation also removes: a membership (tag 8) or another device of the signer's own membership (tag 12). */
 type Target =
   | { readonly kind: 'member'; readonly id: Bytes.MembershipId }
@@ -518,7 +522,7 @@ export class EpochPublisher extends Context.Service<
                 })
               );
               const original = yield* groupOf(row);
-              yield* Effect.fromResult(authenticateEpochStagedGroup(proposed, original, true));
+              yield* localCrypto(authenticateEpochStagedGroupEffect(proposed, original, true));
               yield* staging.stageGroup(yield* Effect.fromResult(ownEpochStagedGroup(original)));
               const stored = yield* staging.readGroup(original);
               if (!stored) return yield* fail('stage-readback');
@@ -718,7 +722,7 @@ export class EpochPublisher extends Context.Service<
               },
               key,
               signer: ledgerSigner,
-              ledger: current,
+              ledger: () => Effect.succeed(view),
               candidate,
             }),
           });
@@ -733,7 +737,7 @@ export class EpochPublisher extends Context.Service<
             envelopes,
           })
         );
-        yield* Effect.fromResult(authenticateEpochStagedGroup(proposed, originals, true));
+        yield* authenticateEpochStagedGroupEffect(proposed, originals, true);
         const envelopeBytes = yield* Effect.fromResult(
           encodeCandidateEnvelopesCbor(
             originals.envelopes.map((item) => [fromHex(item.recipient), item.frame])
@@ -868,7 +872,7 @@ export class EpochPublisher extends Context.Service<
                 },
                 catch: () => fail('storage'),
               }),
-              (key) => generate(view, target, previous, key, baseEpoch),
+              (key) => localCrypto(generate(view, target, previous, key, baseEpoch)),
               (key) => Effect.sync(() => disposeEpochKey(key))
             ),
           (previous) => Effect.sync(() => disposeEpochKey(previous))

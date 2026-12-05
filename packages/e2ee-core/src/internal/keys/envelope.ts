@@ -5,7 +5,14 @@ import { concat } from '../foundation/concat';
 import { keyId } from '../foundation/identifiers';
 import { ContentError } from '../foundation/errors';
 import { disposeEpochKey } from '../foundation/epoch-key';
-import { deviceSigningInput, verifyDeviceSignature, verifyP384 } from '../crypto/p384';
+import {
+  deviceSigningInput,
+  p384PublicKeyValid,
+  p384SignatureValid,
+  verifyDeviceSignature,
+  verifyP384,
+} from '../crypto/p384';
+import { sha256 } from '@noble/hashes/sha2.js';
 import type { DeviceKeySigner } from '../crypto/device-signer';
 import {
   isEpochPublication,
@@ -138,7 +145,8 @@ function recheck(before: LedgerView, after: LedgerView, context: EpochEnvelopeCo
 export function authenticateEpochEnvelopeSignature(
   inputContext: EpochEnvelopeContext,
   senderSigningKey: Uint8Array,
-  input: Uint8Array
+  input: Uint8Array,
+  deferred?: DeferredEnvelopeSignature[]
 ) {
   return Result.gen(function* () {
     const context = yield* ownContext(inputContext);
@@ -150,15 +158,22 @@ export function authenticateEpochEnvelopeSignature(
     )
       return yield* fail('invalid-envelope');
     const bytes = copyBytes(input);
-    yield* Result.mapError(
-      verifyDeviceSignature(
-        senderSigningKey,
-        DOMAIN,
-        bytes.subarray(0, -SIGNATURE_BYTES),
-        bytes.subarray(-SIGNATURE_BYTES)
-      ),
-      () => new ContentError({ code: 'bad-signature' })
-    );
+    const memo = verifiedMemoKey(senderSigningKey, bytes);
+    if (!verifiedFrames.has(memo)) {
+      if (deferred) deferred.push({ key: new Uint8Array(senderSigningKey), frame: bytes, memo });
+      else {
+        yield* Result.mapError(
+          verifyDeviceSignature(
+            senderSigningKey,
+            DOMAIN,
+            bytes.subarray(0, -SIGNATURE_BYTES),
+            bytes.subarray(-SIGNATURE_BYTES)
+          ),
+          () => new ContentError({ code: 'bad-signature' })
+        );
+        rememberVerified(memo);
+      }
+    }
     return {
       enc: bytes.slice(aad.length, aad.length + HPKE_ENC_BYTES),
       ct: bytes.slice(aad.length + HPKE_ENC_BYTES, -SIGNATURE_BYTES),
@@ -169,14 +184,87 @@ export function authenticateEpochEnvelopeSignature(
 export function authenticateEpochEnvelope(
   view: LedgerView,
   inputContext: EpochEnvelopeContext,
-  input: Uint8Array
+  input: Uint8Array,
+  deferred?: DeferredEnvelopeSignature[]
 ) {
   return Result.gen(function* () {
     const context = yield* ownContext(inputContext);
     const bound = yield* eligibility(view, context);
-    return yield* authenticateEpochEnvelopeSignature(context, bound.senderKey, input);
+    return yield* authenticateEpochEnvelopeSignature(context, bound.senderKey, input, deferred);
   });
 }
+/**
+ * A frame whose structure and routing passed and whose device signature is still to be
+ * checked by {@link verifyDeferredEnvelopeSignatures}; nothing is authenticated until then.
+ */
+export interface DeferredEnvelopeSignature {
+  readonly key: Uint8Array;
+  readonly frame: Uint8Array;
+  readonly memo: string;
+}
+/**
+ * Positive signature results only, keyed by signing key and the SHA-256 of the whole
+ * frame (signature included): verification is a pure function of those bytes, so a
+ * repeated check of the same original, such as a rotation's group before staging and
+ * again before submission, is not repeated. Bounded; eviction only costs a re-check.
+ */
+const verifiedFrames = new Set<string>();
+const VERIFIED_FRAMES_LIMIT = 16384;
+const verifiedMemoKey = (key: Uint8Array, frame: Uint8Array) =>
+  `${keyId(key)}:${keyId(sha256(frame))}`;
+const rememberVerified = (memo: string) => {
+  if (verifiedFrames.size >= VERIFIED_FRAMES_LIMIT) {
+    const oldest = verifiedFrames.values().next();
+    if (!oldest.done) verifiedFrames.delete(oldest.value);
+  }
+  verifiedFrames.add(memo);
+};
+const importedKeys = new Map<string, Promise<CryptoKey>>();
+const importedKey = (key: Uint8Array) => {
+  const id = keyId(key);
+  let found = importedKeys.get(id);
+  if (!found) {
+    if (importedKeys.size >= 64) importedKeys.clear();
+    found = globalThis.crypto.subtle.importKey(
+      'raw',
+      new Uint8Array(key),
+      { name: 'ECDSA', namedCurve: 'P-384' },
+      false,
+      ['verify']
+    );
+    importedKeys.set(id, found);
+    found.catch(() => importedKeys.delete(id));
+  }
+  return found;
+};
+/**
+ * Checks deferred device signatures with WebCrypto under the same strict key and
+ * low-S rules as the synchronous verifier, importing each sender key once.
+ */
+export const verifyDeferredEnvelopeSignatures = (pending: readonly DeferredEnvelopeSignature[]) =>
+  Effect.forEach(
+    pending,
+    (item) =>
+      Effect.gen(function* () {
+        const signature = item.frame.subarray(-SIGNATURE_BYTES);
+        if (!p384PublicKeyValid(item.key) || !p384SignatureValid(signature))
+          return yield* Effect.fail(new ContentError({ code: 'bad-signature' }));
+        const ok = yield* Effect.tryPromise({
+          try: async () =>
+            globalThis.crypto.subtle.verify(
+              { name: 'ECDSA', hash: 'SHA-384' },
+              await importedKey(item.key),
+              new Uint8Array(signature),
+              deviceSigningInput(DOMAIN, item.frame.subarray(0, -SIGNATURE_BYTES))
+            ),
+          catch: () => new ContentError({ code: 'native-unavailable' }),
+        });
+        if (!ok) return yield* Effect.fail(new ContentError({ code: 'bad-signature' }));
+        rememberVerified(item.memo);
+        return undefined;
+      }),
+    { concurrency: 16, discard: true }
+  );
 const verifiedCandidates = new WeakMap<
   { readonly before: LedgerView; readonly record: Uint8Array },
   LedgerView
@@ -283,6 +371,7 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
   const after = yield* lookup();
   yield* Effect.fromResult(recheck(before, after, context));
   const frame = concat([unsigned, signature]);
+  rememberVerified(verifiedMemoKey(bound.senderKey, frame));
   if (
     sealed.enc.byteLength !== HPKE_ENC_BYTES ||
     sealed.ct.byteLength !== HPKE_CT_BYTES ||

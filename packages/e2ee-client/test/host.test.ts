@@ -5,6 +5,8 @@ import type {
 import { describe, expect, it } from 'vitest';
 import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { TestClock } from 'effect/testing';
+import { LocalCryptoWork } from '@lody/e2ee-core/services';
+import { boundedBy } from '../src/deadline';
 import { Bytes, deviceIdHex, signLedgerSnapshot } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
@@ -592,5 +594,35 @@ describe('vault replacement resilience under per-workspace access loss', () => {
     );
     expect(Result.isFailure(abandonFailed)).toBe(true);
     expect(abandonCalledOn503).toBe(0);
+  });
+});
+
+describe('remote round deadline', () => {
+  const round = (remote: number, local: number) =>
+    Effect.gen(function* () {
+      yield* Effect.sleep(remote / 2);
+      const port = yield* Effect.serviceOption(LocalCryptoWork);
+      yield* port._tag === 'Some' ? port.value.run(Effect.sleep(local)) : Effect.sleep(local);
+      yield* Effect.sleep(remote / 2);
+      return 'published' as const;
+    });
+  const run = (remote: number, local: number) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(
+          Effect.result(boundedBy({ remoteMs: 30_000 })(round(remote, local)))
+        );
+        yield* TestClock.adjust(remote + local + 1_000);
+        return yield* Fiber.join(fiber);
+      }).pipe(Effect.provide(TestClock.layer()))
+    );
+  it('counts only remote waiting: 40 s of rotation crypto does not end a 20 s round', async () => {
+    expect(await run(20_000, 40_000)).toEqual(Result.succeed('published'));
+  });
+  it('still ends a round whose remote waits alone exceed the deadline', async () => {
+    const outcome = await run(31_000, 0);
+    expect(Result.isFailure(outcome)).toBe(true);
+    if (Result.isFailure(outcome))
+      expect(outcome.failure).toMatchObject({ code: 'network', cause: 'deadline' });
   });
 });

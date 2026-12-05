@@ -70,5 +70,10 @@ Behavior: [workflows](../../../docs/workflows.md). Ports: [services](../../../do
   Check the outer signature before decryption and current authority after it.
   Recovery devices cannot send. Installation reports (`key-installed/v2`) and staging
   requests (`epoch-staging-request/v2`) use the same deviceIds and P-384 signatures (§15).
+- Envelope signature checks may skip only a frame this process already verified under
+  the same key (memoized by key and whole-frame hash, positive results only). The
+  publisher seals its group against one genuine pre-state and rechecks the head after;
+  sealing and group authentication run inside the optional `LocalCryptoWork` port so a
+  host's remote deadline counts only remote waiting.
 - Ordinary history packets keep the v1 commitment/AAD domains and epoch-zero exception; tag11 uses a distinct abandonment AAD bound to both epochs. No
   nonce override. `recoverLedgerHistory` requires a genuine view and returns the complete reachable chain or no keys, skipping abandoned epochs.

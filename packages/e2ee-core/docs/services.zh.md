@@ -20,6 +20,7 @@
 | [`DeviceIdentity`](#deviceidentity)                       | 平台         | 你的设备密钥托管（可用 `nativeDeviceSigner`）                                   | 所有密钥流程                                 |
 | [`KeyProtector`](#keyprotector--candidateprotector)       | 平台         | 系统级密钥保护；`KeyProtector.fromPromises` 封装原生调用                        | `InstalledEpochKeys`                         |
 | [`CandidateProtector`](#keyprotector--candidateprotector) | 平台         | 未发布换代密钥的保护                                                            | `EpochPublisher`                             |
+| `LocalCryptoWork`（可选）                                  | 平台         | 轮次有远程截止时间的宿主：在本地密码运算期间暂停计时                            | `EpochPublisher`                             |
 | [`RecoveryVaultStore`](#recoveryvaultstore)               | 后端         | 你的 vault 存储客户端                                                           | `RecoveryVaults`                             |
 | [`WorkspaceScope`](#workspacescope)                       | 应用         | `Layer.succeed(WorkspaceScope, { genesis })`                                    | 全部                                         |
 | [`LedgerViewSource`](#ledgerviewsource)                   | 应用         | `LedgerFeed.viewSource`，或你自己的已验证视图                                   | `VerifiedLedger`                             |

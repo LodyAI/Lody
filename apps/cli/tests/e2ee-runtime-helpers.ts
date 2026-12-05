@@ -240,11 +240,11 @@ const setup = (
       context: {
         genesis: signed.genesis,
         epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-        sender: owner.publicKey,
-        recipient: machine.publicKey,
+        sender: Result.getOrThrow(Bytes.deviceId(owner.ledgerSigner.deviceId)),
+        recipient: Result.getOrThrow(Bytes.deviceId(machine.ledgerSigner.deviceId)),
       },
       key: initialKey,
-      signer: owner,
+      signer: owner.ledgerSigner,
       ledger: () => Effect.succeed(current),
     });
     const credential = yield* machineCustody.prepareDeviceCredential(
@@ -321,16 +321,17 @@ const setup = (
           })
         );
         const envelopes = [];
-        for (const recipient of [owner.publicKey, machine.publicKey]) {
+        for (const device of [owner, machine]) {
+          const recipient = Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId));
           const envelope = yield* prepareEpochEnvelope({
             context: {
               genesis: signed.genesis,
               epoch: Result.getOrThrow(Bytes.epochNumber(1)),
-              sender: owner.publicKey,
+              sender: Result.getOrThrow(Bytes.deviceId(owner.ledgerSigner.deviceId)),
               recipient,
             },
             key,
-            signer: owner,
+            signer: owner.ledgerSigner,
             ledger: () => Effect.succeed(rotated),
           });
           envelopes.push({ recipient: hex(recipient.toBytes()), frame: envelope });
@@ -357,6 +358,8 @@ const setup = (
       records,
       frame,
       sender: hex(owner.publicKey.toBytes()),
+      /** The mailbox names the sending device by its deviceId (formats-v1 §13). */
+      senderDeviceId: hex(owner.ledgerSigner.deviceId),
       /** The genesis owner as the approving personal device of a v2 handoff (formats-v1 §16.2). */
       approverPins: {
         version: 2 as const,

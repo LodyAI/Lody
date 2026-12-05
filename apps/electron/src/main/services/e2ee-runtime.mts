@@ -1,4 +1,9 @@
-import { deviceByTransportKey, transportKeyHex, type DeviceIdHex } from '@lody/e2ee-core/protocol'
+import {
+  deviceByTransportKey,
+  isEpochPublication,
+  transportKeyHex,
+  type DeviceIdHex
+} from '@lody/e2ee-core/protocol'
 import {
   makeLazyMachineSharingHost,
   MachineSharingError,
@@ -1094,8 +1099,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                 const parsed = Result.getOrThrow(decodeRecord(row.record)).body
                 if (
                   parsed.type === 'ordinary' &&
-                  (parsed.operation.type === 'publishEpoch' ||
-                    parsed.operation.type === 'removeMemberAndPublishEpoch') &&
+                  isEpochPublication(parsed.operation) &&
                   parsed.operation.epoch === epoch
                 )
                   return row.record

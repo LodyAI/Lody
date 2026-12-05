@@ -1,4 +1,4 @@
-import { Data, HashMap, Result, Schema } from 'effect';
+import { Data, Effect, HashMap, Result, Schema } from 'effect';
 import { bytesEqual } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
 import {
@@ -15,6 +15,8 @@ import {
   authenticateEpochEnvelope,
   authenticateEpochEnvelopeSignature,
   envelopeSenderSigningKey,
+  verifyDeferredEnvelopeSignatures,
+  type DeferredEnvelopeSignature,
 } from './envelope';
 import * as Bytes from '../foundation/bytes';
 
@@ -111,7 +113,8 @@ export const sameEpochStagedGroup = (a: EpochStagedGroup, b: EpochStagedGroup) =
 export function authenticateEpochStagedGroup(
   view: LedgerView,
   input: EpochStagedGroup,
-  complete = false
+  complete = false,
+  deferred?: DeferredEnvelopeSignature[]
 ) {
   return Result.gen(function* () {
     const group = yield* ownEpochStagedGroup(input);
@@ -141,8 +144,8 @@ export function authenticateEpochStagedGroup(
       // Later revocation of an unrelated recipient cannot block an eligible
       // receiver's recovery. Its own current eligibility is checked before open.
       yield* complete
-        ? authenticateEpochEnvelope(view, context, row.frame)
-        : authenticateEpochEnvelopeSignature(context, senderKey, row.frame);
+        ? authenticateEpochEnvelope(view, context, row.frame, deferred)
+        : authenticateEpochEnvelopeSignature(context, senderKey, row.frame, deferred);
     }
     if (complete) {
       const state = internalViewState(view);
@@ -157,6 +160,24 @@ export function authenticateEpochStagedGroup(
     return { group, sender };
   });
 }
+/**
+ * {@link authenticateEpochStagedGroup} with the device signatures checked through
+ * WebCrypto, each sender key imported once, and originals already verified in this
+ * process not checked again. The same rules: nothing is accepted on a failed check.
+ */
+export const authenticateEpochStagedGroupEffect = (
+  view: LedgerView,
+  input: EpochStagedGroup,
+  complete = false
+) =>
+  Effect.gen(function* () {
+    const deferred: DeferredEnvelopeSignature[] = [];
+    const result = yield* Effect.fromResult(
+      authenticateEpochStagedGroup(view, input, complete, deferred)
+    );
+    yield* verifyDeferredEnvelopeSignatures(deferred);
+    return result;
+  });
 /** Deletion is permitted only after this exact epoch slot has another commitment. */
 export function obsoleteEpochStagedGroup(view: LedgerView, input: EpochStagedGroupKey) {
   return Result.gen(function* () {

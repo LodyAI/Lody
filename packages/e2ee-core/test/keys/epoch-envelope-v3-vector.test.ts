@@ -63,7 +63,6 @@ describe('epoch-env/v3 vector', () => {
       );
       expect(hex(copyEpochKeyBytes(key))).toBe(env.epochKey);
       expect(hex(ok(commitEpochKey(genesis, env.epoch, key)).toBytes())).toBe(env.commitment);
-      // The same frame is bound to its recipient: another recipient's context rejects it.
       const other = env.validCases.find((item) => item !== row)!;
       expect(
         Result.isFailure(
@@ -130,8 +129,6 @@ describe('key-installed/v2 vector', () => {
         continue;
       }
       if (row.name === 'source-1-non-publisher-signer') {
-        // A well-formed claim: only the ledger-bound `checkLocalPublication` rejects it,
-        // because the publication record's signer is not this recipient.
         const claim = ok(decoded);
         expect(claim.context.source._tag).toBe('LocalPublication');
         expect(claim.context.recipient).not.toBe(vector.actors.senderDeviceId);

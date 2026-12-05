@@ -2303,7 +2303,7 @@ describe('durable local epoch rotation', () => {
     );
   });
 
-  it('persists, reopens, and resumes an X-Wing rotation candidate above the old 2 MiB limit', async () => {
+  const rotationAboveLimit = async (extraDevices: number) => {
     const f = fixture(0, 1);
     const saved = ok(exportVerifiedState(f.view()));
     const retained = ok(
@@ -2321,7 +2321,6 @@ describe('durable local epoch rotation', () => {
       return bytes;
     };
     const baseEnc = deriveXWingPublicKey(new Uint8Array(32).fill(91))!;
-    const extraDevices = 1600;
     const extra: DeviceEntry[] = [];
     for (let i = 0; i < extraDevices; i++) {
       const transport = new Uint8Array(
@@ -2341,7 +2340,7 @@ describe('durable local epoch rotation', () => {
       const encryption = new Uint8Array(baseEnc);
       encryption[0] = i & 0xff;
       encryption[1] = (i >> 8) & 0x07;
-      encryption[2] = 0;
+      encryption[2] = (i >> 11) & 0xff;
       const control = new Uint8Array([
         ...tagged(1952, 0xa1, i),
         ...p384.getPublicKey(tagged(48, 0x12, i), false),
@@ -2392,7 +2391,7 @@ describe('durable local epoch rotation', () => {
       })
     );
     const expectedRecipients = currentView.inspectState().devices.size;
-    expect(expectedRecipients).toBeGreaterThan(1600);
+    expect(expectedRecipients).toBeGreaterThan(extraDevices);
 
     const staged: EpochStagedGroup[] = [];
     let failStage = true;
@@ -2434,6 +2433,7 @@ describe('durable local epoch rotation', () => {
         }),
     });
 
+    const started = performance.now();
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -2451,6 +2451,7 @@ describe('durable local epoch rotation', () => {
     expect(persisted).not.toBeNull();
     expect(persisted!.envelopes.byteLength).toBeGreaterThan(2 * 1024 * 1024);
 
+    const prepared = performance.now();
     failStage = false;
     await Effect.runPromise(
       Effect.scoped(
@@ -2469,5 +2470,23 @@ describe('durable local epoch rotation', () => {
         })
       )
     );
-  }, 120_000);
+    return {
+      recipients: expectedRecipients,
+      prepareMs: prepared - started,
+      resumeMs: performance.now() - prepared,
+    };
+  };
+  it('persists, reopens, and resumes an X-Wing rotation candidate above the old 2 MiB limit', async () => {
+    await rotationAboveLimit(1600);
+  }, 30_000);
+  it.runIf(process.env.LODY_E2EE_ROTATION_PERF === '1')(
+    'benchmark (LODY_E2EE_ROTATION_PERF=1): a 4,096-recipient rotation stays within one 30 s round',
+    async () => {
+      const result = await rotationAboveLimit(4094);
+      console.info('[rotation-perf]', result);
+      expect(result.recipients).toBe(4096);
+      expect(result.prepareMs + result.resumeMs).toBeLessThan(30_000);
+    },
+    120_000
+  );
 });
