@@ -1426,11 +1426,10 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             {
               genesis: prepared.binding.genesis,
               pairingSessionId: proof.request.requestId.toBytes(),
-              signingPublicKey: Result.getOrThrow(
-                Bytes.signingPublicKey(proof.request.keyBundle.transportPublicKey)
-              ),
+              deviceId: Result.getOrThrow(Bytes.deviceId(deviceIdOf(proof.request.keyBundle))),
               credentialHash: fromHex(proof.credentialHash),
             },
+            proof.request.keyBundle.signingPublicKey,
             fromHex(proof.bindingSignature)
           )
         ).pipe(Effect.mapError((cause) => fail('invalid-input', cause)));

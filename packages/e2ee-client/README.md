@@ -203,8 +203,9 @@ both the transport key and the deviceId, and wrapping AAD binds the deviceId. Op
 identity unwraps the seed into a scoped `ledgerSigner` (`openLedgerSigner`) that signs
 ledger records and possession evidence; it is wiped when the session Scope closes.
 
-Ledger records name devices by deviceId. Until phase 4, content, envelopes, installation
-reports, credential bindings and machine sharing still name the transport key, so hosts
+Ledger records name devices by deviceId. Credential bindings are v2 (formats-v1 §15): the
+device signs them with its P-384 device key and they name its deviceId. Until phase 4,
+content, envelopes, installation reports and machine sharing still name the transport key, so hosts
 map between the two only through the verified view (`deviceTransportKey`, or a current
 device entry's `deviceId`).
 

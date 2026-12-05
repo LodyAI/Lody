@@ -40,7 +40,7 @@ The previous audit and development-compatibility recommendation are superseded
 by the merged machine binding format: current-only old developer ledgers must be
 recreated, with no old machine-record reader or document-sync exception. Production
 has no encrypted workspaces requiring that compatibility. Signed tag4 and machine
-possession bind the strict UTF-8 machineId; credential-binding/v1 still binds the
+possession bind the strict UTF-8 machineId; credential binding (now v2, P-384) still binds the
 pairing session. Do not invent an extra machine-binding proof or capability code.
 `rotationRequired` remains an administrator prompt and alone blocks no seal, send
 or execution. Keep current authorization and epoch-key checks.

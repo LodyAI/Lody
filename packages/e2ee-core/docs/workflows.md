@@ -402,14 +402,17 @@ the execution journal still starts each message ID once.
 
 `deviceCredentialBindingBytes`, `signDeviceCredentialBinding` and
 `verifyDeviceCredentialBinding` bind a new device's access-credential hash to an
-approver's active pairing session. The bytes are UTF-8
-`lody-e2ee/device-credential-binding/v1` followed by a zero byte, then the pinned
-genesis (32 bytes), pairing session ID (16), new Ed25519 public key (32), and
-SHA-256 of the raw credential (32). The caller supplies the trusted session and
-genesis; a valid signature neither admits a device nor replaces possession proof.
-Verification uses the existing strict Ed25519 policy. The first creator device
-does not need this proof. `test/foundation.test.ts` retains a fixed signing vector
-and checks substitution of every context field.
+approver's active pairing session (formats-v1 §15, binding v2). The new device signs
+with its own P-384 device key over the domain `lody-e2ee/device-credential-binding/v2`
+and a zero byte, followed by the 112-byte body: pinned genesis (32 bytes), pairing
+session ID (16; a member join uses its `join-evidence` request ID), the device's
+deviceId (32), and SHA-256 of the raw credential (32). The result is a 96-byte low-S
+signature. The caller supplies the trusted session and genesis, and verifies under the
+97-byte device key taken from the device's verified possession evidence; a valid
+signature neither admits a device nor replaces possession proof. The Ed25519 transport
+key no longer signs bindings, and a v1 binding is refused. The first creator device
+does not need this proof. `test/foundation.test.ts` checks the layout against the
+device signature and substitution of every context field.
 
 Desktop error classification, independent paging and terminal acknowledgement are described in [key maintenance availability](../../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-key-maintenance-availability.md). `MailboxInstallError.cryptographicRejection` marks only a deterministic rejection at envelope verification; local writes, report signing and unknown native errors never authorize rejecting an envelope.
 

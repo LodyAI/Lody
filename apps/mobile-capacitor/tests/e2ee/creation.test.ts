@@ -12,7 +12,6 @@ import {
   decodeRecord,
   hashRecordBytes,
   prepareDeviceAdmission,
-  signDeviceCredentialBinding,
 } from '@lody/e2ee-core/protocol';
 import { makeAccountPairing } from '@lody/e2ee-client/account-pairing';
 import { makeIndexedDbAccountPairingStore } from '@lody/e2ee-client/account-pairing/browser';
@@ -654,16 +653,6 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
     )
   );
   const credentialHash = new Uint8Array(32).fill(0x66);
-  const binding = await Effect.runPromise(
-    signDeviceCredentialBinding({
-      genesis,
-      pairingSessionId: new Uint8Array(16).fill(7),
-      signingPublicKey: desktop.publicKey,
-      credentialHash,
-      signer: desktop,
-    })
-  );
-  void binding;
   const desktopPairing = makeAccountPairing({
     store: makeIndexedDbAccountPairingStore({ accountId: 'desktop-pairing' }),
     account: agent.accountId,

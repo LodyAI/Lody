@@ -657,9 +657,8 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
       const bound = yield* signDeviceCredentialBinding({
         genesis: binding.genesis,
         pairingSessionId: raw(offer.pairingSessionId),
-        signingPublicKey: device.publicKey,
         credentialHash,
-        signer: device,
+        signer: ledgerSigner,
       });
       const requestHex = hex(
         new TextEncoder().encode(
@@ -670,7 +669,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
             encryptionPublicKey: hex(device.enc.toBytes()),
             credentialHash: hex(credentialHash),
             possessionEvidence: hex(proof.evidence),
-            bindingSignature: hex(bound.toBytes()),
+            bindingSignature: hex(bound),
             protection: input.protection,
           })
         )

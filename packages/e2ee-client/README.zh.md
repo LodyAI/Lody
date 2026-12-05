@@ -143,8 +143,8 @@ mailbox 分发随后在现有 session 下执行，记录失败，不重新打开
 deviceId，包装 AAD 绑定 deviceId。打开身份时把种子解包成作用域内的 `ledgerSigner`
 （`openLedgerSigner`），用于签账本记录和持有证据，会话 Scope 关闭时擦除。
 
-账本记录按 deviceId 指代设备。第 4 阶段之前，内容、信封、安装报告、凭证绑定和机器共享
-仍使用传输公钥，两者只通过已验证视图换算（`deviceTransportKey` 或当前设备条目的
+账本记录按 deviceId 指代设备。凭证绑定已是 v2（formats-v1 §15）：设备用 P-384 设备密钥签名，
+并写明 deviceId。第 4 阶段之前，内容、信封、安装报告和机器共享仍使用传输公钥，两者只通过已验证视图换算（`deviceTransportKey` 或当前设备条目的
 `deviceId`）。
 
 成员邀请已是 `version: 2`（formats-v1 §18.1）：`endorser` 为邀请设备的 deviceId，复合控制签名
