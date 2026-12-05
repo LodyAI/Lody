@@ -55,6 +55,17 @@ export function isScheduleDocumentCommittedError(error: unknown): boolean {
   );
 }
 
+/** True when a replay can no longer apply because the schedule moved on. */
+export function isScheduleWriteStaleError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.name === 'ScheduleChangedError' ||
+    error.message === 'Idempotency key conflict' ||
+    error.message === 'Schedule was deleted' ||
+    error.message === 'Schedule not found'
+  );
+}
+
 export type ScheduleDraft = Pick<
   ScheduleDefinition,
   | 'title'

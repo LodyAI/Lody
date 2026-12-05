@@ -750,6 +750,128 @@ describe('pending schedule write retry', () => {
     });
     expect(runs).toEqual(['second']);
   });
+
+  it('keeps the stored write when its replay hits a transient error', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    let interruptPublication = false;
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => {
+            if (interruptPublication) throw new Error('interrupted publication');
+            rows.set(JSON.stringify(key), value);
+          },
+        },
+      }),
+      flush: async () => {},
+    };
+    const open = () => new ScheduleRepository(port, 'workspace' as never);
+    const rowFor = () =>
+      rows.get(JSON.stringify(scheduleRegistryKeys.schedule('transient'))) as
+        | { activationId: string }
+        | undefined;
+    await open().save({
+      scheduleId: 'transient',
+      draft,
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    interruptPublication = true;
+    let transientDuringReplay = false;
+    const storedRun = async () => {
+      if (transientDuringReplay) {
+        transientDuringReplay = false;
+        throw new Error('Schedule sync is still in progress. Try again in a moment.');
+      }
+      return open().save({
+        scheduleId: 'transient',
+        draft: { ...draft, title: 'Retitled' },
+        actorId: 'owner',
+        now: 2,
+        activationId: 'activation-2',
+        activityId: 'edit',
+        expectedActivationId: 'activation-1',
+      });
+    };
+    await expect(
+      withPendingScheduleWrite('workspace:transient:editor', storedRun)
+    ).rejects.toThrow('interrupted publication');
+    interruptPublication = false;
+    transientDuringReplay = true;
+    await expect(
+      withPendingScheduleWrite('workspace:transient:editor', async () => 'fresh')
+    ).rejects.toThrow('sync is still in progress');
+    expect(rowFor()?.activationId).toBe('activation-1');
+    await withPendingScheduleWrite('workspace:transient:editor', async () => 'fresh');
+    expect(rowFor()?.activationId).toBe('activation-2');
+  });
+
+  it('shares one replay between concurrent attempts', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    let interruptPublication = false;
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => {
+            if (interruptPublication) throw new Error('interrupted publication');
+            rows.set(JSON.stringify(key), value);
+          },
+        },
+      }),
+      flush: async () => {},
+    };
+    const open = () => new ScheduleRepository(port, 'workspace' as never);
+    await open().save({
+      scheduleId: 'shared',
+      draft,
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    interruptPublication = true;
+    let replayCount = 0;
+    const storedRun = async () => {
+      replayCount += 1;
+      return open().save({
+        scheduleId: 'shared',
+        draft: { ...draft, title: 'Retitled' },
+        actorId: 'owner',
+        now: 2,
+        activationId: 'activation-2',
+        activityId: 'edit',
+        expectedActivationId: 'activation-1',
+      });
+    };
+    await expect(withPendingScheduleWrite('workspace:shared:editor', storedRun)).rejects.toThrow(
+      'interrupted publication'
+    );
+    const replaysBefore = replayCount;
+    interruptPublication = false;
+    await Promise.all([
+      withPendingScheduleWrite('workspace:shared:editor', async () => 'first'),
+      withPendingScheduleWrite('workspace:shared:editor', async () => 'second'),
+    ]);
+    expect(replayCount - replaysBefore).toBe(1);
+  });
 });
 
 describe('the prompt diff on an edit proposal card', () => {

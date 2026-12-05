@@ -1,22 +1,31 @@
-import { isScheduleDocumentCommittedError } from '@lody/shared/schedule-repository';
+import {
+  isScheduleDocumentCommittedError,
+  isScheduleWriteStaleError,
+} from '@lody/shared/schedule-repository';
 
-const pendingScheduleWrites = new Map<string, () => Promise<unknown>>();
+type PendingScheduleWrite = { run: () => Promise<unknown>; replaying?: Promise<unknown> };
+
+const pendingScheduleWrites = new Map<string, PendingScheduleWrite>();
 
 /**
  * An interrupted schedule write can leave the document ahead of the registry
  * row; replaying the failed write's original identity finishes it. Only post-commit
- * failures are stored, replayed first on the next attempt for the key.
+ * failures are stored; concurrent attempts share one replay, and the stored write
+ * is dropped only once it is confirmed stale.
  */
 export async function withPendingScheduleWrite<T>(
   key: string,
   run: () => Promise<T>
 ): Promise<T> {
-  const pending = pendingScheduleWrites.get(key);
-  if (pending !== undefined) {
+  const entry = pendingScheduleWrites.get(key);
+  if (entry !== undefined) {
+    entry.replaying ??= entry.run().finally(() => {
+      if (pendingScheduleWrites.get(key) === entry) entry.replaying = undefined;
+    });
     try {
-      await pending();
+      await entry.replaying;
     } catch (error) {
-      if (!isScheduleDocumentCommittedError(error)) pendingScheduleWrites.delete(key);
+      if (isScheduleWriteStaleError(error)) pendingScheduleWrites.delete(key);
       throw error;
     }
     pendingScheduleWrites.delete(key);
@@ -24,7 +33,7 @@ export async function withPendingScheduleWrite<T>(
   try {
     return await run();
   } catch (error) {
-    if (isScheduleDocumentCommittedError(error)) pendingScheduleWrites.set(key, run);
+    if (isScheduleDocumentCommittedError(error)) pendingScheduleWrites.set(key, { run });
     throw error;
   }
 }
