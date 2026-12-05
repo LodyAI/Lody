@@ -583,30 +583,6 @@ def seed_for(tag: str) -> bytes:
     return sha256(tag.encode("ascii"))
 
 
-def make_retired_rekey_cloud_row(idx: int, generation_id: bytes, machine_id: bytes) -> CloudMachineState:
-    """Create a schema-valid retired CloudMachineState along a legal in-place rekey chain."""
-    sig_seed = seed_for(f"retired-cm-sig/{idx}")
-    dev_d = (int.from_bytes(hkdf_sha512(sig_seed, INFO_DEVICE_P384, 56), "big") % (P384_N - 1)) + 1
-    signing_pk = (
-        ec.derive_private_key(dev_d, ec.SECP384R1())
-        .public_key()
-        .public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
-    )
-    cm_id = generation_id if idx == 0 else seed_for(f"retired-cm-id/{idx}")
-    return CloudMachineState(
-        cloud_device_id=cm_id,
-        active=False,
-        generation_id=generation_id,
-        machine_id=machine_id,
-        signing_pk=signing_pk,
-        mldsa_digest=seed_for(f"retired-cm-mldsa/{idx}"),
-        ctrl_p384_digest=seed_for(f"retired-cm-ctrl/{idx}"),
-        signing_p384_digest=sha256(signing_pk),
-        encryption_digest=seed_for(f"retired-cm-enc/{idx}"),
-        transport_digest=seed_for(f"retired-cm-tr/{idx}"),
-    )
-
-
 def main() -> None:
     assert_pinned_versions()
 
@@ -732,12 +708,12 @@ def main() -> None:
     snap_pos10 = state.build_snapshot_v7()
     head_pos10 = state.head
 
-    # --- Quota boundary scenarios (64 active & 512 lifetime) via valid SnapshotV7 base states ---
-    # Scenario A: 64 active cloud machines (64 active, 64 lifetime) -> in-place rekey succeeds, 65th initial fails
+    # --- Quota boundary scenarios (64 active & 512 lifetime) built by replaying real signed histories ---
+    # Scenario A: 64 active cloud machines (pos 0 genesis + pos 1 tag 9 + pos 2..65 = 64 real tag 14s)
     st_64 = LedgerState()
     st_64.genesis = state.genesis
-    st_64.position = 130
-    st_64.head = seed_for("quota64-head-130")
+    st_64.position = 1
+    st_64.head = record_hashes[1]
     st_64.capabilities = [1, 2]
     st_64.memberships[mem_owner] = MembershipState(mem_owner, user_owner, 1)
     st_64.add_device(owner, mem_owner, 0)
@@ -746,10 +722,18 @@ def main() -> None:
     for i in range(64):
         c = Identity(f"q64-{i}", seed_for(f"q64-sig/{i}"), seed_for(f"q64-enc/{i}"), seed_for(f"q64-tr/{i}"))
         mid = f"cloud/q64-{i:02d}".encode("ascii")
+        ev_c = make_evidence(DOMAIN_POSSESS_CLOUD_V1, [st_64.genesis, c.key_bundle, mid], c)
+        _, _, h_c = sign_record(
+            [st_64.head, owner.device_id, [14, c.key_bundle, bytes.fromhex(ev_c["possessionDigest"]), mid, None]],
+            owner,
+        )
+        st_64.position += 1
+        st_64.head = h_c
         st_64.admit_cloud_machine(c, mid, replaces=None)
         if i == 0:
             cm64_first = (c, mid)
     assert cm64_first is not None
+    assert st_64.position == 65
     snap_64 = st_64.build_snapshot_v7()
 
     cm64_rekey = Identity("q64-rekey", seed_for("q64-rk-sig"), seed_for("q64-rk-enc"), seed_for("q64-rk-tr"))
@@ -766,37 +750,52 @@ def main() -> None:
         owner,
     )
 
-    # Scenario B: 512 lifetime cloud machines (1 active + 511 retired via legal in-place rekey chain)
-    # Position 517 = 1 genesis + 1 tag 9 + 4 checkpoints (129, 258, 387, 516) + 512 tag 14s (1 initial + 511 rekeys)
+    # Scenario B: 512 lifetime cloud machines built from a real 518-record chain:
+    # pos 0 genesis + pos 1 tag 9 + 1 initial tag 14 + 511 in-place rekey tag 14s + 4 tag 13 checkpoints at 129*k
     st_512 = LedgerState()
     st_512.genesis = state.genesis
-    st_512.position = 517
-    st_512.head = seed_for("quota512-head-517")
+    st_512.position = 1
+    st_512.head = record_hashes[1]
     st_512.capabilities = [1, 2]
     st_512.memberships[mem_owner] = MembershipState(mem_owner, user_owner, 1)
     st_512.add_device(owner, mem_owner, 0)
     st_512.epochs.append(EpochState(0, k0_commit))
     q512_machine_id = b"cloud/q512-active"
-    q512_generation_id = seed_for("retired-cm-id/0")
-    for i in range(511):
-        row = make_retired_rekey_cloud_row(i, q512_generation_id, q512_machine_id)
-        st_512.cloud_machines[row.cloud_device_id] = row
-    cm512_active = Identity("q512-active", seed_for("q512-act-sig"), seed_for("q512-act-enc"), seed_for("q512-act-tr"))
-    st_512.cloud_machines[cm512_active.device_id] = CloudMachineState(
-        cloud_device_id=cm512_active.device_id,
-        active=True,
-        generation_id=q512_generation_id,
-        machine_id=q512_machine_id,
-        signing_pk=cm512_active.signing_pk,
-        mldsa_digest=sha256(cm512_active.mldsa_pk),
-        ctrl_p384_digest=sha256(cm512_active.ctrl_p384_pk),
-        signing_p384_digest=sha256(cm512_active.signing_pk),
-        encryption_digest=sha256(cm512_active.encryption_pk),
-        transport_digest=sha256(cm512_active.transport_pk),
-        control_pk=cm512_active.control_pk,
-        encryption_pk=cm512_active.encryption_pk,
-        transport_pk=cm512_active.transport_pk,
-    )
+    q512_checkpoints: list[dict[str, Any]] = []
+    cm512_prev: Identity | None = None
+    for i in range(512):
+        while (st_512.position + 1) % 129 == 0:
+            cp_parent = st_512.position
+            cp_digest = bytes.fromhex(st_512.compute_state_digest(include_leaves=False)["stateDigest"])
+            _, _, h_cp = sign_record([st_512.head, owner.device_id, [13, cp_parent, cp_digest]], owner)
+            st_512.position += 1
+            st_512.head = h_cp
+            q512_checkpoints.append(
+                {
+                    "position": st_512.position,
+                    "parentPosition": cp_parent,
+                    "stateDigest": cp_digest.hex(),
+                    "recordHash": h_cp.hex(),
+                }
+            )
+        c = Identity(f"q512-{i}", seed_for(f"q512-sig/{i}"), seed_for(f"q512-enc/{i}"), seed_for(f"q512-tr/{i}"))
+        ev_c = make_evidence(DOMAIN_POSSESS_CLOUD_V1, [st_512.genesis, c.key_bundle, q512_machine_id], c)
+        replaces_id = None if cm512_prev is None else cm512_prev.device_id
+        _, _, h_c = sign_record(
+            [st_512.head, owner.device_id, [14, c.key_bundle, bytes.fromhex(ev_c["possessionDigest"]), q512_machine_id, replaces_id]],
+            owner,
+        )
+        st_512.position += 1
+        st_512.head = h_c
+        st_512.admit_cloud_machine(c, q512_machine_id, replaces=replaces_id)
+        cm512_prev = c
+    assert cm512_prev is not None
+    cm512_active = cm512_prev
+    assert st_512.position == 517
+    assert len(st_512.cloud_machines) == 512
+    assert sum(1 for r in st_512.cloud_machines.values() if r.active) == 1
+    assert len({r.generation_id for r in st_512.cloud_machines.values()}) == 1
+    assert [cp["position"] for cp in q512_checkpoints] == [129, 258, 387, 516]
     snap_512 = st_512.build_snapshot_v7()
 
     cm513_init = Identity("q512-over-init", seed_for("q512-oi-sig"), seed_for("q512-oi-enc"), seed_for("q512-oi-tr"))
@@ -1078,6 +1077,13 @@ def main() -> None:
         },
         "quotaScenarios": {
             "active64": {
+                "history": {
+                    "recordCount": 66,
+                    "finalPosition": st_64.position,
+                    "finalHead": st_64.head.hex(),
+                    "finalStateDigest": snap_64["stateDigest"],
+                    "seedScheme": "SHA-256('q64-{sig,enc,tr}/<i>') for i in 0..63, machineId='cloud/q64-{i:02d}'",
+                },
                 "baseSnapshotV7": snap_64,
                 "rekeyAt64ActiveAllowed": {
                     "expectedResult": "ok",
@@ -1093,6 +1099,15 @@ def main() -> None:
                 },
             },
             "lifetime512": {
+                "history": {
+                    "recordCount": 518,
+                    "finalPosition": st_512.position,
+                    "finalHead": st_512.head.hex(),
+                    "finalStateDigest": snap_512["stateDigest"],
+                    "machineIdUtf8": q512_machine_id.decode("utf-8"),
+                    "checkpoints": q512_checkpoints,
+                    "seedScheme": "SHA-256('q512-{sig,enc,tr}/<i>') for i in 0..511 (1 initial + 511 in-place rekeys + 4 tag-13 checkpoints at 129*k)",
+                },
                 "baseSnapshotV7": snap_512,
                 "initialAt512LifetimeRejected": {
                     "expectedError": "device-quota-exceeded",

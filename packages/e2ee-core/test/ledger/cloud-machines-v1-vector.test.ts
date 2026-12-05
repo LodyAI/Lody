@@ -265,6 +265,9 @@ describe('cloud machines v1 independent vector', () => {
       q64.baseSnapshotV7.stateDigest,
       q64.baseSnapshotV7.manifestHex
     );
+    expect(view64.length).toBe(q64.history.recordCount);
+    expect(toHex(view64.head.toBytes())).toBe(q64.history.finalHead);
+    expect(toHex(ok(ledgerStateDigest(view64)).toBytes())).toBe(q64.history.finalStateDigest);
 
     const rekey64Rec = fromHex(q64.rekeyAt64ActiveAllowed.recordHex);
     const rekey64Decoded = ok(decodeRecord(rekey64Rec));
@@ -297,6 +300,18 @@ describe('cloud machines v1 independent vector', () => {
       q512.baseSnapshotV7.snapshotHex,
       q512.baseSnapshotV7.stateDigest,
       q512.baseSnapshotV7.manifestHex
+    );
+    expect(view512.length).toBe(q512.history.recordCount);
+    expect(toHex(view512.head.toBytes())).toBe(q512.history.finalHead);
+    expect(toHex(ok(ledgerStateDigest(view512)).toBytes())).toBe(q512.history.finalStateDigest);
+    expect(q512.history.checkpoints.map((cp) => cp.position)).toEqual([129, 258, 387, 516]);
+    const snap512Tables = ok(decodeSnapshotV7(fromHex(q512.baseSnapshotV7.snapshotHex))).tables;
+    const cm512Rows = snap512Tables.cloudMachines ?? [];
+    expect(cm512Rows).toHaveLength(512);
+    expect(cm512Rows.filter((row) => row.active)).toHaveLength(1);
+    expect(new Set(cm512Rows.map((row) => toHex(row.generationId))).size).toBe(1);
+    expect(new Set(cm512Rows.map((row) => Buffer.from(row.machineId).toString('utf8')))).toEqual(
+      new Set([q512.history.machineIdUtf8])
     );
 
     for (const [name, item] of [
