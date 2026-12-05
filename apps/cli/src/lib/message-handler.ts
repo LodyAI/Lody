@@ -2376,7 +2376,6 @@ export class MessageHandler {
 
     const attachmentsDir = path.join(workspaceRoot, ATTACHMENTS_DIR_RELATIVE);
     await fs.promises.mkdir(attachmentsDir, { recursive: true });
-    // Decrypted attachments of an encrypted workspace; the worktree itself stays backed up.
     if (this.encryptedAttachments) void this.backupExcluder.exclude(attachmentsDir);
 
     // Keep `.lody/` out of git's untracked set so attachments don't pollute the
