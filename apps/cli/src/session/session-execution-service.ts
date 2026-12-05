@@ -3442,12 +3442,16 @@ export class SessionExecutionService {
     sessionId: SessionId;
     handover: SessionPendingAgentSwitchHandover | null;
     hasPromptStarted: () => boolean;
+    getSubmissionOutcome?: () => SubmissionOutcome | undefined;
+    hasPriorPromptAttempt?: () => boolean;
     runPrompt: Effect.Effect<void, E, R>;
   }): Effect.Effect<void, E | AgentSwitchCommitError, R> {
     return withPromptSubmittedHandoverFence({
       sessionId: args.sessionId,
       handover: args.handover,
       hasPromptStarted: args.hasPromptStarted,
+      getSubmissionOutcome: args.getSubmissionOutcome,
+      hasPriorPromptAttempt: args.hasPriorPromptAttempt,
       updatePendingHandover: (nextHandover) =>
         this.upsertSessionMeta(args.sessionId, { pendingAgentSwitchHandover: nextHandover }),
       persistPendingChanges: async () => {
@@ -8449,6 +8453,8 @@ export class SessionExecutionService {
         sessionId,
         handover: committedHandoverRecord,
         hasPromptStarted: () => runtime.promptStarted === true,
+        getSubmissionOutcome: () => runtime.submissionOutcome,
+        hasPriorPromptAttempt: () => staleAcpPromptRecoveryAttempted,
         runPrompt: ownerChanged ? prompt(promptBlocks) : promptWithStaleACPRecovery(promptBlocks),
       });
 
@@ -9387,6 +9393,7 @@ export class SessionExecutionService {
             sessionId,
             handover: committedStartHandoverRecord,
             hasPromptStarted: () => runtime.promptStarted === true,
+            getSubmissionOutcome: () => runtime.submissionOutcome,
             runPrompt: prompt(promptBlocks),
           });
 

@@ -20,8 +20,9 @@ import {
   type SessionMeta,
   type SessionPendingAgentSwitchHandover,
 } from '@lody/shared';
+import type { SubmissionOutcome } from '@lody/shared/agent-domain';
 import type { HistoryQueryRow, SessionTurnRead } from '@lody/shared/session-data';
-import { Data, Effect, Exit, Option } from 'effect';
+import { Cause, Data, Effect, Exit, Option } from 'effect';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
   resolveSessionLaunchSnapshot,
@@ -29,6 +30,7 @@ import {
   type MachineSessionLaunchSnapshot,
 } from './session-launch-config-resolver';
 import { isTurnSwitchingSessionAgent } from './session-dispatch-logic';
+import { classifyTurnSubmissionFailure } from './turn-prompt-lifecycle';
 import type { SessionConfig } from './types';
 
 export const CONTEXT_FREE_RESTORE_MESSAGE =
@@ -724,13 +726,16 @@ export const completeTurnHandover = (args: {
 
 /**
  * Mark `pendingAgentSwitchHandover.stage = 'prompt_submitted'` right before a
- * switched prompt executes, reverting to `'committed'` only if prompt execution
- * fails before `agentClient.prompt` ever starts.
+ * switched prompt executes, reverting to `'committed'` only if the prompt fails
+ * before starting or fails on its initial attempt with an authoritative
+ * `rejected_before_insert` verdict.
  */
 export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
   readonly sessionId: SessionId;
   readonly handover: SessionPendingAgentSwitchHandover | null;
   readonly hasPromptStarted: () => boolean;
+  readonly getSubmissionOutcome?: () => SubmissionOutcome | undefined;
+  readonly hasPriorPromptAttempt?: () => boolean;
   readonly updatePendingHandover: (handover: SessionPendingAgentSwitchHandover) => Promise<void>;
   readonly persistPendingChanges: () => Promise<void>;
   readonly logWarn: (message: string) => void;
@@ -779,7 +784,15 @@ export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
       return yield* restore(args.runPrompt);
     }).pipe(
       Effect.onExit((exit) => {
-        if (!Exit.isFailure(exit) || !markedSubmitted || args.hasPromptStarted()) {
+        if (!Exit.isFailure(exit) || !markedSubmitted) {
+          return Effect.void;
+        }
+        const provablyNotSubmitted =
+          !args.hasPromptStarted() ||
+          (!(args.hasPriorPromptAttempt?.() === true) &&
+            classifyTurnSubmissionFailure(Cause.squash(exit.cause), args.getSubmissionOutcome?.())
+              .provablyNotInserted);
+        if (!provablyNotSubmitted) {
           return Effect.void;
         }
         return Effect.tryPromise({

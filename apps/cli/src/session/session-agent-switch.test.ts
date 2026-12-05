@@ -1,15 +1,23 @@
 import { describe, expect, it } from '@effect/vitest';
-import type {
-  ACPSessionId,
-  AgentConfigId,
-  AgentSwitchedMeta,
-  MachineId,
-  ReplayPromptResult,
-  SessionId,
-  SessionMeta,
-  WorkspaceId,
+import {
+  buildReplayPromptFromHistory,
+  type ACPSessionId,
+  type AgentConfigId,
+  type AgentSwitchedMeta,
+  type MachineId,
+  type ReplayPromptResult,
+  type SessionHistoryInput,
+  type SessionId,
+  type SessionMeta,
+  type WorkspaceId,
 } from '@lody/shared';
+import { asAgentWireSessionId, type SubmissionOutcome } from '@lody/shared/agent-domain';
 import type { HistoryQueryRow, SessionTurnRead } from '@lody/shared/session-data';
+import { AcpAuthenticationRequiredError } from '@/agent/agent-client';
+import {
+  AgentPromptRejectedBeforeInsertError,
+  AgentPromptTransportAmbiguousError,
+} from '@/agent/runtime/session-runtime';
 import { Cause, Effect, Exit, Fiber } from 'effect';
 import { TestClock } from 'effect/testing';
 import {
@@ -792,6 +800,279 @@ describe('session-agent-switch', () => {
           expectedPriorHistory: true,
           replay: sampleReplay,
         });
+      })
+  );
+
+  it.effect(
+    'withPromptSubmittedHandoverFence reverts committed stage on initial rejected_before_insert and keeps prompt_submitted on inserted or ambiguous outcomes',
+    () =>
+      Effect.gen(function* () {
+        const committedHandover = {
+          triggerUserTurnId: 'u-2',
+          acpSessionId: 'acp-claude-1' as ACPSessionId,
+          expectedPriorHistory: true,
+          stage: 'committed' as const,
+        };
+        const preBoundaryHistory: SessionHistoryInput[] = [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'Inspect auth Header Bearer secret-token-1234567890' }],
+          },
+          {
+            id: 'assistant:u-1',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:00:05Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-1',
+                status: 'completed',
+                kind: 'execute',
+                title: 'run-check RAW_TOOL_TITLE_SECRET',
+                content: [
+                  {
+                    type: 'terminal_output',
+                    output: 'RAW_TERMINAL_OUTPUT_SECRET',
+                  },
+                ],
+              },
+              { type: 'text', text: 'Provider A checked auth setup.' },
+            ],
+          },
+        ];
+
+        const revertCases: Array<{
+          label: string;
+          outcome: SubmissionOutcome | undefined;
+          error: unknown;
+        }> = [
+          {
+            label: 'acp auth error with cause and outcome',
+            outcome: {
+              status: 'rejected_before_insert',
+              code: -32000,
+              reason: 'Authentication required',
+              isAuthRequired: true,
+            },
+            error: new AcpAuthenticationRequiredError([], {
+              cause: new AgentPromptRejectedBeforeInsertError({
+                sessionId: asAgentWireSessionId('acp-claude-1'),
+                code: -32000,
+                reason: 'Authentication required',
+                isAuthRequired: true,
+              }),
+            }),
+          },
+          {
+            label: 'generic error with recorded rejected_before_insert outcome',
+            outcome: {
+              status: 'rejected_before_insert',
+              code: -32602,
+              reason: 'Invalid params',
+              isAuthRequired: false,
+            },
+            error: new Error('Agent prompt aborted'),
+          },
+          {
+            label: 'typed error cause without recorded outcome',
+            outcome: undefined,
+            error: new AgentPromptRejectedBeforeInsertError({
+              sessionId: asAgentWireSessionId('acp-claude-1'),
+              code: -32000,
+              reason: 'Authentication required',
+              isAuthRequired: true,
+            }),
+          },
+        ];
+
+        for (const testCase of revertCases) {
+          let stored = committedHandover as SessionMeta['pendingAgentSwitchHandover'];
+          const stages: Array<string | undefined> = [];
+          let persistCount = 0;
+          let promptStarted = false;
+          let recordedOutcome: SubmissionOutcome | undefined;
+
+          const exit = yield* Effect.exit(
+            withPromptSubmittedHandoverFence({
+              sessionId,
+              handover: committedHandover,
+              hasPromptStarted: () => promptStarted,
+              getSubmissionOutcome: () => recordedOutcome,
+              updatePendingHandover: async (next) => {
+                stored = next;
+                stages.push(next.stage);
+              },
+              persistPendingChanges: async () => {
+                persistCount += 1;
+              },
+              logWarn: () => {},
+              runPrompt: Effect.sync(() => {
+                promptStarted = true;
+                recordedOutcome = testCase.outcome;
+              }).pipe(Effect.andThen(Effect.fail(testCase.error))),
+            })
+          );
+          expect(Exit.isFailure(exit), testCase.label).toBe(true);
+          expect(stages, testCase.label).toEqual(['prompt_submitted', 'committed']);
+          expect(stored?.stage, testCase.label).toBe('committed');
+          expect(persistCount, testCase.label).toBe(2);
+
+          const recoveryPlan = yield* prepareTurnHandover({
+            meta: {
+              ...baseMeta,
+              agentConfigId: claudeConfigId,
+              cliType: 'builtin',
+              agentType: 'claude',
+              acpSessionId: 'acp-claude-1' as ACPSessionId,
+              pendingAgentSwitchHandover: stored,
+            },
+            acpSessionConfig: {
+              agentConfigId: claudeConfigId,
+              cliType: 'builtin',
+              agentType: 'claude',
+            },
+            executionUserTurnId: 'u-3',
+            ports: {
+              ...makePreparePorts({
+                history: [
+                  ...preBoundaryHistory,
+                  { id: 'agent-switched:u-2', role: 'system', items: [] },
+                  { id: 'u-2', role: 'user', status: 'failed', items: [] },
+                  { id: 'assistant:u-2', role: 'assistant', finished: true, items: [] },
+                ],
+                preBoundaryHistory,
+              }),
+              async buildAgentSwitchReplay(excludeTurnId) {
+                return buildReplayPromptFromHistory({
+                  history: preBoundaryHistory,
+                  excludeTurnId,
+                  mode: 'agent_switch',
+                  sessionId,
+                });
+              },
+            },
+          });
+          expect(recoveryPlan.kind, testCase.label).toBe('recover');
+          if (recoveryPlan.kind === 'recover') {
+            expect(recoveryPlan.replay?.promptText, testCase.label).toContain(
+              'Provider A checked auth setup.'
+            );
+            expect(recoveryPlan.replay?.promptText, testCase.label).not.toContain(
+              'secret-token-1234567890'
+            );
+            expect(recoveryPlan.replay?.promptText, testCase.label).not.toContain(
+              'RAW_TERMINAL_OUTPUT_SECRET'
+            );
+          }
+        }
+
+        const nonRevertCases: Array<{
+          label: string;
+          hasPriorPromptAttempt?: boolean;
+          outcome: SubmissionOutcome | undefined;
+          error: unknown;
+        }> = [
+          {
+            label: 'inserted outcome with downstream failure',
+            outcome: { status: 'inserted', messageId: 'msg-1' },
+            error: new Error('downstream turn failure after insert'),
+          },
+          {
+            label: 'transport_ambiguous outcome',
+            outcome: {
+              status: 'transport_ambiguous',
+              message: 'stdio EOF before receipt',
+            },
+            error: new AgentPromptTransportAmbiguousError({
+              sessionId: asAgentWireSessionId('acp-claude-1'),
+              message: 'stdio EOF before receipt',
+            }),
+          },
+          {
+            label: 'stale recovery retry attempt even with rejected_before_insert',
+            hasPriorPromptAttempt: true,
+            outcome: {
+              status: 'rejected_before_insert',
+              code: -32000,
+              reason: 'Authentication required',
+              isAuthRequired: true,
+            },
+            error: new AgentPromptRejectedBeforeInsertError({
+              sessionId: asAgentWireSessionId('acp-claude-1'),
+              code: -32000,
+              reason: 'Authentication required',
+              isAuthRequired: true,
+            }),
+          },
+        ];
+
+        for (const testCase of nonRevertCases) {
+          let stored = committedHandover as SessionMeta['pendingAgentSwitchHandover'];
+          const stages: Array<string | undefined> = [];
+          let persistCount = 0;
+          let promptStarted = false;
+          let recordedOutcome: SubmissionOutcome | undefined;
+
+          const exit = yield* Effect.exit(
+            withPromptSubmittedHandoverFence({
+              sessionId,
+              handover: committedHandover,
+              hasPromptStarted: () => promptStarted,
+              getSubmissionOutcome: () => recordedOutcome,
+              hasPriorPromptAttempt: () => testCase.hasPriorPromptAttempt === true,
+              updatePendingHandover: async (next) => {
+                stored = next;
+                stages.push(next.stage);
+              },
+              persistPendingChanges: async () => {
+                persistCount += 1;
+              },
+              logWarn: () => {},
+              runPrompt: Effect.sync(() => {
+                promptStarted = true;
+                recordedOutcome = testCase.outcome;
+              }).pipe(Effect.andThen(Effect.fail(testCase.error))),
+            })
+          );
+          expect(Exit.isFailure(exit), testCase.label).toBe(true);
+          expect(stages, testCase.label).toEqual(['prompt_submitted']);
+          expect(stored?.stage, testCase.label).toBe('prompt_submitted');
+          expect(persistCount, testCase.label).toBe(1);
+
+          const postFailurePlan = yield* prepareTurnHandover({
+            meta: {
+              ...baseMeta,
+              agentConfigId: claudeConfigId,
+              cliType: 'builtin',
+              agentType: 'claude',
+              acpSessionId: 'acp-claude-1' as ACPSessionId,
+              pendingAgentSwitchHandover: stored,
+            },
+            acpSessionConfig: {
+              agentConfigId: claudeConfigId,
+              cliType: 'builtin',
+              agentType: 'claude',
+            },
+            executionUserTurnId: 'u-3',
+            ports: makePreparePorts({
+              history: [
+                ...preBoundaryHistory,
+                { id: 'agent-switched:u-2', role: 'system', items: [] },
+                { id: 'u-2', role: 'user', status: 'failed', items: [] },
+                { id: 'assistant:u-2', role: 'assistant', finished: false, items: [] },
+              ],
+              preBoundaryHistory,
+            }),
+          });
+          expect(postFailurePlan, testCase.label).toEqual({
+            kind: 'none',
+            clearStaleHandoverMarker: true,
+          });
+        }
       })
   );
 });
