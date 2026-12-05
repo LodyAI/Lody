@@ -40,7 +40,9 @@ function executionIntentEncoding(input: ExecutionIntent) {
       input.contentDigest.length !== 32 ||
       typeof input.ledgerPosition !== 'number' ||
       !Number.isSafeInteger(input.ledgerPosition) ||
-      input.ledgerPosition < 0
+      input.ledgerPosition < 0 ||
+      ((input.kind === 1 || input.kind === 2) &&
+        (typeof input.targetMachineId !== 'string' || input.targetMachineId.length === 0))
     )
       return yield* Result.fail(new ValidationError({ code: 'canonical' }));
     const fields: Uint8Array[] = [];

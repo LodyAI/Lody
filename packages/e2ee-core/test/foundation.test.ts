@@ -941,6 +941,8 @@ describe('execution intent v2', () => {
       { ...intent, kind: 0 },
       { ...intent, kind: 4 },
       { ...intent, kind: 5 },
+      { ...intent, kind: 1, targetMachineId: '' },
+      { ...intent, kind: 2, targetMachineId: '' },
       { ...intent, contentDigest: new Uint8Array(31) },
       { ...intent, messageId: 'x'.repeat(1025) },
       { ...intent, ledgerPosition: -1 },
@@ -948,6 +950,22 @@ describe('execution intent v2', () => {
       { ...intent, ledgerPosition: Number.MAX_SAFE_INTEGER + 1 },
     ])
       expect(Result.isFailure(executionIntentBytes(malformed))).toBe(true);
+    await withSigner((signer) =>
+      Effect.gen(function* () {
+        const signature = yield* signExecutionIntent({ ...intent, signer });
+        for (const kind of [1, 2] as const) {
+          const emptyTarget = { ...intent, kind, targetMachineId: '' };
+          expect(
+            Result.isFailure(yield* Effect.result(signExecutionIntent({ ...emptyTarget, signer })))
+          ).toBe(true);
+          expect(
+            Result.isFailure(
+              verifyExecutionIntent(emptyTarget, signer.keyBundle.signingPublicKey, signature)
+            )
+          ).toBe(true);
+        }
+      })
+    );
   });
 });
 
