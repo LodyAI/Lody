@@ -114,7 +114,7 @@ Merged base `0b46cc2d8e33c6feafd08c00f51089456ab1e732` without rewriting PR hist
 
 The [availability decision](../bug-fix/2026-10-29-inbox-no-durable-block.md) replaces startup PID proof,
 durable blocking and offline operator recovery. Their previous rationale is retained
-in the [archived manual recovery record](../../archived/bug-fix/2026-10-21-manual-inbox-recovery.md).
+in the archived manual recovery record.
 Unknown submissions remain non-replayable; queued inputs/results survive retirement.
 
 Admission gates now count queued waiters and holders and evict only at zero references;

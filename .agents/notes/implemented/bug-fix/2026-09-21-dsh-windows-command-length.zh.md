@@ -27,7 +27,7 @@ npx，再用 `process.execPath` 执行其相邻的
 转发器；DSH 仍在 Lody 运行时中调用 `runCli()`。不向生成文件或测试样本写入
 凭据或用户日志。
 
-本修复补充了[内置 Node 修复](2026-09-16-dsh-bundled-node-runtime.zh.md)，后者
+本修复补充了内置 Node 修复，后者
 处理 `import.meta.main` 兼容性而非命令长度。改为新的依赖清单／缓存安装协议
 需要替换已有恢复行为；仅转换实际启动入口避免了更大的改动。非标准且仅支持
 shell 的 npx 包装器需要提供标准 npm 安装或使用原生启动器。

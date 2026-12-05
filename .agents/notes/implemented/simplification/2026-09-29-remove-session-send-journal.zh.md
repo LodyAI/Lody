@@ -143,9 +143,9 @@ CLI 从已同步数据 dispatch（`apps/cli/src/session/session-dispatch-logic.t
   浏览器可能不显示 `beforeunload` 提示（移动端尤其如此），切换工作区也不会询问。
 - 未执行打包设备或原生移动端验收。
 
-本决策替代[本地优先发送](2026-09-29-local-first-session-send.zh.md)、
+本决策替代本地优先发送、
 [延迟附件方案](../architecture/2026-09-14-deferred-attachment-send.zh.md)中与发送
-日志相关的部分，以及[daemon 接手的 guide 结果](../bug-fix/2026-09-28-daemon-owned-guide-outcome.zh.md)；
+日志相关的部分，以及daemon 接手的 guide 结果；
 部分替代[队列本地行](../feature/2026-09-28-local-queue-pending-rows.zh.md)和
 [侧边栏发送状态](../feature/2026-09-28-sidebar-send-status.zh.md)。Spec：
 [Session files](../../../../specs/session-files.zh.md)。

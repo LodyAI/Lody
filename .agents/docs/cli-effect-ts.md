@@ -33,8 +33,7 @@ than repeatedly loading the entire migration roadmap.
 Generic Effect lint and its diagnostic fixtures have been removed. Retained
 checks must prove a Lody product/domain assumption or a build/release guarantee;
 lifecycle behavior belongs in the owning behavioral suite. Typechecking remains
-part of compilation validation. The previous toolchain selection is retained as
-[historical rationale](../notes/archived/process/2026-10-13-effect-lint-integration.md).
+part of compilation validation.
 
 ## When to use Effect
 

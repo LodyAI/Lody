@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { gunzipSync } from 'node:zlib';
 import { once } from 'node:events';
+import { useTestDataDirectory } from './temporary-installation';
 
-const originalEnv = { ...process.env };
+let tempDir: string | undefined;
 let server: Server;
 let bodies: unknown[];
 
@@ -32,17 +33,18 @@ describe('CLI exception ingestion using the real SDK', () => {
     await once(server, 'listening');
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('missing listener');
-    process.env.LODY_DATA_DIR = await mkdtemp(join(tmpdir(), 'lody-sharing-'));
-    delete process.env.LODY_ELECTRON_BOOTSTRAP;
-    delete process.env.LODY_REQUIRE_USAGE_SHARING_CHOICE;
-    process.env.LODY_ENV = 'production';
-    process.env.LODY_PLATFORM = 'cloud';
-    process.env.LODY_POSTHOG_KEY = 'synthetic-key';
-    process.env.POSTHOG_HOST = `http://127.0.0.1:${address.port}`;
+    tempDir = await mkdtemp(join(tmpdir(), 'lody-sharing-'));
+    useTestDataDirectory(tempDir);
+    vi.stubEnv('LODY_ELECTRON_BOOTSTRAP', undefined);
+    vi.stubEnv('LODY_REQUIRE_USAGE_SHARING_CHOICE', undefined);
+    vi.stubEnv('LODY_ENV', 'production');
+    vi.stubEnv('LODY_PLATFORM', 'cloud');
+    vi.stubEnv('LODY_POSTHOG_KEY', 'synthetic-key');
+    vi.stubEnv('POSTHOG_HOST', `http://127.0.0.1:${address.port}`);
   });
   afterEach(async () => {
-    await rm(process.env.LODY_DATA_DIR!, { recursive: true, force: true });
-    process.env = { ...originalEnv };
+    vi.unstubAllEnvs();
+    if (tempDir) await rm(tempDir, { recursive: true, force: true });
     await new Promise<void>((resolve, reject) =>
       server.close((error) => (error ? reject(error) : resolve()))
     );
@@ -176,7 +178,7 @@ describe('CLI exception ingestion using the real SDK', () => {
   });
 
   it('honors DO_NOT_TRACK=1 for standalone cloud CLI telemetry', async () => {
-    process.env.DO_NOT_TRACK = '1';
+    vi.stubEnv('DO_NOT_TRACK', '1');
     const { syncAccountUsageSharing } = await import('@lody/shared/node/usage-sharing');
     syncAccountUsageSharing(true);
     const { initCliAnalytics, captureCli, flushCliAnalytics } =
@@ -191,7 +193,7 @@ describe('CLI exception ingestion using the real SDK', () => {
   });
 
   it('keeps local OSS telemetry disabled despite inherited cloud variables', async () => {
-    process.env.LODY_PLATFORM = 'local';
+    vi.stubEnv('LODY_PLATFORM', 'local');
     const { captureException, isErrorReportingEnabled } = await import('../src/instrument');
     expect(isErrorReportingEnabled()).toBe(false);
     await captureException(new Error('PRIVATE_LOCAL'));
@@ -262,8 +264,7 @@ describe('CLI exception ingestion using the real SDK', () => {
   });
 
   it('keeps development telemetry disabled', async () => {
-    process.env.LODY_DATA_DIR = await mkdtemp(join(tmpdir(), 'lody-sharing-'));
-    process.env.LODY_ENV = 'dev';
+    vi.stubEnv('LODY_ENV', 'dev');
     const { captureException, isErrorReportingEnabled } = await import('../src/instrument');
     expect(isErrorReportingEnabled()).toBe(false);
     await captureException(new Error('PRIVATE_DEV'));

@@ -217,6 +217,11 @@ export const accessRefusal = (error: unknown): E2eeAccessRefusal | null =>
   error.cause instanceof E2eeAccessRefusal
     ? error.cause
     : null;
+export type SnapshotRoutesConfig = {
+  readonly origin: string;
+  readonly sessionToken: () => Effect.Effect<string | null, unknown>;
+  readonly fetch?: typeof fetch;
+};
 export type PersonalCloudConnection = {
   /** Already authenticated product client. The session owner retains and retires it. */
   readonly client: {
@@ -234,6 +239,7 @@ export type PersonalCloudConnection = {
     ): Promise<FunctionReturnType<A>>;
   };
   readonly remoteMachineEndpoints?: { deploymentUrl: string; ingressUrl: string };
+  readonly snapshotRoutes?: SnapshotRoutesConfig;
   readonly currentAccount: () => Effect.Effect<string | null, unknown>;
 };
 

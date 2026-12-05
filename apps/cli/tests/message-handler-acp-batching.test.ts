@@ -114,6 +114,7 @@ const createHandlerHarness = async (
     isTransportConnected: vi.fn(() => true),
     markMachineFlockDocDirty: vi.fn(),
     registerMachine: vi.fn(),
+    openIdleSessionReader: async () => undefined,
     repo: {
       watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
       getDocMeta: vi.fn(async () => ({

@@ -13,12 +13,11 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { SqliteRepoStore } from 'loro-repo/storage/sqlite';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { getLoroRepoStorageBaseDir } from '@lody/shared/node/installation-profile';
 import type { LoroDoc } from 'loro-crdt';
 import { sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
 
-export const getLoroRepoStorageBaseDir = (workspaceId: WorkspaceId): string =>
-  path.join(getLodyDataDir(), 'loro-repo', workspaceId);
+export { getLoroRepoStorageBaseDir };
 
 export const getLoroRepoSqliteDbPath = (workspaceId: WorkspaceId): string =>
   path.join(getLoroRepoStorageBaseDir(workspaceId), 'repo.sqlite3');

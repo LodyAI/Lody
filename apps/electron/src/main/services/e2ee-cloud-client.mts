@@ -36,6 +36,7 @@ import type {
   E2eeWorkspaceHistoryPage
 } from '@lody/cloud-api'
 import {
+  LedgerJoinSource,
   LedgerLog,
   LedgerLogError,
   BackendError,
@@ -44,6 +45,11 @@ import {
   type RecoveryVaultStore
 } from '@lody/e2ee-core/services'
 import {
+  readSnapshotChunk,
+  readSnapshotManifest,
+  type SnapshotRouteAccess
+} from '@lody/e2ee-client'
+import {
   decodeRecoveryVaultCiphertext,
   encodeRecoveryVaultCiphertext,
   decodeEpochStagedGroup,
@@ -51,7 +57,7 @@ import {
   ownEpochStagedGroup,
   ownEpochStagedGroupKey
 } from '@lody/e2ee-core/host'
-import { Effect, Result } from 'effect'
+import { Cause, Deferred, Effect, Exit, Result } from 'effect'
 import { z } from 'zod'
 import { MemberOfferSchema } from './e2ee-member-join.mjs'
 
@@ -391,7 +397,13 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
   platformKind: 'cloud' | 'local'
   deploymentUrl: string
   convexToken: (signal: AbortSignal) => Promise<unknown>
+  accountActive?: () => boolean
   fetch?: typeof globalThis.fetch
+  snapshotRoutes?: {
+    readonly origin: string
+    readonly sessionToken: (signal?: AbortSignal) => Promise<string | null>
+    readonly accountActive?: () => boolean
+  }
   /** Wall clock for token reuse; injected by tests. */
   now?: () => number
   /** Backoff delay hook between transient HTTP gateway retries; injected by tests. */
@@ -443,6 +455,14 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
   }
   const inlineStageGroup = makeInlineStageGroup()
   const fetch = input.fetch ?? globalThis.fetch
+  const isAccountActive = () =>
+    input.accountActive?.() !== false && input.snapshotRoutes?.accountActive?.() !== false
+  const assertAccountActive = () => {
+    if (!isAccountActive()) {
+      reusable = undefined
+      throw unavailable()
+    }
+  }
 
   async function runConvex<T>(
     work: (client: ConvexHttpClient) => Promise<unknown>,
@@ -455,6 +475,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
     let terminalFailure: BackendError | undefined
     try {
       combined.throwIfAborted()
+      assertAccountActive()
       let token: string
       if (reusable && now() < reusable.renewAt) token = reusable.token
       else {
@@ -462,6 +483,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
           throw unavailable()
         })
         combined.throwIfAborted()
+        assertAccountActive()
         const tokenResponse = z
           .union([
             z.object({ data: z.object({ token: z.string().min(1) }) }),
@@ -484,6 +506,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
           let httpResponse!: Response
           for (let attempt = 0; attempt <= TRANSIENT_GATEWAY_RETRY_DELAYS_MS.length; attempt++) {
             combined.throwIfAborted()
+            assertAccountActive()
             httpResponse = await fetch(url, { ...options, signal: combined }).catch(() => {
               throw unavailable()
             })
@@ -497,6 +520,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 throw unavailable()
               })
               combined.throwIfAborted()
+              assertAccountActive()
               continue
             }
             break
@@ -1451,6 +1475,193 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
         signal,
         original.credential !== undefined
       )
+    },
+    joinSource: (
+      workspaceId: string,
+      genesis: Bytes.GenesisHash,
+      access?: { readonly credential?: string; readonly cliToken?: string },
+      signal?: AbortSignal
+    ): LedgerJoinSource['Service'] => {
+      const genesisHex = hex(genesis.toBytes())
+      type ActiveDownload =
+        | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
+            readonly exhausted: false
+            readonly budget: number
+          })
+        | { readonly exhausted: true; readonly consumed: number; readonly budget: number }
+      const snapshotDownloads = new Map<string, ActiveDownload>()
+      const snapshotInFlight = new Map<
+        string,
+        {
+          minBudget: number
+          readonly done: Deferred.Deferred<Uint8Array<ArrayBuffer>, LedgerLogError>
+        }
+      >()
+      const snapshotRoutes = input.snapshotRoutes && { ...input.snapshotRoutes }
+      return LedgerJoinSource.of({
+        readRecords: (fromIndex, limit) =>
+          request(
+            (client) =>
+              client.action(api.e2eeWorkspaces.history, {
+                workspaceId,
+                fromIndex,
+                limit,
+                ...(access?.credential ? { credential: access.credential } : {}),
+                ...(access?.cliToken ? { cliToken: access.cliToken } : {})
+              }),
+            historyPage,
+            signal,
+            access?.credential !== undefined
+          ).pipe(
+            Effect.flatMap((page) =>
+              page.workspaceId === workspaceId &&
+              page.genesisHash === genesisHex &&
+              page.startIndex === fromIndex &&
+              page.recordsHex.length <= limit &&
+              fromIndex + page.recordsHex.length <= page.checkpoint.length
+                ? Effect.succeed({
+                    records: page.recordsHex.map(raw),
+                    tip: {
+                      length: page.checkpoint.length,
+                      head: Result.getOrThrow(Bytes.recordHash(raw(page.checkpoint.headHash)))
+                    },
+                    nextOffset: page.position
+                  })
+                : Effect.fail(unavailable())
+            ),
+            Effect.mapError((cause) => new LedgerLogError({ cause }))
+          ),
+        readSnapshot: (stateDigest, budget) => {
+          const digest = stateDigest.toBytes()
+          const digestHex = hex(digest)
+          return Effect.gen(function* () {
+            if (!snapshotRoutes || !snapshotRoutes.origin) return yield* new LedgerLogError({})
+            const isClosedOrSwitched = () =>
+              owner.signal.aborted || signal?.aborted === true || !isAccountActive()
+            if (isClosedOrSwitched()) return yield* new LedgerLogError({})
+            const running = snapshotInFlight.get(digestHex)
+            if (running) {
+              running.minBudget = Math.min(running.minBudget, budget)
+              const bytes = yield* Deferred.await(running.done)
+              if (isClosedOrSwitched() || bytes.byteLength > budget)
+                return yield* new LedgerLogError({})
+              return bytes
+            }
+            const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, LedgerLogError>()
+            const entry = { minBudget: budget, done }
+            snapshotInFlight.set(digestHex, entry)
+            const combinedSignal = (inner?: AbortSignal | null) => {
+              const list = [owner.signal, ...(signal ? [signal] : []), ...(inner ? [inner] : [])]
+              return list.length === 1 ? list[0]! : AbortSignal.any(list)
+            }
+            const scopedFetch: typeof globalThis.fetch = (url, init) => {
+              const merged = combinedSignal(init?.signal)
+              if (merged.aborted || !isAccountActive()) {
+                return Promise.reject(new DOMException('Aborted', 'AbortError'))
+              }
+              return fetch(url, { ...init, signal: merged })
+            }
+            const work = Effect.gen(function* () {
+              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
+              const sessionToken = yield* Effect.tryPromise({
+                try: (effectSignal) => snapshotRoutes.sessionToken(combinedSignal(effectSignal)),
+                catch: () => new LedgerLogError({})
+              })
+              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
+              const routeAccess: SnapshotRouteAccess = {
+                origin: snapshotRoutes.origin,
+                workspaceId,
+                stateDigest: digestHex,
+                ...(sessionToken ? { sessionToken } : {}),
+                ...(access?.credential ? { credential: access.credential } : {}),
+                ...(access?.cliToken ? { cliToken: access.cliToken } : {}),
+                fetch: scopedFetch
+              }
+              let active = snapshotDownloads.get(digestHex)
+              if (active?.exhausted) {
+                const cap = Math.min(budget, entry.minBudget)
+                if (cap <= active.budget) return yield* new LedgerLogError({})
+                const started = yield* readSnapshotManifest(routeAccess, cap, digest).pipe(
+                  Effect.mapError((cause) => new LedgerLogError({ cause }))
+                )
+                if (active.consumed > 0) {
+                  yield* Effect.fromResult(started.download.charge(active.consumed)).pipe(
+                    Effect.mapError((cause) => new LedgerLogError({ cause }))
+                  )
+                }
+                active = { ...started, exhausted: false, budget: cap }
+                snapshotDownloads.set(digestHex, active)
+              } else if (!active) {
+                const cap = Math.min(budget, entry.minBudget)
+                const started = yield* readSnapshotManifest(routeAccess, cap, digest).pipe(
+                  Effect.mapError((cause) => new LedgerLogError({ cause }))
+                )
+                active = { ...started, exhausted: false, budget: cap }
+                snapshotDownloads.set(digestHex, active)
+              }
+              const current = active
+              const { manifest, download } = current
+              const releaseIfOwnBudgetExhausted = () => {
+                const nextIndex = download.next()
+                if (
+                  nextIndex < manifest.totalChunks &&
+                  download.remaining() < download.chunkLength(nextIndex)
+                ) {
+                  snapshotDownloads.set(digestHex, {
+                    exhausted: true,
+                    consumed: download.consumed(),
+                    budget: current.budget
+                  })
+                }
+              }
+              while (download.next() < manifest.totalChunks) {
+                if (isClosedOrSwitched()) return yield* new LedgerLogError({})
+                const cap = Math.min(budget, entry.minBudget)
+                const nextIndex = download.next()
+                if (
+                  manifest.totalBytes > cap ||
+                  download.consumed() + download.chunkLength(nextIndex) > cap
+                ) {
+                  releaseIfOwnBudgetExhausted()
+                  return yield* new LedgerLogError({})
+                }
+                const chunkExit = yield* Effect.exit(
+                  readSnapshotChunk(routeAccess, download).pipe(
+                    Effect.mapError((cause) => new LedgerLogError({ cause }))
+                  )
+                )
+                if (Exit.isFailure(chunkExit)) {
+                  releaseIfOwnBudgetExhausted()
+                  return yield* Effect.failCause(chunkExit.cause)
+                }
+              }
+              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
+              const finalCap = Math.min(budget, entry.minBudget)
+              if (manifest.totalBytes > finalCap) return yield* new LedgerLogError({})
+              const bytes = yield* Effect.fromResult(download.complete()).pipe(
+                Effect.mapError((cause) => new LedgerLogError({ cause }))
+              )
+              snapshotDownloads.delete(digestHex)
+              return bytes
+            })
+            return yield* work.pipe(
+              Effect.onExit((exit) =>
+                Effect.suspend(() => {
+                  if (snapshotInFlight.get(digestHex) === entry) snapshotInFlight.delete(digestHex)
+                  if (Exit.isSuccess(exit)) {
+                    return Deferred.succeed(done, exit.value).pipe(Effect.asVoid)
+                  }
+                  const squashed = Cause.squash(exit.cause)
+                  return Deferred.fail(
+                    done,
+                    squashed instanceof LedgerLogError ? squashed : new LedgerLogError({})
+                  ).pipe(Effect.asVoid)
+                })
+              )
+            )
+          })
+        }
+      })
     },
     staging,
     /** Opaque recovery-vault ciphertext storage. Login gates retrieval only; the
