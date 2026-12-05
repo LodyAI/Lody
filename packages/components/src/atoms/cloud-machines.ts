@@ -37,10 +37,22 @@ export const workspaceCloudMachinesByIdAtom = atom<ReadonlyMap<MachineId, CloudM
   }
 );
 
+export const cloudMachineIdsByWorkspaceAtom = atom<ReadonlyMap<string, ReadonlySet<MachineId>>>(
+  new Map()
+);
+
 export const setWorkspaceCloudMachinesAtom = atom(
   null,
-  (_get, set, next: WorkspaceCloudMachinesState) => {
+  (get, set, next: WorkspaceCloudMachinesState) => {
     set(workspaceCloudMachinesStateAtom, next);
+    if (next.workspaceId) {
+      const nextMap = new Map(get(cloudMachineIdsByWorkspaceAtom));
+      nextMap.set(
+        next.workspaceId,
+        new Set(next.machines.map((machine) => machine.lodyMachineId as MachineId))
+      );
+      set(cloudMachineIdsByWorkspaceAtom, nextMap);
+    }
   }
 );
 

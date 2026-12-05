@@ -29,7 +29,10 @@ import {
   mapCloudMachineRedemptionError,
   resolveCloudMachineDisplayState,
 } from '../src/lib/cloud-machines';
-import { createCloudMachineScheduleAlarmCoordinator } from '../src/hooks/use-cloud-machine-schedule-alarms';
+import {
+  CLOUD_MACHINE_PENDING_ALARM_STORAGE_KEY,
+  createCloudMachineScheduleAlarmCoordinator,
+} from '../src/hooks/use-cloud-machine-schedule-alarms';
 import { isLocalProjectMachineOffline } from '../src/lib/chat-landing-git-state';
 import { buildVisibleMachineIndex } from '../src/lib/visible-machine-index';
 import {
@@ -203,6 +206,7 @@ describe('cloudMachines contract and error-code mapping', () => {
         lastError: null,
         createdAt: 2,
         updatedAt: 2,
+        legacyProvider: 'internal-infra',
       },
     ];
     const parsedListResult = cloudOperations.cloudMachines.listReadyForWorkspace.decode!(payload);
@@ -210,6 +214,7 @@ describe('cloudMachines contract and error-code mapping', () => {
     const parsedList = parsedListResult.ok ? parsedListResult.data : [];
     expect(parsedList[0]).toMatchObject({ region: '', lodyMachineId: 'cloud-1' });
     expect(parsedList[1]).toMatchObject({ region: 'sjc', lodyMachineId: 'cloud-2' });
+    expect('legacyProvider' in (parsedList[1] ?? {})).toBe(false);
 
     const parsedAccessResult = cloudOperations.cloudMachines.getWorkspaceAccess.decode!({
       workspaceId: 'ws-1',
@@ -221,12 +226,17 @@ describe('cloudMachines contract and error-code mapping', () => {
       allowedShapes: ['m-4', 'm-8'],
       region: 'fra',
       activatedAt: 10,
+      legacyRegion: 'legacy-fra',
+      internalBackendTag: 'vendor-secret',
     });
     expect(parsedAccessResult.ok).toBe(true);
-    expect(parsedAccessResult.ok ? parsedAccessResult.data : null).toMatchObject({
+    const parsedAccess = parsedAccessResult.ok ? parsedAccessResult.data : null;
+    expect(parsedAccess).toMatchObject({
       status: 'active',
       region: 'fra',
     });
+    expect(parsedAccess && 'legacyRegion' in parsedAccess).toBe(false);
+    expect(parsedAccess && 'internalBackendTag' in parsedAccess).toBe(false);
 
     expect(formatCloudMachineLastError('Internal provider sandbox timeout 502', t)).toBe(
       'Cloud machine encountered an error. Try waking it again, or remove and recreate it.'
@@ -788,34 +798,23 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
     ).toBe('asleep');
     expect(
       resolveCloudMachineDisplayState({
-        cloudMachine: { lifecycleState: 'ready', powerState: 'awake', lastWokenAt: null },
+        cloudMachine: { lifecycleState: 'ready', powerState: 'awake' },
         isRealOnline: false,
         isWaking: false,
-        nowMs: 100_000,
       })
     ).toBe('asleep');
     expect(
       resolveCloudMachineDisplayState({
-        cloudMachine: { lifecycleState: 'ready', powerState: 'awake', lastWokenAt: 60_000 },
+        cloudMachine: { lifecycleState: 'ready', powerState: 'awake' },
         isRealOnline: false,
-        isWaking: false,
-        nowMs: 100_000,
+        isWaking: true,
       })
-    ).toBe('asleep');
+    ).toBe('waking');
     expect(
       resolveCloudMachineDisplayState({
-        cloudMachine: { lifecycleState: 'ready', powerState: 'awake', lastWokenAt: 90_000 },
-        isRealOnline: false,
-        isWaking: false,
-        nowMs: 100_000,
-      })
-    ).toBe('awake');
-    expect(
-      resolveCloudMachineDisplayState({
-        cloudMachine: { lifecycleState: 'ready', powerState: 'awake', lastWokenAt: 10_000 },
+        cloudMachine: { lifecycleState: 'ready', powerState: 'awake' },
         isRealOnline: true,
         isWaking: false,
-        nowMs: 100_000,
       })
     ).toBe('awake');
   });
@@ -971,26 +970,47 @@ describe('createCloudMachineScheduleAlarmCoordinator', () => {
     coordinator.dispose();
   });
 
-  it('stops on synced: false without infinite retry and records lastFailure on max retries exceeded', async () => {
+  it('stops on synced: false without infinite retry, retains awaiting-reconnect entries across 4 bounded retries, persists to storage, and delivers attempt #5 on online recovery', async () => {
     vi.useFakeTimers();
     let nowMs = 5_000;
-    let mode: 'not_cloud' | 'throw' = 'not_cloud';
+    let mode: 'not_cloud' | 'throw' | 'succeed' = 'not_cloud';
+    let attemptCalls = 0;
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const backing = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => backing.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        backing.set(key, value);
+      },
+      removeItem: (key: string) => {
+        backing.delete(key);
+      },
+    };
 
     const coordinator = createCloudMachineScheduleAlarmCoordinator({
       now: () => nowMs,
-      retryDelaysMs: [100],
+      retryDelaysMs: [100, 200, 400],
+      storage,
     });
     const ctx = {
       isCatalogLoadedForWorkspace: () => true,
       isCloudMachine: () => true,
       dispatchUpsert: async () => {
+        attemptCalls += 1;
         if (mode === 'not_cloud') {
           return { synced: false as const };
         }
-        throw new Error('server 503');
+        if (mode === 'throw') {
+          throw new Error('server 503');
+        }
+        return { synced: true as const, nextWakeAt: nowMs + 60_000 };
       },
-      dispatchDelete: async () => ({ deleted: true }),
+      dispatchDelete: async () => {
+        if (mode === 'throw') {
+          throw new Error('offline delete');
+        }
+        return { deleted: true };
+      },
     };
 
     await coordinator.enqueue(
@@ -1007,7 +1027,9 @@ describe('createCloudMachineScheduleAlarmCoordinator', () => {
     );
     expect(coordinator.getSnapshot().pending).toHaveLength(0);
     expect(coordinator.getSnapshot().lastFailure?.reason).toBe('not_cloud_machine');
+    expect(backing.has(CLOUD_MACHINE_PENDING_ALARM_STORAGE_KEY)).toBe(false);
 
+    attemptCalls = 0;
     mode = 'throw';
     await coordinator.enqueue(
       {
@@ -1021,13 +1043,62 @@ describe('createCloudMachineScheduleAlarmCoordinator', () => {
       },
       ctx
     );
+    expect(attemptCalls).toBe(1);
     expect(coordinator.getSnapshot().pending).toHaveLength(1);
-    nowMs += 100;
-    await vi.advanceTimersByTimeAsync(100);
-    expect(coordinator.getSnapshot().pending).toHaveLength(0);
+
+    for (const delay of [100, 200, 400]) {
+      nowMs += delay;
+      await vi.advanceTimersByTimeAsync(delay);
+    }
+    expect(attemptCalls).toBe(4);
     expect(coordinator.getSnapshot().lastFailure?.reason).toBe('max_retries_exceeded');
+    expect(coordinator.getSnapshot().pending).toHaveLength(1);
+    expect(coordinator.getSnapshot().pending[0]?.awaitingReconnect).toBe(true);
+    expect(backing.get(CLOUD_MACHINE_PENDING_ALARM_STORAGE_KEY)).toContain('sched-fail');
+
+    nowMs += 60_000;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(attemptCalls).toBe(4);
+
+    mode = 'succeed';
+    coordinator.resetBackoffForOnlineRecovery(ctx);
+    await vi.waitFor(() => expect(attemptCalls).toBe(5));
+    expect(coordinator.getSnapshot().pending).toHaveLength(0);
+    expect(backing.has(CLOUD_MACHINE_PENDING_ALARM_STORAGE_KEY)).toBe(false);
+
+    mode = 'throw';
+    await coordinator.enqueue(
+      {
+        kind: 'delete',
+        workspaceId: 'ws-reload',
+        lodyMachineId: 'cloud-1',
+        scheduleId: 'sched-reload',
+      },
+      ctx
+    );
+    coordinator.dispose();
+
+    const reloaded = createCloudMachineScheduleAlarmCoordinator({
+      now: () => nowMs,
+      storage,
+    });
+    expect(reloaded.getSnapshot().pending.map((entry) => entry.scheduleId)).toEqual([
+      'sched-reload',
+    ]);
+    let deletedAfterReload: string[] = [];
+    await reloaded.flush({
+      isCatalogLoadedForWorkspace: (ws) => ws === 'ws-reload',
+      isCloudMachine: () => true,
+      dispatchUpsert: async () => ({ synced: true, nextWakeAt: null }),
+      dispatchDelete: async (op) => {
+        deletedAfterReload.push(op.scheduleId);
+        return { deleted: true };
+      },
+    });
+    expect(deletedAfterReload).toEqual(['sched-reload']);
+    expect(reloaded.getSnapshot().pending).toHaveLength(0);
 
     warnSpy.mockRestore();
-    coordinator.dispose();
+    reloaded.dispose();
   });
 });

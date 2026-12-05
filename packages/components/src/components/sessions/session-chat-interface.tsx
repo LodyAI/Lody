@@ -6591,6 +6591,7 @@ export const SessionChatInterface = memo(
         setScheduledTimeEdit(null);
         const definition = document.definition;
         try {
+          const savedWorkspaceId = runtime.workspaceId;
           const saved = await saveScheduledMessage({
             runtime,
             actorId: currentUser.id,
@@ -6612,6 +6613,7 @@ export const SessionChatInterface = memo(
             },
           });
           void syncUpsertScheduleAlarm({
+            workspaceId: savedWorkspaceId,
             lodyMachineId: saved.definition.machineId,
             scheduleId: saved.definition.scheduleId,
             enabled: saved.definition.enabled,
@@ -6628,6 +6630,7 @@ export const SessionChatInterface = memo(
     const cancelScheduledMessage = useCallback(
       async (item: ScheduledQueueItem) => {
         if (!runtime || !currentUser) return false;
+        const savedWorkspaceId = runtime.workspaceId;
         try {
           const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
           const now = getServerNow();
@@ -6645,6 +6648,7 @@ export const SessionChatInterface = memo(
             })
           );
           void syncUpsertScheduleAlarm({
+            workspaceId: savedWorkspaceId,
             lodyMachineId: session.machineId,
             scheduleId: item.scheduleId,
             enabled: false,

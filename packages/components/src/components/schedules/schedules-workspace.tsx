@@ -338,14 +338,15 @@ function SupportedSchedulesWorkspace({
   };
   const toggle = (row: ScheduleRegistryRow) => {
     const apply = async () => {
-      if (!repository || !user) return;
+      if (!repository || !user || !runtime) return;
+      const savedWorkspaceId = runtime.workspaceId;
       if (!row.enabled && !machineSupportsSchedulesProtocol(machines.get(row.machineId as never)))
         throw new Error(
           t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
         );
       const nextEnabled = !row.enabled;
       const now = getServerNow();
-      await runtime!.withScheduleStore(row.scheduleId, () =>
+      await runtime.withScheduleStore(row.scheduleId, () =>
         repository.setEnabled({
           scheduleId: row.scheduleId,
           enabled: nextEnabled,
@@ -356,6 +357,7 @@ function SupportedSchedulesWorkspace({
         })
       );
       void syncUpsertScheduleAlarm({
+        workspaceId: savedWorkspaceId,
         lodyMachineId: row.machineId,
         scheduleId: row.scheduleId,
         enabled: nextEnabled,
@@ -600,20 +602,26 @@ function SupportedSchedulesWorkspace({
     })();
   };
   const deleteSchedule = (id: string) => async () => {
-    if (!repository || !user) return;
+    if (!repository || !user || !runtime) return;
+    const savedWorkspaceId = runtime.workspaceId;
     const rowMachineId =
       registry.rows.find((entry) => entry.scheduleId === id)?.machineId ??
       detail.document?.definition.machineId;
-    await runtime!.withScheduleStore(id, () => repository.delete(id, user.id, getServerNow()));
+    await runtime.withScheduleStore(id, () => repository.delete(id, user.id, getServerNow()));
     if (rowMachineId) {
-      void syncDeleteScheduleAlarm({ lodyMachineId: rowMachineId, scheduleId: id });
+      void syncDeleteScheduleAlarm({
+        workspaceId: savedWorkspaceId,
+        lodyMachineId: rowMachineId,
+        scheduleId: id,
+      });
     }
     if (scheduleId === id) open();
   };
   const cancelMessage = (row: ScheduleRegistryRow) => async () => {
-    if (!repository || !user) return;
+    if (!repository || !user || !runtime) return;
+    const savedWorkspaceId = runtime.workspaceId;
     const now = getServerNow();
-    await runtime!.withScheduleStore(row.scheduleId, () =>
+    await runtime.withScheduleStore(row.scheduleId, () =>
       repository.setEnabled({
         scheduleId: row.scheduleId,
         actorId: user.id,
@@ -626,6 +634,7 @@ function SupportedSchedulesWorkspace({
     const activeFrom =
       row.trigger.kind === 'once' ? Date.parse(row.trigger.at) || now : (row.activeFrom ?? now);
     void syncUpsertScheduleAlarm({
+      workspaceId: savedWorkspaceId,
       lodyMachineId: row.machineId,
       scheduleId: row.scheduleId,
       enabled: false,
@@ -1286,6 +1295,7 @@ function ScheduleEditor({
   );
   const save = async (value: ScheduleFormValue) => {
     if (saving || issues.length || !runtime || !user || !selected || !agent) return;
+    const savedWorkspaceId = runtime.workspaceId;
     setSaving(true);
     setError(undefined);
     try {
@@ -1320,11 +1330,13 @@ function ScheduleEditor({
       );
       if (document && document.definition.machineId !== savedDocument.definition.machineId) {
         void syncDeleteScheduleAlarm({
+          workspaceId: savedWorkspaceId,
           lodyMachineId: document.definition.machineId,
           scheduleId: savedDocument.definition.scheduleId,
         });
       }
       void syncUpsertScheduleAlarm({
+        workspaceId: savedWorkspaceId,
         lodyMachineId: savedDocument.definition.machineId,
         scheduleId: savedDocument.definition.scheduleId,
         enabled: savedDocument.definition.enabled,

@@ -59,17 +59,12 @@ export function formatCloudMachineShapeCompactLabel(
   }
 }
 
-const RECENT_WAKE_GRACE_MS = 20_000;
-
 export function resolveCloudMachineDisplayState(args: {
-  cloudMachine: Pick<CloudMachineSummary, 'lifecycleState' | 'powerState'> & {
-    lastWokenAt?: number | null;
-  };
+  cloudMachine: Pick<CloudMachineSummary, 'lifecycleState' | 'powerState'>;
   isRealOnline: boolean;
   isWaking: boolean;
-  nowMs?: number;
 }): CloudMachineDisplayState {
-  const { cloudMachine, isRealOnline, isWaking, nowMs } = args;
+  const { cloudMachine, isRealOnline, isWaking } = args;
   if (cloudMachine.lifecycleState === 'error') {
     return 'error';
   }
@@ -90,15 +85,6 @@ export function resolveCloudMachineDisplayState(args: {
     return 'asleep';
   }
   if (isRealOnline) {
-    return 'awake';
-  }
-  const currentNow = nowMs ?? Date.now();
-  if (
-    cloudMachine.powerState === 'awake' &&
-    typeof cloudMachine.lastWokenAt === 'number' &&
-    currentNow >= cloudMachine.lastWokenAt &&
-    currentNow - cloudMachine.lastWokenAt < RECENT_WAKE_GRACE_MS
-  ) {
     return 'awake';
   }
   return 'asleep';

@@ -245,6 +245,7 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
           });
           signal.throwIfAborted();
           const prompt = scheduledMessagePrompt(message);
+          const savedWorkspaceId = runtime.workspaceId;
           const saved = await saveScheduledMessage({
             runtime,
             actorId: user.id,
@@ -262,6 +263,7 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
             },
           });
           void syncUpsertScheduleAlarm({
+            workspaceId: savedWorkspaceId,
             lodyMachineId: saved.definition.machineId,
             scheduleId: saved.definition.scheduleId,
             enabled: saved.definition.enabled,

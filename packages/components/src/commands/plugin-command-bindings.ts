@@ -150,6 +150,7 @@ export function usePluginCommandBindings(
       check();
       await guard([]);
       check();
+      const savedWorkspaceId = runtime!.workspaceId;
       return (await executeScheduleCommand(
         runtime!,
         command.id,
@@ -160,7 +161,7 @@ export function usePluginCommandBindings(
         check,
         {
           onEnabledChanged: (info) => {
-            void syncUpsertScheduleAlarm(info);
+            void syncUpsertScheduleAlarm({ workspaceId: savedWorkspaceId, ...info });
           },
           onRunNow: (targetMachineId) => {
             void ensureCloudMachineAwake(targetMachineId, { reason: 'send' });

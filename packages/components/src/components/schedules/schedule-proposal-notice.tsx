@@ -472,6 +472,7 @@ export function ScheduleProposalNotice({
         // The proposal id is the schedule id, so a double click or a retried
         // write cannot create two schedules.
         const scheduleId = meta.proposalId;
+        const savedWorkspaceId = runtime.workspaceId;
         const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
         const saved = await runtime.withScheduleStore(
           scheduleId,
@@ -502,6 +503,7 @@ export function ScheduleProposalNotice({
           { create: true }
         );
         void syncUpsertScheduleAlarm({
+          workspaceId: savedWorkspaceId,
           lodyMachineId: saved.definition.machineId,
           scheduleId: saved.definition.scheduleId,
           enabled: saved.definition.enabled,
@@ -794,6 +796,7 @@ export function ScheduleEditProposalNotice({
       try {
         if (await readOutcome()) return;
         if (outcome === 'applied') {
+          const savedWorkspaceId = runtime.workspaceId;
           const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
           const saved = await runtime.withScheduleStore(meta.scheduleId, async () => {
             const repository = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
@@ -823,6 +826,7 @@ export function ScheduleEditProposalNotice({
             });
           });
           void syncUpsertScheduleAlarm({
+            workspaceId: savedWorkspaceId,
             lodyMachineId: saved.definition.machineId,
             scheduleId: saved.definition.scheduleId,
             enabled: saved.definition.enabled,

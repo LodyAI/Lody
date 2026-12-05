@@ -51,6 +51,10 @@ import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { scheduleRegistryAtom } from '../src/atoms/schedules';
 import { currentWorkspaceSlugAtom, userAtom } from '../src/atoms';
 import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import {
+  CLOUD_MACHINE_PENDING_ALARM_STORAGE_KEY,
+  cloudMachineScheduleAlarmSyncSnapshotAtom,
+} from '../src/hooks/use-cloud-machine-schedule-alarms';
 import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 import { agentConfigMetaCacheAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS } from '../src/lib/session-dispatch-state';
@@ -981,6 +985,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
   ) => Promise<SessionLiveStatusResponse | null>;
   let liveStatusCalls: Array<{ machineId: MachineId; sessionId: SessionId }>;
   let cloudCalls: Array<{ name: string; args: unknown }>;
+  let cloudMutationOverride: ((name: string, args: unknown) => Promise<unknown>) | undefined;
   let withScheduleStoreOverride:
     | ((id: string, fn: () => Promise<unknown>) => Promise<unknown>)
     | undefined;
@@ -1083,6 +1088,9 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         useQuery: () => undefined as never,
         useMutation: ((op: { name: string }) => async (args: unknown) => {
           cloudCalls.push({ name: op.name, args });
+          if (cloudMutationOverride) {
+            return await cloudMutationOverride(op.name, args);
+          }
           return op.name.includes('delete')
             ? { deleted: true }
             : { synced: true, nextWakeAt: Date.now() + 60_000 };
@@ -1139,7 +1147,9 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     ]);
     liveStatusCalls = [];
     cloudCalls = [];
+    cloudMutationOverride = undefined;
     withScheduleStoreOverride = undefined;
+    window.localStorage.removeItem(CLOUD_MACHINE_PENDING_ALARM_STORAGE_KEY);
     liveStatusResponder = async () => ({
       type: 'session/live-status_response',
       machineId,
@@ -1195,6 +1205,8 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
+    window.localStorage.removeItem(CLOUD_MACHINE_PENDING_ALARM_STORAGE_KEY);
     await act(async () => root.unmount());
     container.remove();
     await repo.destroy();
@@ -1757,6 +1769,205 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         }),
       ])
     );
+  });
+
+  it('retains a cloud machine alarm sync across 4 failed backoff attempts and sends attempt 5 on online recovery', async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId,
+      machines: [
+        {
+          id: 'cm-offline-retry',
+          workspaceId,
+          lodyMachineId: machineId,
+          displayName: 'Cloud Offline Box',
+          shape: 'm-4',
+          appliedShape: 'm-4',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    const repository = new ScheduleRepository(repo, workspaceId);
+    await repository.save({
+      scheduleId: 'sched-offline-retry',
+      activationId: 'act-offline-retry',
+      activityId: 'ev-offline-retry',
+      actorId: 'owner',
+      now: NOW,
+      create: true,
+      draft: {
+        title: 'Offline Retry Task',
+        prompt: 'Check recovery',
+        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date(NOW).toISOString() },
+        machineId,
+        agent: { agentConfigId: 'agent-1' },
+        destination: { kind: 'new_session' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: await repository.list(),
+      runtimes: [],
+      ready: true,
+    });
+
+    let fail = true;
+    cloudMutationOverride = async () => {
+      if (fail) throw new Error('offline');
+      return { synced: true, nextWakeAt: NOW + 60_000 };
+    };
+
+    await mountWorkspace();
+    const row = [...container.querySelectorAll('[data-schedule-row]')].find((el) =>
+      el.textContent?.includes('Offline Retry Task')
+    )!;
+    const pauseBtn = row.querySelector<HTMLButtonElement>(
+      `button[aria-label="${i18nInstance.t('schedules.pause', 'Pause')}"]`
+    )!;
+    await act(async () => {
+      pauseBtn.click();
+    });
+    await flushUi();
+
+    expect(cloudCalls.filter((c) => c.name === 'cloudMachines:upsertScheduleAlarm')).toHaveLength(
+      1
+    );
+    for (const delay of [1_000, 3_000, 9_000]) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(delay);
+      });
+    }
+    expect(cloudCalls.filter((c) => c.name === 'cloudMachines:upsertScheduleAlarm')).toHaveLength(
+      4
+    );
+    const snapshotAfterRetries = store.get(cloudMachineScheduleAlarmSyncSnapshotAtom);
+    expect(snapshotAfterRetries.lastFailure?.reason).toBe('max_retries_exceeded');
+    expect(snapshotAfterRetries.pending).toHaveLength(1);
+    expect(snapshotAfterRetries.pending[0]?.awaitingReconnect).toBe(true);
+
+    fail = false;
+    await act(async () => {
+      window.dispatchEvent(new Event('online'));
+    });
+    await flushUi();
+    expect(cloudCalls.filter((c) => c.name === 'cloudMachines:upsertScheduleAlarm')).toHaveLength(
+      5
+    );
+    expect(store.get(cloudMachineScheduleAlarmSyncSnapshotAtom).pending).toHaveLength(0);
+    warnSpy.mockRestore();
+  });
+
+  it('captures original workspaceId before async save so switching workspace mid-save still targets the saved workspace', async () => {
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId,
+      machines: [
+        {
+          id: 'cm-ws-race',
+          workspaceId,
+          lodyMachineId: machineId,
+          displayName: 'Cloud Race Box',
+          shape: 'm-4',
+          appliedShape: 'm-4',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    const repository = new ScheduleRepository(repo, workspaceId);
+    await repository.save({
+      scheduleId: 'sched-race',
+      activationId: 'act-race',
+      activityId: 'ev-race',
+      actorId: 'owner',
+      now: NOW,
+      create: true,
+      draft: {
+        title: 'Race Task',
+        prompt: 'Check workspace race',
+        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date(NOW).toISOString() },
+        machineId,
+        agent: { agentConfigId: 'agent-1' },
+        destination: { kind: 'new_session' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: await repository.list(),
+      runtimes: [],
+      ready: true,
+    });
+
+    const saveGate = createDeferred<void>();
+    withScheduleStoreOverride = async (_id, fn) => {
+      await saveGate.promise;
+      return await fn();
+    };
+
+    await mountWorkspace();
+    const row = [...container.querySelectorAll('[data-schedule-row]')].find((el) =>
+      el.textContent?.includes('Race Task')
+    )!;
+    const pauseBtn = row.querySelector<HTMLButtonElement>(
+      `button[aria-label="${i18nInstance.t('schedules.pause', 'Pause')}"]`
+    )!;
+    await act(async () => {
+      pauseBtn.click();
+    });
+
+    const otherWorkspace = 'ws-other' as WorkspaceId;
+    await act(async () => {
+      workspaceHarness.workspaceId = otherWorkspace;
+      store.set(currentWorkspaceIdAtom, otherWorkspace);
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: otherWorkspace,
+        machines: [],
+      });
+    });
+
+    await act(async () => {
+      saveGate.resolve();
+      await flushUi();
+    });
+    await flushUi();
+
+    expect(cloudCalls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'cloudMachines:upsertScheduleAlarm',
+          args: expect.objectContaining({
+            workspaceId,
+            lodyMachineId: machineId,
+            scheduleId: 'sched-race',
+            enabled: false,
+          }),
+        }),
+      ])
+    );
+    expect(
+      cloudCalls.some(
+        (c) =>
+          c.name === 'cloudMachines:upsertScheduleAlarm' &&
+          (c.args as { workspaceId?: string }).workspaceId === otherWorkspace
+      )
+    ).toBe(false);
   });
 });
 

@@ -220,45 +220,41 @@ const VisibleMachineSchema = z
 
 const CloudMachineShapeSchema = z.enum(['m-4', 'm-8', 'b-16']);
 
-const CloudMachineWorkspaceAccessSchema = z
-  .object({
-    workspaceId: z.string(),
-    supported: z.boolean(),
-    unsupportedReason: z.literal('e2ee_workspace').optional(),
-    status: z.enum(['none', 'invited', 'active', 'revoked']),
-    maxMachines: z.number(),
-    activeMachineCount: z.number(),
-    defaultShape: CloudMachineShapeSchema,
-    allowedShapes: z.array(CloudMachineShapeSchema),
-    region: z.string().optional().default(''),
-    activatedAt: z.number().nullable(),
-  })
-  .passthrough();
+const CloudMachineWorkspaceAccessSchema = z.object({
+  workspaceId: z.string(),
+  supported: z.boolean(),
+  unsupportedReason: z.literal('e2ee_workspace').optional(),
+  status: z.enum(['none', 'invited', 'active', 'revoked']),
+  maxMachines: z.number(),
+  activeMachineCount: z.number(),
+  defaultShape: CloudMachineShapeSchema,
+  allowedShapes: z.array(CloudMachineShapeSchema),
+  region: z.string().optional().default(''),
+  activatedAt: z.number().nullable(),
+});
 
-const CloudMachineSummarySchema = z
-  .object({
-    id: z.string().min(1),
-    workspaceId: z.string(),
-    lodyMachineId: z.string().min(1),
-    displayName: z.string(),
-    shape: CloudMachineShapeSchema,
-    appliedShape: CloudMachineShapeSchema.nullable(),
-    lifecycleState: z.enum([
-      'provisioning',
-      'ready',
-      'updating_spec',
-      'error',
-      'removing',
-      'removed',
-    ]),
-    powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
-    region: z.string().optional().default(''),
-    lastWokenAt: z.number().nullable(),
-    lastError: z.string().nullable(),
-    createdAt: z.number(),
-    updatedAt: z.number(),
-  })
-  .passthrough();
+const CloudMachineSummarySchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string(),
+  lodyMachineId: z.string().min(1),
+  displayName: z.string(),
+  shape: CloudMachineShapeSchema,
+  appliedShape: CloudMachineShapeSchema.nullable(),
+  lifecycleState: z.enum([
+    'provisioning',
+    'ready',
+    'updating_spec',
+    'error',
+    'removing',
+    'removed',
+  ]),
+  powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
+  region: z.string().optional().default(''),
+  lastWokenAt: z.number().nullable(),
+  lastError: z.string().nullable(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
 
 const CloudMachineRedeemReplySchema = z
   .object({
