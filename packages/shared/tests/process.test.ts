@@ -206,7 +206,6 @@ describe('resolveWindowsCommand', () => {
     'C:\\Program Files\\Git\\cmd\\git.exe',
     'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd',
   ]);
-  // Windows file names are case-insensitive; PATHEXT entries are upper case.
   const isFile = (filePath: string) =>
     Array.from(files).some((file) => file.toLowerCase() === filePath.toLowerCase());
   const env = {

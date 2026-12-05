@@ -86,7 +86,6 @@ export function legacyConfirmedVersions(input: {
         try {
           found.add(new URL(base).origin);
         } catch {}
-      // One recorded document origin is enough: lookups resolve its shard aliases.
       search: for (const docId of (await input.storage.inventory?.())?.docIds ?? [])
         for (const url of await input.docStreamUrls(docId)) {
           try {
@@ -409,8 +408,6 @@ export async function replayLegacyBacklog(input: {
       });
       continue;
     }
-    // Appended before the engine holds its history, a turn would merge ahead of it or
-    // repeat it: every Session waits for a completed pull, also one with no record.
     let engine: Awaited<ReturnType<LegacyBacklogPorts['sessionVersion']>> | undefined;
     try {
       engine = await ports.sessionVersion(docId);

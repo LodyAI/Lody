@@ -36,7 +36,6 @@ import {
   isNativeEncryptedWorkspaceEnabled,
   nativeMetaWriteBackMarker,
   nativeWriterState,
-  isNativeWorkspaceMetaEnabled,
   nativeRepoDataDir,
   readNativeMetaWriteBackMarker,
   type LegacyFlockBundle,
@@ -249,7 +248,6 @@ async function openNativeWorkspaceMetaOnce(
   flockDocs: ExternalFlockDocsAdapter;
   docs: ExternalDocsAdapter;
 }> {
-  // Before anything attaches: a replica whose confirmations cannot be read yet stays legacy.
   if (encrypted && !encrypted.confirmed.known()) throw new LegacyConfirmationUnavailableError();
   const { client, dataDir } = await connectCliNativeRepo();
   if (encrypted) await encrypted.attachNativeEngine(client, dataDir);

@@ -64,7 +64,6 @@ describe('native engine switch', () => {
     const main: NodeJS.ProcessEnv = { HOME: '/home/user' };
     applyNativeEngineSwitch(main, path, true);
     writeNativeEngineSetting(path, false);
-    // The daemon inherits main's environment; the new setting waits for the next start.
     const daemon = { ...main };
     expect(applyNativeEngineSwitch(daemon, path, true)).toEqual({
       workspaceMeta: true,
@@ -78,7 +77,6 @@ describe('native engine switch', () => {
     writeNativeEngineSetting(path, true);
     const developer = { LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' };
     writeNativeEngineRemote(path, true);
-    // Each start re-reads the cached value, so an offline start stays off.
     for (const env of [{}, { ...developer }]) {
       const started: NodeJS.ProcessEnv = env;
       expect(applyNativeEngineSwitch(started, path, true)).toEqual({

@@ -191,7 +191,6 @@ export const submitBugReportFromMachine = async (args: {
 
   try {
     const parts = await collectBugReportLogs();
-    // Counts, times and states only; a failure here never blocks the report.
     const native = await import('./loro/native-workspace-meta')
       .then(({ nativeEngineBugReportPart }) => nativeEngineBugReportPart(args.workspaceId))
       .catch((error: unknown) => ({

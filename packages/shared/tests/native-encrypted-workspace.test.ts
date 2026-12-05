@@ -968,7 +968,6 @@ describe("a desktop's legacy backlog on the native engine", () => {
         await repo.persistDocNow(docId, doc);
       });
 
-      // Offline on the engine: the Session waits for the history it follows.
       replayer.network.online = false;
       const wr = await replayer.attach();
       cleanups.push(async () => wr.close());
@@ -1077,7 +1076,6 @@ describe("a desktop's legacy backlog on the native engine", () => {
       );
       await repo.persistDocNow(docId, doc);
     });
-    // The machine writes more output into the same turn meanwhile.
     const port = createNativeRemoteHistoryPort(machine.client, ws, docId);
     const items = await port.readPathAt(['history', 0, 'items']);
     await port.applyPatch(
@@ -1135,7 +1133,6 @@ describe("a desktop's legacy backlog on the native engine", () => {
       const ok = await repo.openPersistedDoc('session-ok');
       createHistoryWriter(ok.doc).append(turn('ok-turn'));
       await repo.persistDocNow('session-ok', ok.doc);
-      // A receipt for another user: main's patch rules refuse it.
       const bad = await repo.openPersistedDoc('session-bad');
       bad.doc
         .getMap('humanInputReceipts')
@@ -1174,10 +1171,8 @@ describe("a desktop's legacy backlog on the native engine", () => {
       });
     await append('before');
     await replay(desktop, replica);
-    // Switched off: the write-back returns every source to legacy ownership.
     await clearMigrationMarkers(desktop.client, ws);
     await append('between');
-    // On again.
     await replay(desktop, replica);
     await uploaded(desktop);
     const wo = await other.attach();

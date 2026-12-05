@@ -110,7 +110,6 @@ type E2EGlobal = typeof globalThis & {
 }
 
 export function startApplication(executionHost?: DesktopExecutionHost): void {
-  // Before anything reads the native engine flags (IPC services, the daemon launch).
   initNativeEngineSwitch()
   const createShellRuntime = () =>
     makeApplicationRuntime(LoginShellCacheLive.pipe(Layer.provide(loginShellEnvLayer())), {

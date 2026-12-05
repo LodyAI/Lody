@@ -126,8 +126,6 @@ describe('native Workspace Meta in the CLI daemon', () => {
   });
   afterEach(async () => {
     await presence.closeLegacy();
-    // Encrypted tests run a cloud host beside the local one; both write under tempDir.
-    // This process's connections close first, or their reconnect relaunches a stopped host.
     for (const platform of ['local', 'cloud'] as const) {
       const dataDir = nativeRepoDataDir(platform);
       await existingNativeRepoConnection(dataDir)
@@ -533,7 +531,6 @@ describe('native Workspace Meta in the CLI daemon', () => {
         out: nativeBundle,
       });
 
-      // Imported into an empty replica of the same workspace, the bundle reads the same.
       await runWorkspaceImport({
         workspace: { id: workspace.id, repo: copy.repo },
         role: 'owner',
@@ -547,7 +544,6 @@ describe('native Workspace Meta in the CLI daemon', () => {
         name: 'native',
       });
 
-      // A bundle carrying a Meta change imports into the native workspace.
       await copy.repo.upsertDocMeta(sessionDoc, { title: 'imported' });
       await copy.repo.flush();
       const back = path.join(bundleDir, 'back.lodybundle');
@@ -655,15 +651,12 @@ describe('native Workspace Meta in the CLI daemon', () => {
     const launcher = () => ({ command: process.execPath, args: [hostScript] });
 
     try {
-      // The released version wrote a session while offline: its replica holds
-      // it, and no cursor records the remote ever confirming it.
       const released = await legacyRepo(await openStore());
       await released.upsertDocMeta(sessionDoc, { title: 'legacy' });
       await appendTurn(released, 'legacy-turn');
       await released.flush();
       await released.destroy();
 
-      // Native on, still offline: the session is listed, reads back and continues.
       for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE'])
         process.env[name] = '1';
       const { client } = await connectNativeRepo({ launcher, dataDir });
@@ -694,7 +687,6 @@ describe('native Workspace Meta in the CLI daemon', () => {
         expect(await turns(onNative)).toEqual(['legacy-turn']);
         await appendTurn(onNative, 'native-turn');
 
-        // Back online: another device reads what the legacy client never sent.
         network.online = true;
         await daemon!.refresh();
         await vi.waitFor(
@@ -736,7 +728,6 @@ describe('native Workspace Meta in the CLI daemon', () => {
         daemon?.close();
       }
 
-      // Switched off: the workspace runs legacy and its replica holds every write.
       for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE'])
         process.env[name] = '0';
       expect(await usesNativeWorkspaceMetaFor(ws, true, logger())).toBe(false);
@@ -781,7 +772,6 @@ describe('native Workspace Meta in the CLI daemon', () => {
         (await repo.openDetachedDoc(sessionDoc)).getList('history').toJSON() as { id: string }[]
       ).map((each) => each.id);
 
-    // The released version knew the Session; the daemon never migrated it.
     const released = await LoroRepo.create<JsonObject>({
       storageAdapter: (await openStore()).storageAdapter,
       metaDebounceCommitMs: 0,
@@ -793,7 +783,6 @@ describe('native Workspace Meta in the CLI daemon', () => {
     await released.flush();
     await released.destroy();
 
-    // Native on, offline from its first start: no content token, so no remote yet.
     for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '1';
     const { client } = await connectNativeRepo({
       launcher: () => ({ command: process.execPath, args: [hostScript] }),
@@ -846,7 +835,6 @@ describe('native Workspace Meta in the CLI daemon', () => {
       desktop.close();
     }
 
-    // Switched off before any upload: the daemon writes the turn back for the legacy client.
     for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '0';
     const backStore = await openStore();
     const back = await LoroRepo.create<JsonObject>({
@@ -993,7 +981,6 @@ describe('native Workspace Meta in the CLI daemon', () => {
 
       const store = await open();
       if (confirmed) {
-        // What the released version recorded after its last sync.
         const gateway = 'https://gateway.example';
         await store.sharedDocumentRemoteCursorStore.save({
           streamUrl: createLoroStreamUrl({
@@ -1044,7 +1031,6 @@ describe('native Workspace Meta in the CLI daemon', () => {
               workspaceId: ws,
               genesisHash: '42'.repeat(32),
               writer: 'machine-daemon',
-              // Configured, never reachable: whatever is queued stays queued.
               contentToken: async () => ({
                 token: 'token',
                 bucketId,
@@ -1092,16 +1078,10 @@ describe('native Workspace Meta in the CLI daemon', () => {
         handle?.close();
       }
     };
-    // Confirmed by the released version's cursors: nothing is re-signed. No
-    // cursors (never synced): all of it is queued.
     expect(await pendingFor('ws-e2ee-confirmed', true)).toBe(0);
     expect(await pendingFor('ws-e2ee-unconfirmed', false)).toBeGreaterThan(0);
 
-    // Opened before the first content token: the bucket the replica's cursors
-    // recorded answers, so the Session is listed and nothing confirmed is re-signed.
     expect(await pendingFor('ws-e2ee-bucket-later', true, () => undefined)).toBe(0);
-    // Nothing recorded and no token yet: the engine is not attached and the
-    // daemon stays legacy for this start; once the bucket is known it migrates.
     let attached = false;
     let known: string | undefined;
     const ws = 'ws-e2ee-never-synced';

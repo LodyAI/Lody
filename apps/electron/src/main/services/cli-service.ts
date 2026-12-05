@@ -1288,8 +1288,6 @@ export class CliService {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...(shellEnv ?? {}),
-      // The native engine switch main resolved at startup: a login shell's values
-      // must not make a CLI process disagree with main.
       ...nativeEngineDaemonEnv(),
       ...(options?.envOverrides ?? {}),
       ELECTRON_RUN_AS_NODE: '1'

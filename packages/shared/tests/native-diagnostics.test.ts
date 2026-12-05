@@ -47,11 +47,9 @@ describe('native engine diagnostics', () => {
       { op: 'set', path: ['title'], value: `${PLAINTEXT} ${TOKEN} ${KEY}` },
     ]);
     recordNativeNamespace(ns, 'sse');
-    // Another workspace on this device stays out of this workspace's report.
     recordNativeNamespace(`ws-OTHER-${PLAINTEXT}`, 'engine-default');
     const now = Date.parse('2026-11-30T12:00:00.000Z');
     recordNativeEvent('migrationFailure', now - 90 * 60_000);
-    // A future host.log field must not reach the report unless it is allowlisted.
     await appendFile(
       join(dataDir, 'host.log'),
       `${JSON.stringify({
@@ -69,7 +67,6 @@ describe('native engine diagnostics', () => {
         dataDir: PATH,
       })}\n`
     );
-    // What the engine reports about a remote: its free text can carry anything.
     const blocked = (direction: 'seal' | 'open', openFailures: number) => ({
       room: { kind: 'loro_doc' as const, id: `session-${PLAINTEXT}` },
       direction,
