@@ -168,16 +168,18 @@ const toEntry = (businessId: string, value: Record<string, unknown>): SessionEnt
   if (typeof value.timestamp !== 'string') {
     throw projectionError(`${businessId} has no timestamp`);
   }
-  const items = cloneArray(value.items);
+  const items = Array.isArray(value.items) ? cloneArray(value.items.filter(record)) : undefined;
   const fileDiff = cloneArray(value.fileDiff);
-  return {
+  const normalized: Record<string, unknown> = {
     ...value,
     id: businessId,
     role: value.role,
     timestamp: value.timestamp,
-    ...(items ? { items } : {}),
     fileDiff: fileDiff ?? [],
-  } as SessionEntry;
+  };
+  if (items) normalized.items = items;
+  else delete normalized.items;
+  return normalized as SessionEntry;
 };
 
 /**
