@@ -1,0 +1,280 @@
+{
+  "source": "Independent Python reference for specs/e2ee/formats-v1.md \u00a714 (narrowed cryptographic layer: pre-normalized execution intents v2 & schedule declarations) using cryptography==51.0.1, dilithium-py==1.5.1, and kyber-py==1.2.0.",
+  "domain": "lody-e2ee/execution-intent/v2\u0000",
+  "genesis": "2121212121212121212121212121212121212121212121212121212121212121",
+  "canonicalJsonCases": [
+    {
+      "name": "ecma-key-order-boundaries",
+      "input": {
+        "4294967295": "not-array-index",
+        "a": "alpha",
+        "10": "ten",
+        "01": "leading-zero-string",
+        "4294967294": "max-array-index",
+        "2": "two"
+      },
+      "canonicalJson": "{\"2\":\"two\",\"10\":\"ten\",\"4294967294\":\"max-array-index\",\"01\":\"leading-zero-string\",\"4294967295\":\"not-array-index\",\"a\":\"alpha\"}",
+      "sha256": "4d5b35e12bfade22ba93dd0291e6a522a056e3d8cd748379a705324e6420da51"
+    },
+    {
+      "name": "ecma-number-serialization",
+      "input": {
+        "bigBinary64": 1000000000000000128,
+        "intFloat": 1.0,
+        "negZero": -0.0,
+        "smallFixed": 1e-06,
+        "smallSci": 1e-07,
+        "largeFixed": 1e+20,
+        "largeSci": 1e+21
+      },
+      "canonicalJson": "{\"bigBinary64\":1000000000000000100,\"intFloat\":1,\"largeFixed\":100000000000000000000,\"largeSci\":1e+21,\"negZero\":0,\"smallFixed\":0.000001,\"smallSci\":1e-7}",
+      "sha256": "58db277fe272122cb6d29ee08152a411ab20db572b7d37ae162f6fb9b578e0f8"
+    }
+  ],
+  "validCases": [
+    {
+      "name": "member-input-kind-1",
+      "kind": 1,
+      "signerDeviceId": "fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f",
+      "signerSigningPublicKey": "045c1409c424d394be2e7696660bc00c92dcb24aebc103ef2382353412f95a579e761dad82362e6bec678fa93814eee6774146dbdaadb96d5e2739fc9bca621e94b5ac7c649f2f041ed337b30874b838a912f93fcbc1465b2800fa59c687a8d478",
+      "workspaceId": "ws_01JTEST",
+      "targetMachineId": "machine/\u00e9",
+      "scope": "sess-01",
+      "messageId": "turn-001",
+      "normalizedContent": {
+        "v": 1,
+        "input": {
+          "prompt": "run tests",
+          "cliType": "builtin",
+          "agentType": "claude",
+          "inputBlocks": [
+            {
+              "type": "text",
+              "text": "run tests"
+            }
+          ],
+          "configOptionValues": {
+            "4294967295": "not-array-index",
+            "a": "alpha",
+            "10": "ten",
+            "01": "leading-zero-string",
+            "4294967294": "max-array-index",
+            "2": "two"
+          }
+        }
+      },
+      "canonicalJson": "{\"input\":{\"agentType\":\"claude\",\"cliType\":\"builtin\",\"configOptionValues\":{\"2\":\"two\",\"10\":\"ten\",\"4294967294\":\"max-array-index\",\"01\":\"leading-zero-string\",\"4294967295\":\"not-array-index\",\"a\":\"alpha\"},\"inputBlocks\":[{\"text\":\"run tests\",\"type\":\"text\"}],\"prompt\":\"run tests\"},\"v\":1}",
+      "contentDigest": "db9d78331eb115fde1fc92cdbdca2e6f3d5fe44e7aa76729a2cef16e3be789bd",
+      "ledgerPosition": 129,
+      "ledgerHead": "2929292929292929292929292929292929292929292929292929292929292929",
+      "signingBytesHex": "6c6f64792d653265652f657865637574696f6e2d696e74656e742f763200012121212121212121212121212121212121212121212121212121212121212121000a77735f30314a54455354000a6d616368696e652fc3a90007736573732d303100087475726e2d303031db9d78331eb115fde1fc92cdbdca2e6f3d5fe44e7aa76729a2cef16e3be789bd00000000000000812929292929292929292929292929292929292929292929292929292929292929",
+      "signature": "dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a1241",
+      "recordHex": "0201fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a1241",
+      "recordBase64url": "AgH9MTFydpa7FLDRhztJVvM9IK_cM1aSzGTh9mzfOOxdPwAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSnc9Y_41VVOMy48ajjwnnBPq-mROD7coBaiLRJfiBJieSbLoUVvHZu58y9XMlz1cCQyakh5mfWwhCRw7RnZz0fLvYd0X-QhJ_s8Bmzf29cpyQZpdzKtkGSJ-zlgIYsKEkE"
+    },
+    {
+      "name": "machine-input-kind-2",
+      "kind": 2,
+      "signerDeviceId": "b7cdb6a6c285ef064ef78530deeeafa29fd936c264fcd1ed3946c42a19dd9236",
+      "signerSigningPublicKey": "04d1d73bebbd0d76cb92fdc8c8f4f0a36966584eab7030a349409f2e577fb94cbc6bf13e5d307e48997c7209908c3ca97bc4530682bdcc7ddfb5b5323b685251fd33c7569f90488868633b1ce74c4b20fe28c833fef8dd2605835509b65dfdb178",
+      "workspaceId": "ws_01JTEST",
+      "targetMachineId": "machine/\u00e9",
+      "scope": "sess-01",
+      "messageId": "turn-002",
+      "normalizedContent": {
+        "v": 1,
+        "input": {
+          "prompt": "automated follow-up",
+          "cliType": "builtin",
+          "agentType": "claude",
+          "inputBlocks": [
+            {
+              "type": "text",
+              "text": "automated follow-up"
+            }
+          ]
+        },
+        "derivedFrom": {
+          "sessionId": "sess-01",
+          "messageId": "turn-001"
+        }
+      },
+      "canonicalJson": "{\"derivedFrom\":{\"messageId\":\"turn-001\",\"sessionId\":\"sess-01\"},\"input\":{\"agentType\":\"claude\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"automated follow-up\",\"type\":\"text\"}],\"prompt\":\"automated follow-up\"},\"v\":1}",
+      "contentDigest": "1efb45b1244ceae2b8b4b2b8313048227c8e2985a88bf62c2772cb5e0097ec5d",
+      "ledgerPosition": 129,
+      "ledgerHead": "2929292929292929292929292929292929292929292929292929292929292929",
+      "signingBytesHex": "6c6f64792d653265652f657865637574696f6e2d696e74656e742f763200022121212121212121212121212121212121212121212121212121212121212121000a77735f30314a54455354000a6d616368696e652fc3a90007736573732d303100087475726e2d3030321efb45b1244ceae2b8b4b2b8313048227c8e2985a88bf62c2772cb5e0097ec5d00000000000000812929292929292929292929292929292929292929292929292929292929292929",
+      "signature": "b3393d8d2888edfd242d07658e75429454ecf6741181517ffd2591dfb53383cdeff9305a7873722a82456cfb7dc23dbc06306b631b3defd792a2a18f822a9a3dabe596c715329c698349d26e0093001801e585f936f04705acb22f70f9484829",
+      "recordHex": "0202b7cdb6a6c285ef064ef78530deeeafa29fd936c264fcd1ed3946c42a19dd923600000000000000812929292929292929292929292929292929292929292929292929292929292929b3393d8d2888edfd242d07658e75429454ecf6741181517ffd2591dfb53383cdeff9305a7873722a82456cfb7dc23dbc06306b631b3defd792a2a18f822a9a3dabe596c715329c698349d26e0093001801e585f936f04705acb22f70f9484829",
+      "recordBase64url": "AgK3zbamwoXvBk73hTDe7q-in9k2wmT80e05RsQqGd2SNgAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSmzOT2NKIjt_SQtB2WOdUKUVOz2dBGBUX_9JZHftTODze_5MFp4c3IqgkVs-33CPbwGMGtjGz3v15KioY-CKpo9q-WWxxUynGmDSdJuAJMAGAHlhfk28EcFrLIvcPlISCk"
+    },
+    {
+      "name": "schedule-declaration-kind-3-definition",
+      "kind": 3,
+      "signerDeviceId": "fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f",
+      "signerSigningPublicKey": "045c1409c424d394be2e7696660bc00c92dcb24aebc103ef2382353412f95a579e761dad82362e6bec678fa93814eee6774146dbdaadb96d5e2739fc9bca621e94b5ac7c649f2f041ed337b30874b838a912f93fcbc1465b2800fa59c687a8d478",
+      "workspaceId": "ws_01JTEST",
+      "targetMachineId": "machine/\u00e9",
+      "scope": "sched_01",
+      "messageId": "definition",
+      "normalizedContent": {
+        "definition": {
+          "scheduleId": "sched_01",
+          "ownerId": "user_owner",
+          "machineId": "machine/\u00e9",
+          "enabled": true,
+          "activationId": "act_01",
+          "activeFrom": 1700000000000,
+          "trigger": {
+            "kind": "cron",
+            "expression": "0 3 * * *",
+            "timeZone": "UTC"
+          },
+          "misfirePolicy": {
+            "kind": "skip"
+          },
+          "overlapPolicy": "skip",
+          "agent": {
+            "agentConfigId": "agent_01",
+            "modelId": "default"
+          },
+          "destination": {
+            "kind": "new_session"
+          },
+          "retryPolicy": {
+            "dispatchMaxAttempts": 3,
+            "dispatchMaxAgeMs": 3600000
+          }
+        },
+        "prompt": "Run nightly health check"
+      },
+      "canonicalJson": "{\"definition\":{\"activationId\":\"act_01\",\"activeFrom\":1700000000000,\"agent\":{\"agentConfigId\":\"agent_01\",\"modelId\":\"default\"},\"destination\":{\"kind\":\"new_session\"},\"enabled\":true,\"machineId\":\"machine/\u00e9\",\"misfirePolicy\":{\"kind\":\"skip\"},\"overlapPolicy\":\"skip\",\"ownerId\":\"user_owner\",\"retryPolicy\":{\"dispatchMaxAgeMs\":3600000,\"dispatchMaxAttempts\":3},\"scheduleId\":\"sched_01\",\"trigger\":{\"expression\":\"0 3 * * *\",\"kind\":\"cron\",\"timeZone\":\"UTC\"}},\"prompt\":\"Run nightly health check\"}",
+      "contentDigest": "a56861f6674e11835bb92d8c036ed3581688fd0291ea404214bc39d089facb45",
+      "ledgerPosition": 0,
+      "ledgerHead": "2121212121212121212121212121212121212121212121212121212121212121",
+      "signingBytesHex": "6c6f64792d653265652f657865637574696f6e2d696e74656e742f763200032121212121212121212121212121212121212121212121212121212121212121000a77735f30314a54455354000a6d616368696e652fc3a9000873636865645f3031000a646566696e6974696f6ea56861f6674e11835bb92d8c036ed3581688fd0291ea404214bc39d089facb4500000000000000002121212121212121212121212121212121212121212121212121212121212121",
+      "signature": "c91998ef97b6c781db5c7ddaa29f0f8fd5384c3e9e4b4b2182364bad0810e28771e111f36908b6ce7553e211498d6784196d6c2cbee09b6be8fb8e172c4034779c04f77d4150ebab305575af55efd3e90936ed30a605c60ca70861cacf814c21",
+      "recordHex": "0203fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000002121212121212121212121212121212121212121212121212121212121212121c91998ef97b6c781db5c7ddaa29f0f8fd5384c3e9e4b4b2182364bad0810e28771e111f36908b6ce7553e211498d6784196d6c2cbee09b6be8fb8e172c4034779c04f77d4150ebab305575af55efd3e90936ed30a605c60ca70861cacf814c21",
+      "recordBase64url": "AgP9MTFydpa7FLDRhztJVvM9IK_cM1aSzGTh9mzfOOxdPwAAAAAAAAAAISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISHJGZjvl7bHgdtcfdqinw-P1ThMPp5LSyGCNkutCBDih3HhEfNpCLbOdVPiEUmNZ4QZbWwsvuCba-j7jhcsQDR3nAT3fUFQ66swVXWvVe_T6Qk27TCmBcYMpwhhys-BTCE"
+    },
+    {
+      "name": "schedule-declaration-kind-3-manual",
+      "kind": 3,
+      "signerDeviceId": "fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f",
+      "signerSigningPublicKey": "045c1409c424d394be2e7696660bc00c92dcb24aebc103ef2382353412f95a579e761dad82362e6bec678fa93814eee6774146dbdaadb96d5e2739fc9bca621e94b5ac7c649f2f041ed337b30874b838a912f93fcbc1465b2800fa59c687a8d478",
+      "workspaceId": "ws_01JTEST",
+      "targetMachineId": "machine/\u00e9",
+      "scope": "sched_01",
+      "messageId": "manual:run_01",
+      "normalizedContent": {
+        "definition": {
+          "scheduleId": "sched_01",
+          "ownerId": "user_owner",
+          "machineId": "machine/\u00e9",
+          "enabled": true,
+          "activationId": "act_01",
+          "activeFrom": 1700000000000,
+          "trigger": {
+            "kind": "cron",
+            "expression": "0 3 * * *",
+            "timeZone": "UTC"
+          },
+          "misfirePolicy": {
+            "kind": "skip"
+          },
+          "overlapPolicy": "skip",
+          "agent": {
+            "agentConfigId": "agent_01",
+            "modelId": "default"
+          },
+          "destination": {
+            "kind": "new_session"
+          },
+          "retryPolicy": {
+            "dispatchMaxAttempts": 3,
+            "dispatchMaxAgeMs": 3600000
+          }
+        },
+        "prompt": "Run nightly health check"
+      },
+      "canonicalJson": "{\"definition\":{\"activationId\":\"act_01\",\"activeFrom\":1700000000000,\"agent\":{\"agentConfigId\":\"agent_01\",\"modelId\":\"default\"},\"destination\":{\"kind\":\"new_session\"},\"enabled\":true,\"machineId\":\"machine/\u00e9\",\"misfirePolicy\":{\"kind\":\"skip\"},\"overlapPolicy\":\"skip\",\"ownerId\":\"user_owner\",\"retryPolicy\":{\"dispatchMaxAgeMs\":3600000,\"dispatchMaxAttempts\":3},\"scheduleId\":\"sched_01\",\"trigger\":{\"expression\":\"0 3 * * *\",\"kind\":\"cron\",\"timeZone\":\"UTC\"}},\"prompt\":\"Run nightly health check\"}",
+      "contentDigest": "a56861f6674e11835bb92d8c036ed3581688fd0291ea404214bc39d089facb45",
+      "ledgerPosition": 129,
+      "ledgerHead": "2929292929292929292929292929292929292929292929292929292929292929",
+      "signingBytesHex": "6c6f64792d653265652f657865637574696f6e2d696e74656e742f763200032121212121212121212121212121212121212121212121212121212121212121000a77735f30314a54455354000a6d616368696e652fc3a9000873636865645f3031000d6d616e75616c3a72756e5f3031a56861f6674e11835bb92d8c036ed3581688fd0291ea404214bc39d089facb4500000000000000812929292929292929292929292929292929292929292929292929292929292929",
+      "signature": "b6765d5204b0eef745b21257ec3abbd4493d20f34e140d8ff166c68a69d7fc079c8abf29b2c5effa5d4bb1365f762fbe7cb75faa9b24846d82b0e82bc8cbee1ec104c0332e6d3865926f292ea2092c58b2d9099f4bb08a25059f6d92503d2d7b",
+      "recordHex": "0203fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929b6765d5204b0eef745b21257ec3abbd4493d20f34e140d8ff166c68a69d7fc079c8abf29b2c5effa5d4bb1365f762fbe7cb75faa9b24846d82b0e82bc8cbee1ec104c0332e6d3865926f292ea2092c58b2d9099f4bb08a25059f6d92503d2d7b",
+      "recordBase64url": "AgP9MTFydpa7FLDRhztJVvM9IK_cM1aSzGTh9mzfOOxdPwAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSm2dl1SBLDu90WyElfsOrvUST0g804UDY_xZsaKadf8B5yKvymyxe_6XUuxNl92L758t1-qmySEbYKw6CvIy-4ewQTAMy5tOGWSbykuogksWLLZCZ9LsIolBZ9tklA9LXs"
+    }
+  ],
+  "invalidCases": [
+    {
+      "name": "kind-1-tampered-ledger-position",
+      "reason": "Modifying ledgerPosition from 129 to 130 invalidates kind 1 signature",
+      "kind": 1,
+      "recordHex": "0201fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000822929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a1241"
+    },
+    {
+      "name": "kind-2-tampered-ledger-head",
+      "reason": "1-bit flip in ledgerHead invalidates kind 2 signature",
+      "kind": 2,
+      "recordHex": "0202b7cdb6a6c285ef064ef78530deeeafa29fd936c264fcd1ed3946c42a19dd923600000000000000812829292929292929292929292929292929292929292929292929292929292929b3393d8d2888edfd242d07658e75429454ecf6741181517ffd2591dfb53383cdeff9305a7873722a82456cfb7dc23dbc06306b631b3defd792a2a18f822a9a3dabe596c715329c698349d26e0093001801e585f936f04705acb22f70f9484829"
+    },
+    {
+      "name": "kind-3-mismatched-message-id",
+      "reason": "Kind 3 record signed for messageId='definition' fails verification under messageId='manual:run_01'",
+      "kind": 3,
+      "scope": "sched_01",
+      "expectedMessageId": "manual:run_01",
+      "recordHex": "0203fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000002121212121212121212121212121212121212121212121212121212121212121c91998ef97b6c781db5c7ddaa29f0f8fd5384c3e9e4b4b2182364bad0810e28771e111f36908b6ce7553e211498d6784196d6c2cbee09b6be8fb8e172c4034779c04f77d4150ebab305575af55efd3e90936ed30a605c60ca70861cacf814c21"
+    },
+    {
+      "name": "wrong-domain-v1",
+      "reason": "Signed under retired lody-e2ee/execution-intent/v1\\0 instead of /v2\\0",
+      "kind": 1,
+      "recordHex": "0201fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f000000000000008129292929292929292929292929292929292929292929292929292929292929298bca8b4bd6376db25eb504d5e301f6d92c99acc9b64d03f67a9c6dbee29ae751daf44ec0eda93fe3c92722de9c8c59b044de8021cd55288fb16c8316c0cf62972c94717f51a6d93ed775e4a2196f8709d233fc7f53971b0861dd4fb92b34b291"
+    },
+    {
+      "name": "wrong-record-version-1",
+      "reason": "Stored record version must be 2, not retired 1 (\u00a714.2)",
+      "kind": 1,
+      "recordHex": "0101fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a1241"
+    },
+    {
+      "name": "out-of-bounds-kind-0",
+      "reason": "Intent kind must be 1, 2, or 3; kind 0 is invalid (\u00a714.2)",
+      "recordHex": "0200fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a1241"
+    },
+    {
+      "name": "out-of-bounds-kind-4",
+      "reason": "Intent kind must be 1, 2, or 3; kind 4 is invalid (\u00a714.2)",
+      "recordHex": "0204fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a1241"
+    },
+    {
+      "name": "out-of-bounds-ledger-position-2-pow-53",
+      "reason": "ledgerPosition 2^53 exceeds JS safe-integer limit 2^53 - 1 (\u00a714.1)",
+      "recordHex": "0201fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00200000000000002929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a1241"
+    },
+    {
+      "name": "high-s-signature",
+      "reason": "Mathematically valid ECDSA (r, n - s) must be rejected by low-S rule",
+      "kind": 1,
+      "recordHex": "0201fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024cd95b786660a4f7bdb8f12e62630b83442788ba01bded8048b5ce0a21860041651b0967f9b2042f0f1b2b94941bb1732"
+    },
+    {
+      "name": "non-canonical-base64url-trailing-bits",
+      "reason": "227-char base64url with non-zero trailing bits fails decode/re-encode equality (\u00a714.2)",
+      "recordBase64url": "AgH9MTFydpa7FLDRhztJVvM9IK_cM1aSzGTh9mzfOOxdPwAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSnc9Y_41VVOMy48ajjwnnBPq-mROD7coBaiLRJfiBJieSbLoUVvHZu58y9XMlz1cCQyakh5mfWwhCRw7RnZz0fLvYd0X-QhJ_s8Bmzf29cpyQZpdzKtkGSJ-zlgIYsKEkF"
+    },
+    {
+      "name": "padded-base64url-228-chars",
+      "reason": "Padded base64url (228 chars) must be rejected; exact 227 unpadded chars required (\u00a714.2)",
+      "recordBase64url": "AgH9MTFydpa7FLDRhztJVvM9IK_cM1aSzGTh9mzfOOxdPwAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSnc9Y_41VVOMy48ajjwnnBPq-mROD7coBaiLRJfiBJieSbLoUVvHZu58y9XMlz1cCQyakh5mfWwhCRw7RnZz0fLvYd0X-QhJ_s8Bmzf29cpyQZpdzKtkGSJ-zlgIYsKEkE="
+    },
+    {
+      "name": "truncated-record-169b",
+      "reason": "Stored record must be exact 170 bytes",
+      "recordHex": "0201fd3131727696bb14b0d1873b4956f33d20afdc335692cc64e1f66cdf38ec5d3f00000000000000812929292929292929292929292929292929292929292929292929292929292929dcf58ff8d5554e332e3c6a38f09e704fabe991383edca016a22d125f8812627926cba1456f1d9bb9f32f57325cf57024326a487999f5b0842470ed19d9cf47cbbd87745fe42127fb3c066cdfdbd729c906697732ad906489fb3960218b0a12"
+    }
+  ]
+}
