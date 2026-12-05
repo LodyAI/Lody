@@ -4558,14 +4558,19 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     }
   }
 
-  async clearAcpRuntimeConfig(preserveAcpSessionId?: ACPSessionId): Promise<void> {
+  async clearAcpRuntimeConfig(
+    preserveAcpSessionId?: ACPSessionId,
+    shouldWrite?: () => boolean
+  ): Promise<void> {
     const next = this.acpRuntimeConfigPatchSerial.then(async () => {
+      if (shouldWrite?.() === false) return;
       if (!this.mirror) return;
       const state = this.mirror.getState();
       if (!state || state.acpRuntimeConfig === undefined) return;
       if (preserveAcpSessionId && state.acpRuntimeConfig.acpSessionId === preserveAcpSessionId) {
         return;
       }
+      if (shouldWrite?.() === false) return;
       this.mirror.setState((prev) => {
         prev.acpRuntimeConfig = undefined;
         return prev;
@@ -4585,6 +4590,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     acpSessionId: ACPSessionId;
     pendingAgentSwitchHandover?: SessionMeta['pendingAgentSwitchHandover'];
     shouldWrite?: () => boolean;
+    onCommitted?: () => void;
   }): Promise<void> {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
@@ -4618,16 +4624,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       'repo.upsertDocMeta(commitAgentSwitch)',
       this.sessionId
     );
-    if (args.shouldWrite?.() === false) {
-      return;
-    }
-    try {
-      await this.clearAcpRuntimeConfig(args.acpSessionId);
-    } catch (error) {
-      this.logger.warn(
-        `[${this.sessionId}] commitAgentSwitch: failed to clear runtime config: ${formatErrorMessage(error)}`
-      );
-    }
+    args.onCommitted?.();
   }
 
   async setACPSessionId(acpSessionId: ACPSessionId) {

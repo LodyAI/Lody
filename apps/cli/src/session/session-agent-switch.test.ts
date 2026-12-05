@@ -25,8 +25,10 @@ import {
   AgentSwitchHistorySyncError,
   AgentSwitchValidationError,
   CONTEXT_FREE_RESTORE_MESSAGE,
+  appendNotSubmittedAcpSessionIdToNoticeTurn,
   applySwitchLaunchOverlay,
   buildAgentSwitchedHistoryEntry,
+  classifyPendingHandoverRecovery,
   commitTurnHandover,
   completeTurnHandover,
   prepareTurnHandover,
@@ -310,6 +312,7 @@ describe('session-agent-switch', () => {
         });
         const writePhaseEvents: string[] = [];
         const noticeWarnings: string[] = [];
+        let noticeSignalAborted = false;
         const interruptNoticeFiber = yield* Effect.forkChild(
           commitTurnHandover({
             plan: switchPlan,
@@ -317,8 +320,11 @@ describe('session-agent-switch', () => {
             ports: {
               sessionId,
               now: () => 500,
-              async writeNotice() {
+              async writeNotice(_entry, _beforeTurnId, signal) {
                 writePhaseEvents.push('writeNotice:start');
+                signal?.addEventListener('abort', () => {
+                  noticeSignalAborted = true;
+                });
                 notifyNoticeStarted();
                 await noticeWriteDeferred;
                 writePhaseEvents.push('writeNotice:resolved');
@@ -335,22 +341,15 @@ describe('session-agent-switch', () => {
           })
         );
         yield* Effect.promise(() => noticeStarted);
-        const noticeInterruptWaiter = yield* Effect.forkChild(
-          Fiber.interrupt(interruptNoticeFiber)
-        );
-        yield* Effect.yieldNow;
-        resolveNoticeWrite();
-        yield* Fiber.await(noticeInterruptWaiter);
+        yield* Fiber.interrupt(interruptNoticeFiber);
         const interruptedNoticeExit = yield* Fiber.await(interruptNoticeFiber);
+        resolveNoticeWrite();
         expect(Exit.isFailure(interruptedNoticeExit)).toBe(true);
         if (Exit.isFailure(interruptedNoticeExit)) {
           expect(Cause.hasInterruptsOnly(interruptedNoticeExit.cause)).toBe(true);
         }
-        expect(writePhaseEvents).toEqual([
-          'writeNotice:start',
-          'writeNotice:resolved',
-          'removeNotice:agent-switched:u-2',
-        ]);
+        expect(noticeSignalAborted).toBe(true);
+        expect(writePhaseEvents).toEqual(['writeNotice:start', 'removeNotice:agent-switched:u-2']);
         expect(noticeWarnings).toEqual([]);
 
         let notifyEnteredMeta!: () => void;
@@ -363,6 +362,7 @@ describe('session-agent-switch', () => {
         });
         const metaPhaseEvents: string[] = [];
         const warnings: string[] = [];
+        let metaSignalAborted = false;
         const interruptMetaPorts: TurnHandoverCommitPorts = {
           sessionId,
           now: () => 1_000,
@@ -372,8 +372,11 @@ describe('session-agent-switch', () => {
           async removeNotice(turnId) {
             metaPhaseEvents.push(`removeNotice:${turnId}`);
           },
-          async commitSwitchedAgentMeta() {
+          async commitSwitchedAgentMeta(_metaArgs, signal) {
             metaPhaseEvents.push('commitMeta:start');
+            signal?.addEventListener('abort', () => {
+              metaSignalAborted = true;
+            });
             notifyEnteredMeta();
             await metaCommitDeferred;
             metaPhaseEvents.push('commitMeta:resolved');
@@ -392,17 +395,67 @@ describe('session-agent-switch', () => {
           })
         );
         yield* Effect.promise(() => enteredMeta);
-        const metaInterruptWaiter = yield* Effect.forkChild(Fiber.interrupt(interruptedFiber));
-        yield* Effect.yieldNow;
-        resolveMetaCommit();
-        yield* Fiber.await(metaInterruptWaiter);
+        yield* Fiber.interrupt(interruptedFiber);
         const interruptedExit = yield* Fiber.await(interruptedFiber);
+        resolveMetaCommit();
         expect(Exit.isFailure(interruptedExit)).toBe(true);
         if (Exit.isFailure(interruptedExit)) {
           expect(Cause.hasInterruptsOnly(interruptedExit.cause)).toBe(true);
         }
-        expect(metaPhaseEvents).toEqual(['writeNotice', 'commitMeta:start', 'commitMeta:resolved']);
+        expect(metaSignalAborted).toBe(true);
+        expect(metaPhaseEvents).toEqual([
+          'writeNotice',
+          'commitMeta:start',
+          'removeNotice:agent-switched:u-2',
+        ]);
         expect(warnings).toEqual([]);
+
+        let notifyEnteredClear!: () => void;
+        const enteredClear = new Promise<void>((resolve) => {
+          notifyEnteredClear = resolve;
+        });
+        const postOnCommittedEvents: string[] = [];
+        const interruptedClearFiber = yield* Effect.forkChild(
+          commitTurnHandover({
+            plan: switchPlan,
+            acpSessionId: 'acp-claude-1b' as ACPSessionId,
+            ports: {
+              sessionId,
+              now: () => 1_500,
+              async writeNotice() {
+                postOnCommittedEvents.push('writeNotice');
+              },
+              async removeNotice(turnId) {
+                postOnCommittedEvents.push(`removeNotice:${turnId}`);
+              },
+              async commitSwitchedAgentMeta(metaArgs) {
+                postOnCommittedEvents.push('commitMeta');
+                metaArgs.onCommitted?.();
+              },
+              async clearRuntimeConfig() {
+                postOnCommittedEvents.push('clearRuntimeConfig:start');
+                notifyEnteredClear();
+                return await new Promise<void>(() => {});
+              },
+              async persistPendingChanges() {
+                postOnCommittedEvents.push('persistPendingChanges');
+              },
+              logWarn: (msg) => warnings.push(msg),
+            },
+          })
+        );
+        yield* Effect.promise(() => enteredClear);
+        yield* Fiber.interrupt(interruptedClearFiber);
+        const interruptedClearExit = yield* Fiber.await(interruptedClearFiber);
+        expect(Exit.isFailure(interruptedClearExit)).toBe(true);
+        if (Exit.isFailure(interruptedClearExit)) {
+          expect(Cause.hasInterruptsOnly(interruptedClearExit.cause)).toBe(true);
+        }
+        expect(postOnCommittedEvents).toEqual([
+          'writeNotice',
+          'commitMeta',
+          'clearRuntimeConfig:start',
+        ]);
 
         let committedPayload:
           | Parameters<TurnHandoverCommitPorts['commitSwitchedAgentMeta']>[0]
@@ -1368,6 +1421,193 @@ describe('session-agent-switch', () => {
           );
         }
         expect(removedNotices).toEqual([]);
+
+        const clearWarnings: string[] = [];
+        const clearTimeoutFiber = yield* Effect.forkChild(
+          Effect.exit(
+            commitTurnHandover({
+              plan: {
+                kind: 'switch',
+                triggerUserTurnId: 'u-2',
+                targetAgentConfigId: claudeConfigId,
+                cliType: 'builtin',
+                agentType: 'claude',
+                fromMeta: baseMeta,
+                fromAgentName: 'Codex',
+                toAgentName: 'Claude Code',
+                launchOverlay: { agentConfigId: claudeConfigId },
+                replay: sampleReplay,
+                expectedPriorHistory: true,
+              },
+              acpSessionId: 'acp-claude-clear-timeout' as ACPSessionId,
+              ports: {
+                sessionId,
+                now: () => 5_000,
+                async writeNotice() {},
+                async removeNotice(turnId) {
+                  removedNotices.push(turnId);
+                },
+                async commitSwitchedAgentMeta(metaArgs) {
+                  metaArgs.onCommitted?.();
+                },
+                clearRuntimeConfig: () => new Promise<void>(() => {}),
+                async persistPendingChanges() {},
+                logWarn: (msg) => clearWarnings.push(msg),
+              },
+            })
+          )
+        );
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust('5 seconds');
+        const clearTimeoutExit = yield* Fiber.join(clearTimeoutFiber);
+        expect(Exit.isSuccess(clearTimeoutExit)).toBe(true);
+        expect(clearWarnings).toHaveLength(1);
+        expect(clearWarnings[0]).toContain('Timed out clearing runtime config');
+      })
+  );
+
+  it.effect(
+    'recovers across crash with stale prompt_submitted meta when notice holds notSubmittedAcpSessionIds proof and still guards newer ACP ids and delivered turns',
+    () =>
+      Effect.gen(function* () {
+        const initialNotice = buildAgentSwitchedHistoryEntry(
+          {
+            fromAgentConfigId: codexConfigId,
+            fromCliType: 'builtin',
+            fromAgentType: 'codex',
+            toAgentConfigId: claudeConfigId,
+            toCliType: 'builtin',
+            toAgentType: 'claude',
+            messagesIncluded: 2,
+          },
+          1_000,
+          'u-2'
+        );
+        let noticeTurn: SessionHistoryInput = initialNotice;
+        const committedHandover = {
+          triggerUserTurnId: 'u-2',
+          acpSessionId: 'acp-claude-1' as ACPSessionId,
+          expectedPriorHistory: true,
+          stage: 'committed' as const,
+        };
+        let persistCalls = 0;
+        const fenceTimeoutFiber = yield* Effect.forkChild(
+          Effect.exit(
+            withPromptSubmittedHandoverFence({
+              sessionId,
+              handover: committedHandover,
+              hasPromptStarted: () => false,
+              updatePendingHandover: async () => {},
+              recordNotSubmittedProof: async (reverted) => {
+                const updated = appendNotSubmittedAcpSessionIdToNoticeTurn(
+                  noticeTurn,
+                  reverted.acpSessionId
+                );
+                if (updated) noticeTurn = updated;
+              },
+              persistPendingChanges: async () => {
+                persistCalls += 1;
+                if (persistCalls === 1) {
+                  return await new Promise<void>(() => {});
+                }
+              },
+              logWarn: () => {},
+              runPrompt: Effect.void,
+            })
+          )
+        );
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust('10 seconds');
+        const fenceTimeoutExit = yield* Fiber.join(fenceTimeoutFiber);
+        expect(Exit.isFailure(fenceTimeoutExit)).toBe(true);
+
+        const crashRecoveryPlan = yield* prepareTurnHandover({
+          meta: {
+            ...baseMeta,
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+            acpSessionId: 'acp-claude-1' as ACPSessionId,
+            pendingAgentSwitchHandover: {
+              triggerUserTurnId: 'u-2',
+              acpSessionId: 'acp-claude-1' as ACPSessionId,
+              expectedPriorHistory: true,
+              stage: 'prompt_submitted',
+            },
+          },
+          acpSessionConfig: {
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+          },
+          executionUserTurnId: 'u-3',
+          ports: makePreparePorts({
+            history: [
+              { id: 'u-1', role: 'user', status: 'handled', items: [] },
+              {
+                id: 'agent-switched:u-2',
+                role: 'system',
+                items: (noticeTurn.items ?? []) as Record<string, unknown>[],
+              },
+              { id: 'u-2', role: 'user', status: 'failed', items: [] },
+              { id: 'assistant:u-2', role: 'assistant', finished: true, items: [] },
+            ],
+            preBoundaryHistory: [{ id: 'u-1', role: 'user', items: [] }],
+          }),
+        });
+        expect(crashRecoveryPlan).toMatchObject({
+          kind: 'recover',
+          triggerUserTurnId: 'u-2',
+          targetAgentConfigId: claudeConfigId,
+          expectedPriorHistory: true,
+          replay: sampleReplay,
+        });
+
+        expect(
+          classifyPendingHandoverRecovery({
+            pendingHandover: {
+              triggerUserTurnId: 'u-2',
+              acpSessionId: 'acp-claude-2' as ACPSessionId,
+              expectedPriorHistory: true,
+              stage: 'prompt_submitted',
+            },
+            history: [
+              { id: 'u-1', role: 'user', status: 'handled', items: [] },
+              {
+                id: 'agent-switched:u-2',
+                role: 'system',
+                items: (noticeTurn.items ?? []) as Record<string, unknown>[],
+              },
+              { id: 'u-2', role: 'user', status: 'failed', items: [] },
+            ],
+          })
+        ).toEqual({ status: 'consumed_or_unknown' });
+
+        expect(
+          classifyPendingHandoverRecovery({
+            pendingHandover: {
+              triggerUserTurnId: 'u-2',
+              acpSessionId: 'acp-claude-1' as ACPSessionId,
+              expectedPriorHistory: true,
+              stage: 'prompt_submitted',
+            },
+            history: [
+              { id: 'u-1', role: 'user', status: 'handled', items: [] },
+              {
+                id: 'agent-switched:u-2',
+                role: 'system',
+                items: (noticeTurn.items ?? []) as Record<string, unknown>[],
+              },
+              { id: 'u-2', role: 'user', status: 'handled', items: [] },
+              {
+                id: 'assistant:u-2',
+                role: 'assistant',
+                finished: true,
+                items: [{ type: 'text' }],
+              },
+            ],
+          })
+        ).toEqual({ status: 'consumed_or_unknown' });
       })
   );
 });

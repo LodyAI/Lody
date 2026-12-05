@@ -1511,6 +1511,8 @@ export type AgentSwitchedMeta = {
   readonly truncated?: boolean;
   readonly messagesIncluded?: number;
   readonly messagesOmitted?: number;
+  /** Target ACP session ids whose initial switched prompt failed before insertion. */
+  readonly notSubmittedAcpSessionIds?: string[];
 };
 
 /**

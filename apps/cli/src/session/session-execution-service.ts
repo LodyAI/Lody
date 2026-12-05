@@ -119,6 +119,7 @@ import {
   type ChatFailedReason,
   type CustomAcpLaunchSpec,
   decideAcpCapabilityRefreshCache,
+  formatAgentSwitchedTurnId,
   getManagedBuiltinRuntimeByAgentType,
   getManagedBuiltinRuntimeByRuntimeName,
   getServerNow,
@@ -219,6 +220,7 @@ import {
   AgentSwitchCommitError,
   AgentSwitchHistorySyncError,
   AgentSwitchValidationError,
+  appendNotSubmittedAcpSessionIdToNoticeTurn,
   applySwitchLaunchOverlay,
   commitTurnHandover,
   completeTurnHandover,
@@ -3467,6 +3469,14 @@ export class SessionExecutionService {
               ...metaArgs,
               shouldWrite: () => isCurrentWrite(signal),
             }),
+          clearRuntimeConfig: async (signal) => {
+            if (!isCurrentWrite(signal)) return;
+            if (typeof args.sessionDoc.clearAcpRuntimeConfig === 'function') {
+              await args.sessionDoc.clearAcpRuntimeConfig(args.acpSessionId, () =>
+                isCurrentWrite(signal)
+              );
+            }
+          },
           persistPendingChanges: async () => {
             await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
           },
@@ -3480,6 +3490,7 @@ export class SessionExecutionService {
 
   private executeHandoverFencedPrompt<E, R>(args: {
     sessionId: SessionId;
+    sessionDoc: SessionDocument;
     handover: SessionPendingAgentSwitchHandover | null;
     hasPromptStarted: () => boolean;
     getSubmissionOutcome?: () => SubmissionOutcome | undefined;
@@ -3501,6 +3512,20 @@ export class SessionExecutionService {
           await this.upsertSessionMeta(args.sessionId, {
             pendingAgentSwitchHandover: nextHandover,
           });
+        },
+        recordNotSubmittedProof: async (revertedHandover, signal) => {
+          if (!isCurrentWrite(signal)) return;
+          const backend = await this.getSessionBackend(args.sessionDoc, args.sessionId);
+          if (!isCurrentWrite(signal)) return;
+          const noticeTurnId = formatAgentSwitchedTurnId(revertedHandover.triggerUserTurnId);
+          const read = await backend.readTurn(noticeTurnId);
+          if (!isCurrentWrite(signal) || read.state !== 'ready') return;
+          const updated = appendNotSubmittedAcpSessionIdToNoticeTurn(
+            read.turn as SessionHistoryInput,
+            revertedHandover.acpSessionId
+          );
+          if (!updated || !isCurrentWrite(signal)) return;
+          await backend.applyHistoryAction({ kind: 'upsert-turn', turn: updated });
         },
         persistPendingChanges: async () => {
           await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
@@ -3586,6 +3611,7 @@ export class SessionExecutionService {
       acpSessionId: ACPSessionId;
       pendingAgentSwitchHandover?: SessionPendingAgentSwitchHandover;
       shouldWrite?: () => boolean;
+      onCommitted?: () => void;
     }
   ): Promise<void> {
     if (args.shouldWrite?.() === false) {
@@ -3606,12 +3632,7 @@ export class SessionExecutionService {
       pendingAcpFork: undefined,
       pendingAgentSwitchHandover: args.pendingAgentSwitchHandover,
     });
-    if (args.shouldWrite?.() === false) {
-      return;
-    }
-    if (typeof sessionDoc.clearAcpRuntimeConfig === 'function') {
-      await sessionDoc.clearAcpRuntimeConfig(args.acpSessionId);
-    }
+    args.onCommitted?.();
   }
 
   private async evictForTurnStart(sessionId: SessionId): Promise<MemoryPressureEvictionResult> {
@@ -7754,6 +7775,7 @@ export class SessionExecutionService {
     let replayPromptResult: ReplayPromptResult | null = null;
     let usedHistoryReplay = false;
     let handoverPlan: TurnHandoverPlan = { kind: 'none' };
+    let precomputedHandoverPlan: TurnHandoverPlan | null = null;
     let pendingHandoverCommitPlan: TurnHandoverPlan | null = null;
     let committedHandoverRecord: SessionPendingAgentSwitchHandover | null = null;
     const self = this;
@@ -7818,15 +7840,18 @@ export class SessionExecutionService {
         return yield* Effect.fail(new Error('AUTOMATION_NATIVE_SESSION_CHANGED'));
       }
 
-      const nextHandoverPlan = yield* self.prepareSessionTurnHandover({
-        sessionId,
-        sessionDoc,
-        meta: meta ?? undefined,
-        acpSessionConfig,
-        executionUserTurnId,
-        messageUserTurnId: message.userTurnId,
-        failureUserTurnId: executionUserTurnId,
-      });
+      const nextHandoverPlan =
+        precomputedHandoverPlan ??
+        (yield* self.prepareSessionTurnHandover({
+          sessionId,
+          sessionDoc,
+          meta: meta ?? undefined,
+          acpSessionConfig,
+          executionUserTurnId,
+          messageUserTurnId: message.userTurnId,
+          failureUserTurnId: executionUserTurnId,
+        }));
+      precomputedHandoverPlan = null;
       handoverPlan = nextHandoverPlan;
 
       let agentConfigEnv: Record<string, string> | undefined;
@@ -8534,6 +8559,7 @@ export class SessionExecutionService {
         ownerChanged || committedHandoverRecord !== null || handoverPlan.kind !== 'none';
       yield* self.executeHandoverFencedPrompt({
         sessionId,
+        sessionDoc,
         handover: committedHandoverRecord,
         hasPromptStarted: () => runtime.promptStarted === true,
         getSubmissionOutcome: () => runtime.submissionOutcome,
@@ -8753,6 +8779,23 @@ export class SessionExecutionService {
                   self.hasMcpConfigurationChanged(mounted, acpSessionConfig, userId)
                 ));
               if (!reconfigure) return false;
+              if (metaIdentityMismatch) {
+                if (
+                  requiredNativeSessionId &&
+                  isTurnSwitchingSessionAgent(currentMeta, acpSessionConfig)
+                ) {
+                  return yield* Effect.fail(new Error('AUTOMATION_NATIVE_SESSION_CHANGED'));
+                }
+                precomputedHandoverPlan = yield* self.prepareSessionTurnHandover({
+                  sessionId,
+                  sessionDoc,
+                  meta: currentMeta ?? undefined,
+                  acpSessionConfig,
+                  executionUserTurnId,
+                  messageUserTurnId: message.userTurnId,
+                  failureUserTurnId: executionUserTurnId,
+                });
+              }
               yield* ctx.abortIfCancelled();
               yield* self.tryPromise(() =>
                 self.deps.sessionManager.retireSessionForReconfiguration(mounted)
@@ -9476,6 +9519,7 @@ export class SessionExecutionService {
 
           yield* self.executeHandoverFencedPrompt({
             sessionId,
+            sessionDoc,
             handover: committedStartHandoverRecord,
             hasPromptStarted: () => runtime.promptStarted === true,
             getSubmissionOutcome: () => runtime.submissionOutcome,

@@ -4160,6 +4160,7 @@ export const AgentSwitchedMetaSchema = z.object({
   truncated: z.boolean().optional(),
   messagesIncluded: z.number().int().nonnegative().optional(),
   messagesOmitted: z.number().int().nonnegative().optional(),
+  notSubmittedAcpSessionIds: z.array(SharedTrimmedNonEmptyStringSchema).max(32).optional(),
 });
 
 export const SystemNoticeSchema = z.discriminatedUnion('name', [

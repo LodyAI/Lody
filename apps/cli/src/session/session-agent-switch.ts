@@ -140,9 +140,11 @@ export type TurnHandoverCommitPorts = {
       agentType: AgentType;
       acpSessionId: ACPSessionId;
       pendingAgentSwitchHandover: SessionPendingAgentSwitchHandover;
+      onCommitted?: () => void;
     },
     signal?: AbortSignal
   ) => Promise<void>;
+  readonly clearRuntimeConfig?: (signal?: AbortSignal) => Promise<void>;
   readonly persistPendingChanges: (signal?: AbortSignal) => Promise<void>;
   readonly logWarn: (message: string) => void;
 };
@@ -334,10 +336,21 @@ export function classifyPendingHandoverRecovery(args: {
       readonly needsNotice: boolean;
       readonly expectedPriorHistory: boolean;
     } {
-  if (args.pendingHandover.stage === 'prompt_submitted') {
+  const handoverTurnId = args.pendingHandover.triggerUserTurnId;
+  const noticeTurnId = formatAgentSwitchedTurnId(handoverTurnId);
+  const noticeRow = args.history.find((entry) => entry.id === noticeTurnId);
+  const fullNoticeMeta =
+    args.fullNoticeTurn?.state === 'ready'
+      ? findAgentSwitchedNoticeMeta(args.fullNoticeTurn.turn)
+      : noticeRow
+        ? findAgentSwitchedNoticeMeta(noticeRow)
+        : undefined;
+  const provablyNotSubmitted =
+    Array.isArray(fullNoticeMeta?.notSubmittedAcpSessionIds) &&
+    fullNoticeMeta.notSubmittedAcpSessionIds.includes(args.pendingHandover.acpSessionId);
+  if (args.pendingHandover.stage === 'prompt_submitted' && !provablyNotSubmitted) {
     return { status: 'consumed_or_unknown' };
   }
-  const handoverTurnId = args.pendingHandover.triggerUserTurnId;
   const userRow = args.history.find(
     (entry) => entry.id === handoverTurnId && entry.role === 'user'
   );
@@ -349,21 +362,13 @@ export function classifyPendingHandoverRecovery(args: {
     userRow?.status === 'handled' ||
     (assistantRow?.items.length ?? 0) > 0;
   const consumedOrUnknown =
-    args.pendingHandover.stage === 'committed'
+    args.pendingHandover.stage === 'committed' || provablyNotSubmitted
       ? positiveDeliveryEvidence
       : positiveDeliveryEvidence || assistantRow?.finished === true;
   if (consumedOrUnknown) {
     return { status: 'consumed_or_unknown' };
   }
 
-  const noticeTurnId = formatAgentSwitchedTurnId(handoverTurnId);
-  const noticeRow = args.history.find((entry) => entry.id === noticeTurnId);
-  const fullNoticeMeta =
-    args.fullNoticeTurn?.state === 'ready'
-      ? findAgentSwitchedNoticeMeta(args.fullNoticeTurn.turn)
-      : noticeRow
-        ? findAgentSwitchedNoticeMeta(noticeRow)
-        : undefined;
   const expectedPriorHistory =
     args.pendingHandover.expectedPriorHistory === true ||
     (fullNoticeMeta?.messagesIncluded ?? 0) > 0;
@@ -422,6 +427,48 @@ export function buildAgentSwitchedHistoryEntry(
       },
     ],
   };
+}
+
+/**
+ * Record an `acpSessionId` in `agent_switched.meta.notSubmittedAcpSessionIds` so
+ * restart recovery retains durable proof even if `pendingAgentSwitchHandover`
+ * on session metadata kept `stage: 'prompt_submitted'` across a crash.
+ */
+export function appendNotSubmittedAcpSessionIdToNoticeTurn(
+  turn: SessionHistoryInput,
+  acpSessionId: ACPSessionId
+): SessionHistoryInput | null {
+  if (turn.role !== 'system' || !Array.isArray(turn.items)) return null;
+  let updated = false;
+  const items = turn.items.map((item) => {
+    if (
+      updated ||
+      !item ||
+      typeof item !== 'object' ||
+      item.type !== 'system_notice' ||
+      item.name !== 'agent_switched' ||
+      !item.meta ||
+      typeof item.meta !== 'object'
+    ) {
+      return item;
+    }
+    const meta = item.meta as AgentSwitchedMeta;
+    const existing = Array.isArray(meta.notSubmittedAcpSessionIds)
+      ? meta.notSubmittedAcpSessionIds
+      : [];
+    const nextIds = existing.includes(acpSessionId)
+      ? existing
+      : [...existing, acpSessionId].slice(-32);
+    updated = true;
+    return {
+      ...item,
+      meta: {
+        ...meta,
+        notSubmittedAcpSessionIds: nextIds,
+      },
+    };
+  });
+  return updated ? { ...turn, items } : null;
 }
 
 /**
@@ -641,41 +688,92 @@ export const commitTurnHandover = (args: {
           plan.triggerUserTurnId
         );
         noticeWriteStarted = true;
-        yield* Effect.tryPromise({
-          try: (signal) => ports.writeNotice(entry, plan.triggerUserTurnId, signal),
-          catch: (cause) =>
+        const wroteNotice = yield* restore(
+          Effect.tryPromise({
+            try: (signal) => ports.writeNotice(entry, plan.triggerUserTurnId, signal),
+            catch: (cause) =>
+              new AgentSwitchCommitError({
+                sessionId: ports.sessionId,
+                message: `Failed to write agent-switched notice: ${formatErrorMessage(cause)}`,
+                cause,
+              }),
+          }).pipe(Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT))
+        );
+        if (Option.isNone(wroteNotice)) {
+          return yield* Effect.fail(
             new AgentSwitchCommitError({
               sessionId: ports.sessionId,
-              message: `Failed to write agent-switched notice: ${formatErrorMessage(cause)}`,
-              cause,
-            }),
-        });
+              message: 'Timed out writing agent-switched notice',
+            })
+          );
+        }
       }
 
       yield* restore(Effect.void);
 
-      yield* Effect.tryPromise({
-        try: (signal) =>
-          ports.commitSwitchedAgentMeta(
-            {
-              ...(plan.targetAgentConfigId !== undefined
-                ? { agentConfigId: plan.targetAgentConfigId }
-                : {}),
-              cliType: plan.cliType,
-              agentType: plan.agentType,
-              acpSessionId,
-              pendingAgentSwitchHandover: committedHandover,
-            },
-            signal
-          ),
-        catch: (cause) =>
+      const committedMeta = yield* restore(
+        Effect.tryPromise({
+          try: (signal) =>
+            ports.commitSwitchedAgentMeta(
+              {
+                ...(plan.targetAgentConfigId !== undefined
+                  ? { agentConfigId: plan.targetAgentConfigId }
+                  : {}),
+                cliType: plan.cliType,
+                agentType: plan.agentType,
+                acpSessionId,
+                pendingAgentSwitchHandover: committedHandover,
+                onCommitted: () => {
+                  metaCommitted = true;
+                },
+              },
+              signal
+            ),
+          catch: (cause) =>
+            new AgentSwitchCommitError({
+              sessionId: ports.sessionId,
+              message: `Failed to commit switched agent metadata: ${formatErrorMessage(cause)}`,
+              cause,
+            }),
+        }).pipe(Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT))
+      );
+      if (Option.isNone(committedMeta)) {
+        return yield* Effect.fail(
           new AgentSwitchCommitError({
             sessionId: ports.sessionId,
-            message: `Failed to commit switched agent metadata: ${formatErrorMessage(cause)}`,
-            cause,
-          }),
-      });
+            message: 'Timed out committing switched agent metadata',
+          })
+        );
+      }
       metaCommitted = true;
+
+      if (ports.clearRuntimeConfig) {
+        const clearRuntimeConfig = ports.clearRuntimeConfig;
+        yield* restore(
+          Effect.tryPromise({
+            try: (signal) => clearRuntimeConfig(signal),
+            catch: (error) => error,
+          }).pipe(
+            Effect.timeoutOption(HANDOVER_NOTICE_ROLLBACK_TIMEOUT),
+            Effect.flatMap((result) =>
+              Option.isNone(result)
+                ? Effect.sync(() => {
+                    ports.logWarn(
+                      `[${ports.sessionId}] Timed out clearing runtime config during agent switch`
+                    );
+                  })
+                : Effect.void
+            ),
+            Effect.catch((error) =>
+              Effect.sync(() => {
+                ports.logWarn(
+                  `[${ports.sessionId}] Failed to clear runtime config during agent switch: ${formatErrorMessage(error)}`
+                );
+              })
+            )
+          )
+        );
+      }
 
       yield* restore(Effect.void);
 
@@ -784,6 +882,10 @@ export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
     handover: SessionPendingAgentSwitchHandover,
     signal?: AbortSignal
   ) => Promise<void>;
+  readonly recordNotSubmittedProof?: (
+    handover: SessionPendingAgentSwitchHandover,
+    signal?: AbortSignal
+  ) => Promise<void>;
   readonly persistPendingChanges: (signal?: AbortSignal) => Promise<void>;
   readonly logWarn: (message: string) => void;
   readonly runPrompt: Effect.Effect<A, E, R>;
@@ -870,7 +972,22 @@ export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
         const shouldPersistRevert = markedSubmitted && !persistPending;
         return Effect.tryPromise({
           try: async (signal) => {
-            await args.updatePendingHandover(committedHandover, signal);
+            try {
+              await args.updatePendingHandover(committedHandover, signal);
+            } catch (error) {
+              args.logWarn(
+                `[${args.sessionId}] Failed to revert prompt_submitted handover stage: ${formatErrorMessage(error)}`
+              );
+            }
+            if (args.recordNotSubmittedProof && !signal.aborted) {
+              try {
+                await args.recordNotSubmittedProof(committedHandover, signal);
+              } catch (error) {
+                args.logWarn(
+                  `[${args.sessionId}] Failed to record durable non-submission proof: ${formatErrorMessage(error)}`
+                );
+              }
+            }
             if (shouldPersistRevert && !signal.aborted) {
               await args.persistPendingChanges(signal);
             }
