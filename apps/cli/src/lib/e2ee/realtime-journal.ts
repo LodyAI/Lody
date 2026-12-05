@@ -91,10 +91,10 @@ const pendingLedgerClaimKeySchema = z.object({
   signerDeviceId: hex64,
   ledgerPosition: z.number().int().nonnegative().safe(),
   claimedHead: hex64,
+  localProjectId: z.string().min(1).optional(),
 });
 const pendingLedgerClaimInputSchema = pendingLedgerClaimKeySchema.extend({
   reason: z.enum(['behind', 'before-anchor', 'pending-verification']),
-  localProjectId: z.string().min(1).optional(),
   verifiedLocalHead: hex64.optional(),
   evidence: z.instanceof(Uint8Array).refine((bytes) => bytes.byteLength > 0),
 });
@@ -105,7 +105,7 @@ const pendingLedgerClaimRowSchema = z.object({
   ledger_position: z.number().int().nonnegative().safe(),
   claimed_head: hex64,
   reason: z.enum(['behind', 'before-anchor', 'pending-verification']),
-  local_project_id: z.string().min(1).nullable(),
+  local_project_id: z.string().nullable(),
   verified_local_head: hex64.nullable(),
   evidence: z.instanceof(Uint8Array),
   recorded_at: timestamp,
@@ -290,7 +290,8 @@ export class RealtimeJournal {
         version !== 3 &&
         version !== 4 &&
         version !== 5 &&
-        version !== 6
+        version !== 6 &&
+        version !== 7
       )
         throw new Error('Unsupported realtime journal control store');
       if (version === 0 || version === 1) {
@@ -354,6 +355,30 @@ export class RealtimeJournal {
           database.exec('ALTER TABLE pending_ledger_claims ADD COLUMN verified_local_head TEXT;');
         }
         database.exec('PRAGMA user_version = 6;');
+      }
+      if (version < 7) {
+        database.exec(`CREATE TABLE pending_ledger_claims_v7 (
+          workspace_id TEXT NOT NULL,
+          genesis TEXT NOT NULL,
+          signer_device_id TEXT NOT NULL,
+          ledger_position INTEGER NOT NULL CHECK(typeof(ledger_position) = 'integer' AND ledger_position >= 0),
+          claimed_head TEXT NOT NULL,
+          local_project_id TEXT NOT NULL DEFAULT '',
+          reason TEXT NOT NULL CHECK(reason IN ('behind', 'before-anchor', 'pending-verification')),
+          verified_local_head TEXT,
+          evidence BLOB NOT NULL,
+          recorded_at INTEGER NOT NULL,
+          PRIMARY KEY (workspace_id, genesis, signer_device_id, ledger_position, claimed_head, local_project_id)
+        ) WITHOUT ROWID;
+        INSERT INTO pending_ledger_claims_v7 (
+          workspace_id, genesis, signer_device_id, ledger_position, claimed_head,
+          local_project_id, reason, verified_local_head, evidence, recorded_at
+        ) SELECT workspace_id, genesis, signer_device_id, ledger_position, claimed_head,
+          COALESCE(local_project_id, ''), reason, verified_local_head, evidence, recorded_at
+        FROM pending_ledger_claims;
+        DROP TABLE pending_ledger_claims;
+        ALTER TABLE pending_ledger_claims_v7 RENAME TO pending_ledger_claims;
+        PRAGMA user_version = 7;`);
       }
       const result = body(database);
       // A confirmed main commit stays successful even if its handle cannot close.
@@ -888,7 +913,7 @@ export class RealtimeJournal {
       ledgerPosition: row.ledger_position,
       claimedHead: row.claimed_head,
       reason: row.reason,
-      localProjectId: row.local_project_id ?? undefined,
+      localProjectId: row.local_project_id || undefined,
       verifiedLocalHead: row.verified_local_head ?? undefined,
       evidence: Uint8Array.from(row.evidence),
       recordedAt: row.recorded_at,
@@ -902,7 +927,31 @@ export class RealtimeJournal {
         .prepare(
           `SELECT * FROM pending_ledger_claims
            WHERE workspace_id = ? AND genesis = ? AND signer_device_id = ?
-             AND ledger_position = ? AND claimed_head = ?`
+             AND ledger_position = ? AND claimed_head = ? AND local_project_id = ?`
+        )
+        .get(
+          parsed.workspaceId,
+          parsed.genesis,
+          parsed.signerDeviceId,
+          parsed.ledgerPosition,
+          parsed.claimedHead,
+          parsed.localProjectId ?? ''
+        );
+      return raw ? this.toPendingLedgerClaim(raw) : null;
+    });
+  }
+
+  findVerifiedPendingLocalHead(
+    input: Omit<PendingLedgerClaimKey, 'localProjectId'>
+  ): string | null {
+    const parsed = pendingLedgerClaimKeySchema.omit({ localProjectId: true }).parse(input);
+    return this.withControl((db) => {
+      const raw = db
+        .prepare(
+          `SELECT verified_local_head FROM pending_ledger_claims
+           WHERE workspace_id = ? AND genesis = ? AND signer_device_id = ?
+             AND ledger_position = ? AND claimed_head = ? AND verified_local_head IS NOT NULL
+           LIMIT 1`
         )
         .get(
           parsed.workspaceId,
@@ -910,8 +959,8 @@ export class RealtimeJournal {
           parsed.signerDeviceId,
           parsed.ledgerPosition,
           parsed.claimedHead
-        );
-      return raw ? this.toPendingLedgerClaim(raw) : null;
+        ) as { verified_local_head?: string | null } | undefined;
+      return raw?.verified_local_head ?? null;
     });
   }
 
@@ -923,24 +972,23 @@ export class RealtimeJournal {
       parsed.signerDeviceId,
       parsed.ledgerPosition,
       parsed.claimedHead,
+      parsed.localProjectId ?? '',
     ] as const;
     const where =
-      'workspace_id = ? AND genesis = ? AND signer_device_id = ? AND ledger_position = ? AND claimed_head = ?';
+      'workspace_id = ? AND genesis = ? AND signer_device_id = ? AND ledger_position = ? AND claimed_head = ? AND local_project_id = ?';
     return this.withControl((db) => {
       const recordedAt = timestamp.parse(this.now());
       db.prepare(
         `INSERT INTO pending_ledger_claims (
           workspace_id, genesis, signer_device_id, ledger_position, claimed_head,
-          reason, local_project_id, verified_local_head, evidence, recorded_at
+          local_project_id, reason, verified_local_head, evidence, recorded_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(workspace_id, genesis, signer_device_id, ledger_position, claimed_head)
+        ON CONFLICT(workspace_id, genesis, signer_device_id, ledger_position, claimed_head, local_project_id)
         DO UPDATE SET reason = excluded.reason,
-          local_project_id = COALESCE(excluded.local_project_id, pending_ledger_claims.local_project_id),
           verified_local_head = COALESCE(excluded.verified_local_head, pending_ledger_claims.verified_local_head)`
       ).run(
         ...key,
         parsed.reason,
-        parsed.localProjectId ?? null,
         parsed.verifiedLocalHead ?? null,
         Buffer.from(parsed.evidence),
         recordedAt
@@ -961,7 +1009,7 @@ export class RealtimeJournal {
         .prepare(
           `SELECT * FROM pending_ledger_claims
            WHERE workspace_id = ? AND genesis = ?
-           ORDER BY ledger_position ASC, signer_device_id ASC, claimed_head ASC`
+           ORDER BY ledger_position ASC, signer_device_id ASC, claimed_head ASC, local_project_id ASC`
         )
         .all(parsed.workspaceId, parsed.genesis)
         .map((row) => this.toPendingLedgerClaim(row))
@@ -974,13 +1022,14 @@ export class RealtimeJournal {
       db.prepare(
         `DELETE FROM pending_ledger_claims
          WHERE workspace_id = ? AND genesis = ? AND signer_device_id = ?
-           AND ledger_position = ? AND claimed_head = ?`
+           AND ledger_position = ? AND claimed_head = ? AND local_project_id = ?`
       ).run(
         parsed.workspaceId,
         parsed.genesis,
         parsed.signerDeviceId,
         parsed.ledgerPosition,
-        parsed.claimedHead
+        parsed.claimedHead,
+        parsed.localProjectId ?? ''
       );
     });
   }

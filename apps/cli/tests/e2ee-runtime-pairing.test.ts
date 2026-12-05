@@ -665,7 +665,14 @@ describe('machine E2EE local runtime', () => {
         genesisHash: hex(fixture.genesis.toBytes()),
       };
       const cloud = {
-        getHistory: () => (genesisReads++ === 0 ? Promise.resolve(genesisPage) : history.promise),
+        getHistory: (input: Parameters<CloudE2eePort['getHistory']>[0]) => {
+          if (genesisReads++ === 0) {
+            expect(input.fromIndex).toBe(0);
+            expect(input.limit).toBe(1);
+            return Promise.resolve(genesisPage);
+          }
+          return history.promise;
+        },
         getContentToken: async () => {
           throw new Error('local open must not request content token');
         },

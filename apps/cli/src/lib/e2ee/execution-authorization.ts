@@ -626,9 +626,21 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
               signerDeviceId: deviceIdHex(input.signerDeviceId),
               ledgerPosition: input.ledgerPosition,
               claimedHead: hex(input.ledgerHead.toBytes()),
+              ...(input.localProjectId ? { localProjectId: input.localProjectId } : {}),
             });
             return;
           }
+          options.forkJournal?.().recordPendingLedgerClaim({
+            workspaceId: options.workspaceId,
+            genesis: genesisHex,
+            signerDeviceId: deviceIdHex(input.signerDeviceId),
+            ledgerPosition: input.ledgerPosition,
+            claimedHead: hex(input.ledgerHead.toBytes()),
+            reason: 'pending-verification',
+            ...(input.localProjectId ? { localProjectId: input.localProjectId } : {}),
+            verifiedLocalHead: hex(backfilledHash.toBytes()),
+            evidence: Uint8Array.from(input.evidence),
+          });
           const refreshed = yield* refreshOnce;
           if (closed || !refreshed) return;
           const view = yield* options.runtime.executionLedger();
@@ -640,6 +652,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
               signerDeviceId: deviceIdHex(input.signerDeviceId),
               ledgerPosition: input.ledgerPosition,
               claimedHead: hex(input.ledgerHead.toBytes()),
+              ...(input.localProjectId ? { localProjectId: input.localProjectId } : {}),
             });
           }
         }).pipe(Effect.ignore)
@@ -671,6 +684,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           signerDeviceId: signerIdHex,
           ledgerPosition: input.ledgerPosition,
           claimedHead: claimedHeadHex,
+          ...(input.localProjectId ? { localProjectId: input.localProjectId } : {}),
         });
         return {
           status: 'conflict',
@@ -685,7 +699,49 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           signerDeviceId: signerIdHex,
           ledgerPosition: input.ledgerPosition,
           claimedHead: claimedHeadHex,
+          ...(input.localProjectId ? { localProjectId: input.localProjectId } : {}),
         });
+      const persistedVerifiedLocalHead = () =>
+        options.forkJournal?.().findVerifiedPendingLocalHead({
+          workspaceId: options.workspaceId,
+          genesis: genesisHex,
+          signerDeviceId: signerIdHex,
+          ledgerPosition: input.ledgerPosition,
+          claimedHead: claimedHeadHex,
+        }) ?? undefined;
+      const priorVerifiedLocalHead = persistedVerifiedLocalHead();
+      if (priorVerifiedLocalHead && priorVerifiedLocalHead !== claimedHeadHex) {
+        const savedHash = Bytes.recordHash(Buffer.from(priorVerifiedLocalHead, 'hex'));
+        if (Result.isSuccess(savedHash)) {
+          const refreshed = yield* refreshOnce;
+          if (!refreshed) {
+            scheduleBackgroundVerification(
+              genesisHex,
+              input,
+              'pending-verification',
+              priorVerifiedLocalHead
+            );
+            return { status: 'conflict', ownerMembership: false, halted: false };
+          }
+          view = yield* options.runtime.executionLedger();
+          const conflictResult = yield* recordVerifiedConflict(view, input, savedHash.success);
+          if (conflictResult.settled) {
+            clearPending();
+          } else {
+            scheduleBackgroundVerification(
+              genesisHex,
+              input,
+              'pending-verification',
+              priorVerifiedLocalHead
+            );
+          }
+          return {
+            status: 'conflict',
+            ownerMembership: conflictResult.ownerMembership,
+            halted: conflictResult.halted,
+          };
+        }
+      }
       let classified = yield* Effect.fromResult(
         classifyLedgerClaim(view, input.ledgerPosition, input.ledgerHead)
       );
@@ -711,14 +767,6 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           return { status: 'match' };
         }
       }
-      const persistedVerifiedLocalHead = () =>
-        options.forkJournal?.().findPendingLedgerClaim({
-          workspaceId: options.workspaceId,
-          genesis: genesisHex,
-          signerDeviceId: deviceIdHex(input.signerDeviceId),
-          ledgerPosition: input.ledgerPosition,
-          claimedHead: hex(input.ledgerHead.toBytes()),
-        })?.verifiedLocalHead;
       const refreshed = yield* refreshOnce;
       if (!refreshed) {
         if (classified.status === 'conflict') {
@@ -813,7 +861,12 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       if (conflictResult.settled) {
         clearPending();
       } else {
-        scheduleBackgroundVerification(genesisHex, input, 'pending-verification');
+        scheduleBackgroundVerification(
+          genesisHex,
+          input,
+          'pending-verification',
+          hex(localHead.toBytes())
+        );
       }
       return {
         status: 'conflict',
@@ -856,6 +909,17 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
             settled += 1;
             continue;
           }
+          options.forkJournal().recordPendingLedgerClaim({
+            workspaceId: options.workspaceId,
+            genesis: genesisHex,
+            signerDeviceId: item.signerDeviceId,
+            ledgerPosition: item.ledgerPosition,
+            claimedHead: item.claimedHead,
+            reason: 'pending-verification',
+            ...(item.localProjectId ? { localProjectId: item.localProjectId } : {}),
+            verifiedLocalHead: hex(backfilledHash.toBytes()),
+            evidence: Uint8Array.from(item.evidence),
+          });
           const refreshed = yield* refreshOnce;
           if (!refreshed) continue;
           const freshView = yield* options.runtime.executionLedger();
@@ -877,7 +941,8 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
                 (row) =>
                   row.signerDeviceId === item.signerDeviceId &&
                   row.ledgerPosition === item.ledgerPosition &&
-                  row.claimedHead === item.claimedHead
+                  row.claimedHead === item.claimedHead &&
+                  row.localProjectId === item.localProjectId
               ))
         ) {
           settled += 1;

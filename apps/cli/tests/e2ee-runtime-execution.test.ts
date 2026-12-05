@@ -5274,7 +5274,11 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               workspaceId: 'workspace',
               genesis: genesisHex,
             })
-          ).toHaveLength(1);
+          ).toMatchObject([
+            {
+              verifiedLocalHead: hex(hashRecordBytes(fixture.records[0]!).toBytes()),
+            },
+          ]);
           expect(
             sharingJournal().listForkConflicts({ workspaceId: 'workspace', genesis: genesisHex })
           ).toHaveLength(0);
@@ -5299,6 +5303,126 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           expect(
             sharingJournal().listForkConflicts({ workspaceId: 'workspace', genesis: genesisHex })
           ).toHaveLength(1);
+
+          const scopeJournal = lazyExecutionJournal(
+            join(directory, 'cross-project-scope.sqlite'),
+            () => io.wall
+          );
+          let projectPolicy: Record<string, { allowed: boolean; reason?: string }> = {
+            'proj-a': { allowed: false, reason: 'policy-unavailable' },
+            'proj-b': { allowed: false, reason: 'policy-unavailable' },
+          };
+          let scopeOffline = false;
+          const realOneHash = hashRecordBytes(fixture.records[1]!);
+          const scopeAuth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime: trackedRuntime,
+            forkJournal: scopeJournal,
+            backfillBeforeAnchor: () => Effect.succeed(realOneHash),
+            sharing: (_requester, localProjectId) =>
+              Effect.succeed(
+                projectPolicy[localProjectId ?? ''] ?? {
+                  allowed: false,
+                  reason: 'policy-unavailable',
+                }
+              ),
+            cloud: {
+              getHistory: async () => {
+                if (scopeOffline) throw new Error('scope-offline');
+                return page(fixture.records, fixture.records.length);
+              },
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+
+          const fakeHeadTwo = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x5d)));
+          expect(
+            yield* scopeAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)),
+              ledgerPosition: 1,
+              ledgerHead: fakeHeadTwo,
+              evidence: Uint8Array.of(10, 1),
+              localProjectId: 'proj-a',
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(
+            yield* scopeAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)),
+              ledgerPosition: 1,
+              ledgerHead: fakeHeadTwo,
+              evidence: Uint8Array.of(10, 2),
+              localProjectId: 'proj-b',
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(
+            scopeJournal().listPendingLedgerClaims({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toHaveLength(2);
+
+          projectPolicy = {
+            'proj-a': { allowed: true },
+            'proj-b': { allowed: false },
+          };
+          expect(yield* scopeAuth.retryPendingLedgerClaims()).toBe(2);
+          expect(
+            scopeJournal().listPendingLedgerClaims({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toHaveLength(0);
+          expect(
+            scopeJournal().listForkConflicts({ workspaceId: 'workspace', genesis: genesisHex })
+          ).toHaveLength(1);
+
+          const beforeAnchorHead = Result.getOrThrow(
+            Bytes.recordHash(new Uint8Array(32).fill(0x4e))
+          );
+          scopeJournal().recordPendingLedgerClaim({
+            workspaceId: 'workspace',
+            genesis: genesisHex,
+            signerDeviceId: hex(Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)).toBytes()),
+            ledgerPosition: 1,
+            claimedHead: hex(beforeAnchorHead.toBytes()),
+            reason: 'before-anchor',
+            localProjectId: 'proj-a',
+            evidence: Uint8Array.of(11, 1),
+          });
+          scopeOffline = true;
+          expect(yield* scopeAuth.retryPendingLedgerClaims()).toBe(0);
+          expect(
+            scopeJournal().findPendingLedgerClaim({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+              signerDeviceId: hex(
+                Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)).toBytes()
+              ),
+              ledgerPosition: 1,
+              claimedHead: hex(beforeAnchorHead.toBytes()),
+              localProjectId: 'proj-a',
+            })?.verifiedLocalHead
+          ).toBe(hex(realOneHash.toBytes()));
+
+          const realZeroHash = hashRecordBytes(fixture.records[0]!);
+          scopeJournal().recordPendingLedgerClaim({
+            workspaceId: 'workspace',
+            genesis: genesisHex,
+            signerDeviceId: hex(Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)).toBytes()),
+            ledgerPosition: 0,
+            claimedHead: hex(realZeroHash.toBytes()),
+            reason: 'pending-verification',
+            verifiedLocalHead: hex(realOneHash.toBytes()),
+            evidence: Uint8Array.of(12, 1),
+          });
+          expect(
+            yield* scopeAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)),
+              ledgerPosition: 0,
+              ledgerHead: realZeroHash,
+              evidence: Uint8Array.of(12, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
         })
       )
   );

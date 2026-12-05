@@ -989,7 +989,7 @@ async function openWorkspaceOwned(
         try: () =>
           genesisRecordFor(directory, binding, () =>
             options.cloud.getHistory(
-              { workspaceId: options.workspaceId, credential },
+              { workspaceId: options.workspaceId, credential, fromIndex: 0, limit: 1 },
               options.signal
             )
           ),
