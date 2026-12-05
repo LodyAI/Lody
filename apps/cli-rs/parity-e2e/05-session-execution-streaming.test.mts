@@ -1,0 +1,670 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import test from 'node:test';
+import {
+  Flock,
+  LoroDoc,
+  LoroMap,
+  appendSessionUserTurn,
+  createGitFixtureRepo,
+  createMockAcpV2Script,
+  localSessionControl,
+  startDaemon,
+  waitUntil,
+  type DataPlaneTestClient,
+  type DaemonHandle,
+} from './harness.mts';
+
+async function registerMockAgentAndProject(daemon: DaemonHandle, dp: DataPlaneTestClient) {
+  const mid = daemon.machineId;
+  const wsId = daemon.workspaceId;
+  const mockV2Path = createMockAcpV2Script(daemon.tmpRoot);
+  const repoDir = createGitFixtureRepo(daemon.tmpRoot);
+
+  const addRes = await daemon.projectControl({
+    type: 'local-project/add',
+    machineId: mid,
+    rootPath: repoDir,
+    workspace: wsId,
+  });
+  assert.equal(addRes.status, 200);
+  const localProjectId = addRes.json.result.localProjectId as string;
+
+  const mfRoom = { scope: 'flock-doc' as const, flockDocId: `${wsId}:mf:${mid}` };
+  await dp.join(wsId, 'peer-setup', mfRoom);
+  const mfFlock = new Flock('peer-setup');
+  mfFlock.set(['agentConfig', 'cfg-parity-v2'], {
+    id: 'cfg-parity-v2',
+    machineId: mid,
+    cliType: 'custom',
+    agentType: 'mock-parity-v2',
+    name: 'Mock Parity V2',
+    description: 'Mock Parity V2 Agent',
+    env: {},
+    customAcp: { command: process.execPath, args: [mockV2Path] },
+  });
+  dp.sendUpdate(wsId, 'peer-setup', mfRoom, { kind: 'flock-json', bundle: mfFlock.exportJson() });
+
+  const dpCheck = await daemon.connectDataPlane();
+  try {
+    await waitUntil(async () => {
+      const j = await dpCheck.join(wsId, 'peer-setup-chk', mfRoom);
+      const f = new Flock('peer-setup-chk');
+      if (j.payload?.bundle) f.importJson(j.payload.bundle);
+      return Boolean(f.get(['agentConfig', 'cfg-parity-v2']));
+    }, 'agentConfig persisted to machine flock');
+  } finally {
+    dpCheck.close();
+  }
+
+  return { localProjectId, repoDir, mockV2Path, mfRoom };
+}
+
+function writeUserTurnPlain(
+  doc: LoroDoc,
+  sid: string,
+  turnId: string,
+  prompt: string,
+  opts: {
+    userId?: string;
+    modelId?: string;
+    modeId?: string;
+    configOptionValues?: Record<string, unknown>;
+  } = {}
+) {
+  appendSessionUserTurn(doc, sid, turnId, prompt, {
+    userId: opts.userId,
+    modelId: opts.modelId ?? 'v2-pro',
+    modeId: opts.modeId ?? 'agent',
+    configOptionValues: opts.configOptionValues ?? {
+      reasoning_effort: 'high',
+      'fast-mode': 'fast',
+    },
+  });
+}
+
+function mergeSessionDocFromMessages(messages: any[], roomId: string): LoroDoc {
+  const doc = new LoroDoc();
+  for (const m of messages) {
+    if (m.type === 'update' && m.room?.scope === 'doc' && m.room?.docId === roomId) {
+      if (m.payload?.kind === 'doc-update' && typeof m.payload.dataBase64 === 'string') {
+        doc.import(Buffer.from(m.payload.dataBase64, 'base64'));
+      }
+    }
+  }
+  return doc;
+}
+
+function extractTextFromItems(items: any[]): string {
+  if (!Array.isArray(items)) return '';
+  return items
+    .filter((i) => i && i.type === 'text' && typeof i.text === 'string')
+    .map((i) => i.text)
+    .join('');
+}
+
+test('05.1 Meta-activated session dispatch, V2 streaming, set_config_option, warm Turn 2 reuse & session/live-status', async () => {
+  const daemon = await startDaemon();
+  const dp = await daemon.connectDataPlane();
+  try {
+    const mid = daemon.machineId;
+    const wsId = daemon.workspaceId;
+    const { localProjectId, repoDir } = await registerMockAgentAndProject(daemon, dp);
+
+    const sid = crypto.randomUUID();
+    const roomId = `session-${sid}`;
+    const sessionRoom = { scope: 'doc' as const, docId: roomId };
+    await dp.join(wsId, 'peer-sess', { scope: 'meta' });
+    await dp.join(wsId, 'peer-sess', sessionRoom);
+
+    // Turn 1
+    const doc = new LoroDoc();
+    const turn1Id = 'turn-parity-1';
+    writeUserTurnPlain(doc, sid, turn1Id, 'Hello Parity Turn 1', {
+      userId: daemon.userId,
+      modelId: 'v2-pro',
+      modeId: 'agent',
+      configOptionValues: { reasoning_effort: 'high', 'fast-mode': 'fast' },
+    });
+    dp.sendUpdate(wsId, 'peer-sess', sessionRoom, {
+      kind: 'doc-update',
+      dataBase64: Buffer.from(doc.export({ mode: 'snapshot' })).toString('base64'),
+    });
+
+    const meta = new Flock('peer-sess');
+    meta.set(['e', roomId], true);
+    meta.set(['m', roomId, 'id'], sid);
+    meta.set(['m', roomId, 'machineId'], mid);
+    meta.set(['m', roomId, 'userId'], daemon.userId);
+    meta.set(['m', roomId, 'cliType'], 'custom');
+    meta.set(['m', roomId, 'agentType'], 'mock-parity-v2');
+    meta.set(['m', roomId, 'agentConfigId'], 'cfg-parity-v2');
+    meta.set(['m', roomId, 'isArchived'], false);
+    meta.set(['m', roomId, 'createdAt'], new Date().toISOString());
+    meta.set(['m', roomId, 'status'], { type: 'initializing' });
+    meta.set(['m', roomId, 'historyBackend'], 'loro');
+    meta.set(['m', roomId, 'latestUserMsgId'], turn1Id);
+    meta.set(['m', roomId, 'project'], {
+      type: 'local',
+      id: localProjectId,
+      name: 'parity-sess-repo',
+      path: repoDir,
+    });
+    dp.sendUpdate(wsId, 'peer-sess', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
+
+    const turn1Assistant = await waitUntil(
+      () => {
+        const merged = mergeSessionDocFromMessages(dp.messages, roomId);
+        const json = merged.toJSON() as any;
+        const hist: any[] = Array.isArray(json.history) ? json.history : [];
+        const asst = hist.find((h) => h.role === 'assistant' && h.userTurnId === turn1Id && h.finished === true);
+        return asst ?? null;
+      },
+      'Turn 1 assistant reply finished in Loro session doc',
+      25_000
+    );
+
+    const t1Items = Array.isArray(turn1Assistant.items) ? turn1Assistant.items : [];
+    const t1Text = extractTextFromItems(t1Items);
+    assert.ok(t1Items.some((i: any) => i.type === 'thought' && String(i.text).includes('Hello Parity Turn 1')));
+    assert.ok(t1Items.some((i: any) => i.type === 'tool_call' && i.toolCallId === 'tc-1'));
+    assert.ok(
+      t1Text.includes('reply(turn=1,resumed=false,model=v2-pro,effort=high,fast=fast,images=0): Hello Parity Turn 1'),
+      `unexpected Turn 1 reply: ${t1Text}`
+    );
+
+    // Verify session/live-status RPC over /machine-rpc
+    const liveStatus = await daemon.machineRpc({
+      method: 'session/live-status',
+      machineId: mid,
+      workspaceId: wsId,
+      params: { sessionId: sid, includeActivity: true },
+    });
+    assert.equal(liveStatus.status, 200, JSON.stringify(liveStatus.json));
+    assert.equal(liveStatus.json?.ok, true, JSON.stringify(liveStatus.json));
+    assert.equal(liveStatus.json?.result?.type, 'session/live-status_response');
+    assert.equal(liveStatus.json?.result?.success, true);
+
+    // Turn 2 warm reuse on the same session
+    const mergedBeforeT2 = mergeSessionDocFromMessages(dp.messages, roomId);
+    const prevVv = mergedBeforeT2.oplogVersion();
+    const turn2Id = 'turn-parity-2';
+    writeUserTurnPlain(mergedBeforeT2, sid, turn2Id, 'Follow-up Turn 2', {
+      userId: daemon.userId,
+      modelId: 'v2-pro',
+      modeId: 'agent',
+      configOptionValues: { reasoning_effort: 'low', 'fast-mode': 'off' },
+    });
+    dp.sendUpdate(wsId, 'peer-sess', sessionRoom, {
+      kind: 'doc-update',
+      dataBase64: Buffer.from(mergedBeforeT2.export({ mode: 'update', from: prevVv })).toString('base64'),
+    });
+    meta.set(['m', roomId, 'latestUserMsgId'], turn2Id);
+    dp.sendUpdate(wsId, 'peer-sess', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
+
+    const turn2Assistant = await waitUntil(
+      () => {
+        const merged = mergeSessionDocFromMessages(dp.messages, roomId);
+        const json = merged.toJSON() as any;
+        const hist: any[] = Array.isArray(json.history) ? json.history : [];
+        return hist.find((h) => h.role === 'assistant' && h.userTurnId === turn2Id && h.finished === true) ?? null;
+      },
+      'Turn 2 assistant reply finished via warm ACP session reuse',
+      25_000
+    );
+    const t2Text = extractTextFromItems(turn2Assistant.items);
+    assert.ok(
+      t2Text.includes('reply(turn=2,resumed=false,model=v2-pro,effort=low,fast=off,images=0): Follow-up Turn 2'),
+      `expected warm reuse turn=2 with updated configOptions, got: ${t2Text}`
+    );
+  } finally {
+    dp.close();
+    await daemon.stop();
+  }
+});
+
+test('05.2 Interactive session/request_permission approval round-trip via Loro session doc', async () => {
+  const daemon = await startDaemon();
+  const dp = await daemon.connectDataPlane();
+  try {
+    const mid = daemon.machineId;
+    const wsId = daemon.workspaceId;
+    const { localProjectId, repoDir } = await registerMockAgentAndProject(daemon, dp);
+
+    const sid = crypto.randomUUID();
+    const roomId = `session-${sid}`;
+    const sessionRoom = { scope: 'doc' as const, docId: roomId };
+    await dp.join(wsId, 'peer-perm', { scope: 'meta' });
+    await dp.join(wsId, 'peer-perm', sessionRoom);
+
+    const doc = new LoroDoc();
+    const turnId = 'turn-perm-1';
+    writeUserTurnPlain(doc, sid, turnId, 'NEED_PERMISSION run command', { userId: daemon.userId });
+    dp.sendUpdate(wsId, 'peer-perm', sessionRoom, {
+      kind: 'doc-update',
+      dataBase64: Buffer.from(doc.export({ mode: 'snapshot' })).toString('base64'),
+    });
+
+    const meta = new Flock('peer-perm');
+    meta.set(['e', roomId], true);
+    meta.set(['m', roomId, 'id'], sid);
+    meta.set(['m', roomId, 'machineId'], mid);
+    meta.set(['m', roomId, 'userId'], daemon.userId);
+    meta.set(['m', roomId, 'cliType'], 'custom');
+    meta.set(['m', roomId, 'agentType'], 'mock-parity-v2');
+    meta.set(['m', roomId, 'agentConfigId'], 'cfg-parity-v2');
+    meta.set(['m', roomId, 'isArchived'], false);
+    meta.set(['m', roomId, 'createdAt'], new Date().toISOString());
+    meta.set(['m', roomId, 'status'], { type: 'initializing' });
+    meta.set(['m', roomId, 'historyBackend'], 'loro');
+    meta.set(['m', roomId, 'latestUserMsgId'], turnId);
+    meta.set(['m', roomId, 'project'], {
+      type: 'local',
+      id: localProjectId,
+      name: 'parity-sess-repo',
+      path: repoDir,
+    });
+    dp.sendUpdate(wsId, 'peer-perm', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
+
+    // Wait for pending permissionRequest in session doc history
+    const permDoc = await waitUntil(
+      () => {
+        const merged = mergeSessionDocFromMessages(dp.messages, roomId);
+        const json = merged.toJSON() as any;
+        const hist: any[] = Array.isArray(json.history) ? json.history : [];
+        const asst = hist.find((h) => h.role === 'assistant' && h.userTurnId === turnId);
+        const tc = asst?.items?.find((i: any) => i.type === 'tool_call' && i.permissionRequest && !i.permissionRequest.outcome);
+        return tc ? { merged, asstIdx: hist.indexOf(asst), itemIdx: asst.items.indexOf(tc) } : null;
+      },
+      'pending permissionRequest emitted in Loro history',
+      25_000
+    );
+
+    // Write permission approval outcome into Loro session doc
+    const prevVv = permDoc.merged.oplogVersion();
+    const histList = permDoc.merged.getList('history');
+    const asstMap = histList.get(permDoc.asstIdx) as any;
+    const itemsList = asstMap.get('items');
+    const tcMap = itemsList.get(permDoc.itemIdx);
+    const existingPerm = tcMap.get('permissionRequest');
+    const existingObj = typeof existingPerm?.toJSON === 'function' ? existingPerm.toJSON() : existingPerm;
+    tcMap.set('permissionRequest', {
+      ...existingObj,
+      outcome: { outcome: 'selected', optionId: 'allow-once' },
+    });
+    permDoc.merged.commit();
+    dp.sendUpdate(wsId, 'peer-perm', sessionRoom, {
+      kind: 'doc-update',
+      dataBase64: Buffer.from(permDoc.merged.export({ mode: 'update', from: prevVv })).toString('base64'),
+    });
+
+    const finished = await waitUntil(
+      () => {
+        const merged = mergeSessionDocFromMessages(dp.messages, roomId);
+        const json = merged.toJSON() as any;
+        const hist: any[] = Array.isArray(json.history) ? json.history : [];
+        return hist.find((h) => h.role === 'assistant' && h.userTurnId === turnId && h.finished === true) ?? null;
+      },
+      'turn completes after permission approval',
+      25_000
+    );
+    const reply = extractTextFromItems(finished.items);
+    assert.ok(reply.includes('Permission outcome=selected'), `unexpected permission reply: ${reply}`);
+  } finally {
+    dp.close();
+    await daemon.stop();
+  }
+});
+
+test('05.3 Mid-turn cancel, message queue (mq) promotion, and cmd/archiveSession', async () => {
+  const daemon = await startDaemon();
+  const dp = await daemon.connectDataPlane();
+  try {
+    const mid = daemon.machineId;
+    const wsId = daemon.workspaceId;
+    const { localProjectId, repoDir, mfRoom } = await registerMockAgentAndProject(daemon, dp);
+
+    const sid = crypto.randomUUID();
+    const roomId = `session-${sid}`;
+    const sessionRoom = { scope: 'doc' as const, docId: roomId };
+    await dp.join(wsId, 'peer-cancel', { scope: 'meta' });
+    await dp.join(wsId, 'peer-cancel', sessionRoom);
+
+    const doc = new LoroDoc();
+    const turn1Id = 'turn-cancel-1';
+    writeUserTurnPlain(doc, sid, turn1Id, 'HOLD_FOR_CANCEL wait forever', { userId: daemon.userId });
+    dp.sendUpdate(wsId, 'peer-cancel', sessionRoom, {
+      kind: 'doc-update',
+      dataBase64: Buffer.from(doc.export({ mode: 'snapshot' })).toString('base64'),
+    });
+
+    const meta = new Flock('peer-cancel');
+    meta.set(['e', roomId], true);
+    meta.set(['m', roomId, 'id'], sid);
+    meta.set(['m', roomId, 'machineId'], mid);
+    meta.set(['m', roomId, 'userId'], daemon.userId);
+    meta.set(['m', roomId, 'cliType'], 'custom');
+    meta.set(['m', roomId, 'agentType'], 'mock-parity-v2');
+    meta.set(['m', roomId, 'agentConfigId'], 'cfg-parity-v2');
+    meta.set(['m', roomId, 'isArchived'], false);
+    meta.set(['m', roomId, 'createdAt'], new Date().toISOString());
+    meta.set(['m', roomId, 'status'], { type: 'initializing' });
+    meta.set(['m', roomId, 'historyBackend'], 'loro');
+    meta.set(['m', roomId, 'latestUserMsgId'], turn1Id);
+    meta.set(['m', roomId, 'project'], {
+      type: 'local',
+      id: localProjectId,
+      name: 'parity-sess-repo',
+      path: repoDir,
+    });
+    dp.sendUpdate(wsId, 'peer-cancel', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
+
+    // Wait until mock ACP has entered HOLD_FOR_CANCEL turn and streamed HOLDING_TURN
+    const activeAssistantTurnId = await waitUntil(
+      () => {
+        const merged = mergeSessionDocFromMessages(dp.messages, roomId);
+        const hist: any[] = (merged.toJSON() as any).history ?? [];
+        const asst = hist.find((h) => h.role === 'assistant' && h.userTurnId === turn1Id);
+        const holding = Boolean(asst?.items?.some((i: any) => i.type === 'thought' && String(i.text).includes('HOLDING_TURN')));
+        return holding && typeof asst?.id === 'string' ? asst.id : null;
+      },
+      'mock ACP streams HOLDING_TURN before cancel',
+      20_000
+    );
+
+    // Send session/cancel via /machine-rpc
+    const cancelRes = await daemon.machineRpc({
+      method: 'session/cancel',
+      machineId: mid,
+      workspaceId: wsId,
+      params: {
+        sessionId: sid,
+        turnId: activeAssistantTurnId,
+      },
+    });
+    assert.equal(cancelRes.status, 200, JSON.stringify(cancelRes.json));
+    assert.equal(cancelRes.json?.ok, true, JSON.stringify(cancelRes.json));
+    assert.equal(cancelRes.json?.result?.success, true, JSON.stringify(cancelRes.json));
+
+    // Wait until session settles back to idle/canceled
+    await waitUntil(
+      async () => {
+        const ls = await daemon.machineRpc({
+          method: 'session/live-status',
+          machineId: mid,
+          workspaceId: wsId,
+          params: { sessionId: sid },
+        });
+        return ls.json?.result?.state === 'idle' || ls.json?.result?.state === 'unknown';
+      },
+      'session returns to idle after cancel',
+      20_000
+    );
+
+    // Push a queued item to mq and verify promotion + execution
+    const mergedAfterCancel = mergeSessionDocFromMessages(dp.messages, roomId);
+    const prevVv = mergedAfterCancel.oplogVersion();
+    const mq = mergedAfterCancel.getMovableList('mq');
+    const queuedTurnId = 'turn-mq-1';
+    const mqItem = mq.pushContainer(new LoroMap());
+    mqItem.set('task', 'Queued MQ Prompt');
+    mqItem.set('userId', daemon.userId);
+    mqItem.set('userTurnId', queuedTurnId);
+    mqItem.set('operationId', 'op-mq-1');
+    mqItem.set('timestamp', new Date().toISOString());
+    const mqCfg = mqItem.setContainer('acpSessionConfig', new LoroMap());
+    mqCfg.set('prompt', 'Queued MQ Prompt');
+    mqCfg.set('cliType', 'custom');
+    mqCfg.set('agentType', 'mock-parity-v2');
+    mqCfg.set('modelId', 'v2-pro');
+    mqCfg.set('modeId', 'agent');
+    mergedAfterCancel.commit();
+    dp.sendUpdate(wsId, 'peer-cancel', sessionRoom, {
+      kind: 'doc-update',
+      dataBase64: Buffer.from(mergedAfterCancel.export({ mode: 'update', from: prevVv })).toString('base64'),
+    });
+    meta.set(['m', roomId, 'messageQueueUpdatedAt'], Date.now());
+    dp.sendUpdate(wsId, 'peer-cancel', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
+
+    const mqAssistant = await waitUntil(
+      () => {
+        const merged = mergeSessionDocFromMessages(dp.messages, roomId);
+        const json = merged.toJSON() as any;
+        const hist: any[] = Array.isArray(json.history) ? json.history : [];
+        return hist.find((h) => h.role === 'assistant' && h.finished === true && extractTextFromItems(h.items).includes('Queued MQ Prompt')) ?? null;
+      },
+      'mq item promoted and executed',
+      25_000
+    );
+    assert.ok(extractTextFromItems(mqAssistant.items).includes('Queued MQ Prompt'));
+
+    // Archive session in meta Flock and verify daemon persists archive & releases runtime
+    meta.set(['m', roomId, 'isArchived'], true);
+    dp.sendUpdate(wsId, 'peer-cancel', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
+
+    const dpArch = await daemon.connectDataPlane();
+    try {
+      await waitUntil(async () => {
+        const j = await dpArch.join(wsId, 'peer-arch-chk', { scope: 'meta' });
+        const f = new Flock('peer-arch-chk');
+        if (j.payload?.bundle) f.importJson(j.payload.bundle);
+        return f.get(['m', roomId, 'isArchived']) === true;
+      }, 'archived session flag persisted in meta flock');
+    } finally {
+      dpArch.close();
+    }
+
+    await waitUntil(async () => {
+      const termRes = await daemon.machineRpc({
+        method: 'session/live-status',
+        machineId: mid,
+        workspaceId: wsId,
+        params: { sessionId: sid },
+      });
+      return termRes.status === 200 && (termRes.json?.result?.state === 'idle' || termRes.json?.result?.state === 'unknown');
+    }, 'archived session runtime released to idle/unknown');
+  } finally {
+    dp.close();
+    await daemon.stop();
+  }
+});
+
+test('05.4 Roost history RPC (read/write/subscription) & session/resume across daemon restart', async () => {
+  let daemon = await startDaemon();
+  let dp = await daemon.connectDataPlane();
+  const tmpRoot = daemon.tmpRoot;
+  const homeDir = daemon.homeDir;
+  const dataDir = daemon.dataDir;
+  let sid = '';
+  let roomId = '';
+  let localProjectId = '';
+  let repoDir = '';
+
+  try {
+    const mid = daemon.machineId;
+    const wsId = daemon.workspaceId;
+    const setup = await registerMockAgentAndProject(daemon, dp);
+    localProjectId = setup.localProjectId;
+    repoDir = setup.repoDir;
+
+    // Part A: Roost-backed session history write / read / subscription
+    const roostSid = crypto.randomUUID();
+    const roostRoomId = `session-${roostSid}`;
+    await dp.join(wsId, 'peer-roost', { scope: 'meta' });
+    const roostMeta = new Flock('peer-roost');
+    roostMeta.set(['e', roostRoomId], true);
+    roostMeta.set(['m', roostRoomId, 'id'], roostSid);
+    roostMeta.set(['m', roostRoomId, 'machineId'], mid);
+    roostMeta.set(['m', roostRoomId, 'userId'], daemon.userId);
+    roostMeta.set(['m', roostRoomId, 'cliType'], 'custom');
+    roostMeta.set(['m', roostRoomId, 'agentType'], 'mock-parity-v2');
+    roostMeta.set(['m', roostRoomId, 'agentConfigId'], 'cfg-parity-v2');
+    roostMeta.set(['m', roostRoomId, 'isArchived'], false);
+    roostMeta.set(['m', roostRoomId, 'createdAt'], new Date().toISOString());
+    roostMeta.set(['m', roostRoomId, 'status'], { type: 'idle' });
+    roostMeta.set(['m', roostRoomId, 'historyBackend'], 'roost');
+    dp.sendUpdate(wsId, 'peer-roost', { scope: 'meta' }, { kind: 'flock-json', bundle: roostMeta.exportJson() });
+
+    await waitUntil(async () => {
+      const readRes = await daemon.sessionControl({
+        type: 'session/history-read',
+        machineId: mid,
+        workspaceId: wsId,
+        sessionId: roostSid,
+        query: { kind: 'readAll' },
+      });
+      return readRes.status === 200 && readRes.final?.success === true;
+    }, 'roost session visible to session/history-read');
+
+    const writeRes = await daemon.sessionControl({
+      type: 'session/history-write',
+      machineId: mid,
+      workspaceId: wsId,
+      sessionId: roostSid,
+      operation: 'append',
+      payload: {
+        entry: {
+          id: 'roost-turn-1',
+          role: 'user',
+          timestamp: new Date().toISOString(),
+          status: 'handled',
+          finished: true,
+          items: [{ type: 'text', text: 'Roost persisted message' }],
+        },
+      },
+    });
+    assert.equal(writeRes.status, 200);
+    assert.equal(localSessionControl.isLocalSessionControlResponse(writeRes.final), true, JSON.stringify(writeRes.final));
+    assert.equal(writeRes.final.success, true, JSON.stringify(writeRes.final));
+
+    const readAfter = await daemon.sessionControl({
+      type: 'session/history-read',
+      machineId: mid,
+      workspaceId: wsId,
+      sessionId: roostSid,
+      query: { kind: 'readAll' },
+    });
+    assert.equal(readAfter.final.success, true);
+    assert.ok(Array.isArray(readAfter.final.result));
+    assert.ok(readAfter.final.result.some((r: any) => r.id === 'roost-turn-1'));
+
+    const subId = crypto.randomUUID();
+    const subFrames: any[] = [];
+    const subOpenPromise = daemon.sessionControl(
+      {
+        type: 'session/history-subscription',
+        machineId: mid,
+        workspaceId: wsId,
+        sessionId: roostSid,
+        subscription: { action: 'open', id: subId },
+      },
+      {
+        stream: true,
+        onFrame: (f) => subFrames.push(f),
+      }
+    );
+    await waitUntil(() => subFrames.length > 0, 'roost history subscription emits initial publication');
+    const subClose = await daemon.sessionControl({
+      type: 'session/history-subscription',
+      machineId: mid,
+      workspaceId: wsId,
+      sessionId: roostSid,
+      subscription: { action: 'close', id: subId },
+    });
+    assert.equal(subClose.status, 200);
+    const subOpen = await subOpenPromise;
+    assert.equal(subOpen.status, 200);
+
+    // Part B: Loro session Turn 1 -> Daemon Restart -> Turn 2 resumes via session/resume
+    sid = crypto.randomUUID();
+    roomId = `session-${sid}`;
+    const sessionRoom = { scope: 'doc' as const, docId: roomId };
+    await dp.join(wsId, 'peer-resume', sessionRoom);
+
+    const doc = new LoroDoc();
+    writeUserTurnPlain(doc, sid, 'turn-res-1', 'Before Restart', { userId: daemon.userId });
+    dp.sendUpdate(wsId, 'peer-resume', sessionRoom, {
+      kind: 'doc-update',
+      dataBase64: Buffer.from(doc.export({ mode: 'snapshot' })).toString('base64'),
+    });
+    const meta = new Flock('peer-resume');
+    meta.set(['e', roomId], true);
+    meta.set(['m', roomId, 'id'], sid);
+    meta.set(['m', roomId, 'machineId'], mid);
+    meta.set(['m', roomId, 'userId'], daemon.userId);
+    meta.set(['m', roomId, 'cliType'], 'custom');
+    meta.set(['m', roomId, 'agentType'], 'mock-parity-v2');
+    meta.set(['m', roomId, 'agentConfigId'], 'cfg-parity-v2');
+    meta.set(['m', roomId, 'isArchived'], false);
+    meta.set(['m', roomId, 'createdAt'], new Date().toISOString());
+    meta.set(['m', roomId, 'status'], { type: 'initializing' });
+    meta.set(['m', roomId, 'historyBackend'], 'loro');
+    meta.set(['m', roomId, 'latestUserMsgId'], 'turn-res-1');
+    meta.set(['m', roomId, 'project'], {
+      type: 'local',
+      id: localProjectId,
+      name: 'parity-sess-repo',
+      path: repoDir,
+    });
+    dp.sendUpdate(wsId, 'peer-resume', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
+
+    await waitUntil(
+      () => {
+        const merged = mergeSessionDocFromMessages(dp.messages, roomId);
+        const hist: any[] = (merged.toJSON() as any).history ?? [];
+        return hist.some((h) => h.role === 'assistant' && h.userTurnId === 'turn-res-1' && h.finished === true);
+      },
+      'Turn 1 completed before restart',
+      25_000
+    );
+
+    dp.close();
+    await daemon.stop({ preserveTmp: true });
+
+    // Restart daemon on the same tmpRoot
+    daemon = await startDaemon({ tmpRoot, homeDir, dataDir });
+    dp = await daemon.connectDataPlane();
+    const wsId2 = daemon.workspaceId;
+    await dp.join(wsId2, 'peer-resume2', { scope: 'meta' });
+    const joined2 = await dp.join(wsId2, 'peer-resume2', sessionRoom);
+    const doc2 = new LoroDoc();
+    if (joined2.payload?.dataBase64) {
+      doc2.import(Buffer.from(joined2.payload.dataBase64, 'base64'));
+    }
+    const prevVv = doc2.oplogVersion();
+    writeUserTurnPlain(doc2, sid, 'turn-res-2', 'After Restart', { userId: daemon.userId });
+    dp.sendUpdate(wsId2, 'peer-resume2', sessionRoom, {
+      kind: 'doc-update',
+      dataBase64: Buffer.from(doc2.export({ mode: 'update', from: prevVv })).toString('base64'),
+    });
+    const meta2 = new Flock('peer-resume2');
+    meta2.set(['m', roomId, 'latestUserMsgId'], 'turn-res-2');
+    dp.sendUpdate(wsId2, 'peer-resume2', { scope: 'meta' }, { kind: 'flock-json', bundle: meta2.exportJson() });
+
+    const resumedReply = await waitUntil(
+      () => {
+        const merged = new LoroDoc();
+        if (joined2.payload?.dataBase64) {
+          merged.import(Buffer.from(joined2.payload.dataBase64, 'base64'));
+        }
+        for (const m of dp.messages) {
+          if (m.type === 'update' && m.room?.scope === 'doc' && m.room?.docId === roomId && m.payload?.dataBase64) {
+            merged.import(Buffer.from(m.payload.dataBase64, 'base64'));
+          }
+        }
+        const hist: any[] = (merged.toJSON() as any).history ?? [];
+        return hist.find((h) => h.role === 'assistant' && h.userTurnId === 'turn-res-2' && h.finished === true) ?? null;
+      },
+      'Turn 2 completed via session/resume after daemon restart',
+      25_000
+    );
+    const resumedText = extractTextFromItems(resumedReply.items);
+    assert.ok(
+      resumedText.includes('resumed=true') && resumedText.includes('After Restart'),
+      `expected session/resume across restart, got: ${resumedText}`
+    );
+  } finally {
+    dp.close();
+    await daemon.stop();
+  }
+});

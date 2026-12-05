@@ -1,0 +1,31 @@
+[package]
+name = "lody-engine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+flock-rs.workspace = true
+hex.workspace = true
+lody-ports.workspace = true
+lody-telemetry.workspace = true
+loro.workspace = true
+loro-json-patch.workspace = true
+loro-repo-crypto.workspace = true
+loro-repo-engine.workspace = true
+loro-repo-types.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

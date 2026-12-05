@@ -1,0 +1,561 @@
+import http from 'node:http';
+import type net from 'node:net';
+import { EphemeralStore, cliReq } from './harness.mts';
+
+const { WebSocketServer } = cliReq('ws');
+
+const formatOffset = (value: number) => String(value).padStart(20, '0');
+
+function encodeU64LeBase64(n: bigint): string {
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64LE(n, 0);
+  return buf.toString('base64');
+}
+
+type StreamEntry = {
+  bodies: Uint8Array[];
+  offsets: number[];
+  totalBytes: number;
+  contentType: string;
+};
+
+type SseSubscriber = {
+  res: http.ServerResponse;
+  cursor: number;
+  isEphemeral: boolean;
+};
+
+export interface FakeCloudServer {
+  readonly baseUrl: string;
+  readonly workspaceId: string;
+  readonly userId: string;
+  readonly requests: Array<{ method: string; url: string; convexPath?: string }>;
+  readonly streams: Map<string, StreamEntry>;
+  appendRaw: (bucket: string, streamId: string, body: Uint8Array, ephemeral?: string) => void;
+  close: () => Promise<void>;
+}
+
+export async function startFakeCloudServer(opts: {
+  workspaceId: string;
+  userId: string;
+  cliToken: string;
+}): Promise<FakeCloudServer> {
+  const streams = new Map<string, StreamEntry>();
+  const longPollWaiters = new Map<string, Set<() => void>>();
+  const sseSubscribers = new Map<string, Set<SseSubscriber>>();
+  const requests: FakeCloudServer['requests'] = [];
+
+  const ensureStream = (key: string, contentType = 'application/octet-stream'): StreamEntry => {
+    let entry = streams.get(key);
+    if (!entry) {
+      entry = { bodies: [], offsets: [], totalBytes: 0, contentType };
+      streams.set(key, entry);
+    }
+    return entry;
+  };
+
+  const resolveConvexFunction = (convexPath: string): unknown => {
+    if (convexPath.includes('listMyWorkspacesForCliToken')) {
+      return {
+        valid: true,
+        userId: opts.userId,
+        workspaces: [
+          {
+            id: opts.workspaceId,
+            name: 'Parity Cloud Workspace',
+            slug: 'parity-cloud',
+            role: 'owner',
+          },
+        ],
+      };
+    }
+    if (convexPath.includes('getWorkspaceBillingEntitlementForCliToken')) {
+      return {
+        valid: true,
+        effectivePlanTier: 'pro',
+        checkoutPending: false,
+      };
+    }
+    if (convexPath.includes('upsertMachineRegistrationFromCliToken')) {
+      return {
+        success: true,
+        existing: true,
+        sharedWithTeam: false,
+      };
+    }
+    if (convexPath.includes('canUseMachineFromCliToken')) {
+      return { allowed: true };
+    }
+    if (convexPath.includes('canRequestMachineFromCliToken')) {
+      return { allowed: true, requesterUserId: opts.userId };
+    }
+    if (convexPath.includes('canDelegateMachineUseFromCliToken')) {
+      return { allowed: true };
+    }
+    if (convexPath.includes('listWorkspaceRepositoriesForCliToken')) {
+      return { valid: true, repositories: [] };
+    }
+    if (convexPath.includes('getWorkspaceUserProfileForCliToken')) {
+      return { id: opts.userId, name: 'Parity Cloud User', email: 'parity@lody.test' };
+    }
+    return null;
+  };
+
+  const pushToSubscribers = (key: string, entry: StreamEntry) => {
+    const waiters = longPollWaiters.get(key);
+    if (waiters) {
+      longPollWaiters.delete(key);
+      for (const wake of waiters) wake();
+    }
+    const subs = sseSubscribers.get(key);
+    if (subs) {
+      for (const sub of [...subs]) {
+        if (sub.res.writableEnded || sub.res.destroyed) {
+          subs.delete(sub);
+          continue;
+        }
+        const newChunks = entry.bodies.filter((_, i) => entry.offsets[i]! >= sub.cursor);
+        if (newChunks.length === 0) continue;
+        for (const chunk of newChunks) {
+          const b64 = Buffer.from(chunk).toString('base64');
+          sub.res.write(`event: data\ndata: ${b64}\n\n`);
+        }
+        sub.cursor = entry.totalBytes;
+        if (!sub.isEphemeral) {
+          sub.res.write(
+            `event: control\ndata: ${JSON.stringify({
+              streamNextOffset: formatOffset(entry.totalBytes),
+              upToDate: true,
+            })}\n\n`
+          );
+        }
+      }
+    }
+  };
+
+  const appendToKey = (key: string, body: Uint8Array): { prev: number; next: number } => {
+    const entry = ensureStream(key);
+    const prev = entry.totalBytes;
+    entry.bodies.push(body);
+    entry.offsets.push(prev);
+    entry.totalBytes += body.byteLength;
+    pushToSubscribers(key, entry);
+    return { prev, next: entry.totalBytes };
+  };
+
+  const readBody = async (req: http.IncomingMessage): Promise<Buffer> => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  };
+
+  let baseUrl = '';
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? '/', baseUrl || 'http://127.0.0.1');
+      const method = (req.method ?? 'GET').toUpperCase();
+      if (url.searchParams.get('live') !== 'sse') {
+        res.setHeader('Connection', 'close');
+      }
+
+      if (url.pathname === '/api/time') {
+        requests.push({ method, url: req.url ?? '/' });
+        const now = Date.now();
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ now, timestamp: now, serverTimeMs: now }));
+        return;
+      }
+
+      if (url.pathname === '/api/loro-streams/token') {
+        requests.push({ method, url: req.url ?? '/' });
+        await readBody(req);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            token: 'parity-cloud-streams-token',
+            expiresIn: 3600,
+            gatewayBaseUrl: baseUrl,
+          })
+        );
+        return;
+      }
+
+      if (
+        url.pathname === '/api/query' ||
+        url.pathname === '/api/mutation' ||
+        url.pathname === '/api/action'
+      ) {
+        const raw = await readBody(req);
+        const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+        const convexPath: string = String(body.path ?? '');
+        requests.push({ method, url: url.pathname, convexPath });
+        const value = resolveConvexFunction(convexPath);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'success', value }));
+        return;
+      }
+
+      if (url.pathname.startsWith('/ds/')) {
+        const ephemeral = url.searchParams.get('ephemeral');
+        const isBootstrap = url.pathname.endsWith('/bootstrap');
+        const isSnapshot = url.pathname.endsWith('/snapshot');
+        const basePath = isBootstrap
+          ? url.pathname.slice(0, -'/bootstrap'.length)
+          : isSnapshot
+            ? url.pathname.slice(0, -'/snapshot'.length)
+            : url.pathname;
+        const key = ephemeral ? `${basePath}?ephemeral=${ephemeral}` : basePath;
+        requests.push({ method, url: `${url.pathname}${url.search}` });
+
+        if (isSnapshot) {
+          if (method === 'PUT' || method === 'POST') {
+            await readBody(req);
+            const entry = ensureStream(key);
+            res.writeHead(200, { 'Stream-Next-Offset': formatOffset(entry.totalBytes) });
+            res.end();
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+
+        if (isBootstrap && method === 'GET') {
+          const entry = ensureStream(key);
+          const boundary = 'lodyparityboundary';
+          const parts: Buffer[] = [];
+          parts.push(
+            Buffer.from(`--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n\r\n`, 'utf8')
+          );
+          for (const chunk of entry.bodies) {
+            parts.push(
+              Buffer.from(`--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`, 'utf8'),
+              Buffer.from(chunk),
+              Buffer.from('\r\n', 'utf8')
+            );
+          }
+          parts.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
+          const bodyBuf = Buffer.concat(parts);
+          res.writeHead(200, {
+            'Content-Type': `multipart/mixed; boundary=${boundary}`,
+            'Stream-Next-Offset': formatOffset(entry.totalBytes),
+            'Stream-Snapshot-Offset': '-1',
+            'Stream-Up-To-Date': 'true',
+          });
+          res.end(bodyBuf);
+          return;
+        }
+
+        if (method === 'PUT') {
+          const existed = streams.has(key);
+          const ct = req.headers['content-type'] ?? 'application/octet-stream';
+          const entry = ensureStream(key, String(ct));
+          const body = await readBody(req);
+          if (body.length > 0 && !existed) {
+            entry.bodies.push(new Uint8Array(body));
+            entry.offsets.push(0);
+            entry.totalBytes = body.byteLength;
+            pushToSubscribers(key, entry);
+          }
+          res.writeHead(existed ? 200 : 201, {
+            'Content-Type': entry.contentType,
+            'Stream-Next-Offset': formatOffset(entry.totalBytes),
+          });
+          res.end();
+          return;
+        }
+
+        if (method === 'HEAD') {
+          const entry = ensureStream(key);
+          res.writeHead(200, {
+            'Content-Type': entry.contentType,
+            'Stream-Next-Offset': formatOffset(entry.totalBytes),
+          });
+          res.end();
+          return;
+        }
+
+        if (method === 'POST') {
+          const body = await readBody(req);
+          const { prev, next } = appendToKey(key, new Uint8Array(body));
+          res.writeHead(204, {
+            'Stream-Next-Offset': formatOffset(next),
+            'Stream-Prev-Offset': formatOffset(prev),
+          });
+          res.end();
+          return;
+        }
+
+        if (method === 'GET') {
+          const entry = ensureStream(key);
+          const live = url.searchParams.get('live');
+          const offsetParam = url.searchParams.get('offset');
+          const startFrom =
+            offsetParam === 'now'
+              ? entry.totalBytes
+              : offsetParam && offsetParam !== '-1'
+                ? Number(offsetParam)
+                : 0;
+
+          if (live === 'sse') {
+            const isEphemeral = Boolean(ephemeral);
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream',
+              'Cache-Control': 'no-cache',
+              Connection: 'keep-alive',
+              'Stream-SSE-Data-Encoding': 'base64',
+              'Stream-Next-Offset': formatOffset(entry.totalBytes),
+              'Stream-Content-Offset': formatOffset(startFrom),
+            });
+            if (isEphemeral) {
+              // Ephemeral SSE protocol: first event MUST be `event: bootstrap` with merged EphemeralStore state
+              let initial: Buffer = Buffer.alloc(0);
+              if (entry.bodies.length > 0) {
+                try {
+                  const mergedEph = new EphemeralStore(120_000);
+                  for (const b of entry.bodies) {
+                    if (b.byteLength > 0) mergedEph.apply(b);
+                  }
+                  initial = Buffer.from(mergedEph.encodeAll());
+                } catch {
+                  initial = Buffer.from(entry.bodies[entry.bodies.length - 1]!);
+                }
+              }
+              res.write(`event: bootstrap\ndata: ${initial.toString('base64')}\n\n`);
+            } else {
+              const missed = entry.bodies.filter((_, i) => entry.offsets[i]! >= startFrom);
+              for (const chunk of missed) {
+                res.write(`event: data\ndata: ${Buffer.from(chunk).toString('base64')}\n\n`);
+              }
+              res.write(
+                `event: control\ndata: ${JSON.stringify({
+                  streamNextOffset: formatOffset(entry.totalBytes),
+                  upToDate: true,
+                })}\n\n`
+              );
+            }
+            const sub: SseSubscriber = { res, cursor: entry.totalBytes, isEphemeral };
+            let set = sseSubscribers.get(key);
+            if (!set) {
+              set = new Set();
+              sseSubscribers.set(key, set);
+            }
+            set.add(sub);
+            req.once('close', () => {
+              sseSubscribers.get(key)?.delete(sub);
+            });
+            return;
+          }
+
+          if (live === 'long-poll' && startFrom >= entry.totalBytes) {
+            await new Promise<void>((resolve) => {
+              let done = false;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                longPollWaiters.get(key)?.delete(finish);
+                resolve();
+              };
+              const timer = setTimeout(finish, 15_000);
+              let set = longPollWaiters.get(key);
+              if (!set) {
+                set = new Set();
+                longPollWaiters.set(key, set);
+              }
+              set.add(finish);
+              req.once('close', finish);
+            });
+          }
+
+          const slice = entry.bodies.filter((_, i) => entry.offsets[i]! >= startFrom);
+          const merged = Buffer.concat(slice.map((b) => Buffer.from(b)));
+          res.writeHead(200, {
+            'Content-Type': entry.contentType,
+            'Stream-Next-Offset': formatOffset(entry.totalBytes),
+            'Stream-Up-To-Date': 'true',
+          });
+          res.end(merged);
+          return;
+        }
+      }
+
+      requests.push({ method, url: req.url ?? '/' });
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not_found', path: url.pathname }));
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: String(err) }));
+      }
+    }
+  });
+
+  // Convex WebSocket Sync protocol at /api/<version>/sync
+  const wss = new WebSocketServer({ noServer: true });
+  const wsSockets = new Set<any>();
+
+  server.on('upgrade', (req, socket, head) => {
+    const url = req.url ?? '';
+    if (/^\/api\/[^/]+\/sync(\?|$)/.test(url)) {
+      wss.handleUpgrade(req, socket, head, (ws: any) => {
+        wsSockets.add(ws);
+        ws.on('close', () => wsSockets.delete(ws));
+        let querySetVersion = 0;
+        let identityVersion = 0;
+        let ts = 0n;
+
+        ws.on('message', (data: Buffer | string) => {
+          try {
+            const msg = JSON.parse(data.toString('utf8'));
+            if (msg.type === 'Connect') {
+              requests.push({ method: 'WS', url, convexPath: 'Connect' });
+              return;
+            }
+            if (msg.type === 'Authenticate') {
+              const startVersion = {
+                querySet: querySetVersion,
+                ts: encodeU64LeBase64(ts),
+                identity: identityVersion,
+              };
+              identityVersion = (msg.baseVersion ?? identityVersion) + 1;
+              ts += 1n;
+              const endVersion = {
+                querySet: querySetVersion,
+                ts: encodeU64LeBase64(ts),
+                identity: identityVersion,
+              };
+              ws.send(
+                JSON.stringify({
+                  type: 'Transition',
+                  startVersion,
+                  endVersion,
+                  modifications: [],
+                })
+              );
+              return;
+            }
+            if (msg.type === 'ModifyQuerySet') {
+              const startVersion = {
+                querySet: querySetVersion,
+                ts: encodeU64LeBase64(ts),
+                identity: identityVersion,
+              };
+              const outMods: any[] = [];
+              for (const m of msg.modifications ?? []) {
+                if (m.type === 'Add') {
+                  const udfPath = String(m.udfPath ?? '');
+                  requests.push({ method: 'WS', url, convexPath: udfPath });
+                  const value = resolveConvexFunction(udfPath);
+                  outMods.push({
+                    type: 'QueryUpdated',
+                    queryId: m.queryId,
+                    value,
+                    logLines: [],
+                    journal: null,
+                  });
+                } else if (m.type === 'Remove') {
+                  outMods.push({
+                    type: 'QueryRemoved',
+                    queryId: m.queryId,
+                  });
+                }
+              }
+              querySetVersion = msg.newVersion ?? querySetVersion + 1;
+              ts += 1n;
+              const endVersion = {
+                querySet: querySetVersion,
+                ts: encodeU64LeBase64(ts),
+                identity: identityVersion,
+              };
+              ws.send(
+                JSON.stringify({
+                  type: 'Transition',
+                  startVersion,
+                  endVersion,
+                  modifications: outMods,
+                })
+              );
+              return;
+            }
+            if (msg.type === 'Mutation') {
+              const udfPath = String(msg.udfPath ?? '');
+              requests.push({ method: 'WS', url, convexPath: udfPath });
+              const result = resolveConvexFunction(udfPath);
+              ts += 1n;
+              ws.send(
+                JSON.stringify({
+                  type: 'MutationResponse',
+                  requestId: msg.requestId,
+                  success: true,
+                  result,
+                  ts: encodeU64LeBase64(ts),
+                  logLines: [],
+                })
+              );
+              return;
+            }
+            if (msg.type === 'Action') {
+              const udfPath = String(msg.udfPath ?? '');
+              requests.push({ method: 'WS', url, convexPath: udfPath });
+              const result = resolveConvexFunction(udfPath);
+              ws.send(
+                JSON.stringify({
+                  type: 'ActionResponse',
+                  requestId: msg.requestId,
+                  success: true,
+                  result,
+                  logLines: [],
+                })
+              );
+              return;
+            }
+          } catch {}
+        });
+      });
+      return;
+    }
+    socket.destroy();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as net.AddressInfo).port;
+  baseUrl = `http://127.0.0.1:${port}`;
+
+  return {
+    baseUrl,
+    workspaceId: opts.workspaceId,
+    userId: opts.userId,
+    requests,
+    streams,
+    appendRaw: (bucket, streamId, body, ephemeral) => {
+      const base = `/ds/${encodeURIComponent(bucket)}/${encodeURIComponent(streamId)}`;
+      const key = ephemeral ? `${base}?ephemeral=${ephemeral}` : base;
+      appendToKey(key, body);
+    },
+    close: async () => {
+      for (const ws of wsSockets) {
+        try {
+          ws.close();
+        } catch {}
+      }
+      wsSockets.clear();
+      wss.close();
+      for (const subs of sseSubscribers.values()) {
+        for (const sub of subs) {
+          sub.res.end();
+        }
+      }
+      sseSubscribers.clear();
+      for (const waiters of longPollWaiters.values()) {
+        for (const wake of waiters) wake();
+      }
+      longPollWaiters.clear();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
