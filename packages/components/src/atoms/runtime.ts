@@ -489,6 +489,10 @@ export type WorkspaceRuntime = {
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
   ) => Promise<string>;
+  /** Encrypted only: this device's signed permission response, written beside the outcome. */
+  signPermissionResponse?: (
+    input: import('@lody/platform').SignPermissionResponseInput
+  ) => Promise<string>;
   /** Native original preparation plus an encrypted acceleration attempt; durable activation remains independent. */
   prepareEncryptedDispatch?: (
     machineId: string,
