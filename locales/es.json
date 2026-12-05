@@ -5434,6 +5434,7 @@
   "schedules.new": "Nueva programación",
   "schedules.search": "Buscar programaciones",
   "schedules.loading": "Cargando programaciones…",
+  "schedules.syncPending": "Esperando a que se sincronice el estado más reciente de las programaciones. Se actualizará automáticamente al reconectarse.",
   "schedules.loadError": "No se pudieron cargar las programaciones.",
   "schedules.syncError": "No se pudieron sincronizar las programaciones. Se muestran las tareas guardadas.",
   "schedules.retry": "Reintentar",

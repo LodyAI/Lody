@@ -5434,6 +5434,7 @@
   "schedules.new": "Nouvelle planification",
   "schedules.search": "Rechercher des planifications",
   "schedules.loading": "Chargement des planifications…",
+  "schedules.syncPending": "En attente de la synchronisation du dernier état des planifications. Il se met à jour automatiquement une fois connecté.",
   "schedules.loadError": "Impossible de charger les planifications.",
   "schedules.syncError": "Impossible de synchroniser les planifications. Affichage des tâches enregistrées.",
   "schedules.retry": "Réessayer",

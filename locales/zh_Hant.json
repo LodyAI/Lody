@@ -5565,6 +5565,7 @@
   "schedules.new": "新增排程",
   "schedules.search": "搜尋排程",
   "schedules.loading": "正在載入排程…",
+  "schedules.syncPending": "正在等待最新的排程狀態同步。連線恢復後會自動更新。",
   "schedules.loadError": "無法載入排程。",
   "schedules.syncError": "無法同步排程，目前顯示已儲存的任務。",
   "schedules.retry": "重試",

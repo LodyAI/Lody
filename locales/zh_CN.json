@@ -5567,6 +5567,7 @@
   "schedules.new": "新建定时任务",
   "schedules.search": "搜索定时任务",
   "schedules.loading": "正在加载定时任务…",
+  "schedules.syncPending": "正在等待最新的定时任务状态同步。连接恢复后会自动更新。",
   "schedules.loadError": "无法加载定时任务。",
   "schedules.syncError": "定时任务同步失败，正在显示已保存的任务。",
   "schedules.retry": "重试",

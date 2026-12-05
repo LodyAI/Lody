@@ -5433,6 +5433,7 @@
   "schedules.new": "새 스케줄",
   "schedules.search": "스케줄 검색",
   "schedules.loading": "스케줄 불러오는 중…",
+  "schedules.syncPending": "최신 스케줄 상태 동기화를 기다리는 중입니다. 연결되면 자동으로 업데이트됩니다.",
   "schedules.loadError": "스케줄을 불러올 수 없습니다.",
   "schedules.syncError": "스케줄을 동기화할 수 없습니다. 저장된 작업을 표시합니다.",
   "schedules.retry": "다시 시도",

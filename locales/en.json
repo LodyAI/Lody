@@ -5568,6 +5568,7 @@
   "schedules.new": "New schedule",
   "schedules.search": "Search schedules",
   "schedules.loading": "Loading schedules…",
+  "schedules.syncPending": "Waiting for the latest schedule state to sync. It updates automatically once connected.",
   "schedules.loadError": "Schedules could not be loaded.",
   "schedules.syncError": "Schedules could not be synced. Showing saved tasks.",
   "schedules.retry": "Retry",

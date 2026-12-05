@@ -5433,6 +5433,7 @@
   "schedules.new": "新規スケジュール",
   "schedules.search": "スケジュールを検索",
   "schedules.loading": "スケジュールを読み込み中…",
+  "schedules.syncPending": "最新のスケジュール状態の同期を待っています。接続すると自動的に更新されます。",
   "schedules.loadError": "スケジュールを読み込めませんでした。",
   "schedules.syncError": "スケジュールを同期できませんでした。保存済みのタスクを表示しています。",
   "schedules.retry": "再試行",
