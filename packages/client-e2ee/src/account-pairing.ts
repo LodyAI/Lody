@@ -58,7 +58,7 @@ const invitation = z.object({
   mailboxPreview: z
     .object({
       epoch: z.number().int().nonnegative(),
-      items: z.array(z.object({ sender: hash, frameHex: bytes.max(1024) })).max(100),
+      items: z.array(z.object({ sender: hash, frameHex: bytes.max(4096) })).max(100),
       next: z.null(),
       slot: mailboxStatus,
     })

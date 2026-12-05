@@ -31,7 +31,7 @@ describe('applyAcpSessionRunConfig', () => {
       onUpdateMessage: (notification) => updates.push(notification),
       onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });
-    Object.assign(agentClient, { connection: {} });
+    Object.assign(agentClient, { transport: { kind: 'v1', lodyCapabilities: {} } });
     agentClient.adoptPreparedSession({
       sessionId: 'acp-commands',
       availableCommands: [{ name: 'review', description: 'Review' }],

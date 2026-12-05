@@ -165,7 +165,10 @@ describe('iroh route', () => {
     streamsFail?: boolean;
     streamsUnverified?: boolean;
     clientFail?: boolean;
+    admitSend?: () => Promise<void>;
+    gatewayFailures?: number;
   }) => {
+    let gatewayFailures = options.gatewayFailures ?? 0;
     const appended = Promise.withResolvers<{ id: string; frame: string }>();
     const appendedFrames: { id: string; frame: string }[] = [];
     const calls: { machineId: string; envelope: { id: string; frame: string } }[] = [];
@@ -189,6 +192,10 @@ describe('iroh route', () => {
       appendJson: async (_stream: string, value: { id: string; frame: string }) => {
         appendedFrames.push(value);
         appended.resolve(value);
+        if (gatewayFailures > 0) {
+          gatewayFailures--;
+          throw Object.assign(new Error('gateway'), { status: 503 });
+        }
         if (options.streamsFail) throw new Error('streams rejected');
         await readerReady.promise;
         replyBatch({
@@ -213,6 +220,7 @@ describe('iroh route', () => {
         if (options.clientFail) throw new Error('streams token unavailable');
         return client;
       },
+      ...(options.admitSend ? { admitSend: options.admitSend } : {}),
       iroh: options.unavailable
         ? undefined
         : {
@@ -374,6 +382,64 @@ describe('iroh route', () => {
     } finally {
       await dispatcher.close();
     }
+  });
+
+  describe('an upgrade-required halt raised after preparation stops every later send', () => {
+    /** Admits the first `allowed` sends, then refuses as the host's halt does. */
+    const haltAfter = (allowed: number) => {
+      let admitted = 0;
+      return async () => {
+        if (admitted++ >= allowed) throw new Error('e2ee_upgrade-required');
+      };
+    };
+    it('before the iroh call', async () => {
+      const t = setup({ ready: true, admitSend: haltAfter(0) });
+      try {
+        const prepared = await t.dispatcher.prepare('machine-1', input('one'));
+        await expect(prepared.send()).rejects.toThrow('e2ee_upgrade-required');
+        expect(t.calls).toEqual([]);
+        expect(t.appendedFrames).toEqual([]);
+      } finally {
+        await t.dispatcher.close();
+      }
+    });
+    it('before the Streams fallback of a failed iroh call', async () => {
+      const t = setup({
+        ready: true,
+        call: () => Promise.reject(new Error('iroh_call')),
+        admitSend: haltAfter(1),
+      });
+      try {
+        const prepared = await t.dispatcher.prepare('machine-1', input('one'));
+        expect(await prepared.send().catch(() => null)).toBeNull();
+        expect(t.calls).toHaveLength(1);
+        expect(t.appendedFrames).toEqual([]);
+      } finally {
+        await t.dispatcher.close();
+      }
+    });
+    it('before a later chunk', async () => {
+      const frames = ['ab'.repeat(200), 'cd'.repeat(200)];
+      // Streams route entry, then the first chunk's append; the second chunk is refused.
+      const t = setup({ ready: true, frames, admitSend: haltAfter(2) });
+      try {
+        const prepared = await t.dispatcher.prepare('machine-1', input('one'));
+        expect(await prepared.send().catch(() => null)).toBeNull();
+        expect(t.appendedFrames).toEqual([{ id: '44'.repeat(16), frame: frames[0] }]);
+      } finally {
+        await t.dispatcher.close();
+      }
+    });
+    it('before a gateway retry', async () => {
+      const t = setup({ ready: false, gatewayFailures: 1, admitSend: haltAfter(2) });
+      try {
+        const prepared = await t.dispatcher.prepare('machine-1', input('one'));
+        expect(await prepared.send().catch(() => null)).toBeNull();
+        expect(t.appendedFrames).toHaveLength(1);
+      } finally {
+        await t.dispatcher.close();
+      }
+    });
   });
 
   it('keeps chunked originals on Streams', async () => {

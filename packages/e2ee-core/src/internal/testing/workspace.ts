@@ -5,7 +5,8 @@
 import { Context, Effect, Layer, Schema } from 'effect';
 import type { GenesisHash } from '../foundation/bytes';
 import type { DeviceSigner } from '../foundation/signing';
-import type { LedgerCheckpoint } from '../ledger';
+import type { DeviceKeySigner } from '../crypto/device-signer';
+import type { LedgerTip } from '../ledger';
 import type { LedgerFeedState } from '../ledger/feed-page';
 import { LedgerSubmission } from '../submission';
 import { WorkspaceControl } from '../workspace/control';
@@ -18,10 +19,11 @@ import type { makeSqliteKeyDistribution } from './components';
 export const makeWorkspaceControlHandle = (input: {
   readonly genesis: GenesisHash;
   readonly signer: DeviceSigner;
-  readonly checkpoint: () => Effect.Effect<LedgerCheckpoint, unknown>;
+  readonly ledgerSigner: DeviceKeySigner;
+  readonly checkpoint: () => Effect.Effect<LedgerTip, unknown>;
   readonly client: {
     current(): Effect.Effect<LedgerFeedState, unknown>;
-    read(checkpoint: LedgerCheckpoint): Effect.Effect<LedgerFeedState, unknown>;
+    read(checkpoint: LedgerTip): Effect.Effect<LedgerFeedState, unknown>;
   };
   readonly journal: SubmissionJournal['Service'];
   readonly remote: LedgerLog['Service'];
@@ -44,6 +46,7 @@ export const makeWorkspaceControlHandle = (input: {
             Layer.succeed(WorkspaceScope, { genesis: input.genesis }),
             Layer.succeed(DeviceIdentity, {
               signer: input.signer,
+              ledgerSigner: input.ledgerSigner,
               encryptionKeyPair: {} as CryptoKeyPair,
             })
           )

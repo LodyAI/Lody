@@ -32,7 +32,7 @@ const output = await Effect.runPromise(
           path: keysPath,
           mode: 'open',
           genesis: owner.genesis,
-          recipient: body.signer,
+          recipient: Result.getOrThrow(Bytes.signingPublicKey(body.keyBundle.transportPublicKey)),
           ledger: () => Effect.succeed(current.view),
           protector: labSyntheticProtector,
         });

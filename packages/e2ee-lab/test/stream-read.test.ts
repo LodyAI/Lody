@@ -1,5 +1,5 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { join } from 'node:path';
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { Bytes } from '@lody/e2ee-core';
 import { extendLedger, hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { prepareDeviceAdmission, prepareLedgerCommand } from '@lody/e2ee-core/protocol';
@@ -10,11 +10,12 @@ import { createServer, type Server } from 'node:http';
 import Database from 'better-sqlite3';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
-import { fixture, options } from './ledger-fixture';
+import { fixture, options, xwingPk } from './ledger-fixture';
 import { makeLabStreamReader } from '../src/platform/stream-read';
 import { makeAuthenticatedLabMailbox } from './authenticated-mailbox-fixture';
 import { makeLabSdkOwner } from '../src/platform/sdk-owner';
 import { makeLabLedgerClient } from '../src/platform/ledger-client';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 const ok = Result.getOrThrow;
 async function readFixture() {
   const f = await fixture(),
@@ -115,7 +116,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             expect(Result.isFailure(yield* Effect.result(client.read(f.checkpoint)))).toBe(true);
             const retained = yield* client.current();
             expect(retained.offset).toBe(first.offset);
-            expect(retained.view.length).toBe(2);
+            expect(retained.view.length).toBe(3);
             expect(retained.view.head.equals(first.view.head)).toBe(true);
           })
         )
@@ -226,6 +227,25 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
       await f.close();
     }
   });
+  it('starts owned SDK work synchronously, with no microtask between the final check and transport', async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const owner = yield* makeLabSdkOwner(() => ({ close: async () => undefined }));
+          let started = false;
+          const fiber = Effect.runFork(
+            owner.invoke(async () => {
+              started = true;
+              return 1;
+            })
+          );
+          expect(started).toBe(true);
+          expect(yield* Fiber.join(fiber)).toBe(1);
+        })
+      )
+    );
+  });
+
   it('refuses snapshot redirects to another origin/Org/stream without touching actual endpoint storage', async () => {
     const f = await readFixture(),
       db = new Database(join(f.dir, 'redirect-audit.sqlite'));
@@ -324,23 +344,8 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const key = createPrivateKey({
-      key: Buffer.concat([
-        Buffer.from('302e020100300506032b657004220420', 'hex'),
-        Buffer.alloc(32, 121),
-      ]),
-      format: 'der',
-      type: 'pkcs8',
-    });
-    const machine = {
-      publicKey: ok(
-        Bytes.signingPublicKey(
-          new Uint8Array(createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32))
-        )
-      ),
-      sign: (message: Uint8Array) =>
-        Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, key))))),
-    };
+    const fixtureMachine = testDevice(121);
+    const machine = { ...fixtureMachine, sign: fixtureMachine.signer.sign };
     try {
       await Effect.runPromise(
         Effect.scoped(
@@ -348,17 +353,16 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             const admit = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(122))),
               kind: 'machine',
               machineId: 'synthetic-machine',
-              signer: machine,
+              signer: machine.ledgerSigner,
             });
             const admission = yield* signLedgerRecord(
-              ok(prepareLedgerCommand(f.view, f.owner.publicKey, admit)),
-              f.owner
+              ok(prepareLedgerCommand(f.view, f.owner.deviceId, admit.command)),
+              f.owner.ledgerSigner
             );
             let current = ok(
-              extendLedger(f.view, [admission], { head: hashRecordBytes(admission), length: 3 })
+              extendLedger(f.view, [admission], { head: hashRecordBytes(admission), length: 4 })
             );
             expect(
               (yield* Effect.promise(() =>
@@ -414,18 +418,18 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             });
             const before = yield* client.current();
             const worker = yield* Effect.result(
-              client.read({ head: current.head, length: 3 })
+              client.read({ head: current.head, length: 4 })
             ).pipe(Effect.forkChild);
             yield* Effect.addFinalizer(() => Effect.sync(release));
             yield* Deferred.await(entered);
             const revoked = yield* signLedgerRecord(
               ok(
-                prepareLedgerCommand(current, f.owner.publicKey, {
+                prepareLedgerCommand(current, f.owner.deviceId, {
                   _tag: 'RevokeDevice',
-                  target: machine.publicKey,
+                  target: machine.deviceId,
                 })
               ),
-              f.owner
+              f.owner.ledgerSigner
             );
             expect(
               (yield* Effect.promise(() =>
@@ -438,19 +442,17 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
               )).ok
             ).toBe(true);
             current = ok(
-              extendLedger(current, [revoked], { head: hashRecordBytes(revoked), length: 4 })
+              extendLedger(current, [revoked], { head: hashRecordBytes(revoked), length: 5 })
             );
             release();
             const prior = yield* Fiber.join(worker);
             expect(Result.isSuccess(prior)).toBe(true);
-            if (Result.isSuccess(prior)) expect(prior.success.view.length).toBe(3);
-            const observed = yield* client.read({ head: current.head, length: 4 });
+            if (Result.isSuccess(prior)) expect(prior.success.view.length).toBe(4);
+            const observed = yield* client.read({ head: current.head, length: 5 });
             expect(observed.view.head.equals(current.head)).toBe(true);
-            expect(observed.view.length).toBe(4);
+            expect(observed.view.length).toBe(5);
             expect(
-              observed.view
-                .inspectState()
-                .devices.has(Buffer.from(machine.publicKey.toBytes()).toString('hex'))
+              deviceByTransportKey(observed.view.inspectState(), machine.publicKey) !== undefined
             ).toBe(false);
             expect(observed.offset).not.toBe(before.offset);
             const denied = yield* Effect.promise(() => auth.fetch(url.replace(/control$/, 'loro')));

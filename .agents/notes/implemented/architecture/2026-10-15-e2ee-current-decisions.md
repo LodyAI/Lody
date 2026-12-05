@@ -12,6 +12,9 @@ fix and parent synchronization. Most repeated module contracts or stale validati
 counts. This record consolidates the choices that still explain the current
 implementation; module READMEs own behavior, and the manifest owns source disposition.
 Pending protocol and product decisions remain [separate proposals](../../proposed/architecture/2026-10-15-e2ee-open-contracts.md).
+A [2026-12-03 proposal](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+would replace inviter-pinned snapshot endorsement with ledger checkpoints anchored by each
+entry path, and Ed25519 content-frame signatures with ECDSA-P384.
 
 ## Current format only
 

@@ -832,3 +832,22 @@ TanStack 对惯性中命令的处理（iOS 27、Android）、WebKit 滚轮保持
 适配器用例在 `tests/engine-conversation-scroller.test.tsx`。
 
 PR：[#3630](https://github.com/LodyAI/Lody/pull/3630)。
+
+## 显式触摸与位移状态机（2026-12-05）
+
+**故障。** 在移动端 Safari / WKWebView 上，向上滚动并水合增长中的长对话时，对话可能卡在中间某个位置且后续所有向上滑动都无法继续上滚。阅读位置上方的内容增长会累积正原点位移（`contentShift > 0`、`marginTop = -contentShift`），使 `[0, contentShift)` 的逻辑历史位于物理 `scrollTop = 0` 之上而无法直接滚动到达。在声明支持 `onscrollend` 的宿主上，当拖动或惯性到达物理 `scrollTop = 0` 后，松手时若 `touchScrolled = true`，引擎进入 `momentum = true` 且未启动超时看门狗；由于在 `scrollTop = 0` 处（或位移小于浏览器 touch slop、或零速停住后松手）不会发生实际滚动，浏览器按规范不会触发 `scrollend`，后续每次向上滑动都会在 `scrollTop = 0` 重新进入 `touchActive → momentum`，导致正位移永久无法归并。快速连续上滑（间隔小于 150ms）也会在不支持 `scrollend` 的宿主上反复取消尾段计时器而锁死。
+
+同一套隐式状态机还存在四个关联缺陷：
+
+- `isSettled()` 仅在位移后坐标系检查 `targetScrollTop()`，忽略了待归并的原点位移。
+- `writePhase` 写入后若触发 `requestCoverageCommit(tx)`，未刷新 `tx.sampled` 与 `tx.logicalSampled`，补充提交可能对同一次相对补偿重复执行 `scrollBy`。
+- 不支持原生 `scrollend` 的宿主在 `origin-settle` 写入前打开 `lateFlingUntil`，使自身程序化归并产生的 `scroll` 事件被误判为迟到惯性而重新置位 `momentum = true`；外部输入与命令也没有取消尾段与迟到窗口。
+- `decideOriginShift` 仅按 `logicalSampled` 而非 `min(logicalSampled, target)` 检查负位移空隙，导致 `follow` 模式下上方收缩写入可能将视口带入前部空隙。
+
+**决定。** 将分散在 `controller.ts` 与 `engine-conversation-scroller.tsx` 的 13 个松散输入/尾段状态字段替换为 `packages/components/src/lib/conversation-scroll/input-state.ts` 中的显式可辨别联合状态机与纯状态转移函数：
+
+- `InputState`（`idle | pointer | settling | discrete | touch-dragging | touch-momentum`）取代 `pointerHeld`、`touchActive`、`momentum`、`readerInput`、`readerInputFrame`、`gesture`、`momentumStats`、`compensationPendingCheck` 和 `scrolledSinceCompensation`。
+- `TouchAdapterState`（`idle | dragging | momentum-tail | late-fling-window`）与全函数 `stepTouchAdapter` 取代 `touchOrigin`、`touchScrolled`、`tail` 和 `lateFlingUntil`。有界看门狗在**所有**宿主上启用（等待抬手后首个滚动事件或无原生 `scrollend` 时为 150ms；原生 `scrollend` 宿主收到滚动事件后为 300ms 兜底），忽略自身写入回声（`controller.isExpectedScrollEvent()`），在存在待归并位移时不开启 `late-fling-window`，并由外部输入、滚轮、键盘、指针和句柄命令统一取消。
+- `decideOriginShift` 与 `shouldAbsorbPendingShift` 统一裁决位移归并与延期：在正常范围内于物理 `0` 处开始新触摸或持续 `touch-dragging` 触及物理 `0` 时立即归并正位移（同时保留惯性顶部回弹期间 `prepend-hold` 零写入语义）；负位移空隙约束同时检查 `min(logicalSampled, target)`；存在待归并位移时 `isSettled()` 返回 `false`。
+
+**验证。** `tests/conversation-scroll-engine.test.ts` 新增基于生产代码 `stepTouchAdapter`、`decideOriginShift` 与 `shouldAbsorbPendingShift` 的穷举显式状态模型检验器，分别覆盖 `nativeScrollEnd = true` 与 `false` 两种宿主。对全部可达状态证明：（P1）适配器与控制器耦合不变式；（P2）正常范围内永不出现前部空隙（验证期间据此发现并修复了 `follow` 模式收缩进入空隙的缺陷）；（P3）可保留的相对更新在越界回弹期间零程序化写入；（P4）物理坐标始终合法；（P5）自身写入回声永不重激活惯性；（P6）即使浏览器永不触发 `scrollend`，所有非拖动状态也在有限步内收敛至 `(idle, shift = 0)` 且无静默环；（P7）对任意 `logicalPos > 0` 的正常范围可达状态，单次向上触摸拖动（含物理 `0` 处 0ms 连续快滑）必然严格减小 `logicalPos`。模型与 React 适配器回归测试同时覆盖上述全部具体故障路径。真机 iOS 手感验收仍不在自动化测试范围内。

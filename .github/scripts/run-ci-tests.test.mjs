@@ -7,6 +7,7 @@ import { test } from 'node:test';
 
 import { main, planCiTests, REST_PACKAGE_DIRS, TEST_GROUPS } from './run-ci-tests.mjs';
 import { relatedTestFiles } from './related-test-files.mjs';
+import { selectIrohNative } from './select-iroh-native.mjs';
 
 const affected = (testPackages) => ({ mode: 'affected', runTests: true, testPackages });
 
@@ -202,31 +203,65 @@ void test('skip-tests scope runs nothing; empty affected list fails open to full
   );
 });
 
-void test('--full ignores a scope that would skip the group', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ci-tests-'));
-  const scopePath = join(dir, 'scope.json');
-  writeFileSync(scopePath, JSON.stringify(affected(['@lody/shared'])));
-  const lines = [];
-  main(['node', 'run-ci-tests.mjs', '--scope', scopePath, '--group', 'cli', '--plan'], {
-    log: (line) => lines.push(line),
-  });
-  main(['node', 'run-ci-tests.mjs', '--full', '--group', 'cli', '--plan'], {
-    log: (line) => lines.push(line),
-  });
-  assert.deepEqual(lines, ['run=false', 'run=true']);
+const fullMatrix = [
+  'components 1/2',
+  'components 2/2',
+  'cli 1/2',
+  'cli 2/2',
+  'rest',
+  'e2ee-lab',
+  'electron',
+];
+
+void test('matrix planning selects both shards and represents docs-only as an empty array', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ci-matrix-'));
+  try {
+    const scopePath = join(dir, 'scope.json');
+    function plan(scope, flags = []) {
+      writeFileSync(scopePath, JSON.stringify(scope));
+      const lines = [];
+      main(['node', 'run-ci-tests.mjs', '--scope', scopePath, '--plan-matrix', ...flags], {
+        log: (line) => lines.push(line),
+      });
+      assert.equal(lines.length, 1);
+      return JSON.parse(lines[0]);
+    }
+    const skip = { mode: 'skip-tests', runTests: false, testPackages: [] };
+    assert.deepEqual(plan(skip), []);
+    assert.deepEqual(plan(skip, ['--full']), fullMatrix);
+    assert.deepEqual(plan(affected(['@lody/components', 'lody', '@lody/e2ee-lab'])), [
+      'components 1/2',
+      'components 2/2',
+      'cli 1/2',
+      'cli 2/2',
+      'e2ee-lab',
+    ]);
+    assert.deepEqual(plan(affected(['@lody/shared', '@lody/electron'])), ['rest', 'electron']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-void test('invalid or missing scope file plans the full group', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ci-tests-'));
-  const invalid = join(dir, 'invalid.json');
-  writeFileSync(invalid, '{');
-  const lines = [];
-  for (const scopePath of [join(dir, 'missing.json'), invalid]) {
-    main(['node', 'run-ci-tests.mjs', '--scope', scopePath, '--group', 'components', '--plan'], {
-      log: (line) => lines.push(line),
-    });
+void test('matrix planning fails open for missing, malformed, or contradictory scope', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ci-matrix-'));
+  try {
+    const scopePath = join(dir, 'scope.json');
+    for (const scope of [
+      null,
+      '{',
+      JSON.stringify({ mode: 'skip-tests', runTests: 'false' }),
+      JSON.stringify({ mode: 'affected', runTests: false }),
+      JSON.stringify({ mode: 'affected', runTests: false, testPackages: ['lody'] }),
+      JSON.stringify({ mode: 'affected', runTests: true, testPackages: [null] }),
+    ]) {
+      if (scope !== null) writeFileSync(scopePath, scope);
+      main(['node', 'run-ci-tests.mjs', '--scope', scopePath, '--plan-matrix'], {
+        log: (line) => assert.deepEqual(JSON.parse(line), fullMatrix),
+      });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
-  assert.deepEqual(lines, ['run=true', 'run=true']);
 });
 
 void test('test group planning boots in a fresh checkout before dependency installation', () => {
@@ -243,10 +278,63 @@ void test('test group planning boots in a fresh checkout before dependency insta
     );
     const output = execFileSync(
       process.execPath,
-      ['.github/scripts/run-ci-tests.mjs', '--full', '--group', 'rest', '--plan'],
+      ['.github/scripts/run-ci-tests.mjs', '--full', '--plan-matrix'],
       { cwd: root, encoding: 'utf8' }
     );
-    assert.equal(output.trim(), 'run=true');
+    assert.deepEqual(JSON.parse(output), fullMatrix);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+void test('Linux iroh selection uses the push range, including CLI workspace dependencies', () => {
+  const run = (args, cwd) =>
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  const root = mkdtempSync(join(tmpdir(), 'lody-iroh-ci-'));
+  try {
+    const commitFile = (file, text) => {
+      mkdirSync(join(root, file, '..'), { recursive: true });
+      writeFileSync(join(root, file), text);
+      run(['add', file], root);
+      run(['commit', '-qm', file], root);
+      return run(['rev-parse', 'HEAD'], root);
+    };
+    run(['init', '-q'], root);
+    run(['config', 'user.email', 'ci-test@example.invalid'], root);
+    run(['config', 'user.name', 'CI Test'], root);
+    run(['config', 'commit.gpgsign', 'false'], root);
+    commitFile('pnpm-workspace.yaml', 'packages:\n  - apps/*\n  - packages/*\n');
+    commitFile(
+      'apps/cli/package.json',
+      JSON.stringify({
+        name: 'lody',
+        dependencies: { '@lody/iroh-native': 'workspace:*', '@lody/shared': 'workspace:*' },
+      })
+    );
+    commitFile('packages/iroh-native/package.json', '{"name":"@lody/iroh-native"}');
+    const before = commitFile('packages/shared/package.json', '{"name":"@lody/shared"}');
+    const docs = commitFile('README.md', 'unrelated');
+    assert.equal(selectIrohNative(before, { cwd: root }), false);
+
+    const consumer = commitFile('packages/shared/src/rpc.ts', 'consumer change');
+    commitFile('README.md', 'latest commit is only docs');
+    assert.equal(selectIrohNative(docs, { cwd: root }), true);
+    assert.equal(selectIrohNative(consumer, { cwd: root }), false);
+
+    const desktopConsumer = commitFile(
+      'apps/electron/src/main/services/e2ee-local-pairing.mts',
+      'desktop consumer change'
+    );
+    assert.equal(selectIrohNative(consumer, { cwd: root }), true);
+    commitFile('packages/iroh-native/Cargo.lock', 'native change');
+    assert.equal(selectIrohNative(desktopConsumer, { cwd: root }), true);
+    assert.equal(selectIrohNative('', { cwd: root }), true);
+    assert.equal(selectIrohNative('0'.repeat(40), { cwd: root }), true);
+    assert.equal(selectIrohNative('1'.repeat(40), { cwd: root }), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

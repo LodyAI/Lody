@@ -4,6 +4,10 @@ import {
   localStorageFailureKey,
   requestFailureCode,
 } from '../../lib/e2ee-actionable-failure';
+import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
+import { isElectronRenderer } from '@/lib/electron';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { E2eeWasmUnavailableCard } from '../e2ee/e2ee-wasm-unavailable-card';
 import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -20,6 +24,7 @@ import { useStableSession } from '@/hooks/useStableSession';
 import { E2eeMemberWaitingArt } from '../e2ee/e2ee-illustrations';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { desktopMemberJoinLink, sameMemberOffer } from '@/lib/e2ee-member-offer';
+import { memberOfferWithGenesis } from '@lody/e2ee-client/member';
 import {
   attemptDesktopInviteHandoff,
   canAttemptDesktopInviteHandoff,
@@ -245,6 +250,7 @@ export function E2eeMemberJoinSurface(
   );
 }
 function memberJoinFailureKey(cause: unknown) {
+  if (isWasmUnavailableError(cause)) return 'e2ee.failure.wasmUnavailable.body';
   if (isLocalStorageFailure(cause)) return localStorageFailureKey('team');
   if (
     /^(?:e2ee_)?(?:invite|invitation|member_invitation|member_join)_(?:expired|invalid|not_found|unavailable|rejected)$/.test(
@@ -444,7 +450,9 @@ function JoinSession({
     setBusy(true);
     setError(null);
     try {
-      const result = await runtime.prepareMemberJoin(offer);
+      const result = await runtime.prepareMemberJoin(
+        memberOfferWithGenesis(offer, available?.genesisRecordHex)
+      );
       if (current()) setRequest({ requestId: result.requestId, state: result.state });
     } catch (cause) {
       if (current()) setError(memberJoinFailureKey(cause));
@@ -485,6 +493,9 @@ function JoinSession({
   else if (!available) message = 'e2ee.team.inviteExpired';
   else if (!pinMatches) message = 'e2ee.team.pinMismatch';
   else if (available?.matchesRecipient === false) message = 'e2ee.team.wrongEmail';
+  const wasmUnavailable =
+    (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) ||
+    error === 'e2ee.failure.wasmUnavailable.body';
   const canOpenDesktop = canAttemptDesktopInviteHandoff();
   const descriptionText =
     message === 'e2ee.team.wrongEmail' && available?.recipientEmailMasked
@@ -543,7 +554,9 @@ function JoinSession({
                 </a>
               </p>
             )}
-            {message === 'e2ee.team.waitingKey' ? (
+            {wasmUnavailable ? (
+              <E2eeWasmUnavailableCard />
+            ) : message === 'e2ee.team.waitingKey' ? (
               <div {...stylex.props(styles.waitingPanel)}>
                 <h2 {...stylex.props(styles.waitingTitle)}>
                   <Spinner size="small" />
@@ -601,6 +614,7 @@ function JoinSession({
                 </>
               )}
               {!loading &&
+                !wasmUnavailable &&
                 accountId &&
                 emailVerified &&
                 native &&

@@ -3,6 +3,7 @@ import Database from 'better-sqlite3';
 import { Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setEd25519WasmEnabled } from '@lody/e2ee-core/internal';
+import { withInitialDeclaration, xwingPk } from './ledger-fixture';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Bytes } from '@lody/e2ee-core';
 import {
@@ -26,7 +27,7 @@ import { fixture, history } from './ledger-fixture';
 import { generateDevice } from '../src/platform/device';
 
 const ok = Result.getOrThrow;
-describe('current content-v0 protected snapshots with the released SDK', () => {
+describe('current content-v1 protected snapshots with the released SDK', () => {
   it.each(['loro', 'flock'] as const)(
     'uploads and bootstraps %s, authenticates the host position and preserves failed durable reads',
     async (model) => {
@@ -39,9 +40,8 @@ describe('current content-v0 protected snapshots with the released SDK', () => {
               const genesis = yield* signGenesisRecord({
                 userId: ok(Bytes.userId(new Uint8Array(32).fill(92))),
                 membershipId: f.membership,
-                encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(93))),
                 initialKey: ok(Bytes.epochKey(material)),
-                signer: f.owner,
+                signer: f.owner.ledgerSigner,
               });
               const view = ok(
                 verifyLedger({
@@ -71,7 +71,7 @@ describe('current content-v0 protected snapshots with the released SDK', () => {
                 genesis: genesis.genesis,
                 resource: 'snapshot-document',
                 writeEpoch: 'current' as const,
-                signer: f.owner,
+                signer: f.owner.ledgerSigner,
                 ledger,
                 readEpochKey: keys.read,
                 fetch,
@@ -294,9 +294,8 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
               const genesis = yield* signGenesisRecord({
                 userId: ok(Bytes.userId(new Uint8Array(32).fill(63))),
                 membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(64))),
-                encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(65))),
                 initialKey: old,
-                signer: owner,
+                signer: owner.ledgerSigner,
               });
               let view = ok(
                 verifyLedger({
@@ -305,17 +304,17 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
                   checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
                 })
               );
+              view = (yield* withInitialDeclaration(view, owner.deviceId, owner.ledgerSigner)).view;
               const companion = yield* generateDevice();
               const consent = yield* prepareDeviceAdmission({
                 genesis: genesis.genesis,
                 membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(64))),
-                encryptionPublicKey: companion.enc,
                 kind: 'personal',
-                signer: companion,
+                signer: companion.ledgerSigner,
               });
               const admission = yield* signLedgerRecord(
-                ok(prepareLedgerCommand(view, owner.publicKey, consent)),
-                owner
+                ok(prepareLedgerCommand(view, owner.deviceId, consent.command)),
+                owner.ledgerSigner
               );
               view = ok(
                 extendLedger(view, [admission], {
@@ -345,7 +344,7 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
                 resource: 'document',
                 model: 'loro',
                 writeEpoch: 'current',
-                signer: owner,
+                signer: owner.ledgerSigner,
                 ledger: () => Effect.succeed(view),
                 readEpochKey: () =>
                   Effect.sync(() => ok(Bytes.epochKey(new Uint8Array(32).fill(61)))),
@@ -437,17 +436,17 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
                 if (transition === 'revoke-author')
                   return yield* signLedgerRecord(
                     ok(
-                      prepareLedgerCommand(view, companion.publicKey, {
+                      prepareLedgerCommand(view, companion.deviceId, {
                         _tag: 'RevokeDevice',
-                        target: owner.publicKey,
+                        target: owner.deviceId,
                       })
                     ),
-                    companion
+                    companion.ledgerSigner
                   );
                 const body = ok(
                   encodeCbor([
                     view.head.toBytes(),
-                    owner.publicKey.toBytes(),
+                    owner.deviceId.toBytes(),
                     [
                       7,
                       1,
@@ -463,7 +462,10 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
                     ],
                   ])
                 );
-                return yield* signLedgerRecord(ok(prepareLedgerRecord(view, body)), owner);
+                return yield* signLedgerRecord(
+                  ok(prepareLedgerRecord(view, body)),
+                  owner.ledgerSigner
+                );
               });
               view = ok(
                 extendLedger(view, [record], {
@@ -525,9 +527,8 @@ it('reopens an uncertain snapshot and confirms only its original bytes; older re
           const genesis = yield* signGenesisRecord({
             userId: ok(Bytes.userId(new Uint8Array(32).fill(102))),
             membershipId: f.membership,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(103))),
             initialKey: ok(Bytes.epochKey(secret)),
-            signer: f.owner,
+            signer: f.owner.ledgerSigner,
           });
           const view = ok(
             verifyLedger({
@@ -536,7 +537,13 @@ it('reopens an uncertain snapshot and confirms only its original bytes; older re
               checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
             })
           );
-          const ledger = () => Effect.succeed(view),
+          let ledgerView = view,
+            onLedgerRead: (() => void) | undefined;
+          const ledger = () =>
+              Effect.sync(() => {
+                onLedgerRead?.();
+                return ledgerView;
+              }),
             org = Buffer.from(genesis.genesis.toBytes()).toString('hex');
           expect(
             (yield* Effect.promise(() => fetch(`${f.server.baseUrl}/ds/${org}`, { method: 'PUT' })))
@@ -555,7 +562,7 @@ it('reopens an uncertain snapshot and confirms only its original bytes; older re
             resource: 'durable-snapshot',
             model: 'loro',
             writeEpoch: 'current',
-            signer: f.owner,
+            signer: f.owner.ledgerSigner,
             ledger,
             readEpochKey: () => Effect.sync(() => ok(Bytes.epochKey(secret))),
           });
@@ -609,9 +616,13 @@ it('reopens an uncertain snapshot and confirms only its original bytes; older re
           let puts = 0,
             clock = 0,
             expireAtHead = false;
-          const make = Effect.fnUntraced(function* (mode: 'create' | 'open', loseAck: boolean) {
+          const make = Effect.fnUntraced(function* (
+            mode: 'create' | 'open',
+            loseAck: boolean,
+            path = file
+          ) {
             const store = yield* makeSqliteSnapshotPublication({
-              path: file,
+              path,
               mode,
               genesis: genesis.genesis,
               resource: 'durable-snapshot',
@@ -697,7 +708,12 @@ it('reopens an uncertain snapshot and confirms only its original bytes; older re
           expect((yield* first.store.pending())?.body).toEqual(original);
           expect(puts).toBe(1);
           yield* Scope.close(firstScope, Exit.void);
-          const reopened = yield* make('open', false),
+          const reopenedScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
+            Scope.close(scope, Exit.void)
+          );
+          const reopened = yield* make('open', false).pipe(
+              Effect.provideService(Scope.Scope, reopenedScope)
+            ),
             renewed = { ...credential, token: 'new-authenticated-token' };
           expect(
             (yield* reopened.gateway.resumeSnapshot({
@@ -804,6 +820,114 @@ it('reopens an uncertain snapshot and confirms only its original bytes; older re
             (yield* reopened.gateway.snapshot({ ...request, credential: freshCredential })).status
           ).toBe(204);
           expect(puts).toBe(2);
+
+          yield* Scope.close(reopenedScope, Exit.void);
+          const owned = <A, E>(work: Effect.Effect<A, E, Scope.Scope>) => Effect.scoped(work);
+          // A credential window that ends while the post-verification ledger refresh runs.
+          clock = 0;
+          yield* owned(
+            Effect.gen(function* () {
+              const fresh = yield* make('create', false, join(f.dir, 'expiry.sqlite'));
+              const nextBoundary = Effect.fnUntraced(function* () {
+                expect(
+                  (yield* Effect.promise(() =>
+                    raw.append({
+                      part: { contentType: 'application/octet-stream', body: new Uint8Array([3]) },
+                    })
+                  )).ok
+                ).toBe(true);
+                const tail = yield* Effect.promise(() => raw.head());
+                if (!tail.ok) throw new Error('missing native tail');
+                const at = tail.result.nextOffset;
+                return {
+                  ...request,
+                  credential: renewed,
+                  continuationOffset: at,
+                  body: yield* sealedAt(at),
+                };
+              });
+              let reads = 0;
+              onLedgerRead = () => reads++;
+              const counted = yield* nextBoundary();
+              reads = 0;
+              expect((yield* fresh.gateway.snapshot(counted)).status).toBe(204);
+              const readsPerPut = reads;
+              expect(puts).toBe(3);
+              const expiring = yield* nextBoundary();
+              reads = 0;
+              onLedgerRead = () => {
+                if (++reads === readsPerPut) clock = 1000;
+              };
+              const expired = yield* Effect.result(fresh.gateway.snapshot(expiring));
+              onLedgerRead = undefined;
+              expect(Result.isFailure(expired) && expired.failure).toMatchObject({
+                _tag: 'LabContentGatewayError',
+                status: 403,
+              });
+              expect(puts).toBe(3);
+              expect((yield* fresh.store.lookup(expiring.continuationOffset))?.phase).not.toBe(
+                'Accepted'
+              );
+            })
+          );
+
+          // First registration of the native latest snapshot in a store that never saw it:
+          // a ledger change during its last signature verification must refuse the import.
+          clock = 0;
+          const latestNative = yield* Effect.promise(() => raw.readLatestSnapshot());
+          if (!latestNative.ok || !latestNative.result)
+            throw new Error('missing native latest snapshot');
+          const imported = {
+            ...request,
+            credential: renewed,
+            continuationOffset: latestNative.result.snapshotOffset,
+            body: new Uint8Array(latestNative.result.payload.body as Uint8Array),
+          };
+          const verifyNative = crypto.subtle.verify.bind(crypto.subtle);
+          let verifications = 0;
+          const counting = vi.spyOn(crypto.subtle, 'verify').mockImplementation(async (...args) => {
+            verifications++;
+            return verifyNative(...args);
+          });
+          yield* owned(
+            Effect.gen(function* () {
+              const probe = yield* make('create', false, join(f.dir, 'import-probe.sqlite'));
+              expect((yield* probe.gateway.snapshot(imported)).status).toBe(204);
+            })
+          );
+          counting.mockRestore();
+          const verificationsPerImport = verifications;
+          expect(verificationsPerImport).toBeGreaterThan(0);
+          const foreign = yield* signGenesisRecord({
+            userId: ok(Bytes.userId(new Uint8Array(32).fill(103))),
+            membershipId: f.membership,
+            initialKey: ok(Bytes.epochKey(secret)),
+            signer: f.owner.ledgerSigner,
+          });
+          const foreignView = ok(
+            verifyLedger({
+              anchor: foreign.genesis,
+              records: [foreign.record],
+              checkpoint: { head: hashRecordBytes(foreign.record), length: 1 },
+            })
+          );
+          let seen = 0;
+          const gated = vi.spyOn(crypto.subtle, 'verify').mockImplementation(async (...args) => {
+            const valid = await verifyNative(...args);
+            if (++seen === verificationsPerImport) ledgerView = foreignView;
+            return valid;
+          });
+          yield* owned(
+            Effect.gen(function* () {
+              const target = yield* make('create', false, join(f.dir, 'import-target.sqlite'));
+              const refused = yield* Effect.result(target.gateway.snapshot(imported));
+              gated.mockRestore();
+              ledgerView = view;
+              expect(Result.isFailure(refused)).toBe(true);
+              expect(yield* target.store.lookup(imported.continuationOffset)).toBeNull();
+              expect(yield* target.store.current()).toBeNull();
+            })
+          );
         })
       )
     );

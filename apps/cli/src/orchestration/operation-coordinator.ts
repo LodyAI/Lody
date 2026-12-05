@@ -188,6 +188,9 @@ export class LodyOperationCoordinator {
         return pending;
       },
       report: (cause) => this.options.logger.warn(`[inbox] ${String(cause)}`),
+      onDepthLimited: () => {
+        void this.wake('depth-limited');
+      },
     });
     this.options.executionService.setOperationInbox?.(
       this.inbox,

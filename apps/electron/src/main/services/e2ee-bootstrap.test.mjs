@@ -10,6 +10,7 @@ import {
   accountIdFromUserId,
   Bytes,
   decodeRecord,
+  encodeCbor,
   hashRecordBytes,
   verifyLedger
 } from '@lody/e2ee-core/protocol'
@@ -17,6 +18,7 @@ import { makeDesktopE2eeCustody } from '../e2ee-custody.mts'
 import { makeDesktopE2eeBootstrap } from './e2ee-bootstrap.mts'
 
 // Authenticated synthetic OS storage; this suite does not exercise a user's keychain.
+const hex = (bytes) => Buffer.from(bytes).toString('hex')
 const wrapping = Buffer.alloc(32, 86)
 const safeStorage = {
   isEncryptionAvailable: () => true,
@@ -115,8 +117,9 @@ void test('creation retains real native device keys and epoch0 before returning 
     Effect.gen(function* () {
       const { custody } = yield* openOwner(directory)
       const device = yield* custody.openDevice(genesis)
-      assert.ok(device.publicKey.equals(decoded.body.signer))
-      assert.ok(device.enc.equals(decoded.body.encryptionPublicKey))
+      assert.equal(hex(decoded.body.signer.toBytes()), hex(device.deviceId))
+      assert.equal(hex(decoded.body.keyBundle.transportPublicKey), hex(device.publicKey.toBytes()))
+      assert.equal(hex(decoded.body.keyBundle.encryptionPublicKey), hex(device.enc.toBytes()))
       assert.equal(device.encryption.privateKey.extractable, false)
     })
   )
@@ -337,7 +340,7 @@ void test('device credentials reopen exactly, stay encrypted, and missing origin
   const directory = await fixture(t)
   const prepared = await prepare(directory)
   const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex')))
-  const credential = await execute(
+  const opened = await execute(
     Effect.gen(function* () {
       const { custody, bootstrap } = yield* openOwner(directory)
       yield* bootstrap.recordCreated({
@@ -347,13 +350,14 @@ void test('device credentials reopen exactly, stay encrypted, and missing origin
       })
       const device = yield* custody.openDevice(genesis)
       const value = yield* bootstrap.deviceCredential('credential-workspace')
-      assert.deepEqual(yield* custody.prepareDeviceCredential(genesis, device.publicKey), {
+      assert.deepEqual(yield* custody.prepareDeviceCredential(genesis, device.deviceId), {
         credential: value,
         credentialHash: prepared.deviceCredentialHash
       })
-      return value
+      return { value, deviceId: Buffer.from(device.deviceId).toString('hex') }
     })
   )
+  const { value: credential, deviceId } = opened
   assert.equal(
     createHash('sha256').update(Buffer.from(credential, 'hex')).digest('hex'),
     prepared.deviceCredentialHash
@@ -373,11 +377,7 @@ void test('device credentials reopen exactly, stay encrypted, and missing origin
     assert.equal(bytes.includes(Buffer.from(credential)), false)
   }
   await unlink(
-    join(
-      directory,
-      'custody',
-      `device-credential-${prepared.genesisHashHex}-${Buffer.from(Result.getOrThrow(decodeRecord(Buffer.from(prepared.genesisRecordHex, 'hex'))).body.signer.toBytes()).toString('hex')}.sealed`
-    )
+    join(directory, 'custody', `device-credential-${prepared.genesisHashHex}-${deviceId}.sealed`)
   )
   await assert.rejects(() =>
     execute(
@@ -579,7 +579,7 @@ void test('recovery adoption reuses its durable personal join after admission an
       }
       const first = yield* target.connect(anchor)
       yield* first.submitOriginalAsRecovery(
-        new Uint8Array(64).fill(4),
+        Result.getOrThrow(encodeCbor([[4], new Uint8Array(64).fill(4)])),
         undefined,
         new Uint8Array(32).fill(5)
       )
@@ -623,7 +623,6 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
     const { sqliteRecoveryVaultLocalStore } = await import('@lody/e2ee-core/adapters/node-sqlite')
     const directory = await fixture(t)
     const ok = Result.getOrThrow
-    const hex = (bytes) => Buffer.from(bytes).toString('hex')
     const f = envelopeFixture(0, 100, ok(accountUserId(intent.accountId)).toBytes())
     const records = f.records()
     const view = () =>
@@ -683,12 +682,12 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
             disposeEpochKey(f.secret)
           })
         )
-        const append = (signer, command) =>
+        const append = (device, command) =>
           Effect.gen(function* () {
             records.push(
               yield* signLedgerRecord(
-                ok(prepareLedgerCommand(view(), signer.publicKey, command)),
-                signer
+                ok(prepareLedgerCommand(view(), device.deviceId, command)),
+                device.ledgerSigner
               )
             )
             view()
@@ -711,29 +710,26 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
             wipeRecoveryPackage(bundle)
             if (generation === 0) yield* vault.reserve(reference)
             else yield* vault.replace(reference)
-            yield* append(
-              f.owner.signer,
-              yield* prepareDeviceAdmission({
-                genesis: f.context.genesis,
-                membershipId: ok(Bytes.membershipId(Buffer.from(membershipId, 'hex'))),
-                encryptionPublicKey: identity.encryptionPublicKey,
-                signer: identity,
-                kind: 'recovery'
-              })
-            )
+            const admission = yield* prepareDeviceAdmission({
+              genesis: f.context.genesis,
+              membershipId: ok(Bytes.membershipId(Buffer.from(membershipId, 'hex'))),
+              signer: identity.ledgerSigner,
+              kind: 'recovery'
+            })
+            yield* append(f.owner, admission.command)
             return identity
           })
         const r1 = yield* enroll(0)
         const envelope0 = yield* prepareEpochEnvelope({
-          context: { ...f.context, recipient: r1.publicKey },
+          context: { ...f.context, recipient: ok(Bytes.deviceId(r1.deviceId)) },
           key: f.secret,
-          signer: f.owner.signer,
+          signer: f.owner.ledgerSigner,
           ledger: () => Effect.sync(view)
         })
         const body = ok(
           encodeCbor([
             view().head.toBytes(),
-            f.owner.raw,
+            f.owner.deviceId.toBytes(),
             [
               7,
               1,
@@ -749,7 +745,9 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
             ]
           ])
         )
-        records.push(yield* signLedgerRecord(ok(prepareLedgerRecord(view(), body)), f.owner.signer))
+        records.push(
+          yield* signLedgerRecord(ok(prepareLedgerRecord(view(), body)), f.owner.ledgerSigner)
+        )
         let oldPin
         if (scenario === 'unfinished-join') {
           oldPin = {
@@ -778,20 +776,20 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
             fetch: (epoch) =>
               Effect.gen(function* () {
                 if (epoch === 0 && currentRecovery === r1)
-                  return { items: [{ sender: hex(f.owner.raw), frame: envelope0 }] }
+                  return { items: [{ sender: hex(f.owner.deviceId.toBytes()), frame: envelope0 }] }
                 if (epoch === 1 && latestDelivered)
                   return {
                     items: [
                       {
-                        sender: hex(f.owner.raw),
+                        sender: hex(f.owner.deviceId.toBytes()),
                         frame: yield* prepareEpochEnvelope({
                           context: {
                             ...f.context,
                             epoch: ok(Bytes.epochNumber(1)),
-                            recipient: currentRecovery.publicKey
+                            recipient: ok(Bytes.deviceId(currentRecovery.deviceId))
                           },
                           key: next,
-                          signer: f.owner.signer,
+                          signer: f.owner.ledgerSigner,
                           ledger: () => Effect.sync(view)
                         })
                       }
@@ -858,7 +856,10 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
               .get(workspaceId).history
           }))
           currentRecovery = yield* enroll(1)
-          yield* append(f.owner.signer, { _tag: 'RevokeDevice', target: r1.publicKey })
+          yield* append(f.owner, {
+            _tag: 'RevokeDevice',
+            target: ok(Bytes.deviceId(r1.ledgerSigner.deviceId))
+          })
           // A completed anchor may never be rebound, even to a valid current R.
           const changed = {
             ...JSON.parse(original.pin),

@@ -1,3 +1,4 @@
+import { ProjectPluginSettings } from '../../plugins/shell-surfaces';
 import {
   control,
   corner,
@@ -96,6 +97,7 @@ import { withClassName } from '@/lib/stylex';
 import { MobileProjectSettings } from '@/components/mobile/mobile-project-settings';
 import { settingsFlat, settingsMaterial as material } from './material.stylex';
 import { SettingsPageActions, useInSettingsPane } from './settings-page-header';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from './settings-subpage-row';
 import { SettingsLineTabs } from './settings-line-tabs';
 import { settingsSurface as surface } from './surface';
 import { AgentIcon, getAgentDisplayName } from '@/components/icons/agent-icon';
@@ -1260,6 +1262,7 @@ function ProjectSettingsDesktop({
   }, [rawEditingProject, sections]);
 
   const inSettingsPane = useInSettingsPane();
+  const githubSubpage = useAvailableSettingsSubpages(['github']);
   const addProjectActions =
     onAddLocalProject || onAddGitHubProject ? (
       <ProjectAddMenu
@@ -1443,7 +1446,7 @@ function ProjectSettingsDesktop({
                       onClick={onOpenGitHubSettings}
                     >
                       <Github {...stylex.props(styles.buttonIcon)} />
-                      {t('workspace.projects.manageInGithubSettings', 'Manage in GitHub settings')}
+                      {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                     </Button>
                   ) : null
                 }
@@ -1461,6 +1464,13 @@ function ProjectSettingsDesktop({
             ))}
           </div>
         )}
+        {/* Once GitHub repositories are listed, their section's own button leads
+            to the connection, so the row would only repeat it. */}
+        {githubSubpage.length > 0 && githubSections.length === 0 ? (
+          <CompactSection title={t('chat.contextSwitch.github', 'GitHub')}>
+            <SettingsSubpageRow tabId="github" />
+          </CompactSection>
+        ) : null}
       </div>
       <Dialog.Root
         open={editingProject != null}
@@ -1903,6 +1913,13 @@ function ProjectWindow({
             />
           ) : (
             <div {...withClassName(stylex.props(win.pageBody), SCROLLBAR_CLASS)}>
+              {page === 'general' && workspaceId && localRow && (
+                <ProjectPluginSettings
+                  workspaceId={workspaceId}
+                  machineId={localRow.machineId}
+                  projectId={localRow.project.id}
+                />
+              )}
               {page === 'general' && localRow ? (
                 <>
                   {offlineNote}
@@ -1985,10 +2002,7 @@ function ProjectWindow({
                         size="small"
                         onClick={onOpenGitHubSettings}
                       >
-                        {t(
-                          'workspace.projects.manageInGithubSettings',
-                          'Manage in GitHub settings'
-                        )}
+                        {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                       </Button>
                     ) : null}
                   </CompactRow>

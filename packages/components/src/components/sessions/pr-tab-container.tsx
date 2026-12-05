@@ -153,7 +153,12 @@ export function PrTabContainer({
       });
       const startedAt = getPerformanceNowMs();
       try {
-        await mergePullRequest(method);
+        const result = await mergePullRequest(method);
+        if (result === 'enqueued') {
+          toast.success(t('sessions.prTab.mergeEnqueued', 'Added to the merge queue'));
+          return;
+        }
+        if (!result) return;
         capturePrMergeSucceeded(postHog, analyticsBase, {
           mergeMethod: method,
           durationMs: getDurationSinceMs(startedAt),

@@ -173,6 +173,69 @@ describe('CLI exception ingestion using the real SDK', () => {
     expect(bodies).toEqual([]);
   });
 
+  it('binds opaque account user_id for cross-platform DAU deduplication and emits daily active once per UTC day', async () => {
+    const { writeUsageSharing } = await import('@lody/shared/node/usage-sharing');
+    writeUsageSharing(true);
+    const { initCliAnalytics, setCliAnalyticsUserId, clearCliAnalyticsBuffer, flushCliAnalytics } =
+      await import('../src/lib/analytics/posthog');
+    const { createCliDailyActiveTracker } = await import('../src/commands/analytics-events');
+
+    let nowMs = Date.UTC(2026, 11, 5, 10, 0, 0);
+    setCliAnalyticsUserId('user_opaque_42');
+    initCliAnalytics();
+    const daily = createCliDailyActiveTracker(() => nowMs);
+
+    expect(daily.recordIfNewDay({ auth_method: 'existing_credentials' })).toBe(true);
+    expect(daily.recordIfNewDay({ auth_method: 'existing_credentials' })).toBe(false);
+    nowMs = Date.UTC(2026, 11, 6, 0, 1, 0);
+    expect(daily.recordIfNewDay({ auth_method: 'existing_credentials' })).toBe(true);
+    await flushCliAnalytics();
+
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({
+      batch: [
+        {
+          event: 'app/active',
+          distinct_id: 'user_opaque_42',
+          properties: {
+            $lib: 'lody-cli',
+            $process_person_profile: false,
+            platform: 'cli',
+            user_id: 'user_opaque_42',
+          },
+        },
+        {
+          event: 'app/active',
+          distinct_id: 'user_opaque_42',
+          properties: {
+            $lib: 'lody-cli',
+            $process_person_profile: false,
+            platform: 'cli',
+            user_id: 'user_opaque_42',
+          },
+        },
+      ],
+    });
+
+    // Reject malformed/local synthetic IDs and clear buffered events on opt-out or account clear.
+    nowMs = Date.UTC(2026, 11, 7, 1, 0, 0);
+    expect(daily.recordIfNewDay()).toBe(true);
+    clearCliAnalyticsBuffer();
+    await flushCliAnalytics();
+    expect(bodies).toHaveLength(1);
+
+    setCliAnalyticsUserId('local:synthetic-id');
+    nowMs = Date.UTC(2026, 11, 8, 1, 0, 0);
+    expect(daily.recordIfNewDay()).toBe(true);
+    await flushCliAnalytics();
+    expect(bodies).toHaveLength(2);
+    const secondBatch = (
+      bodies[1] as { batch: Array<{ distinct_id: string; properties: Record<string, unknown> }> }
+    ).batch;
+    expect(secondBatch[0].distinct_id).not.toContain('local:');
+    expect(secondBatch[0].properties.user_id).toBeUndefined();
+  });
+
   it('keeps development telemetry disabled', async () => {
     process.env.LODY_DATA_DIR = await mkdtemp(join(tmpdir(), 'lody-sharing-'));
     process.env.LODY_ENV = 'dev';

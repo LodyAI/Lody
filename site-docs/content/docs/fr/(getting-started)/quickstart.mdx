@@ -72,7 +72,7 @@ disponible si vous préférez vous connecter lors d'une étape distincte.
 
 <Callout title="Utiliser l'application de bureau uniquement comme télécommande">
 L'application de bureau démarre par défaut sa CLI locale intégrée afin de pouvoir exécuter des agents sur cet ordinateur. Si
-vous souhaitez uniquement contrôler des agents sur d'autres machines, ouvrez **Paramètres** -> **Général** -> **Démarrage**
+vous souhaitez uniquement contrôler des agents sur d'autres machines, ouvrez **Paramètres** -> **Préférences** -> **Cet ordinateur**
 et désactivez **Exécuter l'agent local**.
 
 Une fois l'option désactivée, l'application de bureau cesse de gérer cette CLI et la laisse désactivée au lancement suivant. Les agents
@@ -100,8 +100,8 @@ Exécutez `npx lody project add <path>`, où `<path>` est le répertoire racine 
 
 ### Connecter votre dépôt GitHub
 
-Dans l'application web, cliquez sur **Paramètres** en bas à gauche, puis sur **Intégration GitHub** ->
-**Gérer** pour autoriser l'accès à vos dépôts GitHub. Lody vous redirige ensuite afin
+Dans l'application web, cliquez sur **Paramètres** en bas à gauche, puis sur **Projets** ->
+**Connexion GitHub** -> **Gérer** pour autoriser l'accès à vos dépôts GitHub. Lody vous redirige ensuite afin
 que vous puissiez choisir les dépôts à ajouter à votre espace de travail. [En savoir plus](/fr/docs/github)
 
 ## Configurer les agents
@@ -109,7 +109,7 @@ que vous puissiez choisir les dépôts à ajouter à votre espace de travail. [E
 Lody intègre des fournisseurs ACP prêts à l'emploi, dont Claude Code, Codex, Grok, Kimi Code, Devin, Pi,
 DeepSeek Harness, Bub et Dimcode. Vous pouvez également utiliser des agents ACP personnalisés ainsi que toute CLI répertoriée dans le
 [registre ACP](https://agentclientprotocol.com/get-started/registry). Ajoutez-les et configurez-les sous
-**Paramètres** -> **Agents** dans l'application de bureau ou mobile.
+**Paramètres** -> **Fournisseurs d'IA** dans l'application de bureau ou mobile.
 
 [Claude Code et Codex](/fr/docs/claude-codex-capabilities) sont maintenus directement par Lody et
 prennent donc en charge des capacités qui vont au-delà du protocole ACP.
@@ -120,7 +120,7 @@ Pour Dimcode intégré, installez d'abord une CLI compatible ACP sur la machine 
 
 <Accordions>
   <Accordion title="L'agent que je souhaite utiliser ne figure pas dans la liste">
-     Vous pouvez utiliser votre propre agent ACP. Rendez-vous dans **Paramètres** -> **Agents** dans l'application de bureau ou
+     Vous pouvez utiliser votre propre agent ACP. Rendez-vous dans **Paramètres** -> **Fournisseurs d'IA** dans l'application de bureau ou
      mobile, choisissez **Agent personnalisé**, puis renseignez la commande de lancement et ses arguments.
   </Accordion>
   <Accordion title="J'ai choisi un agent, mais le modèle le plus récent est absent">
@@ -140,10 +140,10 @@ Pour Dimcode intégré, installez d'abord une CLI compatible ACP sur la machine 
 ## Toujours impossible de vous connecter ? Réinitialisez le cache local
 
 Si l'application affiche des données obsolètes ou ne parvient pas à se charger après une mise à jour de version, ouvrez **Paramètres** ->
-**Cache et stockage** et utilisez **Vider le cache local**. Cela supprime le cache local de Lody pour tous les espaces de travail
+**Préférences** -> **Avancé** et utilisez **Vider le cache local**. Cela supprime le cache local de Lody pour tous les espaces de travail
 (copies hors ligne, caches de données synchronisées et caches d'images) et recharge l'application. Votre compte et vos données
 synchronisées sont en sécurité et sont téléchargés de nouveau automatiquement, et vous restez connecté. Sur mobile, la même option se trouve
-sur la page Paramètres.
+dans **Préférences**.
 
 ## Étapes suivantes
 

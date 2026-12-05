@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type * as acp from '@agentclientprotocol/sdk';
+import type * as acp from '@agentclientprotocol/sdk/unstable';
 import type { ACPSessionId, AcpSessionNotification, SessionId } from '@lody/shared';
 import type { NativeAgentWork } from './agent-client';
+import type { V1ClientHostCallbacks } from './drivers/v1/v1-driver';
 
 const mockState = vi.hoisted(() => ({
   abortController: new AbortController(),
-  client: null as acp.Client | null,
+  callbacks: null as V1ClientHostCallbacks | null,
   initialize: vi.fn(),
   newSession: vi.fn(),
   loadSession: vi.fn(),
@@ -20,28 +21,33 @@ const mockState = vi.hoisted(() => ({
   setSessionConfigOption: vi.fn(),
 }));
 
-vi.mock('@agentclientprotocol/sdk', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@agentclientprotocol/sdk')>();
-  return {
-    ...actual,
-    ClientSideConnection: class MockClientSideConnection {
-      signal = mockState.abortController.signal;
-      initialize = mockState.initialize;
-      newSession = mockState.newSession;
-      loadSession = mockState.loadSession;
-      resumeSession = mockState.resumeSession;
-      listSessions = mockState.listSessions;
-      prompt = mockState.prompt;
-      cancel = mockState.cancel;
-      closeSession = mockState.closeSession;
-      setSessionConfigOption = mockState.setSessionConfigOption;
-
-      constructor(toClient: (agent: unknown) => acp.Client) {
-        mockState.client = toClient(this);
-      }
-    },
-  };
-});
+vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./drivers/v1/v1-driver')>()),
+  connectV1WireDriver: (_target: unknown, callbacks: V1ClientHostCallbacks) => {
+    mockState.callbacks = callbacks;
+    return {
+      protocolVersion: 1 as const,
+      signal: mockState.abortController.signal,
+      closed: new Promise<void>(() => {}),
+      close: vi.fn(),
+      rawRequest: vi.fn(),
+      request: vi.fn(),
+      rawNotify: vi.fn(),
+      initialize: mockState.initialize,
+      newSession: mockState.newSession,
+      loadSession: mockState.loadSession,
+      resumeSession: mockState.resumeSession,
+      listSessions: mockState.listSessions,
+      prompt: mockState.prompt,
+      cancel: mockState.cancel,
+      closeSession: mockState.closeSession,
+      setSessionConfigOption: mockState.setSessionConfigOption,
+      forkSession: vi.fn(),
+      deleteSession: vi.fn(),
+      setSessionMode: vi.fn(),
+    };
+  },
+}));
 
 import { AgentClient } from './agent-client';
 import type { Logger } from '../utils/logger';
@@ -72,8 +78,8 @@ function makeNotification(
 }
 
 async function emitToLiveClient(notification: acp.SessionNotification): Promise<void> {
-  if (!mockState.client) throw new Error('ACP client not connected');
-  await mockState.client.sessionUpdate(notification);
+  if (!mockState.callbacks) throw new Error('ACP client not connected');
+  await mockState.callbacks.sessionUpdate(notification);
 }
 
 function createHarness(options?: {
@@ -134,7 +140,7 @@ describe('Antigravity ACP v1 compatibility and sessionActivity boundary', () => 
     vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
     vi.resetAllMocks();
     mockState.abortController = new AbortController();
-    mockState.client = null;
+    mockState.callbacks = null;
     mockState.initialize.mockResolvedValue(defaultInitResponse());
     mockState.newSession.mockResolvedValue({
       sessionId: 'agy-sess-1',
@@ -330,7 +336,7 @@ describe('Antigravity ACP v1 compatibility and sessionActivity boundary', () => 
     expect(harness.client.reportsSessionActivity()).toBe(true);
     expect(harness.client.getNativeWork()).toBeNull();
 
-    await mockState.client?.extNotification?.('_lody/session/activity_update', {
+    await mockState.callbacks?.onExtensionNotification?.('_lody/session/activity_update', {
       version: 1,
       sessionId: 'agy-sess-1',
       state: 'idle',
@@ -339,7 +345,7 @@ describe('Antigravity ACP v1 compatibility and sessionActivity boundary', () => 
     expect(harness.client.getNativeWork()).toBe('background');
     expect(harness.client.hasUnsettledNativeWork()).toBe(true);
 
-    await mockState.client?.extNotification?.('_lody/session/activity_update', {
+    await mockState.callbacks?.onExtensionNotification?.('_lody/session/activity_update', {
       version: 1,
       sessionId: 'agy-sess-1',
       state: 'idle',

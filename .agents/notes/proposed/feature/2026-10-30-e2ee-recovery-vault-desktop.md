@@ -29,6 +29,9 @@ On 2026-11-06 the owner also approved [whole-vault replacement](../../implemente
 for a lost or leaked recovery file. It keeps one current vault and one recovery file,
 allows one temporary `replacing` vault, and caps retired vaults at 16. It adds to, rather
 than replaces, the six decisions above. Nothing here has been tested on a real device.
+A [2026-12-03 proposal](../architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would
+replace decision 5's PKCS#8 package keys with recovery package format version 2, which stores
+the new signature seed, and have R replay from genesis in resumable pages.
 
 ## Problem
 

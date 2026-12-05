@@ -414,6 +414,24 @@ function mayOpenCold(location: IdentityLocation | undefined) {
   }
 }
 
+/**
+ * Reads from the signed-in account's already open workspace for `readerId` without taking an
+ * account turn, opening anything or touching custody. For hot-path checks only (the send-time
+ * halt read); anything else uses {@link withDesktopE2eeAccount}. No open reader refuses.
+ */
+export function peekDesktopE2eeReader<A>(
+  workspaceId: string,
+  readerId: number,
+  work: (owner: Account) => Effect.Effect<A, unknown>
+): Promise<A> {
+  const identity = getIpcServiceDeps().authService.getCachedSessionIdentity()
+  const owner = [...owners.values()].find(
+    (candidate) =>
+      candidate.accountId === identity.userId && candidate.readers.get(workspaceId)?.has(readerId)
+  )
+  return owner ? Effect.runPromise(work(owner)) : Promise.reject(new Error('e2ee_not_open'))
+}
+
 /** Entry boundary; account and resources remain locked until the native operation settles. */
 export function withDesktopE2eeAccount<A>(
   work: (owner: Account) => Effect.Effect<A, unknown>,
@@ -1087,13 +1105,6 @@ function publicE2eeFailure(error: unknown): Error {
     return projected
   }
   if (code === 'restart-required') return accountFailure(code)
-  if (code === 'pairing-code-mismatch') {
-    const attemptsLeft =
-      error && typeof error === 'object' && 'attemptsLeft' in error
-        ? (error.attemptsLeft as number | undefined)
-        : undefined
-    return createE2eeIpcError({ kind: 'pairing-code-mismatch', code, attemptsLeft })
-  }
   if (code === 'self_service_rate_limited') {
     const retryAt =
       error && typeof error === 'object' && 'retryAt' in error
@@ -1101,11 +1112,24 @@ function publicE2eeFailure(error: unknown): Error {
         : undefined
     return createE2eeIpcError({ kind: 'self-service-rate-limited', code, retryAt })
   }
-  return new Error(
-    typeof code === 'string' && E2EE_PUBLIC_FAILURE_CODES.has(code as never)
-      ? `e2ee_${code}`
-      : 'e2ee_host_operation_failed'
+  if (typeof code === 'string' && E2EE_PUBLIC_FAILURE_CODES.has(code as never))
+    return new Error(`e2ee_${code}`)
+  console.warn('[E2EE] masked failure', { code: maskedFailureCode(error, code) })
+  return new Error('e2ee_host_operation_failed')
+}
+
+function maskedFailureCode(error: unknown, code: unknown): string {
+  const record = (error && typeof error === 'object' ? error : {}) as {
+    message?: unknown
+    _tag?: unknown
+    name?: unknown
+  }
+  const fromMessage =
+    typeof record.message === 'string' ? /^e2ee_([\w-]+)$/.exec(record.message)?.[1] : undefined
+  const candidate = [code, fromMessage, record._tag, record.name].find(
+    (value): value is string => typeof value === 'string' && /^[\w-]{1,64}$/.test(value)
   )
+  return candidate ?? 'unknown'
 }
 
 /** The workspace host owns native admission/drain. Execute a captured operation
