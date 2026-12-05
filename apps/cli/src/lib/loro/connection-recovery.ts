@@ -161,7 +161,6 @@ export class LoroConnectionRecoveryController {
   private readonly workspaceId: WorkspaceId;
   private readonly logger: Logger;
   private readonly onMetaRoomReady: () => void;
-  private readonly externalMetadata: boolean;
 
   private transportStatus: TransportConnectionStatus;
   private metaRoomStatus: RepoTransportRoomStatus | null = null;
@@ -207,20 +206,14 @@ export class LoroConnectionRecoveryController {
 
   constructor(options: LoroConnectionRecoveryControllerOptions) {
     this.repo = options.repo;
-    this.externalMetadata = this.repo.metadataMode === 'external';
+    this.externalMetadata =
+      options.externalMetadata === true || this.repo.metadataMode === 'external';
     this.workspaceId = options.workspaceId;
     this.logger = options.logger;
     this.onMetaRoomReady = options.onMetaRoomReady;
     this.transportStatus = options.initialTransportStatus;
     this.initialMetaSyncCompleted = options.initialMetaSyncCompleted;
-    this.externalMetadata = options.externalMetadata === true;
     this.eventFiber = Effect.runFork(this.createEventLoop());
-    if (this.externalMetadata) {
-      this.metaRoomStatus = 'joined';
-      this.initialMetaSyncCompleted = true;
-      this.onMetaRoomReady();
-      return;
-    }
 
     if (this.externalMetadata) {
       this.metaRoomStatus = 'joined';
