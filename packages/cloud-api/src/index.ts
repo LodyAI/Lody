@@ -1112,11 +1112,11 @@ export type CloudApi = {
         trigger: ScheduleTrigger;
         activeFrom: number;
       },
-      { synced: boolean; nextWakeAt?: number | null }
+      { synced: false } | { synced: true; nextWakeAt: number | null }
     >;
     deleteScheduleAlarm: Mutation<
       { workspaceId: string; lodyMachineId: string; scheduleId: string },
-      { deleted?: boolean } | null
+      { deleted: boolean }
     >;
   };
   machines: {

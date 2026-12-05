@@ -328,6 +328,15 @@ describe('schedule-save-blockers', () => {
       ).toContain(en['schedules.requireOwnedMachine']);
       expect(
         collectScheduleSaveBlockers(
+          ready({
+            machine: { ...machine!, ownerUserId: 'svc_ws_ws-1' },
+            machineIsReadyCloudMachine: true,
+          }),
+          t
+        )
+      ).toEqual([]);
+      expect(
+        collectScheduleSaveBlockers(
           ready({ machine: { ...machine!, protocolCapabilities: {} } }),
           t
         )

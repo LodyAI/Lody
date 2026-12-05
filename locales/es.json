@@ -7744,5 +7744,6 @@
   "cloudMachines.compute.autoSleepNote": "Permanece activa mientras un agente está ejecutando tareas. Se suspende automáticamente tras 5 minutos de inactividad o espera de aprobación: los archivos se conservan, los procesos en segundo plano se pausan y vuelve a activarse automáticamente al enviar un mensaje o aprobar.",
   "cloudMachines.compute.confirmSpecFilesPreserved": "Se conservan los archivos del espacio de trabajo guardados en disco.",
   "cloudMachines.compute.confirmSpecProcessesStopped": "Las tareas de agente y procesos en segundo plano en ejecución se detendrán durante el reinicio de 10–20 segundos.",
-  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "{{count}} sesión(es) activa(s) en esta máquina en la nube se interrumpirán por el reinicio."
+  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "{{count}} sesión(es) activa(s) en esta máquina en la nube se interrumpirán por el reinicio.",
+  "cloudMachines.compute.errorFallback": "La máquina en la nube encontró un error. Intenta activarla de nuevo o elimínala y vuelve a crearla."
 }

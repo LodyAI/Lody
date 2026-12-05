@@ -6,7 +6,7 @@ import type {
   CloudMachineShape,
   CloudMachineSummary,
 } from '@lody/cloud-api';
-import { isConvexError, isConvexUnauthenticatedError } from '@lody/shared';
+import { isConvexError, isConvexUnauthenticatedError, type MachineId } from '@lody/shared';
 
 export type CloudMachineDisplayState =
   | 'awake'
@@ -59,12 +59,17 @@ export function formatCloudMachineShapeCompactLabel(
   }
 }
 
+const RECENT_WAKE_GRACE_MS = 20_000;
+
 export function resolveCloudMachineDisplayState(args: {
-  cloudMachine: Pick<CloudMachineSummary, 'lifecycleState' | 'powerState'>;
+  cloudMachine: Pick<CloudMachineSummary, 'lifecycleState' | 'powerState'> & {
+    lastWokenAt?: number | null;
+  };
   isRealOnline: boolean;
   isWaking: boolean;
+  nowMs?: number;
 }): CloudMachineDisplayState {
-  const { cloudMachine, isRealOnline, isWaking } = args;
+  const { cloudMachine, isRealOnline, isWaking, nowMs } = args;
   if (cloudMachine.lifecycleState === 'error') {
     return 'error';
   }
@@ -84,7 +89,16 @@ export function resolveCloudMachineDisplayState(args: {
   if (cloudMachine.powerState === 'asleep') {
     return 'asleep';
   }
-  if (isRealOnline || cloudMachine.powerState === 'awake') {
+  if (isRealOnline) {
+    return 'awake';
+  }
+  const currentNow = nowMs ?? Date.now();
+  if (
+    cloudMachine.powerState === 'awake' &&
+    typeof cloudMachine.lastWokenAt === 'number' &&
+    currentNow >= cloudMachine.lastWokenAt &&
+    currentNow - cloudMachine.lastWokenAt < RECENT_WAKE_GRACE_MS
+  ) {
     return 'awake';
   }
   return 'asleep';
@@ -154,6 +168,38 @@ export function isCloudMachineWakeable(
   machine: { lifecycleState: CloudMachineLifecycleState | string } | null | undefined
 ): boolean {
   return machine?.lifecycleState === 'ready';
+}
+
+export function isReadyHostedCloudMachine(
+  machine: Pick<CloudMachineSummary, 'lifecycleState'> | null | undefined
+): boolean {
+  return Boolean(machine && isReadyCloudMachineLifecycle(machine.lifecycleState));
+}
+
+export function canUserRunScheduleOnMachine(args: {
+  machine: { id: string; ownerUserId?: string } | null | undefined;
+  userId: string | null | undefined;
+  cloudMachinesById?: ReadonlyMap<MachineId, CloudMachineSummary> | null;
+  isE2eeWorkspace?: boolean;
+}): boolean {
+  const { machine, userId, cloudMachinesById, isE2eeWorkspace = false } = args;
+  if (!machine || !userId) return false;
+  if (machine.ownerUserId === userId) return true;
+  if (isE2eeWorkspace) return false;
+  return isReadyHostedCloudMachine(cloudMachinesById?.get(machine.id as MachineId));
+}
+
+export function formatCloudMachineLastError(
+  lastError: string | null | undefined,
+  t: TFunction
+): string | undefined {
+  if (!lastError || !lastError.trim()) {
+    return undefined;
+  }
+  return t(
+    'cloudMachines.compute.errorFallback',
+    'Cloud machine encountered an error. Try waking it again, or remove and recreate it.'
+  );
 }
 
 export function getCloudMachineErrorCode(error: unknown): string | null {

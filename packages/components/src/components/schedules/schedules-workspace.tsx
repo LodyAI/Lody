@@ -64,7 +64,7 @@ import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
-import { buildCloudMachineDisplayInfo } from '@/lib/cloud-machines';
+import { buildCloudMachineDisplayInfo, canUserRunScheduleOnMachine } from '@/lib/cloud-machines';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useOpenSettings } from '@/hooks/use-open-settings';
@@ -1046,15 +1046,18 @@ function ScheduleEditor({
     activityId: uuid(),
   }));
   const selected = agents.find((config) => config.id === agent?.agentConfigId);
-  // The machine is its own choice, as on the chat landing; the Agent is picked
-  // among that machine's agents. Until an Agent exists it is chosen directly.
-  // Schedules run only on the person's own machines, so only those are offered.
+  const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
   const machineOptions = useMemo(
     () =>
       [...machines.values()]
         .filter(
           (entry) =>
-            entry.ownerUserId === user?.id && agents.some((config) => config.machineId === entry.id)
+            canUserRunScheduleOnMachine({
+              machine: entry,
+              userId: user?.id,
+              cloudMachinesById,
+              isE2eeWorkspace,
+            }) && agents.some((config) => config.machineId === entry.id)
         )
         .map((entry) => {
           const cloudMachine = cloudMachinesById.get(entry.id);
@@ -1070,7 +1073,15 @@ function ScheduleEditor({
               : null,
           };
         }),
-    [agents, cloudMachinesById, machines, realOnlineMachineIds, user?.id, wakingCloudMachineIds]
+    [
+      agents,
+      cloudMachinesById,
+      isE2eeWorkspace,
+      machines,
+      realOnlineMachineIds,
+      user?.id,
+      wakingCloudMachineIds,
+    ]
   );
   const [pickedMachineId, setPickedMachineId] = useState<MachineId | null>(null);
   const machineId =
@@ -1085,10 +1096,19 @@ function ScheduleEditor({
         .sort((left, right) => left.name.localeCompare(right.name)),
     [agents, machineId]
   );
-  // The person's own machines, the only ones a schedule may run on.
   const ownedMachines = useMemo(
-    () => new Map([...machines].filter(([, entry]) => entry.ownerUserId === user?.id)),
-    [machines, user?.id]
+    () =>
+      new Map(
+        [...machines].filter(([, entry]) =>
+          canUserRunScheduleOnMachine({
+            machine: entry,
+            userId: user?.id,
+            cloudMachinesById,
+            isE2eeWorkspace,
+          })
+        )
+      ),
+    [cloudMachinesById, isE2eeWorkspace, machines, user?.id]
   );
   const seedAgentOn = (machineMeta: MachineViewMeta, preferredAgentId?: string | null) => {
     const config = pickScheduleAgent({
@@ -1226,6 +1246,16 @@ function ScheduleEditor({
       agent,
       agentConfig: selected ?? null,
       machine,
+      machineIsReadyCloudMachine: Boolean(
+        machine &&
+        canUserRunScheduleOnMachine({
+          machine,
+          userId: user?.id,
+          cloudMachinesById,
+          isE2eeWorkspace,
+        }) &&
+        machine.ownerUserId !== user?.id
+      ),
       project,
       machineLocalProjectIds,
       destination,

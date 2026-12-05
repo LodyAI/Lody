@@ -784,6 +784,72 @@ describe('MachineDetailPane Cloud Compute section', () => {
       )
     ).toBe(true);
   });
+
+  it('treats stale powerState awake with isRealOnline false as asleep with Wake button and sanitizes lastError', async () => {
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline
+            isRealOnline={false}
+            cloudMachine={{ ...cloudMachineSummary, powerState: 'awake', lastWokenAt: null }}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={vi.fn(async () => {})}
+            onSleepCloudMachine={vi.fn(async () => {})}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('Sleeping · auto-wakes on use');
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (btn) => btn.textContent?.trim() === 'Wake'
+      )
+    ).toBe(true);
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (btn) => btn.textContent?.trim() === 'Sleep now'
+      )
+    ).toBe(false);
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline={false}
+            isRealOnline={false}
+            cloudMachine={{
+              ...cloudMachineSummary,
+              lifecycleState: 'error',
+              lastError: 'internal provider sandbox failed with 500',
+            }}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={vi.fn(async () => {})}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain(
+      'Cloud machine encountered an error. Try waking it again, or remove and recreate it.'
+    );
+    expect(container.textContent).not.toContain('internal provider sandbox failed');
+  });
 });
 
 describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {

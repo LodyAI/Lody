@@ -7744,5 +7744,6 @@
   "cloudMachines.compute.autoSleepNote": "Reste éveillée pendant l’exécution d’un agent. Se met automatiquement en veille après 5 minutes d’inactivité ou d’attente d’approbation — les fichiers sont conservés, les processus en arrière-plan s’arrêtent et la machine se réveille automatiquement lors de l’envoi d’un message ou d’une approbation.",
   "cloudMachines.compute.confirmSpecFilesPreserved": "Les fichiers de l’espace de travail enregistrés sur disque sont conservés.",
   "cloudMachines.compute.confirmSpecProcessesStopped": "Les tâches d’agent et processus en arrière-plan en cours seront arrêtés pendant le redémarrage de 10–20 secondes.",
-  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "{{count}} session(s) active(s) sur cette machine cloud seront interrompues par le redémarrage."
+  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "{{count}} session(s) active(s) sur cette machine cloud seront interrompues par le redémarrage.",
+  "cloudMachines.compute.errorFallback": "La machine cloud a rencontré une erreur. Essayez de la réveiller ou supprimez-la puis recréez-la."
 }

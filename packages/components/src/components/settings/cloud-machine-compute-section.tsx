@@ -12,6 +12,7 @@ import { CloudMachineStatusIndicator } from '@/components/shared/cloud-machine-s
 import {
   CLOUD_MACHINE_SHAPE_OPTIONS,
   formatCloudMachineDisplayStateLabel,
+  formatCloudMachineLastError,
   formatCloudMachineShapeLabel,
   mapCloudMachineOperationError,
   resolveCloudMachineDisplayState,
@@ -215,9 +216,10 @@ export function CloudMachineComputeSection({
     }
   };
 
+  const safeLastError = formatCloudMachineLastError(cloudMachine.lastError, t);
   const specHelper =
-    cloudMachine.lifecycleState === 'error' && cloudMachine.lastError ? (
-      <span {...stylex.props(styles.errorNote)}>{cloudMachine.lastError}</span>
+    cloudMachine.lifecycleState === 'error' && safeLastError ? (
+      <span {...stylex.props(styles.errorNote)}>{safeLastError}</span>
     ) : cloudMachine.lifecycleState === 'updating_spec' ? (
       t('cloudMachines.compute.updatingSpec', 'Updating compute size to {{shape}}…', {
         shape: formatCloudMachineShapeLabel(cloudMachine.shape, t),

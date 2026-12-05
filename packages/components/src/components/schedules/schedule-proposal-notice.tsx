@@ -37,6 +37,8 @@ import { useScheduleDocument, useSchedules } from '@/hooks/use-schedules';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
+import { canUserRunScheduleOnMachine } from '@/lib/cloud-machines';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import {
   isShortIntervalForCloudRecurrence,
@@ -415,6 +417,16 @@ export function ScheduleProposalNotice({
           agent: target.agent,
           agentConfig: target.agentConfig,
           machine,
+          machineIsReadyCloudMachine: Boolean(
+            machine &&
+            canUserRunScheduleOnMachine({
+              machine,
+              userId: user?.id,
+              cloudMachinesById,
+              isE2eeWorkspace: runtime?.contentMode === 'e2ee',
+            }) &&
+            machine.ownerUserId !== user?.id
+          ),
           project: target.project,
           machineLocalProjectIds,
           destination: target.destination,
@@ -751,6 +763,7 @@ export function ScheduleEditProposalNotice({
     useProposalCard<ScheduleEditProposalMeta>(notice);
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
   const local = useVisibleLocalProjects({ includeMachineFlock: true });
   const { document, ready } = useScheduleDocument(meta.outcome ? undefined : meta.scheduleId);
   const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
@@ -876,6 +889,16 @@ export function ScheduleEditProposalNotice({
               agent: definition.agent as AgentRunRef,
               agentConfig: agents.find((config) => config.id === definition.agent.agentConfigId),
               machine,
+              machineIsReadyCloudMachine: Boolean(
+                machine &&
+                canUserRunScheduleOnMachine({
+                  machine,
+                  userId: user?.id,
+                  cloudMachinesById,
+                  isE2eeWorkspace: runtime?.contentMode === 'e2ee',
+                }) &&
+                machine.ownerUserId !== user?.id
+              ),
               project: definition.project ?? null,
               machineLocalProjectIds: new Set(
                 [...local.projects.values()]

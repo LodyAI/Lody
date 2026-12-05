@@ -7741,5 +7741,6 @@
   "cloudMachines.compute.autoSleepNote": "Stays awake while an agent is running. Automatically sleeps after 5 minutes when idle or waiting for approval — files are preserved, background processes pause, and it wakes automatically when you send a message or approve.",
   "cloudMachines.compute.confirmSpecFilesPreserved": "Workspace files stored on disk are preserved.",
   "cloudMachines.compute.confirmSpecProcessesStopped": "Running agent tasks and background processes will stop during the 10–20 second restart.",
-  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "{{count}} active session(s) on this cloud machine will be interrupted by the restart."
+  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "{{count}} active session(s) on this cloud machine will be interrupted by the restart.",
+  "cloudMachines.compute.errorFallback": "Cloud machine encountered an error. Try waking it again, or remove and recreate it."
 }

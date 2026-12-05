@@ -243,7 +243,7 @@ import {
   useEnsureCloudMachineAwake,
 } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
-import { buildCloudMachineDisplayInfo } from '@/lib/cloud-machines';
+import { buildCloudMachineDisplayInfo, canUserRunScheduleOnMachine } from '@/lib/cloud-machines';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
@@ -6665,7 +6665,12 @@ export const SessionChatInterface = memo(
         ? t('scheduledMessage.ownMachine')
         : !sessionMachine
           ? t('scheduledMessage.waiting')
-          : sessionMachine.ownerUserId !== currentUser.id
+          : !canUserRunScheduleOnMachine({
+                machine: sessionMachine,
+                userId: currentUser.id,
+                cloudMachinesById,
+                isE2eeWorkspace: runtime?.contentMode === 'e2ee',
+              })
             ? t('scheduledMessage.ownMachine')
             : !machineSupportsScheduledMessagesProtocol(sessionMachine)
               ? t('scheduledMessage.upgrade')

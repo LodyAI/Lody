@@ -30,6 +30,7 @@ import {
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import en from '../../../locales/en.json';
 import zh from '../../../locales/zh_CN.json';
+import { composerHandle } from './composer-test-utils';
 
 import { ScheduleForm, ScheduleListView } from '../src/components/schedules/schedule-view';
 import { ScheduleDetailHeader } from '../src/components/schedules/schedule-detail';
@@ -1082,7 +1083,9 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         useQuery: () => undefined as never,
         useMutation: ((op: { name: string }) => async (args: unknown) => {
           cloudCalls.push({ name: op.name, args });
-          return op.name.includes('delete') ? { deleted: true } : { synced: true };
+          return op.name.includes('delete')
+            ? { deleted: true }
+            : { synced: true, nextWakeAt: Date.now() + 60_000 };
         }) as never,
         useAction: ((op: { name: string }) => async (args: unknown) => {
           cloudCalls.push({ name: op.name, args });
@@ -1639,6 +1642,118 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         expect.objectContaining({
           name: 'cloudMachines:deleteScheduleAlarm',
           args: { workspaceId, lodyMachineId: machineId, scheduleId: 'sched-cloud' },
+        }),
+      ])
+    );
+  });
+
+  it('allows creating and saving a schedule targeting a hosted Cloud Machine owned by the workspace service account', async () => {
+    const cloudMachineId = 'cloud-svc-machine' as MachineId;
+    workspaceHarness.machines = new Map([
+      [
+        cloudMachineId,
+        {
+          id: cloudMachineId,
+          name: 'Hosted Cloud Box',
+          ownerUserId: `svc_ws_${workspaceId}`,
+          hostType: 'cloud',
+          protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        } as MachineViewMeta,
+      ],
+    ]);
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId('cloud-agent' as never)]: {
+        id: 'cloud-agent',
+        machineId: cloudMachineId,
+        name: 'Claude Cloud',
+        cliType: 'builtin',
+        agentType: 'claude',
+      } as AgentConfigMeta,
+    });
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId,
+      machines: [
+        {
+          id: 'cm-hosted-1',
+          workspaceId,
+          lodyMachineId: cloudMachineId,
+          displayName: 'Hosted Cloud Box',
+          shape: 'm-8',
+          appliedShape: 'm-8',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: [],
+      runtimes: [],
+      ready: true,
+    });
+
+    await mountWorkspace('new');
+
+    const nameInput = document.body.querySelector<HTMLInputElement>(
+      `input[aria-label="${i18nInstance.t('schedules.name')}"]`
+    )!;
+    const promptInput = document.body.querySelector<HTMLElement>(
+      `[aria-label="${i18nInstance.t('schedules.prompt')}"]`
+    )!;
+    expect(nameInput).toBeTruthy();
+    expect(promptInput).toBeTruthy();
+
+    const setValue = (el: HTMLInputElement, value: string) => {
+      const proto = Object.getPrototypeOf(el);
+      Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    await act(async () => {
+      setValue(nameInput, 'Cloud Hosted Job');
+      const prompt = composerHandle(promptInput);
+      prompt.focus();
+      prompt.edit('Run daily cloud diagnostics');
+      expect(prompt.value).toBe('Run daily cloud diagnostics');
+    });
+    await flushUi();
+    const saveBtn = document.body.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(saveBtn.disabled, document.body.querySelector('form')?.textContent ?? '').toBe(false);
+    await act(async () => {
+      document.body
+        .querySelector<HTMLFormElement>('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushUi();
+    await flushUi();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toBeUndefined();
+    expect(document.body.querySelector('form')?.textContent ?? '').not.toContain('Fix the marked');
+
+    const repository = new ScheduleRepository(repo, workspaceId);
+    const savedRows = await repository.list();
+    expect(savedRows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          title: 'Cloud Hosted Job',
+          machineId: cloudMachineId,
+          ownerId: 'owner',
+        }),
+      ])
+    );
+    expect(cloudCalls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'cloudMachines:upsertScheduleAlarm',
+          args: expect.objectContaining({
+            workspaceId,
+            lodyMachineId: cloudMachineId,
+            enabled: true,
+          }),
         }),
       ])
     );

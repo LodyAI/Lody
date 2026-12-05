@@ -16,6 +16,7 @@ import {
 import { useOptionalAuthenticatedConvex } from './use-authenticated-convex';
 import { useResolvedWorkspaceScope } from './use-resolved-workspace-scope';
 import { useLegacyWorkspaceQueryStatus } from './use-workspace-feature';
+import { useFlushPendingCloudMachineScheduleAlarms } from './use-cloud-machine-schedule-alarms';
 
 const EMPTY_LIST: readonly never[] = [];
 
@@ -26,6 +27,7 @@ const EMPTY_LIST: readonly never[] = [];
  * the workspace is encrypted.
  */
 export function useWorkspaceCloudMachinesSync(): void {
+  useFlushPendingCloudMachineScheduleAlarms();
   const { workspaceId, enabled } = useResolvedWorkspaceScope();
   const convexAuth = useOptionalAuthenticatedConvex();
   const isAuthenticated = convexAuth?.isAuthenticated ?? false;

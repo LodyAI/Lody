@@ -220,77 +220,45 @@ const VisibleMachineSchema = z
 
 const CloudMachineShapeSchema = z.enum(['m-4', 'm-8', 'b-16']);
 
-const LEGACY_REGION_WIRE_KEY = 'tonboRegion';
+const CloudMachineWorkspaceAccessSchema = z
+  .object({
+    workspaceId: z.string(),
+    supported: z.boolean(),
+    unsupportedReason: z.literal('e2ee_workspace').optional(),
+    status: z.enum(['none', 'invited', 'active', 'revoked']),
+    maxMachines: z.number(),
+    activeMachineCount: z.number(),
+    defaultShape: CloudMachineShapeSchema,
+    allowedShapes: z.array(CloudMachineShapeSchema),
+    region: z.string().optional().default(''),
+    activatedAt: z.number().nullable(),
+  })
+  .passthrough();
 
-function normalizeCloudRegionPayload(raw: unknown): unknown {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    return raw;
-  }
-  const record = raw as Record<string, unknown>;
-  const legacyRegion = record[LEGACY_REGION_WIRE_KEY];
-  const region =
-    typeof record.region === 'string'
-      ? record.region
-      : typeof legacyRegion === 'string'
-        ? legacyRegion
-        : record.region;
-  if (region === record.region && !(LEGACY_REGION_WIRE_KEY in record) && !('provider' in record)) {
-    return raw;
-  }
-  const normalized: Record<string, unknown> = { ...record };
-  if (region !== undefined) {
-    normalized.region = region;
-  }
-  delete normalized[LEGACY_REGION_WIRE_KEY];
-  delete normalized.provider;
-  return normalized;
-}
-
-const CloudMachineWorkspaceAccessSchema = z.preprocess(
-  normalizeCloudRegionPayload,
-  z
-    .object({
-      workspaceId: z.string(),
-      supported: z.boolean(),
-      unsupportedReason: z.literal('e2ee_workspace').optional(),
-      status: z.enum(['none', 'invited', 'active', 'revoked']),
-      maxMachines: z.number(),
-      activeMachineCount: z.number(),
-      defaultShape: CloudMachineShapeSchema,
-      allowedShapes: z.array(CloudMachineShapeSchema),
-      region: z.string(),
-      activatedAt: z.number().nullable(),
-    })
-    .passthrough()
-);
-
-const CloudMachineSummarySchema = z.preprocess(
-  normalizeCloudRegionPayload,
-  z
-    .object({
-      id: z.string().min(1),
-      workspaceId: z.string(),
-      lodyMachineId: z.string().min(1),
-      displayName: z.string(),
-      shape: CloudMachineShapeSchema,
-      appliedShape: CloudMachineShapeSchema.nullable(),
-      lifecycleState: z.enum([
-        'provisioning',
-        'ready',
-        'updating_spec',
-        'error',
-        'removing',
-        'removed',
-      ]),
-      powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
-      region: z.string(),
-      lastWokenAt: z.number().nullable(),
-      lastError: z.string().nullable(),
-      createdAt: z.number(),
-      updatedAt: z.number(),
-    })
-    .passthrough()
-);
+const CloudMachineSummarySchema = z
+  .object({
+    id: z.string().min(1),
+    workspaceId: z.string(),
+    lodyMachineId: z.string().min(1),
+    displayName: z.string(),
+    shape: CloudMachineShapeSchema,
+    appliedShape: CloudMachineShapeSchema.nullable(),
+    lifecycleState: z.enum([
+      'provisioning',
+      'ready',
+      'updating_spec',
+      'error',
+      'removing',
+      'removed',
+    ]),
+    powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
+    region: z.string().optional().default(''),
+    lastWokenAt: z.number().nullable(),
+    lastError: z.string().nullable(),
+    createdAt: z.number(),
+    updatedAt: z.number(),
+  })
+  .passthrough();
 
 const CloudMachineRedeemReplySchema = z
   .object({

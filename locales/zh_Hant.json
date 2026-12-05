@@ -7744,5 +7744,6 @@
   "cloudMachines.compute.autoSleepNote": "Agent 執行任務期間自動保持運行；等待核准或閒置 5 分鐘後自動休眠（檔案完整保留，背景處理程序會暫停），傳送訊息或點選核准時自動喚醒。",
   "cloudMachines.compute.confirmSpecFilesPreserved": "磁碟中的工作區檔案會完整保留。",
   "cloudMachines.compute.confirmSpecProcessesStopped": "重新啟動期間（約 10–20 秒）正在執行的 Agent 任務與背景處理程序將會停止。",
-  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "此雲端機器目前有 {{count}} 個活躍工作階段，重新啟動將會中斷這些工作階段。"
+  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "此雲端機器目前有 {{count}} 個活躍工作階段，重新啟動將會中斷這些工作階段。",
+  "cloudMachines.compute.errorFallback": "雲端機器發生錯誤。請嘗試重新喚醒，或移除後重新建立。"
 }

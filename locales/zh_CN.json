@@ -7740,5 +7740,6 @@
   "cloudMachines.compute.autoSleepNote": "Agent 执行任务期间自动保持运行；等待审批或空闲 5 分钟后自动热休眠（文件完整保留，后台进程会暂停），发消息或点击审批时自动唤醒。",
   "cloudMachines.compute.confirmSpecFilesPreserved": "磁盘中的工作区文件会完整保留。",
   "cloudMachines.compute.confirmSpecProcessesStopped": "重启期间（约 10–20 秒）正在运行的 Agent 任务和后台进程将会停止。",
-  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "此云端机器上当前有 {{count}} 个活跃会话，重启将会中断这些会话。"
+  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "此云端机器上当前有 {{count}} 个活跃会话，重启将会中断这些会话。",
+  "cloudMachines.compute.errorFallback": "云端机器出现异常。请尝试重新唤醒，或移除后重新创建。"
 }

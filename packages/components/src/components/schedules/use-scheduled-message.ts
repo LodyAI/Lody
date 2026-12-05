@@ -16,8 +16,10 @@ import {
   type MachineId,
 } from '@lody/shared';
 import { userAtom } from '@/atoms';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
 import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { canUserRunScheduleOnMachine } from '@/lib/cloud-machines';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useWorkspaceFeatureReason } from '@/hooks/use-workspace-feature';
 import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
@@ -96,6 +98,7 @@ export function useScheduledMessageDraft(
   const scope = useResolvedWorkspaceScope();
   const runtime = scope.enabled && scope.workspaceId === active?.workspaceId ? active : null;
   const user = useAtomValue(userAtom);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
   const featureReason = useWorkspaceFeatureReason('schedules');
   const key = `${PREFIX}${runtime?.accountId ?? user?.id}:${runtime?.workspaceId}:${session.id}`;
   const [draft, updateDraft] = useAtom(draftAtoms(key));
@@ -104,7 +107,13 @@ export function useScheduledMessageDraft(
     featureReason ??
     (!runtime || !user
       ? t('scheduledMessage.workspaceNotReady')
-      : session.userId !== user.id || machine?.ownerUserId !== user.id
+      : session.userId !== user.id ||
+          !canUserRunScheduleOnMachine({
+            machine,
+            userId: user.id,
+            cloudMachinesById,
+            isE2eeWorkspace: runtime.contentMode === 'e2ee',
+          })
         ? t('scheduledMessage.ownMachine')
         : !machineSupportsScheduledMessagesProtocol(machine)
           ? t('scheduledMessage.upgrade')

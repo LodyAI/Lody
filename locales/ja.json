@@ -7744,5 +7744,6 @@
   "cloudMachines.compute.autoSleepNote": "エージェント実行中は稼働を続けます。承認待ちまたはアイドル状態が 5 分続くと自動でスリープし（ファイルは保持され、バックグラウンド処理は停止します）、メッセージ送信や承認時に自動復帰します。",
   "cloudMachines.compute.confirmSpecFilesPreserved": "ディスクに保存されたワークスペースファイルは保持されます。",
   "cloudMachines.compute.confirmSpecProcessesStopped": "10〜20 秒の再起動中、実行中のエージェントタスクとバックグラウンドプロセスは停止します。",
-  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "このクラウドマシンで実行中の {{count}} 件のセッションは再起動によって中断されます。"
+  "cloudMachines.compute.confirmSpecActiveSessionsWarning": "このクラウドマシンで実行中の {{count}} 件のセッションは再起動によって中断されます。",
+  "cloudMachines.compute.errorFallback": "クラウドマシンでエラーが発生しました。再起動（復帰）を試すか、削除して作成し直してください。"
 }

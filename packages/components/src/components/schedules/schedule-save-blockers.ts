@@ -19,6 +19,7 @@ export type ScheduleSaveContext = {
   agent: AgentRunRef | null;
   agentConfig: AgentConfigMeta | null | undefined;
   machine: (MachineMeta & MachineLegacyMetaFields) | undefined;
+  machineIsReadyCloudMachine?: boolean;
   /** `null` is a deliberate chat-only schedule, not an unfinished form. */
   project: ProjectRef | null;
   /** Local projects available on the agent's machine. */
@@ -88,7 +89,11 @@ export function collectScheduleSaveIssues(
             'The selected machine is unavailable. Start Lody on it and wait for it to sync, or choose another Agent.'
           )
         );
-      else if (context.userId && machine.ownerUserId !== context.userId)
+      else if (
+        context.userId &&
+        machine.ownerUserId !== context.userId &&
+        !context.machineIsReadyCloudMachine
+      )
         push(
           'machine',
           'invalid',
