@@ -86,8 +86,6 @@ describe('local platform zero-cloud integration', () => {
     const trapUrl = `http://127.0.0.1:${address.port}`;
     process.env.LODY_PLATFORM = 'local';
     process.env.LODY_DATA_DIR = path.join(tempDir, '.lody-oss');
-    // This fixture authors rows directly in the legacy Flock. Native startup uses
-    // the real-host fixture in native-workspace-meta-daemon.test.ts.
     delete process.env.LODY_NATIVE_WORKSPACE_META;
     process.env.LODY_AUTH_URL = trapUrl;
     process.env.LODY_AUTH_SITE_URL = trapUrl;

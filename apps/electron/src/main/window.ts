@@ -38,9 +38,12 @@ import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
 import { installTodayEmbedReferrer } from './embed-frames'
 import { desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
-import { NATIVE_WORKSPACE_META_IPC_ARGUMENT } from '@lody/shared/native-workspace-meta-ipc'
 import { resolveMainWindowRuntimePolicy } from './window-runtime-policy'
-import { E2EE_CLIENT_LOSS_PROBE, type ElectronWindowTarget } from '@lody/shared/electron-ipc'
+import {
+  E2EE_CLIENT_LOSS_PROBE,
+  NATIVE_WORKSPACE_META_IPC_ARGUMENT,
+  type ElectronWindowTarget
+} from '@lody/shared/electron-ipc'
 import { clientLossProbeEnabled } from './services/e2ee-client-loss-gate'
 import { serializePreferredSystemLanguagesArgument } from '../system-language-argument'
 import { isDevbarRendererEnabled } from './services/devbar/service'

@@ -43,6 +43,9 @@ export function getInstallationProfile(
   return platform === 'local' ? LOCAL_PROFILE : CLOUD_PROFILE;
 }
 
+export const isNativeWorkspaceMetaEnabled = (env: NodeJS.ProcessEnv = process.env) =>
+  env.LODY_NATIVE_WORKSPACE_META === '1';
+
 /** Root for process-owned durable state. Callers may inject a home in tests. */
 export function getLodyDataDir(platform?: PlatformKind, homeDir: string = os.homedir()): string {
   const override = process.env.LODY_DATA_DIR?.trim();

@@ -99,7 +99,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     vi.spyOn(cloudCliPort, 'canReadSessionForCliRequester').mockResolvedValue(true);
     presenceApplication = bindTestPresenceApplication(createSilentLogger());
     originalEnv = { ...process.env };
-    // This fixture exercises cloud policy even when the runner opts into local native Meta.
     process.env.LODY_PLATFORM = 'cloud';
     process.env.LODY_AUTH_URL = 'https://daemon-fixture.convex.cloud';
     loadEnv();

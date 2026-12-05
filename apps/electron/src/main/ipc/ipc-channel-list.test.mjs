@@ -470,7 +470,6 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
   const ts = require('typescript')
   const shared = await import('@lody/shared/electron-ipc')
   const policy = await import('../../preload/ipc-invoke-policy.ts')
-  const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
   for (const [contextIsolated, nativeEnabled] of [
     [true, false],
     [true, true],
@@ -516,7 +515,7 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
             arch: 'arm64',
             versions: {},
             env: { SYNTHETIC_SECRET: 'must-stay-in-preload' },
-            argv: nativeEnabled ? [nativeIpc.NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [],
+            argv: nativeEnabled ? [shared.NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [],
             getSystemVersion: () => 'synthetic'
           },
           require: (id) => {
@@ -530,7 +529,6 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
     const bridge = await load('../../preload/ipc-bridge.ts', {
       electron,
       '@lody/shared/electron-ipc': shared,
-      '@lody/shared/native-workspace-meta-ipc': nativeIpc,
       './ipc-invoke-policy': policy
     })
     await load('../../preload/index.ts', {

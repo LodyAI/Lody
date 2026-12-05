@@ -160,6 +160,7 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
     setTimeout,
     clearTimeout,
     console,
+    process: { argv: [] },
     ...globals,
     require: (id) =>
       Object.hasOwn(dependencies, id)

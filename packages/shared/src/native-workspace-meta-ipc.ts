@@ -1,7 +1,9 @@
 import { z } from 'zod';
-
-export const NATIVE_WORKSPACE_META_IPC_ARGUMENT = '--lody-native-workspace-meta-ipc';
-import type { ExternalMetadataCommand, IncrementalExternalMetadataUpdate, JsonObject } from 'loro-repo';
+import type {
+  ExternalMetadataCommand,
+  IncrementalExternalMetadataUpdate,
+  JsonObject,
+} from 'loro-repo';
 import type { FlockRegisterEntry } from '@loro-dev/loro-repo-client';
 import type { WorkspaceId } from './ids';
 import { getWorkspaceFlockDocId } from './workspace-flock';
@@ -77,7 +79,8 @@ export const NativeFlockCommitSchema = Workspace.extend({
     .min(1)
     .max(64)
     .refine(
-      (payloads) => payloads.reduce((total, bytes) => total + bytes.byteLength, 0) <= MAX_COMMIT_BYTES,
+      (payloads) =>
+        payloads.reduce((total, bytes) => total + bytes.byteLength, 0) <= MAX_COMMIT_BYTES,
       'payloads too large'
     ),
 }).strict();

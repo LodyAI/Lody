@@ -222,7 +222,6 @@ describe('AgentClient session startup', () => {
       const originalDataDir = process.env.LODY_DATA_DIR;
       const originalNativeMeta = process.env.LODY_NATIVE_WORKSPACE_META;
       process.env.LODY_DATA_DIR = directory;
-      // A detached Streams baseline belongs to the legacy catalog authority.
       delete process.env.LODY_NATIVE_WORKSPACE_META;
       const workspaceId = 'persisted-cold-workspace' as WorkspaceId;
       const docId = getWorkspaceFlockDocId(workspaceId);

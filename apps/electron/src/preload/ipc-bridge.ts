@@ -1,7 +1,11 @@
 import { ipcRenderer } from 'electron'
-import { IPC_PUSH_CHANNELS, isIpcPushChannel, isIpcSendChannel } from '@lody/shared/electron-ipc'
+import {
+  IPC_PUSH_CHANNELS,
+  NATIVE_WORKSPACE_META_IPC_ARGUMENT,
+  isIpcPushChannel,
+  isIpcSendChannel
+} from '@lody/shared/electron-ipc'
 import { isClientLossProbeChannel, isIpcInvokeChannel } from './ipc-invoke-policy'
-import { NATIVE_WORKSPACE_META_IPC_ARGUMENT } from '@lody/shared/native-workspace-meta-ipc'
 
 const nativeWorkspaceMeta = process.argv.includes(NATIVE_WORKSPACE_META_IPC_ARGUMENT)
 

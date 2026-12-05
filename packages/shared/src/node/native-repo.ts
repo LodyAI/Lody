@@ -31,10 +31,6 @@ export async function readNativeMetaWriteBackMarker(repoDir: string): Promise<st
   }
 }
 
-/** Explicit opt-in. Both daemon and desktop read the same variable. */
-export const isNativeWorkspaceMetaEnabled = (env: NodeJS.ProcessEnv = process.env) =>
-  env.LODY_NATIVE_WORKSPACE_META === '1';
-
 /** How this process starts the separate host when none is running. */
 export interface NativeRepoHostLauncher {
   readonly command: string;

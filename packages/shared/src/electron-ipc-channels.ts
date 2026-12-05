@@ -126,6 +126,8 @@ export const E2EE_CLIENT_LOSS_PROBE = {
   effects: 'e2ee.clientLossEffects',
 } as const;
 
+export const NATIVE_WORKSPACE_META_IPC_ARGUMENT = '--lody-native-workspace-meta-ipc';
+
 const PUSH_CHANNEL_VALUES: readonly string[] = Object.values(IPC_PUSH_CHANNELS);
 const SEND_CHANNEL_VALUES: readonly string[] = Object.values(IPC_SEND_CHANNELS);
 

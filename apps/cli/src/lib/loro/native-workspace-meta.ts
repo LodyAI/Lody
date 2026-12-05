@@ -14,7 +14,6 @@ import { isNativeFlockDocId, ownedLegacyFlockDocIds } from '@lody/shared/native-
 import {
   connectNativeRepo,
   importLegacyRoom,
-  isNativeWorkspaceMetaEnabled,
   nativeMetaWriteBackMarker,
   nativeRepoDataDir,
   readNativeMetaWriteBackMarker,
@@ -22,6 +21,7 @@ import {
   type LegacyFlockBundle,
   type NativeRepoHostLauncher,
 } from '@lody/shared/node/native-repo';
+import { isNativeWorkspaceMetaEnabled } from '@lody/shared/node/installation-profile';
 import { createNativeFlockDocs } from '@lody/shared/node/native-flock-docs';
 import {
   createNativeWorkspaceMeta,
