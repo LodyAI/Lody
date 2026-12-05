@@ -454,6 +454,96 @@ it.each(['chromium', 'webkit'] as const)(
       expect((await api(page, 'snapshot')).value.feed).toBeNull();
       await stop(page);
 
+      await boot(page, 'legacy-race');
+      await api(page, 'initialize');
+      await stop(page);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const opening = indexedDB.open('legacy-race', 1);
+            opening.onerror = () => reject(opening.error);
+            opening.onsuccess = () => {
+              const db = opening.result;
+              const tx = db.transaction(['meta', 'feed'], 'readwrite');
+              tx.oncomplete = () => {
+                db.close();
+                resolve();
+              };
+              tx.onerror = () => reject(tx.error);
+              tx.objectStore('meta').delete('feed-origin-external-v1');
+              const feed = tx.objectStore('feed');
+              feed.delete(1);
+              feed.put(
+                {
+                  version: 1,
+                  revision: 1,
+                  origin: new Uint8Array(64 * 1024).fill(9),
+                  originCount: 1,
+                  tail: {
+                    head: new Uint8Array(32).fill(1),
+                    count: 1,
+                    offset: 'legacy-1',
+                    bootstrap: false,
+                    bytes: 64 * 1024,
+                  },
+                },
+                0
+              );
+            };
+          })
+      );
+      await page.evaluate(() => {
+        const makeTx = IDBDatabase.prototype.transaction;
+        const w = globalThis as any;
+        w.tab1Paused = new Promise<void>((resolve) => {
+          w.markTab1Paused = resolve;
+        });
+        w.tab1Release = new Promise<void>((resolve) => {
+          w.releaseTab1 = resolve;
+        });
+        w.restoreTx = () => {
+          IDBDatabase.prototype.transaction = makeTx;
+        };
+        let pausedOnce = false;
+        IDBDatabase.prototype.transaction = function (
+          storeNames: string | Iterable<string>,
+          mode?: IDBTransactionMode,
+          options?: IDBTransactionOptions
+        ) {
+          const tx = Reflect.apply(makeTx, this, [storeNames, mode, options]) as IDBTransaction;
+          if (!pausedOnce && mode === 'readonly') {
+            pausedOnce = true;
+            const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete')!;
+            Object.defineProperty(tx, 'oncomplete', {
+              configurable: true,
+              set(handler: ((this: IDBTransaction, ev: Event) => unknown) | null) {
+                desc.set!.call(tx, function (this: IDBTransaction, ev: Event) {
+                  w.markTab1Paused();
+                  w.tab1Release.then(() => handler?.call(this, ev));
+                });
+              },
+              get() {
+                return desc.get!.call(tx);
+              },
+            });
+          }
+          return tx;
+        };
+      });
+      const raceBoot1 = boot(page, 'legacy-race', undefined, 'open-existing');
+      await page.evaluate(() => (globalThis as any).tab1Paused);
+      await boot(other, 'legacy-race', undefined, 'open-existing');
+      expect((await api(other, 'initialize')).ok).toBe(true);
+      await page.evaluate(() => {
+        const w = globalThis as any;
+        w.restoreTx();
+        w.releaseTab1();
+      });
+      await raceBoot1;
+      expect((await api(page, 'snapshot')).value.feed.tail.count).toBe(1);
+      await stop(page);
+      await stop(other);
+
       // Hold a genuine native transaction using test-only requests, then close its owner.
       await boot(page, 'closing');
       await page.evaluate(() => {

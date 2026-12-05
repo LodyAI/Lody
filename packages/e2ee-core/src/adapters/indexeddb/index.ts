@@ -359,23 +359,29 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           'readwrite',
           checkBinding,
           (tx, done) =>
-            tx.request(tx.store('feed').clear(), () =>
-              tx.request(tx.store('records').clear(), () =>
-                tx.request(
-                  tx.store('feed').put(
-                    {
-                      version: 1 as const,
-                      revision: 0,
-                      origin: null,
-                      originCount: 0,
-                      tail: null,
-                    },
-                    0
-                  ),
-                  () => tx.request(tx.store('meta').put(1, feedLayoutKey), () => done(undefined))
+            tx.request(tx.store('meta').get(feedLayoutKey), (current) => {
+              if (current === 1) {
+                done(undefined);
+                return;
+              }
+              tx.request(tx.store('feed').clear(), () =>
+                tx.request(tx.store('records').clear(), () =>
+                  tx.request(
+                    tx.store('feed').put(
+                      {
+                        version: 1 as const,
+                        revision: 0,
+                        origin: null,
+                        originCount: 0,
+                        tail: null,
+                      },
+                      0
+                    ),
+                    () => tx.request(tx.store('meta').put(1, feedLayoutKey), () => done(undefined))
+                  )
                 )
-              )
-            )
+              );
+            })
         );
       }
       const run = <A>(
