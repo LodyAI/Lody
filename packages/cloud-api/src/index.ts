@@ -75,6 +75,16 @@ import type {
   E2eeDeviceProfileUpdate,
   E2eeWorkspaceMemberProfilesRequest,
   E2eeWorkspaceMemberProfiles,
+  E2eeSnapshotManifestRequest,
+  E2eeSnapshotManifestReply,
+  E2eeSnapshotChunkRequest,
+  E2eeSnapshotChunkReply,
+} from './e2ee-workspaces';
+export {
+  E2EE_HISTORY_LEGACY_PAGE_RECORDS,
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
+  E2EE_HISTORY_MAX_PAGE_BYTES,
+  E2EE_SNAPSHOT_CHUNK_MAX_BYTES,
 } from './e2ee-workspaces';
 export type {
   WorkspaceAdmissionDescriptor,
@@ -89,6 +99,10 @@ export type {
   E2eeWorkspaceMemberProfiles,
   E2eeWorkspaceHistoryRequest,
   E2eeWorkspaceHistoryPage,
+  E2eeSnapshotManifestRequest,
+  E2eeSnapshotManifestReply,
+  E2eeSnapshotChunkRequest,
+  E2eeSnapshotChunkReply,
 } from './e2ee-workspaces';
 import type {
   RecoveryVaultPutRequest,
@@ -603,6 +617,8 @@ export type CloudApi = {
       { items: E2eeWorkspaceHistoryRequest[] },
       E2eeWorkspaceBatchReply<E2eeWorkspaceHistoryPage>
     >;
+    snapshotManifest: Action<E2eeSnapshotManifestRequest, E2eeSnapshotManifestReply>;
+    snapshotChunk: Action<E2eeSnapshotChunkRequest, E2eeSnapshotChunkReply>;
   };
   /** Optional E2EE ciphertext staging. No ordinary/local product constructs it. */
   accountSecurityEvents: {

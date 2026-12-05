@@ -50,6 +50,20 @@ export type E2eeWorkspaceLedgerHead = {
   checkpoint: E2eeLedgerTip;
 };
 
+/** Records per page for a request that opts into neither `fromIndex` nor `limit` (legacy paging). */
+export const E2EE_HISTORY_LEGACY_PAGE_RECORDS = 64;
+/** Largest `limit`: one checkpoint interval (formats-v1 §4.7). */
+export const E2EE_HISTORY_MAX_PAGE_RECORDS = 129;
+/** Every history page also stays within this many raw record bytes (8 MiB). */
+export const E2EE_HISTORY_MAX_PAGE_BYTES = 8_388_608;
+
+/**
+ * Signed-history read (specs/e2ee/snapshot-join.md). A request that sets `fromIndex` or
+ * `limit` opts into position paging; the server encodes that mode into `nextCursor`, so a
+ * continuation sending only `cursor` keeps the first page's mode (new readers still send
+ * `limit` on every continuation). Only a request with neither field and no new-mode cursor
+ * gets legacy pages of at most {@link E2EE_HISTORY_LEGACY_PAGE_RECORDS} records.
+ */
 export type E2eeWorkspaceHistoryRequest = {
   workspaceId: string;
   /** CLI identity supplements account authentication, never ledger authority. */
@@ -61,6 +75,10 @@ export type E2eeWorkspaceHistoryRequest = {
   after?: string;
   /** Keep the first page's boundary unchanged on every subsequent page. */
   checkpoint?: E2eeLedgerTip;
+  /** Zero-based record index to start from (`startIndex === fromIndex`); mutually exclusive with `cursor` and `after`. */
+  fromIndex?: number;
+  /** Record cap for this page, 1..{@link E2EE_HISTORY_MAX_PAGE_RECORDS}, still within {@link E2EE_HISTORY_MAX_PAGE_BYTES}. */
+  limit?: number;
 };
 
 /** Raw records in ledger order. Verify against a locally pinned genesis before trusting. */
@@ -75,6 +93,52 @@ export type E2eeWorkspaceHistoryPage = {
   /** null means every record through checkpoint.length has been returned. */
   nextCursor: string | null;
 };
+
+/** Largest raw snapshot chunk (formats-v1 §7.2). */
+export const E2EE_SNAPSHOT_CHUNK_MAX_BYTES = 2_097_152;
+
+/** A checkpoint snapshot manifest, content-addressed by `(workspaceId, stateDigest)`. */
+export type E2eeSnapshotManifestRequest = {
+  workspaceId: string;
+  /** 64 lowercase hex characters: the `stateDigest` of a tag 13 checkpoint record. */
+  stateDigest: string;
+  cliToken?: string;
+  credential?: string;
+};
+
+/** Untrusted until the client checks `manifestHex` against the checkpoint it verified; null when absent. */
+export type E2eeSnapshotManifestReply = {
+  workspaceId: string;
+  genesisHash: string;
+  /** Untrusted echo; compare with `SnapshotManifestV7[1]`. */
+  stateDigest: string;
+  /** Untrusted locator hint (`129 * k`, `k >= 1`). */
+  checkpointPosition: number;
+  /** Canonical CBOR `SnapshotManifestV7`, lowercase hex. */
+  manifestHex: string;
+} | null;
+
+/** One chunk of a checkpoint snapshot, content-addressed by `(workspaceId, stateDigest, chunkIndex)`. */
+export type E2eeSnapshotChunkRequest = {
+  workspaceId: string;
+  /** 64 lowercase hex characters. */
+  stateDigest: string;
+  /** Zero-based, below the manifest's chunk count. */
+  chunkIndex: number;
+  cliToken?: string;
+  credential?: string;
+};
+
+/** Untrusted until the chunk matches its manifest digest; null when absent. */
+export type E2eeSnapshotChunkReply = {
+  workspaceId: string;
+  stateDigest: string;
+  chunkIndex: number;
+  /** Untrusted hint; the manifest decides. */
+  totalChunks: number;
+  /** RFC 4648 base64 of at most {@link E2EE_SNAPSHOT_CHUNK_MAX_BYTES} raw bytes. */
+  chunkBase64: string;
+} | null;
 
 /** Minimal self-reported display data. Never identity or authorization evidence. */
 export type E2eeDeviceProfile = {
