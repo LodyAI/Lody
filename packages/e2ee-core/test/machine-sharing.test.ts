@@ -1,8 +1,15 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Deferred, Effect, Fiber, Result } from 'effect';
 import * as P from '@lody/e2ee-core/protocol';
 import { admitMachineSharingFrame } from '@lody/e2ee-core/host';
 import { envelopeFixture } from './keys/fixture';
+import type { TestDevice } from './ledger-devices';
+import { HashMap } from 'effect';
+import { internalViewState } from '../src/internal/ledger/replay';
+import type { InternalState } from '../src/internal/ledger/policy';
+import type { DeviceKind } from '../src/internal/ledger/records';
+import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
 import { disposeEpochKey } from '../src/internal/foundation/epoch-key';
 import {
   decodeMachineSharingCbor,
@@ -12,8 +19,18 @@ import {
 const ok = Result.getOrThrow;
 const hex = (value: { toBytes(): Uint8Array }) => Buffer.from(value.toBytes()).toString('hex');
 const filled = (n: number, size = 32) => new Uint8Array(size).fill(n);
+const xwingPk = (n: number) => deriveXWingPublicKey(filled(n))!;
 const failure = (value: Result.Result<unknown, { code: string }>) =>
   Result.isFailure(value) ? value.failure.code : 'accepted';
+const resultOf = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(Effect.result(effect));
+const admit = (input: Parameters<typeof admitMachineSharingFrame>[0]) =>
+  resultOf(admitMachineSharingFrame(input));
+const openPolicyP = (input: Parameters<typeof P.openMachineSharingPolicy>[0]) =>
+  resultOf(P.openMachineSharingPolicy(input));
+const openPolicyR = (input: Parameters<typeof P.openMachineSharingPolicy>[0]) =>
+  Effect.result(P.openMachineSharingPolicy(input));
+const transportHex = (signer: P.DeviceKeySigner) =>
+  Buffer.from(signer.keyBundle.transportPublicKey).toString('hex');
 const cleanup: (() => void)[] = [];
 afterEach(() => {
   cleanup.splice(0).forEach((f) => f());
@@ -30,9 +47,9 @@ async function fixture() {
   cleanup.push(() => disposeEpochKey(f.secret));
   let view = f.view();
   const records: Uint8Array[] = f.records();
-  const command = async (intent: P.LedgerCommand, signer = f.owner.signer) => {
-    const prepared = ok(P.prepareLedgerCommand(view, signer.publicKey, intent));
-    const original = await Effect.runPromise(P.signLedgerRecord(prepared, signer));
+  const command = async (intent: P.LedgerCommand, signer: TestDevice = f.owner) => {
+    const prepared = ok(P.prepareLedgerCommand(view, signer.deviceId, intent));
+    const original = await Effect.runPromise(P.signLedgerRecord(prepared, signer.ledgerSigner));
     records.push(original);
     view = ok(
       P.extendLedger(view, [original], {
@@ -41,35 +58,35 @@ async function fixture() {
       })
     );
   };
-  const bob = f.ed(20),
-    second = f.ed(21),
-    recovery = f.ed(22);
+  const bob = f.ed(20, xwingPk(120)),
+    second = f.ed(21, xwingPk(121)),
+    recovery = f.ed(22, xwingPk(122));
   const bobMembership = ok(P.Bytes.membershipId(filled(20, 16)));
   const request = await Effect.runPromise(
-    P.prepareJoinRequest({
+    P.prepareMemberJoin({
       genesis: view.genesis,
       requestId: ok(P.Bytes.requestId(filled(20, 16))),
       userId: ok(P.Bytes.userId(filled(20))),
-      encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(120))),
       expiresAt: null,
-      signer: bob.signer,
+      signer: bob.ledgerSigner,
     })
   );
-  await command({ _tag: 'AdmitMember', membershipId: bobMembership, request });
-  for (const [target, kind, n] of [
-    [second, 'personal', 121],
-    [recovery, 'recovery', 122],
+  await command({ _tag: 'AdmitMember', membershipId: bobMembership, request: request.request });
+  for (const [target, kind] of [
+    [second, 'personal'],
+    [recovery, 'recovery'],
   ] as const) {
     await command(
-      await Effect.runPromise(
-        P.prepareDeviceAdmission({
-          genesis: view.genesis,
-          membershipId: view.inspectState().owner,
-          encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(n))),
-          kind,
-          signer: target.signer,
-        })
-      )
+      (
+        await Effect.runPromise(
+          P.prepareDeviceAdmission({
+            genesis: view.genesis,
+            membershipId: view.inspectState().owner,
+            kind,
+            signer: target.ledgerSigner,
+          })
+        )
+      ).command
     );
   }
   const machineGeneration = (device = f.phone.publicKey) => {
@@ -81,14 +98,14 @@ async function fixture() {
         body.operation.type === 'admitDevice' &&
         body.operation.kind === 'machine'
       )
-        byKey.set(hex(body.operation.signingPublicKey), {
+        byKey.set(hex(ok(P.Bytes.deviceId(P.deviceIdOf(body.operation.keyBundle)))), {
           record,
           length: i + 1,
           replaces: body.operation.replaces ? hex(body.operation.replaces) : null,
         });
     });
     const admissionChain: P.MachineSharingAdmission[] = [];
-    let key: string | null = hex(device);
+    let key: string | null = hex(deviceByTransportKey(view.inspectState(), device)!.deviceId);
     while (key !== null) {
       const step: P.MachineSharingAdmission & { replaces: string | null } = byKey.get(key)!;
       admissionChain.unshift(step);
@@ -125,7 +142,7 @@ async function fixture() {
     signer: hex(f.owner.publicKey),
     issuedAt: 1234,
   };
-  const seal = (body = policy, signer = f.owner.signer) =>
+  const seal = (body = policy, signer = f.owner.ledgerSigner) =>
     Effect.runPromise(
       P.sealMachineSharingPolicy({
         machineGeneration: generation,
@@ -137,16 +154,18 @@ async function fixture() {
       })
     );
   const open = (frame: Uint8Array, previous: P.MachineSharingHead | null = null, revision = 1) =>
-    P.openMachineSharingPolicy({
-      machineGeneration: generation,
-      ledger: view,
-      binding,
-      epoch: 0,
-      documentKey: key,
-      frame,
-      expectedHead: { revision, digest: ok(P.machineSharingDigest(frame)) },
-      previous,
-    });
+    resultOf(
+      P.openMachineSharingPolicy({
+        machineGeneration: generation,
+        ledger: view,
+        binding,
+        epoch: 0,
+        documentKey: key,
+        frame,
+        expectedHead: { revision, digest: ok(P.machineSharingDigest(frame)) },
+        previous,
+      })
+    );
   const authorize = (
     evidence: P.VerifiedMachineSharingPolicy | null,
     signer = bob.publicKey,
@@ -183,6 +202,7 @@ async function fixture() {
     authorize,
     command,
     current: () => view,
+    ledgerRecords: () => records,
   };
 }
 
@@ -204,7 +224,7 @@ describe('owner-signed complete machine sharing policies', () => {
     const body = { ...f.policy, ...shared };
     const encoded = ok(P.encodeMachineSharingPolicy(body));
     expect((ok(decodeMachineSharingCbor(encoded)) as P.CborValue[])[0]).toBe(3);
-    const verified = ok(f.open(await f.seal(body)));
+    const verified = ok(await f.open(await f.seal(body)));
     expect(verified.inspect().sessions).toEqual(shared.sessions);
     expect(f.authorize(verified)).toEqual({ allowed: false, reason: 'machine-not-shared' });
     expect(
@@ -216,7 +236,7 @@ describe('owner-signed complete machine sharing policies', () => {
         })
       )
     ).toEqual(initial);
-    await expect(f.seal(body, f.bob.signer)).rejects.toMatchObject({
+    await expect(f.seal(body, f.bob.ledgerSigner)).rejects.toMatchObject({
       code: 'policy-signer-ineligible',
     });
   });
@@ -237,7 +257,7 @@ describe('owner-signed complete machine sharing policies', () => {
         )
       ).toBe(true);
     }
-    const verified = ok(f.open(await f.seal({ ...f.policy, sessions })));
+    const verified = ok(await f.open(await f.seal({ ...f.policy, sessions })));
     (verified.inspect().sessions[0] as { sessionId: string }).sessionId = 'changed';
     expect(verified.inspect().sessions).toEqual(sessions);
   });
@@ -291,7 +311,7 @@ describe('owner-signed complete machine sharing policies', () => {
     const wire = ok(P.encodeMachineSharingPolicy(policy));
     const reordered = { ...policy, sessions: [...policy.sessions].reverse() };
     expect(ok(P.encodeMachineSharingPolicy(reordered))).toEqual(wire);
-    expect(ok(f.open(await f.seal(policy))).inspect().sessions).toEqual(all.sessions);
+    expect(ok(await f.open(await f.seal(policy))).inspect().sessions).toEqual(all.sessions);
     expect(
       ok(
         P.updateMachineSharingState(all, {
@@ -338,7 +358,7 @@ describe('owner-signed complete machine sharing policies', () => {
     expect(
       ok(P.encodeMachineSharingPolicy({ ...body, projects: [...body.projects].reverse() }))
     ).toEqual(encoded);
-    const verified = ok(f.open(await f.seal(body)));
+    const verified = ok(await f.open(await f.seal(body)));
     expect(f.authorize(verified, f.bob.publicKey, 'project-a')).toEqual({
       allowed: false,
       reason: 'machine-not-shared',
@@ -351,7 +371,7 @@ describe('owner-signed complete machine sharing policies', () => {
 
   it('requires both switches for cross-member projects and accepts future qualified members', async () => {
     const f = await fixture();
-    const verified = ok(f.open(await f.seal()));
+    const verified = ok(await f.open(await f.seal()));
     expect(f.authorize(verified)).toEqual({ allowed: true, reason: 'team' });
     expect(f.authorize(verified, f.bob.publicKey, 'project-a')).toEqual({
       allowed: true,
@@ -362,19 +382,22 @@ describe('owner-signed complete machine sharing policies', () => {
       reason: 'project-not-shared',
     });
     expect(f.authorize(null)).toEqual({ allowed: false, reason: 'policy-unavailable' });
-    const future = f.ed(23),
+    const future = f.ed(23, xwingPk(123)),
       futureMembership = ok(P.Bytes.membershipId(filled(23, 16)));
     const request = await Effect.runPromise(
-      P.prepareJoinRequest({
+      P.prepareMemberJoin({
         genesis: f.current().genesis,
         requestId: ok(P.Bytes.requestId(filled(23, 16))),
         userId: ok(P.Bytes.userId(filled(23))),
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(123))),
         expiresAt: null,
-        signer: future.signer,
+        signer: future.ledgerSigner,
       })
     );
-    await f.command({ _tag: 'AdmitMember', membershipId: futureMembership, request });
+    await f.command({
+      _tag: 'AdmitMember',
+      membershipId: futureMembership,
+      request: request.request,
+    });
     expect(f.authorize(verified, future.publicKey).allowed).toBe(true);
     await f.command({ _tag: 'SetRole', membershipId: f.bobMembership, role: 'admin' });
     expect(f.authorize(verified).allowed).toBe(true);
@@ -384,6 +407,41 @@ describe('owner-signed complete machine sharing policies', () => {
       allowed: false,
       reason: 'requester-ineligible',
     });
+  });
+
+  it('allows only known requester and target device kinds, refusing a future kind', async () => {
+    const f = await fixture();
+    const evidence = ok(await f.open(await f.seal()));
+    expect(f.authorize(evidence, f.bob.publicKey, 'project-a')).toEqual({
+      allowed: true,
+      reason: 'team',
+    });
+    const asFutureKind = (device: TestDevice) => {
+      const state = internalViewState(f.current()) as InternalState;
+      const key = hex(device.publicKey);
+      const row = HashMap.get(state.devices, key);
+      if (row._tag !== 'Some') throw new Error('fixture device');
+      state.devices = HashMap.set(state.devices, key, {
+        ...row.value,
+        kind: 'observer' as DeviceKind,
+      });
+      return () => {
+        state.devices = HashMap.set(state.devices, key, row.value);
+      };
+    };
+    let restore = asFutureKind(f.bob);
+    expect(ok(P.contentPermissions(f.current(), f.bob.publicKey)).mayWriteDocument).toBe(false);
+    expect(f.authorize(evidence, f.bob.publicKey, 'project-a')).toEqual({
+      allowed: false,
+      reason: 'requester-ineligible',
+    });
+    restore();
+    restore = asFutureKind(f.phone);
+    expect(f.authorize(evidence, f.bob.publicKey, 'project-a')).toEqual({
+      allowed: false,
+      reason: 'target-ineligible',
+    });
+    restore();
   });
 
   it('rejects workspace, genesis, machine, ownership and signer substitutions', async () => {
@@ -398,7 +456,7 @@ describe('owner-signed complete machine sharing policies', () => {
     ]) {
       expect(
         Result.isFailure(
-          P.openMachineSharingPolicy({
+          await openPolicyP({
             machineGeneration: f.generation,
             ledger: f.current(),
             binding: { ...f.binding, ...change },
@@ -411,12 +469,12 @@ describe('owner-signed complete machine sharing policies', () => {
         )
       ).toBe(true);
     }
-    for (const signer of [f.bob.signer, f.phone.signer, f.recovery.signer]) {
+    for (const signer of [f.bob.ledgerSigner, f.phone.ledgerSigner, f.recovery.ledgerSigner]) {
       const outcome = await Effect.runPromise(
         Effect.result(
           P.sealMachineSharingPolicy({
             machineGeneration: f.generation,
-            policy: { ...f.policy, signer: hex(signer.publicKey) },
+            policy: { ...f.policy, signer: transportHex(signer) },
             epoch: 0,
             documentKey: f.key,
             signer,
@@ -426,7 +484,7 @@ describe('owner-signed complete machine sharing policies', () => {
       );
       expect(failure(outcome)).toBe('policy-signer-ineligible');
     }
-    const verified = ok(f.open(frame));
+    const verified = ok(await f.open(frame));
     expect(
       P.authorizeMachineExecution({
         machineGeneration: f.generation,
@@ -451,10 +509,10 @@ describe('owner-signed complete machine sharing policies', () => {
   it('retains server-accepted policies after signer revocation without allowing new signing', async () => {
     const f = await fixture(),
       original = await f.seal({ ...f.policy, projects: ['project-a', 'project-z'] });
-    const verified = ok(f.open(original));
-    await f.command({ _tag: 'RevokeDevice', target: f.owner.publicKey }, f.second.signer);
+    const verified = ok(await f.open(original));
+    await f.command({ _tag: 'RevokeDevice', target: f.owner.deviceId }, f.second);
     expect(f.authorize(verified)).toEqual({ allowed: true, reason: 'team' });
-    expect(ok(f.open(original)).inspect().projects).toEqual(['project-a', 'project-z']);
+    expect(ok(await f.open(original)).inspect().projects).toEqual(['project-a', 'project-z']);
     await expect(f.seal()).rejects.toMatchObject({ code: 'policy-signer-ineligible' });
     const next = {
       ...f.policy,
@@ -463,26 +521,25 @@ describe('owner-signed complete machine sharing policies', () => {
       requestId: '32'.repeat(16),
       signer: hex(f.second.publicKey),
     };
-    const current = ok(f.open(await f.seal(next, f.second.signer), verified.head, 2));
+    const current = ok(await f.open(await f.seal(next, f.second.ledgerSigner), verified.head, 2));
     expect(f.authorize(current).allowed).toBe(true);
     expect(current.inspect().projects).toEqual(['project-a']);
   });
 
   it('rejects a retired machine key while preserving policy across same-member replacement', async () => {
     const f = await fixture(),
-      verified = ok(f.open(await f.seal()));
-    const replacement = f.ed(24);
+      verified = ok(await f.open(await f.seal()));
+    const replacement = f.ed(24, xwingPk(124));
     const admission = await Effect.runPromise(
       P.prepareDeviceAdmission({
         genesis: f.current().genesis,
         membershipId: f.current().inspectState().owner,
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(124))),
         kind: 'machine',
         machineId: f.binding.machineId,
-        signer: replacement.signer,
+        signer: replacement.ledgerSigner,
       })
     );
-    await f.command({ ...admission, replaces: f.phone.publicKey });
+    await f.command({ ...admission.command, replaces: f.phone.deviceId });
     expect(f.machineGeneration(replacement.publicKey).generation).toBe(f.binding.generation);
     expect(f.authorize(verified)).toEqual({ allowed: false, reason: 'target-ineligible' });
     expect(
@@ -499,26 +556,27 @@ describe('owner-signed complete machine sharing policies', () => {
   it('fences old intents/evidence after remove and same-member readmission, then bootstraps a new revision-one resource without old policy history', async () => {
     const f = await fixture(),
       oldFrame = await f.seal(),
-      oldPolicy = ok(f.open(oldFrame));
+      oldPolicy = ok(await f.open(oldFrame));
     const pending = await f.seal({
       ...f.policy,
       revision: 2,
       previousDigest: oldPolicy.head.digest,
       requestId: '42'.repeat(16),
     });
-    await f.command({ _tag: 'RevokeDevice', target: f.phone.publicKey });
-    const machine = f.ed(27);
+    await f.command({ _tag: 'RevokeDevice', target: f.phone.deviceId });
+    const machine = f.ed(27, xwingPk(127));
     await f.command(
-      await Effect.runPromise(
-        P.prepareDeviceAdmission({
-          genesis: f.current().genesis,
-          membershipId: f.current().inspectState().owner,
-          kind: 'machine',
-          machineId: f.binding.machineId,
-          encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(127))),
-          signer: machine.signer,
-        })
-      )
+      (
+        await Effect.runPromise(
+          P.prepareDeviceAdmission({
+            genesis: f.current().genesis,
+            membershipId: f.current().inspectState().owner,
+            kind: 'machine',
+            machineId: f.binding.machineId,
+            signer: machine.ledgerSigner,
+          })
+        )
+      ).command
     );
     const generation = f.machineGeneration(machine.publicKey);
     expect(generation.generation).not.toBe(f.binding.generation);
@@ -537,7 +595,7 @@ describe('owner-signed complete machine sharing policies', () => {
     expect(authorize(null)).toEqual({ allowed: false, reason: 'policy-unavailable' });
     expect(
       Result.isFailure(
-        admitMachineSharingFrame({
+        await admit({
           ledger: f.current(),
           binding: f.binding,
           machineGeneration: generation,
@@ -549,7 +607,7 @@ describe('owner-signed complete machine sharing policies', () => {
     ).toBe(true);
     expect(
       Result.isFailure(
-        admitMachineSharingFrame({
+        await admit({
           ledger: f.current(),
           binding,
           machineGeneration: generation,
@@ -561,7 +619,7 @@ describe('owner-signed complete machine sharing policies', () => {
     ).toBe(true);
     expect(
       Result.isFailure(
-        P.openMachineSharingPolicy({
+        await openPolicyP({
           ledger: f.current(),
           binding: f.binding,
           machineGeneration: f.generation,
@@ -593,12 +651,12 @@ describe('owner-signed complete machine sharing policies', () => {
           machineGeneration: generation,
           epoch: 0,
           documentKey: key,
-          signer: f.owner.signer,
+          signer: f.owner.ledgerSigner,
           ledger: () => Effect.succeed(f.current()),
         })
       );
     const open = (frame: Uint8Array, previous: P.MachineSharingHead | null, revision: number) =>
-      P.openMachineSharingPolicy({
+      openPolicyP({
         ledger: f.current(),
         binding,
         machineGeneration: generation,
@@ -608,7 +666,7 @@ describe('owner-signed complete machine sharing policies', () => {
         previous,
         expectedHead: { revision, digest: ok(P.machineSharingDigest(frame)) },
       });
-    const first = ok(open(await seal(policy), null, 1));
+    const first = ok(await open(await seal(policy), null, 1));
     expect(authorize(first)).toEqual({ allowed: false, reason: 'machine-not-shared' });
     const shared = {
       ...policy,
@@ -623,7 +681,7 @@ describe('owner-signed complete machine sharing policies', () => {
       previousDigest: first.head.digest,
       requestId: '44'.repeat(16),
     };
-    expect(authorize(ok(open(await seal(shared), first.head, 2)))).toEqual({
+    expect(authorize(ok(await open(await seal(shared), first.head, 2)))).toEqual({
       allowed: true,
       reason: 'team',
     });
@@ -631,7 +689,7 @@ describe('owner-signed complete machine sharing policies', () => {
 
   it('requires ledger-included initial admission and an unbroken replacement chain, never a server generation hint', async () => {
     const f = await fixture(),
-      root = { record: f.records()[1]!, length: 2 };
+      root = { record: f.records()[2]!, length: 3 };
     expect(
       ok(
         P.verifyMachineSharingGeneration({
@@ -654,10 +712,10 @@ describe('owner-signed complete machine sharing policies', () => {
         })
       )
     ).toBe(true);
-    corrupted[corrupted.length - 1]! ^= 1;
+    corrupted[8]! ^= 1;
     for (const admissionChain of [
       [],
-      [{ ...root, length: 3 }],
+      [{ ...root, length: 4 }],
       [{ ...root, record: corrupted }],
       [root, root],
     ])
@@ -674,7 +732,7 @@ describe('owner-signed complete machine sharing policies', () => {
     const frame = await f.seal();
     expect(
       Result.isSuccess(
-        P.openMachineSharingPolicy({
+        await openPolicyP({
           ledger: compact,
           binding: f.binding,
           machineGeneration: f.machineGeneration(),
@@ -688,7 +746,7 @@ describe('owner-signed complete machine sharing policies', () => {
     ).toBe(true);
     expect(
       Result.isFailure(
-        admitMachineSharingFrame({
+        await admit({
           ledger: f.current(),
           binding: f.binding,
           machineGeneration: { ...f.generation } as P.VerifiedMachineSharingGeneration,
@@ -700,11 +758,43 @@ describe('owner-signed complete machine sharing policies', () => {
     ).toBe(true);
   });
 
+  it('qualifies a machine generation identically before and after restart when the replacing device was later revoked', async () => {
+    const f = await fixture();
+    const replacement = f.ed(23, xwingPk(123));
+    const admission = await Effect.runPromise(
+      P.prepareDeviceAdmission({
+        genesis: f.current().genesis,
+        membershipId: f.current().inspectState().owner,
+        kind: 'machine',
+        machineId: 'fixture-machine',
+        signer: replacement.ledgerSigner,
+      })
+    );
+    await f.command({ ...admission.command, replaces: f.phone.deviceId }, f.second);
+    const replacedAt = f.current().length;
+    await f.command({ _tag: 'RevokeDevice', target: f.second.deviceId });
+    const admissionChain = [
+      { record: f.ledgerRecords()[2]!, length: 3 },
+      { record: f.ledgerRecords()[replacedAt - 1]!, length: replacedAt },
+    ];
+    const qualify = (ledger: P.LedgerView) =>
+      P.verifyMachineSharingGeneration({
+        ledger,
+        machineId: 'fixture-machine',
+        device: replacement.publicKey,
+        admissionChain,
+      });
+    const live = f.current();
+    const restarted = ok(P.restoreVerifiedState(ok(P.exportVerifiedState(live))));
+    expect(ok(qualify(live)).generation).toBe(f.binding.generation);
+    expect(ok(qualify(restarted)).generation).toBe(f.binding.generation);
+  });
+
   it('refuses policies from a newer ledger on an older/forged view and never trusts detached state', async () => {
     const f = await fixture(),
       before = f.current();
     await f.command({ _tag: 'SetRole', membershipId: f.bobMembership, role: 'admin' });
-    const verified = ok(f.open(await f.seal()));
+    const verified = ok(await f.open(await f.seal()));
     const input = {
       machineGeneration: f.generation,
       policy: verified,
@@ -738,37 +828,38 @@ describe('owner-signed complete machine sharing policies', () => {
 
   it('does not let a removed and rejoined owner inherit the old machine policy', async () => {
     const f = await fixture(),
-      verified = ok(f.open(await f.seal()));
+      verified = ok(await f.open(await f.seal()));
     const retiredMembership = f.current().inspectState().owner;
     await f.command({ _tag: 'TransferOwner', successorMembershipId: f.bobMembership });
-    await f.command({ _tag: 'DeclareCapabilities', capabilities: [1] }, f.bob.signer);
-    await f.command({ _tag: 'RemoveMember', membershipId: retiredMembership }, f.bob.signer);
+    await f.command({ _tag: 'DeclareCapabilities', capabilities: [1] }, f.bob);
+    await f.command({ _tag: 'RemoveMember', membershipId: retiredMembership }, f.bob);
     expect(f.authorize(verified)).toEqual({ allowed: false, reason: 'target-ineligible' });
-    const rejoined = f.ed(25),
-      machine = f.ed(26),
+    const rejoined = f.ed(25, xwingPk(125)),
+      machine = f.ed(26, xwingPk(126)),
       newMembership = ok(P.Bytes.membershipId(filled(25, 16)));
     const request = await Effect.runPromise(
-      P.prepareJoinRequest({
+      P.prepareMemberJoin({
         genesis: f.current().genesis,
         requestId: ok(P.Bytes.requestId(filled(25, 16))),
         userId: ok(P.Bytes.userId(filled(10))),
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(125))),
         expiresAt: null,
-        signer: rejoined.signer,
+        signer: rejoined.ledgerSigner,
       })
     );
-    await f.command({ _tag: 'AdmitMember', membershipId: newMembership, request }, f.bob.signer);
+    await f.command(
+      { _tag: 'AdmitMember', membershipId: newMembership, request: request.request },
+      f.bob
+    );
     const admission = await Effect.runPromise(
       P.prepareDeviceAdmission({
         genesis: f.current().genesis,
         membershipId: newMembership,
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(126))),
         kind: 'machine',
         machineId: f.binding.machineId,
-        signer: machine.signer,
+        signer: machine.ledgerSigner,
       })
     );
-    await f.command(admission, rejoined.signer);
+    await f.command(admission.command, rejoined);
     const input = {
       machineGeneration: f.machineGeneration(machine.publicKey),
       ledger: f.current(),
@@ -795,8 +886,8 @@ describe('owner-signed complete machine sharing policies', () => {
   it('accepts latest revisions and enforces idempotent and fork/rollback pins', async () => {
     const f = await fixture(),
       original = await f.seal(),
-      first = ok(f.open(original));
-    expect(Result.isSuccess(f.open(original, first.head))).toBe(true);
+      first = ok(await f.open(original));
+    expect(Result.isSuccess(await f.open(original, first.head))).toBe(true);
     const close = {
       ...f.policy,
       revision: 2,
@@ -804,19 +895,19 @@ describe('owner-signed complete machine sharing policies', () => {
       sharedWithTeam: false,
     };
     const nextFrame = await f.seal(close),
-      next = ok(f.open(nextFrame, first.head, 2));
+      next = ok(await f.open(nextFrame, first.head, 2));
     expect(f.authorize(next)).toEqual({ allowed: false, reason: 'machine-not-shared' });
-    expect(failure(f.open(original, next.head))).toBe('policy-version-conflict');
-    expect(Result.isSuccess(f.open(nextFrame, null, 2))).toBe(true);
-    expect(failure(f.open(await f.seal(), first.head))).toBe('policy-version-conflict');
+    expect(failure(await f.open(original, next.head))).toBe('policy-version-conflict');
+    expect(Result.isSuccess(await f.open(nextFrame, null, 2))).toBe(true);
+    expect(failure(await f.open(await f.seal(), first.head))).toBe('policy-version-conflict');
     expect(
       Result.isSuccess(
-        f.open(await f.seal({ ...close, previousDigest: '77'.repeat(32) }), first.head, 2)
+        await f.open(await f.seal({ ...close, previousDigest: '77'.repeat(32) }), first.head, 2)
       )
     ).toBe(true);
-    expect(Result.isSuccess(f.open(await f.seal({ ...close, revision: 3 }), first.head, 3))).toBe(
-      true
-    );
+    expect(
+      Result.isSuccess(await f.open(await f.seal({ ...close, revision: 3 }), first.head, 3))
+    ).toBe(true);
   });
 
   it('isolates the business purpose from ordinary documents and detects signature/AEAD damage', async () => {
@@ -826,17 +917,17 @@ describe('owner-signed complete machine sharing policies', () => {
       P.sealDocument({
         scope: f.scope,
         documentKey: f.key,
-        signer: f.owner.signer,
+        signer: f.owner.ledgerSigner,
         ledger: () => Effect.succeed(f.current()),
         plaintext,
       })
     );
-    expect(Result.isFailure(f.open(ordinary))).toBe(true);
+    expect(Result.isFailure(await f.open(ordinary))).toBe(true);
     const original = await f.seal();
     for (const position of [50, original.length - 1]) {
       const damaged = original.slice();
       damaged[position]! ^= 1;
-      expect(Result.isFailure(f.open(damaged))).toBe(true);
+      expect(Result.isFailure(await f.open(damaged))).toBe(true);
     }
     const rows = ok(decodeMachineSharingCbor(plaintext)) as P.CborValue[];
     for (const [position, value] of [
@@ -867,16 +958,14 @@ describe('owner-signed complete machine sharing policies', () => {
       frame,
       authenticatedDevice: f.owner.publicKey,
     };
-    expect(ok(admitMachineSharingFrame(input))).toEqual({
+    expect(ok(await admit(input))).toEqual({
       digest: ok(P.machineSharingDigest(frame)),
     });
     for (const authenticatedDevice of [f.bob.publicKey, f.phone.publicKey, f.recovery.publicKey])
-      expect(Result.isFailure(admitMachineSharingFrame({ ...input, authenticatedDevice }))).toBe(
-        true
-      );
-    for (const signer of [f.bob.signer, f.phone.signer]) {
+      expect(Result.isFailure(await admit({ ...input, authenticatedDevice }))).toBe(true);
+    for (const signer of [f.bob.ledgerSigner, f.phone.ledgerSigner]) {
       const plaintext = ok(
-        P.encodeMachineSharingPolicy({ ...f.policy, signer: hex(signer.publicKey) })
+        P.encodeMachineSharingPolicy({ ...f.policy, signer: transportHex(signer) })
       );
       const forged = await Effect.runPromise(
         P.sealDocument({
@@ -889,13 +978,13 @@ describe('owner-signed complete machine sharing policies', () => {
         })
       );
       plaintext.fill(0);
-      expect(failure(f.open(forged))).toBe(
-        signer === f.bob.signer ? 'policy-binding-mismatch' : 'policy-signer-ineligible'
+      expect(failure(await f.open(forged))).toBe(
+        signer === f.bob.ledgerSigner ? 'policy-binding-mismatch' : 'policy-signer-ineligible'
       );
-      expect(Result.isFailure(admitMachineSharingFrame({ ...input, frame: forged }))).toBe(true);
+      expect(Result.isFailure(await admit({ ...input, frame: forged }))).toBe(true);
     }
-    await f.command({ _tag: 'RevokeDevice', target: f.owner.publicKey }, f.second.signer);
-    expect(failure(admitMachineSharingFrame({ ...input, ledger: f.current() }))).toBe(
+    await f.command({ _tag: 'RevokeDevice', target: f.owner.deviceId }, f.second);
+    expect(failure(await admit({ ...input, ledger: f.current() }))).toBe(
       'policy-signer-ineligible'
     );
   });
@@ -946,13 +1035,13 @@ describe('owner-signed complete machine sharing policies', () => {
           const entered = yield* Deferred.make<void>(),
             release = yield* Deferred.make<void>();
           const mutable = { ...f.policy, projects: ['project-a'] };
-          const signer: P.DeviceSigner = {
-            publicKey: f.owner.publicKey,
-            sign: (message) =>
+          const signer: P.DeviceKeySigner = {
+            ...f.owner.ledgerSigner,
+            signDevice: (domain, encoding) =>
               Effect.gen(function* () {
                 yield* Deferred.succeed(entered, undefined);
                 yield* Deferred.await(release);
-                return yield* f.owner.signer.sign(message);
+                return yield* f.owner.ledgerSigner.signDevice(domain, encoding);
               }),
           };
           const fiber = yield* Effect.forkChild(
@@ -970,7 +1059,7 @@ describe('owner-signed complete machine sharing policies', () => {
           mutable.projects.push('private');
           yield* Deferred.succeed(release, undefined);
           const frame = yield* Fiber.join(fiber),
-            verified = ok(f.open(frame));
+            verified = ok(yield* Effect.promise(() => f.open(frame)));
           expect(f.authorize(verified).allowed).toBe(true);
           expect(f.authorize(verified, f.bob.publicKey, 'private').allowed).toBe(false);
         })
@@ -985,13 +1074,13 @@ describe('owner-signed complete machine sharing policies', () => {
         Effect.gen(function* () {
           const entered = yield* Deferred.make<void>(),
             release = yield* Deferred.make<void>();
-          const signer: P.DeviceSigner = {
-            publicKey: f.owner.publicKey,
-            sign: (message) =>
+          const signer: P.DeviceKeySigner = {
+            ...f.owner.ledgerSigner,
+            signDevice: (domain, encoding) =>
               Effect.gen(function* () {
                 yield* Deferred.succeed(entered, undefined);
                 yield* Deferred.await(release);
-                return yield* f.owner.signer.sign(message);
+                return yield* f.owner.ledgerSigner.signDevice(domain, encoding);
               }),
           };
           const fiber = yield* Effect.forkChild(
@@ -1008,7 +1097,7 @@ describe('owner-signed complete machine sharing policies', () => {
           );
           yield* Deferred.await(entered);
           yield* Effect.promise(() =>
-            f.command({ _tag: 'RevokeDevice', target: f.owner.publicKey }, f.second.signer)
+            f.command({ _tag: 'RevokeDevice', target: f.owner.deviceId }, f.second)
           );
           yield* Deferred.succeed(release, undefined);
           expect(Result.isFailure(yield* Fiber.join(fiber))).toBe(true);

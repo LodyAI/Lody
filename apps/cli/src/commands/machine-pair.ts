@@ -52,7 +52,7 @@ export const machinePairCommand = new Command('pair')
     try {
       const { pairRemoteMachineLegacy, decodeRemoteMachineOffer } =
         await import('@/lib/e2ee/remote-pairing');
-      const offer = decodeRemoteMachineOffer(args.offer);
+      const offer = await decodeRemoteMachineOffer(args.offer);
       const { createCloudE2eePort, createCloudRemoteMachinePairingClaim } =
         await import('@/lib/cloud-cli-port');
       const logger = getLogger('e2ee-machine-pairing');

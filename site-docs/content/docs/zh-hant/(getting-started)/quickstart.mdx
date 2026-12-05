@@ -62,7 +62,7 @@ npx lody start
 若 CLI 異常結束，daemon 會自動將其重新啟動。如果您完全無法開啟瀏覽器，可直接執行 `npx lody daemon start --auth <cli_token>` 來啟動。您可以在桌面應用程式的 **設定** -> **帳戶** -> **CLI Token** 中檢視與產生 `cli_token`。如果您希望將登入作為獨立步驟，仍可使用 `npx lody login`。
 
 <Callout title="僅將桌面應用程式作為遠端控制台使用">
-桌面應用程式預設會啟動內建的本機 CLI，以便在這台電腦上執行 Agent。如果您只想控制其他機器上的 Agent，請前往 **設定** -> **一般** -> **啟動**，並關閉 **執行本機 Agent**。
+桌面應用程式預設會啟動內建的本機 CLI，以便在這台電腦上執行 Agent。如果您只想控制其他機器上的 Agent，請前往 **設定** -> **偏好設定** -> **本機**，並關閉 **執行本機 Agent**。
 
 關閉後，桌面應用程式將停止管理該本機 CLI，並在下次啟動時維持關閉狀態；其他機器上執行的 Agent 不受影響。
 
@@ -86,11 +86,11 @@ npx lody start
 
 ### 連結您的 GitHub 儲存庫
 
-在網頁版應用程式中，點擊左下角的 **設定**，接著前往 **GitHub 整合** -> **管理**，以授權存取您的 GitHub 儲存庫。授權完成後，Lody 會將您重新導向回來，讓您挑選要加入工作區的儲存庫。[了解更多](/zh-hant/docs/github)
+在網頁版應用程式中，點擊左下角的 **設定**，接著前往 **專案** -> **GitHub 連線** -> **管理**，以授權存取您的 GitHub 儲存庫。授權完成後，Lody 會將您重新導向回來，讓您挑選要加入工作區的儲存庫。[了解更多](/zh-hant/docs/github)
 
 ## 設定 Agent
 
-Lody 內建多種 ACP Provider，包括 Claude Code、Codex、Grok、Kimi Code、Devin、Pi、DeepSeek Harness、Bub 與 Dimcode。您也可以自行匯入自訂的 ACP Agent，以及任何列於 [ACP Registry](https://agentclientprotocol.com/get-started/registry) 的 CLI。請在桌面或行動應用程式的 **設定** -> **Agent** 中進行新增與設定。
+Lody 內建多種 ACP Provider，包括 Claude Code、Codex、Grok、Kimi Code、Devin、Pi、DeepSeek Harness、Bub 與 Dimcode。您也可以自行匯入自訂的 ACP Agent，以及任何列於 [ACP Registry](https://agentclientprotocol.com/get-started/registry) 的 CLI。請在桌面或行動應用程式的 **設定** -> **AI Providers** 中進行新增與設定。
 
 [Claude Code 與 Codex](/zh-hant/docs/claude-codex-capabilities) 由 Lody 團隊直接維護，因此支援超越 ACP 協定範圍的進階功能。
 
@@ -100,7 +100,7 @@ Lody 內建多種 ACP Provider，包括 Claude Code、Codex、Grok、Kimi Code�
 
 <Accordions>
   <Accordion title="清單中沒有我想要的 Agent">
-     您可以自行加入自訂的 ACP Agent。請前往桌面或行動應用程式中的 **設定** -> **Agent**，選擇 **自訂 Agent**，然後填入啟動指令與參數即可。
+     您可以自行加入自訂的 ACP Agent。請前往桌面或行動應用程式中的 **設定** -> **AI Providers**，選擇 **自訂 Agent**，然後填入啟動指令與參數即可。
   </Accordion>
   <Accordion title="已選擇 Agent，但找不到最新的模型">
       Lody 會在應用程式啟動時及對話開始時，自動重新整理各個 Agent 的設定清單。若清單中缺少您預期的模型，請嘗試點擊該 Agent 設定中的重新整理按鈕。若是剛發布的新模型，則可能需要等待 Lody 更新支援。
@@ -116,7 +116,7 @@ Lody 內建多種 ACP Provider，包括 Claude Code、Codex、Grok、Kimi Code�
 
 ## 仍然無法連線？重設本機快取
 
-如果應用程式在版本更新後顯示過時資料或無法載入，請開啟 **設定** -> **快取與儲存空間**，並點選 **清除本機快取**。這會刪除 Lody 在所有工作區的本機快取（包含離線複本、同步資料快取與圖片快取）並重新載入應用程式。您的帳號與已同步的資料均安全無虞，系統會自動重新下載，且您仍會保持登入狀態。行動應用程式的設定頁面中也提供相同選項。
+如果應用程式在版本更新後顯示過時資料或無法載入，請開啟 **設定** -> **偏好設定** -> **進階**，並點選 **清除本機快取**。這會刪除 Lody 在所有工作區的本機快取（包含離線複本、同步資料快取與圖片快取）並重新載入應用程式。您的帳號與已同步的資料均安全無虞，系統會自動重新下載，且您仍會保持登入狀態。行動應用程式的 **偏好設定** 中也提供相同選項。
 
 ## 下一步
 

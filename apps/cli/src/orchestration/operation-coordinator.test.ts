@@ -698,7 +698,11 @@ describe('LodyOperationCoordinator', () => {
       const [message] = harness.continueSession.mock.calls[0] ?? [];
       const { acpSessionConfig } = message as { acpSessionConfig: Record<string, unknown> };
       expect(acpSessionConfig).not.toHaveProperty('_lodyAutomation');
-      expect(acpSessionConfig).toMatchObject({ cliType: 'builtin', agentType: 'codex' });
+      expect(acpSessionConfig).toMatchObject({
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: 0,
+      });
       expect(queuedResults(store, harness.coordinatorOptions.workspaceId)).toEqual([]);
     } finally {
       store.close();
@@ -711,7 +715,7 @@ describe('LodyOperationCoordinator', () => {
       continuationInputConfig: {
         cliType: 'builtin',
         agentType: 'codex',
-        chainDepth: LODY_MAX_CHAIN_DEPTH,
+        chainDepth: LODY_MAX_CHAIN_DEPTH + 1,
       },
     });
     const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
@@ -726,8 +730,9 @@ describe('LodyOperationCoordinator', () => {
       });
       harness.coordinator.start();
       await harness.coordinator.idle();
-      harness.triggerOperationStoreWake();
-      await harness.coordinator.idle();
+      await vi.waitFor(() => {
+        expect(notices()).toHaveLength(1);
+      });
       harness.triggerOperationStoreWake();
       await harness.coordinator.idle();
 
@@ -748,6 +753,52 @@ describe('LodyOperationCoordinator', () => {
       expect(message).toContain(`${LODY_MAX_CHAIN_DEPTH} hops`);
       expect(message).toContain('1 delegated result');
       expect(queuedResults(store, harness.coordinatorOptions.workspaceId)).toHaveLength(1);
+    } finally {
+      store.close();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('retires a depth-limited intent without writing a zero-result notice after results are already acknowledged', async () => {
+    const harness = await makeHarness({
+      continuationInputConfig: {
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: LODY_MAX_CHAIN_DEPTH + 1,
+      },
+    });
+    const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    const notices = () =>
+      (harness.histories.get(harness.requesterSessionId) ?? []).filter((entry) =>
+        entry.items?.some((item) => item.type === 'system_notice' && item.name === 'agent_warning')
+      );
+    try {
+      store.inbox.activate(harness.coordinatorOptions.workspaceId, 'pre-start-owner');
+      store.finish(harness.requesterSessionId, 'review-round-1', {
+        type: 'result',
+        value: { items: [] },
+      });
+      const [intent] = store.inbox.pending(harness.coordinatorOptions.workspaceId);
+      expect(store.inbox.prepare(intent.input, 'pre-start-owner', intent.intentId)).toBeUndefined();
+      expect(
+        store.inbox.acknowledgeOperation(
+          {
+            workspaceId: harness.coordinatorOptions.workspaceId,
+            sessionId: harness.requesterSessionId,
+            userId: harness.coordinatorOptions.userId,
+          },
+          'review-round-1'
+        )
+      ).toBe(true);
+      expect(store.inbox.depthLimitedIntents(harness.coordinatorOptions.workspaceId)).toEqual([
+        { intentId: intent.intentId, sessionId: harness.requesterSessionId, pendingResults: 0 },
+      ]);
+
+      harness.coordinator.start();
+      await harness.coordinator.idle();
+
+      expect(notices()).toEqual([]);
+      expect(store.inbox.depthLimitedIntents(harness.coordinatorOptions.workspaceId)).toEqual([]);
     } finally {
       store.close();
       await harness.coordinator.stop();

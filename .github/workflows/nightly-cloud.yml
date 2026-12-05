@@ -807,6 +807,8 @@ jobs:
       LODY_AUTH_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL }}
       LODY_SERVER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
       SITE_URL: ${{ vars.SITE_URL }}
+      POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || vars.POSTHOG_HOST }}
+      LODY_POSTHOG_KEY: ${{ vars.VITE_PUBLIC_POSTHOG_KEY || vars.POSTHOG_KEY }}
       LODY_LORO_STREAMS_WS_ENABLED: '1'
       NODE_OPTIONS: --max-old-space-size=6144
       LODY_PLATFORM: cloud

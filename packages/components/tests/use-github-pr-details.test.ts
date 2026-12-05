@@ -741,7 +741,7 @@ describe('useGitHubPrDetails target isolation', () => {
     });
     await waitForResult((result) => result.data?.pullRequest.number === 1);
 
-    let mergePromise: Promise<boolean> | null = null;
+    let mergePromise: Promise<boolean | 'enqueued'> | null = null;
     await act(async () => {
       mergePromise = currentResult?.mergePullRequest('merge') ?? null;
     });
@@ -781,7 +781,7 @@ describe('useGitHubPrDetails target isolation', () => {
       merged: false,
       message: 'Base branch was modified',
     });
-    let notMerged: boolean | undefined;
+    let notMerged: boolean | 'enqueued' | undefined;
     await act(async () => {
       notMerged = await currentResult?.mergePullRequest('merge');
     });
@@ -789,11 +789,23 @@ describe('useGitHubPrDetails target isolation', () => {
     expect(currentResult?.data?.pullRequest.merged).toBe(false);
 
     githubMocks.githubMergePullRequest.mockResolvedValueOnce({
+      queued: true,
+      merged: false,
+      message: 'Added to the merge queue',
+    });
+    let enqueued: unknown;
+    await act(async () => {
+      enqueued = await currentResult?.mergePullRequest('merge');
+    });
+    expect(enqueued).toBe('enqueued');
+    expect(currentResult?.data?.pullRequest).toMatchObject({ state: 'open', merged: false });
+
+    githubMocks.githubMergePullRequest.mockResolvedValueOnce({
       sha: 'merged-sha',
       merged: true,
       message: 'merged',
     });
-    let merged: boolean | undefined;
+    let merged: boolean | 'enqueued' | undefined;
     await act(async () => {
       merged = await currentResult?.mergePullRequest('merge');
     });
@@ -900,7 +912,7 @@ describe('useGitHubPrDetails target isolation', () => {
     githubMocks.githubFetchPullRequestDetails.mockReturnValueOnce(headFetchDeferred.promise);
     githubMocks.githubMergePullRequest.mockReturnValueOnce(mergeDeferred.promise);
 
-    let mergePromise: Promise<boolean> | null = null;
+    let mergePromise: Promise<boolean | 'enqueued'> | null = null;
     await act(async () => {
       mergePromise = currentResult?.mergePullRequest('merge') ?? null;
     });
@@ -974,7 +986,7 @@ describe('useGitHubPrDetails target isolation', () => {
     await waitForResult((result) => result.data?.pullRequest.number === 1);
     const store = currentStore!;
 
-    let mergePromise: Promise<boolean> | null = null;
+    let mergePromise: Promise<boolean | 'enqueued'> | null = null;
     await act(async () => {
       mergePromise = currentResult?.mergePullRequest('merge') ?? null;
     });

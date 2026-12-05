@@ -10,7 +10,9 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { Context, Data, Effect, Layer } from 'effect';
+import { Context, Data, Effect, Layer, Result } from 'effect';
+import { deriveDeviceKeySet } from '../crypto/device-keys';
+import type { DeviceKeySigner } from '../crypto/device-signer';
 import {
   EpochPublisher,
   InstalledEpochHistory,
@@ -90,6 +92,23 @@ const verifierOnly = (publicKey: SigningPublicKey): DeviceSigner => ({
   publicKey,
   sign: () => Effect.fail(new ContentError({ code: 'sign-failed' })),
 });
+/** A ledger signer for harness identities that never sign records: every signature is refused. */
+export const refusingLedgerSigner = (): DeviceKeySigner => {
+  const set = Result.getOrThrow(
+    deriveDeviceKeySet({
+      signatureSeed: new Uint8Array(32).fill(0xe1),
+      encryptionSeed: new Uint8Array(32).fill(0xe2),
+      transportSeed: new Uint8Array(32).fill(0xe3),
+    })
+  );
+  const refuse = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
+  return Object.freeze({
+    deviceId: set.deviceId,
+    keyBundle: set.bundle,
+    signControl: refuse,
+    signDevice: refuse,
+  });
+};
 const pinFile = (file?: string) =>
   path.join(
     file ? path.dirname(file) : mkdtempSync(path.join(tmpdir(), 'e2ee-pin-')),
@@ -106,6 +125,8 @@ const missing = () =>
 const identity = (input: {
   readonly genesis: GenesisHash;
   readonly signer: DeviceSigner;
+  /** Names the device and signs envelopes and reports; key stores alone may omit it. */
+  readonly ledgerSigner?: DeviceKeySigner;
   readonly pair?: CryptoKeyPair;
   readonly ledger: Ledger;
   readonly anchorFile?: string;
@@ -128,6 +149,7 @@ const identity = (input: {
         Layer.succeed(WorkspaceScope, { genesis: input.genesis }),
         Layer.succeed(DeviceIdentity, {
           signer: input.signer,
+          ledgerSigner: input.ledgerSigner ?? refusingLedgerSigner(),
           encryptionKeyPair: input.pair ?? NO_PAIR,
         })
       )
@@ -250,6 +272,8 @@ interface ReceiverInput {
   readonly mode: Mode;
   readonly genesis: GenesisHash;
   readonly signer: DeviceSigner;
+  /** Ledger signer of the same device: it names the device and signs envelopes and reports. */
+  readonly ledgerSigner: DeviceKeySigner;
   readonly pair: CryptoKeyPair;
   readonly keyStore: {
     readonly path: string;
@@ -292,6 +316,8 @@ export const makeSqliteMailboxRepair = (input: {
   readonly mode: Mode;
   readonly genesis: GenesisHash;
   readonly recipient: SigningPublicKey;
+  /** Names the recipient device by deviceId. */
+  readonly ledgerSigner: DeviceKeySigner;
   readonly ledger: Ledger;
   readonly remote: { readonly repair: RecipientMailboxRemote['repair'] };
 }) =>
@@ -422,6 +448,8 @@ export const makeSqliteEpochRotation = (input: {
   readonly mode: Mode;
   readonly genesis: GenesisHash;
   readonly signer: DeviceSigner;
+  /** Ledger signer of the same device: it names the device and signs envelopes and reports. */
+  readonly ledgerSigner: DeviceKeySigner;
   readonly ledger: Ledger;
   readonly installed: InstalledEpochKeys['Service'];
   readonly protector: NativeEpochProtector;

@@ -16,8 +16,88 @@ import {
   githubFetchPullRequestDetails,
   githubFetchPullRequestReviews,
   githubSearchBranches,
+  githubMergePullRequest,
   normalizeCheckRunsSummary,
 } from '../src/github-api';
+
+describe('GitHub pull request merge', () => {
+  const base = 'https://api.github.com/repos/owner/repo/pulls/42/merge';
+  const uuid = '630b9d5e-3f2a-4f7e-8b0c-2d5f9a8c1e42';
+  const sha = 'a'.repeat(40);
+  const input = { method: 'squash', sha } as const;
+  const requiresQueue = () =>
+    Response.json({ message: 'Changes must be made through the merge queue' }, { status: 405 });
+  const pending = {
+    status: 'pending',
+    details: { uuid, message: 'Pending', merge_action: 'merge_queue', expected_head_sha: sha },
+  };
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([202, 409])('confirms actual enqueue after a %s pending response', async (status) => {
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url === base && options.method === 'PUT') return requiresQueue();
+      if (url === `${base}-async` && options.method === 'PUT') {
+        expect(JSON.parse(String(options.body))).toEqual({ merge_action: 'merge_queue', sha });
+        return Response.json(pending, { status });
+      }
+      if (url === `${base}-async/${uuid}` && options.method === undefined) {
+        return Response.json({ status: 'enqueued', details: { message: 'Enqueued' } });
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+    await expect(githubMergePullRequest('fake-token', 'owner/repo', 42, input)).resolves.toEqual({
+      merged: false,
+      queued: true,
+      message: 'Enqueued',
+    });
+  });
+
+  it('preserves a confirmed direct merge and never retries unrelated GitHub errors as enqueue', async () => {
+    let response = Response.json({ sha, merged: true, message: 'Merged' });
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url !== base) throw new Error(`Unexpected request to ${url}`);
+      return response;
+    });
+    await expect(githubMergePullRequest('fake-token', 'owner/repo', 42, input)).resolves.toEqual({
+      sha,
+      merged: true,
+      message: 'Merged',
+    });
+    for (const status of [403, 405, 409]) {
+      response = Response.json({ message: 'Head not eligible' }, { status });
+      await expect(
+        githubMergePullRequest('fake-token', 'owner/repo', 42, input)
+      ).rejects.toMatchObject({ status, message: 'Head not eligible' });
+    }
+  });
+
+  it('surfaces queue rejection and never follows a pending request for a different head', async () => {
+    let existing = false;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === base) return requiresQueue();
+      if (url === `${base}-async`) {
+        return existing
+          ? Response.json(
+              { ...pending, details: { ...pending.details, expected_head_sha: 'b'.repeat(40) } },
+              { status: 409 }
+            )
+          : Response.json(pending, { status: 202 });
+      }
+      if (!existing && url === `${base}-async/${uuid}`) {
+        return Response.json({ status: 'failed', details: { message: 'Required review missing' } });
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+    await expect(githubMergePullRequest('fake-token', 'owner/repo', 42, input)).rejects.toThrow(
+      'Required review missing'
+    );
+    existing = true;
+    await expect(
+      githubMergePullRequest('fake-token', 'owner/repo', 42, input)
+    ).rejects.toMatchObject({ status: 409, message: 'Pending' });
+  });
+});
 
 describe('GitHub PR live reads', () => {
   afterEach(() => {

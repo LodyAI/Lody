@@ -1,4 +1,6 @@
+import type { CloudMachineSummary } from '@lody/cloud-api';
 import type { MachineId, MachineViewMeta } from '@lody/shared';
+import { isReadyCloudMachineLifecycle } from './cloud-machines';
 
 export type MachineVisibilityAccess = {
   machineId: string;
@@ -17,6 +19,7 @@ type BuildArgs = {
   convexAccessRows: ReadonlyArray<MachineVisibilityAccess>;
   currentUserId: string | null;
   isLoading: boolean;
+  cloudMachines?: ReadonlyArray<CloudMachineSummary>;
 };
 
 export type VisibleMachineIndex = {
@@ -51,6 +54,7 @@ export function buildVisibleMachineIndex({
   convexAccessRows,
   currentUserId,
   isLoading,
+  cloudMachines,
 }: BuildArgs): VisibleMachineIndex {
   // Apply the privacy filter in both loading and settled states: passing raw
   // Loro machines through during the Convex load window leaks teammates'
@@ -77,17 +81,45 @@ export function buildVisibleMachineIndex({
     }
   }
 
+  const readyCloudById = new Map<MachineId, CloudMachineSummary>();
+  if (cloudMachines) {
+    for (const cloudMachine of cloudMachines) {
+      if (isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)) {
+        readyCloudById.set(cloudMachine.lodyMachineId as MachineId, cloudMachine);
+      }
+    }
+  }
+
   const machines = new Map<MachineId, MachineViewMeta>();
   for (const machineId of accessByMachineId.keys()) {
     const machine = rawMachines.get(machineId);
     const access = accessByMachineId.get(machineId);
+    const cloudMachine = readyCloudById.get(machineId);
     if (machine) {
+      const nextOwnerUserId =
+        access && access.ownerUserId !== machine.ownerUserId ? access.ownerUserId : undefined;
+      const nextHostType = cloudMachine && !machine.hostType ? 'cloud' : undefined;
       machines.set(
         machineId,
-        access && access.ownerUserId !== machine.ownerUserId
-          ? { ...machine, ownerUserId: access.ownerUserId }
+        nextOwnerUserId || nextHostType
+          ? {
+              ...machine,
+              ...(nextOwnerUserId ? { ownerUserId: nextOwnerUserId } : {}),
+              ...(nextHostType ? { hostType: nextHostType } : {}),
+            }
           : machine
       );
+    } else if (cloudMachine && access) {
+      machines.set(machineId, {
+        id: machineId,
+        name: cloudMachine.displayName,
+        ownerUserId: access.ownerUserId,
+        hostType: 'cloud',
+        cliVersion: '',
+        os: 'linux',
+        sessions: [],
+        raceLimits: {},
+      });
     }
   }
 

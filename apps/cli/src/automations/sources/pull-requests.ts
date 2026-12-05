@@ -8,7 +8,13 @@ import type { PrObservation } from '@/lib/pr-poller/github-graphql-client';
 import { AutomationLedger, automationIdentity } from '../storage/ledger';
 
 export type PullRequestCheckStatus = 'passed' | 'failed' | 'pending' | 'none';
-export type PullRequestMergeability = 'clean' | 'conflicts' | 'behind' | 'blocked' | 'unknown';
+export type PullRequestMergeability =
+  | 'clean'
+  | 'conflicts'
+  | 'behind'
+  | 'blocked'
+  | 'queued'
+  | 'unknown';
 
 export type NormalizedPullRequestObservation = {
   provider: PrPromptProvider;
@@ -165,7 +171,9 @@ export function observePullRequests(
         branch: observation.headRefName,
         ...(observation.headRepository ? { headRepository: observation.headRepository } : {}),
         checks: mapGitHubCiState(observation.ciState),
-        mergeability: mapGitHubMergeState(observation.mergeState),
+        mergeability: observation.queuedForMerge
+          ? 'queued'
+          : mapGitHubMergeState(observation.mergeState),
         observedAt: now,
         providerUpdatedAt,
       },

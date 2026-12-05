@@ -113,19 +113,21 @@ const OFFLINE_IDENTITY_KEY = 'lody-e2ee.offline-identity'
 export type OfflineAuthIdentityStore = Pick<AuthStorageBackend, 'get' | 'set' | 'delete'>
 export function makeOfflineAuthIdentityCache(store: OfflineAuthIdentityStore) {
   const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex')
+  const rawToken = (token: string) =>
+    token.includes('.') ? token.slice(0, token.lastIndexOf('.')) : token
   return {
     remember(token: string, userId: string): void {
       if (!token || !userId) return
-      store.set(OFFLINE_IDENTITY_KEY, { tokenHash: tokenHash(token), userId })
+      store.set(OFFLINE_IDENTITY_KEY, { tokenHash: tokenHash(rawToken(token)), userId })
     },
     read(token: string | null): string | null {
       if (!token) return null
       const value = store.get(OFFLINE_IDENTITY_KEY)
       if (typeof value !== 'object' || value === null) return null
       const record = value as { tokenHash?: unknown; userId?: unknown }
-      return record.tokenHash === tokenHash(token) &&
-        typeof record.userId === 'string' &&
-        record.userId.length > 0
+      const matches =
+        record.tokenHash === tokenHash(rawToken(token)) || record.tokenHash === tokenHash(token)
+      return matches && typeof record.userId === 'string' && record.userId.length > 0
         ? record.userId
         : null
     },

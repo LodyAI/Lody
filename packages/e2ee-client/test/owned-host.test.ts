@@ -5,6 +5,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, Result, Scope } from 'effe
 import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
+import { setXWingHpkeWasmEnabled } from '@lody/e2ee-core/internal';
 import {
   sqliteLedgerFeedStore,
   sqliteLedgerPinStore,
@@ -16,12 +17,15 @@ import {
   hashRecordBytes,
   prepareEpochEnvelope,
   prepareLedgerCommand,
+  evidenceKeyBundle,
+  possessionDigestOf,
   signLedgerRecord,
   signLedgerSnapshot,
   verifyLedger,
+  deviceIdHex,
 } from '@lody/e2ee-core/protocol';
 import {
-  CLIENT_KEY_PURPOSES,
+  CLIENT_IDENTITY_PURPOSES,
   ClientApprovalEvidenceStore,
   ClientCustodyWriter,
   ClientIdentityOriginals,
@@ -311,7 +315,7 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
               blob.set(iv, 1);
               blob.set(ct, 13);
               if (
-                CLIENT_KEY_PURPOSES.slice(0, 3).includes(purpose as ClientWrappedKey['purpose']) &&
+                (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose) &&
                 !identityOriginals.has(purpose as ClientWrappedKey['purpose'])
               ) {
                 identityOriginals.set(purpose as ClientWrappedKey['purpose'], new Uint8Array(blob));
@@ -399,22 +403,22 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
                 const current = view();
                 if (
                   epoch !== 0 ||
-                  !current.inspectState().devices.has(hex(binding.device.toBytes()))
+                  !current.inspectState().devices.has(deviceIdHex(binding.deviceId))
                 )
                   return { items: [], next: null };
                 const frame = yield* prepareEpochEnvelope({
                   context: {
                     genesis: binding.genesis,
                     epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-                    sender: f.owner.publicKey,
-                    recipient: binding.device,
+                    sender: f.owner.deviceId,
+                    recipient: binding.deviceId,
                   },
                   key: f.secret,
-                  signer: f.owner.signer,
+                  signer: f.owner.ledgerSigner,
                   ledger: () => Effect.succeed(current),
                 });
                 return {
-                  items: [{ sender: hex(f.owner.raw), frame }],
+                  items: [{ sender: hex(f.owner.deviceId.toBytes()), frame }],
                   next: null,
                 };
               }).pipe(Effect.orDie),
@@ -423,7 +427,7 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
                 authenticateInstallationReport({
                   view: view(),
                   genesis: binding.genesis,
-                  authenticatedRecipient: binding.device,
+                  authenticatedRecipient: binding.deviceId,
                   report,
                 })
               ).pipe(Effect.asVoid, Effect.orDie),
@@ -468,21 +472,14 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
           if (exchange.action === 'begin' && !invitationHex) {
             const parsed = decodePersonalRequest(exchange.requestHex);
             const proposal = Result.getOrThrow(
-              prepareLedgerCommand(view(), f.owner.publicKey, {
+              prepareLedgerCommand(view(), f.owner.deviceId, {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                signingPublicKey: Result.getOrThrow(
-                  Bytes.signingPublicKey(unhex(parsed.signingPublicKey))
-                ),
-                encryptionPublicKey: Result.getOrThrow(
-                  Bytes.encryptionPublicKey(unhex(parsed.encryptionPublicKey))
-                ),
-                possessionSignature: Result.getOrThrow(
-                  Bytes.signature(unhex(parsed.possessionSignature))
-                ),
+                keyBundle: Result.getOrThrow(evidenceKeyBundle(unhex(parsed.possessionEvidence))),
+                possessionDigest: possessionDigestOf(unhex(parsed.possessionEvidence)),
               })
             );
-            records.push(yield* signLedgerRecord(proposal, f.owner.signer));
+            records.push(yield* signLedgerRecord(proposal, f.owner.ledgerSigner));
             const signed = yield* signLedgerSnapshot({
               signer: f.owner.signer,
               ledger: () => Effect.succeed(view()),
@@ -600,6 +597,17 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
       }
 
       await runtime.close(workspaceId);
+
+      // Without WebAssembly (e.g. iOS Lockdown Mode), opening fails closed immediately.
+      setXWingHpkeWasmEnabled(false);
+      try {
+        await expect(runtime.open(workspaceId)).rejects.toMatchObject({
+          _tag: 'PersonalHostError',
+          code: 'wasm-unavailable',
+        } satisfies Partial<PersonalHostError>);
+      } finally {
+        setXWingHpkeWasmEnabled(true);
+      }
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
       disposeEpochKey(f.secret);

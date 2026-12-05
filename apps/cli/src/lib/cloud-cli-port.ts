@@ -1,6 +1,7 @@
 import { hostname, type as osType, release as osRelease } from 'node:os';
 import { getLodyCLIVersion } from '@/utils';
 import { syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
+import { clearCliAnalyticsBuffer } from '@/lib/analytics/posthog';
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas';
 import { StreamsClient } from '@loro-dev/streams-client';
 import {
@@ -849,6 +850,7 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       if (typeof enabled !== 'boolean') return;
       try {
         syncAccountUsageSharing(enabled);
+        if (!enabled) clearCliAnalyticsBuffer();
       } catch {
         // Keep current local state if disk write fails.
       }

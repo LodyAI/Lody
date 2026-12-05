@@ -7,6 +7,7 @@ import {
   ClientInstallationStore,
   ClientIdentityOriginals,
   ClientCustodyError,
+  CLIENT_IDENTITY_PURPOSES,
   CLIENT_KEY_PURPOSES,
   type ClientCustodyBinding,
   type ClientKeyPurpose,
@@ -80,7 +81,7 @@ const aad = (b: ClientCustodyBinding, purpose: ClientKeyPurpose) =>
       b.accountId,
       b.workspaceId,
       b.genesis.toBytes(),
-      b.device.toBytes(),
+      b.deviceId.toBytes(),
       b.installationId,
       purpose,
     ])
@@ -474,9 +475,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
                 Effect.gen(function* () {
                   yield* eligibility;
                   const digest = hex(sha256(body)),
-                    identity = CLIENT_KEY_PURPOSES.slice(0, 3).includes(
-                      purpose as (typeof CLIENT_KEY_PURPOSES)[0]
-                    );
+                    identity = (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose);
                   const slot = JSON.stringify([
                     id,
                     'wrap',
@@ -636,13 +635,11 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
             db.run('ClientIdentityOriginals', ['data'], 'readonly', (tx, done) => {
               const rows: import('../../services/client-custody').ClientWrappedKey[] = [];
               const readOriginal = (index: number): void => {
-                if (index === 3) {
+                if (index === CLIENT_IDENTITY_PURPOSES.length) {
                   done(rows);
                   return;
                 }
-                const purpose = CLIENT_KEY_PURPOSES[
-                  index
-                ] as import('../../services/client-custody').ClientWrappedKey['purpose'];
+                const purpose = CLIENT_IDENTITY_PURPOSES[index]!;
                 const slot = JSON.stringify([id, 'wrap', purpose, 'identity']);
                 tx.request(tx.store('data').get(slot), (v) => {
                   if (v !== undefined) {

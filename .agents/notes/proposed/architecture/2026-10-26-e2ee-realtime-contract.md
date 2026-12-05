@@ -18,7 +18,10 @@ the owner approved whole-frame RPC sizing and canonical machine resource encodin
 on 2026-10-28. The MVP uses encrypted Streams RPC plus durable fallback, with
 iroh deferred to a later accelerator. The owner selected minimal plaintext presence
 on the existing 90-second channel, filtered before publication; product execution,
-presence filtering and latency remain unverified.
+presence filtering and latency remain unverified. A
+[2026-12-03 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would move RPC
+frames to content frame v1 with 175 bytes of overhead, and give iroh a transport key
+registered in the ledger instead of the device signing key.
 
 ## Decisions and alternatives
 

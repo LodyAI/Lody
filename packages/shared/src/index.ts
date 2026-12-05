@@ -87,6 +87,7 @@ export * from './acp/lody-rate-limit-migration';
 export * from './acp/skills';
 export * from './replay-prompt-builder';
 export * from './conversation-markdown';
+export * from './token-estimate';
 export * from './reliable-message';
 export * from './worktree-paths';
 export * from './loro-streams-auth';
@@ -241,3 +242,4 @@ export {
   getWorkspaceShortcutBodyStreamId,
   getWorkspaceShortcutIndexStreamId,
 } from './prompt-shortcuts/access';
+export * from './plugins/project-config';

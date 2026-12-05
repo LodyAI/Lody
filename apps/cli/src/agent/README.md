@@ -8,11 +8,13 @@ reader needs to place a change.
 Protocol reference: context/acp-protocol.md. Per-agent edit-payload quirks:
 context/acp-agent-edit-evidence.md. Adapter source repositories and builtin provenance:
 [apps/cli/AGENTS.md](../../AGENTS.md). Where updates go after they arrive:
-context/message-flow.md "Upstream".
+context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stream Valve negotiation, P1 > P2 > P3 capability routing, and out-of-process `mcp/message` bridging: [ACP v2 dual-driver architecture](../../../../.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md).
 
 | Boundary           | Owner                                                                    | Responsibility                                                                             |
 | ------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
 | ACP connection     | [AgentClient](agent-client.ts)                                           | Negotiates capabilities, tracks raw requests, and classifies steer evidence.               |
+| Session runtime    | [AgentSessionRuntime](runtime/session-runtime.ts), [Legacy facade](runtime/legacy-facade.ts) | Native Effect v4 L3 state, `SubscriptionRef` activity, `Clock` deadlines/retries, single-active-turn tracking, and atomic unblock-before-join shutdown. |
+| Protocol drivers   | [V2 driver](drivers/v2/v2-driver.ts), [V1 driver](drivers/v1/v1-driver.ts), [Negotiation valve](drivers/negotiate-connection.ts), [Extensions](drivers/extensions/lody-extensions.ts) | Isolates `@agentclientprotocol/sdk` V2/V1 wire connections, detachable stream negotiation with version caching, shared wire codecs, V1 quirks, and `_lody/*` / `ai.lody/*` extensions. |
 | Process startup    | [Runner](acp-runner.ts)                                                  | Spawns agents under the shared startup gate.                                               |
 | Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
 | Codex credentials  | [Profiles](codex-profile-store.ts), [broker](codex-credential-broker.ts) | Host-bound homes and vault generations; redirect-denying user-side API requests.           |
@@ -54,11 +56,12 @@ context/message-flow.md "Upstream".
   registry Devin, Dimcode and Kimi entries while saved configurations keep their launch
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
-  sends interactive sign-in, credential metadata, logout, Provider mutations, model refresh,
+  sends interactive sign-in, credential metadata, logout, Provider reads, model refresh,
   and model catalog reads directly through `@sorbetai/control@0.1.0-alpha.34` against the same
-  `<LodyDataDir>/sorbet` directory. Authentication prompts and progress still use the protected
-  Machine RPC interaction stream, but no temporary ACP process or duplicate management abstraction
-  sits between the handler and Sorbet. The daemon verifies the local Provider identity and ignores
+  `<LodyDataDir>/sorbet` directory. Creates, edits and removals use the shared service’s advertised
+  custom Provider extension so its live registry and stored definitions change together. Closing
+  the management connection does not stop the service. Authentication prompts and progress use
+  the protected Machine RPC interaction stream. The daemon verifies the local Provider identity and ignores
   stored launch overrides. Remote management in encrypted workspaces uses signed E2EE owned
   execution when the target advertises `sorbetCredentialsRemote`; the target verifies the signer
   belongs to its owner's membership. In ordinary shared workspaces, any workspace member can use
@@ -116,7 +119,7 @@ status must retain the distinction between an absent file and an unreadable one.
 ### Grok permission handling
 
 Grok's TUI combines the runtime YOLO setting with client-side `AllowOnce` responses.
-`lody-acp-extension.ts` owns this compatibility rule for builtin Grok only;
+`drivers/v1/quirks/v1-provider-quirks.ts` owns this V1 compatibility rule for builtin Grok only;
 `agent-client.ts` evaluates it against the accepted session config and exposes config
 subscriptions. `MessageHandler` persists the selected outcome in the existing permission
 history. Enabling Always Approve also drains already waiting requests and clears their UI
@@ -514,6 +517,14 @@ Builtin Codex always uses `title-generator.ts`, including with an old title capa
 cache. Its Provider settings expose title configuration; absent a non-empty override,
 the isolated session selects `gpt-5.6-luna`, low reasoning, and full access. Unsupported
 requested options fail to the existing prompt-derived fallback. The bundled adapter
+
+On-demand title regeneration (`session/generate-title`) reuses the same isolated scratch ACP
+session path for every provider, even when the provider owns built-in first-turn titles. It
+reads recent user/assistant turns via `selectRecentTitleHistoryPositions`, strips thinking and
+internal instructions, redacts token-like values, forwards `userExplicitEnv`, aborts promptly on
+caller cancellation or RPC deadline expiry, returns the candidate title without writing
+`SessionMeta` or touching `SessionManager`, and returns a structured failure rather than falling
+back to raw history text.
 has no automatic generator, so neither the main nor title session starts an extra
 naming turn. Main conversation settings and Provider authentication are preserved.
 After startup, Codex title configuration and prompting have a five-minute deadline;

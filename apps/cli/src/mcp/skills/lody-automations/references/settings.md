@@ -26,7 +26,7 @@ Exact defaults and limits are in `skill://lody-automations/references/commands.s
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `recoverCapacity: true`   | Preserve interrupted native work after a structured quota failure or Codex model overload and attempt recovery when eligible. A reset time triggers a recheck, not assumed capacity. Model overload permits up to three attempts with increasing delays. Original conversation, release and permission boundaries still apply.   |
 | `compactWhenIdle: {...}`  | After a completed turn reaches `contextTokens`, schedule native compaction before the configured cache estimate expires, provided the same turn remains idle and the adapter supports `/compact`. New input invalidates maintenance. |
-| `archiveAfterMerge: true` | After observing merge, wait for the Session group to settle and archive under existing admission rules.                                                                                                                              |
+| `archiveAfterMerge: true` | Checks the currently linked PR on enablement, even if it already merged. Does not replay past events. Once the group settles, rechecks that the same PR is still linked and merged before archiving.                                 |
 | `autoDeliver: {...}`      | Auto delivery for this Session's current PR, explained below.                                                                                                                                                                        |
 
 ## Auto delivery
@@ -46,8 +46,7 @@ because they do not observe pull requests.
 
 Times are milliseconds. `cacheTtlMs` is an operator estimate, not a detected Provider
 cache expiry or a guaranteed discount. `leadTimeMs` must be shorter than
-`cacheTtlMs`, including when using its default. Enable settings before the expected
-event: configuration applies to future observations, not a scan of past failures.
+`cacheTtlMs`, including when using its default.
 
 Disable a feature by setting it to `false`, including `compactWhenIdle: false`.
 Disabling prevents new submissions; inspect `activities` and cancel the returned

@@ -1,11 +1,20 @@
 import * as stylex from '@stylexjs/stylex';
-import { Monitor } from 'lucide-react';
+import { Cloud, Monitor } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { MachineId } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
+import {
+  CloudMachineSpecBadge,
+  CloudMachineStatusIndicator,
+} from '@/components/shared/cloud-machine-status';
+import {
+  formatCloudMachineDisplayStateLabel,
+  formatCloudMachineShapeLabel,
+  type CloudMachineDisplayInfo,
+} from '@/lib/cloud-machines';
 
 export type SessionMachineInfo = {
   machineId: MachineId;
@@ -15,6 +24,7 @@ export type SessionMachineInfo = {
   /** Omit until the host has resolved its local machine identity. */
   isCurrent?: boolean;
   onlineStatus: 'online' | 'offline' | 'unknown';
+  cloud?: CloudMachineDisplayInfo | null;
 };
 
 const styles = stylex.create({
@@ -65,12 +75,13 @@ export function SessionMachineInfo({
   const { t } = useTranslation();
   const name = machine.name.trim();
   if (!name) return null;
-  const offline = machine.onlineStatus === 'offline';
+  const offline = !machine.cloud && machine.onlineStatus === 'offline';
   const owner = machine.isOwn
     ? t('sessions.machineInfo.you', 'You')
     : machine.ownerName?.trim() || t('sessions.machineInfo.unknownOwner', 'Unknown owner');
-  const status =
-    machine.onlineStatus === 'online'
+  const status = machine.cloud
+    ? formatCloudMachineDisplayStateLabel(machine.cloud.displayState, t)
+    : machine.onlineStatus === 'online'
       ? t('workspace.machines.online', 'Online')
       : offline
         ? t('workspace.machines.offline', 'Offline')
@@ -84,8 +95,16 @@ export function SessionMachineInfo({
         aria-label={`${t('sessions.machineInfo.details', 'Machine details')}: ${name}`}
       >
         <span {...stylex.props(styles.summary, offline && styles.offline)}>
-          <Monitor aria-hidden="true" {...stylex.props(styles.icon)} />
+          {machine.cloud ? (
+            <>
+              <Cloud aria-hidden="true" {...stylex.props(styles.icon)} />
+              <CloudMachineStatusIndicator displayState={machine.cloud.displayState} size="sm" />
+            </>
+          ) : (
+            <Monitor aria-hidden="true" {...stylex.props(styles.icon)} />
+          )}
           {compact ? null : <span {...stylex.props(styles.name)}>{name}</span>}
+          {!compact && machine.cloud ? <CloudMachineSpecBadge shape={machine.cloud.shape} /> : null}
         </span>
       </Popover.Trigger>
       <Popover.Content side="top" align="start" initialFocus={false}>
@@ -98,7 +117,27 @@ export function SessionMachineInfo({
               </dt>
               <dd {...stylex.props(styles.value)}>{owner}</dd>
             </div>
-            {machine.isCurrent !== undefined ? (
+            {machine.cloud ? (
+              <>
+                <div {...stylex.props(styles.row)}>
+                  <dt {...stylex.props(styles.label)}>
+                    {t('cloudMachines.compute.specLabel', 'Compute size')}
+                  </dt>
+                  <dd {...stylex.props(styles.value)}>
+                    {formatCloudMachineShapeLabel(machine.cloud.shape, t)}
+                  </dd>
+                </div>
+                {machine.cloud.region ? (
+                  <div {...stylex.props(styles.row)}>
+                    <dt {...stylex.props(styles.label)}>
+                      {t('cloudMachines.regionLabel', 'Region')}
+                    </dt>
+                    <dd {...stylex.props(styles.value)}>{machine.cloud.region}</dd>
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+            {!machine.cloud && machine.isCurrent !== undefined ? (
               <div {...stylex.props(styles.row)}>
                 <dt {...stylex.props(styles.label)}>
                   {t('sessions.machineInfo.device', 'Device')}

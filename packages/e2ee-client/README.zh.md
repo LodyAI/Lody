@@ -136,6 +136,37 @@ receive/report/distribution 原件；共享有限维护流程只确认已观察�
 mailbox 分发随后在现有 session 下执行，记录失败，不重新打开已关闭的 reader。
 自动配对若发现临时激活 reader 已关闭，会借用自己的 reader 检查和接收密钥，完成后只释放它。
 
+## 后量子身份与持有证据
+
+客户端身份保存四个包装原件：32 字节签名种子、Ed25519 传输种子、X-Wing 种子和设备凭证。
+创建与配对时生成签名种子并派生 deviceId（formats-v1 §3.2）；托管绑定同时携带传输公钥与
+deviceId，包装 AAD 绑定 deviceId。打开身份时把种子解包成作用域内的 `ledgerSigner`
+（`openLedgerSigner`），用于签账本记录和持有证据，会话 Scope 关闭时擦除。
+
+账本记录按 deviceId 指代设备。第 4 阶段之前，内容、信封、安装报告、凭证绑定和机器共享
+仍使用传输公钥，两者只通过已验证视图换算（`deviceTransportKey` 或当前设备条目的
+`deviceId`）。
+
+成员邀请已是 `version: 2`（formats-v1 §18.1）：`endorser` 为邀请设备的 deviceId，复合控制签名
+覆盖 `MemberOfferBodyV2`，其中包含邀请人已验证的最新检查点。`verifyMemberOffer` 用已验证账本
+为该 deviceId 记录的控制公钥验签。分享链接既不带签名也不带 genesis 记录；加入方从中继的邀请预览
+取 genesis 记录，只经 `memberOfferWithGenesis` 使用，它要求记录哈希等于链接里的 `genesisHash`。
+凭证绑定和账本起点都使用这份校验过的记录。
+
+每次准入都携带新设备的账本外持有证据（formats-v1 §5），不再内嵌证明：
+
+- 个人配对请求和远程机器材料携带 `deviceId` 与 `possess/v3` 证据；
+  `verifyDevicePossession` 校验两个签名，并核对证据中密钥组的 deviceId、传输公钥和
+  加密公钥与所声明的一致。
+- 账号配对请求行为 `[genesis, possessionEvidence, credentialHash]`（formats-v1 §17.1）。
+  批准方会话先按自己的成员身份校验每行证据再签名；批准消息写明 `approverDeviceId`，
+  并绑定每行的 v2 准入记录哈希。`invitationDigest` 保留到第 5 阶段停用快照邀请为止。
+- 成员 key package 为 `version: 2`，是一个不带外层 hex 的 JSON 对象，携带
+  `join-evidence/v1` 证据（formats-v1 §18.1）。
+
+准入追加会收到该行的原始证据字节。目前还没有提交端口把它送到服务端，这一契约随账本 v2
+的提交变更一起落地。
+
 ## 账号级配对流程
 
 新宿主使用一次批量账本追加、一次携带本地 outbox 信封的发布，以及一次带实时信箱预览的领取。

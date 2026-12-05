@@ -2,16 +2,20 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # A later main push must not replace a pending run that owns a different iroh diff.
+  group: ci-${{ github.workflow }}-${{ (github.event_name == 'merge_group' || github.event_name == 'push') && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -21,11 +25,12 @@ env:
 jobs:
   static:
     name: Static checks
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
           persist-credentials: false
@@ -54,12 +59,12 @@ jobs:
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          # Identical block in Static checks and Tests (do not move this floor
+          # Identical block in Static checks and Plan tests (do not move this floor
           # into select-ci-scope.mjs — that script is untrusted).
           force=true
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             if (git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA") \
-              && git diff -z --name-only "$PR_BASE_SHA" HEAD >/tmp/ci-changed-files; then
+              && git diff -z --no-renames --name-only "$PR_BASE_SHA" HEAD >/tmp/ci-changed-files; then
               force=false
               while IFS= read -r -d '' f; do
                 [ -z "$f" ] && continue
@@ -118,33 +123,34 @@ jobs:
         if: steps.override.outputs.force_full == 'true' || steps.scope.outputs.run_check_quick != 'false'
         run: pnpm check:quick
 
-  # The components and cli suites are CPU-bound on a 4-vCPU runner, so they run
-  # on their own sharded runners (two Vitest shards each). See
-  # .agents/notes/implemented/testing/2026-09-26-ci-test-groups-and-pnpm-store-cache.md.
-  test-groups:
-    name: Tests (${{ matrix.label }})
+  plan:
+    name: Plan tests
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { group: components, shard: 1/2, label: components 1/2 }
-          - { group: components, shard: 2/2, label: components 2/2 }
-          - { group: cli, shard: 1/2, label: cli 1/2 }
-          - { group: cli, shard: 2/2, label: cli 2/2 }
-          - { group: rest, shard: '', label: rest }
-          - { group: e2ee-lab, shard: '', label: e2ee-lab }
-          - { group: electron, shard: '', label: electron }
+    timeout-minutes: 5
+    outputs:
+      groups: ${{ steps.matrix.outputs.groups }}
+      scope: ${{ steps.matrix.outputs.scope }}
+      iroh: ${{ steps.iroh.outputs.run }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout for planning
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          submodules: recursive
           persist-credentials: false
 
+      - name: Select Linux native coverage
+        id: iroh
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$BEFORE" =~ ^[a-f0-9]{40}$ && "$BEFORE" != 0000000000000000000000000000000000000000 ]] &&
+            (git cat-file -e "${BEFORE}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BEFORE"); then
+            node .github/scripts/select-iroh-native.mjs "$BEFORE" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Select CI scope
-        id: scope
+        if: github.event_name == 'pull_request'
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
@@ -162,12 +168,12 @@ jobs:
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          # Identical block in Static checks and Tests (do not move this floor
+          # Identical block in Static checks and Plan tests (do not move this floor
           # into select-ci-scope.mjs — that script is untrusted).
           force=true
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             if (git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA") \
-              && git diff -z --name-only "$PR_BASE_SHA" HEAD >/tmp/ci-changed-files; then
+              && git diff -z --no-renames --name-only "$PR_BASE_SHA" HEAD >/tmp/ci-changed-files; then
               force=false
               while IFS= read -r -d '' f; do
                 [ -z "$f" ] && continue
@@ -182,69 +188,91 @@ jobs:
           fi
           echo "force_full=${force}" >> "$GITHUB_OUTPUT"
 
-      - name: Plan test group
-        id: plan
-        # Fail open: a missing `run` output runs the group.
-        continue-on-error: true
-        env:
-          GROUP: ${{ matrix.group }}
-          SHARD: ${{ matrix.shard }}
-          FORCE_FULL: ${{ steps.override.outputs.force_full }}
+      - name: Plan test matrix
+        id: matrix
+        if: steps.override.outputs.force_full == 'false'
         run: |
-          full=()
-          [ "$FORCE_FULL" = "false" ] || full=(--full)
-          node .github/scripts/run-ci-tests.mjs --scope "$RUNNER_TEMP/ci-scope.json" \
-            --group "$GROUP" --shard "$SHARD" "${full[@]}" --plan >> "$GITHUB_OUTPUT"
+          groups="$(node .github/scripts/run-ci-tests.mjs --scope "$RUNNER_TEMP/ci-scope.json" --plan-matrix)"
+          groups="$(jq -sec '
+            select(length == 1) | .[0]
+            | select(type == "array" and length == (unique | length))
+            | select(all(.[]; IN("components 1/2", "components 2/2", "cli 1/2", "cli 2/2", "rest", "e2ee-lab", "electron")))
+            | select((index("components 1/2") == null) == (index("components 2/2") == null))
+            | select((index("cli 1/2") == null) == (index("cli 2/2") == null))
+          ' <<< "$groups")"
+          scope="$(jq -ec . "$RUNNER_TEMP/ci-scope.json")"
+          # Leave oversized scopes on the full path instead of exporting a large environment variable.
+          if [ "$(printf '%s' "$scope" | wc -c)" -le 32768 ]; then
+            printf 'groups=%s\nscope=%s\n' "$groups" "$scope" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Skip group for docs-only / unaffected scope
-        if: steps.plan.outputs.run == 'false'
-        run: |
-          echo "Skipping ${{ matrix.label }}: ${{ steps.scope.outputs.reason }}"
+  # Keep the CPU-bound suites sharded on separate runners. No runner is
+  # allocated for an unselected group. Only a validated empty plan skips the matrix.
+  test-groups:
+    name: Tests (${{ matrix.group }})
+    needs: plan
+    if: >-
+      ${{ !cancelled() && github.event_name != 'push' &&
+          !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
+          !(needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups == '[]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON((needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups) || '["components 1/2","components 2/2","cli 1/2","cli 2/2","rest","e2ee-lab","electron"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
 
       - name: Set up workspace toolchain
-        if: steps.plan.outputs.run != 'false'
         uses: ./.github/actions/setup-workspace
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Install dependencies
-        if: steps.plan.outputs.run != 'false'
         env:
-          # These suites run under Node/Vitest; desktop E2E installs Electron separately.
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
         run: pnpm install --frozen-lockfile
 
       - name: Prepare ACP adapters
-        if: steps.plan.outputs.run != 'false'
+        env:
+          GROUP: ${{ matrix.group }}
         run: |
-          if [ "${{ matrix.group }}" = "cli" ]; then
+          if [[ "$GROUP" == cli\ * ]]; then
             pnpm --filter lody prepare:acp-adapters
           else
             pnpm --filter acp-extension-dsh build
           fi
 
       - name: Run tests
-        if: steps.plan.outputs.run != 'false'
         env:
           GROUP: ${{ matrix.group }}
-          SHARD: ${{ matrix.shard }}
-          FORCE_FULL: ${{ steps.override.outputs.force_full }}
+          CI_SCOPE: ${{ needs.plan.result == 'success' && needs.plan.outputs.groups != '' && needs.plan.outputs.scope || '' }}
           GIT_CONFIG_COUNT: 1
           GIT_CONFIG_KEY_0: commit.gpgSign
           GIT_CONFIG_VALUE_0: 'false'
         run: |
-          full=()
-          [ "$FORCE_FULL" = "false" ] || full=(--full)
-          node .github/scripts/run-ci-tests.mjs --scope "$RUNNER_TEMP/ci-scope.json" \
-            --group "$GROUP" --shard "$SHARD" "${full[@]}"
+          read -r group shard <<< "$GROUP"
+          if [ -n "$CI_SCOPE" ]; then
+            printf '%s' "$CI_SCOPE" > "$RUNNER_TEMP/ci-scope.json"
+            scope=(--scope "$RUNNER_TEMP/ci-scope.json")
+          else
+            scope=(--full)
+          fi
+          node .github/scripts/run-ci-tests.mjs --group "$group" --shard "$shard" "${scope[@]}"
 
   # Builds the iroh Node-API module, runs its Rust tests (including a local relay), then
   # the Node suites that exercise the real module and otherwise skip without it.
-  # Runs on pushes to main and manual runs only, never on pull requests. Not a dependency
+  # Runs on related pushes to main and manual runs only. Not a dependency
   # of the required Tests check. The macOS leg runs daily in macos-product-tests.yml.
   iroh-native:
     name: Tests (iroh native, ${{ matrix.os }})
-    if: github.event_name != 'pull_request'
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (needs.plan.result != 'success' || needs.plan.outputs.iroh != 'false'))) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
@@ -253,7 +281,7 @@ jobs:
         os: [ubuntu-latest]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
           persist-credentials: false
@@ -264,7 +292,21 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Set up Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          echo "version=$(rustc -V | cut -d ' ' -f 2-3)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Rust dependencies and build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            packages/iroh-native/target
+          key: iroh-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('packages/iroh-native/Cargo.lock') }}
 
       - name: Install dependencies
         env:
@@ -298,18 +340,129 @@ jobs:
           pnpm --filter @lody/iroh-native test
           pnpm --dir apps/cli exec vitest run src/lib/e2ee/realtime-rpc.test.ts tests/e2ee-runtime.test.ts tests/e2ee-runtime-pairing.test.ts tests/e2ee-runtime-execution.test.ts
 
-  # Stable required check: green only when every group succeeded.
-  # Cancellation supersedes this run; do not turn cancelled groups into a failure.
+  # Stable required check: success for executed groups, a valid empty plan, or a draft.
+  # Skip a cancelled workflow. A cancelled group fails this check.
   tests:
     name: Tests
-    needs: test-groups
-    if: ${{ !cancelled() }}
+    needs: [plan, test-groups]
+    if: ${{ !cancelled() && github.event_name != 'push' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every test group
         env:
           RESULT: ${{ needs.test-groups.result }}
+          EXPECTED_SKIP: >-
+            ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft) ||
+                (needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups == '[]') }}
         run: |
-          echo "Test groups: $RESULT"
-          [ "$RESULT" = "success" ]
+          echo "Test groups: $RESULT (expected skip: $EXPECTED_SKIP)"
+          [[ "$RESULT" == success || ( "$RESULT" == skipped && "$EXPECTED_SKIP" == true ) ]]
+
+  # Advisory, not a required check and not part of `Tests`: E2EE browser suites
+  # (Playwright Chromium and WebKit) for every full scope and for PRs whose changes
+  # reach them (plan-e2ee-browser.mjs). Same steps as the manual E2EE acceptance workflow.
+  e2ee-browser:
+    name: E2EE browser suites (advisory)
+    if: github.event_name != 'merge_group' && !(github.event_name == 'pull_request' && github.event.pull_request.draft)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Select CI scope
+        id: scope
+        continue-on-error: true
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          node .github/scripts/select-ci-scope.mjs \
+            --event "${{ github.event_name }}" \
+            --base-sha "${PR_BASE_SHA}" \
+            --head-sha "${{ github.sha }}" \
+            --workspace-root . \
+            --labels "${PR_LABELS}" \
+            --json-out "$RUNNER_TEMP/ci-scope.json"
+
+      - name: Plan E2EE browser suites
+        id: plan
+        # Fail open: a missing `run` output runs the suites.
+        continue-on-error: true
+        run: node .github/scripts/plan-e2ee-browser.mjs --scope "$RUNNER_TEMP/ci-scope.json" >> "$GITHUB_OUTPUT"
+
+      - name: Skip for unrelated changes
+        if: steps.plan.outputs.run == 'false'
+        run: echo "No change reaches the E2EE browser suites"
+
+      - name: Set up workspace toolchain
+        id: toolchain
+        if: steps.plan.outputs.run != 'false'
+        uses: ./.github/actions/setup-workspace
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install browser suite dependencies
+        id: dependencies
+        if: steps.plan.outputs.run != 'false'
+        run: pnpm --filter @lody/e2ee-client... --filter @lody/components... --filter acp-extension-core... --filter acp-extension-dsh... install --frozen-lockfile --ignore-scripts
+
+      - name: Resolve Playwright version
+        id: playwright
+        if: steps.plan.outputs.run != 'false'
+        run: |
+          version="$(pnpm --filter @lody/e2ee-core exec playwright --version)"
+          echo "version=${version#Version }" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium and WebKit
+        id: browser-cache
+        if: steps.plan.outputs.run != 'false'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-v1-ubuntu-24.04-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+
+      - name: Install Chromium and WebKit
+        id: browsers
+        if: steps.plan.outputs.run != 'false'
+        env:
+          BROWSER_CACHE_HIT: ${{ steps.browser-cache.outputs.cache-hit }}
+        run: |
+          if [ "$BROWSER_CACHE_HIT" = "true" ]; then
+            pnpm --filter @lody/e2ee-core exec playwright install-deps chromium webkit
+          else
+            pnpm --filter @lody/e2ee-core exec playwright install --with-deps chromium webkit
+          fi
+
+      # Each suite runs once the browsers are installed, even after another suite fails.
+      - name: Browser bundle and fixed crypto
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 5
+        run: pnpm --filter @lody/e2ee-core test:browser-crypto
+
+      - name: IndexedDB persistence, CAS and failure rollback
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 5
+        run: pnpm --filter @lody/e2ee-core test:browser-idb
+
+      - name: Persisted KEK, installation recovery, journals and exclusion
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 8
+        run: pnpm --filter @lody/e2ee-core test:browser-custody
+
+      - name: Build shared RPC schema dependencies
+        id: rpc-schemas
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          pnpm --filter acp-extension-core build
+          pnpm --filter acp-extension-dsh build
+
+      - name: Portable personal host and immutable client originals
+        if: ${{ !cancelled() && steps.rpc-schemas.outcome == 'success' }}
+        timeout-minutes: 15
+        run: pnpm --filter @lody/e2ee-client test:browser

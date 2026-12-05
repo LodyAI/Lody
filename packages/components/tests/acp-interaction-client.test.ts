@@ -46,13 +46,15 @@ const setup = (
 afterEach(() => vi.useRealTimers());
 
 describe('encrypted ACP interaction client', () => {
-  it('encrypts both directions with the shared identity contexts', async () => {
+  it('encrypts both directions with the shared identity contexts and refuses rpc-secret v1', async () => {
     const { createAcpInteractionCrypto } = await import('../src/providers/acp-interaction-crypto');
     const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
     const { e2eeAcpInteractionResponseContext, e2eeAcpInteractionInputContext } =
       await import('@lody/shared/e2ee-rpc');
     const crypto = await createAcpInteractionCrypto();
-    const target = await createRpcSecretRecipient();
+    expect(crypto.responseRecipient.publicKey.type).toBe('rpc-secret-public-key-v2');
+    const target = await createRpcSecretRecipient(2);
+    const legacyTarget = await createRpcSecretRecipient(1);
     const identity = {
       workspaceId: 'workspace',
       machineId: 'machine',
@@ -85,6 +87,16 @@ describe('encrypted ACP interaction client', () => {
         sealed,
         e2eeAcpInteractionInputContext({ ...input, requesterDevice: 'e'.repeat(64) })
       )
+    ).rejects.toThrow();
+    // An encrypted workspace never seals to, or opens from, the P-256 v1 format.
+    await expect(
+      crypto.sealInput({ ...input, publicKey: legacyTarget.publicKey, input: { token: 'private' } })
+    ).rejects.toThrow();
+    await expect(
+      crypto.responseRecipient.open({
+        ...response,
+        envelope: await encryptRpcSecret(legacyTarget.publicKey, '{}', 'context'),
+      })
     ).rejects.toThrow();
   });
   it('binds start, poll and encrypted input to the host signer and same operation', async () => {

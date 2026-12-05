@@ -88,6 +88,7 @@ export type SupervisorOptions = {
   /** Process layer used to signal the child's tree: its logger, or a fake OS in tests. */
   processOptions?: ProcessFacadeOptions;
   fetchRuntimeState: (options: { timeoutMs: number }) => Promise<CliRuntimeState | null>;
+  isWorkerAlive?: (options: { timeoutMs: number }) => Promise<boolean>;
   probeIntervalMs?: number;
   probeTimeoutMs?: number;
   probeFailureThreshold?: number;

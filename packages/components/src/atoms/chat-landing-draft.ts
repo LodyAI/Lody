@@ -1,3 +1,4 @@
+import type { AgentSelection } from '@/components/shared';
 import { atom } from 'jotai';
 import { atomFamily } from 'jotai/utils';
 import type { SessionFilePayload, SessionId, SessionImagePayload } from '@lody/shared';
@@ -15,6 +16,12 @@ import type { SessionFileTransferPhase } from '@/lib/session-file-upload';
  * the whole requirement — losing a draft attachment when the app restarts is
  * expected.
  */
+
+export const firstChatIntentAtom = atom<(AgentSelection & { workspaceId: string }) | null>(null);
+// 'setup' targets only the one draft setup opened; workspace defaults stay untouched.
+export const draftAgentChoiceAtomFamily = atomFamily((_draftKey: string) =>
+  atom<{ kind: 'setup'; target: AgentSelection } | { kind: 'manual' } | null>(null)
+);
 
 export type PendingImage = {
   localId: string;

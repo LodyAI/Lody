@@ -4,6 +4,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import hpke from '../../e2ee-core/test/hpke-vector.json';
 import {
   Bytes,
+  hashRecordBytes,
   signLedgerSnapshot,
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
@@ -18,6 +19,15 @@ import {
   verifyPersonalRequest,
   verifyPersonalApproval,
 } from '../src/pairing';
+import {
+  MemberOfferSchema,
+  memberOfferCheckpoint,
+  memberCheckpointHolds,
+  memberOfferWithGenesis,
+  memberPairingOffer,
+  signMemberOffer,
+  verifyMemberOffer,
+} from '../src/member';
 
 describe('shared desktop and portable personal pairing proofs', () => {
   it('roundtrips the existing public invitation bytes and rejects a different independently pinned endorser/workspace', async () => {
@@ -75,11 +85,8 @@ describe('shared desktop and portable personal pairing proofs', () => {
       prepareDeviceAdmission({
         genesis: f.context.genesis,
         membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(Buffer.from(hpke.epoch.pkR, 'hex'))
-        ),
         kind: 'personal',
-        signer: f.phone.signer,
+        signer: f.phone.ledgerSigner,
       })
     );
     const credentialHash = sha256(new Uint8Array(32).fill(0x73));
@@ -94,10 +101,11 @@ describe('shared desktop and portable personal pairing proofs', () => {
     );
     const request = {
       ...offer,
+      deviceId: hex(f.phone.deviceId.toBytes()),
       signingPublicKey: hex(f.phone.raw),
       encryptionPublicKey: hpke.epoch.pkR,
       credentialHash: hex(credentialHash),
-      possessionSignature: hex(proof.possessionSignature.toBytes()),
+      possessionEvidence: hex(proof.evidence),
       bindingSignature: hex(bound.toBytes()),
       protection: 'os-keystore',
     };
@@ -114,7 +122,8 @@ describe('shared desktop and portable personal pairing proofs', () => {
       { signingPublicKey: hex(f.owner.raw) },
       { credentialHash: '55'.repeat(32) },
       { bindingSignature: '00'.repeat(64) },
-      { possessionSignature: '00'.repeat(64) },
+      { deviceId: hex(f.owner.deviceId.toBytes()) },
+      { possessionEvidence: hex(proof.evidence).slice(0, -2) + '00' },
       { protection: 'file' },
     ])
       expect(Result.isFailure(verifyPersonalRequest(offer, encode({ ...request, ...wrong })))).toBe(
@@ -130,6 +139,7 @@ describe('shared desktop and portable personal pairing proofs', () => {
       workspaceId: 'workspace-A',
       genesis: f.context.genesis,
       device: f.phone.publicKey,
+      deviceId: Result.getOrThrow(Bytes.deviceId(new Uint8Array(32).fill(0x1d))),
       installationId: '44'.repeat(32),
     };
     const offer = PersonalPairingOfferSchema.parse({
@@ -170,4 +180,63 @@ describe('shared desktop and portable personal pairing proofs', () => {
     altered[altered.length - 1] ^= 1;
     expect(Result.isFailure(openCredentialPacket(binding, offer, altered))).toBe(true);
   });
+});
+
+describe('member invitation v2 (formats-v1 §18.1)', () => {
+  it('issues, parses and verifies an invitation under the endorser ledger keys, and refuses tampering', async () => {
+    const f = envelopeFixture();
+    for (let i = 0; i < 140; i++) f.append([9, [1]]);
+    const view = f.view();
+    const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+    const signed = await Effect.runPromise(
+      signMemberOffer(
+        {
+          version: 2,
+          workspaceId: 'workspace-A',
+          genesisHash: hex(f.context.genesis.toBytes()),
+          genesisRecordHex: hex(f.genesisRecord),
+          endorser: hex(f.owner.ledgerSigner.deviceId),
+          token: '77'.repeat(32),
+          mode: 'email',
+          expiresAt: 2_000_000_000_000,
+          ...memberOfferCheckpoint(view),
+        },
+        f.owner.ledgerSigner
+      )
+    );
+    expect(signed.checkpointPosition).toBe(129);
+    expect(signed.checkpointHash).toBe(hex(hashRecordBytes(f.records()[129]!).toBytes()));
+    expect(signed.signature).toMatch(/^[0-9a-f]{6810}$/);
+    const parsed = MemberOfferSchema.parse(JSON.parse(JSON.stringify(signed)));
+    expect(Result.getOrThrow(verifyMemberOffer(view, 'workspace-A', parsed))).toEqual(signed);
+    // A joiner derives its identity offer from the link, which must carry the genesis record.
+    expect(memberPairingOffer('account', parsed).genesisRecordHex).toBe(signed.genesisRecordHex);
+    const { genesisRecordHex: record, signature: _signature, ...link } = parsed;
+    expect(() => memberPairingOffer('account', link)).toThrow('e2ee_invalid-input');
+    // The link's genesis hash admits only the relay preview's genuine record.
+    expect(memberOfferWithGenesis(link, record).genesisRecordHex).toBe(record);
+    for (const forged of [hex(f.records()[1]!), record!.slice(0, 200) + 'ff' + record!.slice(202)])
+      expect(() => memberOfferWithGenesis(link, forged)).toThrow('e2ee_invalid-input');
+    const flip = (value: string, at: number) =>
+      value.slice(0, at) + (value[at] === '0' ? '1' : '0') + value.slice(at + 1);
+    for (const tampered of [
+      { ...signed, signature: flip(signed.signature, 10) },
+      { ...signed, signature: flip(signed.signature, 6800) },
+      { ...signed, checkpointHash: flip(signed.checkpointHash, 0) },
+      { ...signed, checkpointPosition: 0 },
+      { ...signed, checkpointPosition: 258 },
+      { ...signed, expiresAt: signed.expiresAt + 1 },
+      { ...signed, endorser: hex(f.phone.deviceId.toBytes()) },
+      { ...signed, genesisRecordHex: hex(f.records()[1]!) },
+      { ...signed, version: 1 },
+      { ...signed, signature: signed.signature.slice(0, 128) },
+    ])
+      expect(Result.isFailure(verifyMemberOffer(view, 'workspace-A', tampered))).toBe(true);
+    expect(Result.isFailure(verifyMemberOffer(view, 'workspace-B', signed))).toBe(true);
+    // A joiner's downloaded history must hold the linked checkpoint: same hash at 129.
+    expect(memberCheckpointHolds(view, signed)).toBe(true);
+    const other = hex(hashRecordBytes(f.records()[130]!).toBytes());
+    expect(memberCheckpointHolds(view, { ...signed, checkpointHash: other })).toBe(false);
+    expect(memberCheckpointHolds(view, { ...signed, checkpointPosition: 258 })).toBe(false);
+  }, 30_000);
 });

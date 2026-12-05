@@ -62,7 +62,7 @@ npx lody start
 CLI が予期せず終了した場合でも、デーモンが自動的に再起動します。ブラウザーにまったくアクセスできない環境では、`npx lody daemon start --auth <cli_token>` で直接起動してください。`cli_token` はデスクトップアプリの **Settings** -> **Account** -> **CLI Token** で確認・生成できます。サインインを別ステップとして行いたい場合は、引き続き `npx lody login` も利用できます。
 
 <Callout title="デスクトップアプリを純粋なリモコンとして使う場合">
-デスクトップアプリは、このコンピューター上でエージェントを実行できるよう、デフォルトで同梱のローカル CLI を起動します。他のマシン上のエージェントのみを操作したい場合は、**Settings** -> **General** -> **Startup** を開き、**Run local agent** をオフにしてください。
+デスクトップアプリは、このコンピューター上でエージェントを実行できるよう、デフォルトで同梱のローカル CLI を起動します。他のマシン上のエージェントのみを操作したい場合は、**Settings** -> **Preferences** -> **This computer** を開き、**Run local agent** をオフにしてください。
 
 オフにすると、デスクトップアプリはその CLI の管理を停止し、次回起動時もオフの状態を維持します。他のマシンで実行中のエージェントには影響しません。
 
@@ -86,11 +86,11 @@ CLI が予期せず終了した場合でも、デーモンが自動的に再起�
 
 ### GitHub リポジトリを連携する
 
-Web アプリの左下にある **Settings** をクリックし、**GitHub Integration** -> **Manage** から GitHub リポジトリへのアクセスを承認します。その後 Lody にリダイレクトされるので、ワークスペースに追加するリポジトリを選択してください。[詳しく見る](/ja/docs/github)
+Web アプリの左下にある **Settings** をクリックし、**Projects** -> **GitHub connection** -> **Manage** から GitHub リポジトリへのアクセスを承認します。その後 Lody にリダイレクトされるので、ワークスペースに追加するリポジトリを選択してください。[詳しく見る](/ja/docs/github)
 
 ## エージェントを設定する
 
-Lody には、Claude Code、Codex、Grok、Kimi Code、Devin、Pi、DeepSeek Harness、Bub、Dimcode などの ACP プロバイダーが組み込まれています。また、カスタム ACP エージェントや [ACP Registry](https://agentclientprotocol.com/get-started/registry) に掲載されている任意の CLI を追加することもできます。追加と設定は、デスクトップアプリまたはモバイルアプリの **Settings** -> **Agents** から行えます。
+Lody には、Claude Code、Codex、Grok、Kimi Code、Devin、Pi、DeepSeek Harness、Bub、Dimcode などの ACP プロバイダーが組み込まれています。また、カスタム ACP エージェントや [ACP Registry](https://agentclientprotocol.com/get-started/registry) に掲載されている任意の CLI を追加することもできます。追加と設定は、デスクトップアプリまたはモバイルアプリの **Settings** -> **AI Providers** から行えます。
 
 [Claude Code と Codex](/ja/docs/claude-codex-capabilities) は Lody が直接メンテナンスしているため、ACP プロトコルでカバーされる範囲を超えた機能にも対応しています。
 
@@ -100,7 +100,7 @@ Lody には、Claude Code、Codex、Grok、Kimi Code、Devin、Pi、DeepSeek Har
 
 <Accordions>
   <Accordion title="使いたいエージェントが一覧にありません">
-     独自の ACP エージェントを追加できます。デスクトップアプリまたはモバイルアプリで **Settings** -> **Agents** を開き、**Custom Agent** を選択して、起動コマンドと引数を入力してください。
+     独自の ACP エージェントを追加できます。デスクトップアプリまたはモバイルアプリで **Settings** -> **AI Providers** を開き、**Custom Agent** を選択して、起動コマンドと引数を入力してください。
   </Accordion>
   <Accordion title="エージェントを選択しましたが、最新のモデルが表示されません">
       Lody はアプリの起動時と会話の開始時に各エージェントの設定を更新します。期待しているモデルが表示されない場合は、エージェント設定画面の更新（リフレッシュ）ボタンをお試しください。リリースされたばかりのモデルについては、Lody 側の対応追加までお待ちいただく場合があります。
@@ -116,7 +116,7 @@ Lody には、Claude Code、Codex、Grok、Kimi Code、Devin、Pi、DeepSeek Har
 
 ## 接続に失敗し続ける場合はローカルキャッシュをリセットする
 
-バージョンアップ後に古いデータが表示されたり読み込みに失敗したりする場合は、**Settings** -> **Cache & storage** を開き、**Clear local cache** を実行してください。これにより、すべてのワークスペースにおける Lody のローカルキャッシュ（オフラインコピー、同期データキャッシュ、画像キャッシュ）が削除され、アプリが再読み込みされます。アカウントや同期済みデータは保護されており自動的に再ダウンロードされ、サインイン状態も維持されます。モバイル版でも Settings ページに同じ項目があります。
+バージョンアップ後に古いデータが表示されたり読み込みに失敗したりする場合は、**Settings** -> **Preferences** -> **Advanced** を開き、**Clear local cache** を実行してください。これにより、すべてのワークスペースにおける Lody のローカルキャッシュ（オフラインコピー、同期データキャッシュ、画像キャッシュ）が削除され、アプリが再読み込みされます。アカウントや同期済みデータは保護されており自動的に再ダウンロードされ、サインイン状態も維持されます。モバイル版でも **Preferences** に同じ項目があります。
 
 ## 次のステップ
 

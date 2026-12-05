@@ -19,7 +19,7 @@ export type {
   HistoryConflictResolutionDecision,
 } from '@lody/shared/session-data';
 import { v4 as uuidV4 } from 'uuid';
-import type { SessionInfo } from '@agentclientprotocol/sdk';
+import type { SessionInfo } from '@/agent/drivers/protocol-driver';
 
 import {
   type ACPSessionId,

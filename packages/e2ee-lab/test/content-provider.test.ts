@@ -11,6 +11,7 @@ import { StreamsClient } from '@loro-dev/streams-client';
 import { makeLabLoroSession } from '../src/platform/content-session';
 import { makeLabSdkOwner } from '../src/platform/sdk-owner';
 import { makeLabDocumentStore } from '../src/platform/document-sqlite';
+import { xwingPk } from './ledger-fixture';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
   StreamsCrdt as FlockStreamsCrdt,
@@ -41,9 +42,8 @@ describe('public update provider with released CRDT SDK', () => {
             const genesis = yield* signGenesisRecord({
               userId: ok(Bytes.userId(new Uint8Array(32).fill(72))),
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(73))),
               initialKey: ok(Bytes.epochKey(material)),
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
             });
             const view = ok(
               verifyLedger({
@@ -67,7 +67,7 @@ describe('public update provider with released CRDT SDK', () => {
               resource: 'document-A',
               model: 'loro',
               writeEpoch: 0,
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.succeed(view),
               readEpochKey: keys.read,
             });
@@ -184,9 +184,8 @@ describe('public update provider with released CRDT SDK', () => {
             const genesis = yield* signGenesisRecord({
               userId: ok(Bytes.userId(new Uint8Array(32).fill(72))),
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(73))),
               initialKey: ok(Bytes.epochKey(material)),
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
             });
             const view = ok(
               verifyLedger({
@@ -213,7 +212,7 @@ describe('public update provider with released CRDT SDK', () => {
               resource: 'flock-A',
               model: 'flock',
               writeEpoch: 0,
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.succeed(view),
               readEpochKey: keys.read,
             });
@@ -319,7 +318,7 @@ describe('public update provider with released CRDT SDK', () => {
               resource: 'flock-A',
               model: 'loro',
               writeEpoch: 0,
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.succeed(view),
               readEpochKey: keys.read,
             });
@@ -398,9 +397,8 @@ describe('public update provider with released CRDT SDK', () => {
             const genesis = yield* signGenesisRecord({
               userId: ok(Bytes.userId(new Uint8Array(32).fill(82))),
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(83))),
               initialKey: ok(Bytes.epochKey(material)),
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
             });
             const view = ok(
               verifyLedger({
@@ -412,7 +410,7 @@ describe('public update provider with released CRDT SDK', () => {
             const common = {
               genesis: genesis.genesis,
               writeEpoch: 0,
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.succeed(view),
               readEpochKey: () => Effect.sync(() => ok(Bytes.epochKey(material))),
               fetch: (url: string, init?: RequestInit) => fetch(url, init),
@@ -509,8 +507,9 @@ describe('public update provider with released CRDT SDK', () => {
               streamUrl: url,
               path: join(f.dir, 'local-A.sqlite'),
               signer: {
-                publicKey: f.owner.publicKey,
-                sign: () => Effect.die('synthetic signing unavailable'),
+                ...f.owner.ledgerSigner,
+                signControl: () => Effect.die('synthetic signing unavailable'),
+                signDevice: () => Effect.die('synthetic signing unavailable'),
               },
             });
             expect(Exit.isFailure(yield* Effect.exit(local.append('local A')))).toBe(true);
@@ -565,9 +564,8 @@ it('keeps transport and permission failures retryable while stopping authenticat
           const genesis = yield* signGenesisRecord({
             userId: ok(Bytes.userId(new Uint8Array(32).fill(92))),
             membershipId: f.membership,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(93))),
             initialKey: ok(Bytes.epochKey(material)),
-            signer: f.owner,
+            signer: f.owner.ledgerSigner,
           });
           const view = ok(
             verifyLedger({
@@ -580,7 +578,7 @@ it('keeps transport and permission failures retryable while stopping authenticat
           const common = {
             genesis: genesis.genesis,
             writeEpoch: 0,
-            signer: f.owner,
+            signer: f.owner.ledgerSigner,
             ledger: () => Effect.succeed(view),
             readEpochKey: () => Effect.sync(() => ok(Bytes.epochKey(material))),
             mode: 'create' as const,

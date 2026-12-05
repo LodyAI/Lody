@@ -5,19 +5,24 @@ export function parseMemberOffer(input: string, token?: string): E2eeMemberOffer
   try {
     const value = JSON.parse(input) as E2eeMemberOffer;
     if (
-      value.version !== 1 ||
+      value.version !== 2 ||
       typeof value.workspaceId !== 'string' ||
       !/^[A-Za-z0-9_-]{1,128}$/.test(value.workspaceId) ||
       !hash.test(value.genesisHash) ||
       !hash.test(value.endorser) ||
       !hash.test(value.token) ||
       (token !== undefined && value.token !== token) ||
-      typeof value.genesisRecordHex !== 'string' ||
-      value.genesisRecordHex.length > 16384 ||
-      !/^(?:[0-9a-f]{2})+$/.test(value.genesisRecordHex) ||
+      (value.genesisRecordHex !== undefined &&
+        (typeof value.genesisRecordHex !== 'string' ||
+          value.genesisRecordHex.length > 16384 ||
+          !/^(?:[0-9a-f]{2})+$/.test(value.genesisRecordHex))) ||
       !['email', 'link'].includes(value.mode) ||
       !Number.isSafeInteger(value.expiresAt) ||
-      value.expiresAt <= 0
+      value.expiresAt <= 0 ||
+      !Number.isSafeInteger(value.checkpointPosition) ||
+      value.checkpointPosition < 0 ||
+      value.checkpointPosition % 129 !== 0 ||
+      !hash.test(value.checkpointHash)
     )
       return null;
     return publicMemberOffer(value);
@@ -33,28 +38,31 @@ export function readMemberOffer(token: string): E2eeMemberOffer | null {
   const value = new URLSearchParams(fragment).get('e2ee');
   return value ? parseMemberOffer(value, token) : null;
 }
-/** Public invitation pins only. Endorsements stay on relay requests for approvers;
- * older desktop builds parse invitation deep links strictly. */
+/** Public invitation pins only (formats-v1 §18.1): no endorsement and no genesis record,
+ * which a joiner takes from the preview and checks against `genesisHash`. */
 export const publicMemberOffer = (offer: E2eeMemberOffer): Omit<E2eeMemberOffer, 'signature'> => ({
   version: offer.version,
   workspaceId: offer.workspaceId,
   genesisHash: offer.genesisHash,
-  genesisRecordHex: offer.genesisRecordHex,
   endorser: offer.endorser,
   token: offer.token,
   mode: offer.mode,
   expiresAt: offer.expiresAt,
+  checkpointPosition: offer.checkpointPosition,
+  checkpointHash: offer.checkpointHash,
 });
 export const memberJoinPath = (offer: E2eeMemberOffer) =>
   `/join/${offer.token}#e2ee=${encodeURIComponent(JSON.stringify(publicMemberOffer(offer)))}`;
+/** Same signed pins; relay previews omit the genesis record, which `genesisHash` pins. */
 export const sameMemberOffer = (a: E2eeMemberOffer, b: E2eeMemberOffer) =>
   a.version === b.version &&
   a.workspaceId === b.workspaceId &&
   a.genesisHash === b.genesisHash &&
-  a.genesisRecordHex === b.genesisRecordHex &&
   a.endorser === b.endorser &&
   a.token === b.token &&
   a.mode === b.mode &&
-  a.expiresAt === b.expiresAt;
+  a.expiresAt === b.expiresAt &&
+  a.checkpointPosition === b.checkpointPosition &&
+  a.checkpointHash === b.checkpointHash;
 export const desktopMemberJoinLink = (offer: E2eeMemberOffer) =>
   `lody://invite/open?${new URLSearchParams({ memberOffer: JSON.stringify(publicMemberOffer(offer)) })}`;

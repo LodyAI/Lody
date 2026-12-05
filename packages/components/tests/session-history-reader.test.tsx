@@ -24,10 +24,7 @@ import {
   SessionHistoryReader,
   SessionHistoryView,
 } from '../src/components/sessions/session-history-reader';
-import {
-  WINDOW_DRAG_REGION_CLASS,
-  WINDOWS_CAPTION_PAD_CLASS,
-} from '../src/ui/window-drag-region';
+import { WINDOW_DRAG_REGION_CLASS, WINDOWS_CAPTION_PAD_CLASS } from '../src/ui/window-drag-region';
 import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
@@ -47,7 +44,8 @@ vi.mock('../src/hooks/use-session-sharing', () => ({
     }),
   }),
 }));
-vi.mock('@tanstack/react-router', () => ({ useRouter: () => ({ navigate: async () => {} }) }));
+const navigateMock = vi.fn(async () => {});
+vi.mock('@tanstack/react-router', () => ({ useRouter: () => ({ navigate: navigateMock }) }));
 // The browser story exercises the real windowed renderer; these tests exercise the
 // connected reader and real C1 export gate without a jsdom virtual viewport.
 vi.mock('../src/components/ai-gui', () => ({
@@ -98,6 +96,7 @@ const platform: PlatformProvider = {
 };
 beforeEach(async () => {
   await initI18n('en');
+  navigateMock.mockClear();
   writes.length = 0;
   machineOperations = 0;
   activeReaders = 0;
@@ -268,7 +267,9 @@ it('opens published read-only Roost history with an offline owner', async () => 
 it('reads history without a composer or machine operation and requires explicit consent for copying', async () => {
   await render();
   expect(container.textContent).toContain('Prior conversation');
-  expect(container.querySelector('[role="status"]')?.textContent).toBe('Read-only');
+  expect(container.querySelector('footer [role="status"]')?.textContent).toBe(
+    'This conversation is read-only'
+  );
   expect(container.querySelector('textarea, input, [contenteditable="true"]')).toBeNull();
   expect(
     container
@@ -415,7 +416,7 @@ it.each([false, true])(
 );
 
 it.each([false, true])(
-  'shows the current pin action and machine in the read-only footer; pinned=%s',
+  'shows the current pin action, info bar machine, and read-only composer; pinned=%s',
   async (pinned) => {
     let toggled = false;
     await act(async () =>
@@ -437,8 +438,9 @@ it.each([false, true])(
         </PlatformContext.Provider>
       )
     );
+    expect(container.querySelector('[data-info-bar-surface]')?.textContent).toContain('Studio Mac');
     expect(container.querySelector('footer [role="status"]')?.textContent).toBe(
-      'Read-only · Runs on Studio Mac'
+      'This conversation is read-only'
     );
     expect(container.querySelector('textarea, input, [contenteditable="true"]')).toBeNull();
     expect(container.querySelector('footer button')).toBeNull();
@@ -453,6 +455,55 @@ it.each([false, true])(
     expect(toggled).toBe(true);
   }
 );
+
+it('renders contained child tabs in the top tab bar and navigates with explicit session: tab search', async () => {
+  const childSessionId = 'child-history' as SessionId;
+  const cached = store.get(sessionMetaCacheAtom);
+  store.set(sessionMetaCacheAtom, {
+    ...cached,
+    [getSessionRoomId(childSessionId)]: {
+      id: childSessionId,
+      parentSessionId: sessionId,
+      machineId: 'unshared-owner-machine',
+      userId: 'owner',
+      title: 'Follow-up tab',
+      cliType: 'builtin',
+      agentType: 'codex',
+      createdAt: '2026-10-01T00:05:00Z',
+    } as never,
+  });
+
+  await render();
+
+  const tablist = container.querySelector('[role="tablist"]');
+  expect(tablist).not.toBeNull();
+  const tabs = [...container.querySelectorAll<HTMLElement>('[role="tab"]')];
+  expect(tabs.map((tab) => tab.textContent?.trim())).toEqual([
+    'Prior conversation',
+    'Follow-up tab',
+  ]);
+  expect(container.querySelector('button[aria-label="New tab"]')).toBeNull();
+  expect(container.querySelector('textarea, input, [contenteditable="true"]')).toBeNull();
+
+  await act(async () => {
+    tabs[1]!.click();
+  });
+  expect(navigateMock).toHaveBeenCalledWith({
+    to: '/$workspaceName/sessions/$sessionId',
+    params: { workspaceName: 'encrypted-team', sessionId },
+    search: { tab: `session:${childSessionId}` },
+  });
+
+  await act(async () => {
+    tabs[0]!.click();
+  });
+  expect(navigateMock).toHaveBeenCalledWith({
+    to: '/$workspaceName/sessions/$sessionId',
+    params: { workspaceName: 'encrypted-team', sessionId },
+    search: { tab: `session:${sessionId}` },
+  });
+  expect(machineOperations).toBe(0);
+});
 
 it('reserves the Windows caption inset on desktop read-only headers but not on native shells', async () => {
   const prevElectron = window.__LODY_ELECTRON__;

@@ -75,6 +75,8 @@ StyleX rules must land in the initial renderer stylesheet: `index` for Web and
   is a tint and a mark, never a fill — mark in `tone.ts`, tint in `surface.ts`;
   `disabled` is Base UI state. A Spinner's turn rides an HTML wrapper — svg
   can't composite at DPR≠1 (crbug 1186312) — and `className` lands on that box.
+- Hosts localize Spinner defaults through `SpinnerLabelContext`; explicit labels and
+  `label={null}` take precedence. The primitive never imports product i18n.
 - Toast presses must not dismiss underlying drawers. Touch release and cancellation
   resume auto-dismiss; compatibility mouse events must not pause it as hover.
 - `Table` and `Pagination` are one `table` family. **A column is stated once**:

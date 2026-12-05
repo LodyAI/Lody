@@ -34,22 +34,18 @@ records the failure evidence and the alternatives considered.
 
 ## Merge admission
 
-Repository rules, rather than agent instructions, enforce merge admission. The
-recommended default-branch rules require `Static checks` and `Tests` from GitHub
-Actions, with the branch up to date before merging and no routine bypass. A new required check is
-activated only after its workflow has reported on a PR; otherwise existing PRs
-can wait forever for a check that their workflow never emits.
+Repository rules enforce merge admission. The `main-branch` ruleset requires
+`Static checks` and `Tests` from GitHub Actions and does not require authors to
+update their branches. The merge queue validates the combination of the latest
+base and queued changes with both required checks on the `merge_group` SHA.
+Enable the rule only after both checks' workflow handles `merge_group` on the
+default branch. Keep the check names and integration unchanged.
 
-Require a pull request and block force pushes/deletion. Do not use `Restrict
-updates` as a CI gate: without bypass actors it blocks all branch updates,
-including PR merges. Auto-merge can wait for required checks once enabled by an
-owner. A merge queue is a later option for busy branches; CI workflows must first
-handle `merge_group` events and validate the queued combination.
-
-These workflow files do not configure repository rules or enable auto-merge.
-Main-only native and macOS product coverage remain independent from the required
-`Tests` check. When removing a PR job, remove its required-check entry from
-repository settings so PRs do not wait for a check that no longer runs.
+Require pull requests, block force pushes and deletion, and do not grant routine
+bypass. Do not use `Restrict updates` as a CI gate: without bypass actors it also
+blocks PR merges. Enabling the queue is a repository settings change, not a side
+effect of this workflow. Native, advisory browser and daily macOS product
+coverage remain independent from the required `Tests` check.
 
 ## Private composition builds
 
