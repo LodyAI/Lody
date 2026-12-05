@@ -90,6 +90,14 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
             yield* permitted(view, self);
             const selected = epoch ?? view.inspectState().epoch.number;
             if (selected !== view.inspectState().epoch.number) yield* fail('epoch-mismatch');
+            const registeredSigningKey = yield* Effect.fromResult(
+              Result.mapError(
+                Result.flatMap(Bytes.deviceId(input.signer.deviceId), (deviceId) =>
+                  historicalDeviceSigningKey(view, deviceId)
+                ),
+                () => fail()
+              )
+            );
             const frame = yield* withKey(selected, (epochKey) =>
               (purpose === 'request' ? sealRpcRequestContent : sealRpcResponseContent)({
                 scope: {
@@ -99,6 +107,7 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
                 },
                 epochKey,
                 signer: input.signer,
+                registeredSigningKey,
                 plaintext: owned,
               })
             );

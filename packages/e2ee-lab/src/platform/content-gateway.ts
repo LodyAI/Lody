@@ -257,11 +257,10 @@ export const makeLabContentGateway = Effect.fnUntraced(function* (input: {
             if (!row) {
               // Importing an unrecorded native snapshot is a new admission, not an old
               // receipt. Require current permission and the original credential cutoff.
+              const admitted = yield* current();
+              yield* admitStreamsSnapshotEffect(admission(admitted));
+              yield* writable(admitted, principal);
               yield* credentialsValid();
-              yield* admitStreamsSnapshotEffect(admission(yield* current()));
-              const fresh = yield* current();
-              yield* credentialsValid();
-              yield* admitStreamsSnapshotEffect(admission(fresh));
               row = yield* store.reserve({ offset, signer, body, issuedAt, expiresAt });
             }
             yield* store.accept(row);
@@ -276,9 +275,11 @@ export const makeLabContentGateway = Effect.fnUntraced(function* (input: {
           if (!row) row = yield* store.reserve({ offset, signer, body, issuedAt, expiresAt });
           const admitted = yield* current();
           yield* admitStreamsSnapshotEffect(admission(admitted));
+          // After the last signature verification only `writable` awaits (ledger refresh);
+          // permission and both credential windows are then checked synchronously before dispatch.
+          yield* writable(admitted, principal);
           yield* credentialsValid();
           yield* credentialsValid(row);
-          yield* writable(admitted, principal);
           if (row.body === null) return yield* new LabContentGatewayError({ status: 409 });
           const reply = yield* invoke(
             `${url}/snapshot/${encodeURIComponent(offset)}`,

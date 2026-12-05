@@ -2,6 +2,7 @@ import { Effect, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { ContentError } from '../foundation/errors';
 import { concat } from '../foundation/concat';
+import { bytesEqual } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
 import {
   contentSignatureInput,
@@ -29,6 +30,9 @@ type SealInput = {
   readonly scope: DocumentScope;
   readonly epochKey: Bytes.EpochKey;
   readonly signer: DeviceKeySigner;
+  /** The P-384 key a verified ledger registered for the signer's deviceId. When given, the
+   * signer's own key must equal it and the self-check uses it; ledger-aware callers pass it. */
+  readonly registeredSigningKey?: Uint8Array;
   readonly plaintext: Uint8Array;
   readonly additionalData?: Uint8Array;
 };
@@ -55,7 +59,11 @@ function seal(input: SealInput, purpose: RealtimePurpose): Effect.Effect<Uint8Ar
         Bytes.deviceId(signer.deviceId),
         () => new ContentError({ code: 'invalid-signer-device' })
       );
-      const signingKey = new Uint8Array(signer.keyBundle.signingPublicKey);
+      const claimed = new Uint8Array(signer.keyBundle.signingPublicKey);
+      const registered = input.registeredSigningKey;
+      if (registered !== undefined && !bytesEqual(registered, claimed))
+        return yield* fail('invalid-signer-device');
+      const signingKey = registered === undefined ? claimed : new Uint8Array(registered);
       return { scope, source, binding, signer, signingKey, deviceId, epochKey: input.epochKey };
     });
     return Effect.fromResult(captured).pipe(

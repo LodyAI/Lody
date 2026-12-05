@@ -428,6 +428,33 @@ describe('purpose-specific opaque realtime content', () => {
     );
   });
 
+  it('refuses to seal RPC frames with a signer whose key is not the one the ledger registered for its deviceId', async () => {
+    const f = envelopeFixture(1);
+    const impostor = f.phone.ledgerSigner;
+    const forged: P.DeviceKeySigner = Object.freeze({
+      ...impostor,
+      deviceId: f.owner.ledgerSigner.deviceId,
+      signDevice: impostor.signDevice.bind(impostor),
+      signControl: impostor.signControl.bind(impostor),
+    });
+    const sealed = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const binding = yield* makeRealtimeContentBinding({
+            genesis: f.context.genesis,
+            resource: 'rpc:target',
+            signer: forged,
+            ledger: f.ledger,
+            readEpochKey: () =>
+              Effect.sync(() => read(P.Bytes.epochKey(copyEpochKeyBytes(f.secret)))),
+          });
+          return yield* Effect.result(binding.sealRequest(new Uint8Array([1, 2, 3])));
+        })
+      )
+    );
+    expect(Result.isFailure(sealed)).toBe(true);
+  });
+
   it('distinguishes active-device epoch-mismatch from revoked-device unauthorized in realtime binding', async () => {
     const f = envelopeFixture(1);
     const epochKeys = new Map<number, Uint8Array>([
