@@ -8,7 +8,7 @@ import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { settingsDialogOpenAtom } from '@/atoms';
 import { Button } from '@lody/ui/button';
-import { CompactRow } from './compact-layout';
+import { CompactLinkRow, CompactRow } from './compact-layout';
 import { useRouter } from '@tanstack/react-router';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -832,6 +832,19 @@ function CloudAccountSettings({
       }
       encryptedWorkspace={encrypted}
       workspaceSecuritySlot={workspaceSecuritySlot}
+      encryptedMembersSlot={
+        encrypted && onOpenEncryptionConsole ? (
+          <CompactLinkRow
+            to="open"
+            label={t(
+              'workspace.members.manageInConsole',
+              'Manage members in the encryption console'
+            )}
+            data-testid="e2ee-members-console"
+            onClick={onOpenEncryptionConsole}
+          />
+        ) : undefined
+      }
       workspaceJoinRequestsSlot={
         encrypted &&
         encryptedTeamManagement &&

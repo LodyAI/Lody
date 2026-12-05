@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { RpcSecretEnvelopeSchema } from './rpc-secret';
+import { AnyRpcSecretEnvelopeSchema } from './rpc-secret';
 
 const id = z.string().min(1).max(200);
 /** Private preview plane only: text and deep links must never enter workspace RPC streams. */
@@ -198,7 +198,7 @@ export type IosSimulatorResponse = z.infer<typeof IosSimulatorResponseSchema>;
 export const IosSimulatorRemoteResponseSchema = IosSimulatorResponseSchema.extend({
   preview: IosSimulatorPreviewSchema.omit({ viewerUrl: true })
     .extend({
-      viewerUrlEnvelope: RpcSecretEnvelopeSchema.optional(),
+      viewerUrlEnvelope: AnyRpcSecretEnvelopeSchema.optional(),
     })
     .strict()
     .refine((p) => p.phase !== 'ready' || p.viewerUrlEnvelope !== undefined)

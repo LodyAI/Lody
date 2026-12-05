@@ -40,13 +40,13 @@ export const streamsDocumentBinding = Effect.fnUntraced(function* (
   options: StreamsDocumentBindingOptions
 ) {
   const { genesis } = yield* WorkspaceScope;
-  const { signer } = yield* DeviceIdentity;
+  const { ledgerSigner } = yield* DeviceIdentity;
   const ledger = yield* VerifiedLedger;
   const history = yield* InstalledEpochHistory;
   return yield* makeStreamsUpdateBinding({
     ...options,
     genesis,
-    signer,
+    signer: ledgerSigner,
     ledger: () => ledger.current(),
     readEpochKey: (epoch) => history.read(epoch),
   });

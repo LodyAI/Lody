@@ -1,4 +1,7 @@
 import { recoveryAvailabilityMessage } from '@/lib/e2ee-actionable-failure';
+import { isElectronRenderer } from '@/lib/electron';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { E2eeWasmUnavailableCard } from '../../e2ee/e2ee-wasm-unavailable-card';
 import { useAtomValue } from 'jotai';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -425,23 +428,28 @@ export function preferredRecoveryUnlock(
   return passkey && methods.hasPasskey !== false ? 'passkey' : 'file';
 }
 
+const isRecoveryWasmUnavailableCode = (code: string) =>
+  code.includes('wasm-unavailable') || code.includes('wasm_unavailable');
+
 const recoveryErrorKey = (code: string, method?: RecoveryUnlockMethod) =>
-  recoveryAvailabilityMessage(code) ??
-  (code.includes('e2ee_recovery_disabled')
-    ? 'e2ee.recovery.disabled'
-    : code.includes('e2ee_recovery_prf-unavailable')
-      ? 'e2ee.recovery.passkeyUnsupported'
-      : code.includes('e2ee_recovery_replacing')
-        ? 'e2ee.recovery.replacingElsewhere'
-        : code.includes('e2ee_recovery_exists')
-          ? 'e2ee.recovery.exists'
-          : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
-            ? method === 'password'
-              ? 'e2ee.recovery.wrongPassword'
-              : method === 'passkey'
-                ? 'e2ee.recovery.wrongPasskey'
-                : 'e2ee.recovery.wrongFile'
-            : 'e2ee.recovery.failed');
+  isRecoveryWasmUnavailableCode(code)
+    ? 'e2ee.failure.wasmUnavailable.body'
+    : (recoveryAvailabilityMessage(code) ??
+      (code.includes('e2ee_recovery_disabled')
+        ? 'e2ee.recovery.disabled'
+        : code.includes('e2ee_recovery_prf-unavailable')
+          ? 'e2ee.recovery.passkeyUnsupported'
+          : code.includes('e2ee_recovery_replacing')
+            ? 'e2ee.recovery.replacingElsewhere'
+            : code.includes('e2ee_recovery_exists')
+              ? 'e2ee.recovery.exists'
+              : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
+                ? method === 'password'
+                  ? 'e2ee.recovery.wrongPassword'
+                  : method === 'passkey'
+                    ? 'e2ee.recovery.wrongPasskey'
+                    : 'e2ee.recovery.wrongFile'
+                : 'e2ee.recovery.failed'));
 
 /**
  * Account recovery vault controls, enabled by default; desktop main independently honors
@@ -1462,11 +1470,14 @@ export function RecoveryVaultSection({
           {t('e2ee.recovery.opened', { vaultId: short(result.vaultId), count: result.count })}
         </p>
       )}
-      {result?.kind === 'error' && (
-        <Alert.Root tone="danger">
-          <Alert.Description>{t(recoveryErrorKey(result.code, result.method))}</Alert.Description>
-        </Alert.Root>
-      )}
+      {result?.kind === 'error' &&
+        (isRecoveryWasmUnavailableCode(result.code) ? (
+          <E2eeWasmUnavailableCard />
+        ) : (
+          <Alert.Root tone="danger">
+            <Alert.Description>{t(recoveryErrorKey(result.code, result.method))}</Alert.Description>
+          </Alert.Root>
+        ))}
       {result?.kind === 'setupAll' && (
         <Alert.Root tone={result.failed.length ? 'warning' : 'success'} aria-live="polite">
           <Alert.Description>
@@ -1546,6 +1557,14 @@ export function RecoveryVaultSection({
         ))}
     </>
   );
+
+  if (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) {
+    return (
+      <div {...stylex.props(flushHeadingTheme, styles.stack)} data-testid="e2ee-recovery">
+        <E2eeWasmUnavailableCard />
+      </div>
+    );
+  }
 
   return (
     <div {...stylex.props(flushHeadingTheme, styles.stack)} data-testid="e2ee-recovery">

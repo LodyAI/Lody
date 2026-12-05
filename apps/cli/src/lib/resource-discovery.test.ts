@@ -194,13 +194,15 @@ describe('resource discovery across MCP and CLI', () => {
         catalogReadiness: () => readiness,
       })
     );
-    expect((await discovery.list('agent_role')).items[0]?.availability).toEqual({
+    const roleList = await discovery.list('agent_role');
+    expect(roleList.sync).toBeUndefined();
+    expect(roleList.items[0]?.availability).toEqual({
       state: 'unknown',
       reason: 'catalog_syncing',
     });
     expect(await discovery.list('agent_config')).toMatchObject({
       items: [],
-      sync: { state: 'syncing', retryable: true },
+      sync: { state: 'syncing', reason: 'catalog_syncing', listComplete: false },
     });
     await expect(discovery.get('agent_config', 'agent')).rejects.toThrow('CATALOG_SYNCING');
     readiness.machines.set('one' as MachineId, true);

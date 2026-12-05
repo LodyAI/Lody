@@ -341,17 +341,17 @@ async function stageBench(count: number) {
   const group = await measured('epoch.prepare-envelopes', { devices: count }, async () => {
     const envelopes = [];
     for (const [recipient] of before.inspectState().devices) {
-      const publicKey = ok(Bytes.signingPublicKey(new Uint8Array(Buffer.from(recipient, 'hex'))));
+      const deviceId = ok(Bytes.deviceId(new Uint8Array(Buffer.from(recipient, 'hex'))));
       const frame = await Effect.runPromise(
         prepareEpochEnvelope({
           context: {
             genesis: f.context.genesis,
             epoch: ok(Bytes.epochNumber(1)),
-            sender: f.owner.publicKey,
-            recipient: publicKey,
+            sender: f.owner.deviceId,
+            recipient: deviceId,
           },
           key: candidate,
-          signer: f.owner.signer,
+          signer: f.owner.ledgerSigner,
           ledger: () => Effect.succeed(before),
           candidate: { before, record },
         })

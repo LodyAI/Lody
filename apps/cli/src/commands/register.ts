@@ -3,6 +3,12 @@ import { getCliPlatformKind } from '../lib/cli-platform';
 
 const commands = [
   {
+    name: 'plugin',
+    description: 'Develop plugins on this machine',
+    usage: '[command]',
+    load: async () => (await import('./plugin')).pluginCommand,
+  },
+  {
     name: 'login',
     description: 'Login to Lody using device authorization flow or an API key',
     usage: '[options]',
@@ -165,6 +171,13 @@ const commands = [
     description: 'Local encrypted-workspace maintenance',
     usage: '[options] [command]',
     load: async () => (await import('./e2ee')).e2eeCommand,
+    hidden: true,
+  },
+  {
+    name: 'cloud-keepalive',
+    description: 'Run a command with an active cloud machine wake hold (max 2h)',
+    usage: '[options] -- <command...>',
+    load: async () => (await import('./cloud-keepalive')).cloudKeepaliveCommand,
     hidden: true,
   },
 ];

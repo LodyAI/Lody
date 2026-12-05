@@ -1,3 +1,4 @@
+import { internalExtensionsFeatureEnabledAtom } from './settings';
 import { isMagpieGatewayUrl } from '@lody/shared';
 import { atom } from 'jotai';
 import {
@@ -308,11 +309,25 @@ export const getAgentMetaByIdAtomFamily = atomFamily((agentId?: AgentConfigId) =
       getMergedAgentConfigMap(
         get(agentConfigMetaCacheAtom),
         runtime ? machineFlockRowsByWorkspace[String(runtime.workspaceId)] : undefined
-      ).get(agentId) ?? null
+      ).get(agentId) ??
+      (get(workflowCatalogAtom)?.workspaceId === runtime?.workspaceId
+        ? get(workflowCatalogAtom)?.providers.find((c) => c.id === agentId)
+        : undefined) ??
+      null
     );
   })
 );
 
+type WorkflowCatalog = {
+  workspaceId: string;
+  providers: AgentConfigMeta[];
+  servers: import('@lody/shared').WorkspaceMcpServerMeta[];
+} | null;
+const workflowCatalogStateAtom = atom<WorkflowCatalog>(null);
+export const workflowCatalogAtom = atom(
+  (get) => (get(internalExtensionsFeatureEnabledAtom) ? get(workflowCatalogStateAtom) : null),
+  (_get, set, value: WorkflowCatalog) => set(workflowCatalogStateAtom, value)
+);
 export const getAllAgentConfigAtom = atom((get) => {
   const runtime = get(activeWorkspaceRuntimeAtom);
   const machineFlockRowsByWorkspace = get(machineFlockRowsByWorkspaceAtom);
@@ -321,6 +336,9 @@ export const getAllAgentConfigAtom = atom((get) => {
       get(agentConfigMetaCacheAtom),
       runtime ? machineFlockRowsByWorkspace[String(runtime.workspaceId)] : undefined
     ).values(),
+    ...(get(workflowCatalogAtom)?.workspaceId === runtime?.workspaceId
+      ? (get(workflowCatalogAtom)?.providers ?? [])
+      : []),
   ];
 });
 

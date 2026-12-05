@@ -12,13 +12,9 @@ Parent mobile and repository rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
 - As a new device, the phone requests account pairing over the account's workspace list
   and history (`requester`); the relay's account is the current runtime login, never a
   placeholder.
-- `../e2ee-pair-link.ts` publishes OS-opened `lody://auto-pair?…` links (at most 512
-  characters) on `window.__LODY_PENDING_E2EE_PAIR_URL__` and the `lody:e2ee-pair-url` event
-  for the shared approval dialog. These links carry a pairing secret, so they are never
-  logged or reported. No surface joins from an external `lody://pair/…` link, so it and all
-  other links pass untouched and are never parked. Any app can open such a link: consumers
-  treat it as untrusted input (`auto-pair` only prefills on an idle approval dialog), never
-  inspect, submit, or approve on their own, and clear the global once read.
+- No surface acts on an OS-opened `lody://…` pairing link. A pairing code reaches the
+  approval dialog only by typing, pasting or scanning it inside Lody, so the OS URL
+  handler never carries a pairing secret.
 - Capture account/workspace/genesis/device/installation before native calls. Save
   installation intent and first exact wrapping originals before exposing success;
   unknown outcomes preserve the original and cannot re-wrap or replace identity.

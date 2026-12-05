@@ -1,18 +1,29 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
+import { PlatformContext, type CloudApi } from '@lody/platform/react';
 import {
+  getLodyMachinePresenceKey,
   type AgentConfigId,
   type AgentConfigMeta,
+  type LodyPresenceInstanceId,
   type MachineId,
   type MachineViewMeta,
   type ProviderSetupTask,
   type WorkspaceId,
 } from '@lody/shared';
 import { currentWorkspaceIdAtom } from '../src/atoms';
+import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import {
+  useAutoWakeCloudMachineOnIntent,
+  useEnsureCloudMachineAwake,
+  useFlushPendingCloudMachineSendWakes,
+} from '../src/hooks/use-ensure-cloud-machine-awake';
+import { TEST_CLOUD_PLATFORM } from './test-platform';
 import {
   MachineDetailPane,
   MachineProvidersSection,
@@ -542,5 +553,506 @@ describe('E2EE remote machine detail fallback', () => {
     expect(backButton).toBeDefined();
     await click(backButton!);
     expect(onBack).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('MachineDetailPane Cloud Compute section', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  const cloudMachineSummary = {
+    id: 'cm-1',
+    workspaceId: 'ws-1',
+    lodyMachineId: machine.id,
+    displayName: 'Cloud Box',
+    shape: 'm-4' as const,
+    appliedShape: 'm-4' as const,
+    lifecycleState: 'ready' as const,
+    powerState: 'asleep' as const,
+    region: 'iad',
+    lastWokenAt: null,
+    lastError: null,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  it('shows power state to all members while gating compute mutations to controlsEnabled and triggering Wake', async () => {
+    const onWakeCloudMachine = vi.fn(async () => {});
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline
+            isRealOnline={false}
+            cloudMachine={cloudMachineSummary}
+            cloudMachineControlsEnabled={false}
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={onWakeCloudMachine}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('Cloud Compute');
+    expect(container.textContent).toContain('Sleeping · auto-wakes on use');
+    expect(container.textContent).toContain('4 vCPU · 8 GB');
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (btn) => btn.textContent?.trim() === 'Wake'
+      )
+    ).toBe(false);
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline
+            isRealOnline={false}
+            cloudMachine={cloudMachineSummary}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={onWakeCloudMachine}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    const wakeButton = Array.from(container.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Wake'
+    );
+    expect(wakeButton).toBeDefined();
+    await click(wakeButton!);
+    expect(onWakeCloudMachine).toHaveBeenCalledWith(machine.id);
+  });
+
+  it('overrides stale isRealOnline heartbeats when backend powerState is asleep or stopping and renders Wake errors', async () => {
+    const onWakeCloudMachine = vi.fn(async () => {
+      throw new Error('[CONVEX A(cloudMachines:ensureAwake)] Server Error');
+    });
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline
+            isRealOnline
+            cloudMachine={{ ...cloudMachineSummary, powerState: 'asleep' }}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={onWakeCloudMachine}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('Sleeping · auto-wakes on use');
+    const wakeBtnAsleep = Array.from(container.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Wake'
+    );
+    expect(wakeBtnAsleep).toBeDefined();
+    await click(wakeBtnAsleep!);
+    expect(onWakeCloudMachine).toHaveBeenCalledWith(machine.id);
+    expect(container.textContent).toContain('Could not wake cloud machine.');
+  });
+
+  it('places Cloud Compute before resource monitor, renders segmented spec buttons, auto-sleep note, and 3-point spec change dialog', async () => {
+    const onUpdateCloudMachineSpec = vi.fn(async () => {});
+    const onBack = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn
+            isLocal={false}
+            isOnline
+            isRealOnline
+            onBack={onBack}
+            cloudMachine={{ ...cloudMachineSummary, powerState: 'awake' }}
+            cloudMachineControlsEnabled
+            allowedShapes={['m-4', 'm-8', 'b-16']}
+            monitorSessionMetas={[
+              {
+                id: 's-1' as never,
+                machineId: machine.id,
+                userId: 'u-1',
+                status: { type: 'running' },
+                cliType: 'claude',
+                agentType: 'claude',
+                createdAt: '2026-01-01T00:00:00.000Z',
+              },
+            ]}
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onUpdateCloudMachineSpec={onUpdateCloudMachineSpec}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Stays awake while an agent is running');
+    const computeHeadingIdx = text.indexOf('Cloud Compute');
+    const sessionsResourceIdx = text.indexOf(
+      'Resource monitoring is available while the machine is online.'
+    );
+    expect(computeHeadingIdx).toBeGreaterThanOrEqual(0);
+    expect(sessionsResourceIdx).toBeGreaterThan(computeHeadingIdx);
+
+    const button8c = Array.from(container.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('8 vCPU · 16 GB')
+    );
+    expect(button8c).toBeDefined();
+    await click(button8c!);
+
+    const dialog = document.body.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain('Workspace files stored on disk are preserved.');
+    expect(dialog!.textContent).toContain('10–20 second restart');
+    expect(dialog!.textContent).toContain('1 active session(s)');
+
+    const confirmBtn = Array.from(dialog!.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Change & Restart')
+    );
+    expect(confirmBtn).toBeDefined();
+    await click(confirmBtn!);
+    expect(onUpdateCloudMachineSpec).toHaveBeenCalledWith(machine.id, 'm-8');
+  });
+
+  it('overrides stopping state properly', async () => {
+    const onWakeCloudMachine = vi.fn(async () => {});
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline
+            isRealOnline
+            cloudMachine={{ ...cloudMachineSummary, powerState: 'stopping' }}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={onWakeCloudMachine}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('Stopping…');
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (btn) => btn.textContent?.trim() === 'Wake'
+      )
+    ).toBe(true);
+  });
+
+  it('treats stale powerState awake with isRealOnline false as asleep with Wake button and sanitizes lastError', async () => {
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline
+            isRealOnline={false}
+            cloudMachine={{ ...cloudMachineSummary, powerState: 'awake', lastWokenAt: null }}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={vi.fn(async () => {})}
+            onSleepCloudMachine={vi.fn(async () => {})}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('Sleeping · auto-wakes on use');
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (btn) => btn.textContent?.trim() === 'Wake'
+      )
+    ).toBe(true);
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (btn) => btn.textContent?.trim() === 'Sleep now'
+      )
+    ).toBe(false);
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline={false}
+            isRealOnline={false}
+            cloudMachine={{
+              ...cloudMachineSummary,
+              lifecycleState: 'error',
+              lastError: 'internal provider sandbox failed with 500',
+            }}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={vi.fn(async () => {})}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain(
+      'Cloud machine encountered an error. Try waking it again, or remove and recreate it.'
+    );
+    expect(container.textContent).not.toContain('internal provider sandbox failed');
+  });
+});
+
+describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+    container.remove();
+  });
+
+  it('wakes once on intent and catalog catch-up without looping on heartbeat expiry, and keeps send callback ref-fresh', async () => {
+    const store = createStore();
+    const machineId = 'cloud-intent-1' as MachineId;
+    const instanceId = 'inst-intent-1' as LodyPresenceInstanceId;
+    store.set(currentWorkspaceIdAtom, 'ws-intent' as WorkspaceId);
+    store.set(setLodyPresenceStatesAtom, {});
+
+    const actionCalls: unknown[] = [];
+    const stableAction = async (args: unknown) => {
+      actionCalls.push(args);
+      return { status: 'waking', powerState: 'waking' };
+    };
+    const testCloudApi: CloudApi = {
+      ...TEST_CLOUD_PLATFORM.cloudApi!,
+      useAction: () => stableAction,
+    };
+    const capturedCallbacks: Array<
+      (
+        machineId: MachineId | string | null | undefined,
+        options?: { force?: boolean }
+      ) => Promise<void>
+    > = [];
+
+    function SyncHost() {
+      useFlushPendingCloudMachineSendWakes();
+      return null;
+    }
+
+    function Harness({
+      intentKey,
+      targetMachineId,
+    }: {
+      intentKey: string | null;
+      targetMachineId: MachineId | null;
+    }) {
+      useAutoWakeCloudMachineOnIntent({ intentKey, machineId: targetMachineId });
+      const ensureAwake = useEnsureCloudMachineAwake();
+      useEffect(() => {
+        capturedCallbacks.push(ensureAwake);
+      }, [ensureAwake]);
+      return null;
+    }
+
+    const renderHarness = async (
+      intentKey: string | null,
+      targetMachineId: MachineId | null,
+      mountChat = true
+    ) => {
+      await act(async () => {
+        root.render(
+          <PlatformContext.Provider value={{ ...TEST_CLOUD_PLATFORM, cloudApi: testCloudApi }}>
+            <Provider store={store}>
+              <SyncHost />
+              {mountChat ? (
+                <Harness intentKey={intentKey} targetMachineId={targetMachineId} />
+              ) : null}
+            </Provider>
+          </PlatformContext.Provider>
+        );
+      });
+    };
+
+    await renderHarness('sess-1:cloud-intent-1', machineId);
+    expect(actionCalls).toHaveLength(0);
+
+    const cloudSummary = {
+      id: 'cm-intent-1',
+      workspaceId: 'ws-intent',
+      lodyMachineId: machineId,
+      displayName: 'Intent Cloud',
+      shape: 'm-4' as const,
+      appliedShape: 'm-4' as const,
+      lifecycleState: 'ready' as const,
+      powerState: 'asleep' as const,
+      region: 'iad',
+      lastWokenAt: null,
+      lastError: null,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [cloudSummary],
+      });
+    });
+    expect(actionCalls).toHaveLength(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(machineId, instanceId)]: {
+          kind: 'machine',
+          machineId,
+          instanceId,
+          updatedAt: Date.now(),
+        },
+      });
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, powerState: 'awake' }],
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, powerState: 'asleep' }],
+      });
+      store.set(setLodyPresenceStatesAtom, {});
+    });
+    expect(actionCalls).toHaveLength(1);
+
+    const initialEnsureAwake = capturedCallbacks[0]!;
+    expect(capturedCallbacks[capturedCallbacks.length - 1]).toBe(initialEnsureAwake);
+    await act(async () => {
+      await initialEnsureAwake(machineId, { force: true });
+    });
+    expect(actionCalls).toHaveLength(2);
+
+    vi.advanceTimersByTime(10_000);
+    await renderHarness('sess-2:cloud-intent-1', machineId);
+    expect(actionCalls).toHaveLength(3);
+
+    vi.advanceTimersByTime(10_000);
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'updating_spec' }],
+      });
+    });
+    await renderHarness('sess-3:cloud-intent-1', machineId);
+    expect(actionCalls).toHaveLength(3);
+
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'ready' }],
+      });
+    });
+    expect(actionCalls).toHaveLength(4);
+
+    vi.advanceTimersByTime(10_000);
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'updating_spec', powerState: 'asleep' }],
+      });
+    });
+    await act(async () => {
+      await initialEnsureAwake(machineId, { reason: 'send' });
+    });
+    expect(actionCalls).toHaveLength(4);
+
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'ready', powerState: 'asleep' }],
+      });
+    });
+    expect(actionCalls).toHaveLength(5);
+
+    vi.advanceTimersByTime(10_000);
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'updating_spec', powerState: 'asleep' }],
+      });
+    });
+    await act(async () => {
+      await initialEnsureAwake(machineId, { reason: 'send' });
+    });
+    expect(actionCalls).toHaveLength(5);
+
+    await renderHarness(null, null, false);
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'ready', powerState: 'asleep' }],
+      });
+    });
+    expect(actionCalls).toHaveLength(6);
   });
 });

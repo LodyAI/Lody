@@ -6,7 +6,7 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-import type { ContentBlock } from '@agentclientprotocol/sdk';
+import type { ContentBlock } from '@/agent/drivers/protocol-driver';
 import type {
   AcpSessionNotification,
   MessageContent,

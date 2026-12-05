@@ -120,19 +120,9 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
   execution configuration still selects declared fields.
 - `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
 
-## ACP history application (acp/history-apply.ts)
+## ACP history application
 
-- Apply tool updates as sparse per-toolCallId patches; present content/locations
-  lists replace the previous list. ACP content lists are replacements, never
-  appends; dedupe replayed notifications.
-- Terminal output arrives both in notification streams and tool results: keep
-  one canonical combined output block, merge snapshot-style updates by overlap,
-  never concatenate. In-place replacement avoids delete+reinsert CRDT churn.
-- Plan/tool status only advances monotonically; `null` means "no information",
-  never a cleared value. Keep `recordedAtMs` from the first persisted sighting.
-- Parse `<thinking>`/`<proposed_plan>` only when a tag occupies its own line;
-  inline mentions stay text. The content match must not pair a first opening
-  tag with a later closing tag.
-- rawOutput shapes are per-provider payload quirks (Codex aggregated output,
-  Claude Code string output for search tools, Pi truncated flag); treat shape
-  detection as best-effort and prefer explicit fields over guesses.
+Before changing ACP history application or its provider payload consumers, read
+[the ACP contracts](acp/AGENTS.md).
+
+See [agent-domain contracts](agent-domain/AGENTS.md) for the protocol-neutral subpath.

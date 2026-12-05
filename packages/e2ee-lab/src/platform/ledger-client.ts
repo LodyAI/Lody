@@ -1,6 +1,6 @@
 import { Effect, Semaphore } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import type { LedgerCheckpoint } from '@lody/e2ee-core';
+import type { LedgerTip } from '@lody/e2ee-core';
 import { LedgerFeedError } from '@lody/e2ee-core';
 import {
   makeLedgerStreamReader,
@@ -34,7 +34,7 @@ export function makeLabLedgerClient(input: LabLedgerClientInput) {
     const serial = yield* Semaphore.make(1);
     return Object.freeze({
       current: feed.current,
-      read: (expected: LedgerCheckpoint) =>
+      read: (expected: LedgerTip) =>
         Effect.gen(function* () {
           // Capture before waiting for another read; caller mutation cannot change
           // the selected endpoint while the borrowed SDK operation is outstanding.

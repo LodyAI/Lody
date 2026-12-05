@@ -138,9 +138,9 @@ before touching gestures.
   `description` full-width below. `workspaceJoinRequestsSlot` owns its own card
   frame: wrap it in `MobileSettingsSection noCard` plus the standard `mx-3`
   inset.
-- Opening mobile Settings from workspace home carries the complete in-app path
-  in `from`. Nested Back returns to the settings list; top-level Back restores
-  that validated source path (including the Projects Local/GitHub query),
-  falling back to context-free Chat only on direct entry.
+- Settings opened from mobile home carries its full in-app path in
+  `from`. Nested Back returns to the list, a sub-page's to its parent page;
+  top-level Back restores that validated source (with the Projects
+  Local/GitHub query), else context-free Chat on direct entry.
 - Keyboard shortcuts is desktop-only: the mobile catalog hides `desktopOnly`
   tabs, and its route redirects back to the settings list.

@@ -270,6 +270,7 @@ export const FocusScope = forwardRef<HTMLDivElement, FocusScopeProps>(function F
   forwardedRef
 ) {
   const localRef = useRef<HTMLDivElement | null>(null);
+  const focusedRow = useRef<{ element: HTMLElement; index: number } | null>(null);
   const activeScopeId = useAtomValue(activeFocusScopeAtom);
   const setActiveScopeId = useSetAtom(activeFocusScopeAtom);
 
@@ -281,11 +282,62 @@ export const FocusScope = forwardRef<HTMLDivElement, FocusScopeProps>(function F
     [id, setActiveScopeId]
   );
 
-  const activate = (target: EventTarget | null) => {
+  useEffect(() => {
+    const root = localRef.current;
+    if (!root) return;
+    const onFocusIn = (event: FocusEvent) => {
+      const remembered = focusedRow.current;
+      if (
+        remembered &&
+        event.target instanceof Node &&
+        !remembered.element.contains(event.target)
+      ) {
+        focusedRow.current = null;
+      }
+    };
+    const onFocusOut = () => {
+      const remembered = focusedRow.current;
+      // Removal may itself emit blur; only a still-mounted row can be voluntarily left.
+      queueMicrotask(() => {
+        if (
+          remembered &&
+          focusedRow.current === remembered &&
+          remembered.element.isConnected &&
+          !remembered.element.contains(document.activeElement)
+        )
+          focusedRow.current = null;
+      });
+    };
+    document.addEventListener('focusin', onFocusIn, true);
+    root.addEventListener('focusout', onFocusOut);
+    const observer = new MutationObserver(() => {
+      const remembered = focusedRow.current;
+      if (!remembered || root.contains(remembered.element)) return;
+      focusedRow.current = null;
+      if (document.activeElement !== document.body || !root.isConnected || !isVisible(root)) return;
+      const items = getScopeItems(root, DEFAULT_ITEM_SELECTOR);
+      const next = items[Math.min(remembered.index, items.length - 1)];
+      if (next) focusScopeItem(id, next);
+      else root.focus({ preventScroll: true });
+    });
+    observer.observe(root, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      document.removeEventListener('focusin', onFocusIn, true);
+      root.removeEventListener('focusout', onFocusOut);
+    };
+  }, [id]);
+
+  const activate = (target: EventTarget | null, recordFocus = false) => {
     setActiveScopeId(id);
     if (!(target instanceof HTMLElement)) return;
     const item = target.closest<HTMLElement>(DEFAULT_ITEM_SELECTOR);
     if (item?.closest('[data-focus-scope]') === localRef.current) {
+      if (recordFocus)
+        focusedRow.current = {
+          element: item,
+          index: getScopeItems(localRef.current!, DEFAULT_ITEM_SELECTOR).indexOf(item),
+        };
       rememberScopeItem(id, item);
       return;
     }
@@ -313,7 +365,7 @@ export const FocusScope = forwardRef<HTMLDivElement, FocusScopeProps>(function F
       tabIndex={props.tabIndex ?? -1}
       onFocusCapture={(event) => {
         onFocusCapture?.(event);
-        activate(event.target);
+        activate(event.target, true);
       }}
       onPointerDownCapture={(event) => {
         onPointerDownCapture?.(event);

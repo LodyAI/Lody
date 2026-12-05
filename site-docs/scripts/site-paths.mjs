@@ -83,12 +83,22 @@ const STATIC_PATHS = SITE_LOCALES.flatMap((locale) =>
   BASE_STATIC_PATHS.map((enPath) => localizePath(enPath, locale))
 );
 
+const CHANGELOG_DETAIL_PATH = /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?changelog\/.+$/u;
+
 const SITEMAP_EXCLUDED_PATHS = new Set(
-  SITE_LOCALES.flatMap((locale) => [localizePath('/home', locale), localizePath('/404', locale)])
+  SITE_LOCALES.flatMap((locale) => [
+    localizePath('/home', locale),
+    localizePath('/404', locale),
+    localizePath('/download/nightly', locale),
+  ])
 );
 
+export function isChangelogDetailPath(sitePath) {
+  return CHANGELOG_DETAIL_PATH.test(sitePath);
+}
+
 export function isSitemapPath(sitePath) {
-  return !SITEMAP_EXCLUDED_PATHS.has(sitePath);
+  return !SITEMAP_EXCLUDED_PATHS.has(sitePath) && !isChangelogDetailPath(sitePath);
 }
 
 function exists(p) {

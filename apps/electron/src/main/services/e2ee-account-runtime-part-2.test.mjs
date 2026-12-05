@@ -1180,7 +1180,7 @@ void test('remote commands use workspace custody and never create an account con
     const offer = JSON.parse(
       Buffer.from(started.command.split(' --offer ')[1], 'base64url').toString()
     )
-    assert.equal(offer.frontendSigningPublicKey, expected.signingPublicKey)
+    assert.equal(offer.approverDeviceId, expected.deviceId)
     assert.equal(offer.genesisHash, expected.creation.genesisHashHex)
     await assert.rejects(
       ipcBridge.invoke(

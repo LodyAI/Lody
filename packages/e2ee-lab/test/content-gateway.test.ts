@@ -22,7 +22,7 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
   // These tests pause native Web Crypto verification; the WebAssembly verifier is synchronous.
   beforeAll(() => setEd25519WasmEnabled(false));
   afterAll(() => setEd25519WasmEnabled(true));
-  it('rechecks genuine current permission after native verification settles and never forwards a writer revoked during the await', async () => {
+  it('rechecks genuine current permission after the last native verification settles and never forwards a writer revoked during it', async () => {
     const root = mkdtempSync(join(tmpdir(), 'lab-content-admission-revoke-'));
     try {
       await Effect.runPromise(
@@ -96,36 +96,60 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
               resource: 'document-A',
               model: 'loro',
               writeEpoch: 0,
-              signer: f.peer,
+              signer: f.peer.ledgerSigner,
               ledger: f.ledger,
               readEpochKey: () =>
                 Effect.sync(() => ok(Bytes.epochKey(new Uint8Array(32).fill(117)))),
             });
-            const sealed = yield* binding.seal({
-              context: {
-                protocol: 'loro-streams-crdt-payload-protection',
-                version: 2,
-                kind: 'update_batch',
-              },
-              // Bypass the <=8192-byte mathematical tuple cache, including the
-              // successful fixed verification already performed while signing.
-              plaintext: new Uint8Array(9000).fill(104),
-              additionalData: () => aad,
+            const batch = (fill: number) =>
+              Effect.map(
+                binding.seal({
+                  context: {
+                    protocol: 'loro-streams-crdt-payload-protection',
+                    version: 2,
+                    kind: 'update_batch',
+                  },
+                  plaintext: new Uint8Array(9000).fill(fill),
+                  additionalData: () => aad,
+                }),
+                (sealed) => {
+                  const framed = new Uint8Array(4 + prefix.length + sealed.sealed.length);
+                  new DataView(framed.buffer).setUint32(0, framed.length - 4, false);
+                  framed.set(prefix, 4);
+                  framed.set(sealed.sealed, 4 + prefix.length);
+                  return framed;
+                }
+              );
+            const body = yield* batch(104),
+              probe = yield* batch(105);
+            const verifyNative = crypto.subtle.verify.bind(crypto.subtle);
+            let contentVerifications = 0;
+            const counting = vi
+              .spyOn(crypto.subtle, 'verify')
+              .mockImplementation(async (...args) => {
+                if (args[3].byteLength > 8192) contentVerifications++;
+                return verifyNative(...args);
+              });
+            const accepted = yield* gateway.write({
+              ...request,
+              method: 'POST',
+              body: probe,
             });
-            const body = new Uint8Array(4 + prefix.length + sealed.sealed.length);
-            new DataView(body.buffer).setUint32(0, body.length - 4, false);
-            body.set(prefix, 4);
-            body.set(sealed.sealed, 4 + prefix.length);
+            counting.mockRestore();
+            expect(accepted.status).toBeLessThan(300);
+            expect(contentVerifications).toBeGreaterThan(0);
+            const admitted = disk(),
+              admittedBody = yield* Effect.promise(read);
 
             const verified = yield* Deferred.make<boolean>();
             let release!: () => void;
             const gate = new Promise<void>((resolve) => {
               release = resolve;
             });
-            const verifyNative = crypto.subtle.verify.bind(crypto.subtle);
+            let seen = 0;
             const spy = vi.spyOn(crypto.subtle, 'verify').mockImplementation(async (...args) => {
               const valid = await verifyNative(...args);
-              if (args[3].byteLength > 8192) {
+              if (args[3].byteLength > 8192 && ++seen === contentVerifications) {
                 Deferred.doneUnsafe(verified, Effect.succeed(valid));
                 await gate;
               }
@@ -140,11 +164,11 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
             yield* Effect.addFinalizer(() => Effect.sync(release));
             expect(yield* Deferred.await(verified)).toBe(true);
             expect(pending.pollUnsafe()).toBeUndefined();
-            expect(disk()).toEqual(before);
+            expect(disk()).toEqual(admitted);
 
             const revoked = yield* control.control.execute({
               _tag: 'RevokeDevice',
-              target: f.peer.publicKey,
+              target: f.peer.deviceId,
             });
             expect(revoked.outcome).toBe('Committed');
             yield* control.control.acknowledge(revoked);
@@ -156,8 +180,8 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
             expect(Result.isFailure(result)).toBe(true);
             if (Result.isFailure(result))
               expect(result.failure).toMatchObject({ _tag: 'LabContentGatewayError', status: 403 });
-            expect(disk()).toEqual(before);
-            expect(yield* Effect.promise(read)).toEqual(beforeBody);
+            expect(disk()).toEqual(admitted);
+            expect(yield* Effect.promise(read)).toEqual(admittedBody);
           })
         )
       );
@@ -212,7 +236,7 @@ it('uploads the original HTTP batch during required rotation and after tag7/tag8
             resource: 'document-A',
             model: 'loro',
             writeEpoch: 0,
-            signer: f.owner,
+            signer: f.owner.ledgerSigner,
             ledger: f.ledger,
             readEpochKey: () => Effect.sync(() => ok(Bytes.epochKey(new Uint8Array(32).fill(117)))),
           });
@@ -245,7 +269,7 @@ it('uploads the original HTTP batch during required rotation and after tag7/tag8
           expect(originals()).toEqual([]);
           const revoked = yield* owner.control.execute({
             _tag: 'RevokeDevice',
-            target: f.peer.publicKey,
+            target: f.peer.deviceId,
           });
           expect(revoked.outcome).toBe('Committed');
           yield* owner.control.acknowledge(revoked);
@@ -296,10 +320,10 @@ it('uploads the original HTTP batch during required rotation and after tag7/tag8
               ok(
                 prepareLedgerRecord(
                   f.view(),
-                  ok(encodeCbor([f.point().head.toBytes(), f.owner.publicKey.toBytes(), operation]))
+                  ok(encodeCbor([f.point().head.toBytes(), f.owner.deviceId.toBytes(), operation]))
                 )
               ),
-              f.owner
+              f.owner.ledgerSigner
             );
             const committed = yield* owner.control.executeOriginal(record);
             expect(committed.outcome).toBe('Committed');

@@ -11,6 +11,8 @@ Migration rationale: [Tailwind to StyleX](../../.agents/notes/implemented/archit
 
 ## General rules
 
+Internal extension UI and discovery require Developer mode and the Internal extensions Beta opt-in; this gate neither authorizes daemon execution nor erases persisted resources.
+
 - Native shells do not emit `$pageview` or `$pageleave`; browser page tracking remains enabled. Mention file-fetch failures stay visible to consumers but are not analytics events. Authenticated account readiness is represented by `app/active`, not a second `onboarding/account_ready` event.
 - Text is unselectable by default on every host. A reading surface marks its container
   `data-text-selectable`, not a `select-text` utility, which skips descendants; see

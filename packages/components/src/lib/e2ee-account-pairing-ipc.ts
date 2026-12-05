@@ -25,12 +25,7 @@ export async function withAccountPairingCode<A>(call: Promise<A>): Promise<A> {
         decoded.code !== 'invalid-input' &&
         E2EE_PAIRING_REFUSAL_CODES.has(decoded.code as never)
       ) {
-        Object.assign(
-          error,
-          decoded.kind === 'pairing-code-mismatch' && decoded.attemptsLeft !== undefined
-            ? { code: decoded.code, attemptsLeft: decoded.attemptsLeft }
-            : { code: decoded.code }
-        );
+        Object.assign(error, { code: decoded.code });
       }
     }
     throw error;

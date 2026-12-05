@@ -17,10 +17,12 @@ import { fromHex } from './bytes';
 
 const copyRecoveryPackage = (value: RecoveryPrivatePackage): RecoveryPrivatePackage => ({
   ...value,
-  signingPublic: new Uint8Array(value.signingPublic),
+  signatureSeed: new Uint8Array(value.signatureSeed),
+  transportPublic: new Uint8Array(value.transportPublic),
   encryptionPublic: new Uint8Array(value.encryptionPublic),
-  signingPrivate: new Uint8Array(value.signingPrivate),
+  transportPrivate: new Uint8Array(value.transportPrivate),
   encryptionPrivate: new Uint8Array(value.encryptionPrivate),
+  credentialSecret: new Uint8Array(value.credentialSecret),
   trust: { ...value.trust, genesisRecord: new Uint8Array(value.trust.genesisRecord) },
 });
 
@@ -115,7 +117,7 @@ export const prepareVaultRestore = Effect.fnUntraced(function* (input: VaultRest
           anchor: {
             genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(bundle.genesis))),
             membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(bundle.membershipId))),
-            recovery: Result.getOrThrow(Bytes.signingPublicKey(bundle.signingPublic)),
+            recovery: Result.getOrThrow(Bytes.signingPublicKey(bundle.transportPublic)),
             genesisRecord: new Uint8Array(bundle.trust.genesisRecord),
           },
           trust: { ...bundle.trust, genesisRecord: new Uint8Array(bundle.trust.genesisRecord) },
@@ -289,8 +291,10 @@ export interface RecoveryRestoreTarget {
   /** Connect only once the authenticated package names the workspace. */
   readonly connect: (anchor: VaultRestoreAnchor) => Effect.Effect<
     VaultRestorePorts & {
-      readonly personal: VaultRestorePorts['personalSigner'] & {
+      /** The new personal device: its transport signer, encryption key and ledger signer. */
+      readonly personal: import('@lody/e2ee-core/protocol').DeviceSigner & {
         readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
+        readonly ledgerSigner: VaultRestorePorts['personalSigner'];
       };
       readonly recovered: () => readonly (readonly [number, Bytes.EpochKey])[];
       /** Adopt the identity and install the keys. Must be safe to repeat. */

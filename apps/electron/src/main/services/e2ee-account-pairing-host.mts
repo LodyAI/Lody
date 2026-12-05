@@ -82,6 +82,7 @@ export interface AccountPairingOwner {
         genesisHash?: string | null
         deviceKind?: string | null
         signingPublicKey?: string | null
+        deviceId?: string | null
         position?: string | null
         length?: number
         headHash?: string
@@ -94,14 +95,12 @@ export interface AccountPairingOwner {
       recipient: string,
       mailbox: KeyRoundServices['mailbox']
     ): Effect.Effect<{ id: string; frameHex: string } | null, unknown>
+    /** The position-1 declaration or due checkpoint to append before a signed admission, or null. */
+    prepareWriterPrefix(workspaceId: string): Effect.Effect<E2eeAppendRecordRequest | null, unknown>
     signAccountAdmission(
       workspaceId: string,
-      row: {
-        signingPublicKey: Uint8Array
-        encryptionPublicKey: Uint8Array
-        possessionProof: Uint8Array
-      }
-    ): Effect.Effect<{ requestId: string; record: Uint8Array }, unknown>
+      row: { possessionEvidence: Uint8Array }
+    ): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>
     accountInvitation(
       workspaceId: string,
       record: Uint8Array
@@ -128,15 +127,7 @@ export interface AccountPairingOwner {
       genesisHash: string
       genesisRecordHex: string
       membershipId: string
-    }): Effect.Effect<
-      {
-        signingPublicKey: Uint8Array
-        encryptionPublicKey: Uint8Array
-        possessionProof: Uint8Array
-        credentialHash: Uint8Array
-      },
-      unknown
-    >
+    }): Effect.Effect<{ possessionEvidence: Uint8Array; credentialHash: Uint8Array }, unknown>
     preparePersonalJoin(pin: {
       version: 1
       workspaceId: string
@@ -374,10 +365,10 @@ export function makeDesktopAccountPairingWorkspaces(
   const approves = (hint: AccountPairingWorkspaceHint, status: Status | null) =>
     status?.deviceKind === 'personal' &&
     status.genesisHash === hint.genesisHash &&
-    !!status.signingPublicKey
+    !!status.signingPublicKey &&
+    !!status.deviceId
   const approverWorkspace = (
     hint: AccountPairingWorkspaceHint,
-    signingPublicKey: string,
     status: Status
   ): AccountPairingApproverWorkspace => {
     const workspaceId = hint.workspaceId
@@ -386,7 +377,7 @@ export function makeDesktopAccountPairingWorkspaces(
       workspaceId,
       name: hint.name,
       genesis: raw(hint.genesisHash),
-      signingPublicKey: raw(signingPublicKey),
+      deviceId: raw(status.deviceId!),
       ...(status.headHash && status.length !== undefined
         ? {
             checkpoint: {
@@ -428,14 +419,27 @@ export function makeDesktopAccountPairingWorkspaces(
       // the end of inspection or approval, avoiding repeated SQLite reopen churn.
       refresh: () => refresh(workspaceId),
       sign: (row) =>
-        owner(workspaceId, (current) => current.host.signAccountAdmission(workspaceId, row)),
-      append: (requestId, record, credentialHash) =>
+        Effect.gen(function* () {
+          for (let step = 0; step < 2; step++) {
+            const prefix = yield* owner(workspaceId, (current) =>
+              current.host.prepareWriterPrefix(workspaceId)
+            )
+            if (!prefix) break
+            yield* Effect.exit(cloud.appendRecord(prefix))
+            yield* refresh(workspaceId)
+          }
+          return yield* owner(workspaceId, (current) =>
+            current.host.signAccountAdmission(workspaceId, row)
+          )
+        }),
+      append: (requestId, record, credentialHash, evidence) =>
         Effect.gen(function* () {
           const appended = yield* Effect.result(
             cloud.appendRecord({
               workspaceId,
               requestId,
               recordHex: hex(record),
+              evidenceHex: hex(evidence),
               credentialHash: hex(credentialHash)
             })
           )
@@ -502,9 +506,7 @@ export function makeDesktopAccountPairingWorkspaces(
       Effect.map((statuses) =>
         listed.flatMap((hint, index) => {
           const status = statuses[index] ?? null
-          return approves(hint, status)
-            ? [approverWorkspace(hint, status!.signingPublicKey!, status!)]
-            : []
+          return approves(hint, status) ? [approverWorkspace(hint, status!)] : []
         })
       ),
       Effect.onError(() =>

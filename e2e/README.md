@@ -12,6 +12,10 @@ signal cannot make the merge gate untrustworthy.
 | Scout soak       | Repeated lifecycle and resource recovery analysis  | Nightly or manual           | Initially informational |
 | Acceptance       | Immutable before/after evidence for a delivery     | Explicit local run          | Human reviewer          |
 
+## Internal extension verification
+
+The `Tests` jobs in [CI](../.github/workflows/ci.yml) check the bundled extension contracts, lifecycle and workflow resources. External package installation, dynamic module delivery and plugin development hot reload are no longer product capabilities. These focused checks do not establish desktop or mobile UI acceptance.
+
 ## Architecture
 
 [`src/support/electron-harness.ts`](./src/support/electron-harness.ts) owns the

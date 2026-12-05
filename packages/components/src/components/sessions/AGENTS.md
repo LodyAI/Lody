@@ -10,8 +10,8 @@ Read parent rules and linked context.
   Hide IDE/share pills below `SESSION_PAGE_HEADER_PILLS_MIN_WIDTH_PX`; keep them on `⋯`.
 - Conversation and side-panel tabs share `TAB_PILL_*_CLASS`. Never
   `--tab-active`/`--tab-inactive` (both collapse onto `--background` in dark).
-- One leading status slot per tab, `waiting > working > unread > agent icon`;
-  Test `isWaiting` first; use `sessionHasUnreadMessages` to exclude closed/archived output.
+- One leading status slot per tab, `waiting > working > unseen failed > unread > agent icon`;
+  Test `isWaiting` first; use `sessionHasUnreadMessages` and `hasUnseenFailedLatestTurn` to exclude closed/archived output.
 - `?tab` owns selection; never mirror it in state (#193). Confirmed shared closure
   may replace the current choice with a neighbour or local draft. Close writes
   `isTabClosed`, never archive/delete; reopen clears only it, never unarchives.
@@ -64,6 +64,7 @@ Read parent rules and linked context.
   with the original error and React component stacks.
 - Read receipts require per-surface `isVisible`, foreground and interaction; not mounting alone.
 - Every user management action uses `useSessionActions`; its shared guard checks current Repo metadata for every affected target before side effects, including contained/opened sessions.
+- `RenameSessionDialog` mounts zero hooks or presence subscriptions when closed (`target == null`), keeps AI title regeneration draft-only until explicit Save, treats unknown presence as non-offline, and fences/cancels in-flight generation on edit, dismiss, or target switch.
 - Read-only sessions require authoritative root grants matching the current Meta machine. Mount only the independent reader, preserving preferences, Markdown and references. Never expose machine controls or management. [Boundary](../../../../../specs/session-access.md).
 - Window-top history headers reuse the shared drag-region helper and exempt interactive controls, so workspace drag strips cannot cover their buttons.
 - Keep question drafts on navigation and IME Enter; show failures.

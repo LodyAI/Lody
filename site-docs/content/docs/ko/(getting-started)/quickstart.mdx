@@ -62,7 +62,7 @@ npx lody start
 데몬은 CLI가 예기치 않게 종료되더라도 다시 실행되도록 복구합니다. 브라우저에 전혀 접근할 수 없는 환경이라면 `npx lody daemon start --auth <cli_token>`으로 직접 시작하세요. `cli_token`은 데스크톱 앱의 **Settings** -> **Account** -> **CLI Token**에서 확인하고 생성할 수 있습니다. 로그인을 별도 단계로 진행하고 싶다면 `npx lody login`도 계속 사용할 수 있습니다.
 
 <Callout title="데스크톱 앱을 순수 원격 제어용으로 사용하기">
-데스크톱 앱은 이 컴퓨터에서 에이전트를 실행할 수 있도록 번들된 로컬 CLI를 기본적으로 시작합니다. 다른 머신에 있는 에이전트만 제어하려면 **Settings** -> **General** -> **Startup**을 열고 **Run local agent**를 끄세요.
+데스크톱 앱은 이 컴퓨터에서 에이전트를 실행할 수 있도록 번들된 로컬 CLI를 기본적으로 시작합니다. 다른 머신에 있는 에이전트만 제어하려면 **Settings** -> **Preferences** -> **This computer**를 열고 **Run local agent**를 끄세요.
 
 설정을 끄면 데스크톱 앱은 해당 CLI 관리를 중지하고 다음 실행 시에도 꺼진 상태를 유지합니다. 다른 머신에서 실행 중인 에이전트는 영향을 받지 않습니다.
 
@@ -86,11 +86,11 @@ npx lody start
 
 ### GitHub 리포지토리 연결하기
 
-웹 앱의 왼쪽 하단에서 **Settings**를 클릭한 뒤 **GitHub Integration** -> **Manage**로 이동하여 GitHub 리포지토리 접근 권한을 승인하세요. 승인 후 Lody로 리디렉션되면 워크스페이스에 추가할 리포지토리를 선택할 수 있습니다. [자세히 알아보기](/ko/docs/github)
+웹 앱의 왼쪽 하단에서 **Settings**를 클릭한 뒤 **Projects** -> **GitHub connection** -> **Manage**로 이동하여 GitHub 리포지토리 접근 권한을 승인하세요. 승인 후 Lody로 리디렉션되면 워크스페이스에 추가할 리포지토리를 선택할 수 있습니다. [자세히 알아보기](/ko/docs/github)
 
 ## 에이전트 구성하기
 
-Lody에는 Claude Code, Codex, Grok, Kimi Code, Devin, Pi, DeepSeek Harness, Bub, Dimcode를 포함한 내장 ACP 프로바이더가 함께 제공됩니다. 커스텀 ACP 에이전트나 [ACP Registry](https://agentclientprotocol.com/get-started/registry)에 등록된 모든 CLI도 가져와 사용할 수 있습니다. 데스크톱 또는 모바일 앱의 **Settings** -> **Agents**에서 에이전트를 추가하고 구성하세요.
+Lody에는 Claude Code, Codex, Grok, Kimi Code, Devin, Pi, DeepSeek Harness, Bub, Dimcode를 포함한 내장 ACP 프로바이더가 함께 제공됩니다. 커스텀 ACP 에이전트나 [ACP Registry](https://agentclientprotocol.com/get-started/registry)에 등록된 모든 CLI도 가져와 사용할 수 있습니다. 데스크톱 또는 모바일 앱의 **Settings** -> **AI Providers**에서 에이전트를 추가하고 구성하세요.
 
 [Claude Code 및 Codex](/ko/docs/claude-codex-capabilities)는 Lody가 직접 유지 관리하므로 ACP 프로토콜이 다루는 범위 이상의 기능을 지원합니다.
 
@@ -100,7 +100,7 @@ Lody에는 Claude Code, Codex, Grok, Kimi Code, Devin, Pi, DeepSeek Harness, Bub
 
 <Accordions>
   <Accordion title="원하는 에이전트가 목록에 없습니다">
-     직접 만든 ACP 에이전트를 가져와 사용할 수 있습니다. 데스크톱 또는 모바일 앱에서 **Settings** -> **Agents**로 이동해 **Custom Agent**를 선택한 뒤, 실행 명령어와 인자를 입력하세요.
+     직접 만든 ACP 에이전트를 가져와 사용할 수 있습니다. 데스크톱 또는 모바일 앱에서 **Settings** -> **AI Providers**로 이동해 **Custom Agent**를 선택한 뒤, 실행 명령어와 인자를 입력하세요.
   </Accordion>
   <Accordion title="에이전트를 선택했는데 최신 모델이 보이지 않습니다">
       Lody는 앱이 시작될 때와 대화가 시작될 때 각 에이전트의 구성을 새로고침합니다. 기대했던 모델이 보이지 않는다면 에이전트 구성 화면의 새로고침 버튼을 눌러 보세요. 방금 출시된 모델이라면 Lody가 지원을 추가할 때까지 기다려야 할 수도 있습니다.
@@ -116,7 +116,7 @@ Lody에는 Claude Code, Codex, Grok, Kimi Code, Devin, Pi, DeepSeek Harness, Bub
 
 ## 여전히 연결에 실패하나요? 로컬 캐시 초기화하기
 
-버전 업데이트 후 오래된 데이터가 표시되거나 앱을 불러오지 못한다면 **Settings** -> **Cache & storage**를 열고 **Clear local cache**를 사용하세요. 이 기능은 모든 워크스페이스의 Lody 로컬 캐시(오프라인 사본, 동기화된 데이터 캐시, 이미지 캐시)를 삭제하고 앱을 다시 불러옵니다. 계정과 동기화된 데이터는 안전하게 유지되며 자동으로 다시 다운로드되고, 로그인 상태도 그대로 유지됩니다. 모바일에서도 Settings 페이지에 동일한 옵션이 있습니다.
+버전 업데이트 후 오래된 데이터가 표시되거나 앱을 불러오지 못한다면 **Settings** -> **Preferences** -> **Advanced**를 열고 **Clear local cache**를 사용하세요. 이 기능은 모든 워크스페이스의 Lody 로컬 캐시(오프라인 사본, 동기화된 데이터 캐시, 이미지 캐시)를 삭제하고 앱을 다시 불러옵니다. 계정과 동기화된 데이터는 안전하게 유지되며 자동으로 다시 다운로드되고, 로그인 상태도 그대로 유지됩니다. 모바일에서도 **Preferences**에 동일한 옵션이 있습니다.
 
 ## 다음 단계
 

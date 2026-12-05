@@ -22,6 +22,7 @@ import { z } from 'zod'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import type { E2eeRefreshKeyMode, E2eeRefreshOptions, E2eeWorkspaceRuntime } from '@lody/platform'
 import type { RecoveryVaultStore } from '@lody/e2ee-core/services'
+import { deviceIdOf } from '@lody/e2ee-core/protocol'
 import { isLocalPlatform } from '../../platform'
 import {
   validateDesktopE2eeCreationIntent,
@@ -37,6 +38,7 @@ import {
   runDesktopE2eeOperation,
   inspectDesktopE2eeCachedState,
   withDesktopE2eeAccount,
+  peekDesktopE2eeReader,
   cleanupRemovedDesktopWorkspace,
   publicAccessLoss,
   desktopAccountPairingDatabase,
@@ -102,7 +104,11 @@ import { observeClientLossOperation } from '../../services/e2ee-client-loss-prob
 import { getIpcServiceDeps } from '../ipc-service-deps'
 import { PersonalPairingOfferSchema } from '../../services/e2ee-personal-pairing.mjs'
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
-import type { E2eeJoinSession, E2eePersonalPairingOffer } from '@lody/cloud-api'
+import type {
+  E2eeAppendRecordRequest,
+  E2eeJoinSession,
+  E2eePersonalPairingOffer
+} from '@lody/cloud-api'
 import type {
   E2eeMemberOffer,
   E2eeWorkspaceHistoryPage,
@@ -317,7 +323,7 @@ const keyDeliveryCode = (cause: unknown) => {
 const keyDeliveryDevice = (keyPackageHex: string) => {
   try {
     return Buffer.from(
-      decodeMemberKeyPackage(keyPackageHex).request.signingPublicKey.toBytes()
+      deviceIdOf(decodeMemberKeyPackage(keyPackageHex).request.keyBundle)
     ).toString('hex')
   } catch {
     return ''
@@ -414,6 +420,30 @@ export class E2eeIpc extends ProductWindowIpcService {
     clear: (timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>)
   }
   private readonly pendingInlineHistory = new Map<string, E2eeWorkspaceHistoryPage>()
+  /**
+   * Appends the record every directly signed admission must follow (the position-1
+   * `[9, [1, 2]]` declaration or a due checkpoint) and reads it back. An uncertain
+   * append is reconciled by the verified refresh; the admission itself then fails
+   * closed if the prefix is still missing.
+   */
+  private async appendWriterPrefix(
+    workspaceId: string,
+    cloud: Awaited<ReturnType<typeof desktopE2eeCloudClient>>,
+    prepare: () => Promise<E2eeAppendRecordRequest | null>
+  ) {
+    for (let step = 0; step < 2; step++) {
+      const pending = await prepare()
+      if (!pending) return
+      try {
+        const appended = await Effect.runPromise(cloud.client.appendRecord(pending))
+        if (appended?.status === 'committed')
+          this.retainInlineHistory(workspaceId, appended.historyPage)
+      } catch (cause) {
+        this.pairingFailure = cause
+      }
+      await this.refresh(workspaceId, { keyMode: 'none' })
+    }
+  }
   private retainInlineHistory(workspaceId: string, page: E2eeWorkspaceHistoryPage | undefined) {
     if (page && page.workspaceId === workspaceId && page.recordsHex.length > 0)
       this.pendingInlineHistory.set(workspaceId, page)
@@ -719,7 +749,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     const scope = this.memberScope(workspaceId)
     return scope((owner) =>
       Effect.map(owner.bootstrap.pendingMemberJoin(workspaceId), (pending) =>
-        pending
+        pending && !pending.legacy
           ? {
               offer: pending.offer,
               requestId: pending.keyPackageHex
@@ -874,6 +904,13 @@ export class E2eeIpc extends ProductWindowIpcService {
     )
     if (material.workspaceId !== workspaceId || material.requestId !== requestId)
       throw new Error('e2ee_conflict')
+    await this.appendWriterPrefix(workspaceId, cloud, () =>
+      scope((owner) =>
+        owner.accountId === access.accountId && owner.readers.get(workspaceId)?.has(id)
+          ? owner.host.prepareWriterPrefix(workspaceId)
+          : Effect.fail(new Error('e2ee_account_mismatch'))
+      )
+    )
     const pending = await scope((owner) =>
       owner.accountId === access.accountId && owner.readers.get(workspaceId)?.has(id)
         ? owner.host.prepareMemberAdmission(workspaceId, material.keyPackageHex)
@@ -1499,6 +1536,19 @@ export class E2eeIpc extends ProductWindowIpcService {
         workspaceId,
         false
       )
+      await this.appendWriterPrefix(workspaceId, cloud, () =>
+        withDesktopE2eeAccount(
+          (owner) =>
+            owner.accountId === cloud.accountId &&
+            owner.readers.get(workspaceId)?.has(id) &&
+            this.personalApprovalLive(approval, owner)
+              ? owner.host.prepareWriterPrefix(workspaceId)
+              : Effect.fail(new Error('e2ee_account_mismatch')),
+          workspaceId,
+          false
+        )
+      )
+      this.assertPersonalApproval(approval)
       const pending = await withDesktopE2eeAccount(
         (owner) =>
           owner.accountId === cloud.accountId &&
@@ -1557,12 +1607,7 @@ export class E2eeIpc extends ProductWindowIpcService {
           Effect.sync(() => {
             if (!this.personalApprovalLive(approval, owner))
               throw new Error('e2ee_account_mismatch')
-            this.trackKeyDelivery(
-              cloud.accountId,
-              workspaceId,
-              pending.requestId,
-              preview.signingPublicKey
-            )
+            this.trackKeyDelivery(cloud.accountId, workspaceId, pending.requestId, preview.deviceId)
           }),
         workspaceId,
         false
@@ -1655,22 +1700,8 @@ export class E2eeIpc extends ProductWindowIpcService {
         error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined
       // Raw causes stay in main; the IPC decorator logs rejected Errors.
       if (code && E2EE_PAIRING_REFUSAL_CODES.has(code as never)) {
-        const attemptsLeft =
-          code === 'pairing-code-mismatch' &&
-          error &&
-          typeof error === 'object' &&
-          'attemptsLeft' in error &&
-          typeof error.attemptsLeft === 'number' &&
-          Number.isSafeInteger(error.attemptsLeft) &&
-          error.attemptsLeft >= 0
-            ? error.attemptsLeft
-            : undefined
         // eslint-disable-next-line preserve-caught-error
-        throw new Error(
-          code === 'pairing-code-mismatch'
-            ? encodeE2eeIpcError({ kind: 'pairing-code-mismatch', code, attemptsLeft })
-            : encodeE2eeIpcError({ kind: 'code', code })
-        )
+        throw new Error(encodeE2eeIpcError({ kind: 'code', code }))
       }
       // eslint-disable-next-line preserve-caught-error
       throw new Error('e2ee_host_operation_failed')
@@ -1911,7 +1942,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (cloud.accountId !== access.accountId) throw new Error('e2ee_account_mismatch')
     let after = access.status.position ?? undefined
     let cursor: string | undefined
-    let checkpoint: import('@lody/cloud-api').E2eeLedgerCheckpoint | undefined
+    let checkpoint: import('@lody/cloud-api').E2eeLedgerTip | undefined
     let useInline =
       retainedInline !== undefined &&
       retainedInline.workspaceId === workspaceId &&
@@ -2966,6 +2997,22 @@ export class E2eeIpc extends ProductWindowIpcService {
       target: signingPublicKey,
       confirmedRecoveryOnly: confirmation?.confirmedRecoveryOnly === true
     })
+  }
+  /** Revoke another device of this member and publish the next key in one signed
+   * record (tag 12); `signingPublicKey` names the device's transport key. */
+  @IpcMethod()
+  async revokeDeviceAndRotate(workspaceId: string, signingPublicKey: string) {
+    if (typeof signingPublicKey !== 'string' || !/^[0-9a-f]{64}$/.test(signingPublicKey))
+      throw new Error('e2ee_invalid-input')
+    await this.manage(workspaceId, { type: 'revokeAndRotate', target: signingPublicKey })
+  }
+  /** The workspace's durable `upgrade-required` halt position, or null. One local pin read
+   * for this window's open reader: no account turn, host queue, custody or state export. */
+  @IpcMethod()
+  async upgradeHalt(workspaceId: string): Promise<number | null> {
+    return peekDesktopE2eeReader(workspaceId, sender(), (owner) =>
+      owner.host.upgradeHalt(workspaceId)
+    )
   }
   @IpcMethod()
   async status(workspaceId: string) {

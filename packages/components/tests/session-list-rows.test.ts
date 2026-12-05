@@ -242,16 +242,73 @@ describe('getEffectiveSessionActivitySummary child-status aggregation', () => {
       lastFailedUserMsgId: 'tab-turn',
       lastHandledUserMsgId: 'tab-turn',
     });
+    const seenFailedParent = makeSession({
+      id: 'seen-failed-parent',
+      title: 'Seen Failed Parent',
+      lastFailedUserMsgId: 'turn-1',
+      lastHandledUserMsgId: 'turn-1',
+      lastSeenFailedUserMsgId: 'turn-1',
+    });
+    const closedFailedParent = makeSession({
+      id: 'closed-failed-parent',
+      title: 'Closed Failed Parent',
+      isTabClosed: true,
+      lastFailedUserMsgId: 'turn-1',
+      lastHandledUserMsgId: 'turn-1',
+    });
+    const healthyChild = makeSession({
+      id: 'healthy-child',
+      parentSessionId: closedFailedParent.id,
+      lastHandledUserMsgId: 'child-1',
+    });
+    const closedFailedTabParent = makeSession({
+      id: 'closed-failed-tab-parent',
+      title: 'Closed Failed Tab Parent',
+      lastHandledUserMsgId: 'turn-1',
+    });
+    const closedFailedTab = makeSession({
+      id: 'closed-failed-tab',
+      parentSessionId: closedFailedTabParent.id,
+      isTabClosed: true,
+      lastFailedUserMsgId: 'tab-turn',
+      lastHandledUserMsgId: 'tab-turn',
+    });
+    const refailed = makeSession({
+      id: 'refailed',
+      title: 'Refailed',
+      lastFailedUserMsgId: 'turn-4',
+      lastHandledUserMsgId: 'turn-4',
+      lastSeenFailedUserMsgId: 'turn-2',
+    });
 
     const rows = buildSessionListRows(
-      [failed, recovered, parent],
+      [failed, recovered, parent, seenFailedParent, closedFailedParent, closedFailedTabParent, refailed],
       { scope: 'my', currentUserId: 'user-1', defaultTitle: 'Untitled' },
-      [failed, recovered, parent, failedTab]
+      [
+        failed,
+        recovered,
+        parent,
+        failedTab,
+        seenFailedParent,
+        closedFailedParent,
+        healthyChild,
+        closedFailedTabParent,
+        closedFailedTab,
+        refailed,
+      ]
     );
 
     expect(
       Object.fromEntries(rows.map((row) => [row.sessionId, Boolean(row.hasFailedTurn)]))
-    ).toEqual({ failed: true, recovered: false, parent: true });
+    ).toEqual({
+      failed: true,
+      recovered: false,
+      parent: true,
+      'seen-failed-parent': false,
+      'closed-failed-parent': false,
+      'closed-failed-tab-parent': false,
+      refailed: true,
+    });
   });
 });
 
