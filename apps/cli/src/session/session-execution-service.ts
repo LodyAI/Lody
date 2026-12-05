@@ -8344,12 +8344,18 @@ export class SessionExecutionService {
               const hasPromptEvents =
                 (self.deps.hasPromptEventsForTurn?.(sessionId, runtime.turnId) ?? true) ||
                 runtime.submissionOutcome?.status === 'inserted';
+              const isAmbiguousTransport =
+                classifyTurnSubmissionFailure(error, runtime.submissionOutcome).outcome?.status ===
+                'transport_ambiguous';
               if (
                 self.deps.encryptedWorkspace ||
                 Boolean(self.deps.encryptedExecution) ||
                 dispatchOptions?.dispatchSource === 'inbox' ||
                 Boolean(dispatchOptions?.inboxBatch) ||
                 Boolean(ctx.runtime.inboxOwner?.batch) ||
+                committedHandoverRecord !== null ||
+                handoverPlan.kind !== 'none' ||
+                isAmbiguousTransport ||
                 runtime.turnId !== turnId ||
                 !shouldRecoverStaleACPConnectionPrompt({
                   error,
@@ -8387,13 +8393,9 @@ export class SessionExecutionService {
               yield* applyPromptConfig(restoredSession, 'stale_acp_recovery');
               yield* maybeRecordHistoryReplayNotice();
               yield* validatePromptCredentials(restoredSession, 'stale_acp_recovery');
-              yield* commitPendingSwitchIfNeeded(restoredSession);
 
               let retryPromptBlocks = promptBlocks;
-              if (
-                ((usedHistoryReplay && !hadHistoryReplay) || handoverPlan.kind !== 'none') &&
-                replayPromptResult?.promptText
-              ) {
+              if (usedHistoryReplay && !hadHistoryReplay && replayPromptResult?.promptText) {
                 retryPromptBlocks = yield* self.tryPromise(() =>
                   buildPromptBlocksForCurrentResumeState()
                 );
@@ -8447,24 +8449,31 @@ export class SessionExecutionService {
 
       yield* commitPendingSwitchIfNeeded(activeSession);
 
-      // The owner handoff permits one submission. A disconnect after that handoff
-      // cannot establish that the replacement did not consume the prompt.
+      // Owner handoff and cross-agent switch permit one submission without auto-retry.
+      const singleSubmissionOnly =
+        ownerChanged || committedHandoverRecord !== null || handoverPlan.kind !== 'none';
       yield* self.executeHandoverFencedPrompt({
         sessionId,
         handover: committedHandoverRecord,
         hasPromptStarted: () => runtime.promptStarted === true,
         getSubmissionOutcome: () => runtime.submissionOutcome,
         hasPriorPromptAttempt: () => staleAcpPromptRecoveryAttempted,
-        runPrompt: ownerChanged ? prompt(promptBlocks) : promptWithStaleACPRecovery(promptBlocks),
+        runPrompt: singleSubmissionOnly
+          ? prompt(promptBlocks)
+          : promptWithStaleACPRecovery(promptBlocks),
       });
 
       yield* completeTurnHandover({
+        sessionId,
         shouldClear:
           committedHandoverRecord !== null ||
           handoverPlan.kind === 'recover' ||
           (handoverPlan.kind === 'none' && handoverPlan.clearStaleHandoverMarker === true),
         clearPendingHandover: () =>
           self.upsertSessionMeta(sessionId, { pendingAgentSwitchHandover: undefined }),
+        logWarn: (msg) => {
+          self.deps.logger.warn(msg);
+        },
       });
 
       const completedTurnId = runtime.turnId;
@@ -9398,12 +9407,16 @@ export class SessionExecutionService {
           });
 
           yield* completeTurnHandover({
+            sessionId,
             shouldClear:
               committedStartHandoverRecord !== null ||
               handoverPlan.kind === 'recover' ||
               (handoverPlan.kind === 'none' && handoverPlan.clearStaleHandoverMarker === true),
             clearPendingHandover: () =>
               self.upsertSessionMeta(sessionId, { pendingAgentSwitchHandover: undefined }),
+            logWarn: (msg) => {
+              self.deps.logger.warn(msg);
+            },
           });
 
           const completedTurnId = runtime.turnId;

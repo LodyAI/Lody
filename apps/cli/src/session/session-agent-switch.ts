@@ -713,15 +713,40 @@ export const commitTurnHandover = (args: {
   });
 };
 
+/**
+ * Clear `pendingAgentSwitchHandover` once a turn finishes. Clearing failures and
+ * timeouts are logged and swallowed so an already-completed turn still settles
+ * normally while the surviving `prompt_submitted` fence prevents duplicate replay.
+ */
 export const completeTurnHandover = (args: {
-  shouldClear: boolean;
-  clearPendingHandover: () => Promise<void>;
-}): Effect.Effect<void, unknown> => {
+  readonly sessionId: SessionId;
+  readonly shouldClear: boolean;
+  readonly clearPendingHandover: () => Promise<void>;
+  readonly logWarn: (message: string) => void;
+}): Effect.Effect<void, never> => {
   if (!args.shouldClear) return Effect.void;
   return Effect.tryPromise({
     try: () => args.clearPendingHandover(),
     catch: (error) => error,
-  });
+  }).pipe(
+    Effect.timeoutOption(HANDOVER_NOTICE_ROLLBACK_TIMEOUT),
+    Effect.flatMap((result) =>
+      Option.isNone(result)
+        ? Effect.sync(() => {
+            args.logWarn(
+              `[${args.sessionId}] Timed out clearing pending agent switch handover after completed turn`
+            );
+          })
+        : Effect.void
+    ),
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        args.logWarn(
+          `[${args.sessionId}] Failed to clear pending agent switch handover after completed turn: ${formatErrorMessage(error)}`
+        );
+      })
+    )
+  );
 };
 
 /**

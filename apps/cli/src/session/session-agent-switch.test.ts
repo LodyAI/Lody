@@ -28,6 +28,7 @@ import {
   applySwitchLaunchOverlay,
   buildAgentSwitchedHistoryEntry,
   commitTurnHandover,
+  completeTurnHandover,
   prepareTurnHandover,
   shouldRetireMountedSessionForAgentIdentity,
   withPromptSubmittedHandoverFence,
@@ -1073,6 +1074,83 @@ describe('session-agent-switch', () => {
             clearStaleHandoverMarker: true,
           });
         }
+      })
+  );
+
+  it.effect(
+    'completeTurnHandover logs and swallows clear failures or timeouts so completed turns settle cleanly without replay',
+    () =>
+      Effect.gen(function* () {
+        const survivingHandover = {
+          triggerUserTurnId: 'u-2',
+          acpSessionId: 'acp-claude-1' as ACPSessionId,
+          expectedPriorHistory: true,
+          stage: 'prompt_submitted' as const,
+        };
+        const warnings: string[] = [];
+
+        const failureExit = yield* Effect.exit(
+          completeTurnHandover({
+            sessionId,
+            shouldClear: true,
+            clearPendingHandover: async () => {
+              throw new Error('transient meta clear error');
+            },
+            logWarn: (message) => {
+              warnings.push(message);
+            },
+          })
+        );
+        expect(Exit.isSuccess(failureExit)).toBe(true);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toContain('Failed to clear pending agent switch handover');
+
+        const recoveryWithSurvivingMarker = yield* prepareTurnHandover({
+          meta: {
+            ...baseMeta,
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+            acpSessionId: 'acp-claude-1' as ACPSessionId,
+            pendingAgentSwitchHandover: survivingHandover,
+          },
+          acpSessionConfig: {
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+          },
+          executionUserTurnId: 'u-3',
+          ports: makePreparePorts({
+            history: [
+              { id: 'u-1', role: 'user', status: 'handled', items: [] },
+              { id: 'agent-switched:u-2', role: 'system', items: [] },
+              { id: 'u-2', role: 'user', status: 'handled', items: [] },
+              { id: 'assistant:u-2', role: 'assistant', finished: true, items: [] },
+            ],
+            preBoundaryHistory: [{ id: 'u-1', role: 'user', items: [] }],
+          }),
+        });
+        expect(recoveryWithSurvivingMarker).toEqual({
+          kind: 'none',
+          clearStaleHandoverMarker: true,
+        });
+
+        const timeoutFiber = yield* Effect.forkChild(
+          completeTurnHandover({
+            sessionId,
+            shouldClear: true,
+            clearPendingHandover: () => new Promise<void>(() => {}),
+            logWarn: (message) => {
+              warnings.push(message);
+            },
+          })
+        );
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust('5 seconds');
+        const timeoutExit = yield* Fiber.await(timeoutFiber);
+        expect(Exit.isSuccess(timeoutExit)).toBe(true);
+        expect(warnings).toHaveLength(2);
+        expect(warnings[1]).toContain('Timed out clearing pending agent switch handover');
       })
   );
 });
