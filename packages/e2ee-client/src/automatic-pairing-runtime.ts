@@ -825,6 +825,36 @@ export function makeAutomaticPairingRuntime(options: {
         yield* Effect.result(
           promise(() => runtime.cancelAccountPairing!({ expectedLookupId: submitted.lookupId! }))
         );
+        if (!targetOnly) {
+          const probe = yield* Effect.result(
+            promise(() =>
+              runtime.requestAccountPairing!({
+                expiresAt: value.context.expiresAt,
+                preserveExisting: true,
+                workspaceId: hint.workspaceId,
+                workspace: {
+                  workspaceId: hint.workspaceId,
+                  name: hint.name,
+                  genesisHash: hint.genesisHash,
+                },
+              })
+            )
+          );
+          if (
+            Result.isSuccess(probe) &&
+            stateHaltedForWorkspace(probe.success, hint.workspaceId, hint.genesisHash)
+          ) {
+            settleRequesterTerminal(value, 'upgrade-required');
+            return snapshotRequester(value);
+          }
+          if (Result.isSuccess(probe) && probe.success.lookupId && runtime.cancelAccountPairing) {
+            yield* Effect.result(
+              promise(() =>
+                runtime.cancelAccountPairing!({ expectedLookupId: probe.success.lookupId! })
+              )
+            );
+          }
+        }
         return yield* Effect.fail(refuse('pairing-unavailable'));
       }
       if (value.state._tag === 'Preparing')
