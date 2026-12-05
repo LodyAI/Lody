@@ -86,8 +86,15 @@ interface CollectedPath {
   kind: PathKind;
 }
 
+/** Extra raw edge context preserved before regex/URL/PEM sanitization so tokens/blocks up to 16KB straddling a length cut stay redactable. */
+const RAW_SANITIZE_MARGIN = 20_000;
+
 /** Brand enforcing that all cross-provider text and path outputs pass redaction. */
 type SanitizedCrossProviderText = string & { readonly __sanitizedCrossProvider: unique symbol };
+
+type RawTextSlot =
+  | { readonly kind: 'full'; readonly text: string }
+  | { readonly kind: 'split'; readonly head: string; readonly tail: string };
 
 /**
  * Apply best-effort pattern redaction for common credential formats in free text.
@@ -111,20 +118,141 @@ export function redactSensitiveTokens(text: string): string {
     '[REDACTED PRIVATE KEY]'
   );
   output = output.replace(/\b([a-z][a-z0-9+.-]{0,23}:\/\/)[^/\s'"`<>]+@/gi, '$1***@');
+  output = output.replace(
+    /([?&](?:x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|sig|signature|token|access_token|id_token|refresh_token|api_key|apikey|key|auth|auth_key|secret|password|passwd|pwd|jwt|session|sas|ossaccesskeyid|q-signature)=)[^?&#\s'"`<>()[\]{}]+/gi,
+    '$1***'
+  );
 
   return output;
 }
 
+/**
+ * Strip query strings and fragments from scheme URLs on cross-provider boundaries
+ * so presigned URLs and ad-hoc query tokens cannot cross providers regardless of
+ * parameter naming.
+ */
+function stripUrlQueriesAndFragments(text: string): string {
+  return text.replace(/\b[a-z][a-z0-9+.-]{0,23}:\/\/[^\s'"`<>()[\]{}]+/gi, (url) => {
+    const queryIndex = url.indexOf('?');
+    const hashIndex = url.indexOf('#');
+    const cutIndex =
+      queryIndex < 0 ? hashIndex : hashIndex < 0 ? queryIndex : Math.min(queryIndex, hashIndex);
+    return cutIndex < 0 ? url : `${url.slice(0, cutIndex)}${url[cutIndex]}***`;
+  });
+}
+
+function isHorizontalWhitespaceCode(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0xa0 ||
+    code === 0x3000
+  );
+}
+
+/**
+ * Insert a word-joiner after a line-leading slash in a single linear pass without
+ * crossing line breaks, preventing multi-line whitespace backtracking.
+ */
 function escapeLeadingSlashCommands(text: string): string {
-  return text.replace(/^(\s*)\//gm, '$1/\u2060');
+  let chunks: string[] | null = null;
+  let copiedUpTo = 0;
+  let lineStart = 0;
+  const len = text.length;
+
+  while (lineStart <= len) {
+    const nl = text.indexOf('\n', lineStart);
+    const lineEnd = nl === -1 ? len : nl;
+    let cursor = lineStart;
+    while (cursor < lineEnd && isHorizontalWhitespaceCode(text.charCodeAt(cursor))) {
+      cursor += 1;
+    }
+    if (cursor < lineEnd && text.charCodeAt(cursor) === 0x2f) {
+      chunks ??= [];
+      chunks.push(text.slice(copiedUpTo, cursor + 1), '\u2060');
+      copiedUpTo = cursor + 1;
+    }
+    if (nl === -1) break;
+    lineStart = nl + 1;
+  }
+
+  if (!chunks) return text;
+  chunks.push(text.slice(copiedUpTo));
+  return chunks.join('');
 }
 
 function sanitizeCrossProviderBody(text: string): SanitizedCrossProviderText {
-  return escapeLeadingSlashCommands(redactSensitiveTokens(text)) as SanitizedCrossProviderText;
+  return escapeLeadingSlashCommands(
+    stripUrlQueriesAndFragments(redactSensitiveTokens(text))
+  ) as SanitizedCrossProviderText;
 }
 
 function sanitizeCrossProviderInline(text: string): SanitizedCrossProviderText {
-  return redactSensitiveTokens(text) as SanitizedCrossProviderText;
+  return stripUrlQueriesAndFragments(redactSensitiveTokens(text)) as SanitizedCrossProviderText;
+}
+
+function captureRawForCap(rawText: string, cap: number): RawTextSlot {
+  if (rawText.length <= cap + RAW_SANITIZE_MARGIN * 2) {
+    return { kind: 'full', text: rawText };
+  }
+  const headBudget = Math.max(1, Math.ceil(cap * 0.45)) + RAW_SANITIZE_MARGIN;
+  const tailBudget = Math.max(1, Math.floor(cap * 0.55)) + RAW_SANITIZE_MARGIN;
+  return {
+    kind: 'split',
+    head: rawText.slice(0, headBudget),
+    tail: rawText.slice(-tailBudget),
+  };
+}
+
+function sanitizeBoundedCrossProviderBody(
+  slot: RawTextSlot,
+  maxChars: number
+): { text: SanitizedCrossProviderText; wasMiddleTruncated: boolean } {
+  if (maxChars <= 0) {
+    return { text: '' as SanitizedCrossProviderText, wasMiddleTruncated: true };
+  }
+  if (slot.kind === 'full' && slot.text.length <= maxChars + RAW_SANITIZE_MARGIN * 2) {
+    const sanitized = sanitizeCrossProviderBody(slot.text);
+    const truncated = middleTruncate(sanitized, maxChars);
+    return {
+      text: truncated,
+      wasMiddleTruncated: truncated.length < sanitized.length,
+    };
+  }
+  const headBudget = Math.max(1, Math.ceil(maxChars * 0.45)) + RAW_SANITIZE_MARGIN;
+  const tailBudget = Math.max(1, Math.floor(maxChars * 0.55)) + RAW_SANITIZE_MARGIN;
+  const rawHead = slot.kind === 'split' ? slot.head : slot.text.slice(0, headBudget);
+  const rawTail = slot.kind === 'split' ? slot.tail : slot.text.slice(-tailBudget);
+
+  let sanitizedHead = redactSensitiveTokens(rawHead).replace(
+    /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*/,
+    '[REDACTED PRIVATE KEY]'
+  );
+  sanitizedHead = escapeLeadingSlashCommands(stripUrlQueriesAndFragments(sanitizedHead));
+
+  let sanitizedTail = redactSensitiveTokens(rawTail).replace(
+    /^[\s\S]*?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/,
+    '[REDACTED PRIVATE KEY]'
+  );
+  sanitizedTail = escapeLeadingSlashCommands(stripUrlQueriesAndFragments(sanitizedTail));
+
+  if (maxChars <= MIDDLE_OMITTED_MARKER.length + 16) {
+    return {
+      text: sanitizedHead.slice(0, maxChars) as SanitizedCrossProviderText,
+      wasMiddleTruncated: true,
+    };
+  }
+  const available = maxChars - MIDDLE_OMITTED_MARKER.length;
+  const headOutCap = Math.ceil(available / 2);
+  const tailOutCap = available - headOutCap;
+  const headPart = sanitizedHead.slice(0, headOutCap);
+  const tailPart = tailOutCap > 0 ? sanitizedTail.slice(-tailOutCap) : '';
+  return {
+    text: `${headPart}${MIDDLE_OMITTED_MARKER}${tailPart}` as SanitizedCrossProviderText,
+    wasMiddleTruncated: true,
+  };
 }
 
 function tail(text: string, maxChars: number): string {
@@ -364,6 +492,7 @@ function createAgentSwitchReplayBuilder(options: AgentSwitchReplayPromptBuilderO
     512,
     Math.min(DEFAULT_AGENT_SWITCH_PER_MESSAGE_MAX_CHARS, maxChars)
   );
+  const toolCaptureCap = Math.min(perMessageMaxChars, Math.max(toolEvidenceMaxChars, 1024));
   const prosePass: GenerationPass = {
     includeTerminal: false,
     includeThinking: false,
@@ -373,39 +502,16 @@ function createAgentSwitchReplayBuilder(options: AgentSwitchReplayPromptBuilderO
   type CapturedEntry = {
     seq: number;
     role: 'user' | 'assistant';
-    proseText: SanitizedCrossProviderText;
-    toolText: SanitizedCrossProviderText;
-    wasMiddleTruncated: boolean;
+    proseSlot: RawTextSlot | null;
+    toolSlot: RawTextSlot | null;
   };
 
-  const paths = new Map<SanitizedCrossProviderText, PathKind>();
+  const rawPaths = new Map<string, PathKind>();
   const recentBuffer: CapturedEntry[] = [];
   let anchoredFirstUser: CapturedEntry | null = null;
   let totalEligibleMessages = 0;
   let reachedExcludeBoundary = false;
   let rawToolContentOmitted = false;
-
-  const buildEmptyResult = (): ReplayPromptResult => {
-    const emptyTruncated = totalEligibleMessages > 0 || rawToolContentOmitted;
-    return {
-      promptText: '',
-      stats: {
-        usedChars: 0,
-        truncated: emptyTruncated,
-        terminalOmitted: rawToolContentOmitted,
-        terminalTailApplied: false,
-        thinkingOmitted: true,
-        pathsCount: paths.size,
-        messagesIncluded: 0,
-        messagesOmitted: totalEligibleMessages,
-      },
-      noticeMeta: {
-        ...(emptyTruncated ? { truncated: true } : {}),
-        ...(rawToolContentOmitted ? { terminalOmitted: true } : {}),
-        thinkingOmitted: true,
-      },
-    };
-  };
 
   return {
     add(entry: SessionHistoryInput): void {
@@ -418,13 +524,13 @@ function createAgentSwitchReplayBuilder(options: AgentSwitchReplayPromptBuilderO
         return;
       }
 
-      const proseParts: SanitizedCrossProviderText[] = [];
-      const toolParts: SanitizedCrossProviderText[] = [];
+      const proseParts: string[] = [];
+      const toolParts: string[] = [];
 
       for (const item of (entry.items ?? []) as MessageContent[]) {
         if (item.type === 'tool_call') {
           for (const collected of collectPathsFromToolCall(item)) {
-            recordCollectedPath(paths, sanitizeCrossProviderInline(collected.path), collected.kind);
+            recordCollectedPath(rawPaths, collected.path, collected.kind);
           }
           const structuredParts: string[] = [];
           const toolLabel = item.toolName || item.kind;
@@ -453,16 +559,14 @@ function createAgentSwitchReplayBuilder(options: AgentSwitchReplayPromptBuilderO
             }
           }
           if (structuredParts.length > 0) {
-            toolParts.push(sanitizeCrossProviderBody(structuredParts.join('\n')));
+            toolParts.push(structuredParts.join('\n'));
           }
           continue;
         }
 
         if (item.type === 'proposed_plan') {
           if (item.status !== 'cleared' && item.markdown?.trim()) {
-            proseParts.push(
-              sanitizeCrossProviderBody(`[Proposed Plan]\n${item.markdown.trim()}`)
-            );
+            proseParts.push(`[Proposed Plan]\n${item.markdown.trim()}`);
           }
           continue;
         }
@@ -473,27 +577,20 @@ function createAgentSwitchReplayBuilder(options: AgentSwitchReplayPromptBuilderO
 
         const text = extractTextFromItem(item, prosePass);
         if (text && text.trim().length > 0) {
-          proseParts.push(sanitizeCrossProviderBody(text));
+          proseParts.push(text);
         }
       }
 
-      const rawProse = proseParts.join('\n\n') as SanitizedCrossProviderText;
-      const rawTool = toolParts.join('\n\n') as SanitizedCrossProviderText;
+      const rawProse = proseParts.join('\n\n');
+      const rawTool = toolParts.join('\n\n');
       if (!rawProse && !rawTool) return;
-
-      const toolCaptureCap = Math.min(perMessageMaxChars, Math.max(toolEvidenceMaxChars, 1024));
-      const proseText = middleTruncate(rawProse, perMessageMaxChars);
-      const toolText = middleTruncate(rawTool, toolCaptureCap);
-      const wasMiddleTruncated =
-        proseText.length < rawProse.length || toolText.length < rawTool.length;
 
       totalEligibleMessages += 1;
       const captured: CapturedEntry = {
         seq: totalEligibleMessages,
         role: entry.role,
-        proseText,
-        toolText,
-        wasMiddleTruncated,
+        proseSlot: rawProse ? captureRawForCap(rawProse, perMessageMaxChars) : null,
+        toolSlot: rawTool ? captureRawForCap(rawTool, toolCaptureCap) : null,
       };
 
       if (!anchoredFirstUser && entry.role === 'user') {
@@ -507,11 +604,54 @@ function createAgentSwitchReplayBuilder(options: AgentSwitchReplayPromptBuilderO
     },
 
     finish(): ReplayPromptResult {
+      const paths = new Map<SanitizedCrossProviderText, PathKind>();
+      for (const [rawPath, kind] of rawPaths) {
+        recordCollectedPath(paths, sanitizeCrossProviderInline(rawPath), kind);
+      }
+
+      const buildEmptyResult = (): ReplayPromptResult => {
+        const emptyTruncated = totalEligibleMessages > 0 || rawToolContentOmitted;
+        return {
+          promptText: '',
+          stats: {
+            usedChars: 0,
+            truncated: emptyTruncated,
+            terminalOmitted: rawToolContentOmitted,
+            terminalTailApplied: false,
+            thinkingOmitted: true,
+            pathsCount: paths.size,
+            messagesIncluded: 0,
+            messagesOmitted: totalEligibleMessages,
+          },
+          noticeMeta: {
+            ...(emptyTruncated ? { truncated: true } : {}),
+            ...(rawToolContentOmitted ? { terminalOmitted: true } : {}),
+            thinkingOmitted: true,
+          },
+        };
+      };
+
       const firstInBuffer = recentBuffer[0];
-      const retained: CapturedEntry[] =
+      const rawRetained: CapturedEntry[] =
         anchoredFirstUser && (!firstInBuffer || anchoredFirstUser.seq < firstInBuffer.seq)
           ? [anchoredFirstUser, ...recentBuffer]
           : [...recentBuffer];
+
+      const retained = rawRetained.map((entry) => {
+        const prose = entry.proseSlot
+          ? sanitizeBoundedCrossProviderBody(entry.proseSlot, perMessageMaxChars)
+          : { text: '' as SanitizedCrossProviderText, wasMiddleTruncated: false };
+        const tool = entry.toolSlot
+          ? sanitizeBoundedCrossProviderBody(entry.toolSlot, toolCaptureCap)
+          : { text: '' as SanitizedCrossProviderText, wasMiddleTruncated: false };
+        return {
+          seq: entry.seq,
+          role: entry.role,
+          proseText: prose.text,
+          toolText: tool.text,
+          wasMiddleTruncated: prose.wasMiddleTruncated || tool.wasMiddleTruncated,
+        };
+      });
 
       let remainingToolBudget = toolEvidenceMaxChars;
       let toolBudgetClipped = false;

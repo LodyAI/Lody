@@ -2070,11 +2070,15 @@ export class MessageHandler {
    */
   private async withProviderSessionDefaults(
     config: AcpSessionRunConfig,
-    sessionDoc: SessionDocument
+    sessionDoc: SessionDocument,
+    agentConfigIdOverride?: AgentConfigId | null
   ): Promise<AcpSessionRunConfig> {
     if (config.agentType !== 'sorbet') return config;
     try {
-      const agentConfigId = (await sessionDoc.getMetaState())?.agentConfigId;
+      const agentConfigId =
+        agentConfigIdOverride !== undefined
+          ? (agentConfigIdOverride ?? undefined)
+          : (await sessionDoc.getMetaState())?.agentConfigId;
       if (!agentConfigId) return config;
       const provider = await this.workspaceDocument.getAgentConfigById(
         agentConfigId,
@@ -2093,16 +2097,23 @@ export class MessageHandler {
   private recordSessionObservedModelConfigOptions(
     sessionId: SessionId,
     configOptions: AcpConfigOptionSummary[] | undefined,
-    sessionDocHint?: SessionDocument
+    sessionDocHint?: SessionDocument,
+    agentConfigIdOverride?: AgentConfigId | null
   ): void {
     if (!configOptions || configOptions.length === 0) return;
     void (async () => {
       const sessionDoc =
         sessionDocHint ?? (await this.workspaceDocument.getOrCreateSessionDoc(sessionId));
-      const agentConfigId = (await sessionDoc.getMetaState())?.agentConfigId;
+      const liveSession = this.sessionManager.getSession(sessionId);
+      const agentConfigId =
+        agentConfigIdOverride !== undefined
+          ? (agentConfigIdOverride ?? undefined)
+          : typeof liveSession?.getAgentIdentity === 'function'
+            ? liveSession.getAgentIdentity().agentConfigId
+            : (await sessionDoc.getMetaState())?.agentConfigId;
       if (!agentConfigId) return;
       const sourceVersion =
-        this.sessionManager.getSession(sessionId)?.getAcpCapabilitySourceVersion?.() ??
+        liveSession?.getAcpCapabilitySourceVersion?.() ??
         (await this.workspaceDocument.getAcpCapabilities(this.machineId, agentConfigId))
           ?.sourceVersion;
       if (!sourceVersion) return;
@@ -2124,24 +2135,37 @@ export class MessageHandler {
       sessionId: SessionId;
       acpSessionId: ACPSessionId | null;
       agentClient: AgentClient | null;
+      getAgentIdentity?: () => { agentConfigId?: AgentConfigId };
     },
     config: AcpSessionRunConfig,
     context: {
       sessionDoc: SessionDocument;
       basedOnUserTurnId?: string;
+      agentConfigId?: AgentConfigId | null;
       signal?: AbortSignal;
     }
   ): Promise<void> {
+    const targetAgentConfigId =
+      context.agentConfigId !== undefined
+        ? context.agentConfigId
+        : typeof session.getAgentIdentity === 'function'
+          ? (session.getAgentIdentity().agentConfigId ?? null)
+          : undefined;
     const { runtimeConfigPatch, warningSelections } = await applyAcpSessionRunConfig({
       session,
-      config: await this.withProviderSessionDefaults(config, context.sessionDoc),
+      config: await this.withProviderSessionDefaults(
+        config,
+        context.sessionDoc,
+        targetAgentConfigId
+      ),
       logger: this.logger,
       signal: context.signal,
     });
     this.recordSessionObservedModelConfigOptions(
       session.sessionId,
       normalizeConfigOptions(session.agentClient?.getConfigOptions?.()),
-      context.sessionDoc
+      context.sessionDoc,
+      targetAgentConfigId
     );
 
     if (runtimeConfigPatch && context.basedOnUserTurnId) {
@@ -4031,6 +4055,7 @@ export class MessageHandler {
             sessionId: SessionId;
             acpSessionId: ACPSessionId | null;
             agentClient: AgentClient | null;
+            getAgentIdentity?: () => { agentConfigId?: AgentConfigId };
           },
           acpConfig,
           context

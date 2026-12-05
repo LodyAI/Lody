@@ -811,11 +811,13 @@ export type SessionExecutionServiceDeps = {
       sessionId: SessionId;
       acpSessionId: ACPSessionId | null;
       agentClient: unknown;
+      getAgentIdentity?: () => { agentConfigId?: AgentConfigId };
     },
     config: ApplyModeAndModelConfig,
     context: {
       sessionDoc: SessionDocument;
       basedOnUserTurnId?: string;
+      agentConfigId?: AgentConfigId | null;
       signal?: AbortSignal;
     }
   ) => Promise<void>;
@@ -8227,8 +8229,9 @@ export class SessionExecutionService {
       const applyPromptConfig = (
         targetSession: ISession,
         triggerReason: 'initial' | 'stale_acp_recovery' | 'owner_change'
-      ): Effect.Effect<void, unknown, never> =>
-        self.tryPromise((signal) =>
+      ): Effect.Effect<void, unknown, never> => {
+        const targetAgentConfigId = resolvePromptTargetAgentConfigId(targetSession, handoverPlan);
+        return self.tryPromise((signal) =>
           traceAsync(
             self.deps.logger,
             'execution.apply_acp_mode_model',
@@ -8243,11 +8246,15 @@ export class SessionExecutionService {
                 {
                   sessionDoc,
                   basedOnUserTurnId: executionUserTurnId,
+                  ...(targetAgentConfigId !== undefined
+                    ? { agentConfigId: targetAgentConfigId }
+                    : {}),
                   signal,
                 }
               )
           )
         );
+      };
 
       const validatePromptCredentials = (
         targetSession: ISession,
@@ -9263,8 +9270,9 @@ export class SessionExecutionService {
           self.deps.logger.debug(
             `[${sessionId}] session ready (workdir=${session.getWorkdir()} acpSessionId=${session.acpSessionId ?? 'null'})`
           );
-          const configurePrompt = (target: ISession) =>
-            self.tryPromise((signal) =>
+          const configurePrompt = (target: ISession) => {
+            const targetAgentConfigId = resolvePromptTargetAgentConfigId(target, handoverPlan);
+            return self.tryPromise((signal) =>
               traceAsync(
                 self.deps.logger,
                 'execution.apply_acp_mode_model',
@@ -9279,11 +9287,15 @@ export class SessionExecutionService {
                     {
                       sessionDoc,
                       basedOnUserTurnId: userTurnId,
+                      ...(targetAgentConfigId !== undefined
+                        ? { agentConfigId: targetAgentConfigId }
+                        : {}),
                       signal,
                     }
                   )
               )
             );
+          };
 
           yield* configurePrompt(session);
 
@@ -10947,6 +10959,17 @@ const buildAcpCapabilitiesRefreshResponseFromCache = (
   availableCommands: capability.availableCommands,
   ...(capability.authMethods ? { authMethods: capability.authMethods } : {}),
 });
+
+/** Resolve the live agent config id before switch commit mutates durable SessionMeta. */
+const resolvePromptTargetAgentConfigId = (
+  targetSession: { getAgentIdentity?: () => { agentConfigId?: AgentConfigId } },
+  plan: { readonly kind: string; readonly targetAgentConfigId?: AgentConfigId }
+): AgentConfigId | null | undefined =>
+  plan.kind === 'switch'
+    ? (plan.targetAgentConfigId ?? null)
+    : typeof targetSession.getAgentIdentity === 'function'
+      ? (targetSession.getAgentIdentity().agentConfigId ?? null)
+      : undefined;
 
 const findRegistryAcpAgent = (agentType: string): RegistryAcpAgent | undefined =>
   REGISTRY_ACP_AGENTS.find((agent) => agent.id === agentType);

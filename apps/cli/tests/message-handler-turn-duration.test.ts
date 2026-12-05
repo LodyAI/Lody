@@ -18,6 +18,7 @@ import {
   getSessionRoomId,
   type ACPSessionId,
   type AcpConfigOptionValue,
+  type AgentConfigId,
   type ModelInfo,
   type SessionHistoryInput,
   type SessionId,
@@ -666,6 +667,194 @@ describe('MessageHandler Claude Fable Fast mode compatibility', () => {
     });
 
     expect(setSessionConfigOption).toHaveBeenCalledWith('acp-session-1', 'fast', value);
+  });
+});
+
+describe('MessageHandler switch target agentConfigId defaults and observations', () => {
+  function createSwitchConfigHarness() {
+    const oldId = 'cfg-a' as AgentConfigId;
+    const newId = 'cfg-b' as AgentConfigId;
+    const defaultsById = new Map<
+      AgentConfigId,
+      { modelId: string; configOptionValues: Record<string, AcpConfigOptionValue> }
+    >([
+      [oldId, { modelId: 'default-a', configOptionValues: { mode: 'mode-a', permission_mode: 'ask' } }],
+      [
+        newId,
+        { modelId: 'default-b', configOptionValues: { mode: 'mode-b', permission_mode: 'auto' } },
+      ],
+    ]);
+    const recordObservedAcpModelConfigOptions = vi.fn(async () => {});
+    const workspaceDocument = {
+      repo: {
+        watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+        getDocMeta: vi.fn(async () => ({ meta: { needToArchiveSessions: {} } })),
+      },
+      getOrCreateSessionDoc: vi.fn(),
+      isTransportConnected: vi.fn(() => true),
+      getAgentConfigById: vi.fn(async (id: AgentConfigId) => {
+        const sessionDefaults = defaultsById.get(id);
+        return sessionDefaults ? { id, sessionDefaults } : undefined;
+      }),
+      getAcpCapabilities: vi.fn(async (_machineId: string, id: AgentConfigId) => ({
+        agentConfigId: id,
+        sourceVersion: 'v-shared',
+      })),
+      recordObservedAcpModelConfigOptions,
+    };
+    const sessionManager = {
+      on: vi.fn(),
+      setRequestPermissionHandler: vi.fn(),
+      getSession: vi.fn(),
+    };
+    const handler = new MessageHandler(
+      sessionManager as unknown as SessionManager,
+      workspaceDocument as unknown as LoroDocumentManager,
+      createSilentLogger(),
+      {
+        token: 'token',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        userId: 'user-1',
+        machineId: 'machine-1',
+        machineName: 'machine',
+        cliVersion: '0.0.0',
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const setSessionMode = vi.fn(async () => {});
+    const unstableSetSessionModel = vi.fn(async () => {});
+    const setSessionConfigOption = vi.fn(async () => {});
+    const applyAcpModeAndModel = (
+      handler as unknown as {
+        applyAcpModeAndModel: (
+          session: {
+            sessionId: SessionId;
+            acpSessionId: ACPSessionId | null;
+            agentClient: unknown;
+            getAgentIdentity?: () => { agentConfigId?: AgentConfigId };
+          },
+          config: { agentType?: string; modelId?: string; modeId?: string },
+          context: {
+            sessionDoc: { sessionId: SessionId; getMetaState: () => Promise<{ agentConfigId?: AgentConfigId }> };
+            agentConfigId?: AgentConfigId | null;
+          }
+        ) => Promise<void>;
+      }
+    ).applyAcpModeAndModel.bind(handler);
+
+    const makeSession = (agentConfigId?: AgentConfigId) => ({
+      sessionId: 'session-1' as SessionId,
+      acpSessionId: 'acp-session-1' as ACPSessionId,
+      ...(agentConfigId !== undefined
+        ? { getAgentIdentity: () => ({ agentConfigId }) }
+        : {}),
+      agentClient: {
+        isCreated: () => true,
+        getAvailableCommands: () => [],
+        getAvailableCommandsForSession: () => [],
+        getConfigOptions: () => [{ id: 'fast', name: 'Fast', type: 'boolean', category: 'model_config' }],
+        setSessionMode,
+        unstable_setSessionModel: unstableSetSessionModel,
+        setSessionConfigOption,
+      },
+    });
+    const staleSessionDoc = {
+      sessionId: 'session-1' as SessionId,
+      getMetaState: async () => ({ agentConfigId: oldId }),
+    };
+
+    return {
+      oldId,
+      newId,
+      applyAcpModeAndModel,
+      makeSession,
+      staleSessionDoc,
+      setSessionMode,
+      unstableSetSessionModel,
+      setSessionConfigOption,
+      recordObservedAcpModelConfigOptions,
+      workspaceDocument,
+    };
+  }
+
+  it('uses context.agentConfigId before SessionMeta is committed for defaults and observations', async () => {
+    const {
+      oldId,
+      newId,
+      applyAcpModeAndModel,
+      makeSession,
+      staleSessionDoc,
+      setSessionMode,
+      unstableSetSessionModel,
+      setSessionConfigOption,
+      recordObservedAcpModelConfigOptions,
+    } = createSwitchConfigHarness();
+
+    await applyAcpModeAndModel(
+      makeSession(newId),
+      { agentType: 'sorbet' },
+      { sessionDoc: staleSessionDoc, agentConfigId: newId }
+    );
+    await vi.waitFor(() => expect(recordObservedAcpModelConfigOptions).toHaveBeenCalledTimes(1));
+
+    expect(setSessionMode).toHaveBeenCalledWith('acp-session-1', 'mode-b');
+    expect(unstableSetSessionModel).toHaveBeenCalledWith('acp-session-1', 'default-b');
+    expect(setSessionConfigOption).toHaveBeenCalledWith(
+      'acp-session-1',
+      'permission_mode',
+      'auto'
+    );
+    expect(recordObservedAcpModelConfigOptions).toHaveBeenCalledWith(
+      'machine-1',
+      newId,
+      'v-shared',
+      expect.any(Array)
+    );
+    expect(recordObservedAcpModelConfigOptions).not.toHaveBeenCalledWith(
+      'machine-1',
+      oldId,
+      expect.anything(),
+      expect.anything()
+    );
+  });
+
+  it('falls back to live session.getAgentIdentity and respects explicit null for config-less switches', async () => {
+    const {
+      newId,
+      applyAcpModeAndModel,
+      makeSession,
+      staleSessionDoc,
+      setSessionMode,
+      unstableSetSessionModel,
+      recordObservedAcpModelConfigOptions,
+      workspaceDocument,
+    } = createSwitchConfigHarness();
+
+    await applyAcpModeAndModel(
+      makeSession(newId),
+      { agentType: 'sorbet' },
+      { sessionDoc: staleSessionDoc }
+    );
+    await vi.waitFor(() => expect(recordObservedAcpModelConfigOptions).toHaveBeenCalledTimes(1));
+    expect(unstableSetSessionModel).toHaveBeenCalledWith('acp-session-1', 'default-b');
+
+    setSessionMode.mockClear();
+    unstableSetSessionModel.mockClear();
+    workspaceDocument.getAgentConfigById.mockClear();
+    recordObservedAcpModelConfigOptions.mockClear();
+
+    await applyAcpModeAndModel(
+      makeSession(),
+      { agentType: 'sorbet' },
+      { sessionDoc: staleSessionDoc, agentConfigId: null }
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(workspaceDocument.getAgentConfigById).not.toHaveBeenCalled();
+    expect(setSessionMode).not.toHaveBeenCalled();
+    expect(unstableSetSessionModel).not.toHaveBeenCalled();
+    expect(recordObservedAcpModelConfigOptions).not.toHaveBeenCalled();
   });
 });
 

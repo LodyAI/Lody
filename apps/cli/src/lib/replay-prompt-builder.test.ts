@@ -849,5 +849,117 @@ describe('buildReplayPromptFromHistory', () => {
       expect(result.stats.terminalOmitted).toBe(true);
       expect('messagesOmitted' in result.stats).toBe(false);
     });
+
+    it('strips URL query parameters and fragments across cross-provider modes while preserving paths and non-query URLs', () => {
+      const history: SessionHistoryInput[] = [
+        {
+          id: 'u-1',
+          role: 'user',
+          timestamp: '2026-10-01T00:00:00Z',
+          fileDiff: [],
+          items: [
+            {
+              type: 'text',
+              text: [
+                'Artifact: [download](https://example.invalid/bucket/obj.zip?X-Amz-Algorithm=AWS4&X-Amz-Signature=TOPSECRET_AMZ_SIG)',
+                'Custom sig: https://example.invalid/signed?custom_sig=TOPSECRET_CUSTOM_SIG#access_token=TOPSECRET_FRAG',
+                'Package: https://registry.npmjs.org/@scope/pkg-name',
+              ].join('\n'),
+            },
+          ],
+        },
+        {
+          id: 'agent-switched:u-2',
+          role: 'system',
+          timestamp: '2026-10-01T00:01:00Z',
+          fileDiff: [],
+          items: [{ type: 'system_notice', name: 'agent_switched' }],
+        },
+        {
+          id: 'u-2',
+          role: 'user',
+          timestamp: '2026-10-01T00:01:01Z',
+          fileDiff: [],
+          items: [{ type: 'text', text: 'Next provider turn' }],
+        },
+      ];
+
+      for (const result of [
+        buildReplayPromptFromHistory({ mode: 'agent_switch', excludeTurnId: 'u-2', history }),
+        buildReplayPromptFromHistory({ excludeTurnId: 'u-2', history }),
+      ]) {
+        expect(result.promptText).not.toContain('TOPSECRET_AMZ_SIG');
+        expect(result.promptText).not.toContain('TOPSECRET_CUSTOM_SIG');
+        expect(result.promptText).not.toContain('TOPSECRET_FRAG');
+        expect(result.promptText).toContain(
+          '[download](https://example.invalid/bucket/obj.zip?***)'
+        );
+        expect(result.promptText).toContain('https://example.invalid/signed?***');
+        expect(result.promptText).toContain('https://registry.npmjs.org/@scope/pkg-name');
+      }
+    });
+
+    it('handles multi-line blank inputs, adversarial scheme repetitions, and >100KB straddling PEM blocks cleanly', () => {
+      const blankResult = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        history: [
+          {
+            id: 'u-blanks',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: `${' \n'.repeat(32_000)}/plan` }],
+          },
+        ],
+      });
+      expect(blankResult.promptText).toContain('/\u2060plan');
+
+      const schemeResult = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        history: [
+          {
+            id: 'u-schemes',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'text',
+                text: `${'http://.'.repeat(20_000)} https://example.invalid/?sig=HIDE`,
+              },
+            ],
+          },
+        ],
+      });
+      expect(schemeResult.promptText).not.toContain('HIDE');
+      expect(schemeResult.stats.truncated).toBe(true);
+
+      const pemStraddling = [
+        `HEAD_MARKER ${'x'.repeat(3_000)}-----BEGIN OPENSSH PRIVATE KEY-----`,
+        'SECRET_PEM_BODY_'.repeat(4_500),
+        `-----END OPENSSH PRIVATE KEY-----${'y'.repeat(25_000)} TAIL_MARKER`,
+      ].join('\n');
+      expect(pemStraddling.length).toBeGreaterThan(100_000);
+
+      const pemResult = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        history: [
+          {
+            id: 'u-pem',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: pemStraddling }],
+          },
+        ],
+      });
+      expect(pemResult.promptText).not.toContain('SECRET_PEM_BODY_');
+      expect(pemResult.promptText).not.toContain('BEGIN OPENSSH PRIVATE KEY');
+      expect(pemResult.promptText).not.toContain('END OPENSSH PRIVATE KEY');
+      expect(pemResult.promptText).toContain('[REDACTED PRIVATE KEY]');
+      expect(pemResult.promptText).toContain('HEAD_MARKER');
+      expect(pemResult.promptText).toContain('TAIL_MARKER');
+      expect(pemResult.stats.truncated).toBe(true);
+    });
   });
 });

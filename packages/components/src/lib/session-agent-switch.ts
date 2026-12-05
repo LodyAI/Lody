@@ -1,13 +1,19 @@
 import {
   isAgentIdentityDifferent,
+  isAgentSwitchedEntry,
   machineSupportsSessionAgentSwitch,
+  normalizeSessionTurnInputConfig,
+  resolveSessionConversationConfig,
   type ACPSessionId,
+  type AcpConfigOptionValue,
   type AgentConfigCliType,
   type AgentConfigId,
   type MachineViewMeta,
+  type McpServerId,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
+import type { SessionTurnAgentRoleSelection } from './composer-agent-roles';
 
 export type AgentLockMode = 'unlocked' | 'switch-only' | 'locked';
 
@@ -141,4 +147,92 @@ export function reconcilePendingAgentSwitchOnSendSettled(
 ): PendingAgentSwitchState | null {
   if (stagedRevision === null) return current;
   return current?.sessionId === sessionId && current.revision === stagedRevision ? null : current;
+}
+
+type CapacityRetrySourceEntry = {
+  id: string;
+  role: string;
+  inputConfig?: unknown;
+  items?: readonly ({ type: string; name?: unknown; meta?: unknown } | null | undefined)[];
+};
+
+function findLatestCapacityFailureIndex(
+  history: readonly (CapacityRetrySourceEntry | null | undefined)[] | null | undefined
+): number {
+  if (!history) return -1;
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const entry = history[index];
+    if (!entry) continue;
+    if (entry.role === 'user') return -1;
+    for (const item of entry.items ?? []) {
+      if (item?.type !== 'system_notice' || item.name !== 'chat_failed') continue;
+      const reason = (item.meta as { reason?: unknown } | undefined)?.reason;
+      return reason === 'acp_provider_overloaded' ? index : -1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Freeze committed-agent execution and run config for capacity auto-retry directly from
+ * the triggering failed turn lineage before `agent_switched`, ignoring paused queue rows
+ * and staged composer switches.
+ */
+export function resolveCapacityRetryRunConfig(args: {
+  session: Pick<SessionMeta, 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>;
+  history: readonly (CapacityRetrySourceEntry | null | undefined)[] | null | undefined;
+}): {
+  agentConfigOverride: {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: string;
+    resume?: ACPSessionId;
+  };
+  modeIdOverride: string | null;
+  modelIdOverride: string | null;
+  configOptionValuesOverride: Record<string, AcpConfigOptionValue>;
+  agentRole: SessionTurnAgentRoleSelection;
+  mcpServerIds?: readonly McpServerId[];
+} {
+  const { session, history } = args;
+  const noticeIndex = findLatestCapacityFailureIndex(history);
+  const matchingReversed: { id: string; role: string; inputConfig?: unknown }[] = [];
+  if (noticeIndex > 0 && history) {
+    for (let index = noticeIndex - 1; index >= 0; index -= 1) {
+      const entry = history[index];
+      if (!entry) continue;
+      if (isAgentSwitchedEntry(entry)) break;
+      if (entry.role !== 'user') continue;
+      const candidate = normalizeSessionTurnInputConfig(entry.inputConfig);
+      if (isAgentIdentityDifferent(session, candidate ?? {})) continue;
+      matchingReversed.push(entry);
+    }
+  }
+  const matchingTurns = matchingReversed.reverse();
+  const frozen = matchingTurns.length > 0 ? resolveSessionConversationConfig(matchingTurns, []) : {};
+  const agentRole: SessionTurnAgentRoleSelection =
+    frozen.agentRoleId && typeof frozen.agentRoleRevision === 'number'
+      ? {
+          agentRoleId: frozen.agentRoleId,
+          agentRoleRevision: frozen.agentRoleRevision,
+          ...(frozen.memory !== undefined ? { memory: frozen.memory } : {}),
+          ...(frozen.agentRoleSnapshot !== undefined
+            ? { agentRoleSnapshot: frozen.agentRoleSnapshot }
+            : {}),
+        }
+      : null;
+
+  return {
+    agentConfigOverride: {
+      agentConfigId: session.agentConfigId,
+      cliType: session.cliType,
+      agentType: session.agentType,
+      resume: session.acpSessionId ?? undefined,
+    },
+    modeIdOverride: frozen.modeId ?? null,
+    modelIdOverride: frozen.modelId ?? null,
+    configOptionValuesOverride: frozen.configOptionValues ? { ...frozen.configOptionValues } : {},
+    agentRole,
+    ...(frozen.mcpServerIds !== undefined ? { mcpServerIds: [...frozen.mcpServerIds] } : {}),
+  };
 }

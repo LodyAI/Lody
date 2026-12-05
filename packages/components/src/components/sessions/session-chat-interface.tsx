@@ -220,6 +220,7 @@ import {
 import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
 import {
   doConversationPreferencesMatchAgent,
+  resolveCapacityRetryRunConfig,
   resolveTurnInputAgentSwitchFields,
 } from '../../lib/session-agent-switch';
 import { useSessionAgentSwitch } from '@/hooks/use-session-agent-switch';
@@ -6144,21 +6145,10 @@ export const SessionChatInterface = memo(
       onRetry: async () =>
         await dispatchPrompt(
           t('sessions.capacityRetry.continuationPrompt', CAPACITY_RETRY_CONTINUATION_PROMPT),
-          {
-            agentConfigOverride: {
-              agentConfigId: session.agentConfigId,
-              cliType: session.cliType,
-              agentType: session.agentType,
-              resume: session.acpSessionId ?? undefined,
-            },
-            ...(isSwitchingAgent
-              ? {
-                  modeIdOverride: durableConversationConfig.modeId ?? null,
-                  modelIdOverride: durableConversationConfig.modelId ?? null,
-                  configOptionValuesOverride: durableConversationConfig.configOptionValues ?? {},
-                }
-              : {}),
-          }
+          resolveCapacityRetryRunConfig({
+            session,
+            history: sessionHistory,
+          })
         ),
       onRetryAttempt: ({ trigger, attempt }) =>
         captureSessionEvent('session/agent_busy_retry', { trigger, attempt }),
