@@ -1019,8 +1019,33 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       : () => {};
     // Main recorded a credential-confirmed loss for this workspace. Revocation keeps
     // membership visible, so only this native refresh can surface the exact reason.
-    const unsubscribeAccessLost = onIpcEvent('e2ee.accessLost', ({ workspaceId }) => {
+    let nativeReopen: Promise<void> | null = null;
+    const reopenNative = () => {
+      const native = encryptedRuntime;
+      if (disposed || retired || firstKeySessionEnded || nativeReopen) return;
+      if (!native || !nativeLease || nativeLeasePreallocated) return;
+      const leased = nativeLease;
+      nativeReopen = native
+        .open(leased, undefined, accountId!)
+        .then(async (status) => {
+          nativeReaderOwner = status.readerOwner;
+          if (!disposed && !retired) await acceptStatus(status);
+        })
+        .catch((error: unknown) => {
+          const lost = e2eeAccessLoss(error);
+          if (lost && !disposed && !retired) handleMemberRemoval(lost);
+          else logRuntimeOperationError('encrypted reader reopen', error);
+        })
+        .finally(() => {
+          nativeReopen = null;
+        });
+    };
+    const unsubscribeAccessLost = onIpcEvent('e2ee.accessLost', ({ workspaceId, reason }) => {
       if (workspaceId !== effectiveWorkspaceId) return;
+      if (reason === 'reader-dropped') {
+        reopenNative();
+        return;
+      }
       nativeAccessLossReported = true;
       clearFirstKeyPoll();
       refreshNative();
@@ -1068,6 +1093,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           });
         }
         const contentAttempt = contentDisposal;
+        await nativeReopen;
         if (nativeLease) {
           await encryptedRuntime!.close(nativeLease, accountId!, nativeReaderOwner);
           // A legacy host counts every settled open once per window; closing it

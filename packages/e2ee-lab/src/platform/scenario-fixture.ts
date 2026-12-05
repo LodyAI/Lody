@@ -12,7 +12,12 @@ import {
   prepareLedgerCommand,
 } from '@lody/e2ee-core/protocol';
 import { signLedgerRecord } from '@lody/e2ee-core/protocol';
-import { decodeRecord, hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
+import {
+  decodeRecord,
+  hashRecordBytes,
+  isEpochPublication,
+  verifyLedger,
+} from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { makeSqliteKeyMailbox } from '@lody/e2ee-core/adapters/node-sqlite';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
@@ -407,9 +412,7 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
               if (
                 (epoch === 0 && decoded.body.type === 'genesis') ||
                 (decoded.body.type === 'ordinary' &&
-                  (decoded.body.operation.type === 'abandonEpoch' ||
-                    decoded.body.operation.type === 'publishEpoch' ||
-                    decoded.body.operation.type === 'removeMemberAndPublishEpoch') &&
+                  isEpochPublication(decoded.body.operation) &&
                   decoded.body.operation.epoch === epoch)
               )
                 return new Uint8Array(record);

@@ -103,6 +103,20 @@ function captureCommand(command: LedgerCommand) {
         });
       case 'Checkpoint':
         return Object.freeze({ _tag: command._tag });
+      case 'AdmitCloudMachine':
+        return Object.freeze({
+          _tag: command._tag,
+          keyBundle: yield* deviceKeyBundle(command.keyBundle),
+          possessionDigest: yield* Bytes.possessionDigest(command.possessionDigest.toBytes()),
+          machineId: command.machineId,
+          replaces:
+            command.replaces === null ? null : yield* Bytes.deviceId(command.replaces.toBytes()),
+        });
+      case 'RevokeCloudMachine':
+        return Object.freeze({
+          _tag: command._tag,
+          target: yield* Bytes.deviceId(command.target.toBytes()),
+        });
     }
     return yield* Result.fail(fail('invalid-command'));
   });
@@ -286,7 +300,15 @@ export class WorkspaceControl extends Context.Service<
                           possessionDigest: owned.possessionDigest,
                           ...('machineId' in owned ? { machineId: owned.machineId } : {}),
                         }
-                      : { type: 'declareCapabilities', capabilities: [] },
+                      : owned._tag === 'AdmitCloudMachine'
+                        ? {
+                            type: 'admitCloudMachine',
+                            keyBundle: owned.keyBundle,
+                            possessionDigest: owned.possessionDigest,
+                            machineId: owned.machineId,
+                            replaces: owned.replaces,
+                          }
+                        : { type: 'declareCapabilities', capabilities: [] },
                   evidence
                 )
               );

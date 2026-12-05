@@ -82,6 +82,27 @@ export type Operation =
       readonly type: 'checkpoint';
       readonly parentPosition: number;
       readonly stateDigest: Bytes.StateDigest;
+    }
+  | {
+      /** Tag 14: admits a cloud machine, or atomically rekeys the active one it `replaces`. */
+      readonly type: 'admitCloudMachine';
+      readonly keyBundle: DeviceKeyBundle;
+      readonly possessionDigest: Bytes.PossessionDigest;
+      readonly machineId: string;
+      readonly replaces: Bytes.DeviceId | null;
+    }
+  | {
+      /** Tag 15: retires an active cloud machine and advises rotation. */
+      readonly type: 'revokeCloudMachine';
+      readonly target: Bytes.DeviceId;
+    }
+  | {
+      /** Tag 16: exactly tag 15 then tag 7 at the same position. */
+      readonly type: 'revokeCloudMachineAndPublishEpoch';
+      readonly target: Bytes.DeviceId;
+      readonly epoch: Bytes.EpochNumber;
+      readonly commitment: Bytes.EpochCommitment;
+      readonly previousEpochKey: Uint8Array;
     };
 /** Most capability codes one declaration may carry. */
 export const MAX_DECLARED_CAPABILITIES = 16;
@@ -310,6 +331,30 @@ function parseOperation(value: CborValue): Result.Result<Operation, LedgerError>
           parentPosition: yield* uint(p[1]!),
           stateDigest: yield* lift(Bytes.stateDigest(p[2])),
         });
+      case 14:
+        yield* array(p, 5);
+        return Object.freeze({
+          type: 'admitCloudMachine',
+          keyBundle: yield* parseKeyBundle(p[1]!),
+          possessionDigest: yield* lift(Bytes.possessionDigest(p[2])),
+          machineId: yield* decodeMachineId(p[3]),
+          replaces: p[4] === null ? null : yield* lift(Bytes.deviceId(p[4])),
+        });
+      case 15:
+        yield* array(p, 2);
+        return Object.freeze({
+          type: 'revokeCloudMachine',
+          target: yield* lift(Bytes.deviceId(p[1])),
+        });
+      case 16:
+        yield* array(p, 5);
+        return Object.freeze({
+          type: 'revokeCloudMachineAndPublishEpoch',
+          target: yield* lift(Bytes.deviceId(p[1])),
+          epoch: yield* positiveEpoch(p[2]),
+          commitment: yield* lift(Bytes.epochCommitment(p[3])),
+          previousEpochKey: yield* packet(p[4]),
+        });
       default:
         return yield* fail('unknown-operation');
     }
@@ -388,7 +433,7 @@ export function decodeRecordBody(record: Uint8Array): Uint8Array | undefined {
   const body = encodeCbor(root.success[0]!);
   return Result.isSuccess(body) ? body.success : undefined;
 }
-/** Operations that publish the next epoch: tags 7, 8, 11 and 12. */
+/** Operations that publish the next epoch: tags 7, 8, 11, 12 and 16. */
 export type EpochPublication = Extract<
   Operation,
   {
@@ -396,12 +441,14 @@ export type EpochPublication = Extract<
       | 'publishEpoch'
       | 'removeMemberAndPublishEpoch'
       | 'abandonEpoch'
-      | 'revokeDeviceAndPublishEpoch';
+      | 'revokeDeviceAndPublishEpoch'
+      | 'revokeCloudMachineAndPublishEpoch';
   }
 >;
-/** Whether an operation publishes the next epoch (tags 7, 8, 11 and 12). */
+/** Whether an operation publishes the next epoch (tags 7, 8, 11, 12 and 16). */
 export const isEpochPublication = (operation: Operation): operation is EpochPublication =>
   operation.type === 'publishEpoch' ||
   operation.type === 'removeMemberAndPublishEpoch' ||
   operation.type === 'abandonEpoch' ||
-  operation.type === 'revokeDeviceAndPublishEpoch';
+  operation.type === 'revokeDeviceAndPublishEpoch' ||
+  operation.type === 'revokeCloudMachineAndPublishEpoch';

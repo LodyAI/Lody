@@ -297,6 +297,7 @@ jobs:
     name: Mobile Android Emulator startup smoke
     needs:
       - mobile-smoke-web
+    if: inputs.target-environment != 'cloud-nightly'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -418,7 +419,7 @@ jobs:
           TONBO_EXEC_TIMEOUT_SECONDS: '3600'
           CANDIDATE_SHA: ${{ inputs.source-sha }}
           HARNESS_SHA: ${{ needs.harness.outputs.sha }}
-          SELFHOST_MODE: all
+          SELFHOST_MODE: ${{ inputs.target-environment == 'cloud-nightly' && 'cloud' || 'all' }}
           LODY_E2E_RETRY: '1'
           FEISHU_ALERT_WEBHOOK_URL: ${{ secrets.FEISHU_ALERT_WEBHOOK_URL }}
           FEISHU_ALERT_WEBHOOK_SECRET: ${{ secrets.FEISHU_ALERT_WEBHOOK_SECRET }}
@@ -527,7 +528,7 @@ jobs:
   selfhost-e2e:
     name: Self-host E2EE & sync E2E (shard ${{ matrix.shard }}/3)
     needs: harness
-    if: vars.TONBO_SELFHOST_E2E_ENABLED != 'true'
+    if: vars.TONBO_SELFHOST_E2E_ENABLED != 'true' && inputs.target-environment != 'cloud-nightly'
     runs-on: ubuntu-24.04
     environment: ${{ inputs.target-environment }}
     timeout-minutes: 30
