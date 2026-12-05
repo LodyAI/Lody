@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, unlink } from 'node:fs/promises';
@@ -20,7 +21,7 @@ import {
   LedgerError,
   hashRecordBytes,
   getCommittedEpochStagingKey,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   restoreVerifiedState,
   verifyLedgerEffect,
   signExecutionIntent,
@@ -371,7 +372,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           : error
       )
     );
-    if (pin && !Result.getOrThrow(hasVerifiedCheckpoint(view, pin)))
+    if (pin && !Result.getOrThrow(hasVerifiedTip(view, pin)))
       return yield* failure('local-evidence-conflict');
     const name = `ledger-feed-${randomUUID()}.sqlite`;
     feed = yield* openFeed(
@@ -509,7 +510,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         devicePublicKey: hex(options.device.publicKey.toBytes()),
         deviceId: hex(options.device.deviceId),
         membershipId: (() => {
-          const device = stopped.devices.get(hex(options.device.publicKey.toBytes()));
+          const device = deviceByTransportKey(stopped, options.device.publicKey);
           return device ? hex(device.membershipId.toBytes()) : null;
         })(),
         protection: options.custody.protection,
@@ -547,7 +548,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       devicePublicKey: hex(options.device.publicKey.toBytes()),
       deviceId: hex(options.device.deviceId),
       membershipId: (() => {
-        const device = view.inspectState().devices.get(hex(options.device.publicKey.toBytes()));
+        const device = deviceByTransportKey(view.inspectState(), options.device.publicKey);
         return device ? hex(device.membershipId.toBytes()) : null;
       })(),
       protection: options.custody.protection,
@@ -752,7 +753,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         Effect.gen(function* () {
           yield* guard();
           const state = (yield* verified.current()).inspectState();
-          const own = state.devices.get(hex(options.device.publicKey.toBytes()));
+          const own = deviceByTransportKey(state, options.device.publicKey);
           if (
             !Number.isSafeInteger(epoch) ||
             epoch < 0 ||

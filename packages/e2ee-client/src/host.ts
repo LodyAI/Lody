@@ -27,7 +27,12 @@ import {
   scopedRecoveryVault,
   type PersonalHostRecoveryInput,
 } from './recovery-restore';
-import { Bytes, requireLedgerContinuation, type LedgerView } from '@lody/e2ee-core/protocol';
+import {
+  Bytes,
+  deviceIdHex,
+  requireLedgerContinuation,
+  type LedgerView,
+} from '@lody/e2ee-core/protocol';
 import {
   ClientApprovalEvidenceStore,
   ClientCustodyWriter,
@@ -612,7 +617,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       if (candidate) return yield* prepare(candidate, true, true);
       if (history !== undefined) {
         const view = yield* verifyPersonalHistory(base, history);
-        if (verifiedAccessLoss(view, self))
+        if (verifiedAccessLoss(view, deviceIdHex(current.binding.deviceId)))
           return yield* prepare(accountPairingOffer(platform.scope, pin, self), true, false, true);
       }
       if (current.phase !== 'ready') return yield* prepare(base);
@@ -779,9 +784,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         if (!member || !member.userId.equals(user)) return yield* fail('scope-mismatch');
         const account = offer.endorser === ACCOUNT_PAIRING_ENDORSER;
         const p = account ? yield* accountIdentity(pin, history) : yield* prepare(offer);
-        const lost = account
-          ? null
-          : verifiedAccessLoss(initial, toHex(p.binding.device.toBytes()));
+        const lost = account ? null : verifiedAccessLoss(initial, deviceIdHex(p.binding.deviceId));
         if (lost) return yield* Effect.fail(lost);
         const progress = recoveryRestoreProgress(input.local, platform.scope.workspaceId);
         yield* progress.begin();

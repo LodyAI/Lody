@@ -12,6 +12,8 @@ import {
   signLedgerRecord,
   type DeviceKeySigner,
   type DeviceSigner,
+  deviceByTransportKey,
+  deviceIdHex,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { verifyDevicePossession } from './pairing';
@@ -102,7 +104,7 @@ export function makeRemoteMachinePairing(
   const access = Effect.fnUntraced(function* () {
     const view = yield* input.current();
     const state = view.inspectState();
-    const device = state.devices.get(toHex(input.signer.publicKey.toBytes()));
+    const device = state.devices.get(deviceIdHex(input.ledgerSigner.deviceId));
     const member = device && state.members.get(toHex(device.membershipId.toBytes()));
     if (!device || device.kind !== 'personal' || !member || member.role === 'guest')
       return yield* Effect.fail(fail('management_unauthorized'));
@@ -207,7 +209,7 @@ export function makeRemoteMachinePairing(
       )
         return yield* Effect.fail(fail('local-evidence-conflict'));
     }
-    const admitted = view.inspectState().devices.get(toHex(bundle.transportPublicKey));
+    const admitted = deviceByTransportKey(view.inspectState(), bundle.transportPublicKey);
     if (admitted) {
       if (
         admitted.kind !== 'machine' ||

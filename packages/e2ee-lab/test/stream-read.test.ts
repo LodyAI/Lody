@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { join } from 'node:path';
 import { Bytes } from '@lody/e2ee-core';
 import { extendLedger, hashRecordBytes } from '@lody/e2ee-core/protocol';
@@ -432,9 +433,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             expect(observed.view.head.equals(current.head)).toBe(true);
             expect(observed.view.length).toBe(5);
             expect(
-              observed.view
-                .inspectState()
-                .devices.has(Buffer.from(machine.publicKey.toBytes()).toString('hex'))
+              deviceByTransportKey(observed.view.inspectState(), machine.publicKey) !== undefined
             ).toBe(false);
             expect(observed.offset).not.toBe(before.offset);
             const denied = yield* Effect.promise(() => auth.fetch(url.replace(/control$/, 'loro')));

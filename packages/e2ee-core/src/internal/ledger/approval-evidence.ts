@@ -1,12 +1,12 @@
 import { Result } from 'effect';
 import type * as Bytes from '../foundation/bytes';
-import { keyId } from '../foundation/identifiers';
 import type { NativeSignatureError } from '../foundation/signature';
 import { LedgerError } from './errors';
 import { MAX_EVIDENCE_BYTES } from '../foundation/cbor';
 import { possessionDigestOf, verifyDeviceEvidence, verifyMemberEvidence } from './evidence';
 import type { Operation } from './records';
-import { deviceTransportKey, type LedgerView } from './replay';
+import { deviceIdHex } from './policy';
+import type { LedgerView } from './replay';
 
 /**
  * The full evidence check for an ordinary operation signed by `signer` on top of
@@ -38,8 +38,7 @@ export function verifyOperationEvidence(
     if (operation.type === 'admitMember')
       return yield* verifyMemberEvidence(evidence, { genesis: view.genesis, ...operation.request });
     if (operation.type !== 'admitDevice') return undefined;
-    const transport = yield* deviceTransportKey(view, signer);
-    const approving = view.inspectState().devices.get(keyId(transport.toBytes()));
+    const approving = view.inspectState().devices.get(deviceIdHex(signer));
     if (!approving) return yield* Result.fail(new LedgerError({ code: 'unauthorized' }));
     return yield* verifyDeviceEvidence(evidence, {
       genesis: view.genesis,

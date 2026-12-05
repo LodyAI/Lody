@@ -11,6 +11,7 @@ import {
   decodeRecord,
   hasVerifiedRecordHash,
   epochHistoryPacket,
+  deviceByTransportKey,
   type LedgerView,
 } from '../ledger';
 import { deviceHasTransportKey } from '../ledger/replay';
@@ -199,7 +200,7 @@ export function checkInstallationContext(view: LedgerView, c: InstallationContex
       keyId(view.genesis.toBytes()) !== c.genesis ||
       state.epoch.number !== c.epoch ||
       keyId(state.epoch.keyCommitment.toBytes()) !== c.commitment ||
-      !state.devices.has(c.recipient)
+      !deviceByTransportKey(state, c.recipient)
     )
       return yield* Result.fail(new ContentError({ code: 'unauthorized' }));
     return undefined;

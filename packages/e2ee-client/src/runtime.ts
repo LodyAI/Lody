@@ -10,10 +10,11 @@ import {
   Bytes,
   decodeRecord,
   exportVerifiedState,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   hashRecordBytes,
   inspectContentFrame,
   isWebAssemblyCryptoAvailable,
+  deviceIdHex,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { ContentError } from '@lody/e2ee-core';
@@ -230,7 +231,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
   /** Exact loss of this device from the session's own verified ledger view. */
   const verifiedLoss = (session: Session) =>
     Effect.flatMap(session.ledger(), (view) => {
-      const loss = verifiedAccessLoss(view, toHex(session.binding.device.toBytes()));
+      const loss = verifiedAccessLoss(view, deviceIdHex(session.binding.deviceId));
       return loss ? Effect.fail(loss) : Effect.void;
     });
   /** A failed operation reports the verified loss when the ledger shows one; otherwise
@@ -298,7 +299,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       state = view.inspectState();
     const saved = yield* Effect.fromResult(exportVerifiedState(view));
     const selfKey = toHex(session.binding.device.toBytes()),
-      self = state.devices.get(selfKey);
+      self = state.devices.get(deviceIdHex(session.binding.deviceId));
     // Key-store failure is not a ledger failure. Each actual content operation still checks admission and its own key.
     const keys = yield* Effect.result(session.status());
     const available = Result.isSuccess(keys) ? keys.success.usableEpoch : null;
@@ -749,13 +750,13 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                     const view = yield* lease.session.ledger();
                     const loss = verifiedAccessLoss(
                       view,
-                      toHex(lease.session.binding.device.toBytes())
+                      deviceIdHex(lease.session.binding.deviceId)
                     );
                     if (loss) return yield* loss;
                     if (
                       observed &&
                       !Result.getOrThrow(
-                        hasVerifiedCheckpoint(view, {
+                        hasVerifiedTip(view, {
                           length: observed.length,
                           head: Result.getOrThrow(Bytes.recordHash(fromHex(observed.headHash))),
                         })
@@ -1118,7 +1119,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                   row.record.length > 8192 ||
                   row.position <= previous ||
                   !Result.getOrThrow(
-                    hasVerifiedCheckpoint(view, {
+                    hasVerifiedTip(view, {
                       length: row.position + 1,
                       head: hashRecordBytes(row.record),
                     })
@@ -1169,7 +1170,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                   let view = yield* session.ledger();
                   const contains = (candidate: LedgerView) =>
                     Effect.forEach(points, (point) =>
-                      Effect.fromResult(hasVerifiedCheckpoint(candidate, point))
+                      Effect.fromResult(hasVerifiedTip(candidate, point))
                     ).pipe(Effect.map((results) => results.every(Boolean)));
                   if (!(yield* contains(view))) {
                     yield* session.ingest(page);
@@ -1279,7 +1280,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             if (!/^[0-9a-f]{32}$/.test(membership)) return yield* fail('invalid-input');
             const membershipId = Result.getOrThrow(Bytes.membershipId(fromHex(membership)));
             const state = (yield* session.ledgerState()).view.inspectState();
-            const self = state.devices.get(toHex(session.binding.device.toBytes()));
+            const self = state.devices.get(deviceIdHex(session.binding.deviceId));
             // Core lets only the owner remove a member and publish the next epoch in one
             // record. An administrator removes the member plainly, as desktop does; that
             // marks the epoch for rotation, which an administrator may then publish.

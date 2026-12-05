@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Data, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
 import { historicalContentIdentity } from '@lody/e2ee-core/protocol';
@@ -60,7 +61,7 @@ export function authorizeLabStream(input: {
         if (!view.genesis.equals(request) || (bound !== null && !bound.equals(request)))
           return yield* deny('unauthorized');
         const state = view.inspectState();
-        const active = state.devices.get(hex(device));
+        const active = deviceByTransportKey(state, device);
         if (!active || !state.members.has(hex(active.membershipId))) {
           // A bound, genuinely historical device may learn its own revocation by
           // reading public signed control bytes. This grants no mailbox, content,

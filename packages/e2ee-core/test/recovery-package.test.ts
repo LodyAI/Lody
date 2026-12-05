@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { createHmac } from 'node:crypto';
 import { Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
@@ -936,9 +937,10 @@ describe('recovery admission during an undelivered epoch', () => {
                 }),
             });
           const result = yield* Effect.result(restore());
-          const admitted = view()
-            .inspectState()
-            .devices.has(Buffer.from(personal.publicKey.toBytes()).toString('hex'));
+          const admitted = !!deviceByTransportKey(
+            view().inspectState(),
+            personal.publicKey.toBytes()
+          );
           if (['storage-failure', 'readback-failure', 'native-failure'].includes(mode)) {
             expect(Result.isFailure(result)).toBe(true);
             expect(admitted).toBe(false);

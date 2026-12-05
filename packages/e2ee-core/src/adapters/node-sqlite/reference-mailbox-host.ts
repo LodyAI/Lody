@@ -6,7 +6,7 @@ import { KeyMailbox } from '../../services/keys';
 import * as Bytes from '../../internal/foundation/bytes';
 import { keyId } from '../../internal/foundation/identifiers';
 import { bytesEqual } from '../../internal/foundation/cbor';
-import { type LedgerView } from '../../internal/ledger';
+import { deviceByTransportKey, transportKeyHex, type LedgerView } from '../../internal/ledger';
 import { authenticateEpochEnvelope } from '../../internal/keys/envelope';
 import {
   envelopeRouting,
@@ -174,7 +174,7 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
   const status = (view: LedgerView, target: MailboxSlot): MailboxTarget => {
     guard();
     const state = view.inspectState();
-    if (target.genesis !== org || !state.devices.has(target.recipient))
+    if (target.genesis !== org || !deviceByTransportKey(state, target.recipient))
       return { ...target, status: 'Ineligible', revision: 0 };
     if (target.epoch !== state.epoch.number) return { ...target, status: 'Obsolete', revision: 0 };
     const row = slot(target.epoch, target.recipient);
@@ -201,7 +201,7 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
         const session = () =>
           Effect.gen(function* () {
             const view = yield* current();
-            if (!view.inspectState().devices.has(self))
+            if (!deviceByTransportKey(view.inspectState(), self))
               return yield* new MailboxError({ code: 'unauthorized' });
             return view;
           });
@@ -360,7 +360,8 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
               const view = yield* session();
               return yield* sql(() => {
                 const state = view.inspectState();
-                const targets = [...state.devices.keys()]
+                const targets = [...state.devices.values()]
+                  .map(transportKeyHex)
                   .sort()
                   .map((recipient) =>
                     status(view, { genesis: org, epoch: state.epoch.number, recipient })

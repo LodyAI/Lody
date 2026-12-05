@@ -2,6 +2,7 @@ import { Effect, Result } from 'effect';
 import { hex as bytesHex } from './hex';
 import {
   decodeRecord,
+  deviceByTransportKey,
   deviceIdOf,
   verifyLedgerEffect,
   verifyMachineSharingGeneration,
@@ -36,7 +37,7 @@ export const machineSharingGenerationFromHistory = Effect.fnUntraced(function* (
     }
   }
   const admissionChain: MachineSharingAdmission[] = [];
-  const current = input.ledger.inspectState().devices.get(hex(input.device));
+  const current = deviceByTransportKey(input.ledger.inspectState(), input.device);
   let device: string | null = current ? hex(current.deviceId) : null;
   while (device !== null && admissionChain.length <= 4096) {
     const admission = admissions.get(device);

@@ -3,7 +3,7 @@ import { Effect, Result } from 'effect';
 import * as Bytes from '../../src/internal/foundation/bytes';
 import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
 import { bytesEqual, type CborValue } from '../../src/internal/foundation/cbor';
-import { hashRecordBytes, verifyLedger, type LedgerCheckpoint } from '../../src/internal/ledger';
+import { hashRecordBytes, verifyLedger, type LedgerTip } from '../../src/internal/ledger';
 import {
   admitDeviceOperation,
   deviceEvidence,
@@ -47,7 +47,7 @@ export const anchor = ok(Bytes.genesisHash(hashRecordBytes(genesis).toBytes()));
 export const declaration = initialDeclaration(genesis, owner);
 export const rotate = (parent = hashRecordBytes(declaration), n = 21) =>
   signed([parent.toBytes(), owner.pk, [7, 1, filled(n), filled(30, 72)]]);
-export const checkpoint = (records: readonly Uint8Array[]): LedgerCheckpoint => ({
+export const checkpoint = (records: readonly Uint8Array[]): LedgerTip => ({
   head: hashRecordBytes(records[records.length - 1]!),
   length: records.length,
 });
@@ -69,7 +69,7 @@ export function host(path: string) {
     (
       db.prepare('SELECT record FROM records ORDER BY position').all() as { record: Uint8Array }[]
     ).map((r) => new Uint8Array(r.record));
-  const append = db.transaction((expected: LedgerCheckpoint, record: Uint8Array) => {
+  const append = db.transaction((expected: LedgerTip, record: Uint8Array) => {
     const records = read();
     // Exact-body idempotency is independent of the submitted CAS position.
     if (records.some((r) => bytesEqual(r, record))) return;

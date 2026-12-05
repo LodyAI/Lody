@@ -19,7 +19,7 @@ import {
   type ClientPairingOriginal,
 } from '../../services/client-pairing';
 import type { ClientCustodyBinding } from '../../services/client-custody';
-import type { LedgerCheckpoint } from '../../internal/ledger';
+import type { LedgerTip } from '../../internal/ledger';
 import { DatabaseOwner, failure, type Transaction, type TABLES } from './database';
 
 /** Stable database routing. Never change the name on device replacement or ordinary cache cleanup. */
@@ -103,8 +103,8 @@ const integer = (n: number, min = 0) => Number.isSafeInteger(n) && n >= min;
 const blob = (value: Uint8Array, max = MAX_BLOB) => value.length > 0 && value.length <= max;
 const sameBytes = (a: Uint8Array | null, b: Uint8Array | null) =>
   a === null ? b === null : b !== null && bytesEqual(a, b);
-const validCheckpoint = (v: typeof Checkpoint.Type) => v.head.length === 32 && integer(v.length, 1);
-const sameCheckpoint = (a: typeof Checkpoint.Type | null, b: typeof Checkpoint.Type | null) =>
+const validTip = (v: typeof Checkpoint.Type) => v.head.length === 32 && integer(v.length, 1);
+const sameTip = (a: typeof Checkpoint.Type | null, b: typeof Checkpoint.Type | null) =>
   a === null ? b === null : b !== null && a.length === b.length && bytesEqual(a.head, b.head);
 const sameTail = (a: LedgerFeedTail | null, b: LedgerFeedTail | null) =>
   a === null
@@ -119,13 +119,13 @@ const nextRevision = (store: string, revision: number) => {
   if (!integer(revision) || revision === Number.MAX_SAFE_INTEGER) throw failure(store, 'capacity');
   return revision + 1;
 };
-const rawCheckpoint = (store: string, value: LedgerCheckpoint) =>
+const rawTip = (store: string, value: LedgerTip) =>
   parse(store, () => {
     const next = { head: value.head.toBytes(), length: value.length };
-    if (!validCheckpoint(next)) throw failure(store, 'corrupt');
+    if (!validTip(next)) throw failure(store, 'corrupt');
     return next;
   });
-const publicCheckpoint = (value: typeof Checkpoint.Type | null) =>
+const publicTip = (value: typeof Checkpoint.Type | null) =>
   value === null
     ? null
     : { head: Result.getOrThrow(Bytes.recordHash(value.head)), length: value.length };
@@ -150,7 +150,7 @@ const pinRow = (value: unknown) =>
     if (
       !integer(r.revision) ||
       (r.checkpoint === null) !== (r.revision === 0) ||
-      (r.checkpoint && !validCheckpoint(r.checkpoint))
+      (r.checkpoint && !validTip(r.checkpoint))
     )
       throw failure('LedgerPinStore', 'corrupt');
     return r;
@@ -190,7 +190,7 @@ const submissionRow = (value: unknown) =>
       (r.outcome !== null && (r.record === null || r.checkpoint === null)) ||
       (r.revision === 0 && (r.record !== null || r.outcome !== null || r.checkpoint !== null)) ||
       (r.revision > 0 && r.record === null && r.checkpoint === null) ||
-      (r.checkpoint !== null && !validCheckpoint(r.checkpoint))
+      (r.checkpoint !== null && !validTip(r.checkpoint))
     )
       throw failure('SubmissionJournal', 'corrupt');
     return r;
@@ -533,7 +533,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           }).pipe(
             Effect.map((r) => {
               pinRevision = r.revision;
-              return publicCheckpoint(r.checkpoint);
+              return publicTip(r.checkpoint);
             }),
             Effect.tapError(() =>
               Effect.sync(() => {
@@ -543,13 +543,13 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           ),
         write: (checkpoint) =>
           attempt('LedgerPinStore', () => {
-            const next = rawCheckpoint('LedgerPinStore', checkpoint),
+            const next = rawTip('LedgerPinStore', checkpoint),
               expected = pinRevision;
             if (expected === undefined) return Effect.fail(failure('LedgerPinStore', 'conflict'));
             return run<typeof Pin.Type>('LedgerPinStore', ['pin'], 'readwrite', (tx, done) =>
               tx.request(tx.store('pin').get(0), (v) => {
                 const r = pinRow(v);
-                if (sameCheckpoint(r.checkpoint, next)) {
+                if (sameTip(r.checkpoint, next)) {
                   done(r);
                   return;
                 }
@@ -566,7 +566,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                   0,
                   updated,
                   pinRow,
-                  (a, b) => a.revision === b.revision && sameCheckpoint(a.checkpoint, b.checkpoint),
+                  (a, b) => a.revision === b.revision && sameTip(a.checkpoint, b.checkpoint),
                   done,
                   'LedgerPinStore'
                 );
@@ -859,7 +859,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             a.outcome === b.outcome &&
             sameBytes(a.record, b.record) &&
             sameBytes(a.evidence ?? null, b.evidence ?? null) &&
-            sameCheckpoint(a.checkpoint, b.checkpoint),
+            sameTip(a.checkpoint, b.checkpoint),
           () => done(undefined),
           'SubmissionJournal'
         );
@@ -875,21 +875,21 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
       const transition = (
         anchor: Bytes.GenesisHash,
         input: Uint8Array,
-        beforeInput: LedgerCheckpoint | null,
-        afterInput: LedgerCheckpoint,
+        beforeInput: LedgerTip | null,
+        afterInput: LedgerTip,
         outcome: SubmissionOutcome | null
       ) =>
         attempt('SubmissionJournal', () => {
           checkAnchor(anchor);
           const record = ownedRecord(input),
-            before = beforeInput ? rawCheckpoint('SubmissionJournal', beforeInput) : null,
-            after = rawCheckpoint('SubmissionJournal', afterInput);
+            before = beforeInput ? rawTip('SubmissionJournal', beforeInput) : null,
+            after = rawTip('SubmissionJournal', afterInput);
           return submission<number>((tx, done) =>
             tx.request(tx.store('submission').get(0), (v) => {
               const r = submissionRow(v);
               if (
                 !sameBytes(r.record, record) ||
-                !sameCheckpoint(r.checkpoint, before) ||
+                !sameTip(r.checkpoint, before) ||
                 (r.outcome !== null && r.outcome !== outcome) ||
                 after.length < (before?.length ?? 0) ||
                 (before && after.length === before.length && !bytesEqual(after.head, before.head))
@@ -920,7 +920,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                   record: r.record === null ? null : new Uint8Array(r.record),
                   evidence: r.evidence == null ? null : new Uint8Array(r.evidence),
                   outcome: r.outcome,
-                  checkpoint: publicCheckpoint(r.checkpoint),
+                  checkpoint: publicTip(r.checkpoint),
                 });
               })
             );
@@ -966,7 +966,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           attempt('SubmissionJournal', () => {
             checkAnchor(anchor);
             const record = ownedRecord(input),
-              expected = rawCheckpoint('SubmissionJournal', checkpoint);
+              expected = rawTip('SubmissionJournal', checkpoint);
             return submission<boolean>((tx, done) =>
               tx.request(tx.store('submission').get(0), (value) => {
                 const r = submissionRow(value);
@@ -974,7 +974,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                   r.revision !== revision ||
                   r.outcome !== null ||
                   !sameBytes(r.record, record) ||
-                  !sameCheckpoint(r.checkpoint, expected)
+                  !sameTip(r.checkpoint, expected)
                 ) {
                   done(false);
                   return;

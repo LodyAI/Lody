@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import {
   createWorkspaceRepoStorage,
   createWorkspaceIncompleteRecoveryStore,
@@ -2028,7 +2029,9 @@ function cryptoTestProtection(
       if (input.header.length !== 1 || input.header[0] !== (snapshot ? 4 : 3))
         throw new PayloadProtectionError('invalid_envelope');
       const scope = scopeFor(snapshot);
-      expect(syntheticAuthority.inspectState().devices.has(syntheticDevice)).toBe(true);
+      expect(
+        deviceByTransportKey(syntheticAuthority.inspectState(), syntheticDevice) !== undefined
+      ).toBe(true);
       // Scope and signer are supplied independently; frame metadata never
       // selects a trusted Org, purpose, document, epoch or public key.
       const metadata = unwrap(

@@ -1,3 +1,4 @@
+import { transportKeyHex } from '@lody/e2ee-core/protocol';
 import { recordScheduleAuthorization } from '@lody/shared/schedule-authorization';
 import { readScheduleAuthorization } from '@lody/shared/schedule-authorization';
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
@@ -2024,10 +2025,12 @@ describe('machine execution authorization freshness', () => {
           Effect.gen(function* () {
             const { fixture, makeGate, io } = yield* executionFixture(directory, 3);
             const state = fixture.current.inspectState();
-            const member = [...state.devices].find(
-              ([, device]) =>
-                state.members.get(hex(device.membershipId.toBytes()))?.role === 'member'
-            );
+            const member = [...state.devices.values()]
+              .map((device) => [transportKeyHex(device), device] as const)
+              .find(
+                ([, device]) =>
+                  state.members.get(hex(device.membershipId.toBytes()))?.role === 'member'
+              );
             if (!member) throw new Error('missing member device');
             const [requester] = member;
             let shared = true;
@@ -2316,9 +2319,9 @@ describe('machine execution authorization freshness', () => {
           );
           if (!memberEntry) throw new Error('missing synthetic member');
           const [memberId] = memberEntry;
-          const requester = [...current.inspectState().devices].find(
-            ([, device]) => hex(device.membershipId.toBytes()) === memberId
-          );
+          const requester = [...current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => hex(device.membershipId.toBytes()) === memberId);
           if (!requester) throw new Error('missing synthetic requester');
           const [key, device] = requester;
           const removedMemberBaseline = observed.inspect('workspace', key)!;
@@ -2586,9 +2589,9 @@ describe('machine execution authorization freshness', () => {
             ([, entry]) => entry.role === 'member'
           );
           if (!member) throw new Error('missing member');
-          const requester = [...fixture.current.inspectState().devices].find(
-            ([, device]) => hex(device.membershipId.toBytes()) === member[0]
-          );
+          const requester = [...fixture.current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => hex(device.membershipId.toBytes()) === member[0]);
           if (!requester) throw new Error('missing device');
           const [device] = requester;
           let shared = true;
@@ -2665,9 +2668,9 @@ describe('machine execution authorization freshness', () => {
           );
           if (!memberEntry) throw new Error('missing synthetic member');
           const [memberId] = memberEntry;
-          const requester = [...current.inspectState().devices].find(
-            ([, device]) => hex(device.membershipId.toBytes()) === memberId
-          );
+          const requester = [...current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => hex(device.membershipId.toBytes()) === memberId);
           if (!requester) throw new Error('missing synthetic requester');
           const [key, device] = requester;
           const append = Effect.fnUntraced(function* (
@@ -2936,9 +2939,9 @@ describe('machine execution authorization freshness', () => {
           );
           if (!memberEntry) throw new Error('missing synthetic member');
           const [memberId] = memberEntry;
-          const requester = [...current.inspectState().devices].find(
-            ([, device]) => hex(device.membershipId.toBytes()) === memberId
-          );
+          const requester = [...current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => hex(device.membershipId.toBytes()) === memberId);
           if (!requester) throw new Error('missing synthetic requester');
           const [requesterKey] = requester;
           const capRecord = yield* signLedgerRecord(
@@ -3009,9 +3012,9 @@ it('revokes a real encrypted ACP owner when the verified runtime ledger changes'
           ([, value]) => value.role === 'member'
         );
         if (!member) throw new Error('missing shared member');
-        const sharedDevice = [...fixture.current.inspectState().devices].find(
-          ([, value]) => hex(value.membershipId.toBytes()) === member[0]
-        );
+        const sharedDevice = [...fixture.current.inspectState().devices.values()]
+          .map((device) => [transportKeyHex(device), device] as const)
+          .find(([, value]) => hex(value.membershipId.toBytes()) === member[0]);
         if (!sharedDevice) throw new Error('missing shared member device');
         const sharedGate = yield* makeGate(() =>
           Effect.succeed({ allowed: true, isCurrent: () => true })
@@ -3355,9 +3358,9 @@ it.each(
             ([, entry]) => entry.role === 'member'
           );
           if (!member) throw new Error('missing member');
-          const requester = [...fixture.current.inspectState().devices].find(
-            ([, device]) => hex(device.membershipId.toBytes()) === member[0]
-          );
+          const requester = [...fixture.current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => hex(device.membershipId.toBytes()) === member[0]);
           if (!requester) throw new Error('missing requester');
           const sessions = [
             {

@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Effect, Result } from 'effect';
@@ -191,7 +192,7 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
     );
     const actual = view().inspectState();
     for (const [id, device] of devices) {
-      const row = actual.devices.get(Buffer.from(device.publicKey.toBytes()).toString('hex'));
+      const row = deviceByTransportKey(actual, device.publicKey);
       if (
         !row &&
         !configuration.some((actor) => actor.id === id && actor.behavior === 'revoked-device')

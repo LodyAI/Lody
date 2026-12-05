@@ -30,7 +30,7 @@ import {
 import { Bytes } from '@lody/e2ee-core';
 import { Data, Effect, Exit, Layer } from 'effect';
 import { E2eeWorkspace, WorkspacePlatform, type WorkspaceResources } from '@lody/e2ee-core';
-import type { LedgerCheckpoint } from '@lody/e2ee-core';
+import type { LedgerTip } from '@lody/e2ee-core';
 import { makeSqliteKeyDistribution } from '@lody/e2ee-core/internal';
 import { openLabExistingWorkspace } from './workspace-session';
 import { makeLabMailboxRemote } from './key-mailbox';
@@ -427,7 +427,7 @@ export const reauthenticateLabWorkspaceSession = Effect.fn('Lab.reauthenticateWo
   function* (
     previous: Effect.Success<ReturnType<typeof openLabWorkspaceSession>>,
     input: LabWorkspaceSessionInput,
-    expected: LedgerCheckpoint
+    expected: LedgerTip
   ) {
     const ownedExpected = { head: expected.head, length: expected.length };
     yield* previous.close();

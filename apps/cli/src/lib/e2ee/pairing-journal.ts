@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, readdir, rm } from 'node:fs/promises';
@@ -20,7 +21,7 @@ import {
   deviceIdOf,
   evidenceKeyBundle,
   hashRecordBytes,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   possessionDigestOf,
   prepareDeviceAdmission,
   verifyDeviceEvidence,
@@ -573,7 +574,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         const current = db.prepare('SELECT session FROM current_identity WHERE singleton=1').get();
         if (current?.session !== expected.pairingSessionId) throw failure('conflict');
         const state = audited.inspectState(),
-          own = state.devices.get(hex(bundle.transportPublicKey)),
+          own = deviceByTransportKey(state, bundle.transportPublicKey),
           approver = [...state.devices.values()].find(
             (device) => hex(device.deviceId.toBytes()) === expected.approverDeviceId
           );
@@ -589,7 +590,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             ? expected.checkpointHash === expected.genesisHash
             : expected.checkpointPosition < audited.length &&
               Result.getOrElse(
-                hasVerifiedCheckpoint(audited, {
+                hasVerifiedTip(audited, {
                   head: Result.getOrThrow(Bytes.recordHash(raw(expected.checkpointHash))),
                   length: expected.checkpointPosition + 1,
                 }),

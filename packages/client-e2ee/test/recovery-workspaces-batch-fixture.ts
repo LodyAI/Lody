@@ -24,7 +24,10 @@ import {
   sealHistoryPacket,
   getCommittedEpochStagingKey,
   authenticateEpochStagedGroup,
+  deviceByTransportKey,
+  transportKeyHex,
   type EpochStagedGroup,
+  type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { encodeEpochStagedGroup, ownEpochStagedGroupKey } from '@lody/e2ee-core/host';
 import { personalEntryRecovery } from '@lody/client-e2ee';
@@ -104,11 +107,13 @@ const view = (w: Workspace) =>
       checkpoint: { head: hashRecordBytes(w.records.at(-1)!), length: w.records.length },
     })
   );
+const transportKeys = (v: LedgerView) =>
+  [...v.inspectState().devices.values()].map(transportKeyHex);
 const append = (w: Workspace, record: Uint8Array, credentialHash?: string) => {
   if (!w.records.some((old) => hex(old) === hex(record))) {
-    const before = new Set(view(w).inspectState().devices.keys());
+    const before = new Set(transportKeys(view(w)));
     w.records.push(record.slice());
-    for (const id of view(w).inspectState().devices.keys())
+    for (const id of transportKeys(view(w)))
       if (!before.has(id) && credentialHash) w.credentials.set(credentialHash, id);
   }
 };
@@ -225,7 +230,7 @@ async function server(path: string, args: Record<string, unknown>) {
     mailboxFetches.push({
       workspaceId: w!.id,
       recipient,
-      kind: view(w!).inspectState().devices.get(recipient)?.kind,
+      kind: deviceByTransportKey(view(w!).inspectState(), recipient)?.kind,
     });
     const retained = epochZero.get(`${w!.id}:${recipient}`);
     const frame =
@@ -564,7 +569,10 @@ export function state() {
     records: [...workspaces].map(([id, w]) => ({
       id,
       records: w.records.map(hex),
-      devices: [...view(w).inspectState().devices].map(([id, row]) => ({ id, kind: row.kind })),
+      devices: [...view(w).inspectState().devices.values()].map((row) => ({
+        id: transportKeyHex(row),
+        kind: row.kind,
+      })),
     })),
   };
 }
@@ -646,7 +654,7 @@ export async function commitStagedEpoch(options: { publish?: boolean } = {}) {
       for (const w of workspaces.values()) {
         const before = view(w);
         if (options.publish === false)
-          for (const device of before.inspectState().devices.keys())
+          for (const device of transportKeys(before))
             epochZero.set(
               `${w.id}:${device}`,
               yield* prepareEpochEnvelope({
@@ -690,7 +698,7 @@ export async function commitStagedEpoch(options: { publish?: boolean } = {}) {
         const group: EpochStagedGroup = {
           ...Result.getOrThrow(ownEpochStagedGroupKey(locator)),
           record,
-          envelopes: yield* Effect.forEach([...committed.inspectState().devices.keys()], (device) =>
+          envelopes: yield* Effect.forEach(transportKeys(committed), (device) =>
             Effect.map(
               prepareEpochEnvelope({
                 context: {
@@ -746,14 +754,14 @@ export const pinPhase = async (workspaceId: string) =>
 export async function revokePersonalDevices(workspaceId: string) {
   const w = workspaces.get(workspaceId)!;
   const owner = hex(w.owner.publicKey.toBytes());
-  const targets = [...view(w).inspectState().devices]
-    .filter(([id, row]) => row.kind === 'personal' && id !== owner)
-    .map(([id]) => id);
+  const targets = [...view(w).inspectState().devices.values()]
+    .filter((row) => row.kind === 'personal' && transportKeyHex(row) !== owner)
+    .map(transportKeyHex);
   for (const target of targets) {
     const proposal = Result.getOrThrow(
       prepareLedgerCommand(view(w), ownerId(w), {
         _tag: 'RevokeDevice',
-        target: view(w).inspectState().devices.get(target)!.deviceId,
+        target: deviceByTransportKey(view(w).inspectState(), target)!.deviceId,
       })
     );
     append(w, await run(signLedgerRecord(proposal, w.ownerLedger)));

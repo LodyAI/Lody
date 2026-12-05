@@ -89,7 +89,7 @@ export {
 export type { DeviceSigner } from '../internal/foundation/signing';
 export { nativeDeviceSigner } from '../internal/foundation/signing';
 export type { GenesisHash, SigningPublicKey } from '../internal/foundation/bytes';
-export type { LedgerCheckpoint, LedgerView } from '../internal/ledger';
+export type { LedgerTip, LedgerView } from '../internal/ledger';
 export { LedgerFeedError, type LedgerReadPage } from '../internal/ledger/feed-page';
 export type { MailboxSlot } from '../internal/keys/reports';
 export type { EpochStagedGroup, EpochStagedGroupKey } from '../internal/keys/staging';

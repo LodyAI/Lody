@@ -5,7 +5,7 @@ import type {
 import { describe, expect, it } from 'vitest';
 import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { TestClock } from 'effect/testing';
-import { Bytes, signLedgerSnapshot } from '@lody/e2ee-core/protocol';
+import { Bytes, signLedgerSnapshot, transportKeyHex } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { assertPersonalAdmission, verifyPersonalHistory } from '../src/admission';
@@ -260,9 +260,11 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             submitOriginal: submit,
           });
           yield* setup.setup();
-          const recoveryKey = [...view().inspectState().devices].find(
-            ([, device]) => device.kind === 'recovery'
-          )![0];
+          const recoveryKey = transportKeyHex(
+            [...view().inspectState().devices.values()].find(
+              (device) => device.kind === 'recovery'
+            )!
+          );
           const body = ok(
             encodeCbor([
               view().head.toBytes(),

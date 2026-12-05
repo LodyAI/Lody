@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import type { RemoteMachineOffer } from '@lody/shared/e2ee-remote-pairing';
 import { ledgerSignerFor } from './ledger-signer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -254,11 +255,12 @@ async function fixture() {
       signingPublicKey,
       requestId,
       source: 'link',
-      state: current().inspectState().devices.has(signingPublicKey)
-        ? 'committed'
-        : rejected.has(requestId)
-          ? 'rejected'
-          : 'pending',
+      state:
+        deviceByTransportKey(current().inspectState(), signingPublicKey) !== undefined
+          ? 'committed'
+          : rejected.has(requestId)
+            ? 'rejected'
+            : 'pending',
       expiresAt: joining.expiresAt ?? 0,
       // The relay's copy of the invitation this request answered (#4287).
       offer: memberInvitation,
@@ -384,7 +386,8 @@ async function fixture() {
     const recipient = request?.signingPublicKey ?? pairedDevice ?? memberKey();
     if (!recipient) throw new Error('missing request');
     if (name === 'e2eeMailbox:fetch') {
-      if (!current().inspectState().devices.has(recipient)) throw new Error('not approved');
+      if (!deviceByTransportKey(current().inspectState(), recipient))
+        throw new Error('not approved');
       const frame = await run(
         prepareEpochEnvelope({
           context: {

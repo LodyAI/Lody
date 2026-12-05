@@ -1,3 +1,5 @@
+import { transportKeyHex } from '@lody/e2ee-core/protocol';
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -337,9 +339,9 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
       fetchCurrentEnvelope: fetchEnvelope,
     });
   const recoveryDevices = () =>
-    [...f.view().inspectState().devices]
-      .filter(([, device]) => device.kind === 'recovery')
-      .map(([id]) => id);
+    [...f.view().inspectState().devices.values()]
+      .filter((device) => device.kind === 'recovery')
+      .map(transportKeyHex);
   const oldVault = yield* createRecoveryVault({
     locator: 'https://synthetic.invalid/vault',
     ...storage,
@@ -516,7 +518,8 @@ describe('encrypted recovery vault and genuine workflow', () => {
                   })).outcome
                 ).toBe('Committed');
                 expect(
-                  r.f.view().inspectState().devices.has(hex(r.f.personal.publicKey.toBytes()))
+                  deviceByTransportKey(r.f.view().inspectState(), r.f.personal.publicKey) !==
+                    undefined
                 ).toBe(true);
               } else {
                 expect(
@@ -1113,9 +1116,9 @@ describe('encrypted recovery vault and genuine workflow', () => {
             });
             expect(result.outcome).toBe('Committed');
             expect(f.view().inspectState().devices.size).toBe(3);
-            expect(
-              f.view().inspectState().devices.get(hex(f.personal.publicKey.toBytes()))?.kind
-            ).toBe('personal');
+            expect(deviceByTransportKey(f.view().inspectState(), f.personal.publicKey)?.kind).toBe(
+              'personal'
+            );
             const read = yield* installed.read(0);
             expect(
               ok(commitEpochKey(f.initial.genesis, 0, read)).equals(

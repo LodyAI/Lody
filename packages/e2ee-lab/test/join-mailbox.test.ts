@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -89,9 +90,7 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
               expect(Result.isFailure(yield* Effect.result(mailbox.put(identity, bad)))).toBe(true);
               expect(yield* mailbox.list(owner)).toEqual([labJoinWire(request)]);
               expect(
-                f.view
-                  .inspectState()
-                  .devices.has(Buffer.from(outsider.publicKey.toBytes()).toString('hex'))
+                deviceByTransportKey(f.view.inspectState(), outsider.publicKey) !== undefined
               ).toBe(false);
             })
           )
@@ -322,9 +321,7 @@ describe('public signed Lab join metadata, synthetic account labels only', () =>
             expect(yield* applicant.submitJoin(request)).toEqual(request);
             expect(yield* owner.listJoins()).toEqual([request]);
             expect(
-              f.view
-                .inspectState()
-                .devices.has(Buffer.from(outsider.publicKey.toBytes()).toString('hex'))
+              deviceByTransportKey(f.view.inspectState(), outsider.publicKey) !== undefined
             ).toBe(false);
             expect((yield* Effect.promise(() => applicant.fetch(url))).status).toBe(403);
             const response = yield* Effect.promise(() => owner.fetch(url));

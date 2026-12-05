@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { verifyPersonalHistory } from '@lody/e2ee-client/history'
 import { PersonalHostError } from '@lody/e2ee-client/errors'
 import {
@@ -114,7 +115,7 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
     const view = yield* verifyMemberHistory(offer, historyPages)
     const proof = yield* sql(() => decodeMemberKeyPackage(row.key_package!))
     const device = yield* custody.openDevice(ok(Bytes.genesisHash(raw(offer.genesisHash))))
-    const own = view.inspectState().devices.get(hex(device.publicKey.toBytes()))
+    const own = deviceByTransportKey(view.inspectState(), device.publicKey)
     const member = own && view.inspectState().members.get(hex(own.membershipId.toBytes()))
     if (
       !own ||
@@ -239,7 +240,10 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       if (!invitation.success || !memberCheckpointHolds(view, invitation.data))
         return yield* Effect.fail(fail('invalid-ledger'))
       const proof = yield* sql(() => decodeMemberKeyPackage(row.key_package!))
-      const own = view.inspectState().devices.get(hex(proof.request.keyBundle.transportPublicKey))
+      const own = deviceByTransportKey(
+        view.inspectState(),
+        proof.request.keyBundle.transportPublicKey
+      )
       const member = own && view.inspectState().members.get(hex(own.membershipId.toBytes()))
       if (
         !own ||
@@ -297,7 +301,7 @@ export function makeDesktopMemberApprovals(input: {
         )
       )
       if (!proof.genesis.equals(input.genesis)) return yield* Effect.fail(fail('conflict'))
-      if (!view.inspectState().devices.has(hex(proof.request.keyBundle.transportPublicKey)))
+      if (!deviceByTransportKey(view.inspectState(), proof.request.keyBundle.transportPublicKey))
         yield* Effect.fromResult(
           checkLedgerCommand(view, selfDeviceId, {
             _tag: 'AdmitMember',
@@ -320,7 +324,7 @@ export function makeDesktopMemberApprovals(input: {
     }),
     offer: Effect.fnUntraced(function* (mode: 'email' | 'link', expiresAt: number) {
       const view = yield* input.current()
-      const device = view.inspectState().devices.get(hex(input.signer.publicKey.toBytes()))
+      const device = deviceByTransportKey(view.inspectState(), input.signer.publicKey)
       const member = device && view.inspectState().members.get(hex(device.membershipId.toBytes()))
       if (device?.kind !== 'personal' || !member || !['owner', 'admin'].includes(member.role))
         return yield* Effect.fail(fail('unauthorized'))
@@ -360,9 +364,10 @@ export function makeDesktopMemberApprovals(input: {
       )
       const view = yield* input.current()
       if (!proof.genesis.equals(input.genesis)) return yield* Effect.fail(fail('conflict'))
-      const admitted = view
-        .inspectState()
-        .devices.get(hex(proof.request.keyBundle.transportPublicKey))
+      const admitted = deviceByTransportKey(
+        view.inspectState(),
+        proof.request.keyBundle.transportPublicKey
+      )
       if (admitted) {
         const member = view.inspectState().members.get(hex(admitted.membershipId.toBytes()))
         if (

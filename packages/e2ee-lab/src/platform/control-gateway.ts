@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { openSqliteStore } from '@lody/e2ee-core/internal';
 import { Data, Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { type LedgerCheckpoint } from '@lody/e2ee-core';
+import { type LedgerTip } from '@lody/e2ee-core';
 import {
   selfServiceChargeBytes,
   selfServiceRetryAt,
@@ -10,6 +10,7 @@ import {
 } from '@lody/e2ee-core/host';
 import {
   decodeRecord,
+  deviceIdHex,
   deviceTransportKey,
   extendLedger,
   hashRecordBytes,
@@ -42,7 +43,7 @@ export function makeLabControlGateway(input: {
   readonly quotaPath: string;
   readonly genesis: Bytes.GenesisHash;
   readonly stream: LedgerSubmissionStream;
-  readonly checkpoint: () => Effect.Effect<LedgerCheckpoint, unknown>;
+  readonly checkpoint: () => Effect.Effect<LedgerTip, unknown>;
   /** Persist the host's newly observed signed suffix before replying. A failed
    * confirmation leaves the caller's original P09 operation recoverable. */
   readonly afterAppend?: () => Effect.Effect<void, unknown>;
@@ -107,10 +108,7 @@ export function makeLabControlGateway(input: {
         throw new LabControlGatewayError({ code: 'invalid-record' });
       const bytes = Result.getOrThrow(selfServiceChargeBytes(record));
       if (bytes === null) return;
-      const signer = deviceTransportKey(view, decoded.body.signer);
-      const member =
-        Result.isSuccess(signer) &&
-        view.inspectState().devices.get(Buffer.from(signer.success.toBytes()).toString('hex'));
+      const member = view.inspectState().devices.get(deviceIdHex(decoded.body.signer));
       if (!member) throw new LabControlGatewayError({ code: 'unauthorized' });
       const id = originalId(record);
       if (quota.prepare('SELECT 1 FROM ledger_write_quota WHERE original = ?').get(id)) return;

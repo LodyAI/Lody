@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { type LedgerView } from '@lody/e2ee-core';
 import { decodeRecord, hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import { getCommittedEpochStagingKey } from '@lody/e2ee-core/protocol';
@@ -423,11 +424,10 @@ export const runLabScenario = Effect.fn('Lab.runScenario')(function* (input: {
             for (const row of actorConfiguration)
               if (
                 row.behavior === 'insider' &&
-                observed
-                  .inspectState()
-                  .devices.has(
-                    Buffer.from(fixture.devices.get(row.id)!.publicKey.toBytes()).toString('hex')
-                  )
+                deviceByTransportKey(
+                  observed.inspectState(),
+                  fixture.devices.get(row.id)!.publicKey
+                ) !== undefined
               )
                 retainedInsiderViews.set(row.id, observed);
             const index = observedActions++;

@@ -7,7 +7,7 @@ import {
   hashRecordBytes,
   requireLedgerContinuation,
   verifyLedgerEffect,
-  type LedgerCheckpoint,
+  type LedgerTip,
   type LedgerView,
 } from '../../internal/ledger';
 import { makeLedgerStreamReader, type LedgerStreamReader } from './ledger-feed-source';
@@ -57,7 +57,7 @@ export interface StreamsLedgerLogOptions {
   readonly stream: LedgerSubmissionStream;
   /** The checkpoint the log is expected to reach, chosen independently of the stream (for
    * example from the application's verified feed). A stream that ends elsewhere fails. */
-  readonly checkpoint: () => Effect.Effect<LedgerCheckpoint, unknown>;
+  readonly checkpoint: () => Effect.Effect<LedgerTip, unknown>;
   /** Upper bounds on a full read. */
   readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
 }
@@ -157,7 +157,7 @@ export function makeStreamsLedgerLog(
       }).pipe(Effect.mapError(fail));
     const appendCas = (
       requested: Bytes.GenesisHash,
-      expected: LedgerCheckpoint,
+      expected: LedgerTip,
       source: Uint8Array,
       evidenceInput: Uint8Array | null
     ) =>

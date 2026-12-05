@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { appendFileSync } from 'node:fs';
 import { openSqliteConnection } from '@lody/e2ee-core/internal';
 import { createHash } from 'node:crypto';
@@ -494,10 +495,10 @@ const program = Effect.scoped(
             : null;
         }
         case 'revoke': {
-          const key = Buffer.from(hash(targets[String(command.target)]!.signingKey)).toString(
-            'hex'
+          const target = deviceByTransportKey(
+            (yield* session.refresh()).view.inspectState(),
+            hash(targets[String(command.target)]!.signingKey)
           );
-          const target = (yield* session.refresh()).view.inspectState().devices.get(key);
           if (!target)
             return yield* Effect.fail({ _tag: 'LabAttackError', code: 'unknown-target' });
           lastResult = yield* session.submit({ _tag: 'RevokeDevice', target: target.deviceId });

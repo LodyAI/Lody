@@ -6,8 +6,9 @@ import { ContentError } from './foundation/errors';
 import { keyId } from './foundation/identifiers';
 import {
   decodeRecord,
+  deviceByTransportKey,
   hashRecordBytes,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   requireLedgerContinuation,
   type LedgerView,
 } from './ledger';
@@ -59,7 +60,7 @@ export function verifyMachineSharingGeneration(input: {
     )
       return yield* fail('machine-generation-proof-unavailable');
     const state = input.ledger.inspectState();
-    const current = state.devices.get(keyId(input.device.toBytes()));
+    const current = deviceByTransportKey(state, input.device.toBytes());
     if (!current || current.kind !== 'machine' || current.machineId !== input.machineId)
       return yield* fail('policy-generation-mismatch');
     const ownerMembershipId = keyId(current.membershipId.toBytes());
@@ -71,7 +72,7 @@ export function verifyMachineSharingGeneration(input: {
         return yield* fail('machine-generation-proof-unavailable');
       const record = yield* map(decodeRecord(step.record));
       const included = yield* map(
-        hasVerifiedCheckpoint(input.ledger, {
+        hasVerifiedTip(input.ledger, {
           head: hashRecordBytes(record.recordBytes),
           length: step.length,
         })
@@ -125,7 +126,7 @@ export function requireMachineSharingGeneration(
     const row = generations.get(proof);
     if (!row || Result.isFailure(requireLedgerContinuation(row.ledger, ledger)))
       return yield* fail('policy-generation-mismatch');
-    const current = ledger.inspectState().devices.get(keyId(row.device.toBytes()));
+    const current = deviceByTransportKey(ledger.inspectState(), row.device.toBytes());
     if (
       !current ||
       current.kind !== 'machine' ||

@@ -46,7 +46,7 @@ export class E2eeHistoryError extends Error {
   }
 }
 
-export interface ObservedLedgerCheckpoint {
+export interface ObservedLedgerTip {
   genesisHash: string;
   headHash: string;
   length: number;
@@ -68,7 +68,7 @@ export function appendLedgerHistory(
     workspaceId: string;
     genesisHash: string;
     localPin: string | null;
-    observed?: ObservedLedgerCheckpoint | null;
+    observed?: ObservedLedgerTip | null;
   }
 ): VerifiedLedgerHistory {
   const start = previous?.view.length ?? 0;

@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Data, Effect, Result, Schema } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
 import { checkEpochStageRequest } from '@lody/e2ee-core/host';
@@ -96,7 +97,7 @@ export const dispatchLabEpochStaging = Effect.fnUntraced(function* (input: {
   const view = yield* ledger();
   const org = hex(genesis.toBytes()),
     device = hex(principal.toBytes());
-  const current = view.inspectState().devices.get(device);
+  const current = deviceByTransportKey(view.inspectState(), device);
   if (!view.genesis.equals(genesis) || !bound?.equals(genesis) || !current)
     return yield* fail('unauthorized');
   if (request.op === 'stage') {

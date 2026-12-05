@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from './keys/fixture';
 import * as Envelopes from '@lody/e2ee-core/protocol';
 import * as EpochKeys from '@lody/e2ee-core/protocol';
@@ -489,7 +490,7 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
         })
       )
     ).toMatchObject({ code: 'unauthorized' });
-    expect(f.view().inspectState().devices.has(hex(f.phone.raw))).toBe(false);
+    expect(!!deviceByTransportKey(f.view().inspectState(), f.phone.raw)).toBe(false);
   });
   it('permits machine key forwarding but rejects Recovery as a sender', async () => {
     for (const kind of [1, 2] as const) {

@@ -81,7 +81,7 @@ export type {
   WorkspaceModeDescriptor,
   E2eeWorkspaceCreateRequest,
   E2eeWorkspaceCreateResult,
-  E2eeLedgerCheckpoint,
+  E2eeLedgerTip,
   E2eeWorkspaceLedgerHead,
   E2eeDeviceProfile,
   E2eeDeviceProfileUpdate,

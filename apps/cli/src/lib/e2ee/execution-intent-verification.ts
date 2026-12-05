@@ -17,6 +17,7 @@ type LedgerState = {
     {
       readonly machineId?: string;
       readonly kind?: string;
+      readonly keyBundle: { readonly transportPublicKey: Uint8Array };
       readonly membershipId: { toBytes(): Uint8Array };
     }
   >;
@@ -28,6 +29,8 @@ type OpenedDispatch = {
 };
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+const deviceByTransportKey = (state: LedgerState, key: string) =>
+  [...state.devices.values()].find((device) => hex(device.keyBundle.transportPublicKey) === key);
 const refused = (reason: RefusedExecutionOriginal['reason']): RefusedExecutionOriginal => ({
   state: 'refused',
   reason,
@@ -88,7 +91,7 @@ export function makeVerifiedExecutionIntent(options: {
     Effect.gen(function* () {
       if (options.isClosed() || intent.workspaceId !== options.workspaceId) return undefined;
       let state = (yield* options.ledger()).inspectState();
-      const machineId = state.devices.get(options.selfDevice)?.machineId;
+      const machineId = deviceByTransportKey(state, options.selfDevice)?.machineId;
       if (!machineId) return refused('e2ee_machine_not_member');
       const row =
         source && 'readUserTurn' in source
@@ -148,7 +151,7 @@ export function makeVerifiedExecutionIntent(options: {
         return refused('e2ee_signature_invalid');
       const signer = hex(decoded.signer);
       const member = (current: LedgerState) => {
-        const device = current.devices.get(signer);
+        const device = deviceByTransportKey(current, signer);
         if (!device || device.kind === 'recovery') return undefined;
         return current.members.get(hex(device.membershipId.toBytes()));
       };
@@ -178,12 +181,12 @@ export function makeVerifiedExecutionIntent(options: {
           ? {
               humanMemberInput:
                 decoded.kind === E2EE_INTENT_KIND.memberInput &&
-                state.devices.get(signer)?.kind === 'personal',
+                deviceByTransportKey(state, signer)?.kind === 'personal',
             }
           : {}),
         requesterDevice: signer,
         requesterCryptoUserId: hex(found.userId.toBytes()),
-        ...(state.devices.get(signer)?.kind === 'machine'
+        ...(deviceByTransportKey(state, signer)?.kind === 'machine'
           ? { machineAuthored: true as const }
           : {}),
         ...(schedule?.success ? { schedule: schedule.data } : {}),

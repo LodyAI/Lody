@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature'
 import {
   Bytes,
@@ -1262,7 +1263,7 @@ for (const damaged of [false, true, 'header'])
             assert.equal(during.updatePending, true)
             assert.equal(during.updateInProgress, true)
             assert.equal((yield* owner.host.managementState(workspaceId)).updateInProgress, false)
-            assert.equal(view.inspectState().devices.has(target), false)
+            assert.equal(deviceByTransportKey(view.inspectState(), target) !== undefined, false)
             assert.equal(view.inspectState().epoch.rotationRequired, true)
             assert.equal(
               Result.isFailure(

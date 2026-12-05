@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature'
 import {
   BackendError,
@@ -309,7 +310,7 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       )
       const memberKey = decodeMemberKeyPackage(original.keyPackageHex).request.keyBundle
         .transportPublicKey
-      const memberState = view.inspectState().devices.get(hex(memberKey))
+      const memberState = deviceByTransportKey(view.inspectState(), hex(memberKey))
       assert.equal(
         view.inspectState().members.get(hex(memberState.membershipId.toBytes())).role,
         'member'

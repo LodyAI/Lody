@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Deferred, Effect, Fiber, Result } from 'effect';
 import * as P from '@lody/e2ee-core/protocol';
@@ -95,7 +96,7 @@ async function fixture() {
         });
     });
     const admissionChain: P.MachineSharingAdmission[] = [];
-    let key: string | null = hex(view.inspectState().devices.get(hex(device))!.deviceId);
+    let key: string | null = hex(deviceByTransportKey(view.inspectState(), device)!.deviceId);
     while (key !== null) {
       const step: P.MachineSharingAdmission & { replaces: string | null } = byKey.get(key)!;
       admissionChain.unshift(step);

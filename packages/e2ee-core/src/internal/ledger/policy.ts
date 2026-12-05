@@ -15,10 +15,8 @@ export interface Member {
   readonly role: Role;
 }
 /**
- * A current device. Until device-signed objects move to deviceIds, current
- * devices are keyed by their Ed25519 transport key (the key content frames,
- * envelopes and intents still name); `deviceId` and `keyBundle` carry the
- * post-quantum identity that ledger records use.
+ * A current device, identified by `deviceId`. Until phase 4G, content frames,
+ * envelopes and intents still name its Ed25519 transport key from `keyBundle`.
  */
 export interface Device {
   readonly deviceId: Bytes.DeviceId;
@@ -29,6 +27,12 @@ export interface Device {
   /** Present exactly for machine devices, including their historical binding. */
   readonly machineId?: string;
 }
+declare const deviceIdHexBrand: unique symbol;
+/** Lowercase hex of a deviceId: the key of {@link LedgerState.devices} and the argument of `classifyDevice`. */
+export type DeviceIdHex = string & { readonly [deviceIdHexBrand]: true };
+/** The {@link DeviceIdHex} of a deviceId. */
+export const deviceIdHex = (deviceId: Bytes.DeviceId | Uint8Array): DeviceIdHex =>
+  keyId(deviceId instanceof Uint8Array ? deviceId : deviceId.toBytes()) as DeviceIdHex;
 /** Detached snapshot of the state a verified view describes: owner, members, devices and epoch. */
 export interface LedgerState {
   readonly genesis: Bytes.GenesisHash;
@@ -36,14 +40,39 @@ export interface LedgerState {
   /** Monotonic supported protocol extensions declared by prior authorized records. */
   readonly capabilities: readonly number[];
   readonly members: ReadonlyMap<string, Member>;
-  /** Current devices keyed by lowercase hex of their Ed25519 transport key. */
-  readonly devices: ReadonlyMap<string, Device>;
+  /** Current devices keyed by lowercase hex of their deviceId. */
+  readonly devices: ReadonlyMap<DeviceIdHex, Device>;
   readonly epoch: {
     readonly number: number;
     readonly keyCommitment: Bytes.EpochCommitment;
     readonly rotationRequired: boolean;
   };
 }
+/**
+ * The current device whose Ed25519 transport key is `key` (bytes or lowercase
+ * hex), or `undefined`. Device objects still signed with the transport key
+ * resolve their signer here; `devices` itself is keyed by deviceId.
+ */
+export function deviceByTransportKey(
+  state: LedgerState,
+  key: Bytes.SigningPublicKey | Uint8Array | string
+): Device | undefined {
+  const wanted =
+    typeof key === 'string' ? key : keyId(key instanceof Uint8Array ? key : key.toBytes());
+  const replayed = transportIndexes.get(state);
+  if (replayed) {
+    const device = stateGet(replayed, wanted);
+    return device && inspectedDevice(device);
+  }
+  for (const device of state.devices.values())
+    if (transportKeyHex(device) === wanted) return device;
+  return undefined;
+}
+const transportIndexes = new WeakMap<LedgerState, HashMap.HashMap<string, Device>>();
+const transportHexes = new WeakMap<Device, string>();
+/** Lowercase hex of a device's Ed25519 transport key, the identity device objects still use until phase 4G. */
+export const transportKeyHex = (device: Device): string =>
+  transportHexes.get(device) ?? keyId(device.keyBundle.transportPublicKey);
 /** Identity established at admission, retained after revocation/role changes. */
 export interface HistoricalContentAuthor {
   /** Ed25519 transport key that signs device objects until they move to deviceIds. */
@@ -317,23 +346,33 @@ function inspectedDevice(device: Device): Device {
       }) as Device
     );
     inspectedDevices.set(device, wrapper);
+    transportHexes.set(wrapper, keyId(keyBundle.transportPublicKey));
+    deviceIdHexes.set(wrapper, deviceIdHex(device.deviceId));
   }
   return wrapper;
 }
+const deviceIdHexes = new WeakMap<Device, DeviceIdHex>();
 /**
  * Detached inspection: every key byte array is a fresh copy (made when read),
  * so a caller that edits the result cannot change the keys later replay
  * verifies against. Byte wrappers (`OwnedBytes`) already own private copies.
  */
 export function inspectState(s: InternalState): LedgerState {
-  return Object.freeze({
+  const devices = new Map<DeviceIdHex, Device>();
+  for (const [, device] of s.devices) {
+    const inspected = inspectedDevice(device);
+    devices.set(deviceIdHexes.get(inspected)!, inspected);
+  }
+  const state: LedgerState = Object.freeze({
     genesis: s.genesis,
     owner: s.owner,
     capabilities: Object.freeze([...s.capabilities].sort((a, b) => a - b)),
     members: new Map(s.members),
-    devices: new Map([...s.devices].map(([key, device]) => [key, inspectedDevice(device)])),
+    devices,
     epoch: s.epoch,
   });
+  transportIndexes.set(state, s.devices);
+  return state;
 }
 function canGovern(s: InternalState, membership: string, excluding?: string): boolean {
   return [...s.devices].some(

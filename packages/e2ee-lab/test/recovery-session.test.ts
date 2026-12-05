@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -235,9 +236,7 @@ it('uses an active Recovery device to durably enroll its own new personal device
           expect(signatures).toBe(1);
           const restored = (yield* reopened.current()).view;
           expect(restored.head.equals(hashRecordBytes(captured[0]!))).toBe(true);
-          const personal = restored
-            .inspectState()
-            .devices.get(Buffer.from(replacement.publicKey.toBytes()).toString('hex'));
+          const personal = deviceByTransportKey(restored.inspectState(), replacement.publicKey);
           expect(personal?.kind).toBe('personal');
           expect(personal?.membershipId.equals(membershipId)).toBe(true);
           expect(
@@ -292,19 +291,16 @@ it('uses an active Recovery device to durably enroll its own new personal device
           expect(statuses).toEqual([200]);
           expect(captured).toHaveLength(beforeAttempts);
           expect(
-            (yield* reopened.current()).view
-              .inspectState()
-              .devices.has(Buffer.from(recovery.publicKey.toBytes()).toString('hex'))
+            deviceByTransportKey(
+              (yield* reopened.current()).view.inspectState(),
+              recovery.publicKey
+            ) !== undefined
           ).toBe(false);
           expect(Result.isFailure(yield* Effect.result(reopened.keyRound()))).toBe(true);
           expect(f.records).toEqual(retained);
           const remains = f.view().inspectState();
-          expect(
-            remains.devices.has(Buffer.from(replacement.publicKey.toBytes()).toString('hex'))
-          ).toBe(true);
-          expect(
-            remains.devices.has(Buffer.from(recovery.publicKey.toBytes()).toString('hex'))
-          ).toBe(false);
+          expect(deviceByTransportKey(remains, replacement.publicKey) !== undefined).toBe(true);
+          expect(deviceByTransportKey(remains, recovery.publicKey) !== undefined).toBe(false);
         })
       )
     );

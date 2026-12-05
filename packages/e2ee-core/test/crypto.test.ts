@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import {
   admitDeviceOperation,
   admitMemberOperation,
@@ -2332,7 +2333,7 @@ describe('ledger-bound signed document workflows', () => {
     const produced = await Effect.runPromise(
       Snapshots.signLedgerSnapshot({ signer: f.owner.signer, ledger: () => Effect.succeed(full) })
     );
-    const device = full.inspectState().devices.get(hex(f.owner.raw))!;
+    const device = deviceByTransportKey(full.inspectState(), f.owner.raw)!;
     const trust: Snapshots.SnapshotTrust = {
       source: 'external-confirmation',
       genesis: full.genesis,

@@ -64,6 +64,9 @@ import {
   getCommittedEpochStagingKey,
   type EpochStagedGroup,
   envelopeRouting,
+  deviceByTransportKey,
+  deviceIdHex,
+  transportKeyHex,
 } from '@lody/e2ee-core/protocol';
 import {
   DeviceIdentity,
@@ -271,7 +274,7 @@ function memberRelayAccess(access: { workspaceId: string; credential: string }) 
 function memberRequestFor(keyPackageHex: string, accountId: string): E2eeMemberRequest {
   const { request } = decodeMemberKeyPackage(keyPackageHex);
   const signingPublicKey = toHex(request.keyBundle.transportPublicKey);
-  const admitted = view().inspectState().devices.has(signingPublicKey);
+  const admitted = !!deviceByTransportKey(view().inspectState(), signingPublicKey);
   return {
     id: 'relay-join',
     workspaceId: offer.workspaceId,
@@ -365,7 +368,7 @@ const ledgerSignerOf = (device: BrowserDevice, seed: number) =>
 const ownerDeviceId = () => Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId));
 /** The deviceId records use for a current device named by its transport key hex. */
 const currentDeviceId = (transportKeyHex: string) =>
-  view().inspectState().devices.get(transportKeyHex)!.deviceId;
+  deviceByTransportKey(view().inspectState(), transportKeyHex)!.deviceId;
 /** The owner's other device publishes epoch 1, the next key 0x72 sealed under epoch 0's. */
 const remoteRotation = () =>
   Effect.gen(function* () {
@@ -597,7 +600,7 @@ export async function boot(
                 memberRelay.readAs && listed === memberRelay.item
                   ? { ...memberRelay.readAs, requestId }
                   : listed;
-              const admitted = view().inspectState().devices.has(item.signingPublicKey);
+              const admitted = !!deviceByTransportKey(view().inspectState(), item.signingPublicKey);
               return { ...item, state: admitted ? ('committed' as const) : item.state };
             }),
           reject: (access) =>
@@ -639,7 +642,7 @@ export async function boot(
         contentToken: (binding, credential, request) =>
           Effect.gen(function* () {
             const current = view();
-            if (!current.inspectState().devices.has(toHex(binding.device.toBytes())))
+            if (!current.inspectState().devices.has(deviceIdHex(binding.deviceId)))
               return yield* Effect.fail(new Error('not admitted'));
             const claim = decodePersonalRequest(localStorage.getItem('last-request')!);
             if (toHex(sha256(credential)) !== claim.credentialHash)
@@ -830,7 +833,7 @@ export async function boot(
                   }
                   events.push('fetch');
                   const current = view(),
-                    target = current.inspectState().devices.get(toHex(binding.device.toBytes()));
+                    target = current.inspectState().devices.get(deviceIdHex(binding.deviceId));
                   if (
                     !target ||
                     (epoch > 0 && !(epoch === 1 && localStorage.getItem('current-mailbox') === '1'))
@@ -1864,7 +1867,9 @@ export async function invoke(action: string) {
               locator = Result.getOrThrow(getCommittedEpochStagingKey(current, epoch)),
               next = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(0x72)));
             const envelopes = [];
-            for (const recipient of current.inspectState().devices.keys()) {
+            for (const recipient of [...current.inspectState().devices.values()].map(
+              transportKeyHex
+            )) {
               const frame = yield* prepareEpochEnvelope({
                 context: {
                   genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
@@ -2042,12 +2047,13 @@ export async function bootRuntime(withSharing = false) {
                         };
                         const read = Effect.fnUntraced(function* (machineId: string) {
                           const policyLedger = yield* ledger.current(),
-                            machines = [...policyLedger.inspectState().devices].filter(
-                              ([, d]) => d.kind === 'machine' && d.machineId === machineId
+                            machines = [...policyLedger.inspectState().devices.values()].filter(
+                              (d) => d.kind === 'machine' && d.machineId === machineId
                             );
                           if (machines.length !== 1)
                             return yield* Effect.fail(new Error('wrong machine'));
-                          const [machineKey, machine] = machines[0];
+                          const machine = machines[0]!,
+                            machineKey = transportKeyHex(machine);
                           const generation = yield* Effect.fromResult(
                             verifyMachineSharingGeneration({
                               ledger: policyLedger,
@@ -2811,7 +2817,10 @@ export async function runtimeInvoke(action: string) {
         value = true;
         break;
       case 'memberSecondAdmitted':
-        value = view().inspectState().devices.has(memberRelay.others[0]!.signingPublicKey);
+        value = !!deviceByTransportKey(
+          view().inspectState(),
+          memberRelay.others[0]!.signingPublicKey
+        );
         break;
       case 'memberFailNextAppend':
         failNextAppend = true;
@@ -2827,7 +2836,7 @@ export async function runtimeInvoke(action: string) {
         value = true;
         break;
       case 'memberAdmitted':
-        value = view().inspectState().devices.has(memberRelay.item!.signingPublicKey);
+        value = !!deviceByTransportKey(view().inspectState(), memberRelay.item!.signingPublicKey);
         break;
       // The mailbox refuses every envelope; only the applicant's slot reports its stores.
       case 'memberRefuseKeys':
@@ -3346,9 +3355,9 @@ export async function recoverBrowser(
         }
         const reference = (yield* vault.readIndex()).value.entries[0];
         if (options.revokedRecovery) {
-          const recovery = [...view().inspectState().devices].find(
-            ([, row]) => row.kind === 'recovery'
-          )![0];
+          const recovery = transportKeyHex(
+            [...view().inspectState().devices.values()].find((row) => row.kind === 'recovery')!
+          );
           const proposal = yield* Effect.fromResult(
             prepareLedgerCommand(view(), ownerDeviceId(), {
               _tag: 'RevokeDevice',
@@ -3447,14 +3456,14 @@ export async function recoverBrowser(
             const denied = yield* Effect.result(
               Effect.tryPromise(() => runtime.revokeDevice!(offer.workspaceId, selfKey))
             );
-            const stillAdmitted = view().inspectState().devices.has(selfKey);
+            const stillAdmitted = !!deviceByTransportKey(view().inspectState(), selfKey);
             yield* Effect.tryPromise(() =>
               runtime.revokeDevice!(offer.workspaceId, selfKey, { confirmedRecoveryOnly: true })
             );
             return {
               ok: true,
               guarded: Result.isFailure(denied) && stillAdmitted,
-              removed: !view().inspectState().devices.has(selfKey),
+              removed: !deviceByTransportKey(view().inspectState(), selfKey),
             };
           }
 
@@ -3592,7 +3601,7 @@ export async function recoverBrowser(
         const current = yield* session.ledgerState();
         const device = (yield* Context.get(baseContext, ClientInstallationStore).read())!.binding
           .device;
-        const devices = view().inspectState().devices;
+        const state = view().inspectState();
         const progress = journal.get(`restore-progress/${offer.workspaceId}`);
         const document = yield* session.document('document:recovered', 'loro');
         const frame = yield* document.seal({
@@ -3618,8 +3627,8 @@ export async function recoverBrowser(
             ? {
                 replaced:
                   toHex(device.toBytes()) !== revokedKey &&
-                  devices.has(toHex(device.toBytes())) &&
-                  !devices.has(revokedKey),
+                  !!deviceByTransportKey(state, device) &&
+                  !deviceByTransportKey(state, revokedKey),
               }
             : {}),
         };
