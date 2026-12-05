@@ -53,7 +53,7 @@ jobs:
         run: pnpm e2e:check
 
       - name: Build OSS desktop and bundled CLI
-        run: pnpm e2e:build
+        run: pnpm e2e:build:full
 
       - name: Run resource scout
         id: scout

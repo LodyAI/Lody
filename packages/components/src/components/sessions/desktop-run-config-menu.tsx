@@ -261,15 +261,17 @@ function ValueSubTrigger({
   value,
   icon,
   disabled = false,
+  testId,
 }: {
   label: string;
   value: string | null;
   /** Rides beside the value, for a row whose value has a mark of its own. */
   icon?: ReactNode;
   disabled?: boolean;
+  testId?: string;
 }) {
   return (
-    <Menu.SubmenuTrigger disabled={disabled}>
+    <Menu.SubmenuTrigger data-testid={testId} disabled={disabled}>
       {label}
       <span {...stylex.props(styles.rowValue)}>
         {icon}
@@ -912,6 +914,7 @@ export function DesktopRunConfigMenu({
                 type="button"
                 aria-label={runConfigButtonAriaLabel}
                 aria-disabled
+                data-testid="run-config-trigger"
                 data-run-config-trigger=""
                 data-agent-config-id={selectedAgentConfig?.id}
                 data-machine-id={selectedAgentConfig?.machineId}
@@ -926,6 +929,7 @@ export function DesktopRunConfigMenu({
       ) : (
         <Menu.Trigger
           aria-label={runConfigButtonAriaLabel}
+          data-testid="run-config-trigger"
           data-run-config-trigger=""
           data-agent-config-id={selectedAgentConfig?.id}
           data-machine-id={selectedAgentConfig?.machineId}
@@ -981,6 +985,7 @@ export function DesktopRunConfigMenu({
             ) : (
               <Menu.Submenu>
                 <ValueSubTrigger
+                  testId="run-config-role-trigger"
                   label={roleLabel}
                   value={selectedRole?.name ?? t('chat.runConfig.roles.none', 'None')}
                   icon={
@@ -1026,7 +1031,11 @@ export function DesktopRunConfigMenu({
               </Menu.Item>
             ) : (
               <Menu.Submenu>
-                <ValueSubTrigger label={agentLabel} value={selectedAgentConfig?.name ?? null} />
+                <ValueSubTrigger
+                  testId="run-config-agent-trigger"
+                  label={agentLabel}
+                  value={selectedAgentConfig?.name ?? null}
+                />
                 <Menu.Content
                   {...submenuPlacement}
                   {...COMPACT_OPTION_SUBMENU_BOUNDS}

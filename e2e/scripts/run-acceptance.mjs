@@ -59,7 +59,7 @@ const SUBJECTS = {
     scenarios: [SCENARIOS.work],
   },
   'desktop-lifecycle': {
-    tags: '@P0 or @P1',
+    tags: '@P0|@P1',
     requirement:
       'The real OSS desktop satisfies bootstrap, Session, Review, and Work lifecycle acceptance checks.',
     scenarios: Object.values(SCENARIOS),
@@ -178,7 +178,7 @@ if (retainedPathInput) {
 
 const result = spawnSync(
   process.execPath,
-  [packageManagerEntry, 'exec', 'cucumber-js', '--config', 'cucumber.mjs', '--tags', subject.tags],
+  [packageManagerEntry, 'exec', 'playwright', 'test', '--grep', subject.tags],
   {
     cwd: process.cwd(),
     env: { ...process.env, LODY_ACCEPTANCE_ROUND_ID: roundId },

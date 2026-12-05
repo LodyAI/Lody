@@ -88,7 +88,7 @@ void test('excludes an active claim and advances to the next candidate', () => {
 });
 
 void test('returns queue-empty instead of inventing a journey', () => {
-  const task = create([journey({ state: 'active', feature: 'src/features/lifecycle.feature' })]);
+  const task = create([journey({ state: 'active', feature: 'src/specs/lifecycle.spec.ts' })]);
   assert.equal(task.disposition, 'queue-empty');
   assert.equal(task.candidate, undefined);
 });

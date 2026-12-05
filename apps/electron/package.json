@@ -19,6 +19,7 @@
     "preview:local": "electron-vite preview --skipBuild --mode oss",
     "build:cli": "node scripts/build-cli.mjs",
     "build:app": "pnpm run typecheck && node scripts/build-app.mjs",
+    "build:e2e": "node scripts/build-e2e-fast.mjs",
     "build": "pnpm run build:cli && pnpm run sync:cli && pnpm run build:app",
     "postinstall": "node scripts/postinstall.mjs",
     "sync:cli": "node scripts/sync-cli-dist.mjs",
