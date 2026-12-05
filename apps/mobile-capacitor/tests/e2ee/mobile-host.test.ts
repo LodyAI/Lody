@@ -385,23 +385,24 @@ async function fixture() {
     }
     const recipient = request?.signingPublicKey ?? pairedDevice ?? memberKey();
     if (!recipient) throw new Error('missing request');
+    const recipientId = () => deviceByTransportKey(current().inspectState(), recipient)?.deviceId;
     if (name === 'e2eeMailbox:fetch') {
-      if (!deviceByTransportKey(current().inspectState(), recipient))
-        throw new Error('not approved');
+      const target = recipientId();
+      if (!target) throw new Error('not approved');
       const frame = await run(
         prepareEpochEnvelope({
           context: {
             genesis: signed.genesis,
             epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-            sender: desktop.publicKey,
-            recipient: Result.getOrThrow(Bytes.signingPublicKey(raw(recipient))),
+            sender: desktopId,
+            recipient: target,
           },
           key: epoch,
-          signer: desktop,
+          signer: desktopLedger,
           ledger: () => Effect.succeed(current()),
         })
       );
-      return { items: [{ sender: offer.endorser, frameHex: hex(frame) }], next: null };
+      return { items: [{ sender: hex(desktopId.toBytes()), frameHex: hex(frame) }], next: null };
     }
     if (name === 'e2eeMailbox:report') {
       await run(
@@ -409,7 +410,7 @@ async function fixture() {
           authenticateInstallationReport({
             view: current(),
             genesis: signed.genesis,
-            authenticatedRecipient: Result.getOrThrow(Bytes.signingPublicKey(raw(recipient))),
+            authenticatedRecipient: recipientId()!,
             report: raw(String(input.reportHex)),
           })
         )
