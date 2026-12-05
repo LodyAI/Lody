@@ -197,11 +197,17 @@ const readManifest = (access: RouteAccess, budget: number, expectedStateDigest: 
     )
   );
 
+type ReserveResult =
+  | { readonly status: 'reserved' }
+  | { readonly status: 'cached'; readonly data: Uint8Array }
+  | { readonly status: 'contended' }
+  | { readonly status: 'exhausted' };
+
 const readChunk = (
   access: RouteAccess,
   download: SnapshotDownload,
   hooks?: {
-    readonly reserve?: (expectedLen: number) => boolean;
+    readonly reserve?: (index: number, expectedLen: number) => ReserveResult;
     readonly settle?: (
       reservedLen: number,
       actualBytes: number,
@@ -214,7 +220,20 @@ const readChunk = (
     const index = download.next();
     const expectedLen = download.chunkLength(index);
     if (download.remaining() < expectedLen) return Effect.fail(failed('oversize'));
-    if (hooks?.reserve && !hooks.reserve(expectedLen)) return Effect.fail(failed('oversize'));
+    const reserved = hooks?.reserve
+      ? hooks.reserve(index, expectedLen)
+      : { status: 'reserved' as const };
+    if (reserved.status === 'cached') {
+      const charged = download.charge(reserved.data.byteLength);
+      if (Result.isFailure(charged)) return Effect.fail(failed('oversize'));
+      return Effect.fromResult(
+        Result.mapError(download.accept(index, reserved.data), (error) =>
+          failed('invalid', error.code)
+        )
+      ).pipe(Effect.as(reserved.data));
+    }
+    if (reserved.status === 'exhausted') return Effect.fail(failed('oversize'));
+    if (reserved.status === 'contended') return Effect.fail(failed('unavailable'));
     let actualBytes = 0;
     let settled = false;
     const settleOnce = (
@@ -368,12 +387,29 @@ export function makeCliLedgerJoinSource(options: {
       db.close();
     }
   };
-  const reserveChunk = (digestHex: string, expectedLen: number, cap: number): boolean => {
-    if (!options.persistence) return true;
+  const reserveChunk = (
+    digestHex: string,
+    index: number,
+    expectedLen: number,
+    cap: number,
+    totalBytes: number
+  ): ReserveResult => {
+    if (!options.persistence) return { status: 'reserved' };
     const db = openSnapshotDownloadsDb(options.persistence.directory);
     try {
       db.exec('BEGIN IMMEDIATE');
       try {
+        const cachedRow = db
+          .prepare(
+            'SELECT data FROM chunks WHERE session_id=? AND state_digest=? AND chunk_index=?'
+          )
+          .get(options.persistence.pairingSessionId, digestHex, index) as
+          | { data?: unknown }
+          | undefined;
+        if (cachedRow?.data instanceof Uint8Array) {
+          db.exec('COMMIT');
+          return { status: 'cached', data: new Uint8Array(cachedRow.data) };
+        }
         const row = db
           .prepare(
             'SELECT budget,consumed,reserved,exhausted FROM downloads WHERE session_id=? AND state_digest=?'
@@ -383,18 +419,22 @@ export function makeCliLedgerJoinSource(options: {
           | undefined;
         if (!row) {
           db.exec('COMMIT');
-          return true;
+          return { status: 'reserved' };
         }
-        const effectiveCap = Math.min(row.budget, cap);
-        if (row.exhausted === 1 || row.consumed + row.reserved + expectedLen > effectiveCap) {
+        const effectiveCap = Math.min(row.budget, cap, totalBytes);
+        if (row.exhausted === 1 || row.consumed + expectedLen > effectiveCap) {
           db.exec('COMMIT');
-          return false;
+          return { status: 'exhausted' };
+        }
+        if (row.consumed + row.reserved + expectedLen > effectiveCap) {
+          db.exec('COMMIT');
+          return { status: 'contended' };
         }
         db.prepare(
           'UPDATE downloads SET reserved=reserved+? WHERE session_id=? AND state_digest=?'
         ).run(expectedLen, options.persistence.pairingSessionId, digestHex);
         db.exec('COMMIT');
-        return true;
+        return { status: 'reserved' };
       } catch (error) {
         db.exec('ROLLBACK');
         throw error;
@@ -493,9 +533,9 @@ export function makeCliLedgerJoinSource(options: {
         if (Result.isFailure(download.accept(chunkRow.chunk_index, chunkRow.data))) break;
         chunkBytes += chunkRow.data.byteLength;
       }
-      const extraConsumed = Math.max(0, totalCharged - chunkBytes);
+      const extraConsumed = Math.max(0, row.consumed - chunkBytes);
       if (extraConsumed > 0 && Result.isFailure(download.charge(extraConsumed))) {
-        return { exhausted: true, consumed: totalCharged, budget: row.budget };
+        return { exhausted: true, consumed: row.consumed, budget: row.budget };
       }
       return {
         manifest: manifestRes.success,
@@ -638,7 +678,14 @@ export function makeCliLedgerJoinSource(options: {
             if (options.signal?.aborted) return yield* new LedgerLogError({});
             const chunk = yield* Effect.result(
               readChunk(routeAccess, active.download, {
-                reserve: (expectedLen) => reserveChunk(digestHex, expectedLen, active!.budget),
+                reserve: (index, expectedLen) =>
+                  reserveChunk(
+                    digestHex,
+                    index,
+                    expectedLen,
+                    active!.budget,
+                    active!.manifest.totalBytes
+                  ),
                 settle: (reservedLen, actualBytes, accepted, exhausted) =>
                   settleChunk(digestHex, reservedLen, actualBytes, accepted, exhausted),
               })

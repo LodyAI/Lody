@@ -14,6 +14,7 @@ import {
   KeyRepair,
   LedgerFeed,
   VerifiedLedger,
+  VerifiedLedgerError,
   upgradeHaltOf,
 } from '@lody/e2ee-core';
 import {
@@ -748,10 +749,26 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     );
   const guard = () => (closed ? Effect.fail(failure('closed')) : Effect.void);
   let retainedWriteEpoch: number | undefined;
+  let externalHaltNotified = false;
+  const checkExternalUpgradeHalt = (): number | null => {
+    const external = options.checkWorkspaceUpgradeHalt?.() ?? null;
+    if (external !== null && !externalHaltNotified) {
+      externalHaltNotified = true;
+      executionGeneration += 1;
+      executionAuthority.abort(new Error('e2ee_upgrade_required'));
+      executionAuthority = new AbortController();
+      try {
+        options.onUpgradeRequired?.();
+      } catch {
+        undefined;
+      }
+    }
+    return external;
+  };
   const effectiveUpgradeRequired = () =>
     verified.upgradeRequired().pipe(
       Effect.map((pinStop) => {
-        const external = options.checkWorkspaceUpgradeHalt?.() ?? null;
+        const external = checkExternalUpgradeHalt();
         if (pinStop === null) return external;
         if (external === null) return pinStop;
         return Math.min(pinStop, external);
@@ -832,6 +849,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     status: () => serial.withPermit(status()),
     /** The durable `upgrade-required` stop position, or null; while set nothing is authorized. */
     upgradeRequired: () => effectiveUpgradeRequired(),
+    hasExternalUpgradeHalt: () => checkExternalUpgradeHalt() !== null,
     /** Current verified authority only; execution freshness must come from an authenticated read. */
     executionLedger: () =>
       serial.withPermit(
@@ -846,7 +864,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       serial.withPermit(
         Effect.gen(function* () {
           yield* guard();
-          return yield* verified.current();
+          return (yield* feed.current()).view;
         })
       ),
     pairingEvidence: () =>
@@ -1161,17 +1179,35 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         writeEpoch: 'current',
         signer: options.device.ledgerSigner,
         ledger: () =>
-          verified
-            .current()
-            .pipe(
-              Effect.flatMap((view) =>
-                typeof writeEpoch === 'number' && writeEpoch > view.inspectState().epoch.number
-                  ? Effect.fail(failure('invalid-input'))
-                  : Effect.succeed(view)
-              )
-            ),
-        readEpochKey: (epoch) => history.read(epoch),
-      }).pipe(Effect.provideService(VerifiedLedger, verified)),
+          Effect.gen(function* () {
+            const stop = yield* effectiveUpgradeRequired();
+            if (stop !== null) return yield* failure('upgrade-required');
+            const view = yield* verified.current();
+            if (typeof writeEpoch === 'number' && writeEpoch > view.inspectState().epoch.number) {
+              return yield* failure('invalid-input');
+            }
+            return view;
+          }),
+        readEpochKey: (epoch) =>
+          Effect.gen(function* () {
+            const stop = yield* effectiveUpgradeRequired();
+            if (stop !== null) return yield* failure('upgrade-required');
+            return yield* history.read(epoch);
+          }),
+      }).pipe(
+        Effect.provideService(VerifiedLedger, {
+          ...verified,
+          current: () =>
+            Effect.gen(function* () {
+              const stop = yield* effectiveUpgradeRequired();
+              if (stop !== null) {
+                return yield* new VerifiedLedgerError({ reason: 'upgrade-required' });
+              }
+              return yield* verified.current();
+            }),
+          upgradeRequired: () => effectiveUpgradeRequired(),
+        })
+      ),
     /** This device's execution intent v2 signature and verified ledger claim (formats-v1 §14). */
     signExecutionIntent: (request: E2eeIntentSigningRequest) =>
       guard().pipe(

@@ -5649,16 +5649,29 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             )
             .run(fx.genesisHex, fx.checkpointPosition, fx.checkpointHash, 7);
           haltsDb.close();
+          let peerCancelNotices = 0;
           const reopenedAfterHalt = yield* Effect.promise(() =>
             openCliE2eeWorkspaceLegacy({
               accountId: 'account',
               workspaceId: 'workspace',
               genesisHash: fx.genesisHex,
-              cloud: makeCloud(async () => {
-                throw new Error('offline');
+              cloud: makeCloud(async (input) => {
+                const start = input.fromIndex ?? 0;
+                const end = Math.min(
+                  admittedRecords.length,
+                  start + (input.limit ?? admittedRecords.length)
+                );
+                return {
+                  ...page(admittedRecords, start, end),
+                  workspaceId: 'workspace',
+                  genesisHash: fx.genesisHex,
+                };
               }, fetchMock),
               keyring: noKeyring,
               onUnavailable: () => undefined,
+              onUpgradeRequired: () => {
+                peerCancelNotices++;
+              },
             })
           );
           try {
@@ -5666,6 +5679,14 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             expect((yield* Effect.promise(() => reopenedAfterHalt.status())).upgradeRequired).toBe(
               null
             );
+            const activeGrant = yield* reopenedAfterHalt.authorizeExecution(
+              'workspace',
+              hex(fx.owner.publicKey.toBytes())
+            );
+            expect(activeGrant._tag).toBe('Authorized');
+            if (activeGrant._tag === 'Authorized') {
+              expect(activeGrant.isCurrent()).toBe(true);
+            }
             const peerHaltsDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
             peerHaltsDb
               .prepare(
@@ -5673,6 +5694,10 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               )
               .run(fx.genesisHex, fx.checkpointPosition, fx.checkpointHash, 99, '');
             peerHaltsDb.close();
+            if (activeGrant._tag === 'Authorized') {
+              expect(activeGrant.isCurrent()).toBe(false);
+            }
+            expect(peerCancelNotices).toBe(1);
             expect((yield* Effect.promise(() => reopenedAfterHalt.status())).upgradeRequired).toBe(
               fx.checkpointPosition
             );
@@ -5684,6 +5709,27 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               _tag: 'Denied',
               reason: 'e2ee_upgrade_required',
             });
+            const resolvedContent = reopenedAfterHalt.content.resolve({
+              kind: 'doc',
+              docId: 'peer-halt',
+            });
+            expect(resolvedContent.mode).toBe('protected');
+            if (resolvedContent.mode !== 'protected') {
+              throw new Error('Expected protected content mode');
+            }
+            yield* Effect.promise(() =>
+              expect(
+                resolvedContent.config.provider.seal({
+                  plaintext: new Uint8Array([1, 2, 3]),
+                  context: {
+                    docId: 'session:peer-halt',
+                    roomId: 'session:peer-halt',
+                    seq: 1,
+                    kind: 'update',
+                  },
+                } as never)
+              ).rejects.toThrow()
+            );
           } finally {
             yield* Effect.promise(() => reopenedAfterHalt.close());
           }
@@ -5702,8 +5748,19 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             ),
             fx.owner
           );
+          const forkedExtraRecord = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(admittedView, fx.owner.publicKey, {
+                _tag: 'DeclareCapabilities',
+                capabilities: [1],
+              })
+            ),
+            fx.owner
+          );
           const recordsWithExtra = [...admittedRecords, extraValidRecord];
-          const extraHashHex = hex(hashRecordBytes(extraValidRecord).toBytes());
+          const recordsWithFork = [...admittedRecords, forkedExtraRecord];
+          const extraHash = hashRecordBytes(extraValidRecord);
+          const extraHashHex = hex(extraHash.toBytes());
           const catchupHaltsDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
           catchupHaltsDb.exec(
             "CREATE TABLE IF NOT EXISTS upgrade_halts(genesis_hash TEXT NOT NULL, position INTEGER NOT NULL, head_hash TEXT NOT NULL, required_version INTEGER NOT NULL DEFAULT 0, required_capabilities TEXT NOT NULL DEFAULT '', PRIMARY KEY(genesis_hash, position, head_hash, required_version, required_capabilities))"
@@ -5714,6 +5771,44 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             )
             .run(fx.genesisHex, 131, extraHashHex, 0, '');
           catchupHaltsDb.close();
+          const runtimeDirForBoth = join(identityDir, 'runtime', materialTransport(prepared));
+          const pinHaltsDb = new DatabaseSync(join(runtimeDirForBoth, 'ledger-pin.sqlite'));
+          pinHaltsDb.exec(
+            'CREATE TABLE IF NOT EXISTS upgrade_halts(position INTEGER NOT NULL,head BLOB NOT NULL CHECK(length(head)=32),PRIMARY KEY(position,head))'
+          );
+          pinHaltsDb
+            .prepare('INSERT OR IGNORE INTO upgrade_halts(position,head) VALUES(?,?)')
+            .run(131, extraHash.toBytes());
+          pinHaltsDb.close();
+          yield* Effect.promise(() =>
+            expect(
+              openCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                cloud: makeCloud(async (input) => {
+                  const start = input.fromIndex ?? 0;
+                  const end = Math.min(
+                    recordsWithFork.length,
+                    start + (input.limit ?? recordsWithFork.length)
+                  );
+                  return {
+                    ...page(recordsWithFork, start, end),
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }, fetchMock),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow('e2ee_upgrade_required')
+          );
+          const pinCheckDb = new DatabaseSync(join(runtimeDirForBoth, 'ledger-pin.sqlite'));
+          const pinBeforeRecovery = pinCheckDb
+            .prepare('SELECT count FROM ledger_pin WHERE id=1')
+            .get() as { count: number };
+          pinCheckDb.close();
+          expect(pinBeforeRecovery.count).toBe(131);
           const caughtUpHost = yield* Effect.promise(() =>
             openCliE2eeWorkspaceLegacy({
               accountId: 'account',
@@ -5806,10 +5901,23 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             },
           });
           const a3 = yield* Effect.result(
-            abortSrc3.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength)
+            abortSrc3.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength * 10)
           );
           expect(Result.isFailure(a3)).toBe(true);
           expect(abortChunkCalls).toBe(1);
+          const exhaustedRow = new DatabaseSync(join(abortDir, 'snapshot-downloads.sqlite'))
+            .prepare('SELECT exhausted FROM downloads WHERE session_id=?')
+            .get('bb'.repeat(16)) as { exhausted: number };
+          expect(exhaustedRow.exhausted).toBe(0);
+          const releaseDb = new DatabaseSync(join(abortDir, 'snapshot-downloads.sqlite'));
+          releaseDb
+            .prepare('UPDATE downloads SET reserved=0 WHERE session_id=?')
+            .run('bb'.repeat(16));
+          releaseDb.close();
+          const a4 = yield* Effect.result(
+            abortSrc2.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength * 10)
+          );
+          expect(Result.isSuccess(a4)).toBe(true);
           clearPersistedSnapshotDownloads(abortDir, 'bb'.repeat(16));
 
           const runtimeDir = join(identityDir, 'runtime', materialTransport(prepared));

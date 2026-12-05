@@ -135,7 +135,10 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       'status' | 'ingest' | 'executionLedger' | 'executionGeneration' | 'upgradeRequired'
     > &
       Partial<
-        Pick<Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>, 'resolveVerifiedHistoricalHash'>
+        Pick<
+          Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>,
+          'resolveVerifiedHistoricalHash' | 'hasExternalUpgradeHalt'
+        >
       >;
   }) {
     const scope = yield* Effect.scope;
@@ -449,6 +452,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           principal,
           isCurrent: () =>
             !closed &&
+            !(options.runtime.hasExternalUpgradeHalt?.() ?? false) &&
             options.runtime.executionGeneration() === generation &&
             current({
               wall: clock.currentTimeMillisUnsafe(),
