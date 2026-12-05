@@ -10,8 +10,11 @@ import type {
   ConversationRowComponentProps,
   ConversationScrollerState,
 } from '../src/components/ai-gui/conversation-list/types';
-import { clearSavedScrollStates } from '../src/lib/conversation-scroll/saved-state';
-import type { EngineRow } from '../src/lib/conversation-scroll/types';
+import {
+  clearSavedScrollStates,
+  saveScrollState,
+} from '../src/lib/conversation-scroll/saved-state';
+import type { EngineRow, EntryAnchorRequest } from '../src/lib/conversation-scroll/types';
 import { createFrameHarness, type FrameHarness } from './support/scroll-frame-harness';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 
@@ -74,6 +77,7 @@ type Ctx = {
   /** Every offset the list reported through `onScroll`. */
   scrolls: number[];
   setKeys: (keys: string[]) => void;
+  setEntryAnchor: (next: EntryAnchorRequest | null) => void;
   publishDisclosure: () => void;
   viewport: () => HTMLElement;
   settle: () => Promise<void>;
@@ -109,6 +113,8 @@ function mount(
     strict = false,
     suppress,
     hidden,
+    entryAnchor: initialEntryAnchor = null,
+    contentTop = 0,
     scaledRects = false,
     rowHeights = new Map<string, number>(),
     feedback = false,
@@ -122,6 +128,8 @@ function mount(
     suppress?: { current: boolean };
     /** The tab is inactive: `display: none`, so every offset and size reads 0. */
     hidden?: { current: boolean };
+    entryAnchor?: EntryAnchorRequest | null;
+    contentTop?: number;
     /** A transformed ancestor scales visual rects while layout sizes stay in CSS pixels. */
     scaledRects?: boolean;
     rowHeights?: Map<string, number>;
@@ -136,6 +144,7 @@ function mount(
   } = {}
 ): Ctx {
   let keys = initialKeys;
+  let entryAnchor = initialEntryAnchor;
   const px = (value: string | undefined) => parseFloat(value ?? '0') || 0;
   const isHidden = () => hidden?.current === true;
   let attached: HTMLDivElement | null = null;
@@ -148,7 +157,10 @@ function mount(
         const container = viewport.firstElementChild as HTMLElement | null;
         const spacer = container?.nextElementSibling as HTMLElement | null;
         return (
-          px(container?.style.height) + px(container?.style.marginTop) + px(spacer?.style.height)
+          contentTop +
+          px(container?.style.height) +
+          px(container?.style.marginTop) +
+          px(spacer?.style.height)
         );
       },
       sizeOf: (element) => {
@@ -195,10 +207,13 @@ function mount(
           el.parentElement?.hasAttribute('data-message-selection-scroll') &&
           !el.hasAttribute('data-conversation-reply-room')
         )
-          return { top: px(el.style.marginTop) - scrollTop, height: px(el.style.height) };
+          return {
+            top: contentTop + px(el.style.marginTop) - scrollTop,
+            height: px(el.style.height),
+          };
         if (el.hasAttribute('data-virtual-index'))
           return {
-            top: px(el.parentElement?.style.marginTop) + px(el.style.top) - scrollTop,
+            top: contentTop + px(el.parentElement?.style.marginTop) + px(el.style.top) - scrollTop,
             height: scaledRects
               ? ROW / 4
               : (rowHeights.get(
@@ -261,6 +276,7 @@ function mount(
         item={Row}
         initialWindowReady
         hidden={isHidden()}
+        entryAnchor={entryAnchor}
         onScroll={(offset) => {
           scrolls.push(offset);
           if (feedback && offset === 0) setFlipped((value) => !value);
@@ -303,6 +319,10 @@ function mount(
     viewport: () => host.firstElementChild as HTMLElement,
     setKeys(next) {
       keys = next;
+      act(render);
+    },
+    setEntryAnchor(next) {
+      entryAnchor = next;
       act(render);
     },
     publishDisclosure() {
@@ -1407,5 +1427,78 @@ it('persists disclosure reply room across unmount and remount, and shrinks it on
     ).toBe('0px');
   } finally {
     unmount(third);
+  }
+});
+
+it('aligns an unread entry anchor below contentTop on initial mount (including StrictMode) and overrides saved state', async () => {
+  const sessionId = 'engine-unread-entry' as SessionId;
+  const keys = rowKeys(30);
+  const rowHeights = new Map<string, number>([['r29', 900]]);
+  saveScrollState(sessionId, {
+    formatVersion: 1,
+    intent: {
+      kind: 'read',
+      anchor: {
+        kind: 'turn',
+        turnId: 'r4',
+        turnIndex: 4,
+        rowKey: 'r4',
+        item: null,
+        offsetPx: 0,
+      },
+      screenY: 0,
+    },
+    sizes: null,
+  });
+
+  const ctx = mount(sessionId, keys, undefined, {
+    strict: true,
+    contentTop: 72,
+    rowHeights,
+    entryAnchor: { token: 1, rowKey: 'r28', synced: true },
+  });
+  try {
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(false);
+    expect(screenTopOf(ctx, 'r28')).toBe(0);
+    expect(
+      ctx.viewport().querySelector<HTMLElement>('[data-row-key="r28"]')!.parentElement!
+        .getBoundingClientRect().top
+    ).toBe(72);
+  } finally {
+    unmount(ctx);
+  }
+});
+
+it('re-anchors a hidden tab to the latest user row when reshown with a new unread entry token', async () => {
+  const hidden = { current: false };
+  const keys = rowKeys(30);
+  const rowHeights = new Map<string, number>([['r31', 900]]);
+  const ctx = mount('engine-hidden-unread' as SessionId, keys, undefined, {
+    hidden,
+    contentTop: 24,
+    rowHeights,
+  });
+  try {
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(true);
+
+    hidden.current = true;
+    ctx.harness.nativeScrollTo(0);
+    const grown = [...keys, 'r30', 'r31'];
+    ctx.setKeys(grown);
+    await ctx.settle();
+
+    hidden.current = false;
+    ctx.setEntryAnchor({ token: 2, rowKey: 'r30', synced: true });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(false);
+    expect(screenTopOf(ctx, 'r30')).toBe(0);
+    expect(
+      ctx.viewport().querySelector<HTMLElement>('[data-row-key="r30"]')!.parentElement!
+        .getBoundingClientRect().top
+    ).toBe(24);
+  } finally {
+    unmount(ctx);
   }
 });

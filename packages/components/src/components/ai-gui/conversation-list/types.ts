@@ -1,6 +1,6 @@
 import type { ComponentType, CSSProperties, ReactElement, ReactNode, Ref, RefObject } from 'react';
 import type { SessionId } from '@lody/shared';
-import type { EngineRow } from '@/lib/conversation-scroll/types';
+import type { EngineRow, EntryAnchorRequest } from '@/lib/conversation-scroll/types';
 
 /** Props the list passes to the component that wraps each row. */
 export interface ConversationRowComponentProps {
@@ -67,6 +67,7 @@ export interface ConversationScrollerProps {
    * it is shown again.
    */
   hidden?: boolean;
+  entryAnchor?: EntryAnchorRequest | null;
   /** Every reason the view has to stop follow-output (selection, jumps, search). */
   suppressAutoScrollRef?: RefObject<boolean>;
   onAtBottomChange?: (atBottom: boolean) => void;

@@ -1590,6 +1590,152 @@ describe('session switch & restore', () => {
   });
 });
 
+describe('unread entry anchor', () => {
+  it('aligns the target user row to contentTop on initial open and stays stationary while the reply streams below', () => {
+    const rows = turnRows(
+      30,
+      (i) => (i === 29 ? 1200 : 100),
+      () => 80
+    );
+    const sim = new ScrollSim(rows, V, {
+      entryAnchor: { token: 1, rowKey: 't28', synced: true },
+    });
+    sim.contentTop = 80;
+    sim.render();
+    sim.settle();
+
+    expect(sim.controller.mode).toBe('read');
+    expect(sim.controller.isSticky).toBe(false);
+    expect(sim.screenTop('t28')).toBe(80);
+    expectHealthy(sim);
+
+    sim.render(rows.map((row) => (row.key === 't29' ? { ...row, height: 1800 } : row)));
+    sim.settle();
+    expect(sim.controller.mode).toBe('read');
+    expect(sim.screenTop('t28')).toBe(80);
+    expectHealthy(sim);
+  });
+
+  it('clamps a short unread reply naturally without blank room and keeps the user row stationary as streaming grows', () => {
+    const rows = turnRows(
+      20,
+      (i) => (i === 19 ? 150 : 100),
+      () => 100
+    );
+    const sim = new ScrollSim(rows, V, {
+      entryAnchor: { token: 1, rowKey: 't18', synced: true },
+    });
+    sim.contentTop = 24;
+    sim.render();
+    sim.settle();
+
+    expect(sim.controller.mode).toBe('read');
+    expect(sim.replyRoom).toBe(0);
+    expect(sim.readScrollTop()).toBe(sim.maxTop());
+    const settledUserTop = sim.screenTop('t18');
+    expect(settledUserTop).toBeGreaterThan(24);
+    expectHealthy(sim);
+
+    sim.render(rows.map((row) => (row.key === 't19' ? { ...row, height: 900 } : row)));
+    sim.settle();
+    expect(sim.screenTop('t18')).toBe(settledUserTop);
+    expectHealthy(sim);
+  });
+
+  it('re-targets once when live sync delivers a newer user turn, unless the reader interacted first', () => {
+    const cached = turnRows(
+      20,
+      (i) => (i === 19 ? 900 : 100),
+      () => 100
+    );
+    const sim = new ScrollSim(cached, V, {
+      entryAnchor: { token: 1, rowKey: 't18', synced: false },
+    });
+    sim.render();
+    sim.settle();
+    expect(sim.screenTop('t18')).toBe(sim.contentTop);
+
+    const live: SimRow[] = [
+      ...cached,
+      { key: 't20', turnId: 't20', turnIndex: 20, height: 100, estimate: 100 },
+      { key: 't21', turnId: 't21', turnIndex: 21, height: 1100, estimate: 100 },
+    ];
+    sim.entryAnchor = { token: 1, rowKey: 't20', synced: true };
+    sim.render(live);
+    sim.settle();
+    expect(sim.screenTop('t20')).toBe(sim.contentTop);
+    expectHealthy(sim);
+
+    const simInteracted = new ScrollSim(cached, V, {
+      entryAnchor: { token: 1, rowKey: 't18', synced: false },
+    });
+    simInteracted.render();
+    simInteracted.settle();
+    simInteracted.controller.onReaderInput(true);
+    simInteracted.nativeScroll(simInteracted.top - 300);
+    simInteracted.frame();
+    const readerOffset = simInteracted.readScrollTop();
+
+    simInteracted.entryAnchor = { token: 1, rowKey: 't20', synced: true };
+    simInteracted.render(live);
+    simInteracted.settle();
+    expect(simInteracted.readScrollTop()).toBe(readerOffset);
+    expectHealthy(simInteracted);
+  });
+
+  it('overrides stale savedState intent on unread entry while keeping cached sizes, and anchors hidden tabs on reshow', () => {
+    const rows = turnRows(
+      30,
+      (i) => (i === 29 ? 1000 : 100),
+      () => 60
+    );
+    const first = new ScrollSim(rows, V);
+    first.render();
+    first.settle();
+    first.task(() => first.controller.jumpToIndex(5, false));
+    first.settle();
+    const saved = first.controller.savedState();
+
+    const reopened = new ScrollSim(rows, V, {
+      savedState: saved,
+      entryAnchor: { token: 1, rowKey: 't28', synced: true },
+    });
+    reopened.render();
+    reopened.settle();
+    expect(reopened.screenTop('t28')).toBe(reopened.contentTop);
+    expectHealthy(reopened);
+
+    reopened.setHidden(true);
+    const grown: SimRow[] = [
+      ...rows,
+      { key: 't30', turnId: 't30', turnIndex: 30, height: 100, estimate: 100 },
+      { key: 't31', turnId: 't31', turnIndex: 31, height: 1000, estimate: 100 },
+    ];
+    reopened.rows = grown;
+    reopened.entryAnchor = { token: 2, rowKey: 't30', synced: true };
+    reopened.setHidden(false);
+    reopened.settle();
+    expect(reopened.screenTop('t30')).toBe(reopened.contentTop);
+    expectHealthy(reopened);
+  });
+
+  it('falls back to bottom follow when an unread conversation has no user row', () => {
+    const rows = turnRows(
+      15,
+      () => 120,
+      () => 100
+    );
+    const sim = new ScrollSim(rows, V, {
+      entryAnchor: { token: 1, rowKey: null, synced: true },
+    });
+    sim.render();
+    sim.settle();
+    expect(sim.controller.mode).toBe('follow');
+    expect(sim.controller.isSticky).toBe(true);
+    expectHealthy(sim);
+  });
+});
+
 describe('mobile upward-scroll stall prevention & formal state-machine verification', () => {
   const touchSim = (initial: SimRow[]) => {
     const sim = new ScrollSim(initial, V);

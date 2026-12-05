@@ -135,7 +135,7 @@ import { scrollDebug } from '@/hooks/scroll-debug-log';
 import { readSessionTurnTokenUsage, type SessionTurnTokenUsage } from '@lody/shared/session-data';
 import { formatCompactNumber, formatUsdAmount } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
-import type { EngineRow } from '@/lib/conversation-scroll/types';
+import type { EngineRow, EntryAnchorRequest } from '@/lib/conversation-scroll/types';
 import { EngineConversationScroller } from './conversation-list/engine-conversation-scroller';
 import type {
   ConversationListHandle,
@@ -1902,6 +1902,12 @@ function ConversationVirtualRow({ index, ...props }: ConversationRowComponentPro
   );
 }
 
+export interface UnreadEntryAnchor {
+  token: number;
+  active: boolean;
+  synced: boolean;
+}
+
 export interface SessionChatStreamViewProps {
   /** Optional for static readers; the connected stream supplies its windowed history. */
   conversationView?: ConversationView | null;
@@ -1911,6 +1917,7 @@ export interface SessionChatStreamViewProps {
    * `display: none` passes false: its scroll engine pauses until shown.
    */
   isVisible?: boolean;
+  unreadEntry?: UnreadEntryAnchor | null;
   items: ChatStreamItem[];
   sessionId: SessionId;
   /**
@@ -3086,6 +3093,7 @@ export const SessionChatStreamView = forwardRef<
       conversationView,
       initialWindowReady = true,
       isVisible = true,
+      unreadEntry = null,
       className,
       xstyle,
       leadingContent,
@@ -3291,6 +3299,36 @@ export const SessionChatStreamView = forwardRef<
           : EMPTY_STRING_SET,
       [queuedBehindActiveTurnKey]
     );
+    const entryAnchor = useMemo<EntryAnchorRequest | null>(() => {
+      if (!unreadEntry?.active || unreadEntry.token <= 0) return null;
+      let rowKey: string | null = null;
+      for (let i = virtualRows.length - 1; i >= 0; i -= 1) {
+        const row = virtualRows[i]!;
+        if (
+          row.type === 'standard' &&
+          row.item.type === 'message' &&
+          row.item.message.role === 'user'
+        ) {
+          if (queuedBehindActiveTurnIds.has(row.item.message.id)) {
+            continue;
+          }
+          rowKey = row.key;
+          break;
+        }
+        if (row.type === 'placeholder' && row.item.row.role === 'user') {
+          if (queuedBehindActiveTurnIds.has(row.item.row.id)) {
+            continue;
+          }
+          rowKey = row.key;
+          break;
+        }
+      }
+      return {
+        token: unreadEntry.token,
+        rowKey,
+        synced: unreadEntry.synced,
+      };
+    }, [queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
     const lastLiveAnchorRowIndex = useMemo(() => {
       let index = virtualRows.length - 1;
       while (index >= 0 && isTrailingAwaitingUserRow(virtualRows[index])) {
@@ -4197,6 +4235,7 @@ export const SessionChatStreamView = forwardRef<
                     keepMounted={nativeTextSelection.keepMounted}
                     initialWindowReady={initialWindowReady}
                     hidden={!isVisible}
+                    entryAnchor={entryAnchor}
                     suppressAutoScrollRef={autoScrollSuppressedRef}
                     onAtBottomChange={onAtBottomChange}
                     onScroll={handleStreamScroll}
