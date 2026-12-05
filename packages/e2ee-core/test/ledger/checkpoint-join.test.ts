@@ -3,7 +3,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join as joinPath } from 'node:path';
 import { LedgerFeed } from '../../src/index';
-import { LedgerFeedSource, WorkspaceScope } from '../../src/services';
+import {
+  LedgerFeedSource,
+  LedgerJoinSource,
+  LedgerLogError,
+  WorkspaceScope,
+} from '../../src/services';
+import { joinFromAnchor, rejoinFromAnchor } from '../../src/internal/ledger/join';
 import { sqliteLedgerFeedStore, sqliteLedgerPinStore } from '../../src/adapters/node-sqlite';
 import { describe, expect, it } from 'vitest';
 import * as Bytes from '../../src/internal/foundation/bytes';
@@ -18,8 +24,8 @@ import vector from '../ledger-v2-vector.json';
 
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
 const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
-const code = (result: Result.Result<unknown, { readonly code: string }>) =>
-  Result.isFailure(result) ? result.failure.code : 'ok';
+const code = (result: Result.Result<unknown, unknown>) =>
+  Result.isFailure(result) ? (result.failure as { readonly code?: string }).code : 'ok';
 const records = vector.records.map(fromHex);
 const hashOf = (position: number) =>
   Result.getOrThrow(Bytes.recordHash(fromHex(vector.recordHashes[position]!)));
@@ -198,5 +204,82 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  describe('joinFromAnchor', () => {
+    const budgets: number[] = [];
+    const sourceLayer = Layer.succeed(LedgerJoinSource, {
+      readRecords: (fromIndex: number, limit: number) =>
+        Effect.succeed({
+          records: records.slice(fromIndex, fromIndex + limit),
+          tip: { head: hashOf(129), length: 130 },
+          nextOffset: `at-${Math.min(fromIndex + limit, 130)}`,
+        }),
+      readSnapshot: (stateDigest: Bytes.StateDigest, budget: number) => {
+        budgets.push(budget);
+        return toHex(stateDigest.toBytes()) === vector.snapshotV7.stateDigest
+          ? Effect.succeed(new Uint8Array(snapshot))
+          : Effect.fail(new LedgerLogError({}));
+      },
+    });
+    const run = <A, E>(effect: Effect.Effect<A, E, LedgerJoinSource>) =>
+      Effect.runPromise(Effect.result(effect.pipe(Effect.provide(sourceLayer))));
+
+    it('joins from each anchor kind with the right budget and origin', async () => {
+      budgets.length = 0;
+      const atGenesis = Result.getOrThrow(await run(joinFromAnchor({ kind: 'genesis', genesis })));
+      expect(atGenesis.view.length).toBe(1);
+      expect(atGenesis.origin.kind).toBe('genesis');
+      const atCheckpoint = Result.getOrThrow(
+        await run(
+          joinFromAnchor({
+            kind: 'checkpoint',
+            genesis,
+            position: 129,
+            checkpointHash: hashOf(129),
+          })
+        )
+      );
+      expect(atCheckpoint.view.length).toBe(130);
+      expect(
+        atCheckpoint.origin.kind === 'checkpoint' && atCheckpoint.origin.checkpoint.offset
+      ).toBe('at-130');
+      const firstUse = Result.getOrThrow(await run(joinFromAnchor({ kind: 'first-use', genesis })));
+      expect(firstUse.view.head.equals(hashOf(129))).toBe(true);
+      expect(budgets).toEqual([130 * 4096, 32 * 1024 * 1024]);
+      const anchor = Result.getOrThrow(joinAnchorOf(atCheckpoint.view))!;
+      const rejoined = Result.getOrThrow(await run(rejoinFromAnchor(genesis, anchor)));
+      expect(rejoined.view.head.equals(hashOf(129))).toBe(true);
+    });
+
+    it('walks an account-pairing admission back to its anchor and checks the hint', async () => {
+      const admitBob = vector.keyedPositions.admitBob;
+      const joined = Result.getOrThrow(
+        await run(
+          joinFromAnchor(
+            { kind: 'admission', genesis, admissionRecordHash: hashOf(admitBob) },
+            { admissionPositionHint: admitBob }
+          )
+        )
+      );
+      expect(joined.view.length).toBe(admitBob + 1);
+      expect(joined.view.head.equals(hashOf(admitBob))).toBe(true);
+      const wrongHint = await run(
+        joinFromAnchor(
+          { kind: 'admission', genesis, admissionRecordHash: hashOf(admitBob) },
+          { admissionPositionHint: admitBob + 1 }
+        )
+      );
+      expect(code(wrongHint)).toBe('checkpoint-mismatch');
+    });
+
+    it('refuses a checkpoint whose record does not match the pinned hash before fetching its snapshot', async () => {
+      budgets.length = 0;
+      const result = await run(
+        joinFromAnchor({ kind: 'checkpoint', genesis, position: 129, checkpointHash: hashOf(1) })
+      );
+      expect(code(result)).toBe('checkpoint-mismatch');
+      expect(budgets).toEqual([]);
+    });
   });
 });

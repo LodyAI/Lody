@@ -293,3 +293,13 @@ export {
   type VerifiedPasskeyRegistration,
   type VaultCiphertext,
 } from '../internal/recovery';
+export {
+  authenticateBackwardChain,
+  joinAnchorOf,
+  resolveAdmissionAnchor,
+  verifyCheckpointJoin,
+  type CheckpointJoinInput,
+  type JoinAnchor,
+  type JoinAnchorState,
+  type ResolvedAdmissionAnchor,
+} from '../internal/ledger/checkpoint-join';

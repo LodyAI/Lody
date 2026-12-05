@@ -1,5 +1,5 @@
 import { Context, type Effect } from 'effect';
-import type { GenesisHash, RecordHash } from '../internal/foundation/bytes';
+import type { GenesisHash, RecordHash, StateDigest } from '../internal/foundation/bytes';
 import type { LedgerTip, LedgerView } from '../internal/ledger';
 import type {
   LedgerFeedError,
@@ -70,6 +70,40 @@ export class LedgerLog extends Context.Service<
     ): Effect.Effect<void, LedgerLogError>;
   }
 >()('@lody/e2ee-core/LedgerLog') {}
+
+/**
+ * Position-addressed reads for checkpoint joins and catch-up (specs/e2ee/snapshot-join.md).
+ * Everything returned is untrusted: the join workflow authenticates records against the entry
+ * path's anchor and snapshots against the checkpoint's `stateDigest`.
+ *
+ * @category Backend ports
+ */
+export class LedgerJoinSource extends Context.Service<
+  LedgerJoinSource,
+  {
+    /**
+     * Up to `limit` (1..129) contiguous original records starting at `fromIndex` (fewer at the
+     * tip), the server's advertised tip, and the {@link LedgerFeedSource} offset right after the
+     * last returned record.
+     */
+    readRecords(
+      fromIndex: number,
+      limit: number
+    ): Effect.Effect<
+      {
+        readonly records: readonly Uint8Array[];
+        readonly tip: LedgerTip;
+        readonly nextOffset: string;
+      },
+      LedgerLogError
+    >;
+    /** `SnapshotV7` bytes for `stateDigest`, received under `budget` bytes (formats-v1 §7.2). */
+    readSnapshot(
+      stateDigest: StateDigest,
+      budget: number
+    ): Effect.Effect<Uint8Array, LedgerLogError>;
+  }
+>()('@lody/e2ee-core/LedgerJoinSource') {}
 
 /**
  * Paged, offset-addressed reads of the same ledger log, used to keep a local
