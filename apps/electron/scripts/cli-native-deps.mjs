@@ -228,7 +228,10 @@ export function stageEsbuildBinary(
     )
       throw new Error(`Invalid esbuild binary package: ${name}@${version}`)
     fs.rmSync(scope, { recursive: true, force: true })
-    fs.cpSync(source, path.join(scope, `${platform}-${arch}`), { recursive: true })
+    fs.cpSync(source, path.join(scope, `${platform}-${arch}`), {
+      recursive: true,
+      dereference: true
+    })
   } finally {
     downloaded?.cleanup()
   }
