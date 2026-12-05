@@ -265,62 +265,47 @@ export async function canUseMachineForCliToken(input: {
 // keep its older conservative check until the backend rolls out.
 const MISSING_PUBLIC_FUNCTION_ERROR = /Could not find (public )?function/;
 
-export function isMissingPublicFunctionError(error: unknown): boolean {
-  return error instanceof Error && MISSING_PUBLIC_FUNCTION_ERROR.test(error.message);
-}
-
-export type CloudMachineScheduleAlarm = {
+export type UpsertScheduleAlarmForCliInput = {
+  cliToken: string;
+  workspaceId: string;
+  lodyMachineId: string;
   scheduleId: string;
-  ownerUserId: string;
   enabled: boolean;
   trigger: ScheduleTrigger;
   activeFrom: number;
 };
 
-export type CloudMachineScheduleAlarmBatch = {
-  generation: string;
-  chunkIndex: number;
-  totalChunks: number;
-  startedAt: number;
-};
-
-export type ReconcileMachineScheduleAlarmsInput = {
+export type DeleteScheduleAlarmForCliInput = {
   cliToken: string;
   workspaceId: string;
   lodyMachineId: string;
-  alarms: CloudMachineScheduleAlarm[];
-  batch?: CloudMachineScheduleAlarmBatch;
+  scheduleId: string;
 };
 
-const reconcileMachineScheduleAlarmsMutation = makeFunctionReference<
+const upsertScheduleAlarmForCliMutation = makeFunctionReference<
   'mutation',
-  ReconcileMachineScheduleAlarmsInput,
+  UpsertScheduleAlarmForCliInput,
   unknown
->('cloudMachines:reconcileMachineScheduleAlarmsForCli');
+>('cloudMachines:upsertScheduleAlarmForCli');
 
-export async function reconcileMachineScheduleAlarmsForCliToken(
-  input: ReconcileMachineScheduleAlarmsInput,
-  options?: { signal?: AbortSignal }
+const deleteScheduleAlarmForCliMutation = makeFunctionReference<
+  'mutation',
+  DeleteScheduleAlarmForCliInput,
+  unknown
+>('cloudMachines:deleteScheduleAlarmForCli');
+
+export async function upsertScheduleAlarmForCliToken(
+  input: UpsertScheduleAlarmForCliInput
 ): Promise<void> {
-  const signal = options?.signal;
-  if (signal) {
-    if (!LODY_AUTH_URL) {
-      throw new Error('LODY_AUTH_URL is not defined.');
-    }
-    const client = new ConvexHttpClient(LODY_AUTH_URL, {
-      fetch: (resource, init) => {
-        const combined =
-          init?.signal && signal
-            ? AbortSignal.any([init.signal, signal])
-            : (signal ?? init?.signal);
-        return fetch(resource, { ...init, signal: combined });
-      },
-    });
-    await client.mutation(reconcileMachineScheduleAlarmsMutation, input);
-    return;
-  }
   const client = createAuthConvexClient();
-  await client.mutation(reconcileMachineScheduleAlarmsMutation, input);
+  await client.mutation(upsertScheduleAlarmForCliMutation, input);
+}
+
+export async function deleteScheduleAlarmForCliToken(
+  input: DeleteScheduleAlarmForCliInput
+): Promise<void> {
+  const client = createAuthConvexClient();
+  await client.mutation(deleteScheduleAlarmForCliMutation, input);
 }
 
 /**

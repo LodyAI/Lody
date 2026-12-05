@@ -9,20 +9,13 @@ import {
   ScheduleDefinitionSchema,
   scheduleRegistryKeys,
   type ScheduleDocument,
-  type ScheduleRegistryRow,
   type WorkspaceId,
 } from '@lody/shared';
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import type { LoroDocumentManager } from '../loro/doc';
 import type { TonboHoldHandle } from '../tonbo-hold';
-import type { ReconcileMachineScheduleAlarmsInput } from '../workspace';
 import type { Logger } from '@/utils/logger';
-import {
-  collectEnabledTimedScheduleAlarms,
-  createScheduleWorkspace,
-  hashScheduleAlarmSnapshot,
-  type ScheduleWorkspaceHandle,
-} from './schedule-workspace';
+import { createScheduleWorkspace, type ScheduleWorkspaceHandle } from './schedule-workspace';
 
 const silentLogger: Logger = {
   info: vi.fn(),
@@ -138,13 +131,6 @@ function createWorkspaceHarness(options: {
   localOnly?: boolean;
   holdEnabled?: boolean;
   authorizeMember?: (request: { ownerId: string; localProjectId?: string }) => Promise<boolean>;
-  reconcileCloudAlarms?: (
-    input: ReconcileMachineScheduleAlarmsInput,
-    opts?: { signal?: AbortSignal }
-  ) => Promise<void>;
-  reconcileRetryCooldownMs?: number;
-  reconcileMissingFunctionCooldownMs?: number;
-  reconcileTimeoutMs?: number;
 }) {
   let now = options.initialNow;
   const workspaceId = 'ws-1' as WorkspaceId;
@@ -263,10 +249,6 @@ function createWorkspaceHarness(options: {
         tonboHold,
         now: () => now,
         authorizeMember: options.authorizeMember,
-        reconcileCloudAlarms: options.reconcileCloudAlarms,
-        reconcileRetryCooldownMs: options.reconcileRetryCooldownMs,
-        reconcileMissingFunctionCooldownMs: options.reconcileMissingFunctionCooldownMs,
-        reconcileTimeoutMs: options.reconcileTimeoutMs,
         storeFilename: ':memory:',
         logger: silentLogger,
         hasSessionWork: () => false,
@@ -279,31 +261,27 @@ function createWorkspaceHarness(options: {
   };
 }
 
-describe('schedule-workspace cloud machine pre-warm and alarm reconciliation', () => {
+describe('schedule-workspace cloud machine pre-warm and ownership', () => {
   it('marks schedule-due-soon activity when next slot is within 90 seconds, even if runtime projection is unchanged', async () => {
     const h = createWorkspaceHarness({
       initialNow: 240_000,
-      reconcileCloudAlarms: vi.fn(async () => {}),
     });
     const doc = makeDocument({ scheduleId: 'sched-soon', ownerId: 'user-human' });
     await seedSchedule(h.repo, h.workspaceId, doc);
 
     const ws = await h.start();
     await ws.evaluate();
-    await ws.flushReconcile?.();
     expect(h.markActivity).toHaveBeenCalledWith('schedule-due-soon');
 
     h.markActivity.mockClear();
     h.setNow(255_000);
     await ws.evaluate();
-    await ws.flushReconcile?.();
     expect(h.markActivity).toHaveBeenCalledWith('schedule-due-soon');
   });
 
   it('does not mark schedule-due-soon when next slot is more than 90 seconds away or manual', async () => {
     const h = createWorkspaceHarness({
       initialNow: 180_000,
-      reconcileCloudAlarms: vi.fn(async () => {}),
     });
     await seedSchedule(
       h.repo,
@@ -322,19 +300,16 @@ describe('schedule-workspace cloud machine pre-warm and alarm reconciliation', (
 
     const ws = await h.start();
     await ws.evaluate();
-    await ws.flushReconcile?.();
     expect(h.markActivity).not.toHaveBeenCalledWith('schedule-due-soon');
   });
 
   it('claims human member schedules and manual runs on managed cloud machines and enforces member authorization', async () => {
-    const reconcileCloudAlarms = vi.fn(async () => {});
     let memberAllowed = true;
     const authorizeMember = vi.fn(async () => memberAllowed);
     const h = createWorkspaceHarness({
       initialNow: 300_000,
       userId: 'svc_ws_ws-1',
       authorizeMember,
-      reconcileCloudAlarms,
     });
 
     const doc = makeDocument({
@@ -353,29 +328,13 @@ describe('schedule-workspace cloud machine pre-warm and alarm reconciliation', (
 
     const ws = await h.start();
     await ws.evaluate();
-    await ws.flushReconcile?.();
 
-    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(1);
-    expect(reconcileCloudAlarms.mock.calls[0]?.[0]).toEqual({
-      cliToken: 'cli-token-1',
-      workspaceId: 'ws-1',
-      lodyMachineId: 'machine-1',
-      alarms: [
-        {
-          scheduleId: 'sched-timed',
-          ownerUserId: 'user-bob',
-          enabled: true,
-          trigger: { kind: 'interval', everyMs: 600_000, anchorAt: '1970-01-01T00:00:00.000Z' },
-          activeFrom: 0,
-        },
-      ],
-      batch: {
-        generation: expect.any(String),
-        chunkIndex: 0,
-        totalChunks: 1,
-        startedAt: 300_000,
-      },
-    });
+    expect(
+      h.registryFlock.get(scheduleRegistryKeys.runtime('sched-member', 'machine-1'))
+    ).toBeDefined();
+    expect(
+      h.registryFlock.get(scheduleRegistryKeys.runtime('sched-timed', 'machine-1'))
+    ).toBeDefined();
 
     memberAllowed = false;
     h.registryFlock.set(['manual', 'sched-member', 'run-removed'], {
@@ -386,7 +345,6 @@ describe('schedule-workspace cloud machine pre-warm and alarm reconciliation', (
       requestedAt: 300_000,
     });
     await ws.evaluate();
-    await ws.flushReconcile?.();
     expect(authorizeMember).toHaveBeenCalledWith({
       ownerId: 'user-alice',
       localProjectId: undefined,
@@ -398,12 +356,10 @@ describe('schedule-workspace cloud machine pre-warm and alarm reconciliation', (
     expect(runtimeRow?.blockedCode).toBe('OWNER_OR_AGENT_UNAVAILABLE');
   });
 
-  it('preserves strict owner isolation on private machines and skips Convex reconciliation', async () => {
-    const reconcileCloudAlarms = vi.fn(async () => {});
+  it('preserves strict owner isolation on private machines', async () => {
     const h = createWorkspaceHarness({
       initialNow: 100_000,
       userId: 'user-owner',
-      reconcileCloudAlarms,
     });
     await seedSchedule(
       h.repo,
@@ -418,9 +374,7 @@ describe('schedule-workspace cloud machine pre-warm and alarm reconciliation', (
 
     const ws = await h.start();
     await ws.evaluate();
-    await ws.flushReconcile?.();
 
-    expect(reconcileCloudAlarms).not.toHaveBeenCalled();
     expect(
       h.registryFlock.get(scheduleRegistryKeys.runtime('sched-mine', 'machine-1'))
     ).toBeDefined();
@@ -429,363 +383,33 @@ describe('schedule-workspace cloud machine pre-warm and alarm reconciliation', (
     ).toBeUndefined();
   });
 
-  it('never leaks E2EE schedule metadata to Convex while keeping local 90s due-soon pre-warm active', async () => {
-    const reconcileE2ee = vi.fn(async () => {});
+  it('keeps local 90s due-soon pre-warm active in E2EE while disallowing managed cloud claiming', async () => {
     const h = createWorkspaceHarness({
       initialNow: 240_000,
       userId: 'svc_ws_ws-1',
       contentMode: 'e2ee',
       isEncryptedWorkspace: true,
-      reconcileCloudAlarms: reconcileE2ee,
     });
     await seedSchedule(
       h.repo,
       h.workspaceId,
-      makeDocument({ scheduleId: 'sched-e2ee', ownerId: 'svc_ws_ws-1' })
+      makeDocument({ scheduleId: 'sched-e2ee', ownerId: 'user-alice' })
     );
 
     const ws = await h.start();
     await ws.evaluate();
-    await ws.flushReconcile?.();
 
-    expect(reconcileE2ee).not.toHaveBeenCalled();
-    expect(h.markActivity).toHaveBeenCalledWith('schedule-due-soon');
-  });
-
-  it('coalesces concurrent reconcile updates in a single-flight background task without blocking evaluate() and cancels on dispose()', async () => {
-    let releaseFirst!: () => void;
-    const firstGate = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-    let callCount = 0;
-    const receivedSnapshots: ReconcileMachineScheduleAlarmsInput[] = [];
-    const signals: AbortSignal[] = [];
-
-    const reconcileCloudAlarms = vi.fn(
-      async (input: ReconcileMachineScheduleAlarmsInput, opts?: { signal?: AbortSignal }) => {
-        callCount += 1;
-        receivedSnapshots.push(input);
-        if (opts?.signal) signals.push(opts.signal);
-        if (callCount === 1) {
-          await firstGate;
-        }
-      }
-    );
-
-    const h = createWorkspaceHarness({
-      initialNow: 100_000,
-      userId: 'svc_ws_ws-1',
-      reconcileCloudAlarms,
-    });
-    await seedSchedule(
-      h.repo,
-      h.workspaceId,
-      makeDocument({
-        scheduleId: 'sched-1',
-        ownerId: 'user-alice',
-        trigger: { kind: 'cron', expression: '0 * * * *', timeZone: 'UTC' },
-      })
-    );
-
-    const ws = await h.start();
-    await expect(ws.evaluate()).resolves.toBeUndefined();
-    expect(callCount).toBe(1);
-
-    h.registryFlock.set(
-      scheduleRegistryKeys.schedule('sched-1'),
-      buildScheduleRegistryRow(
-        makeDocument({
-          scheduleId: 'sched-1',
-          ownerId: 'user-alice',
-          trigger: { kind: 'cron', expression: '15 * * * *', timeZone: 'UTC' },
-        })
-      )
-    );
-    await ws.evaluate();
-    h.registryFlock.set(
-      scheduleRegistryKeys.schedule('sched-1'),
-      buildScheduleRegistryRow(
-        makeDocument({
-          scheduleId: 'sched-1',
-          ownerId: 'user-alice',
-          trigger: { kind: 'cron', expression: '30 * * * *', timeZone: 'UTC' },
-        })
-      )
-    );
-    await ws.evaluate();
-    expect(callCount).toBe(1);
-
-    releaseFirst();
-    await ws.flushReconcile?.();
-    expect(callCount).toBe(2);
-    expect(receivedSnapshots[1]?.alarms[0]?.trigger).toEqual({
-      kind: 'cron',
-      expression: '30 * * * *',
-      timeZone: 'UTC',
-    });
-
-    await ws.dispose();
-    expect(signals.every((s) => !s.aborted)).toBe(true);
-  });
-
-  it('aborts in-flight reconcile request on dispose()', async () => {
-    let observedSignal: AbortSignal | undefined;
-    const reconcileCloudAlarms = vi.fn(
-      (_input: ReconcileMachineScheduleAlarmsInput, opts?: { signal?: AbortSignal }) => {
-        observedSignal = opts?.signal;
-        return new Promise<void>(() => {});
-      }
-    );
-    const h = createWorkspaceHarness({
-      initialNow: 100_000,
-      userId: 'svc_ws_ws-1',
-      reconcileCloudAlarms,
-    });
-    await seedSchedule(
-      h.repo,
-      h.workspaceId,
-      makeDocument({ scheduleId: 'sched-hang', ownerId: 'user-alice' })
-    );
-
-    const ws = await h.start();
-    await ws.evaluate();
-    expect(observedSignal?.aborted).toBe(false);
-    await ws.dispose();
-    expect(observedSignal?.aborted).toBe(true);
-  });
-
-  it('batches more than 200 alarms in 200-item chunks with matching generation metadata', async () => {
-    const reconcileCloudAlarms = vi.fn(async () => {});
-    const h = createWorkspaceHarness({
-      initialNow: 100_000,
-      userId: 'svc_ws_ws-1',
-      reconcileCloudAlarms,
-    });
-    for (let i = 0; i < 205; i += 1) {
-      const id = `sched-${String(i).padStart(3, '0')}`;
-      await seedSchedule(
-        h.repo,
-        h.workspaceId,
-        makeDocument({ scheduleId: id, ownerId: 'user-alice', activeFrom: 200_000 })
-      );
-    }
-
-    const ws = await h.start();
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-
-    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(2);
-    const firstBatch = reconcileCloudAlarms.mock
-      .calls[0]?.[0] as ReconcileMachineScheduleAlarmsInput;
-    const secondBatch = reconcileCloudAlarms.mock
-      .calls[1]?.[0] as ReconcileMachineScheduleAlarmsInput;
-    expect(firstBatch.alarms).toHaveLength(200);
-    expect(secondBatch.alarms).toHaveLength(5);
-    expect(firstBatch.batch).toEqual({
-      generation: expect.any(String),
-      chunkIndex: 0,
-      totalChunks: 2,
-      startedAt: 100_000,
-    });
-    expect(secondBatch.batch).toEqual({
-      generation: firstBatch.batch?.generation,
-      chunkIndex: 1,
-      totalChunks: 2,
-      startedAt: 100_000,
-    });
-    expect(JSON.stringify([firstBatch, secondBatch])).not.toContain('Sensitive prompt');
-  });
-
-  it('invalidates lastReconciledAlarmHash after a mid-batch chunk failure so reverting to A re-reconciles', async () => {
-    let failSecondChunk = true;
-    const reconcileCloudAlarms = vi.fn(async (input: ReconcileMachineScheduleAlarmsInput) => {
-      if (failSecondChunk && input.batch?.chunkIndex === 1) {
-        throw new Error('chunk 1 network drop');
-      }
-    });
-    const h = createWorkspaceHarness({
-      initialNow: 100_000,
-      userId: 'svc_ws_ws-1',
-      reconcileCloudAlarms,
-    });
-    await seedSchedule(
-      h.repo,
-      h.workspaceId,
-      makeDocument({ scheduleId: 'sched-000', ownerId: 'user-alice', activeFrom: 200_000 })
-    );
-
-    const ws = await h.start();
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(1);
-    expect(reconcileCloudAlarms.mock.calls[0]?.[0].alarms).toHaveLength(1);
-
-    const addedIds: string[] = [];
-    for (let i = 1; i < 205; i += 1) {
-      const id = `sched-${String(i).padStart(3, '0')}`;
-      addedIds.push(id);
-      h.registryFlock.set(
-        scheduleRegistryKeys.schedule(id),
-        buildScheduleRegistryRow(
-          makeDocument({ scheduleId: id, ownerId: 'user-alice', activeFrom: 200_000 })
-        )
-      );
-    }
-
-    h.setNow(101_000);
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(3);
-    expect(reconcileCloudAlarms.mock.calls[1]?.[0].batch?.chunkIndex).toBe(0);
-    expect(reconcileCloudAlarms.mock.calls[2]?.[0].batch?.chunkIndex).toBe(1);
-
-    for (const id of addedIds) {
-      h.registryFlock.delete(scheduleRegistryKeys.schedule(id));
-    }
-    failSecondChunk = false;
-    h.setNow(165_000);
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(4);
-    expect(reconcileCloudAlarms.mock.calls[3]?.[0].alarms).toHaveLength(1);
-    expect(reconcileCloudAlarms.mock.calls[3]?.[0].alarms[0]?.scheduleId).toBe('sched-000');
-  });
-
-  it('includes batch.startedAt on single-batch reconciles and invalidates lastReconciledAlarmHash when a single-batch request times out before reverting to A', async () => {
-    let callIndex = 0;
-    const reconcileCloudAlarms = vi.fn(
-      async (_input: ReconcileMachineScheduleAlarmsInput, opts?: { signal?: AbortSignal }) => {
-        callIndex += 1;
-        if (callIndex === 2) {
-          return await new Promise<void>((_resolve, reject) => {
-            opts?.signal?.addEventListener('abort', () => reject(new Error('timeout abort')), {
-              once: true,
-            });
-          });
-        }
-      }
-    );
-    const h = createWorkspaceHarness({
-      initialNow: 100_000,
-      userId: 'svc_ws_ws-1',
-      reconcileCloudAlarms,
-      reconcileTimeoutMs: 25,
-    });
-    await seedSchedule(
-      h.repo,
-      h.workspaceId,
-      makeDocument({ scheduleId: 'sched-a', ownerId: 'user-alice', activeFrom: 200_000 })
-    );
-
-    const ws = await h.start();
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(1);
-    expect(reconcileCloudAlarms.mock.calls[0]?.[0].batch).toEqual({
-      generation: expect.any(String),
-      chunkIndex: 0,
-      totalChunks: 1,
-      startedAt: 100_000,
-    });
-
-    h.registryFlock.set(
-      scheduleRegistryKeys.schedule('sched-b'),
-      buildScheduleRegistryRow(
-        makeDocument({ scheduleId: 'sched-b', ownerId: 'user-alice', activeFrom: 200_000 })
-      )
-    );
-    h.setNow(105_000);
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(2);
-    expect(reconcileCloudAlarms.mock.calls[1]?.[0].batch).toEqual({
-      generation: expect.any(String),
-      chunkIndex: 0,
-      totalChunks: 1,
-      startedAt: 105_000,
-    });
-
-    h.registryFlock.delete(scheduleRegistryKeys.schedule('sched-b'));
-    h.setNow(170_000);
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(3);
-    expect(reconcileCloudAlarms.mock.calls[2]?.[0].alarms.map((a) => a.scheduleId)).toEqual([
-      'sched-a',
-    ]);
-    expect(reconcileCloudAlarms.mock.calls[2]?.[0].batch).toEqual({
-      generation: expect.any(String),
-      chunkIndex: 0,
-      totalChunks: 1,
-      startedAt: 170_000,
-    });
-  });
-
-  it('uses a long cooldown instead of permanently disabling on missing backend mutation and recovers after cooldown', async () => {
-    let missingFn = true;
-    const reconcileFn = vi.fn(async () => {
-      if (missingFn) {
-        throw new Error(
-          "[CONVEX M(cloudMachines:reconcileMachineScheduleAlarmsForCli)] Could not find public function for 'cloudMachines:reconcileMachineScheduleAlarmsForCli'"
-        );
-      }
-    });
-    const h = createWorkspaceHarness({
-      initialNow: 250_000,
-      userId: 'svc_ws_ws-1',
-      reconcileCloudAlarms: reconcileFn,
-      reconcileMissingFunctionCooldownMs: 600_000,
-    });
-    await seedSchedule(
-      h.repo,
-      h.workspaceId,
-      makeDocument({ scheduleId: 'sched-1', ownerId: 'user-alice' })
-    );
-
-    const ws = await h.start();
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-    expect(reconcileFn).toHaveBeenCalledTimes(1);
-    expect(h.markActivity).toHaveBeenCalledWith('schedule-due-soon');
-
-    h.setNow(500_000);
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-    expect(reconcileFn).toHaveBeenCalledTimes(1);
-
-    missingFn = false;
-    h.setNow(860_000);
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-    expect(reconcileFn).toHaveBeenCalledTimes(2);
-
-    await ws.evaluate();
-    await ws.flushReconcile?.();
-    expect(reconcileFn).toHaveBeenCalledTimes(2);
-  });
-
-  it('collectEnabledTimedScheduleAlarms distinguishes managed cloud machine vs private machine ownership', () => {
-    const rows = [
-      buildScheduleRegistryRow(makeDocument({ scheduleId: 's1', ownerId: 'user-alice' })),
-      buildScheduleRegistryRow(makeDocument({ scheduleId: 's2', ownerId: 'svc_ws_ws-1' })),
-    ];
+    expect(h.markActivity).not.toHaveBeenCalled();
     expect(
-      collectEnabledTimedScheduleAlarms(rows, {
-        userId: 'svc_ws_ws-1',
-        machineId: 'machine-1',
-        managedCloudMachine: true,
-      }).map((a) => ({ id: a.scheduleId, owner: a.ownerUserId }))
-    ).toEqual([
-      { id: 's1', owner: 'user-alice' },
-      { id: 's2', owner: 'svc_ws_ws-1' },
-    ]);
-    expect(
-      collectEnabledTimedScheduleAlarms(rows, {
-        userId: 'user-alice',
-        machineId: 'machine-1',
-        managedCloudMachine: false,
-      }).map((a) => ({ id: a.scheduleId, owner: a.ownerUserId }))
-    ).toEqual([{ id: 's1', owner: 'user-alice' }]);
-    expect(hashScheduleAlarmSnapshot([])).toMatch(/^[a-f0-9]{64}$/);
+      h.registryFlock.get(scheduleRegistryKeys.runtime('sched-e2ee', 'machine-1'))
+    ).toBeUndefined();
+
+    await seedSchedule(
+      h.repo,
+      h.workspaceId,
+      makeDocument({ scheduleId: 'sched-e2ee-own', ownerId: 'svc_ws_ws-1' })
+    );
+    await ws.evaluate();
+    expect(h.markActivity).toHaveBeenCalledWith('schedule-due-soon');
   });
 });

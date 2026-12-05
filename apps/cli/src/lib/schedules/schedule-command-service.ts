@@ -19,9 +19,13 @@ import {
   previewSchedule,
   readMachineFlockRowsFromFlock,
   ScheduleCommandSchema,
+  ScheduledMessageSchema,
+  ScheduleTombstoneSchema,
+  ScheduleTriggerSchema,
   scheduleContentRevision,
   scheduleProposalRuleToRecurrence,
   scheduleProposalRuleToTrigger,
+  scheduleRegistryKeys,
   validateSchedulePrompt,
   type AgentConfigId,
   type MachineId,
@@ -37,6 +41,8 @@ import type { LoroDocumentManager } from '../loro/doc';
 import {
   canRequestMachineForCliToken,
   canUseMachineForCliToken,
+  deleteScheduleAlarmForCliToken,
+  upsertScheduleAlarmForCliToken,
   type WorkspaceSummary,
 } from '../workspace';
 import { createSessionBackend } from '@/session/session-backend';
@@ -408,6 +414,34 @@ export async function executeScheduleCommand(
         skipMachineAvailabilityCheck: true,
       });
     }
+    const syncManagedCloudAlarm = !requesterSessionId && isManagedCloudTarget;
+    if (syncManagedCloudAlarm) {
+      const previous =
+        command.action === 'create'
+          ? await repository.read(id)
+          : await repository.owned(id, effectiveUserId);
+      if (previous?.message && !draft.message)
+        throw new Error('A scheduled message cannot lose its payload');
+      const priorActivity = previous?.timeline.find((entry) => entry.id === command.requestId);
+      if (command.action === 'create' && previous && !priorActivity)
+        throw new Error('Schedule id already exists');
+      const parsedTrigger = ScheduleTriggerSchema.parse(draft.trigger);
+      const parsedMessage = draft.message ? ScheduledMessageSchema.parse(draft.message) : undefined;
+      const activeFrom = priorActivity
+        ? previous!.definition.activeFrom
+        : parsedMessage && parsedTrigger.kind === 'once'
+          ? Date.parse(parsedTrigger.at)
+          : now;
+      await upsertScheduleAlarmForCliToken({
+        cliToken: auth.token,
+        workspaceId,
+        lodyMachineId: machine.id,
+        scheduleId: id,
+        enabled: previous?.definition.enabled ?? true,
+        trigger: priorActivity ? previous!.definition.trigger : parsedTrigger,
+        activeFrom,
+      });
+    }
     await repository.save({
       scheduleId: id,
       draft,
@@ -418,6 +452,31 @@ export async function executeScheduleCommand(
       create: command.action === 'create',
     });
   } else if (command.action === 'pause' || command.action === 'resume') {
+    if (!requesterSessionId && isManagedCloudTarget && machine) {
+      const current = await repository.owned(id, effectiveUserId);
+      const enabled = command.action === 'resume';
+      const kind = enabled ? 'resumed' : 'paused';
+      const prior = current.timeline.find((entry) => entry.id === command.requestId);
+      if (
+        prior &&
+        (prior.kind !== kind ||
+          prior.actorId !== effectiveUserId ||
+          prior.requesterSessionId !== requesterSessionId)
+      )
+        throw new Error('Idempotency key conflict');
+      const skipOldPauseRetry = Boolean(prior && !enabled && current.definition.enabled);
+      if (!skipOldPauseRetry) {
+        await upsertScheduleAlarmForCliToken({
+          cliToken: auth.token,
+          workspaceId,
+          lodyMachineId: machine.id,
+          scheduleId: id,
+          enabled,
+          trigger: current.definition.trigger,
+          activeFrom: enabled ? now : current.definition.activeFrom,
+        });
+      }
+    }
     await repository.setEnabled({
       scheduleId: id,
       enabled: command.action === 'resume',
@@ -434,7 +493,26 @@ export async function executeScheduleCommand(
       manualRunId: command.requestId,
       now,
     });
-  else await repository.delete(id, effectiveUserId, now);
+  else {
+    if (!requesterSessionId && isManagedCloudTarget && machine) {
+      const tombstone = ScheduleTombstoneSchema.safeParse(
+        registry.flock.get(scheduleRegistryKeys.tombstone(id))
+      );
+      if (tombstone.success) {
+        if (tombstone.data.actorId !== effectiveUserId)
+          throw new Error('Only the Schedule owner can delete it');
+      } else {
+        await repository.owned(id, effectiveUserId);
+      }
+      await deleteScheduleAlarmForCliToken({
+        cliToken: auth.token,
+        workspaceId,
+        lodyMachineId: machine.id,
+        scheduleId: id,
+      });
+    }
+    await repository.delete(id, effectiveUserId, now);
+  }
   if (!localOnly) {
     await (await manager.repo.openPersistedDoc(getScheduleRoomId(id))).syncOnce();
     await registry.syncOnce();
