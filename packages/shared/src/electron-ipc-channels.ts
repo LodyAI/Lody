@@ -30,6 +30,7 @@ export type IpcPushMap = {
   'nativeWorkspaceMeta.flock': import('./native-workspace-meta-ipc').NativeFlockEvent;
   'nativeWorkspaceMeta.doc': import('./native-workspace-meta-ipc').NativeDocEvent;
   'nativeWorkspaceMeta.docPaths': import('./native-workspace-meta-ipc').NativeDocPathsEvent;
+  'nativeWorkspaceMeta.fileIndex': import('./native-workspace-meta-ipc').NativeFileIndexEvent;
   'cli.state': ElectronCliState;
   'updater.state': ElectronUpdaterState;
   'storageGuard.state': ElectronStorageGuardState;
@@ -83,6 +84,7 @@ export const IPC_PUSH_CHANNELS = {
   nativeFlockDoc: 'nativeWorkspaceMeta.flock',
   nativeDoc: 'nativeWorkspaceMeta.doc',
   nativeDocPaths: 'nativeWorkspaceMeta.docPaths',
+  nativeFileIndex: 'nativeWorkspaceMeta.fileIndex',
   cliState: 'cli.state',
   updaterState: 'updater.state',
   storageGuardState: 'storageGuard.state',

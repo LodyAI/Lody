@@ -27,7 +27,8 @@ import {
   createNativeRemoteHistoryPort,
   observeNativeDoc,
 } from '../src/node/native-docs';
-import { nativeWriteOptions } from '../src/node/native-repo';
+import { nativeRoomEncryption, nativeWriteOptions } from '../src/node/native-repo';
+import { Flock } from '@loro-dev/flock-wasm';
 import { nativeFlockDocIds } from '../src/native-workspace-meta-ipc';
 import {
   attachNativeEncryptedWorkspace,
@@ -334,6 +335,53 @@ describe('native encrypted workspace', () => {
     expect(body.length).toBeGreaterThan(0);
     expect(body.includes('sealed-in-a')).toBe(false);
     expect(body.includes(Buffer.from('LSCE'))).toBe(true);
+  }, 60_000);
+
+  it('uploads shared Prompt Shortcut rooms to their streams as ciphertext; device-local rooms stay on the device', async () => {
+    const baseUrl = await streamsServer();
+    const a = await device('a', baseUrl);
+    const b = await device('b', baseUrl);
+    const wa = await a.attach();
+    const wb = await b.attach();
+    cleanups.push(async () => wa.close());
+    cleanups.push(async () => wb.close());
+    const index = { kind: 'flock' as const, id: `${ws}:shortcut-index` };
+    const ledger = { kind: 'flock' as const, id: `shortcut-local:${ws}:member` };
+    const body = { kind: 'loro_doc' as const, id: `${ws}:shortcut:sc-1` };
+    const working = { kind: 'loro_doc' as const, id: 'shortcut-working:sc-1' };
+    for (const docRoom of [body, working]) {
+      await createDocRoom(a.client, ws, docRoom.id);
+      await write(a.client, `plain:${docRoom.id}`, docRoom.id);
+    }
+    for (const flockRoom of [index, ledger]) {
+      await a.client.createRoom(ws, flockRoom, nativeRoomEncryption(a.client, ws));
+      const rows = new Flock('a');
+      rows.put(['row'], `plain:${flockRoom.id}`);
+      await commitFlockPayloads(a.client, ws, flockRoom.id, [
+        new TextEncoder().encode(JSON.stringify(rows.exportJson())),
+      ]);
+    }
+    expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0);
+
+    const stream = async (streamId: string) => {
+      const reply = await fetch(
+        `${createLoroStreamUrl({ bucketId, streamId, baseUrl })}?offset=-1`
+      );
+      return { status: reply.status, body: Buffer.from(await reply.arrayBuffer()) };
+    };
+    for (const shared of [index, body]) {
+      const { status, body: bytes } = await stream(shared.id);
+      expect(status).toBe(200);
+      expect(bytes.includes(`plain:${shared.id}`)).toBe(false);
+      expect(bytes.includes(Buffer.from('LSCE'))).toBe(true);
+    }
+    for (const local of [ledger, working]) expect((await stream(local.id)).status).toBe(404);
+
+    await createDocRoom(b.client, ws, body.id);
+    await b.client.createRoom(ws, index, nativeRoomEncryption(b.client, ws));
+    await b.client.syncRooms(ws, [body, index], NATIVE_CONTENT_REMOTE_ID);
+    expect(JSON.stringify((await b.client.readDoc(ws, body)).value)).toContain(`plain:${body.id}`);
+    expect((await b.client.flockGet(ws, index, ['row'])).value).toBe(`plain:${index.id}`);
   }, 60_000);
 
   it('reports rows not yet uploaded, so the switch cannot strand them, and starts nothing where the engine was never used', async () => {
@@ -1287,5 +1335,38 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(result.refused).toEqual([{ key: `session:${docId}`, reason: 'session_deleted' }]);
     expect(result.deferred).toEqual([]);
     expect((await replay(desktop, replica)).refused).toEqual([]);
+  }, 90_000);
+
+  it('routes encrypted Today pages via route_tail onto <ws>:td:<user>:<date> and syncs across devices', async () => {
+    const baseUrl = await streamsServer();
+    const writer = await device('a', baseUrl);
+    const reader = await device('b', baseUrl);
+    const ww = await writer.attach();
+    const wr = await reader.attach();
+    cleanups.push(
+      async () => ww.close(),
+      async () => wr.close()
+    );
+    const todayDocId = 'today-user_1-2026-12-05';
+    const doc = new LoroDoc();
+    doc.getMap('meta').set('title', 'encrypted-today');
+    doc.commit();
+    await commitDocUpdates(writer.client, ws, todayDocId, [doc.export({ mode: 'snapshot' })]);
+    await uploaded(writer);
+    const expectedStream = createLoroStreamUrl({
+      bucketId,
+      streamId: getLoroStreamIdForDocId(ws as WorkspaceId, todayDocId),
+      baseUrl,
+    });
+    expect(expectedStream).toContain(encodeURIComponent(`${ws}:td:user_1:2026-12-05`));
+    expect((await fetch(expectedStream, { method: 'HEAD' })).ok).toBe(true);
+    let loaded: Uint8Array | undefined;
+    const obs = await observeNativeDoc(reader.client, ws, todayDocId, (event) => {
+      if (event.kind === 'snapshot') loaded = event.file;
+    });
+    cleanups.push(() => obs.release());
+    await obs.ready;
+    expect(loaded?.byteLength).toBeGreaterThan(0);
+    expect(LoroDoc.fromSnapshot(loaded!).getMap('meta').get('title')).toBe('encrypted-today');
   }, 90_000);
 });

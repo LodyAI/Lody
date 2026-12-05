@@ -1,8 +1,9 @@
-import type { RepoClient } from '@loro-dev/loro-repo-client';
+import type { RepoClient, RoomKey } from '@loro-dev/loro-repo-client';
 import type { ExternalFlockDocFeed, ExternalFlockDocsAdapter } from 'loro-repo';
 import {
   nativeLocalImportOptions,
   nativeRoomEncryption,
+  observeFlock,
   observeFlockRegisters,
   syncNativeColdRooms,
   withNativeWriter,
@@ -44,6 +45,22 @@ export async function observeNativeFlockDoc(
 }
 
 /**
+ * Key-state view of one named Flock room for a reader that keeps no replica (a
+ * Code Collab file index): the room is pulled once, bounded, then observed.
+ */
+export async function observeNativeFlockRows(
+  client: RepoClient,
+  namespace: string,
+  flockDocId: string,
+  listener: Parameters<typeof observeFlock>[4]
+) {
+  const room = { kind: 'flock' as const, id: flockDocId };
+  await client.createRoom(namespace, room, nativeRoomEncryption(client, namespace));
+  await syncNativeColdRooms(client, namespace, [room], { once: true });
+  return observeFlock(client, namespace, room, [], listener);
+}
+
+/**
  * Owner of selected named Flock documents for a LoroRepo in this process. Each
  * open replica has one register observation on the shared connection; a
  * reload after reconnect delivers the whole room again, which merges by clock.
@@ -53,8 +70,22 @@ export function createNativeFlockDocs(
   client: RepoClient,
   namespace: string,
   owns: (flockDocId: string) => boolean,
-  fileToBundle: (file: Uint8Array) => FlockExportBundle
+  fileToBundle: (file: Uint8Array) => FlockExportBundle,
+  /** Local retention of a room (Code Collab file index); set once per room per process. */
+  retentionMs?: (flockDocId: string) => number | undefined
 ): ExternalFlockDocsAdapter {
+  const retained = new Set<string>();
+  const retain = async (flockDocId: string) => {
+    const ttlMs = retentionMs?.(flockDocId);
+    if (ttlMs === undefined || retained.has(flockDocId)) return;
+    const set = await setNativeRoomExpiry(
+      client,
+      namespace,
+      { kind: 'flock', id: flockDocId },
+      ttlMs
+    ).catch(() => false);
+    if (set) retained.add(flockDocId);
+  };
   return {
     capability: CAPABILITY,
     owns,
@@ -76,6 +107,32 @@ export function createNativeFlockDocs(
       }
       return { snapshot, close: () => observation.release() };
     },
-    commit: (flockDocId, payloads) => commitFlockPayloads(client, namespace, flockDocId, payloads),
+    commit: async (flockDocId, payloads) => {
+      await commitFlockPayloads(client, namespace, flockDocId, payloads);
+      await retain(flockDocId);
+    },
   };
 }
+
+/**
+ * The engine's room expiry (`room_expiry`): the room is deleted locally `ttlMs`
+ * after its last change and stops syncing; its stream keeps the same TTL. An
+ * engine without the capability keeps the room, as before; false then.
+ */
+export async function setNativeRoomExpiry(
+  client: RepoClient,
+  namespace: string,
+  room: RoomKey,
+  ttlMs: number
+) {
+  let supported = expirySupport.get(client);
+  if (!supported) {
+    supported = client.engineInfo().then((info) => info.capabilities.includes('room_expiry'));
+    expirySupport.set(client, supported);
+    supported.catch(() => expirySupport.delete(client));
+  }
+  if (!(await supported)) return false;
+  await client.setRoomExpiry(namespace, room, ttlMs);
+  return true;
+}
+const expirySupport = new WeakMap<RepoClient, Promise<boolean>>();

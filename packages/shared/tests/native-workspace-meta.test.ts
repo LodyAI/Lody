@@ -46,15 +46,40 @@ import type { SessionHistory, SessionId } from '../src';
 import {
   connectNativeRepo,
   importLegacyRoom,
+  pullNativeRooms,
+  readLegacyBacklogProgress,
+  REQUIRED_NATIVE_ENGINE_CAPABILITIES,
+  setNativeNamespaceRemote,
+  settleLegacyBacklogItem,
+  syncNativeColdRooms,
   type LegacyFlockBundle,
 } from '../src/node/native-repo';
+import { commitFlockPayloads, setNativeRoomExpiry } from '../src/node/native-flock-docs';
+import { commitDocUpdates, nativeRoutesTodayPages } from '../src/node/native-docs';
+import { replayLegacyShortcutStore } from '../src/native-legacy-backlog';
+import { FileSystemStorageAdaptor } from 'loro-repo/storage/filesystem';
 import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
 import {
   collectNativeEngineDiagnostics,
   resetNativeDiagnosticsForTest,
 } from '../src/node/native-diagnostics';
 import { ScheduleRepository, type ScheduleRepositoryPort } from '../src/schedule-repository';
-import { isNativeDocId } from '../src/native-workspace-meta-ipc';
+import { isNativeDocId, isNativeFlockDocId } from '../src/native-workspace-meta-ipc';
+import {
+  LocalShortcutStore,
+  PromptShortcutRuntime,
+  type PromptShortcut,
+  type ShortcutPublicationPort,
+} from '../src/prompt-shortcuts';
+import { mergeShortcutHandoffRooms } from '../src/prompt-shortcuts/handoff';
+import { createTodayPageUndo, openTodayOutline } from '../src/today-outline';
+import { getTodayDocId, type TodayDate } from '../src/today-types';
+import {
+  readNativeShortcutHandoff,
+  recordNativeShortcutRoom,
+  removeNativeShortcutHandoff,
+  writeNativeShortcutHandoffs,
+} from '../src/node/native-shortcut-handoff';
 
 const hostScript = fileURLToPath(new URL('./fixtures/native-repo-host.mjs', import.meta.url));
 const earlierHostScript = fileURLToPath(
@@ -1426,5 +1451,340 @@ describe('native document ownership', () => {
     const native = await listNativeDocIds(connection.client, ns);
     expect(native).toContain('session-owned');
     expect(native).not.toContain('session-comment-legacy');
+  });
+});
+
+describe('natively owned Prompt Shortcuts', () => {
+  const INDEX = `${ns}:shortcut-index`;
+  const shortcut = (id: string, slug: string): PromptShortcut => ({
+    v: 1,
+    id,
+    workspaceId: ns,
+    ownerUserId: 'member',
+    name: slug,
+    slug,
+    prompt: `Prompt ${slug}`,
+    mentions: [],
+    scope: {},
+    revision: `${id}-rev-1`,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  /** A renderer's repo in native mode: every room is an engine replica, nothing is stored. */
+  const nativeRepo = async (client: RepoClient) => {
+    const repo = await LoroRepo.create({
+      externalFlockDocs: createNativeFlockDocs(
+        client,
+        ns,
+        (id) => isNativeFlockDocId(ns, id),
+        (file) => Flock.fromFile(file).exportJson()
+      ),
+      externalDocs: createNativeDocs(client, ns, isNativeDocId),
+    });
+    cleanups.push(() => repo.destroy());
+    return repo;
+  };
+  /** The engine's remote: rooms are live while open and the engine uploads. */
+  const engineRemote: ShortcutPublicationPort = {
+    canWrite: () => true,
+    acquire: async () => ({ join: async () => {}, sync: async () => {}, release: async () => {} }),
+    dispose: async () => {},
+  };
+  const open = async (client: RepoClient) => {
+    const repo = await nativeRepo(client);
+    const store = await LocalShortcutStore.open({ repo, workspaceId: ns, userId: 'member' });
+    const runtime = new PromptShortcutRuntime(store, engineRemote);
+    cleanups.push(() => runtime.dispose());
+    return { repo, store, runtime };
+  };
+  const until = async (check: () => boolean) => {
+    while (!check()) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  it('publishes a saved Shortcut into the engine, and another process lists it', async () => {
+    const { dataDir, connection } = await setup();
+    const desktop = await open(connection.client);
+    await desktop.runtime.save({ value: shortcut('sc-1', 'review'), base: null });
+    await desktop.runtime.flush();
+    expect(desktop.runtime.getSnapshot().errors).toEqual({});
+    expect(desktop.store.get('sc-1')?.operation).toBeNull();
+
+    const index = Flock.fromFile(
+      (await connection.client.exportFlockRaw(ns, { kind: 'flock', id: INDEX })).bytes
+    );
+    expect([...index.scan()].some((row) => JSON.stringify(row.value).includes('review'))).toBe(
+      true
+    );
+    const other = await open(await peer(dataDir));
+    expect(other.store.get('sc-1')?.entry.slug).toBe('review');
+    await until(() => other.runtime.getSnapshot().entries.some((entry) => entry.id === 'sc-1'));
+  });
+
+  it("replays a member's legacy store into the engine once, offline edits and all", async () => {
+    const { connection } = await setup();
+    const { client } = connection;
+    const dir = await mkdtemp(join(tmpdir(), 'lody-shortcut-legacy-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const legacyRepo = await LoroRepo.create({
+      storageAdapter: new FileSystemStorageAdaptor({ baseDir: dir }),
+    });
+    const legacyStore = await LocalShortcutStore.open({
+      repo: legacyRepo,
+      workspaceId: ns,
+      userId: 'member',
+    });
+    await legacyStore.save({ value: shortcut('sc-1', 'review'), base: null });
+    await legacyRepo.flush();
+    await legacyRepo.destroy();
+
+    const storage = new FileSystemStorageAdaptor({ baseDir: dir });
+    const source = 'renderer:shortcuts.test';
+    const replay = () =>
+      replayLegacyShortcutStore({
+        workspaceId: ns,
+        storage,
+        signal: new AbortController().signal,
+        backlog: {
+          begin: async () => [...(await readLegacyBacklogProgress(client, ns, source))],
+          settle: (key, outcome) => settleLegacyBacklogItem(client, ns, source, key, outcome),
+          end: async () => {},
+        },
+        commitFlock: async (id, bundle) => {
+          await recordNativeShortcutRoom(client, ns, { kind: 'flock', id });
+          await commitFlockPayloads(client, ns, id, [bundle]);
+        },
+        commitDoc: async (id, update) => {
+          await recordNativeShortcutRoom(client, ns, { kind: 'loro_doc', id });
+          await commitDocUpdates(client, ns, id, [update]);
+        },
+        waitForRemote: async () => false,
+      });
+    const first = await replay();
+    expect(first).toMatchObject({ refused: [], deferred: [] });
+    expect(first?.written).toBeGreaterThanOrEqual(2);
+    expect((await replay())?.written).toBe(0);
+
+    const desktop = await open(client);
+    expect(desktop.store.get('sc-1')).toMatchObject({ operation: 'save' });
+    await desktop.runtime.flush();
+    expect(desktop.store.get('sc-1')?.operation).toBeNull();
+    const index = Flock.fromFile(
+      (await client.exportFlockRaw(ns, { kind: 'flock', id: INDEX })).bytes
+    );
+    expect([...index.scan()].some((row) => JSON.stringify(row.value).includes('review'))).toBe(
+      true
+    );
+  });
+
+  it('hands every room back on write-back; merging twice creates nothing twice', async () => {
+    const { connection } = await setup();
+    const desktop = await open(connection.client);
+    await desktop.runtime.save({ value: shortcut('sc-1', 'review'), base: null });
+    await desktop.runtime.save({ value: shortcut('sc-2', 'ship'), base: null });
+    await desktop.runtime.flush();
+    const ledger = `shortcut-local:${ns}:member`;
+    for (const room of [
+      { kind: 'flock' as const, id: INDEX },
+      { kind: 'flock' as const, id: ledger },
+      { kind: 'loro_doc' as const, id: `${ns}:shortcut:sc-1` },
+      { kind: 'loro_doc' as const, id: `${ns}:shortcut:sc-2` },
+      { kind: 'loro_doc' as const, id: 'shortcut-working:sc-1' },
+    ])
+      await recordNativeShortcutRoom(connection.client, ns, room);
+    await desktop.store.save({ value: shortcut('sc-3', 'draft'), base: null });
+
+    const dir = await mkdtemp(join(tmpdir(), 'lody-shortcut-handoff-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    expect(await writeNativeShortcutHandoffs(connection.client, ns, dir)).toEqual(['member']);
+    const handoff = await readNativeShortcutHandoff(dir, ns, 'member');
+    expect(handoff).not.toBeNull();
+    expect(await readNativeShortcutHandoff(dir, ns, 'someone-else')).toBeNull();
+
+    const legacy = await LoroRepo.create({});
+    cleanups.push(() => legacy.destroy());
+    await mergeShortcutHandoffRooms(legacy, handoff!);
+    await mergeShortcutHandoffRooms(legacy, handoff!);
+    const store = await LocalShortcutStore.open({
+      repo: legacy,
+      workspaceId: ns,
+      userId: 'member',
+    });
+    expect(
+      store
+        .list()
+        .map((record) => record.entry.slug)
+        .sort()
+    ).toEqual(['draft', 'review', 'ship']);
+    expect(store.get('sc-3')?.operation).toBe('save');
+    const catalog = await legacy.acquireFlockDoc(INDEX);
+    const published = [...catalog.flock.scan()].filter((row) => row.value !== undefined);
+    expect(published).toHaveLength(new Set(published.map((row) => JSON.stringify(row.key))).size);
+    await catalog.release();
+
+    expect(await removeNativeShortcutHandoff(dir, ns, 'member', '0'.repeat(64))).toBe(false);
+    expect(await readNativeShortcutHandoff(dir, ns, 'member')).not.toBeNull();
+    expect(await removeNativeShortcutHandoff(dir, ns, 'member', handoff!.digest)).toBe(true);
+    expect(await readNativeShortcutHandoff(dir, ns, 'member')).toBeNull();
+  });
+});
+
+describe('natively owned Today pages', () => {
+  const pageId = getTodayDocId('local:member', '2026-12-05' as TodayDate);
+  /** One device's renderer: a replica through the engine, with the editor's outline and undo. */
+  const open = async (client: RepoClient) => {
+    const repo = await LoroRepo.create({
+      externalDocs: createNativeDocs(client, ns, isNativeDocId),
+    });
+    cleanups.push(() => repo.destroy());
+    const { doc } = await repo.openPersistedDoc(pageId);
+    const outline = openTodayOutline(doc);
+    const undo = createTodayPageUndo(doc, { setTimer: () => () => {} });
+    cleanups.push(async () => {
+      undo.dispose();
+      outline.dispose();
+    });
+    const texts = () => outline.getAllNodes().map((node) => node.text);
+    const type = (index: number, at: number, value: string) => {
+      const node = outline.getAllNodes()[index]!;
+      undo.editText(outline.getText(node.id)!, (text) => text.insert(at, value));
+      undo.endGroup();
+    };
+    return { repo, doc, outline, undo, texts, type, save: () => repo.persistDocNow(pageId, doc) };
+  };
+  const until = async (check: () => boolean) => {
+    while (!check()) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  it('undoes only this device’s edits while another device edits the same page', async () => {
+    const { dataDir, connection } = await setup();
+    const a = await open(connection.client);
+    a.undo.structural(() => a.outline.insertFirst('plan'));
+    await a.save();
+    const b = await open(await peer(dataDir));
+    await until(() => b.texts()[0] === 'plan');
+
+    a.type(0, 4, ' A');
+    b.type(0, 0, 'B ');
+    await Promise.all([a.save(), b.save()]);
+    await until(() => a.texts()[0] === 'B plan A' && b.texts()[0] === 'B plan A');
+
+    expect(a.undo.undo()).toBe(true);
+    expect(a.texts()[0]).toBe('B plan');
+    await a.save();
+    await until(() => b.texts()[0] === 'B plan');
+    expect(a.undo.redo()).toBe(true);
+    expect(a.texts()[0]).toBe('B plan A');
+    await a.save();
+    await until(() => b.texts()[0] === 'B plan A');
+    expect(b.undo.undo()).toBe(true);
+    expect(b.texts()[0]).toBe('plan A');
+  });
+
+  it('merges concurrent edits of one line from two devices', async () => {
+    const { dataDir, connection } = await setup();
+    const a = await open(connection.client);
+    a.undo.structural(() => a.outline.insertFirst('base'));
+    await a.save();
+    const b = await open(await peer(dataDir));
+    await until(() => b.texts()[0] === 'base');
+    a.type(0, 0, 'a-');
+    b.type(0, 4, '-b');
+    a.undo.structural(() => a.outline.split(a.outline.getAllNodes()[0]!.id, 6));
+    await Promise.all([a.save(), b.save()]);
+    await until(() => JSON.stringify(a.doc.toJSON()) === JSON.stringify(b.doc.toJSON()));
+    expect(a.texts().join('|')).toContain('a-base');
+    expect(a.texts().join('')).toContain('-b');
+  });
+
+  it('keeps an edit made while the host is down and commits it once the host is back', async () => {
+    const { dataDir, connection } = await setup();
+    const a = await open(connection.client);
+    a.undo.structural(() => a.outline.insertFirst('online'));
+    await a.save();
+    const reconnected = new Promise<void>((resolve) => {
+      const stop = connection.client.onConnectionStateChange((state) => {
+        if (state === 'connected') {
+          stop();
+          resolve();
+        }
+      });
+    });
+    await killHost(dataDir, 'SIGKILL');
+    a.type(0, 6, ' offline');
+    await expect(a.save()).rejects.toThrow();
+    expect(a.texts()[0]).toBe('online offline');
+    await reconnected;
+    await a.repo.flush();
+    const stored = LoroDoc.fromSnapshot(
+      (await connection.client.exportLoroRaw(ns, { kind: 'loro_doc', id: pageId })).bytes
+    );
+    expect(openTodayOutline(stored).getAllNodes()[0]?.text).toBe('online offline');
+    const b = await open(await peer(dataDir));
+    expect(b.texts()).toEqual(['online offline']);
+  });
+
+  it('requires route_tail, room_expiry, and sync_rooms_pull_only and supports expiry + Today routing on 0.2.0-next.3', async () => {
+    expect(REQUIRED_NATIVE_ENGINE_CAPABILITIES).toEqual(
+      expect.arrayContaining(['route_tail', 'room_expiry', 'sync_rooms_pull_only'])
+    );
+    const { dataDir, connection } = await setup();
+    const endpoint = await readEngineEndpoint(dataDir);
+    expect(engineSatisfies(endpoint, REQUIRED_NATIVE_ENGINE_CAPABILITIES)).toBe(true);
+    for (const omitted of ['route_tail', 'room_expiry', 'sync_rooms_pull_only']) {
+      expect(
+        engineSatisfies(
+          {
+            ...endpoint,
+            capabilities: endpoint.capabilities.filter((cap) => cap !== omitted),
+          },
+          REQUIRED_NATIVE_ENGINE_CAPABILITIES
+        )
+      ).toBe(false);
+    }
+    expect(await nativeRoutesTodayPages(connection.client)).toBe(true);
+    const fiRoom = { kind: 'flock' as const, id: `${ns}:fi:s-expiry` };
+    await connection.client.createRoom(ns, fiRoom, 'plaintext');
+    expect(await setNativeRoomExpiry(connection.client, ns, fiRoom, 60_000)).toBe(true);
+  });
+
+  it('coalesces concurrent same-turn cold pulls with pullOnly and passes pullOnly in pullNativeRooms', async () => {
+    const calls: Array<{
+      namespace: string;
+      rooms: readonly { kind: string; id: string }[];
+      remoteId: string | undefined;
+      options: { pullOnly?: boolean } | undefined;
+    }> = [];
+    const fakeClient = {
+      syncRooms: async (
+        namespace: string,
+        rooms: readonly { kind: string; id: string }[],
+        remoteId?: string,
+        options?: { pullOnly?: boolean }
+      ) => {
+        calls.push({ namespace, rooms, remoteId, options });
+        return { pulledRooms: rooms.length, pushedRows: 0, blockedRooms: 0 };
+      },
+    } as unknown as RepoClient;
+    setNativeNamespaceRemote(fakeClient, ns, 'remote-1');
+    const r1 = { kind: 'loro_doc' as const, id: 'session-a' };
+    const r2 = { kind: 'loro_doc' as const, id: 'session-b' };
+    const r3 = { kind: 'loro_doc' as const, id: 'session-c' };
+    await Promise.all([
+      syncNativeColdRooms(fakeClient, ns, [r1], { once: true }),
+      syncNativeColdRooms(fakeClient, ns, [r2, r1], { once: true }),
+      syncNativeColdRooms(fakeClient, ns, [r3], { once: true }),
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.options).toEqual({ pullOnly: true });
+    expect(calls[0]!.rooms.map((r) => r.id).sort()).toEqual([
+      'session-a',
+      'session-b',
+      'session-c',
+    ]);
+    await syncNativeColdRooms(fakeClient, ns, [r1, r2], { once: true });
+    expect(calls).toHaveLength(1);
+    expect(await pullNativeRooms(fakeClient, ns, [r1])).toBe(true);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.options).toEqual({ pullOnly: true });
   });
 });
