@@ -258,6 +258,7 @@ export async function pairRemoteMachineLegacy(options: {
                     genesisHash: offer.genesisHash,
                     pairingSessionId: offer.pairingSessionId,
                     approverDeviceId: offer.approverDeviceId,
+                    approverSigningPublicKey: offer.approverSigningPublicKey,
                     expectedDeviceId: material.deviceId,
                     checkpointPosition: offer.checkpointPosition,
                     checkpointHash: offer.checkpointHash,

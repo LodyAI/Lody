@@ -215,22 +215,57 @@ const readChunk = (access: RouteAccess, download: SnapshotDownload) =>
     );
   });
 
+type ActiveDownload =
+  | {
+      readonly manifest: SnapshotManifestV7;
+      readonly download: SnapshotDownload;
+      readonly exhausted: false;
+      readonly completed?: undefined;
+      readonly budget: number;
+    }
+  | {
+      readonly exhausted: true;
+      readonly completed?: undefined;
+      readonly consumed: number;
+      readonly budget: number;
+    }
+  | {
+      readonly exhausted: false;
+      readonly completed: Uint8Array<ArrayBuffer>;
+      readonly budget: number;
+    };
+
+export type CliSnapshotDownloadCache = Map<string, ActiveDownload>;
+
+const pairingSnapshotCaches = new Map<string, CliSnapshotDownloadCache>();
+const MAX_PAIRING_SNAPSHOT_CACHES = 16;
+
+export function getPairingSnapshotCache(key: string): CliSnapshotDownloadCache {
+  let cache = pairingSnapshotCaches.get(key);
+  if (!cache) {
+    if (pairingSnapshotCaches.size >= MAX_PAIRING_SNAPSHOT_CACHES) {
+      const oldest = pairingSnapshotCaches.keys().next().value;
+      if (oldest !== undefined) pairingSnapshotCaches.delete(oldest);
+    }
+    cache = new Map();
+    pairingSnapshotCaches.set(key, cache);
+  }
+  return cache;
+}
+
+export function clearPairingSnapshotCache(key: string): void {
+  pairingSnapshotCaches.delete(key);
+}
+
 export function makeCliLedgerJoinSource(options: {
   readonly workspaceId: string;
   readonly genesisHex: string;
   readonly credential: string;
   readonly cloud: Pick<CloudE2eePort, 'getHistory' | 'snapshotRoutes'>;
   readonly signal?: AbortSignal;
+  readonly downloads?: CliSnapshotDownloadCache;
 }): LedgerJoinSource['Service'] {
-  type ActiveDownload =
-    | {
-        readonly manifest: SnapshotManifestV7;
-        readonly download: SnapshotDownload;
-        readonly exhausted: false;
-        readonly budget: number;
-      }
-    | { readonly exhausted: true; readonly consumed: number; readonly budget: number };
-  const downloads = new Map<string, ActiveDownload>();
+  const downloads = options.downloads ?? new Map<string, ActiveDownload>();
   const inFlight = new Map<
     string,
     {
@@ -310,6 +345,10 @@ export function makeCliLedgerJoinSource(options: {
         };
         const work = Effect.gen(function* () {
           let active = downloads.get(digestHex);
+          if (active?.completed) {
+            if (active.completed.byteLength > budget) return yield* new LedgerLogError({});
+            return new Uint8Array(active.completed);
+          }
           if (active?.exhausted) {
             const cap = Math.min(budget, entry.minBudget);
             if (cap <= active.budget) return yield* new LedgerLogError({});
@@ -348,9 +387,21 @@ export function makeCliLedgerJoinSource(options: {
           const completed = yield* Effect.fromResult(active.download.complete()).pipe(
             Effect.mapError((cause) => new LedgerLogError({ cause }))
           );
-          downloads.delete(digestHex);
-          if (completed.byteLength > budget) return yield* new LedgerLogError({});
-          return new Uint8Array(completed);
+          if (completed.byteLength > budget) {
+            downloads.delete(digestHex);
+            return yield* new LedgerLogError({});
+          }
+          const owned = new Uint8Array(completed);
+          if (options.downloads) {
+            downloads.set(digestHex, {
+              exhausted: false,
+              completed: owned,
+              budget: active.budget,
+            });
+          } else {
+            downloads.delete(digestHex);
+          }
+          return new Uint8Array(owned);
         });
         const result = yield* Effect.result(work).pipe(
           Effect.ensuring(

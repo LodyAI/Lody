@@ -79,6 +79,7 @@ import {
 import { constants, existsSync } from 'node:fs';
 import { link, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Effect, Exit, Scope, Result, Fiber, Schedule } from 'effect';
 import { z } from 'zod';
 import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
@@ -526,6 +527,7 @@ export async function validateCliE2eePairingIntentLegacy(options: {
   machineId: string;
   pairingSessionId: string;
   approverDeviceId: string;
+  approverSigningPublicKey?: string;
   deviceId: string;
   /** The anchor `prepare` pinned; `activate` must echo it exactly (formats-v1 §16.2). */
   checkpointPosition?: number;
@@ -545,6 +547,8 @@ export async function validateCliE2eePairingIntentLegacy(options: {
           retained.expected.workspaceId !== options.workspaceId ||
           retained.expected.genesisHash !== options.genesisHash ||
           retained.expected.approverDeviceId !== options.approverDeviceId ||
+          (options.approverSigningPublicKey !== undefined &&
+            retained.expected.approverSigningPublicKey !== options.approverSigningPublicKey) ||
           retained.material.deviceId !== options.deviceId ||
           (options.checkpointPosition !== undefined &&
             (retained.expected.checkpointPosition !== options.checkpointPosition ||
@@ -621,6 +625,7 @@ type ActivationOptions = CliE2eeWorkspaceOptions & {
   pairingSessionId: string;
   /** The approving personal device the handoff or command pinned. */
   approverDeviceId: string;
+  approverSigningPublicKey?: string;
   /** This machine's deviceId from its own retained material. */
   expectedDeviceId: string;
   checkpointPosition?: number;
@@ -635,6 +640,9 @@ type ActivationOptions = CliE2eeWorkspaceOptions & {
 const pairingIntent = (options: ActivationOptions): PairingIntent => ({
   pairingSessionId: options.pairingSessionId,
   approverDeviceId: options.approverDeviceId,
+  ...(options.approverSigningPublicKey !== undefined
+    ? { approverSigningPublicKey: options.approverSigningPublicKey }
+    : {}),
   deviceId: options.expectedDeviceId,
   ...(options.checkpointPosition !== undefined
     ? { checkpointPosition: options.checkpointPosition }
@@ -719,10 +727,99 @@ export async function activateAndPromoteCliE2eeWorkspaceLegacy(
 type PairingIntent = {
   pairingSessionId: string;
   approverDeviceId: string;
+  approverSigningPublicKey?: string;
   deviceId: string;
   checkpointPosition?: number;
   checkpointHash?: string;
 };
+
+const UpgradeRequiredStop = z
+  .object({
+    genesisHash: z.string().regex(/^[0-9a-f]{64}$/),
+    position: z.number().int().min(0),
+    headHash: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
+
+async function readUpgradeRequiredStop(
+  directory: string,
+  genesisHash: string
+): Promise<z.infer<typeof UpgradeRequiredStop> | null> {
+  const path = join(directory, 'upgrade-required.json');
+  const raw = await readFile(path, 'utf8').catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  });
+  if (raw === null) return null;
+  let parsed: z.infer<typeof UpgradeRequiredStop>;
+  try {
+    parsed = UpgradeRequiredStop.parse(JSON.parse(raw));
+  } catch {
+    throw new Error('e2ee_upgrade_required');
+  }
+  return parsed.genesisHash === genesisHash ? parsed : null;
+}
+
+async function writeUpgradeRequiredStop(
+  directory: string,
+  genesisHash: string,
+  halt: { readonly position: number; readonly head: { toBytes(): Uint8Array } }
+): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const destination = join(directory, 'upgrade-required.json');
+  const temporary = join(directory, `upgrade-required-${randomBytes(16).toString('hex')}.pending`);
+  const payload = UpgradeRequiredStop.parse({
+    genesisHash,
+    position: halt.position,
+    headHash: hex(halt.head.toBytes()),
+  });
+  const handle = await open(temporary, 'wx', 0o600);
+  try {
+    await handle.writeFile(JSON.stringify(payload));
+    await handle.sync();
+    await handle.close();
+    await rename(temporary, destination);
+  } finally {
+    await handle.close().catch(() => undefined);
+    await unlink(temporary).catch(() => undefined);
+  }
+}
+
+async function clearUpgradeRequiredStop(directory: string): Promise<void> {
+  await unlink(join(directory, 'upgrade-required.json')).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  });
+}
+
+function hasCommittedRuntimeOrigin(
+  runtimeDirectory: string,
+  directory: string,
+  genesisHash: string
+): boolean {
+  const historyPath = join(runtimeDirectory, 'history.sqlite');
+  if (!existsSync(historyPath)) return false;
+  let connection: DatabaseSync | undefined;
+  try {
+    connection = new DatabaseSync(historyPath, { readOnly: true });
+    const cache = connection.prepare('SELECT origin FROM cache WHERE id=1').get() as
+      | { origin?: unknown }
+      | undefined;
+    if (typeof cache?.origin === 'string') return true;
+    if (!existsSync(join(directory, `genesis-${genesisHash}.record`))) return false;
+    const row = connection.prepare('SELECT 1 AS ok FROM records WHERE position=0').get() as
+      | { ok?: unknown }
+      | undefined;
+    return row?.ok === 1;
+  } catch {
+    return false;
+  } finally {
+    try {
+      connection?.close();
+    } catch {
+      undefined;
+    }
+  }
+}
 
 async function openWorkspace(
   options: CliE2eeWorkspaceOptions,
@@ -994,7 +1091,15 @@ async function openWorkspaceOwned(
         throw new Error('e2ee_device_revoked');
       const credential = yield* custody.deviceCredential(genesis, device.deviceId);
       const runtimeDirectory = join(directory, 'runtime', hex(device.publicKey.toBytes()));
-      const hasExistingHistory = existsSync(join(runtimeDirectory, 'history.sqlite'));
+      const hasCommittedRuntime = hasCommittedRuntimeOrigin(
+        runtimeDirectory,
+        directory,
+        binding.genesisHash
+      );
+      const pendingUpgradeStop = yield* Effect.tryPromise({
+        try: () => readUpgradeRequiredStop(directory, binding.genesisHash),
+        catch: (error) => (error instanceof Error ? error : new Error('e2ee_upgrade_required')),
+      });
       let genesisRecord: Uint8Array | undefined;
       let checkpointJoin:
         | {
@@ -1007,6 +1112,7 @@ async function openWorkspaceOwned(
           }
         | undefined;
       let preVerifiedSuffixPages: Array<Awaited<ReturnType<CloudE2eePort['getHistory']>>> = [];
+      let preConfirmedPairing = false;
 
       if (pairing) {
         const activePairing = pairing;
@@ -1021,6 +1127,9 @@ async function openWorkspaceOwned(
               retained.expected.workspaceId !== options.workspaceId ||
               retained.expected.genesisHash !== binding.genesisHash ||
               retained.expected.approverDeviceId !== activePairing.approverDeviceId ||
+              (activePairing.approverSigningPublicKey !== undefined &&
+                retained.expected.approverSigningPublicKey !==
+                  activePairing.approverSigningPublicKey) ||
               retained.material.deviceId !== activePairing.deviceId
             ) {
               return yield* Effect.fail(new Error('e2ee_binding_conflict'));
@@ -1036,40 +1145,76 @@ async function openWorkspaceOwned(
             return retained;
           })
         );
-        if (pairingAnchor.anchor.checkpointPosition > 0 && !hasExistingHistory) {
-          const { extendLedger } = yield* Effect.promise(() => import('@lody/e2ee-core/protocol'));
-          const { joinFromAnchor } = yield* Effect.promise(() => import('@lody/e2ee-core'));
+        if (!hasCommittedRuntime) {
+          const { extendLedgerEffect, hasVerifiedTip, verifyLedgerEffect } = yield* Effect.promise(
+            () => import('@lody/e2ee-core/protocol')
+          );
+          const { joinFromAnchor, upgradeHaltOf } = yield* Effect.promise(
+            () => import('@lody/e2ee-core')
+          );
           const { LedgerJoinSource } = yield* Effect.promise(
             () => import('@lody/e2ee-core/services')
           );
-          const { makeCliLedgerJoinSource } = yield* Effect.promise(() => import('./join-source'));
-          const joinSource = makeCliLedgerJoinSource({
-            workspaceId: options.workspaceId,
-            genesisHex: binding.genesisHash,
-            credential,
-            cloud: options.cloud,
-            ...(options.signal ? { signal: options.signal } : {}),
-          });
-          const checkpointHash = yield* Effect.fromResult(
-            Bytes.recordHash(bytes(pairingAnchor.anchor.checkpointHash))
-          );
-          const joined = yield* joinFromAnchor({
-            kind: 'checkpoint',
-            genesis,
-            position: pairingAnchor.anchor.checkpointPosition,
-            checkpointHash,
-          }).pipe(Effect.provideService(LedgerJoinSource, joinSource));
-          if (joined.origin.kind !== 'checkpoint') {
-            return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+          const { clearPairingSnapshotCache, getPairingSnapshotCache, makeCliLedgerJoinSource } =
+            yield* Effect.promise(() => import('./join-source'));
+          const recordUpgradeStop = (error: unknown) => {
+            const halt = upgradeHaltOf(error);
+            if (!halt) return Effect.fail(error);
+            return Effect.tryPromise({
+              try: () => writeUpgradeRequiredStop(directory, binding.genesisHash, halt),
+              catch: () => new Error('e2ee_upgrade_required'),
+            }).pipe(
+              Effect.andThen(
+                Effect.sync(() => hooks.onUpgradeRequired?.()).pipe(Effect.ignoreCause)
+              ),
+              Effect.andThen(Effect.fail(new Error('e2ee_upgrade_required')))
+            );
+          };
+          const cacheKey = `${options.accountId}:${options.workspaceId}:${binding.genesisHash}:${activePairing.pairingSessionId}`;
+          let candidateView: import('@lody/e2ee-core/protocol').LedgerView | undefined;
+          const candidateRecords: Uint8Array[] = [];
+          let joinedOrigin:
+            | Extract<Parameters<typeof makeCliE2eeRuntime>[0]['checkpointJoin'], object>['origin']
+            | undefined;
+          let joinedView: import('@lody/e2ee-core/protocol').LedgerView | undefined;
+          if (pairingAnchor.anchor.checkpointPosition > 0) {
+            const joinSource = makeCliLedgerJoinSource({
+              workspaceId: options.workspaceId,
+              genesisHex: binding.genesisHash,
+              credential,
+              cloud: options.cloud,
+              downloads: getPairingSnapshotCache(cacheKey),
+              ...(options.signal ? { signal: options.signal } : {}),
+            });
+            const checkpointHash = yield* Effect.fromResult(
+              Bytes.recordHash(bytes(pairingAnchor.anchor.checkpointHash))
+            );
+            const joined = yield* joinFromAnchor({
+              kind: 'checkpoint',
+              genesis,
+              position: pairingAnchor.anchor.checkpointPosition,
+              checkpointHash,
+            }).pipe(
+              Effect.provideService(LedgerJoinSource, joinSource),
+              Effect.catch(recordUpgradeStop)
+            );
+            if (joined.origin.kind !== 'checkpoint') {
+              return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+            }
+            candidateView = joined.view;
+            joinedOrigin = joined.origin;
+            joinedView = joined.view;
+            candidateRecords.push(new Uint8Array(joined.origin.checkpoint.join.checkpointRecord));
           }
-          let candidateView = joined.view;
-          const candidateRecords: Uint8Array[] = [
-            new Uint8Array(joined.origin.checkpoint.join.checkpointRecord),
-          ];
           const suffixPages: Array<Awaited<ReturnType<CloudE2eePort['getHistory']>>> = [];
           let suffixCursor: string | undefined;
           let suffixCheckpoint: Parameters<CloudE2eePort['getHistory']>[0]['checkpoint'];
+          let pageCount = 0;
           do {
+            if (++pageCount > 1024) {
+              return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+            }
+            const expectedNextIndex = candidateView ? candidateView.length : 0;
             const suffixPage = yield* Effect.tryPromise({
               try: () =>
                 options.cloud.getHistory(
@@ -1079,7 +1224,7 @@ async function openWorkspaceOwned(
                     ...(suffixCursor
                       ? { cursor: suffixCursor, checkpoint: suffixCheckpoint }
                       : {
-                          fromIndex: candidateView.length,
+                          fromIndex: expectedNextIndex,
                           limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
                         }),
                   },
@@ -1093,38 +1238,94 @@ async function openWorkspaceOwned(
               suffixPage.genesisHash !== binding.genesisHash ||
               suffixPage.checkpoint.length !== suffixCheckpoint.length ||
               suffixPage.checkpoint.headHash !== suffixCheckpoint.headHash ||
-              suffixPage.startIndex !== candidateView.length ||
-              suffixPage.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS
+              suffixPage.startIndex !== expectedNextIndex ||
+              suffixPage.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS ||
+              expectedNextIndex + suffixPage.recordsHex.length > suffixCheckpoint.length
             ) {
+              return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+            }
+            if (suffixPage.nextCursor !== null && suffixPage.recordsHex.length === 0) {
               return yield* Effect.fail(new Error('e2ee_binding_conflict'));
             }
             if (suffixPage.recordsHex.length > 0) {
               const rawRecords = suffixPage.recordsHex.map(bytes);
               const tipHash = hashRecordBytes(rawRecords.at(-1)!);
-              candidateView = yield* Effect.fromResult(
-                extendLedger(candidateView, rawRecords, {
+              if (!candidateView) {
+                if (hex(hashRecordBytes(rawRecords[0]!).toBytes()) !== binding.genesisHash) {
+                  return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+                }
+                candidateView = yield* verifyLedgerEffect({
+                  anchor: genesis,
+                  records: rawRecords,
+                  checkpoint: {
+                    length: rawRecords.length,
+                    head: tipHash,
+                  },
+                }).pipe(Effect.catch(recordUpgradeStop));
+              } else {
+                candidateView = yield* extendLedgerEffect(candidateView, rawRecords, {
                   length: candidateView.length + rawRecords.length,
                   head: tipHash,
-                })
-              );
+                }).pipe(Effect.catch(recordUpgradeStop));
+              }
               candidateRecords.push(...rawRecords);
               suffixPages.push(suffixPage);
             }
             suffixCursor = suffixPage.nextCursor ?? undefined;
           } while (suffixCursor);
+          if (
+            !suffixCheckpoint ||
+            !candidateView ||
+            candidateView.length !== suffixCheckpoint.length ||
+            hex(candidateView.head.toBytes()) !== suffixCheckpoint.headHash
+          ) {
+            return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+          }
+          if (pendingUpgradeStop) {
+            const stopHead = yield* Effect.fromResult(
+              Bytes.recordHash(bytes(pendingUpgradeStop.headHash))
+            );
+            const verifiedPast = Result.getOrElse(
+              hasVerifiedTip(candidateView, {
+                length: pendingUpgradeStop.position + 1,
+                head: stopHead,
+              }),
+              () => false
+            );
+            if (!verifiedPast) {
+              return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+            }
+            yield* Effect.tryPromise({
+              try: () => clearUpgradeRequiredStop(directory),
+              catch: (error) => error,
+            });
+          }
           yield* Effect.scoped(
             Effect.gen(function* () {
               const journal = yield* openMachinePairingJournal(directory);
               yield* journal.confirm(pairingAnchor.expected, candidateView, candidateRecords);
             })
           );
-          checkpointJoin = {
-            genesis,
-            origin: joined.origin,
-            view: joined.view,
-          };
+          if (joinedOrigin && joinedView) {
+            clearPairingSnapshotCache(cacheKey);
+            checkpointJoin = {
+              genesis,
+              origin: joinedOrigin,
+              view: joinedView,
+            };
+          } else {
+            genesisRecord = yield* Effect.tryPromise({
+              try: () => genesisRecordFor(directory, binding, async () => suffixPages[0]!),
+              catch: (error) => (options.signal?.aborted ? options.signal.reason : error),
+            });
+          }
           preVerifiedSuffixPages = suffixPages;
+          preConfirmedPairing = true;
+        } else if (pendingUpgradeStop) {
+          return yield* Effect.fail(new Error('e2ee_upgrade_required'));
         }
+      } else if (pendingUpgradeStop) {
+        return yield* Effect.fail(new Error('e2ee_upgrade_required'));
       }
 
       const hasRetainedGenesisFile = existsSync(
@@ -1132,7 +1333,8 @@ async function openWorkspaceOwned(
       );
       if (
         !checkpointJoin &&
-        (!hasExistingHistory || binding.genesisRecordHex || hasRetainedGenesisFile)
+        !genesisRecord &&
+        (!hasCommittedRuntime || binding.genesisRecordHex || hasRetainedGenesisFile)
       ) {
         genesisRecord = yield* Effect.tryPromise({
           try: () =>
@@ -1295,6 +1497,7 @@ async function openWorkspaceOwned(
         credential,
         custody,
         signingPublicKey: hex(device.publicKey.toBytes()),
+        preConfirmedPairing,
       };
     })
   ).catch(async (error) => {
@@ -1645,6 +1848,12 @@ async function openWorkspaceOwned(
             retained.expected.workspaceId !== options.workspaceId ||
             retained.expected.genesisHash !== options.genesisHash ||
             retained.expected.approverDeviceId !== intent.approverDeviceId ||
+            (intent.approverSigningPublicKey !== undefined &&
+              retained.expected.approverSigningPublicKey !== intent.approverSigningPublicKey) ||
+            (intent.checkpointPosition !== undefined &&
+              retained.expected.checkpointPosition !== intent.checkpointPosition) ||
+            (intent.checkpointHash !== undefined &&
+              retained.expected.checkpointHash !== intent.checkpointHash) ||
             retained.material.deviceId !== intent.deviceId
           )
             return yield* Effect.fail(new Error('e2ee_binding_conflict'));
@@ -1782,6 +1991,7 @@ async function openWorkspaceOwned(
     if (isCloudE2eeMemberRemoved(cause)) startMemberRemoval('member-removed');
     else if (isCloudE2eeDeviceRevoked(cause)) startMemberRemoval('device-revoked');
   };
+  let skipInitialHistoryFetch = opened.preConfirmedPairing;
   const refreshInBackground = (resetRetries = true) => {
     if (closed) return Promise.resolve();
     if (resetRetries) {
@@ -1792,13 +2002,25 @@ async function openWorkspaceOwned(
     }
     pending = true;
     if (refresh) return refresh;
-    if (pairing) pairingConfirmed = false;
+    if (pairing && !skipInitialHistoryFetch) pairingConfirmed = false;
     refresh = (async () => {
       while (pending && !isClosed()) {
         pending = false;
         let movedBack = false;
         let cursor: string | undefined;
-        {
+        if (skipInitialHistoryFetch) {
+          skipInitialHistoryFetch = false;
+          const startedAt = authorityStamp();
+          const confirmRead = opened.executionAuthorization.beginLatestRead();
+          const status = await run(opened.runtime.status());
+          if (status.membershipId) lastKnownMembershipId = status.membershipId;
+          epochTransition.observe(status);
+          confirmRead();
+          authorityConfirmedAt = startedAt;
+          hooks.onAuthorityConfirmed?.(startedAt);
+          onVerifiedLedgerRetryHook?.();
+          pairingConfirmed = true;
+        } else {
           const startedAt = authorityStamp();
           const confirmRead = opened.executionAuthorization.beginLatestRead();
           let status = await run(opened.runtime.status());
@@ -1873,7 +2095,7 @@ async function openWorkspaceOwned(
         }
         let waitingForKey = false;
         if (!closed) {
-          if (pairing) {
+          if (pairing && !pairingConfirmed) {
             await confirmPairing(pairing);
             pairingConfirmed = true;
           }

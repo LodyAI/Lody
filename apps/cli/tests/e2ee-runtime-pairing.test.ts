@@ -1444,11 +1444,7 @@ describe('machine E2EE local runtime', () => {
         const before = originalOpens();
         promoted = await activateAndPromoteCliE2eeWorkspaceLegacy(t.options);
         // The genesis read, then the history in pages from the anchor; no other source.
-        expect(t.historyReads.map((input) => input.cursor)).toEqual([
-          undefined,
-          undefined,
-          'cursor-64',
-        ]);
+        expect(t.historyReads.map((input) => input.cursor)).toEqual([undefined, 'cursor-64']);
         const activationOpens = originalOpens() - before;
         expect(activationOpens).toBeGreaterThan(0);
         expect(await promoted.status()).toMatchObject({
@@ -4822,6 +4818,451 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
         )
       );
       expect(Result.isFailure(oversizeResult)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
+      await rm(fixtureDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists upgrade-required across prefix rollback, pre-confirms genesis before pinning, recovers interrupted checkpoint commits, enforces strict suffix paging, reuses snapshot budget across retries, scales feed budget above 64 MiB, and validates approverSigningPublicKey echo', async () => {
+    const fixtureDir = await mkdtemp(join(tmpdir(), 'cli-e2ee-5c3a-review-fx-'));
+    const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-5c3a-review-'));
+    vi.stubEnv('LODY_DATA_DIR', directory);
+    try {
+      const { existsSync } = await import('node:fs');
+      const { cliFeedBudget } = await import('../src/lib/e2ee/runtime');
+      const { validateCliE2eePairingIntentLegacy } =
+        await import('../src/lib/e2ee/workspace-legacy');
+      const oversizedOrigin = {
+        kind: 'checkpoint' as const,
+        checkpoint: {
+          offset: 'p1:workspace:130:tail:0',
+          join: {
+            genesis: Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(1))),
+            position: 129,
+            checkpointHash: Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(2))),
+            checkpointRecord: new Uint8Array([1]),
+            snapshot: new Uint8Array(1),
+            budget: 80 * 1024 * 1024,
+          },
+        },
+      };
+      const sized = cliFeedBudget(oversizedOrigin);
+      expect(sized.budget.maxBytes).toBe(80 * 1024 * 1024 + 64 * 1024 * 1024);
+      expect(
+        sized.origin.kind === 'checkpoint' ? sized.origin.checkpoint.suffixBudget?.maxBytes : 0
+      ).toBe(64 * 1024 * 1024);
+
+      await execute(
+        Effect.gen(function* () {
+          const fx = yield* buildCheckpointFixture(fixtureDir);
+          const { fetchMock } = makeSnapshotFetch(fx.archive);
+
+          const genDir = yield* Effect.promise(() =>
+            mkdtemp(join(tmpdir(), 'cli-e2ee-5c3a-genesis-pin-'))
+          );
+          try {
+            vi.stubEnv('LODY_DATA_DIR', genDir);
+            const genSession = 'e1'.repeat(16);
+            const genPrepared = yield* Effect.promise(() =>
+              prepareCliE2eeMachineLegacy({
+                machineId: 'machine-gen',
+                accountId: 'account',
+                workspaceId: 'workspace-gen',
+                genesisHash: fx.genesisHex,
+                approverDeviceId: hex(fx.owner.deviceId),
+                approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+                checkpointPosition: 0,
+                checkpointHash: fx.genesisHex,
+                membershipId: hex(fx.membershipId.toBytes()),
+                pairingSessionId: genSession,
+                keyring: noKeyring,
+              })
+            );
+            if ('superseded' in genPrepared) throw new Error('unexpected superseded');
+            const wrongKey = hex(new Uint8Array(97).fill(9));
+            yield* Effect.promise(() =>
+              expect(
+                validateCliE2eePairingIntentLegacy({
+                  accountId: 'account',
+                  workspaceId: 'workspace-gen',
+                  genesisHash: fx.genesisHex,
+                  machineId: 'machine-gen',
+                  pairingSessionId: genSession,
+                  approverDeviceId: hex(fx.owner.deviceId),
+                  approverSigningPublicKey: wrongKey,
+                  deviceId: genPrepared.deviceId,
+                  checkpointPosition: 0,
+                  checkpointHash: fx.genesisHex,
+                })
+              ).rejects.toThrow('e2ee_binding_conflict')
+            );
+            const genCloud = {
+              getHistory: async (input: Parameters<CloudE2eePort['getHistory']>[0]) => {
+                const start = input.fromIndex ?? 0;
+                const end = Math.min(fx.records.length, start + (input.limit ?? fx.records.length));
+                return {
+                  ...page(fx.records.slice(0, 3), start, Math.min(3, end)),
+                  workspaceId: 'workspace-gen',
+                  genesisHash: fx.genesisHex,
+                };
+              },
+              getContentToken: async () => {
+                throw new Error('unused');
+              },
+              mailboxCall: async () => ({ items: [], next: null }),
+            } as CloudE2eePort;
+            yield* Effect.promise(() =>
+              expect(
+                activateCliE2eeWorkspaceLegacy({
+                  accountId: 'account',
+                  workspaceId: 'workspace-gen',
+                  genesisHash: fx.genesisHex,
+                  pairingSessionId: genSession,
+                  approverDeviceId: hex(fx.owner.deviceId),
+                  approverSigningPublicKey: wrongKey,
+                  expectedDeviceId: genPrepared.deviceId,
+                  checkpointPosition: 0,
+                  checkpointHash: fx.genesisHex,
+                  cloud: genCloud,
+                  keyring: noKeyring,
+                  onUnavailable: () => undefined,
+                })
+              ).rejects.toThrow('e2ee_binding_conflict')
+            );
+            yield* Effect.promise(() =>
+              expect(
+                activateCliE2eeWorkspaceLegacy({
+                  accountId: 'account',
+                  workspaceId: 'workspace-gen',
+                  genesisHash: fx.genesisHex,
+                  pairingSessionId: genSession,
+                  approverDeviceId: hex(fx.owner.deviceId),
+                  approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+                  expectedDeviceId: genPrepared.deviceId,
+                  checkpointPosition: 0,
+                  checkpointHash: fx.genesisHex,
+                  cloud: genCloud,
+                  keyring: noKeyring,
+                  onUnavailable: () => undefined,
+                })
+              ).rejects.toThrow()
+            );
+            const genIdentity = join(
+              getLodyDataDir(),
+              'e2ee',
+              createHash('sha256').update('account').digest('hex'),
+              'workspace-gen'
+            );
+            const genRuntime = join(genIdentity, 'runtime', materialTransport(genPrepared));
+            expect(existsSync(join(genRuntime, 'ledger-pin.sqlite'))).toBe(false);
+            expect(existsSync(join(genRuntime, 'history.sqlite'))).toBe(false);
+            expect(existsSync(join(genIdentity, 'activation.json'))).toBe(false);
+          } finally {
+            yield* Effect.promise(() => rm(genDir, { recursive: true, force: true }));
+          }
+
+          vi.stubEnv('LODY_DATA_DIR', directory);
+          const session = 'f2'.repeat(16);
+          const prepared = yield* Effect.promise(() =>
+            prepareCliE2eeMachineLegacy({
+              machineId: 'machine-upgrade',
+              accountId: 'account',
+              workspaceId: 'workspace',
+              genesisHash: fx.genesisHex,
+              approverDeviceId: hex(fx.owner.deviceId),
+              approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+              checkpointPosition: fx.checkpointPosition,
+              checkpointHash: fx.checkpointHash,
+              membershipId: hex(fx.membershipId.toBytes()),
+              pairingSessionId: session,
+              keyring: noKeyring,
+            })
+          );
+          if ('superseded' in prepared) throw new Error('unexpected superseded');
+          const admitRecord = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(
+                fx.view,
+                fx.owner.publicKey,
+                machineAdmissionFromMaterial(prepared, 'machine-upgrade')
+              )
+            ),
+            fx.owner
+          );
+          const admittedRecords = [...fx.records, admitRecord];
+          const admittedView = Result.getOrThrow(
+            extendLedger(fx.view, [admitRecord], {
+              length: admittedRecords.length,
+              head: hashRecordBytes(admitRecord),
+            })
+          );
+          const capBody = [hashRecordBytes(admitRecord).toBytes(), fx.owner.deviceId, [9, [3]]];
+          const capSig = yield* fx.owner.ledgerSigner.signControl(
+            new TextEncoder().encode('lody-e2ee/sig/v2\0'),
+            Result.getOrThrow(encodeCbor(capBody))
+          );
+          const unsupportedCap = Result.getOrThrow(encodeCbor([capBody, capSig]));
+          const upgradedRecords = [...admittedRecords, unsupportedCap];
+          const envelope = yield* prepareEpochEnvelope({
+            context: {
+              genesis: fx.genesis,
+              epoch: admittedView.inspectState().epoch.number,
+              sender: Result.getOrThrow(Bytes.deviceId(fx.owner.deviceId)),
+              recipient: Result.getOrThrow(
+                Bytes.deviceId(new Uint8Array(Buffer.from(prepared.deviceId, 'hex')))
+              ),
+            },
+            key: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(20))),
+            signer: fx.owner.ledgerSigner,
+            ledger: () => Effect.succeed(admittedView),
+          });
+          let chunkFetches = 0;
+          const countingFetch: typeof fetch = async (input, init) => {
+            const url =
+              typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes('/chunks/')) chunkFetches++;
+            return fetchMock(input, init);
+          };
+          const makeCloud = (
+            historyFn: CloudE2eePort['getHistory'],
+            fetchImpl: typeof fetch = countingFetch
+          ) =>
+            ({
+              getHistory: historyFn,
+              getContentToken: async () => {
+                throw new Error('unused');
+              },
+              mailboxCall: async (
+                method: keyof E2eeMailboxRequests,
+                input: E2eeMailboxRequests[keyof E2eeMailboxRequests]
+              ) => {
+                if (method === 'fetch') {
+                  return {
+                    items: [
+                      { sender: hex(fx.owner.ledgerSigner.deviceId), frameHex: hex(envelope) },
+                    ],
+                    next: null,
+                  };
+                }
+                if (method === 'status') {
+                  return {
+                    ...(input as E2eeMailboxRequests['status']).slot,
+                    revision: 0,
+                    status: 'EnvelopeStored',
+                  };
+                }
+                return null;
+              },
+              completeMachinePairing: async () => undefined,
+              snapshotRoutes: {
+                origin: 'https://synthetic.convex.site',
+                fetch: fetchImpl,
+              },
+            }) as CloudE2eePort;
+
+          let emptyCalls = 0;
+          yield* Effect.promise(() =>
+            expect(
+              activateCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                pairingSessionId: session,
+                approverDeviceId: hex(fx.owner.deviceId),
+                approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+                expectedDeviceId: prepared.deviceId,
+                checkpointPosition: fx.checkpointPosition,
+                checkpointHash: fx.checkpointHash,
+                cloud: makeCloud(async (input) => {
+                  const start = input.fromIndex ?? 0;
+                  if (start === 129) {
+                    return {
+                      ...page(admittedRecords, 129, 130),
+                      workspaceId: 'workspace',
+                      genesisHash: fx.genesisHex,
+                    };
+                  }
+                  emptyCalls++;
+                  return {
+                    ...page(admittedRecords, start, start),
+                    nextCursor: 'loop-cursor',
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow('e2ee_binding_conflict')
+          );
+          expect(emptyCalls).toBe(1);
+          const fetchesAfterFirst = chunkFetches;
+          expect(fetchesAfterFirst).toBeGreaterThan(0);
+
+          yield* Effect.promise(() =>
+            expect(
+              activateCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                pairingSessionId: session,
+                approverDeviceId: hex(fx.owner.deviceId),
+                approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+                expectedDeviceId: prepared.deviceId,
+                checkpointPosition: fx.checkpointPosition,
+                checkpointHash: fx.checkpointHash,
+                cloud: makeCloud(async (input) => {
+                  const start = input.fromIndex ?? 0;
+                  if (start === 129) {
+                    return {
+                      ...page(admittedRecords, 129, 130),
+                      workspaceId: 'workspace',
+                      genesisHash: fx.genesisHex,
+                    };
+                  }
+                  return {
+                    ...page(admittedRecords, start, start),
+                    nextCursor: null,
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow('e2ee_binding_conflict')
+          );
+          expect(chunkFetches).toBe(fetchesAfterFirst);
+
+          let upgradeNotices = 0;
+          yield* Effect.promise(() =>
+            expect(
+              activateCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                pairingSessionId: session,
+                approverDeviceId: hex(fx.owner.deviceId),
+                approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+                expectedDeviceId: prepared.deviceId,
+                checkpointPosition: fx.checkpointPosition,
+                checkpointHash: fx.checkpointHash,
+                cloud: makeCloud(async (input) => {
+                  const start = input.fromIndex ?? 0;
+                  const end = Math.min(
+                    upgradedRecords.length,
+                    start + (input.limit ?? upgradedRecords.length)
+                  );
+                  return {
+                    ...page(upgradedRecords, start, end),
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+                onUpgradeRequired: () => {
+                  upgradeNotices++;
+                },
+              })
+            ).rejects.toThrow('e2ee_upgrade_required')
+          );
+          expect(upgradeNotices).toBe(1);
+          const identityDir = join(
+            getLodyDataDir(),
+            'e2ee',
+            createHash('sha256').update('account').digest('hex'),
+            'workspace'
+          );
+          expect(existsSync(join(identityDir, 'upgrade-required.json'))).toBe(true);
+          expect(existsSync(join(identityDir, 'activation.json'))).toBe(false);
+
+          yield* Effect.promise(() =>
+            expect(
+              activateCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                pairingSessionId: session,
+                approverDeviceId: hex(fx.owner.deviceId),
+                approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+                expectedDeviceId: prepared.deviceId,
+                checkpointPosition: fx.checkpointPosition,
+                checkpointHash: fx.checkpointHash,
+                cloud: makeCloud(async (input) => {
+                  const start = input.fromIndex ?? 0;
+                  const end = Math.min(
+                    admittedRecords.length,
+                    start + (input.limit ?? admittedRecords.length)
+                  );
+                  return {
+                    ...page(admittedRecords, start, end),
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow('e2ee_upgrade_required')
+          );
+          expect(existsSync(join(identityDir, 'activation.json'))).toBe(false);
+
+          yield* Effect.promise(() => rm(join(identityDir, 'upgrade-required.json')));
+          const fullCloud = makeCloud(async (input) => {
+            const start = input.fromIndex ?? 0;
+            const end = Math.min(
+              admittedRecords.length,
+              start + (input.limit ?? admittedRecords.length)
+            );
+            return {
+              ...page(admittedRecords, start, end),
+              workspaceId: 'workspace',
+              genesisHash: fx.genesisHex,
+            };
+          });
+          yield* Effect.promise(() =>
+            activateCliE2eeWorkspaceLegacy({
+              accountId: 'account',
+              workspaceId: 'workspace',
+              genesisHash: fx.genesisHex,
+              pairingSessionId: session,
+              approverDeviceId: hex(fx.owner.deviceId),
+              approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+              expectedDeviceId: prepared.deviceId,
+              checkpointPosition: fx.checkpointPosition,
+              checkpointHash: fx.checkpointHash,
+              cloud: fullCloud,
+              keyring: noKeyring,
+              onUnavailable: () => undefined,
+            })
+          );
+          const runtimeDir = join(identityDir, 'runtime', materialTransport(prepared));
+          const histDb = new DatabaseSync(join(runtimeDir, 'history.sqlite'));
+          histDb.prepare('UPDATE cache SET origin=NULL WHERE id=1').run();
+          histDb.close();
+          yield* Effect.promise(() => rm(join(identityDir, 'activation.json')));
+          yield* Effect.promise(() =>
+            activateCliE2eeWorkspaceLegacy({
+              accountId: 'account',
+              workspaceId: 'workspace',
+              genesisHash: fx.genesisHex,
+              pairingSessionId: session,
+              approverDeviceId: hex(fx.owner.deviceId),
+              approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+              expectedDeviceId: prepared.deviceId,
+              checkpointPosition: fx.checkpointPosition,
+              checkpointHash: fx.checkpointHash,
+              cloud: fullCloud,
+              keyring: noKeyring,
+              onUnavailable: () => undefined,
+            })
+          );
+          expect(existsSync(join(identityDir, 'activation.json'))).toBe(true);
+        })
+      );
     } finally {
       vi.unstubAllEnvs();
       await rm(directory, { recursive: true, force: true });

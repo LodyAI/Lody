@@ -997,7 +997,10 @@ export class Lody {
   async confirmEncryptedWorkspacePairing(intent: {
     pairingSessionId: string;
     approverDeviceId: string;
+    approverSigningPublicKey?: string;
     deviceId: string;
+    checkpointPosition?: number;
+    checkpointHash?: string;
   }): Promise<boolean> {
     if (!this.encryptedWorkspace) throw new Error('e2ee_workspace_unavailable');
     const status = await this.encryptedWorkspace.status();

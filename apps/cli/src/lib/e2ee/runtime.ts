@@ -21,6 +21,7 @@ import {
   Bytes,
   LedgerError,
   decodeRecord,
+  extendLedgerEffect,
   hashRecordBytes,
   getCommittedEpochStagingKey,
   hasVerifiedTip,
@@ -120,16 +121,69 @@ const encodeOrigin = (origin: Extract<FeedOrigin, { kind: 'retained' }>) =>
     digest: hex(origin.state.stateDigest.toBytes()),
     offset: origin.offset,
   } satisfies SavedOrigin);
+const CLI_FEED_SUFFIX_MAX_BYTES = 64 * 1024 * 1024;
+const CLI_FEED_ORIGIN_MAX_BYTES = 1_000_000_000;
+const CLI_FEED_SUFFIX_BUDGET = {
+  maxRecords: 1_000_000,
+  maxBytes: CLI_FEED_SUFFIX_MAX_BYTES,
+} as const;
+
+export function cliFeedBudget(origin: FeedOrigin): {
+  readonly origin: FeedOrigin;
+  readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
+} {
+  const originBytes =
+    origin.kind === 'checkpoint'
+      ? Math.max(origin.checkpoint.join.snapshot.byteLength, origin.checkpoint.join.budget)
+      : origin.kind === 'retained'
+        ? origin.state.bytes.byteLength
+        : origin.kind === 'genesis'
+          ? origin.record.byteLength
+          : 0;
+  const maxBytes = Math.min(
+    CLI_FEED_ORIGIN_MAX_BYTES,
+    Math.max(CLI_FEED_SUFFIX_MAX_BYTES, originBytes + CLI_FEED_SUFFIX_MAX_BYTES)
+  );
+  const boundedOrigin: FeedOrigin =
+    origin.kind === 'checkpoint'
+      ? {
+          kind: 'checkpoint',
+          checkpoint: {
+            ...origin.checkpoint,
+            suffixBudget: origin.checkpoint.suffixBudget ?? CLI_FEED_SUFFIX_BUDGET,
+          },
+        }
+      : origin.kind === 'genesis'
+        ? {
+            ...origin,
+            suffixBudget: origin.suffixBudget ?? CLI_FEED_SUFFIX_BUDGET,
+          }
+        : origin;
+  return {
+    origin: boundedOrigin,
+    budget: { maxRecords: 1_000_000, maxBytes },
+  };
+}
+
 const decodeOrigin = (value: string): Extract<FeedOrigin, { kind: 'retained' }> => {
   const decoded = SavedOriginSchema.parse(JSON.parse(value));
+  const rawBytes = unhex(decoded.bytes);
   const state: RetainedLedgerState = {
-    bytes: unhex(decoded.bytes),
+    bytes: rawBytes,
     genesis: Result.getOrThrow(Bytes.genesisHash(unhex(decoded.genesis))),
     head: Result.getOrThrow(Bytes.recordHash(unhex(decoded.head))),
     length: decoded.length,
     stateDigest: Result.getOrThrow(Bytes.recordHash(unhex(decoded.digest))),
   };
-  Result.getOrThrow(restoreVerifiedState(state));
+  Result.getOrThrow(
+    restoreVerifiedState({
+      ...state,
+      budget: Math.min(
+        CLI_FEED_ORIGIN_MAX_BYTES,
+        Math.max(CLI_FEED_SUFFIX_MAX_BYTES, rawBytes.byteLength)
+      ),
+    })
+  );
   return { kind: 'retained', state, offset: decoded.offset };
 };
 
@@ -150,12 +204,17 @@ const newerRetainedOrigin = (value: string): UpgradeHalt | null => {
   const genesis = Bytes.genesisHash(unhex(parsed.data.genesis));
   const digest = Bytes.recordHash(unhex(parsed.data.digest));
   if (Result.isFailure(head) || Result.isFailure(genesis) || Result.isFailure(digest)) return null;
+  const rawBytes = unhex(parsed.data.bytes);
   const restored = restoreVerifiedState({
-    bytes: unhex(parsed.data.bytes),
+    bytes: rawBytes,
     genesis: genesis.success,
     head: head.success,
     length: parsed.data.length,
     stateDigest: digest.success,
+    budget: Math.min(
+      CLI_FEED_ORIGIN_MAX_BYTES,
+      Math.max(CLI_FEED_SUFFIX_MAX_BYTES, rawBytes.byteLength)
+    ),
   });
   return Result.isFailure(restored) && restored.failure.code === 'upgrade-required'
     ? { position: parsed.data.length - 1, head: head.success }
@@ -345,13 +404,14 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     expected = endpoint
   ) {
     if (!/^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(name)) return yield* failure('storage');
+    const sized = cliFeedBudget(origin);
     const feedScope = yield* Scope.make();
     const opened = yield* Effect.result(
       Layer.buildWithScope(
         LedgerFeed.layer({
-          origin,
+          origin: sized.origin,
           expected,
-          budget: { maxRecords: 1_000_000, maxBytes: 64 * 1024 * 1024 },
+          budget: sized.budget,
         }).pipe(Layer.provideMerge(journalStore(name)), Layer.provideMerge(base)),
         feedScope
       )
@@ -390,51 +450,100 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       yield* Effect.sync(() => options.onUpgradeRequired?.()).pipe(Effect.ignoreCause);
       return yield* failure('upgrade-required');
     }
-    if (!genesisRecord) return yield* failure('local-history-recovery-required');
-    const view = yield* verifyLedgerEffect({
-      anchor: genesis,
-      records: originals.map((row) => row.record),
-      checkpoint: endpoint,
-    }).pipe(
-      Effect.mapError((error) =>
-        error instanceof LedgerError &&
-        ![
-          'native-unavailable',
-          'upgrade-required',
-          'unknown-version',
-          'unknown-operation',
-        ].includes(error.code)
-          ? failure('local-history-recovery-required')
-          : error
-      )
-    );
-    if (pin && !Result.getOrThrow(hasVerifiedTip(view, pin)))
-      return yield* failure('local-evidence-conflict');
-    const name = `ledger-feed-${randomUUID()}.sqlite`;
-    feed = yield* openFeed(
-      name,
-      { kind: 'genesis', record: genesisRecord },
-      { length: 1, head: hashRecordBytes(genesisRecord) }
-    );
-    if (lastOriginal.locator)
-      yield* feed.accept(
-        {
-          requestOffset: '-1',
-          nextOffset: lastOriginal.locator,
-          records: originals.map((row) => row.record),
-          upToDate: true,
-        },
-        endpoint
+    if (options.checkpointJoin) {
+      const cp = options.checkpointJoin.origin.checkpoint;
+      const suffixOriginals = originals
+        .filter((row) => row.position > cp.join.position)
+        .map((row) => row.record);
+      const rebuiltView =
+        suffixOriginals.length > 0
+          ? yield* extendLedgerEffect(options.checkpointJoin.view, suffixOriginals, endpoint).pipe(
+              Effect.mapError((error) =>
+                error instanceof LedgerError &&
+                ![
+                  'native-unavailable',
+                  'upgrade-required',
+                  'unknown-version',
+                  'unknown-operation',
+                ].includes(error.code)
+                  ? failure('local-history-recovery-required')
+                  : error
+              )
+            )
+          : options.checkpointJoin.view;
+      if (pin && !Result.getOrThrow(hasVerifiedTip(rebuiltView, pin)))
+        return yield* failure('local-evidence-conflict');
+      const name = `ledger-feed-${randomUUID()}.sqlite`;
+      feed = yield* openFeed(name, options.checkpointJoin.origin, {
+        length: cp.join.position + 1,
+        head: cp.join.checkpointHash,
+      });
+      if (suffixOriginals.length > 0 && lastOriginal.locator) {
+        yield* feed.accept(
+          {
+            requestOffset: cp.offset,
+            nextOffset: lastOriginal.locator,
+            records: suffixOriginals,
+            upToDate: true,
+          },
+          endpoint
+        );
+      }
+      yield* sql(() => db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name));
+      for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
+        ? ['', '-wal', '-shm']
+        : [])
+        yield* Effect.tryPromise({
+          try: () => unlink(join(options.directory, String(cache.name) + suffix)),
+          catch: () => failure('storage'),
+        }).pipe(Effect.catch(() => Effect.void));
+    } else {
+      if (!genesisRecord) return yield* failure('local-history-recovery-required');
+      const view = yield* verifyLedgerEffect({
+        anchor: genesis,
+        records: originals.map((row) => row.record),
+        checkpoint: endpoint,
+      }).pipe(
+        Effect.mapError((error) =>
+          error instanceof LedgerError &&
+          ![
+            'native-unavailable',
+            'upgrade-required',
+            'unknown-version',
+            'unknown-operation',
+          ].includes(error.code)
+            ? failure('local-history-recovery-required')
+            : error
+        )
       );
-    yield* sql(() => db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name));
-    // A retired cache is disposable. Cleanup must never undo a verified rebuild.
-    for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
-      ? ['', '-wal', '-shm']
-      : [])
-      yield* Effect.tryPromise({
-        try: () => unlink(join(options.directory, String(cache.name) + suffix)),
-        catch: () => failure('storage'),
-      }).pipe(Effect.catch(() => Effect.void));
+      if (pin && !Result.getOrThrow(hasVerifiedTip(view, pin)))
+        return yield* failure('local-evidence-conflict');
+      const name = `ledger-feed-${randomUUID()}.sqlite`;
+      feed = yield* openFeed(
+        name,
+        { kind: 'genesis', record: genesisRecord },
+        { length: 1, head: hashRecordBytes(genesisRecord) }
+      );
+      if (lastOriginal.locator)
+        yield* feed.accept(
+          {
+            requestOffset: '-1',
+            nextOffset: lastOriginal.locator,
+            records: originals.map((row) => row.record),
+            upToDate: true,
+          },
+          endpoint
+        );
+      yield* sql(() => db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name));
+      // A retired cache is disposable. Cleanup must never undo a verified rebuild.
+      for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
+        ? ['', '-wal', '-shm']
+        : [])
+        yield* Effect.tryPromise({
+          try: () => unlink(join(options.directory, String(cache.name) + suffix)),
+          catch: () => failure('storage'),
+        }).pipe(Effect.catch(() => Effect.void));
+    }
   }
   const verifiedLayer = VerifiedLedger.layer.pipe(
     Layer.provideMerge(LedgerFeed.viewSource.pipe(Layer.provide(Layer.succeed(LedgerFeed, feed)))),
