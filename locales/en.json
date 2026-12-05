@@ -7561,6 +7561,7 @@
   "chat.runConfig.permissionDefaultCleared": "New conversations use the last permission you picked",
   "chat.runConfig.permissionDefaultSaved": "New conversations will start with this permission",
   "chat.runConfig.permissionDefaultFailed": "Could not save the default permission",
+  "chat.runConfig.skipPermissionsNotice": "Provider skips permission prompts. Plan mode still restricts edits and commands.",
   "settings.agent.dialog.section.defaultPermission": "Default permission",
   "settings.agent.dialog.defaultPermissionLastUsed": "Last one I picked",
   "e2ee.access.waitingKey.checkFailed": "Couldn’t check for keys right now. Check your connection and try again.",

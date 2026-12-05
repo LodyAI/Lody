@@ -87,6 +87,7 @@ export type MobileRunConfigButtonProps = {
   onOpen?: () => void;
   disabled?: boolean;
   ariaLabel?: string;
+  skipPermissionsActive?: boolean;
 };
 
 export function useRunConfigFace({
@@ -196,6 +197,7 @@ export function MobileRunConfigButton({
   onOpen,
   disabled,
   ariaLabel = 'Run configuration',
+  skipPermissionsActive = false,
   ...faceProps
 }: MobileRunConfigButtonProps) {
   const { modelLabel, thinkingLabel, modeId, planOn, fastOn, ultrafastOn } =
@@ -203,7 +205,7 @@ export function MobileRunConfigButton({
   const hasToggle = planOn || fastOn;
   // The indicator hides itself for default/unknown modes; mirror that here so
   // the separator dot never renders next to nothing.
-  const modeVisible = classifyPermissionModeFace(modeId).kind !== 'hidden';
+  const modeVisible = classifyPermissionModeFace(modeId).kind !== 'hidden' || skipPermissionsActive;
 
   return (
     <button
@@ -229,7 +231,10 @@ export function MobileRunConfigButton({
         <>
           <FaceDot />
           <span {...stylex.props(styles.fixed)}>
-            <PermissionModeFaceIndicator modeId={modeId} />
+            <PermissionModeFaceIndicator
+              modeId={modeId}
+              skipPermissionsActive={skipPermissionsActive}
+            />
           </span>
         </>
       ) : null}

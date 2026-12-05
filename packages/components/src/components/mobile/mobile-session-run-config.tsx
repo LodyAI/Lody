@@ -12,7 +12,12 @@ import type {
 } from '@/components/shared/acp-selector-options';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import type { AgentSelection } from '@/components/shared/agent-selector';
-import type { AgentConfigCliType, AgentRoleId, MachineId } from '@lody/shared';
+import {
+  hasAntigravitySkipPermissions,
+  type AgentConfigCliType,
+  type AgentRoleId,
+  type MachineId,
+} from '@lody/shared';
 import type { ComposerAgentRoleItem } from '@/lib/composer-agent-roles';
 import { MobileRunConfigButton } from './mobile-run-config-button';
 import { MobileRunConfigSheet } from './mobile-run-config-sheet';
@@ -62,6 +67,7 @@ export type MobileSessionRunConfigProps = {
     onSelect: (roleId: AgentRoleId | null) => void;
     onCreate?: () => void;
   };
+  skipPermissionsActive?: boolean;
 };
 
 export function MobileSessionRunConfig(props: MobileSessionRunConfigProps) {
@@ -81,23 +87,29 @@ export function MobileSessionRunConfig(props: MobileSessionRunConfigProps) {
     fallbackAgent,
   } = props;
   const executorConfigs = useAtomValue(getAllAgentConfigAtom);
+  const selectedAgentConfig = useMemo(
+    () =>
+      agentSelection
+        ? executorConfigs.find(
+            (c) => c.id === agentSelection.agentId && c.machineId === agentSelection.machineId
+          )
+        : undefined,
+    [agentSelection, executorConfigs]
+  );
+  const skipPermissionsActive =
+    props.skipPermissionsActive ?? hasAntigravitySkipPermissions(selectedAgentConfig);
 
   const agentIcon = useMemo((): ReactNode => {
-    if (agentSelection) {
-      const cfg = executorConfigs.find(
-        (c) => c.id === agentSelection.agentId && c.machineId === agentSelection.machineId
+    if (selectedAgentConfig) {
+      return (
+        <AgentIcon
+          cliType={selectedAgentConfig.cliType}
+          agentType={selectedAgentConfig.agentType}
+          brandId={selectedAgentConfig.brandId}
+          env={selectedAgentConfig.env}
+          className={stylex.props(composerSurface.glyph16).className}
+        />
       );
-      if (cfg) {
-        return (
-          <AgentIcon
-            cliType={cfg.cliType}
-            agentType={cfg.agentType}
-            brandId={cfg.brandId}
-            env={cfg.env}
-            className={stylex.props(composerSurface.glyph16).className}
-          />
-        );
-      }
     }
     if (fallbackAgent?.cliType && fallbackAgent.agentType) {
       return (
@@ -109,7 +121,7 @@ export function MobileSessionRunConfig(props: MobileSessionRunConfigProps) {
       );
     }
     return undefined;
-  }, [agentSelection, executorConfigs, fallbackAgent]);
+  }, [selectedAgentConfig, fallbackAgent]);
 
   return (
     <>
@@ -124,6 +136,7 @@ export function MobileSessionRunConfig(props: MobileSessionRunConfigProps) {
         onOpen={() => setOpen(true)}
         disabled={props.disabled}
         ariaLabel={t('chat.runConfig.buttonAriaLabel', 'Run configuration')}
+        skipPermissionsActive={skipPermissionsActive}
       />
       <MobileRunConfigSheet
         open={open && !props.disabled}
@@ -142,6 +155,7 @@ export function MobileSessionRunConfig(props: MobileSessionRunConfigProps) {
         configOptionValues={props.configOptionValues}
         onConfigOptionChange={props.onConfigOptionChange}
         agentRoles={props.agentRoles}
+        skipPermissionsActive={skipPermissionsActive}
       />
     </>
   );

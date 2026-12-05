@@ -7533,6 +7533,7 @@
   "chat.runConfig.permissionDefaultCleared": "Новые диалоги используют последнее выбранное разрешение",
   "chat.runConfig.permissionDefaultSaved": "Новые диалоги будут начинаться с этим разрешением",
   "chat.runConfig.permissionDefaultFailed": "Не удалось сохранить разрешение по умолчанию",
+  "chat.runConfig.skipPermissionsNotice": "Этот провайдер пропускает запросы разрешений и автоматически одобряет вызовы инструментов. Режим Plan по-прежнему ограничивает правки и команды.",
   "settings.agent.dialog.section.defaultPermission": "Разрешение по умолчанию",
   "settings.agent.dialog.defaultPermissionLastUsed": "Последнее выбранное",
   "e2ee.access.waitingKey.checkFailed": "Не удалось проверить ключи сейчас. Проверьте подключение и повторите попытку.",

@@ -21,7 +21,11 @@ import { E2eeLocalAgentApproval, localAgentRunsWorkspace } from '../e2ee-local-a
 import { E2eeRecoveryNotice } from '../e2ee-recovery-notice';
 import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
-import { bindAgentRoleTarget, snapshotAgentRole } from '@lody/shared';
+import {
+  bindAgentRoleTarget,
+  hasAntigravitySkipPermissions,
+  snapshotAgentRole,
+} from '@lody/shared';
 import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
 import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
@@ -5043,6 +5047,7 @@ function WorkspaceChatLanding({
     </ErrorBoundary>
   );
 
+  const skipPermissionsActive = hasAntigravitySkipPermissions(selectedConfig);
   const footerSelectorNode = (
     <ErrorBoundary
       name="ChatLandingFooterSelector"
@@ -5085,6 +5090,7 @@ function WorkspaceChatLanding({
             machine: scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null,
           }}
           menuSide={isEmbedded ? 'top' : undefined}
+          skipPermissionsActive={skipPermissionsActive}
         />
         {/* Permission is part of what a Role pins, so behind one it stops being
             a separate control and is stated in the Role's own face instead. It
@@ -5101,6 +5107,7 @@ function WorkspaceChatLanding({
             onConfigOptionChange={handleConfigOptionChange}
             menuSide={isEmbedded ? 'top' : undefined}
             permissionDefault={permissionDefault}
+            skipPermissionsActive={skipPermissionsActive}
           />
         )}
         <SessionUsagePopover
@@ -5345,6 +5352,7 @@ function WorkspaceChatLanding({
             onSelect: handleAgentRoleSelect,
             onCreate: handleAgentRoleCreate,
           }}
+          skipPermissionsActive={skipPermissionsActive}
         />
         <SessionUsagePopover
           onRefreshQuota={refreshQuota}
