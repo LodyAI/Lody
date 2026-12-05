@@ -132,11 +132,6 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
 
   return (
     <div {...stylex.props(s.setup)}>
-      {/*
-       * One row: where you are, how far the whole path has gone, and the
-       * decision in front of you. The labels live in the segments' titles —
-       * five names beside a counter is a list, not a progress line.
-       */}
       <div {...stylex.props(s.meta)}>
         <div {...stylex.props(s.count)}>
           <AnimatePresence mode="popLayout" initial={false}>

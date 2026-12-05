@@ -589,6 +589,75 @@ it.each(['', 'Existing question'])(
     expect(container.querySelector('textarea')?.value).toBe(prompt);
   }
 );
+
+it('a setup-target draft in the local context selects a project on the configured machine', async () => {
+  const agentId = 'configured-sorbet' as AgentConfigId;
+  const machineId = 'configured-machine' as typeof TOUR_MACHINE_ID;
+  const { store } = await renderLanding(
+    (store) => {
+      store.set(localProbeResultAtom, {
+        ok: true,
+        machineId,
+        workspaceId: TOUR_WORKSPACE_ID,
+      });
+      const original = buildTourAgentConfig(DEFAULT_TOUR_IDENTITY);
+      store.set(agentConfigMetaCacheAtom, {
+        ...store.get(agentConfigMetaCacheAtom),
+        [getAgentConfigRoomId(agentId)]: {
+          ...original,
+          machineId,
+          id: agentId,
+          name: 'Configured Lody Agent',
+          agentType: 'sorbet',
+        },
+      });
+      const withoutProjects = (id: string) => ({
+        ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+        id,
+        ownerUserId: TOUR_USER_ID,
+        localProjects: {},
+      });
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: withoutProjects(machineId),
+        [getMachineRoomId(TOUR_MACHINE_ID)]: withoutProjects(TOUR_MACHINE_ID),
+      });
+      writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+        contextType: 'local',
+        machineId: TOUR_MACHINE_ID,
+        agentId: TOUR_AGENT_CONFIG_ID,
+      });
+      store.set(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY), {
+        prompt: '',
+        pastedTextDrafts: [],
+        mentionRanges: [],
+      });
+    },
+    'chat'
+  );
+  await act(async () =>
+    store.set(firstChatIntentAtom, {
+      workspaceId: TOUR_WORKSPACE_ID,
+      machineId,
+      agentId,
+    })
+  );
+  for (let i = 0; i < 5; i++) await act(async () => {});
+  expect(store.get(firstChatIntentAtom)).toBeNull();
+  const machine = buildTourMachine(DEFAULT_TOUR_IDENTITY);
+  await act(async () =>
+    store.set(machineMetaCacheAtom, {
+      ...store.get(machineMetaCacheAtom),
+      [getMachineRoomId(machineId)]: {
+        ...machine,
+        id: machineId,
+        ownerUserId: TOUR_USER_ID,
+      },
+    })
+  );
+  for (let i = 0; i < 5; i++) await act(async () => {});
+  const row = container.querySelector('[data-unified-project-row]');
+  expect(row?.textContent ?? '').toContain(DEFAULT_TOUR_IDENTITY.projectName);
+});
 const SURFACE_DRAFT_KEY = buildChatLandingSurfaceDraftKey(
   TOUR_USER_ID,
   'today-convert',

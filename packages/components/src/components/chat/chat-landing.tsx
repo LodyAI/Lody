@@ -2861,7 +2861,8 @@ function WorkspaceChatLanding({
   useEffect(() => {
     if (!defaultsReady) return;
     if (contextType !== 'local' || selectedLocalProject) return;
-    if (draftAgent) return;
+    // Setup drafts need a project on their own machine to send; the off-machine fallback would abandon it.
+    if (draftAgent && selectedMachineId !== draftAgent.machineId) return;
     if (selectedMachineId) {
       const machineProject = getFirstVisibleLocalProjectForMachine(selectedMachineId);
       if (machineProject) {

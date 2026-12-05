@@ -122,7 +122,10 @@ synchronization remains visible without blocking completion.
 without sending. An empty draft can use the configured machine and Agent once,
 without changing the workspace’s remembered Agent. A draft with content, run-setting
 edits, a Role or a conflicting project keeps its selection. If settings already
-covers the composer, its project and pin-section address stay intact.
+covers the composer, its project and pin-section address stay intact. In the local
+context the draft needs a project to send, so the first visible project on the
+configured machine is selected — including when that machine's project data only
+arrives after the intent — while projects on other machines stay untouched.
 Opening chat does not change any run settings: a selected Role supplies its run
 configuration; “Use for new conversations” saves a permission in the Provider’s
 `sessionDefaults`, not in the device’s last-used values.

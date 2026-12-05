@@ -97,8 +97,7 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
          */}
         <SettingsPageActions>
           {devices.length ? (
-            // The switcher sits outside the harness surface; its menu draws with
-            // the sheet's own tokens because they are module-scoped, not inherited.
+            // Outside the harness surface, the switcher's menu uses the sheet's module-scoped tokens.
             <div>
               <DeviceSwitcher onPair={() => setPairing(true)} onManage={() => setPage('devices')} />
             </div>

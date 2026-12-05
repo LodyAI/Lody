@@ -18,8 +18,7 @@ import type { SessionFileTransferPhase } from '@/lib/session-file-upload';
  */
 
 export const firstChatIntentAtom = atom<(AgentSelection & { workspaceId: string }) | null>(null);
-// A manual choice still follows normal workspace defaults. Remember only that setup
-// must not replace it, even when an otherwise empty draft is reopened.
+// 'setup' targets only the one draft setup opened; workspace defaults stay untouched.
 export const draftAgentChoiceAtomFamily = atomFamily((_draftKey: string) =>
   atom<{ kind: 'setup'; target: AgentSelection } | { kind: 'manual' } | null>(null)
 );
