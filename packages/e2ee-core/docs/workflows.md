@@ -315,8 +315,9 @@ journals its own admission by CAS.
 
 ## Documents
 
-Document content uses content v0: a signed header, XChaCha20-Poly1305 under a
-document key derived from the epoch key, and purpose-bound AAD.
+Document content uses content frame v1: a header naming the signer's deviceId,
+XChaCha20-Poly1305 under a document key derived from the epoch key, purpose-bound
+AAD and a device P-384 signature.
 
 - **Loro / streams-crdt**: `streamsDocumentBinding({ resource, model, writeEpoch })`
   (`@lody/e2ee-core/adapters/loro-streams`) is the payload-protection binding

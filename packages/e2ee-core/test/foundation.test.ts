@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setEd25519WasmEnabled } from '../src/internal/foundation/ed25519-wasm';
 import { Cause, Effect, Exit, Fiber, Result } from 'effect';
 import { Point } from '@noble/ed25519';
-import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
+import { createPrivateKey, sign, verify } from 'node:crypto';
 import { verifySignatureEffect } from '../src/internal/foundation/signature';
 import { signVerified } from '../src/internal/foundation/signing';
 import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
@@ -25,7 +25,6 @@ import {
   contentKeyInfo,
   contentHkdfSalt,
   contentAad,
-  contentSigningBytes,
   inspectContentFrame,
   verifySignature,
   verifyContentSignature,
@@ -42,7 +41,13 @@ import {
 } from '../src/internal/foundation/cbor';
 
 const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
-import vector from './content-vector.json';
+import v1 from './content-v1-vector.json';
+
+const unboundDomain = new TextEncoder().encode('lody-content-aad/v1\0').length;
+const vector = {
+  publicKey: 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a',
+  context: v1.contentCases[0]!.aad.slice(2 * unboundDomain, -2 * 39),
+};
 
 const hex = (s: string) => Uint8Array.from(Buffer.from(s, 'hex'));
 const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -57,7 +62,18 @@ const scope: ContentScope = {
   purpose: 'doc-update',
 };
 const key = ok(Bytes.signingPublicKey(hex(vector.publicKey)));
-const frame = () => hex(vector.frame);
+const frame = () => hex(v1.contentCases[0]!.frame);
+const boundFrame = () => hex(v1.contentCases[1]!.frame);
+const signer = {
+  deviceId: v1.params.ownerDeviceId,
+  signingPublicKey: hex(v1.params.ownerSigningPublicKey),
+};
+const verifyContent = (
+  bytes: Uint8Array,
+  context: ContentScope,
+  expected = signer,
+  binding?: Uint8Array
+) => Effect.runPromise(Effect.result(verifyContentSignature(bytes, context, expected, binding)));
 
 // RFC 8032 section 7.1, test 1 (empty message). No generated key/signature pair.
 const rfcSig = hex(
@@ -592,26 +608,19 @@ describe('fixed native Ed25519 verification', () => {
   });
 });
 
-describe('v0 content context and signature', () => {
-  it('matches fixed context and native-signed frame bytes', () => {
+describe('v1 content context and signature', () => {
+  it('matches fixed context and independent frame bytes', async () => {
     expect(toHex(ok(encodeContentContext(scope)))).toBe(vector.context);
     expect(toHex(ok(encodeDocumentContext(scope)))).toBe(vector.context.slice(0, -2));
-    expect(ok(encodeContentHeader({ ...scope, docEpoch: 0, device: vector.publicKey }))).toEqual(
-      frame().subarray(0, 39)
-    );
-    const bytes = frame();
-    const signing = ok(contentSigningBytes(scope, bytes.subarray(0, -64)));
-    const native = createPublicKey({
-      key: Buffer.from('302a300506032b6570032100' + vector.publicKey, 'hex'),
-      format: 'der',
-      type: 'spki',
-    });
-    expect(verify(null, signing, native, bytes.subarray(-64))).toBe(true);
-    expect(ok(verifyContentSignature(bytes, scope, key))).toEqual({
-      version: 0,
+    expect(
+      ok(encodeContentHeader({ ...scope, docEpoch: 0, signerDeviceId: signer.deviceId }))
+    ).toEqual(frame().subarray(0, 39));
+    const verified = await verifyContent(frame(), scope);
+    expect(Result.isSuccess(verified) && verified.success).toEqual({
+      version: 1,
       docEpoch: 0,
       epoch: scope.epoch,
-      device: vector.publicKey,
+      signerDeviceId: signer.deviceId,
     });
   });
   it('shares document key info but separates purpose in AAD and signatures', () => {
@@ -632,10 +641,10 @@ describe('v0 content context and signature', () => {
       vector.context.slice(0, -2) + '0a'
     );
     expect(toHex(ok(contentKeyInfo(scope)))).toBe(
-      toHex(new TextEncoder().encode('lody-document-key/v0\0')) + vector.context.slice(0, -2)
+      toHex(new TextEncoder().encode('lody-document-key/v1\0')) + vector.context.slice(0, -2)
     );
     contentHkdfSalt().fill(0);
-    expect(new TextDecoder().decode(contentHkdfSalt())).toBe('lody-content-hkdf/v0\0');
+    expect(new TextDecoder().decode(contentHkdfSalt())).toBe('lody-content-hkdf/v1\0');
   });
   it.each([
     { genesis: '12'.repeat(32) },
@@ -644,40 +653,50 @@ describe('v0 content context and signature', () => {
     { purpose: 'doc-snapshot' as ContentPurpose },
     { purpose: 'roost-update' as ContentPurpose },
     { purpose: 'rpc-request' as ContentPurpose },
-  ])('rejects substituted trusted context %j', (change) => {
-    expect(Result.isFailure(verifyContentSignature(frame(), { ...scope, ...change }, key))).toBe(
-      true
-    );
+  ])('rejects substituted trusted context %j', async (change) => {
+    expect(Result.isFailure(await verifyContent(frame(), { ...scope, ...change }))).toBe(true);
   });
-  it('rejects a substituted signer and tampered payload/signature', () => {
-    const other = ok(Bytes.signingPublicKey(Point.BASE.toBytes()));
-    expect(Result.isFailure(verifyContentSignature(frame(), scope, other))).toBe(true);
-    for (const offset of [7, 39, 63, 79, 142]) {
+  it('rejects a substituted signer and tampered payload/signature', async () => {
+    const machine = {
+      deviceId: v1.params.machineDeviceId,
+      signingPublicKey: hex(v1.params.machineSigningPublicKey),
+    };
+    expect(Result.isFailure(await verifyContent(frame(), scope, machine))).toBe(true);
+    expect(
+      Result.isFailure(
+        await verifyContent(frame(), scope, {
+          ...signer,
+          signingPublicKey: machine.signingPublicKey,
+        })
+      )
+    ).toBe(true);
+    for (const offset of [7, 39, 63, 79, frame().length - 1]) {
       const bytes = frame();
       bytes[offset] ^= 1;
-      expect(Result.isFailure(verifyContentSignature(bytes, scope, key))).toBe(true);
+      expect(Result.isFailure(await verifyContent(bytes, scope))).toBe(true);
     }
   });
-  it('authenticates the independent binding and cannot retry as unbound', () => {
-    const bytes = hex(vector.boundFrame);
-    expect(Result.isSuccess(verifyContentSignature(bytes, scope, key, hex('abcd')))).toBe(true);
-    for (const binding of [undefined, hex('abce'), new Uint8Array(1025)])
-      expect(Result.isFailure(verifyContentSignature(bytes, scope, key, binding))).toBe(true);
-    expect(Result.isFailure(verifyContentSignature(frame(), scope, key, hex('abcd')))).toBe(true);
+  it('authenticates the independent binding and cannot retry as unbound', async () => {
+    const bytes = boundFrame();
+    const binding = hex(v1.contentCases[1]!.additionalData!);
+    expect(Result.isSuccess(await verifyContent(bytes, scope, signer, binding))).toBe(true);
+    for (const other of [undefined, hex('abce'), new Uint8Array(1025)])
+      expect(Result.isFailure(await verifyContent(bytes, scope, signer, other))).toBe(true);
+    expect(Result.isFailure(await verifyContent(frame(), scope, signer, binding))).toBe(true);
   });
-  it.each([1, 2, 255])('rejects unsupported content version %s', (version) => {
+  it.each([0, 2, 255])('rejects unsupported content version %s', (version) => {
     const bytes = frame();
     bytes[0] = version;
     expect(Result.isFailure(inspectContentFrame(bytes))).toBe(true);
   });
-  it('rejects nonzero docEpoch, truncation, trailing bytes and invalid context encodings', () => {
+  it('rejects nonzero docEpoch, truncation, trailing bytes and invalid context encodings', async () => {
     const bytes = frame();
     bytes[6] = 1;
     expect(Result.isFailure(inspectContentFrame(bytes))).toBe(true);
     expect(Result.isFailure(inspectContentFrame(frame().subarray(1)))).toBe(true);
-    expect(
-      Result.isFailure(verifyContentSignature(new Uint8Array([...frame(), 0]), scope, key))
-    ).toBe(true);
+    expect(Result.isFailure(await verifyContent(new Uint8Array([...frame(), 0]), scope))).toBe(
+      true
+    );
     for (const change of [
       { genesis: 'AA'.repeat(32) },
       { epoch: -1 },

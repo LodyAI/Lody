@@ -6,6 +6,7 @@ import {
   deviceByTransportKey,
   deviceIdOfTransportKey,
   transportKeyHex,
+  type DeviceIdHex,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import type { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
@@ -93,6 +94,34 @@ const key = (args: Pick<E2eeDispatchInput, 'sessionId' | 'userTurnId' | 'inputCo
 export const E2EE_DISPATCH_NO_DEADLINE = 0;
 export const e2eeRpcDigest = (frame: Uint8Array) => sha256(frame);
 type Binding = Effect.Success<ReturnType<typeof makeRealtimeContentBinding>>;
+/** The core binding names frame signers by deviceId; RPC originals and intents still name the
+ * Ed25519 transport key, so this adapter maps between them at the current ledger. */
+function transportSignerBinding(
+  binding: Binding,
+  ledger: () => Effect.Effect<LedgerView, unknown>
+): Binding {
+  return {
+    ...binding,
+    openRequest: (frame) =>
+      Effect.flatMap(binding.openRequest(frame), (opened) =>
+        Effect.flatMap(ledger(), (view) => {
+          const device = view.inspectState().devices.get(opened.signer as DeviceIdHex);
+          return device
+            ? Effect.succeed({ ...opened, signer: transportKeyHex(device) })
+            : Effect.fail(new Error('e2ee_rpc_denied'));
+        }).pipe(Effect.onError(() => Effect.sync(() => opened.plaintext.fill(0))))
+      ),
+    openResponse: (frame, signer, epoch) =>
+      Effect.flatMap(ledger(), (view) => {
+        const deviceId = /^[0-9a-f]{64}$/.test(signer)
+          ? deviceIdOfTransportKey(view, unhex(signer))
+          : undefined;
+        return deviceId
+          ? binding.openResponse(frame, deviceId, epoch)
+          : Effect.fail(new Error('e2ee_rpc_denied'));
+      }),
+  } as Binding;
+}
 
 /** Native workspace adapter. Purpose-bound preparation persists one original before
  * the caller may transmit it. Reopen/retry verifies and reuses those bytes. No
@@ -110,8 +139,12 @@ export function makeE2eeRpcClient(options: {
   /** This device's execution intent v2 signature and verified ledger claim over one input. */
   signIntent: (request: E2eeIntentSigningRequest) => Effect.Effect<E2eeSignedIntent, unknown>;
 }) {
+  const bindingOf = options.binding;
+  const ledgerOf = options.ledger;
   options = Object.freeze({
     ...options,
+    binding: (resource: string) =>
+      Effect.map(bindingOf(resource), (binding) => transportSignerBinding(binding, ledgerOf)),
     originals: Object.freeze({
       read: options.originals.read.bind(options.originals),
       retain: options.originals.retain.bind(options.originals),

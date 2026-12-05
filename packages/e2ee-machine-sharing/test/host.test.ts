@@ -165,7 +165,7 @@ const setup = Effect.fnUntraced(function* (backend: Backend) {
     currentTimeMillis: Effect.sync(() => io.wall),
     monotonicTimeNanos: Effect.sync(() => BigInt(io.mono) * 1_000_000n),
   };
-  const make = (name: string, signer = f.owner.signer) =>
+  const make = (name: string, signer = f.owner.ledgerSigner) =>
     makeMachineSharingHost({
       store: backend.storeFor(name),
       workspaceId: 'workspace',
@@ -185,7 +185,7 @@ const setup = Effect.fnUntraced(function* (backend: Backend) {
   const run = <A, E, R>(work: Effect.Effect<A, E, R>) =>
     work.pipe(Effect.provideService(Clock.Clock, clock));
   const owner = yield* make('owner');
-  const machine = yield* make('machine', f.phone.signer);
+  const machine = yield* make('machine', f.phone.ledgerSigner);
   return {
     backend,
     f,
@@ -338,7 +338,7 @@ describe('native machine-sharing control and execution', () => {
           f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
         );
         // A restarted machine host: no RAM grant, only the persisted pin.
-        const cold = yield* f.make('machine', f.f.phone.signer);
+        const cold = yield* f.make('machine', f.f.phone.ledgerSigner);
         const entered = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
         let heads = 0;
@@ -403,7 +403,7 @@ describe('native machine-sharing control and execution', () => {
           }) as SharingRemote;
         // This machine host last pinned revision 1: revision 2 needs its original.
         yield* f.run(f.machine.read('fixture-machine', f.remote));
-        const fresh = yield* f.make('machine-inline', f.f.phone.signer);
+        const fresh = yield* f.make('machine-inline', f.f.phone.ledgerSigner);
         const decision = yield* f.run(
           fresh.authorize(
             'fixture-machine',
@@ -415,7 +415,7 @@ describe('native machine-sharing control and execution', () => {
         expect(decision).toMatchObject({ allowed: true, reason: 'team' });
         expect(versions).toBe(0);
         // An inlined original for a different head is ignored, never trusted.
-        const other = yield* f.make('machine-mismatch', f.f.phone.signer);
+        const other = yield* f.make('machine-mismatch', f.f.phone.ledgerSigner);
         const mismatched = yield* f.run(
           other.authorize(
             'fixture-machine',
@@ -428,7 +428,7 @@ describe('native machine-sharing control and execution', () => {
         expect(versions).toBe(1);
         // The persisted pin stays the plain head: a restarted host reads it back and
         // verifies the same revision from its retained original.
-        const reopened = yield* f.make('machine-inline', f.f.phone.signer);
+        const reopened = yield* f.make('machine-inline', f.f.phone.ledgerSigner);
         expect(
           yield* f.run(
             reopened.authorize('fixture-machine', hex(f.bob.publicKey), 'project-b', f.remote)
@@ -557,7 +557,7 @@ describe('native machine-sharing control and execution', () => {
         );
         f.versions.delete(1);
         f.versions.delete(2);
-        const cold = yield* f.make('cold-latest', f.bob.signer);
+        const cold = yield* f.make('cold-latest', f.bob.ledgerSigner);
         expect(yield* f.run(cold.read('fixture-machine', f.remote))).toMatchObject({
           head: { revision: 3 },
           projects: ['project-a', 'project-b', 'project-c'],
@@ -582,7 +582,7 @@ describe('native machine-sharing control and execution', () => {
     test((f) =>
       Effect.gen(function* () {
         const generation = hex(f.f.phone.deviceId);
-        const member = yield* f.make('member-session-reader', f.bob.signer);
+        const member = yield* f.make('member-session-reader', f.bob.ledgerSigner);
         const grant = {
           kind: 'session',
           sessionId: 'session-a',
@@ -596,7 +596,7 @@ describe('native machine-sharing control and execution', () => {
           code: 'machine_not_owned',
         });
         yield* f.run(f.owner.write('fixture-machine', generation, rid(1), grant, f.remote));
-        const reopened = yield* f.make('new-session-reader', f.bob.signer);
+        const reopened = yield* f.make('new-session-reader', f.bob.ledgerSigner);
         expect(yield* f.run(reopened.read('fixture-machine', f.remote))).toMatchObject({
           canManage: false,
           sharedWithTeam: false,
@@ -683,7 +683,7 @@ describe('native machine-sharing control and execution', () => {
       Effect.gen(function* () {
         const lifetime = yield* Scope.make();
         const machine = yield* f
-          .make('retained-machine', f.f.phone.signer)
+          .make('retained-machine', f.f.phone.ledgerSigner)
           .pipe(Scope.provide(lifetime));
         yield* f.run(
           f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
@@ -715,7 +715,7 @@ describe('native machine-sharing control and execution', () => {
         // The rollback is rejected and the retained verified withdrawal still decides.
         expect(yield* allow()).toMatchObject({ allowed: false, reason: 'machine-not-shared' });
         yield* Scope.close(lifetime, Exit.void);
-        const reopened = yield* f.make('retained-machine', f.f.phone.signer);
+        const reopened = yield* f.make('retained-machine', f.f.phone.ledgerSigner);
         // The same durable resource remembers revision two after its owner has closed.
         expect(
           Result.isFailure(yield* Effect.result(f.run(reopened.read('fixture-machine', f.remote))))
@@ -726,7 +726,7 @@ describe('native machine-sharing control and execution', () => {
     test((f) =>
       Effect.gen(function* () {
         const lifetime = yield* Scope.make();
-        const member = yield* f.make('member', f.bob.signer).pipe(Scope.provide(lifetime));
+        const member = yield* f.make('member', f.bob.ledgerSigner).pipe(Scope.provide(lifetime));
         const bob = hex(f.bob.publicKey);
         yield* f.run(
           f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
@@ -755,7 +755,7 @@ describe('native machine-sharing control and execution', () => {
           withdrawn
         );
         yield* Scope.close(lifetime, Exit.void);
-        const reopened = yield* f.make('member', f.bob.signer);
+        const reopened = yield* f.make('member', f.bob.ledgerSigner);
         expect(yield* decide(reopened)).toMatchObject(withdrawn);
         // Only a newer verified grant releases it.
         f.io.offline = false;
@@ -810,7 +810,7 @@ it('retains private defaults for a missing policy and refuses a machine writer',
         canManage: false,
         sharedWithTeam: false,
       });
-      const viewer = yield* f.make('viewer', f.bob.signer);
+      const viewer = yield* f.make('viewer', f.bob.ledgerSigner);
       expect(yield* f.run(viewer.read('fixture-machine', f.remote))).toMatchObject({
         canManage: false,
         sharedWithTeam: false,
@@ -1010,7 +1010,7 @@ it('keeps the accepted sharing list usable after issuer revocation and re-signs 
         )
       ).toBe(true);
       expect(f.head()?.revision).toBe(2);
-      const secondHost = yield* f.make('second-personal', second.signer);
+      const secondHost = yield* f.make('second-personal', second.ledgerSigner);
       expect(yield* f.run(secondHost.read('fixture-machine', f.remote))).toMatchObject({
         canManage: true,
         signer: hex(f.f.owner.publicKey),
@@ -1055,7 +1055,7 @@ it('keeps the accepted sharing list usable after issuer revocation and re-signs 
           f.machine.authorize('fixture-machine', hex(f.bob.publicKey), 'project-a', f.remote)
         )
       ).toMatchObject({ allowed: true });
-      const cold = yield* f.make('cold-after-revoke', f.f.phone.signer);
+      const cold = yield* f.make('cold-after-revoke', f.f.phone.ledgerSigner);
       expect(
         yield* f.run(cold.authorize('fixture-machine', hex(f.bob.publicKey), 'project-a', f.remote))
       ).toMatchObject({ allowed: true });
@@ -1065,7 +1065,7 @@ it('keeps the accepted sharing list usable after issuer revocation and re-signs 
 it('keeps a withdrawal known after its issuer is revoked, until a newer verified grant', () =>
   test((f) =>
     Effect.gen(function* () {
-      const member = yield* f.make('member-after-revoke', f.bob.signer);
+      const member = yield* f.make('member-after-revoke', f.bob.ledgerSigner);
       const bob = hex(f.bob.publicKey);
       yield* f.run(
         f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
@@ -1123,7 +1123,7 @@ it('keeps a withdrawal known after its issuer is revoked, until a newer verified
       ).toMatchObject(withdrawn);
       // A newer grant signed by a currently valid owner device releases it.
       f.io.offline = false;
-      const secondHost = yield* f.make('second-after-revoke', second.signer);
+      const secondHost = yield* f.make('second-after-revoke', second.ledgerSigner);
       yield* f.run(
         secondHost.write(
           'fixture-machine',
@@ -1210,7 +1210,7 @@ it('opens policy storage lazily and retries a failed open without touching conte
         store: broken.store,
         workspaceId: 'workspace',
         genesisHash: hex(f.view().genesis),
-        signer: f.f.phone.signer,
+        signer: f.f.phone.ledgerSigner,
         credential: 'synthetic-secret',
         ledger: () => Effect.succeed(f.view()),
         admissionHistory: () =>
@@ -1286,13 +1286,13 @@ it('concurrent retries of one intent adopt one retained original before publicat
       const release = yield* Deferred.make<void>();
       let signing = 0;
       const signer = {
-        publicKey: f.f.owner.publicKey,
-        sign: (message: Uint8Array) =>
+        ...f.f.owner.ledgerSigner,
+        signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
           Effect.gen(function* () {
             signing++;
             if (signing === 2) yield* Deferred.succeed(ready, undefined);
             yield* Deferred.await(release);
-            return yield* f.f.owner.signer.sign(message);
+            return yield* f.f.owner.ledgerSigner.signDevice(domain, encoding);
           }),
       };
       const first = yield* f.make('concurrent-writer', signer);
@@ -1388,7 +1388,7 @@ it('isolates pending originals, high water and live caches on same-member machin
 it('gives a member in one process an exact denial after re-pairing, then the new share', () =>
   test((f) =>
     Effect.gen(function* () {
-      const member = yield* f.make('member-rejoin', f.bob.signer);
+      const member = yield* f.make('member-rejoin', f.bob.ledgerSigner);
       const bob = hex(f.bob.publicKey);
       const old = hex(f.f.phone.deviceId);
       const outcome = () =>
@@ -1745,7 +1745,7 @@ it('overlaps refreshLedger and readHead concurrently during read', () =>
         store: f.backend.storeFor('concurrent-read'),
         workspaceId: 'workspace',
         genesisHash: hex(f.view().genesis),
-        signer: f.f.owner.signer,
+        signer: f.f.owner.ledgerSigner,
         ledger: () => Effect.sync(() => f.view()),
         refreshLedger: () =>
           Effect.gen(function* () {

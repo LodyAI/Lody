@@ -51,7 +51,7 @@ it('measures real backend bytes, refused signed control/content and the actual b
               return yield* sealDocument({
                 scope: scope(epoch),
                 documentKey: key,
-                signer,
+                signer: signer.ledgerSigner,
                 ledger: f.ledger,
                 plaintext,
               });
