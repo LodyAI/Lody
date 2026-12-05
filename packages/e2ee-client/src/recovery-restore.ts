@@ -253,8 +253,12 @@ export const persistedRecoveryLedgerWithOffset =
           if (Result.isFailure(head)) return undefined;
           let stateDigestHash: Bytes.RecordHash | undefined;
           if (typeof parsed.stateDigest === 'string') {
-            const digest = Bytes.recordHash(fromHex(parsed.stateDigest));
-            if (Result.isSuccess(digest)) stateDigestHash = digest.success;
+            try {
+              const digest = Bytes.recordHash(fromHex(parsed.stateDigest));
+              if (Result.isSuccess(digest)) stateDigestHash = digest.success;
+            } catch {
+              stateDigestHash = undefined;
+            }
           }
           return { ...parsed, headHash: head.success, stateDigestHash };
         } catch {
@@ -325,10 +329,7 @@ export const persistedRecoveryLedgerWithOffset =
         const parsed = parseMeta(metaRaw);
         if (parsed) {
           nextGen = parsed.gen + 1;
-          // Retain the last confirmed (length, head) anti-rollback floor even if chunks are unreadable.
           persistedPin = { head: parsed.headHash, length: parsed.length };
-          if (typeof parsed.offset === 'string' && parsed.offset.length > 0)
-            lastOffset = parsed.offset;
           const loaded = yield* loadViewFromMeta(parsed);
           if (loaded) {
             if (
@@ -338,6 +339,8 @@ export const persistedRecoveryLedgerWithOffset =
             )
               return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
             view = loaded;
+            if (typeof parsed.offset === 'string' && parsed.offset.length > 0)
+              lastOffset = parsed.offset;
           }
         }
       }
@@ -360,10 +363,18 @@ export const persistedRecoveryLedgerWithOffset =
             return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
         });
 
-      const persist = (current: LedgerView): Effect.Effect<LedgerView, RecoveryVaultError> =>
+      const persist = (
+        current: LedgerView,
+        currentOffset: string | undefined
+      ): Effect.Effect<
+        { readonly view: LedgerView; readonly offset: string | undefined },
+        RecoveryVaultError
+      > =>
         Effect.gen(function* () {
-          if (persistedPin && current.length < persistedPin.length) return current;
+          if (persistedPin && current.length < persistedPin.length)
+            return { view: current, offset: currentOffset };
           const target = current;
+          const targetOffset = currentOffset;
           const storageError = () => new RecoveryVaultError({ code: 'storage' });
           for (let attempt = 0; attempt < 3; attempt++) {
             const exported = exportVerifiedState(target);
@@ -397,7 +408,7 @@ export const persistedRecoveryLedgerWithOffset =
               stateDigest: stateDigestHex,
               chunkCount,
               totalBytes: bytes.byteLength,
-              ...(lastOffset ? { offset: lastOffset } : {}),
+              ...(targetOffset ? { offset: targetOffset } : {}),
             });
             const swapped = yield* input.local
               .compareAndSwap(metaKey, metaRaw, nextMeta)
@@ -406,7 +417,7 @@ export const persistedRecoveryLedgerWithOffset =
               metaRaw = nextMeta;
               persistedPin = { head: target.head, length: target.length };
               yield* reclaimOldChunks(gen);
-              return target;
+              return { view: target, offset: targetOffset };
             }
             const winningRaw = yield* input.local.read(metaKey).pipe(Effect.mapError(storageError));
             if (!winningRaw) return yield* Effect.fail(storageError());
@@ -416,8 +427,10 @@ export const persistedRecoveryLedgerWithOffset =
             metaRaw = winningRaw;
             nextGen = Math.max(nextGen, winningMeta.gen + 1);
             persistedPin = { head: winningMeta.headHash, length: winningMeta.length };
-            if (typeof winningMeta.offset === 'string' && winningMeta.offset.length > 0)
-              lastOffset = winningMeta.offset;
+            const winningOffset =
+              typeof winningMeta.offset === 'string' && winningMeta.offset.length > 0
+                ? winningMeta.offset
+                : undefined;
             const winningView = yield* loadViewFromMeta(winningMeta);
             if (!winningView) {
               if (target.length >= winningMeta.length) {
@@ -440,7 +453,7 @@ export const persistedRecoveryLedgerWithOffset =
                 Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' }))
               );
               yield* checkRequiredTips(winningView, false);
-              return winningView;
+              return { view: winningView, offset: winningOffset };
             }
             yield* Effect.fromResult(requireLedgerContinuation(winningView, target)).pipe(
               Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' }))
@@ -480,8 +493,10 @@ export const persistedRecoveryLedgerWithOffset =
         ) {
           return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
         }
-        if (typeof page.position === 'string' && page.position.length > 0)
-          lastOffset = page.position;
+        const pageOffset =
+          typeof page.position === 'string' && page.position.length > 0
+            ? page.position
+            : lastOffset;
         if (page.recordsHex.length > 0) {
           const allRecords = yield* Effect.try({
             try: () => page.recordsHex.map(fromHex),
@@ -513,14 +528,17 @@ export const persistedRecoveryLedgerWithOffset =
             )
               return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
             yield* checkRequiredTips(candidate, page.nextCursor === null);
-            const persisted = yield* persist(candidate);
-            view = persisted;
-            if (persisted.length > candidate.length) {
+            const persisted = yield* persist(candidate, pageOffset);
+            view = persisted.view;
+            lastOffset = persisted.offset;
+            if (persisted.view.length > candidate.length) {
               cursor = undefined;
               fixed = undefined;
               continue;
             }
           }
+        } else if (pageOffset) {
+          lastOffset = pageOffset;
         }
         if (page.nextCursor === null) {
           if (

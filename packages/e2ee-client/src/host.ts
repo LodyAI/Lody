@@ -79,6 +79,8 @@ import { toHex, fromHex } from './bytes';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { qualifyPersonalLedgerOrigin } from './ledger';
 
+export const RETAINED_EVIDENCE_CHUNK_BYTES = 1024 * 1024;
+export const RETAINED_STATE_MAX_BYTES = 512 * 1024 * 1024;
 const encode = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
 /** Account-wide pairing has no per-workspace offer: the identity is prepared before
  * any approver is known. Its fixed offer carries this placeholder endorser; the real
@@ -247,7 +249,62 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         )
       )
     ).pipe(Effect.map((ctx) => Context.get(ctx, ClientApprovalEvidenceStore)));
-  const RETAINED_EVIDENCE_CHUNK_BYTES = 200 * 1024;
+  type RetainedDescriptor = {
+    kind: 'retained';
+    headHex: string;
+    length: number;
+    stateDigestHex: string;
+    offset: string;
+  };
+  const concatChunks = (chunks: readonly Uint8Array[]) => {
+    const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+    return out;
+  };
+  const encodeRetainedChunks = (descriptor: RetainedDescriptor, bytes: Uint8Array) => {
+    const chunks: Uint8Array[] = [encode({ version: 1, ...descriptor })];
+    for (let pos = 0; pos < bytes.byteLength; pos += RETAINED_EVIDENCE_CHUNK_BYTES) {
+      chunks.push(
+        bytes.slice(pos, Math.min(pos + RETAINED_EVIDENCE_CHUNK_BYTES, bytes.byteLength))
+      );
+    }
+    return chunks;
+  };
+  const decodeRetainedChunks = (chunks: readonly Uint8Array[]) => {
+    if (chunks.length >= 2 && chunks[0]?.[0] === 0x7b) {
+      try {
+        const parsed = decode(chunks[0]) as Record<string, unknown>;
+        if (
+          parsed &&
+          parsed.version === 1 &&
+          parsed.kind === 'retained' &&
+          typeof parsed.headHex === 'string' &&
+          typeof parsed.length === 'number' &&
+          typeof parsed.stateDigestHex === 'string' &&
+          typeof parsed.offset === 'string'
+        ) {
+          return {
+            header: {
+              kind: 'retained' as const,
+              headHex: parsed.headHex,
+              length: parsed.length,
+              stateDigestHex: parsed.stateDigestHex,
+              offset: parsed.offset,
+            },
+            bytes: concatChunks(chunks.slice(1)),
+          };
+        }
+      } catch {
+        return { header: undefined, bytes: concatChunks(chunks) };
+      }
+    }
+    return { header: undefined, bytes: concatChunks(chunks) };
+  };
   const verifyApproval = (
     p: PreparedPersonalIdentity,
     descriptor: {
@@ -329,6 +386,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             head,
             length: descriptor.length,
             ...(expectedDigest ? { stateDigest: expectedDigest } : {}),
+            budget: RETAINED_STATE_MAX_BYTES,
           })
         ).pipe(Effect.mapError((cause) => fail('corrupt', cause)));
         const stateDigest =
@@ -391,13 +449,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           const store = yield* evidence(p, identity),
             chunks = yield* store.load(p.offer.pairingSessionId);
           if (!chunks || chunks.length === 0) return yield* fail('corrupt');
-          const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-          retainedBytes = new Uint8Array(total);
-          let pos = 0;
-          for (const chunk of chunks) {
-            retainedBytes.set(chunk, pos);
-            pos += chunk.byteLength;
-          }
+          retainedBytes = decodeRetainedChunks(chunks).bytes;
         }
         const approved = yield* verifyApproval(p, saved, pages, retainedBytes);
         if (approved.kind !== 'snapshot' || !history) return approved;
@@ -715,13 +767,21 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       const descriptor = { kind: 'history' as const };
       return yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
-          const approval = yield* verifyApproval(p, descriptor, pages);
-          if (holds && !holds(approval.view)) return yield* fail('conflict');
           const store = yield* evidence(p, identity);
-          yield* store.retain(
-            p.offer.pairingSessionId,
-            pages.map((page) => encode(page))
-          );
+          const priorChunks = yield* store.load(p.offer.pairingSessionId);
+          let approval: PersonalApproval;
+          if (priorChunks && priorChunks.length > 0) {
+            const priorPages = yield* Effect.forEach(priorChunks, (chunk) => parse(chunk));
+            approval = yield* verifyApproval(p, descriptor, priorPages);
+            if (holds && !holds(approval.view)) return yield* fail('conflict');
+          } else {
+            approval = yield* verifyApproval(p, descriptor, pages);
+            if (holds && !holds(approval.view)) return yield* fail('conflict');
+            yield* store.retain(
+              p.offer.pairingSessionId,
+              pages.map((page) => encode(page))
+            );
+          }
           yield* pairings.compareAndSet(key(p, 'approval'), null, {
             revision: 1,
             original: encode({
@@ -749,31 +809,48 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         return approved;
       }
       if (holds && !holds(view)) return yield* fail('conflict');
-      const exported = yield* Effect.fromResult(exportVerifiedState(view)).pipe(
-        Effect.mapError((cause) => fail('corrupt', cause))
-      );
-      const descriptor = {
-        kind: 'retained' as const,
-        headHex: toHex(exported.head.toBytes()),
-        length: exported.length,
-        stateDigestHex: toHex(exported.stateDigest.toBytes()),
-        offset,
-      };
       return yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
+          const store = yield* evidence(p, identity);
+          const priorChunks = yield* store.load(p.offer.pairingSessionId);
+          if (priorChunks && priorChunks.length > 0) {
+            const decoded = decodeRetainedChunks(priorChunks);
+            if (!decoded.header) return yield* fail('conflict');
+            const priorApproval = yield* verifyApproval(
+              p,
+              decoded.header,
+              undefined,
+              decoded.bytes
+            );
+            if (holds && !holds(priorApproval.view)) return yield* fail('conflict');
+            yield* pairings.compareAndSet(key(p, 'approval'), null, {
+              revision: 1,
+              original: encode({
+                version: 1,
+                offer: p.offer,
+                requestHex: p.requestHex,
+                ...decoded.header,
+              }),
+              receipt: null,
+            });
+            return priorApproval;
+          }
+          const exported = yield* Effect.fromResult(
+            exportVerifiedState(view, RETAINED_STATE_MAX_BYTES)
+          ).pipe(Effect.mapError((cause) => fail('corrupt', cause)));
+          const descriptor: RetainedDescriptor = {
+            kind: 'retained' as const,
+            headHex: toHex(exported.head.toBytes()),
+            length: exported.length,
+            stateDigestHex: toHex(exported.stateDigest.toBytes()),
+            offset,
+          };
           const approval = yield* verifyApproval(p, descriptor, undefined, exported.bytes);
           if (holds && !holds(approval.view)) return yield* fail('conflict');
-          const chunks: Uint8Array[] = [];
-          for (let pos = 0; pos < exported.bytes.byteLength; pos += RETAINED_EVIDENCE_CHUNK_BYTES) {
-            chunks.push(
-              exported.bytes.slice(
-                pos,
-                Math.min(pos + RETAINED_EVIDENCE_CHUNK_BYTES, exported.bytes.byteLength)
-              )
-            );
-          }
-          const store = yield* evidence(p, identity);
-          yield* store.retain(p.offer.pairingSessionId, chunks);
+          yield* store.retain(
+            p.offer.pairingSessionId,
+            encodeRetainedChunks(descriptor, exported.bytes)
+          );
           yield* pairings.compareAndSet(key(p, 'approval'), null, {
             revision: 1,
             original: encode({

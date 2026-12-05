@@ -3881,19 +3881,18 @@ export class E2eeIpc extends ProductWindowIpcService {
                         )
                       ),
                     adopt: (join) =>
-                      Effect.tryPromise(() =>
-                        withDesktopE2eeAccount(
-                          (owner) =>
-                            adoptRecoveredWorkspace({
-                              workspaceId: row.id,
-                              genesisHash: row.genesisHash,
-                              join,
-                              bootstrap: owner.bootstrap,
-                              host: owner.host
-                            }),
-                          row.id
-                        )
-                      )
+                      adoptRecoveredWorkspace({
+                        workspaceId: row.id,
+                        genesisHash: row.genesisHash,
+                        join,
+                        withOwner: (use) =>
+                          Effect.tryPromise(() =>
+                            withDesktopE2eeAccount(
+                              (owner) => use({ bootstrap: owner.bootstrap, host: owner.host }),
+                              row.id
+                            )
+                          )
+                      })
                   })
                 )
               })

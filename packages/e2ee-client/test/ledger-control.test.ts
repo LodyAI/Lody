@@ -36,7 +36,10 @@ import { encodeCbor } from '../../e2ee-core/src/internal/foundation/cbor';
 import { disposeEpochKey } from '../../e2ee-core/src/internal/foundation/epoch-key';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { personalLedgerControl } from '../src/ledger';
-import { persistedRecoveryLedger } from '../src/recovery-restore';
+import {
+  persistedRecoveryLedger,
+  persistedRecoveryLedgerWithOffset,
+} from '../src/recovery-restore';
 import { captureHistoryPages } from '../src/admission';
 import { capturePage } from '../src/runtime-input';
 import { verifyPersonalApproval, type PersonalPairingOffer } from '../src/pairing';
@@ -995,6 +998,204 @@ describe('personalLedgerControl submission recovery', () => {
       );
       expect(replayed.length).toBe(allRecords.length);
       expect(queries[0]).toEqual({ fromIndex: 0, limit: 129 });
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('5D P1-4: malformed odd-length or non-hex stateDigest keeps persisted (length, head) anti-rollback pin', async () => {
+    const fx = await setupLedgerControlFixture('workspace-p1-4');
+    try {
+      const allRecords = [...fx.records, fx.nextRecord];
+      const finalHead = hex(hashRecordBytes(allRecords.at(-1)!).toBytes());
+      const shorterRecords = allRecords.slice(0, allRecords.length - 1);
+      const shorterHead = hex(hashRecordBytes(shorterRecords.at(-1)!).toBytes());
+      const mem = new Map<string, Uint8Array>();
+      const local = {
+        read: (key: string) => Effect.sync(() => mem.get(key)?.slice() ?? null),
+        compareAndSwap: (key: string, expected: Uint8Array | null, next: Uint8Array) =>
+          Effect.sync(() => {
+            const cur = mem.get(key) ?? null;
+            const same =
+              cur === null
+                ? expected === null
+                : expected !== null &&
+                  cur.length === expected.length &&
+                  cur.every((b, i) => b === expected[i]);
+            if (!same) return 'Conflict' as const;
+            mem.set(key, next.slice());
+            return 'Committed' as const;
+          }),
+        list: (prefix: string) =>
+          Effect.sync(() =>
+            [...mem.entries()]
+              .filter(([k]) => k.startsWith(prefix))
+              .map(([key, value]) => ({ key, value: value.slice() }))
+          ),
+        delete: (key: string) =>
+          Effect.sync(() => {
+            mem.delete(key);
+          }),
+      };
+
+      const seeded = await Effect.runPromise(
+        persistedRecoveryLedger({
+          workspaceId: 'workspace-p1-4',
+          genesis: fx.f.context.genesis,
+          local,
+          readPage: (query) => {
+            const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
+            const slice = allRecords.slice(start);
+            return Effect.succeed({
+              startIndex: start,
+              recordsHex: slice.map(hex),
+              nextCursor: null,
+              checkpoint: { headHash: finalHead, length: allRecords.length },
+            });
+          },
+        })()
+      );
+      expect(seeded.length).toBe(allRecords.length);
+
+      const metaKey = 'restore-ledger/workspace-p1-4/meta';
+      for (const badDigest of ['abc', 'zz'.repeat(32)]) {
+        const metaObj = JSON.parse(new TextDecoder().decode(mem.get(metaKey)!));
+        metaObj.stateDigest = badDigest;
+        mem.set(metaKey, new TextEncoder().encode(JSON.stringify(metaObj)));
+
+        const rollback = await Effect.runPromise(
+          Effect.result(
+            persistedRecoveryLedger({
+              workspaceId: 'workspace-p1-4',
+              genesis: fx.f.context.genesis,
+              local,
+              readPage: (query) => {
+                const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
+                const slice = shorterRecords.slice(start);
+                return Effect.succeed({
+                  startIndex: start,
+                  recordsHex: slice.map(hex),
+                  nextCursor: null,
+                  checkpoint: { headHash: shorterHead, length: shorterRecords.length },
+                });
+              },
+            })()
+          )
+        );
+        expect(Result.isFailure(rollback)).toBe(true);
+
+        const queries: Array<{ fromIndex?: number; limit?: number; cursor?: string }> = [];
+        const rebuilt = await Effect.runPromise(
+          persistedRecoveryLedger({
+            workspaceId: 'workspace-p1-4',
+            genesis: fx.f.context.genesis,
+            local,
+            readPage: (query) => {
+              queries.push(query);
+              const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
+              const slice = allRecords.slice(start);
+              return Effect.succeed({
+                startIndex: start,
+                recordsHex: slice.map(hex),
+                nextCursor: null,
+                checkpoint: { headHash: finalHead, length: allRecords.length },
+              });
+            },
+          })()
+        );
+        expect(rebuilt.length).toBe(allRecords.length);
+        expect(queries[0]).toEqual({ fromIndex: 0, limit: 129 });
+      }
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('5D P1-6: persistedRecoveryLedgerWithOffset keeps (view, offset) atomic when a shorter concurrent writer commits first', async () => {
+    const fx = await setupLedgerControlFixture('workspace-p1-6');
+    try {
+      const allRecords = [...fx.records, fx.nextRecord];
+      const finalHead = hex(hashRecordBytes(allRecords.at(-1)!).toBytes());
+      const shorterRecords = allRecords.slice(0, 1);
+      const shorterHead = hex(hashRecordBytes(shorterRecords[0]!).toBytes());
+      const shorterView = Result.getOrThrow(
+        verifyLedger({
+          anchor: fx.f.context.genesis,
+          records: shorterRecords,
+          checkpoint: { head: hashRecordBytes(shorterRecords[0]!), length: 1 },
+        })
+      );
+      const shorterExport = Result.getOrThrow(exportVerifiedState(shorterView));
+      const mem = new Map<string, Uint8Array>();
+      let injectShorterWriter = true;
+      const local = {
+        read: (key: string) => Effect.sync(() => mem.get(key)?.slice() ?? null),
+        compareAndSwap: (key: string, expected: Uint8Array | null, next: Uint8Array) =>
+          Effect.sync(() => {
+            if (key.endsWith('/meta') && injectShorterWriter) {
+              injectShorterWriter = false;
+              mem.set('restore-ledger/workspace-p1-6/c/1/0', shorterExport.bytes);
+              mem.set(
+                key,
+                new TextEncoder().encode(
+                  JSON.stringify({
+                    v: 1,
+                    genesis: hex(fx.f.context.genesis.toBytes()),
+                    gen: 1,
+                    length: 1,
+                    head: shorterHead,
+                    stateDigest: hex(shorterExport.stateDigest.toBytes()),
+                    chunkCount: 1,
+                    totalBytes: shorterExport.bytes.byteLength,
+                    offset: 'p1:workspace-p1-6:1:stale:0',
+                  })
+                )
+              );
+              return 'Conflict' as const;
+            }
+            const cur = mem.get(key) ?? null;
+            const same =
+              cur === null
+                ? expected === null
+                : expected !== null &&
+                  cur.length === expected.length &&
+                  cur.every((b, i) => b === expected[i]);
+            if (!same) return 'Conflict' as const;
+            mem.set(key, next.slice());
+            return 'Committed' as const;
+          }),
+        list: (prefix: string) =>
+          Effect.sync(() =>
+            [...mem.entries()]
+              .filter(([k]) => k.startsWith(prefix))
+              .map(([key, value]) => ({ key, value: value.slice() }))
+          ),
+        delete: (key: string) =>
+          Effect.sync(() => {
+            mem.delete(key);
+          }),
+      };
+
+      const result = await Effect.runPromise(
+        persistedRecoveryLedgerWithOffset({
+          workspaceId: 'workspace-p1-6',
+          genesis: fx.f.context.genesis,
+          local,
+          readPage: (query) => {
+            const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
+            const slice = allRecords.slice(start);
+            return Effect.succeed({
+              startIndex: start,
+              recordsHex: slice.map(hex),
+              nextCursor: null,
+              checkpoint: { headHash: finalHead, length: allRecords.length },
+              position: `p1:workspace-p1-6:${allRecords.length}:final:0`,
+            });
+          },
+        })()
+      );
+      expect(result.view.length).toBe(allRecords.length);
+      expect(result.offset).toBe(`p1:workspace-p1-6:${allRecords.length}:final:0`);
     } finally {
       await fx.cleanup();
     }

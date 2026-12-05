@@ -2269,3 +2269,249 @@ void test('5D P1-1 & P1-3: adoptRecoveredWorkspace catches up lagging local work
   assert.equal(Result.isFailure(rejected), true)
   assert.equal(installedCalls, 1)
 })
+
+void test('5D P1-1: adoptRecoveredWorkspace rejects forked pages before ingestLedgerRecords so local pin stays intact for retry', async () => {
+  const { adoptRecoveredWorkspace } = await import('./e2ee-recovery-vault.mts')
+  const { envelopeFixture } = await import('../../../../../packages/e2ee-core/test/keys/fixture.ts')
+  const { hashRecordBytes, prepareLedgerCommand, signLedgerRecord, verifyLedger } =
+    await import('@lody/e2ee-core/protocol')
+  const f = envelopeFixture()
+  const allRecords = f.records()
+  const hex = (b) => Buffer.from(b).toString('hex')
+  const finalView = Result.getOrThrow(
+    verifyLedger({
+      anchor: f.context.genesis,
+      records: allRecords,
+      checkpoint: { head: hashRecordBytes(allRecords.at(-1)), length: allRecords.length }
+    })
+  )
+  const prefixView = Result.getOrThrow(
+    verifyLedger({
+      anchor: f.context.genesis,
+      records: allRecords.slice(0, 2),
+      checkpoint: { head: hashRecordBytes(allRecords[1]), length: 2 }
+    })
+  )
+  const forkedRecord = await Effect.runPromise(
+    signLedgerRecord(
+      Result.getOrThrow(
+        prepareLedgerCommand(prefixView, f.owner.deviceId, {
+          _tag: 'DeclareCapabilities',
+          capabilities: [1]
+        })
+      ),
+      f.owner.ledgerSigner
+    )
+  )
+  const workspaceId = 'desktop-p1-1-fork'
+  const genesisHash = hex(f.context.genesis.toBytes())
+  const genesisRecordHex = hex(f.genesisRecord)
+  let localLength = 2
+  let localHead = hex(hashRecordBytes(allRecords[1]).toBytes())
+  let ingestCalls = 0
+  let installedCalls = 0
+  const bootstrap = {
+    creationFor: () => Effect.succeed({ genesisHash, record: f.genesisRecord }),
+    prepareRecoveryPersonalJoin: () => Effect.die('unused'),
+    acceptPersonalHistory: () => Effect.die('unused')
+  }
+  const host = {
+    open: () => Effect.sync(() => ({ genesisHash, length: localLength, headHash: localHead })),
+    ingestLedgerRecords: (_ws, page) =>
+      Effect.sync(() => {
+        ingestCalls++
+        localLength = page.startIndex + page.recordsHex.length
+        localHead = hex(hashRecordBytes(Buffer.from(page.recordsHex.at(-1), 'hex')).toBytes())
+        return { genesisHash, length: localLength, headHash: localHead }
+      }),
+    hasVerifiedTip: (_ws, tip) =>
+      Effect.sync(() => localLength === tip.length && localHead === hex(tip.head.toBytes())),
+    installRecoveredKeys: () =>
+      Effect.sync(() => {
+        installedCalls++
+      })
+  }
+
+  const forked = await Effect.runPromise(
+    Effect.result(
+      adoptRecoveredWorkspace({
+        workspaceId,
+        genesisHash,
+        join: {
+          genesisRecordHex,
+          membershipId: '0a'.repeat(16),
+          endorser: '11'.repeat(32),
+          pairingSessionId: '22'.repeat(16),
+          pages: [],
+          view: finalView,
+          offset: `p1:${workspaceId}:${allRecords.length}:tail:0`,
+          fetchHistory: () =>
+            Effect.succeed({
+              workspaceId,
+              genesisHash,
+              startIndex: 2,
+              recordsHex: [hex(forkedRecord)],
+              nextCursor: null,
+              checkpoint: { headHash: hex(hashRecordBytes(forkedRecord).toBytes()), length: 3 },
+              position: `p1:${workspaceId}:3:fork:0`
+            }),
+          recovered: []
+        },
+        bootstrap,
+        host
+      })
+    )
+  )
+  assert.equal(Result.isFailure(forked), true)
+  assert.equal(ingestCalls, 0)
+  assert.equal(localLength, 2)
+  assert.equal(localHead, hex(hashRecordBytes(allRecords[1]).toBytes()))
+  assert.equal(installedCalls, 0)
+
+  await Effect.runPromise(
+    adoptRecoveredWorkspace({
+      workspaceId,
+      genesisHash,
+      join: {
+        genesisRecordHex,
+        membershipId: '0a'.repeat(16),
+        endorser: '11'.repeat(32),
+        pairingSessionId: '22'.repeat(16),
+        pages: [],
+        view: finalView,
+        offset: `p1:${workspaceId}:${allRecords.length}:tail:0`,
+        fetchHistory: (next) =>
+          Effect.sync(() => {
+            const start = next?.cursor !== undefined ? Number(next.cursor) : (next?.fromIndex ?? 0)
+            const slice = allRecords.slice(start, start + 1)
+            const end = start + slice.length
+            return {
+              workspaceId,
+              genesisHash,
+              startIndex: start,
+              recordsHex: slice.map(hex),
+              nextCursor: end < allRecords.length ? String(end) : null,
+              checkpoint: { headHash: hex(finalView.head.toBytes()), length: allRecords.length },
+              position: `p1:${workspaceId}:${end}:tail:0`
+            }
+          }),
+        recovered: []
+      },
+      bootstrap,
+      host
+    })
+  )
+  assert.equal(localLength, allRecords.length)
+  assert.equal(installedCalls, 1)
+})
+
+void test('5D P1-2: adoptRecoveredWorkspace releases workspace lock during network fetchHistory paging', async () => {
+  const { adoptRecoveredWorkspace } = await import('./e2ee-recovery-vault.mts')
+  const { envelopeFixture } = await import('../../../../../packages/e2ee-core/test/keys/fixture.ts')
+  const { hashRecordBytes, verifyLedger } = await import('@lody/e2ee-core/protocol')
+  const f = envelopeFixture()
+  const allRecords = f.records()
+  const hex = (b) => Buffer.from(b).toString('hex')
+  const finalView = Result.getOrThrow(
+    verifyLedger({
+      anchor: f.context.genesis,
+      records: allRecords,
+      checkpoint: { head: hashRecordBytes(allRecords.at(-1)), length: allRecords.length }
+    })
+  )
+  const workspaceId = 'desktop-p1-2-lock'
+  const genesisHash = hex(f.context.genesis.toBytes())
+  const genesisRecordHex = hex(f.genesisRecord)
+  let lockHeld = false
+  let fetchCalls = 0
+  let localLength = 1
+  const bootstrap = {
+    creationFor: () =>
+      Effect.sync(() => {
+        assert.equal(lockHeld, true)
+        return { genesisHash, record: f.genesisRecord }
+      }),
+    prepareRecoveryPersonalJoin: () => Effect.die('unused'),
+    acceptPersonalHistory: () => Effect.die('unused')
+  }
+  const host = {
+    open: () =>
+      Effect.sync(() => {
+        assert.equal(lockHeld, true)
+        return {
+          genesisHash,
+          length: localLength,
+          headHash: hex(hashRecordBytes(allRecords[localLength - 1]).toBytes())
+        }
+      }),
+    ingestLedgerRecords: (_ws, page) =>
+      Effect.sync(() => {
+        assert.equal(lockHeld, true)
+        localLength = page.startIndex + page.recordsHex.length
+        return {
+          genesisHash,
+          length: localLength,
+          headHash: hex(hashRecordBytes(allRecords[localLength - 1]).toBytes())
+        }
+      }),
+    hasVerifiedTip: () =>
+      Effect.sync(() => {
+        assert.equal(lockHeld, true)
+        return true
+      }),
+    installRecoveredKeys: () =>
+      Effect.sync(() => {
+        assert.equal(lockHeld, true)
+      })
+  }
+
+  await Effect.runPromise(
+    adoptRecoveredWorkspace({
+      workspaceId,
+      genesisHash,
+      join: {
+        genesisRecordHex,
+        membershipId: '0a'.repeat(16),
+        endorser: '11'.repeat(32),
+        pairingSessionId: '22'.repeat(16),
+        pages: [],
+        view: finalView,
+        offset: `p1:${workspaceId}:${allRecords.length}:tail:0`,
+        fetchHistory: (next) =>
+          Effect.sync(() => {
+            assert.equal(lockHeld, false)
+            fetchCalls++
+            const start = next?.cursor !== undefined ? Number(next.cursor) : (next?.fromIndex ?? 0)
+            const slice = allRecords.slice(start, start + 1)
+            const end = start + slice.length
+            return {
+              workspaceId,
+              genesisHash,
+              startIndex: start,
+              recordsHex: slice.map(hex),
+              nextCursor: end < allRecords.length ? String(end) : null,
+              checkpoint: { headHash: hex(finalView.head.toBytes()), length: allRecords.length },
+              position: `p1:${workspaceId}:${end}:tail:0`
+            }
+          }),
+        recovered: []
+      },
+      withOwner: (use) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            assert.equal(lockHeld, false)
+            lockHeld = true
+            return { bootstrap, host }
+          }),
+          use,
+          () =>
+            Effect.sync(() => {
+              lockHeld = false
+            })
+        )
+    })
+  )
+  assert.equal(lockHeld, false)
+  assert.ok(fetchCalls >= 1)
+  assert.equal(localLength, allRecords.length)
+})

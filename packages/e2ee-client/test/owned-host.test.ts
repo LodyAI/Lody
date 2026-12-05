@@ -38,6 +38,7 @@ import {
   LedgerFeedSource,
   LedgerLog,
   LedgerLogError,
+  LocalStoreError,
   WorkspaceScope,
   type ClientCustodyBinding,
   type ClientInstallation,
@@ -46,10 +47,12 @@ import {
   type ClientPairingOriginal,
   type ClientWrappedKey,
 } from '@lody/e2ee-core/services';
+import { CLIENT_APPROVAL_EVIDENCE_LIMITS } from '../../e2ee-core/src/adapters/indexeddb/client-approval-evidence';
 import { disposeEpochKey } from '../../e2ee-core/src/internal/foundation/epoch-key';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { PersonalHostError } from '../src/errors';
 import { personalLedgerControl } from '../src/ledger';
+import { RETAINED_EVIDENCE_CHUNK_BYTES, RETAINED_STATE_MAX_BYTES } from '../src/host';
 import {
   makeOwnedPersonalDeviceHost,
   PersonalCloseIncomplete,
@@ -742,6 +745,13 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
         }
       >();
       const evidencePages = new Map<string, readonly Uint8Array[]>();
+      let failApprovalCasOnce = false;
+      const evidencePagesEqual = (a: readonly Uint8Array[], b: readonly Uint8Array[]) =>
+        a.length === b.length &&
+        a.every(
+          (page, idx) =>
+            page.length === b[idx]!.length && page.every((byte, j) => byte === b[idx]![j])
+        );
       const pairingKeyId = (k: ClientPairingKey) =>
         JSON.stringify([
           k.accountId,
@@ -875,10 +885,42 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
           Layer.succeed(ClientApprovalEvidenceStore, {
             load: (sessionId) => Effect.sync(() => evidencePages.get(sessionId) ?? null),
             retain: (sessionId, pages) =>
-              Effect.sync(() => {
+              Effect.suspend(() => {
+                if (pages.length === 0 || pages.length > CLIENT_APPROVAL_EVIDENCE_LIMITS.maxPages) {
+                  return Effect.fail(
+                    new LocalStoreError({
+                      store: 'ClientApprovalEvidenceStore',
+                      reason: 'corrupt',
+                    })
+                  );
+                }
+                const total = pages.reduce((sum, p) => sum + p.byteLength, 0);
+                if (
+                  pages.some((p) => p.byteLength > CLIENT_APPROVAL_EVIDENCE_LIMITS.maxPageBytes) ||
+                  total > CLIENT_APPROVAL_EVIDENCE_LIMITS.maxTotalBytes
+                ) {
+                  return Effect.fail(
+                    new LocalStoreError({
+                      store: 'ClientApprovalEvidenceStore',
+                      reason: 'capacity',
+                    })
+                  );
+                }
+                const existing = evidencePages.get(sessionId);
+                if (existing) {
+                  if (!evidencePagesEqual(existing, pages)) {
+                    return Effect.fail(
+                      new LocalStoreError({
+                        store: 'ClientApprovalEvidenceStore',
+                        reason: 'conflict',
+                      })
+                    );
+                  }
+                  return Effect.succeed(existing);
+                }
                 const copy = pages.map((p) => new Uint8Array(p));
                 evidencePages.set(sessionId, copy);
-                return copy;
+                return Effect.succeed(copy);
               }),
           }),
       });
@@ -910,7 +952,16 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
         Layer.succeed(ClientPairingOriginalStore, {
           load: (key) => Effect.sync(() => pairingOriginals.get(pairingKeyId(key))?.value ?? null),
           compareAndSet: (key, expectedRevision, next) =>
-            Effect.sync(() => {
+            Effect.suspend(() => {
+              if (key.purpose === 'approval' && failApprovalCasOnce) {
+                failApprovalCasOnce = false;
+                return Effect.fail(
+                  new LocalStoreError({
+                    store: 'ClientPairingOriginalStore',
+                    reason: 'storage',
+                  })
+                );
+              }
               const id = pairingKeyId(key);
               const existing = pairingOriginals.get(id)?.value ?? null;
               if ((existing?.revision ?? null) !== expectedRevision) throw new Error('cas');
@@ -922,6 +973,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
                   receipt: next.receipt ? new Uint8Array(next.receipt) : null,
                 },
               });
+              return Effect.void;
             }),
           list: (binding) =>
             Effect.sync(() => ({
@@ -940,6 +992,53 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       );
 
       let pagesCalled = 0;
+      failApprovalCasOnce = true;
+      const halfWritten = await Effect.runPromise(
+        Effect.result(
+          host.restoreRecovery({
+            vault,
+            local,
+            reference,
+            pages: () =>
+              Effect.sync(() => {
+                pagesCalled++;
+                throw new Error('input.pages() must not be called when input.ledger is provided');
+              }),
+            ledger: () =>
+              Effect.sync(() => ({
+                view: view(),
+                offset: `p1:${workspaceId}:${records.length}:tail:0`,
+              })),
+            fetchCurrentEnvelope: () =>
+              Effect.succeed({ sender: f.owner.deviceId, frame: rEnvelope }),
+            submitOriginalAsRecovery: (record) =>
+              Effect.sync(() => {
+                records.push(new Uint8Array(record));
+                return { outcome: 'Committed' as const, record: new Uint8Array(record) };
+              }),
+          })
+        )
+      );
+      expect(Result.isFailure(halfWritten)).toBe(true);
+      expect(evidencePages.size).toBe(1);
+      expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
+        false
+      );
+
+      records.push(
+        await Effect.runPromise(
+          signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(view(), f.owner.deviceId, {
+                _tag: 'DeclareCapabilities',
+                capabilities: [1],
+              })
+            ),
+            f.owner.ledgerSigner
+          )
+        )
+      );
+
       const committed = await Effect.runPromise(
         host.restoreRecovery({
           vault,
@@ -958,14 +1057,19 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
           fetchCurrentEnvelope: () =>
             Effect.succeed({ sender: f.owner.deviceId, frame: rEnvelope }),
           submitOriginalAsRecovery: (record) =>
-            Effect.sync(() => {
-              records.push(new Uint8Array(record));
-              return { outcome: 'Committed' as const, record: new Uint8Array(record) };
-            }),
+            Effect.succeed({ outcome: 'Committed' as const, record: new Uint8Array(record) }),
         })
       );
       expect(committed.outcome).toBe('Committed');
       expect(pagesCalled).toBe(0);
+      expect(RETAINED_STATE_MAX_BYTES).toBeGreaterThanOrEqual(512 * 1024 * 1024);
+      expect(RETAINED_EVIDENCE_CHUNK_BYTES).toBeLessThanOrEqual(
+        CLIENT_APPROVAL_EVIDENCE_LIMITS.maxPageBytes
+      );
+      expect(
+        Math.ceil(RETAINED_STATE_MAX_BYTES / RETAINED_EVIDENCE_CHUNK_BYTES) + 1
+      ).toBeLessThanOrEqual(CLIENT_APPROVAL_EVIDENCE_LIMITS.maxPages);
+      expect(RETAINED_STATE_MAX_BYTES).toBeLessThan(CLIENT_APPROVAL_EVIDENCE_LIMITS.maxTotalBytes);
 
       const approvalRowsBefore = [...pairingOriginals.entries()]
         .filter(([, entry]) => entry.key.purpose === 'approval')
