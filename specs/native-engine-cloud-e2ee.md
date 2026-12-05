@@ -137,6 +137,28 @@ everything that was uploaded. The legacy store catches up from the cloud. The
 existing write-back hands the legacy store only the rows that were never
 uploaded, so the legacy path uploads them.
 
+For an encrypted workspace, switching off always takes effect, also while the
+engine still holds rows it could not upload. The daemon writes them back into its
+legacy store, and the legacy client uploads them. Limit, approved by the owner in
+the coordination session on 2026-12-03: this happens only when the engine is
+turned off with such a backlog. The backlog can hold rows the desktop's writer
+wrote; the daemon's legacy client then uploads them under the machine's
+signature. Both identities belong to the same member, but the signer of those
+rows becomes the machine.
+
+**Turning native on.** A legacy store can hold writes its remote never
+confirmed (written offline, or refused). They are not lost or hidden when the
+engine takes over. Each process replays its own: the daemon queues them under its
+machine writer, and the desktop hands them to main as ordinary writes, which main
+checks with its Session write rules and queues under the desktop writer. Writes
+the remote already confirmed are never re-signed. A Session's turns are replayed
+only once the engine holds the history the remote confirmed, so they land after
+it; until then they wait, and while offline such a Session can briefly show
+without them. Limit: the desktop replays its Meta edits as new metadata commands,
+stamped when they are replayed, so an offline edit can overwrite a later edit of
+the same field made on another device in between. The daemon imports its own
+with their original clocks.
+
 **Rollback controls and diagnostics.** The owner approved these in the
 coordination session on 2026-11-30, so problems after release are visible and
 reversible.
@@ -158,7 +180,9 @@ reversible.
   takeovers, disconnects, reconnects, migration and write-back failures, with
   whole minutes since the latest ones; the host's hardening records; and, for the
   reported workspace, the live transport requested and each remote's health,
-  pending, sealed and unsealed outbox rows, blocked rooms and open failures. It
+  pending, sealed and unsealed outbox rows, blocked rooms, open failures and the
+  class of its last error (`tls_untrusted`, `network`, `auth`, `server` or
+  `other`, classified on the device; the error's text is never sent). It
   holds only counts, minutes, states and short codes, never IDs, absolute times,
   key material, plaintext, tokens, URLs or free-text errors. Encrypted
   workspaces' reports carry this section alone (section 6). The live transport in use, WebSocket-to-SSE fallbacks, the last
@@ -189,14 +213,14 @@ receives key material.
 
 **Notifications.** Each trigger has one owner, and each owner pushes one thing:
 
-| Trigger | Who pushes | What the engine receives |
-| ------- | ---------- | ------------------------ |
-| Content-open admission, with a usable key in core | main or daemon | full install |
-| New epoch committed and installed in core | the same | install that epoch, then move the seal epoch to it |
-| Ledger advances or a new device is admitted | the same | admit the new public keys |
-| This device loses write permission (Guest, role change, exhausted 15-minute epoch budget) | the same | hold sealing and snapshot upload for its writer; admission and older epochs stay |
-| This device's member is removed or the device is revoked | the same | clear the keyring, remove the remote, drop the namespace |
-| The host restarts, reconnects or hands off to a new build | the same, on reconnect | full reinstall (the keyring never persists) |
+| Trigger                                                                                   | Who pushes             | What the engine receives                                                         |
+| ----------------------------------------------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------------- |
+| Content-open admission, with a usable key in core                                         | main or daemon         | full install                                                                     |
+| New epoch committed and installed in core                                                 | the same               | install that epoch, then move the seal epoch to it                               |
+| Ledger advances or a new device is admitted                                               | the same               | admit the new public keys                                                        |
+| This device loses write permission (Guest, role change, exhausted 15-minute epoch budget) | the same               | hold sealing and snapshot upload for its writer; admission and older epochs stay |
+| This device's member is removed or the device is revoked                                  | the same               | clear the keyring, remove the remote, drop the namespace                         |
+| The host restarts, reconnects or hands off to a new build                                 | the same, on reconnect | full reinstall (the keyring never persists)                                      |
 
 A revoked or removed member's public key stays admitted, so their historical
 frames stay readable as core requires. Rows written before keys arrive wait in
@@ -222,7 +246,7 @@ attaches no crash reporter.
 **Removal and cleanup.** On credential-confirmed member removal or revocation
 of this device, Lody:
 
-1. writes a durable *pending wipe* marker beside the workspace's identity
+1. writes a durable _pending wipe_ marker beside the workspace's identity
    records;
 2. clears the keyring;
 3. removes the remote;
@@ -304,8 +328,10 @@ plaintext.
 
 **Bug report diagnostics metadata.** A bug report filed from an encrypted
 workspace on the desktop may upload native engine diagnostics: counts, whole
-minutes since events and states, with no content, keys, tokens, IDs or
-absolute times. The user sends it deliberately and sees the exact text first,
+minutes since events, states and each remote's last-error class from a fixed
+list, with no content, keys, tokens, IDs, absolute times or error text. The
+error class is a state field within the scope the owner approved on
+2026-11-30, added in the coordination session on 2026-12-04. The user sends it deliberately and sees the exact text first,
 included by default and removable with one click. The server accepts this
 attachment, and no other, from encrypted workspaces, under a strict shape and
 size limit (`@lody/cloud-api/native-engine-diagnostics`). The owner approved
@@ -341,17 +367,17 @@ A WASM build of the engine is not part of this design.
 They are ordered by what they block. The names are drafts. The SDK stays free
 of Lody domain concepts.
 
-| ID | Blocks | Primitive (draft) |
-| -- | ------ | ----------------- |
-| K0 | E2EE | **Host-resident keyring.** Today `ContentKeyring` runs in the napi client process, and the host protocol has no install request. Add install requests in binary frames: `keyringConfigure(ns, genesis)`, `keyringInstallEpoch`, `keyringSetSigner(ns, writer, seed)`, `keyringAdmit` and `keyringClear`. The host zeroizes on clear, drop, handoff and exit, and no request returns key material. |
-| K1 | E2EE | **Writer-bound connections.** Only the connection that installed writer W's seed may write or seal as W. |
-| K2 | E2EE | **Seal policy separate from admission:** `keyringSetSealEpoch(ns, epoch)` and `keyringHoldSealing(ns, writer)` / `release`. A hold keeps admission and older epochs, unlike `revokeWriterPubkey`. |
-| S1 | cloud | Per-room live interest and pull: `setRoomInterest(ns, rooms, {live})` and `syncRooms(ns, rooms)`. Fix the binary Loro-update subscription so that it counts as interest. |
-| S2 | cloud | The token reply carries `{token, expiresAt?, baseUrl?, bucket?, shardUrls?}`. Refresh the token before it expires. Encrypted content tokens last 8 minutes and carry their own bucket. |
-| S3 | cloud, E2EE | Snapshot upload policy per remote: `{debounceMs, minBytes, maxBytes}`, a pushed `setSnapshotUpload(ns, allowed)` gate, and `uploadSnapshotNow(ns, room)` for repair requests. Snapshot bytes must match the legacy codec. |
-| S4 | cloud | Remote imports are never rejected by a local `docSchema`. Verify this first; add the primitive only if it fails. |
-| E1 | E2EE | `dropNamespace(ns)`: drain, close and durably delete a namespace's database and outbox. A durable reply confirms completion. |
-| N2 | — | Streaming live transport (SSE or WebSocket) instead of long-poll. |
+| ID  | Blocks      | Primitive (draft)                                                                                                                                                                                                                                                                                                                                                                                 |
+| --- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| K0  | E2EE        | **Host-resident keyring.** Today `ContentKeyring` runs in the napi client process, and the host protocol has no install request. Add install requests in binary frames: `keyringConfigure(ns, genesis)`, `keyringInstallEpoch`, `keyringSetSigner(ns, writer, seed)`, `keyringAdmit` and `keyringClear`. The host zeroizes on clear, drop, handoff and exit, and no request returns key material. |
+| K1  | E2EE        | **Writer-bound connections.** Only the connection that installed writer W's seed may write or seal as W.                                                                                                                                                                                                                                                                                          |
+| K2  | E2EE        | **Seal policy separate from admission:** `keyringSetSealEpoch(ns, epoch)` and `keyringHoldSealing(ns, writer)` / `release`. A hold keeps admission and older epochs, unlike `revokeWriterPubkey`.                                                                                                                                                                                                 |
+| S1  | cloud       | Per-room live interest and pull: `setRoomInterest(ns, rooms, {live})` and `syncRooms(ns, rooms)`. Fix the binary Loro-update subscription so that it counts as interest.                                                                                                                                                                                                                          |
+| S2  | cloud       | The token reply carries `{token, expiresAt?, baseUrl?, bucket?, shardUrls?}`. Refresh the token before it expires. Encrypted content tokens last 8 minutes and carry their own bucket.                                                                                                                                                                                                            |
+| S3  | cloud, E2EE | Snapshot upload policy per remote: `{debounceMs, minBytes, maxBytes}`, a pushed `setSnapshotUpload(ns, allowed)` gate, and `uploadSnapshotNow(ns, room)` for repair requests. Snapshot bytes must match the legacy codec.                                                                                                                                                                         |
+| S4  | cloud       | Remote imports are never rejected by a local `docSchema`. Verify this first; add the primitive only if it fails.                                                                                                                                                                                                                                                                                  |
+| E1  | E2EE        | `dropNamespace(ns)`: drain, close and durably delete a namespace's database and outbox. A durable reply confirms completion.                                                                                                                                                                                                                                                                      |
+| N2  | —           | Streaming live transport (SSE or WebSocket) instead of long-poll.                                                                                                                                                                                                                                                                                                                                 |
 
 The npm releases must contain every primitive the shipping build uses. 0.1.0
 predates most of them.
@@ -361,12 +387,12 @@ predates most of them.
 The line counts are rough Lody product-code estimates and exclude the SDK.
 Encrypted workspaces ship first (owner decision 2).
 
-| Phase | Scope | Acceptance | Rollback | Lines |
-| ----- | ----- | ---------- | -------- | ----- |
-| 0 | Prove format equality. Land K0–K2, S1–S4 and E1 in a release. | Keyring frames open in the real `@lody/e2ee-core`, and core frames open in the keyring. Coverage: Loro and Flock updates and snapshots, rotation with old-epoch reads, held sealing, authors revoked later, and tampered AAD, document or epoch. Recorded plaintext and encrypted frames from the product client and the server writers. | None needed. | ~400 (tests) |
-| 1 | **Encrypted** workspaces on desktop and daemon, behind their own switch: the sync core (remotes after admission, token provider, live interest, legacy adoption, terminal drain), the install and notification table, pending-wipe cleanup, and renderer read gating. | Private E2E with a native device: persistence, snapshots, recovery, collaboration, the canary egress audit; layer-B `skew-convex-slow` (live rotation) and `transient-503`. A mixed native desktop and JS Web device. Host kill and handoff with reinstall. Removal while the host is down. | Switch off (desktop setting, or the remote switch on cloud builds): the legacy store re-syncs from the cloud and unuploaded rows are written back. | ~1700 |
-| 2 | Plaintext cloud workspaces on the same core. | CLOUDSYNC-001 and the cloud journeys with native on; layer-B WAN profiles; W6 clock skew; switch off and on again. | Same as phase 1. | ~500 |
-| 3 | Default on after soak, then remove the legacy desktop and daemon path. Web and mobile are unchanged. | Full `verify:release`. | Release revert. | net negative |
+| Phase | Scope                                                                                                                                                                                                                                                                 | Acceptance                                                                                                                                                                                                                                                                                                                               | Rollback                                                                                                                                           | Lines        |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| 0     | Prove format equality. Land K0–K2, S1–S4 and E1 in a release.                                                                                                                                                                                                         | Keyring frames open in the real `@lody/e2ee-core`, and core frames open in the keyring. Coverage: Loro and Flock updates and snapshots, rotation with old-epoch reads, held sealing, authors revoked later, and tampered AAD, document or epoch. Recorded plaintext and encrypted frames from the product client and the server writers. | None needed.                                                                                                                                       | ~400 (tests) |
+| 1     | **Encrypted** workspaces on desktop and daemon, behind their own switch: the sync core (remotes after admission, token provider, live interest, legacy adoption, terminal drain), the install and notification table, pending-wipe cleanup, and renderer read gating. | Private E2E with a native device: persistence, snapshots, recovery, collaboration, the canary egress audit; layer-B `skew-convex-slow` (live rotation) and `transient-503`. A mixed native desktop and JS Web device. Host kill and handoff with reinstall. Removal while the host is down.                                              | Switch off (desktop setting, or the remote switch on cloud builds): the legacy store re-syncs from the cloud and unuploaded rows are written back. | ~1700        |
+| 2     | Plaintext cloud workspaces on the same core.                                                                                                                                                                                                                          | CLOUDSYNC-001 and the cloud journeys with native on; layer-B WAN profiles; W6 clock skew; switch off and on again.                                                                                                                                                                                                                       | Same as phase 1.                                                                                                                                   | ~500         |
+| 3     | Default on after soak, then remove the legacy desktop and daemon path. Web and mobile are unchanged.                                                                                                                                                                  | Full `verify:release`.                                                                                                                                                                                                                                                                                                                   | Release revert.                                                                                                                                    | net negative |
 
 The private harness has no native device actor yet; phase 1 adds one.
 

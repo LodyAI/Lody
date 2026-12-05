@@ -10,6 +10,7 @@ import {
 import { encryptedWorkspaceNamespace } from '../workspace-streams-content';
 import { forgetDeclaredDocRooms } from './native-docs';
 import {
+  MIGRATIONS_ROOM,
   nativeRoomEncryption,
   setNativeNamespaceEncryption,
   setNativeNamespaceRemote,
@@ -72,6 +73,14 @@ export interface NativeEncryptedWorkspaceOptions {
   readonly machineId?: string;
   /** Runs `retry` after `delayMs` and returns its cancellation; a timer by default. */
   readonly scheduleRetry?: (retry: () => void, delayMs: number) => () => void;
+  /** An attempt to configure the content remote failed; it is retried on the backoff. */
+  readonly onRemoteConfigureFailure?: (error: unknown) => void;
+  /**
+   * Installing keys failed (the account not open yet, a failed key round). The
+   * attachment stays: the writer waits as after a host restart, and the install
+   * is retried on the same backoff and on every refresh.
+   */
+  readonly onInstallFailure?: (error: unknown) => void;
   /**
    * `false` makes live rooms read over SSE (`LODY_LORO_STREAMS_WS_ENABLED` off, see
    * `isNativeLoroStreamsWebSocketEnabled`); otherwise the engine keeps its WebSocket default.
@@ -110,10 +119,13 @@ export const NATIVE_ENCRYPTED_SNAPSHOT_POLICY = {
 
 /**
  * An unconfigured remote (no content token yet: offline, or a refused grant) is
- * retried on this backoff while attached, doubling up to five minutes.
+ * retried on this backoff while attached, doubling up to 30 seconds. Nothing
+ * else signals that the network is back, and until the remote is configured
+ * nothing uploads or pulls, so a longer wait would hold every offline write
+ * for minutes after reconnecting. Each attempt is one token request.
  */
 const REMOTE_RETRY_FIRST_MS = 1_000;
-const REMOTE_RETRY_MAX_MS = 5 * 60_000;
+const REMOTE_RETRY_MAX_MS = 30_000;
 const timerRetry = (retry: () => void, delayMs: number) => {
   const timer = setTimeout(retry, delayMs);
   timer.unref?.();
@@ -278,10 +290,26 @@ export async function finishPendingNativeWipes(client: RepoClient, dataDir: stri
 }
 
 /**
+ * Kept in the engine's local migrations room (never synced) from the first
+ * attach until the content remote is configured: until then the engine has no
+ * remote to count this namespace's local writes against.
+ */
+const REMOTE_UNCONFIGURED_KEY = ['remote-unconfigured', NATIVE_CONTENT_REMOTE_ID];
+
+async function contentRemoteStatuses(client: RepoClient, workspaceId: string) {
+  return client
+    .getRemoteStatus(workspaceId, NATIVE_CONTENT_REMOTE_ID)
+    .catch(() => [] as Awaited<ReturnType<RepoClient['getRemoteStatus']>>);
+}
+
+/**
  * Rows of an encrypted workspace this installation's engine has not uploaded yet.
  * While any remain, turning the native switch off does not take effect for that
  * workspace: the legacy path never reads the namespace, so the rows would never
- * upload. Nothing is started when the engine was never used here.
+ * upload. A namespace attached before its content remote was ever configured
+ * (a first native start offline) counts one: its writes cannot be counted yet,
+ * and none of them has been uploaded. Nothing is started when the engine was
+ * never used here.
  */
 export async function nativeEncryptedPendingUpload(
   dataDir: string,
@@ -290,9 +318,14 @@ export async function nativeEncryptedPendingUpload(
 ): Promise<number> {
   if (!existsSync(dataDir)) return 0;
   const { client } = await connect();
-  const statuses = await client
-    .getRemoteStatus(workspaceId, NATIVE_CONTENT_REMOTE_ID)
-    .catch(() => [] as Awaited<ReturnType<RepoClient['getRemoteStatus']>>);
+  const statuses = await contentRemoteStatuses(client, workspaceId);
+  if (statuses.length === 0) {
+    await client.createRoom(workspaceId, MIGRATIONS_ROOM, 'plaintext').catch(() => {});
+    const marker = await client
+      .flockGet(workspaceId, MIGRATIONS_ROOM, REMOTE_UNCONFIGURED_KEY)
+      .catch(() => ({ found: false }));
+    return marker.found ? 1 : 0;
+  }
   return statuses.reduce((total, status) => total + status.pendingOutbox, 0);
 }
 
@@ -440,6 +473,12 @@ export async function attachNativeEncryptedWorkspace(
   setNativeNamespaceWriter(client, workspaceId, options.writer);
   setNativeWriterState(client, workspaceId, 'pending');
   await options.identities.record(options.writer);
+  if ((await contentRemoteStatuses(client, workspaceId)).length === 0) {
+    await client.createRoom(workspaceId, MIGRATIONS_ROOM, 'plaintext');
+    await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
+      { op: 'put', key: REMOTE_UNCONFIGURED_KEY, value: true },
+    ]);
+  }
 
   let serial: Promise<unknown> = Promise.resolve();
   let closed = false;
@@ -452,7 +491,9 @@ export async function attachNativeEncryptedWorkspace(
     return client.holdRoomInterest(workspaceId, rooms);
   };
   const install = async () => {
+    keyringInstalled = false;
     const { mayWrite } = await options.syncKeyring();
+    keyringInstalled = true;
     if (!closed) setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
@@ -462,7 +503,10 @@ export async function attachNativeEncryptedWorkspace(
     if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
     recordNativeNamespace(workspaceId, options.webSocket === false ? 'sse' : 'engine-default');
     if (!closed) slot ??= await serveTokens(client, workspaceId, options.contentToken, mayWrite);
-    if (!closed && !remoteConfigured) await configureContentRemote().catch(() => {});
+    if (!closed && !remoteConfigured)
+      await configureContentRemote().catch((error: unknown) =>
+        options.onRemoteConfigureFailure?.(error)
+      );
     if (!closed && remoteConfigured)
       interest ??= holdLiveRooms().catch(() => {
         interest = undefined;
@@ -487,16 +531,17 @@ export async function attachNativeEncryptedWorkspace(
   };
 
   let remoteConfigured = false;
+  let keyringInstalled = false;
   let retryDelay = REMOTE_RETRY_FIRST_MS;
   let cancelRetry: (() => void) | undefined;
   const scheduleRetry = options.scheduleRetry ?? timerRetry;
   const armRetry = () => {
-    if (closed || remoteConfigured || cancelRetry) return;
+    if (closed || (remoteConfigured && keyringInstalled) || cancelRetry) return;
     const delay = retryDelay;
     retryDelay = Math.min(retryDelay * 2, REMOTE_RETRY_MAX_MS);
     cancelRetry = scheduleRetry(() => {
       cancelRetry = undefined;
-      void reinstall().catch(() => {});
+      void reinstall().catch((error: unknown) => options.onInstallFailure?.(error));
     }, delay);
   };
   const reinstall = () => run(install).finally(armRetry);
@@ -515,9 +560,12 @@ export async function attachNativeEncryptedWorkspace(
       }),
     });
     remoteConfigured = true;
+    await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
+      { op: 'delete', key: REMOTE_UNCONFIGURED_KEY },
+    ]);
     if (!closed) setNativeNamespaceRemote(client, workspaceId, NATIVE_CONTENT_REMOTE_ID);
   };
-  await run(install);
+  await run(install).catch((error: unknown) => options.onInstallFailure?.(error));
   armRetry();
 
   const pendingWatch = options.onOpenPending
@@ -544,7 +592,7 @@ export async function attachNativeEncryptedWorkspace(
       setNativeWriterState(client, workspaceId, 'pending');
       return;
     }
-    void reinstall().catch(() => {});
+    void reinstall().catch((error: unknown) => options.onInstallFailure?.(error));
   });
 
   return {

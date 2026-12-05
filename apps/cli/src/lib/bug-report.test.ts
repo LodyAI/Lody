@@ -4,7 +4,11 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MachineId, WorkspaceId } from '@lody/shared';
-import { NativeEngineDiagnosticsSchema } from '@lody/cloud-api/native-engine-diagnostics';
+import {
+  NATIVE_REMOTE_ERROR_CLASSES,
+  NativeEngineDiagnosticsSchema,
+} from '@lody/cloud-api/native-engine-diagnostics';
+import { classifyRemoteError } from '@lody/shared/node/native-diagnostics';
 import {
   BUG_REPORT_CLIENT_LOG_FILE_NAME,
   collectBugReportLogs,
@@ -193,6 +197,38 @@ describe('submitBugReportFromMachine client log', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('accepts every remote error class the device reports, and no free text', () => {
+    const remote = {
+      health: 'retrying',
+      pendingOutbox: 1,
+      unsealedOutbox: 0,
+      sealedOutbox: 1,
+      blockedRooms: 0,
+      blockedOpen: 0,
+      blockedSeal: 0,
+      openFailures: 0,
+    };
+    const report = (lastErrorClass: unknown) => ({
+      version: 1,
+      switch: { workspaceMeta: true, encrypted: true, source: 'environment' },
+      events: {},
+      workspace: { attached: true, remotes: [{ ...remote, lastErrorClass }] },
+      hostLog: [],
+    });
+    const samples = [
+      'network error: error sending request for url (https://gw.test/x): invalid peer certificate: UnknownIssuer',
+      'network error: error sending request for url (https://gw.test/x)',
+      'unauthorized: token expired',
+      'unknown: HTTP 503',
+      'protocol error: unexpected frame',
+    ];
+    const classes = samples.map(classifyRemoteError);
+    expect([...classes].sort()).toEqual([...NATIVE_REMOTE_ERROR_CLASSES].sort());
+    for (const each of classes)
+      expect(NativeEngineDiagnosticsSchema.safeParse(report(each)).success).toBe(true);
+    expect(NativeEngineDiagnosticsSchema.safeParse(report(samples[0])).success).toBe(false);
   });
 
   it('keeps the report when the client log does not decode, and says so', async () => {

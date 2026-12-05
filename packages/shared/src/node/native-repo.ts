@@ -92,6 +92,10 @@ const writerEntry = (client: RepoClient, namespace: string) => {
   }
   return entry;
 };
+/** This process's writer state for `namespace` on `client` (`pending` until its keys install). */
+export const nativeWriterState = (client: RepoClient, namespace: string): WriterState =>
+  writerEntry(client, namespace).state;
+
 export function setNativeWriterState(client: RepoClient, namespace: string, state: WriterState) {
   const entry = writerEntry(client, namespace);
   if (entry.state === state) return;
@@ -216,6 +220,39 @@ export async function syncNativeColdRooms(
   ]).finally(() => clearTimeout(timer));
   if (pulled && namespaceRemote.get(client)?.get(namespace) === remoteId)
     for (const room of pending) synced.add(key(room));
+}
+
+/**
+ * Pulls `rooms` from the namespace's remote and reports whether the pull
+ * completed: false without a configured remote, on a failure or timeout, or
+ * with a room blocked. A stream the remote does not hold completes empty.
+ */
+export async function pullNativeRooms(
+  client: RepoClient,
+  namespace: string,
+  rooms: readonly RoomKey[],
+  timeoutMs = NATIVE_COLD_SYNC_MS
+): Promise<boolean> {
+  const remoteId = namespaceRemote.get(client)?.get(namespace);
+  if (!remoteId) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    client.syncRooms(namespace, rooms, remoteId).then(
+      (report) => report.blockedRooms === 0,
+      () => false
+    ),
+    new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** Whether the namespace's remote is configured and replicating (not paused or refused). */
+export async function nativeRemoteReady(client: RepoClient, namespace: string) {
+  const remoteId = namespaceRemote.get(client)?.get(namespace);
+  if (!remoteId) return false;
+  const statuses = await client.getRemoteStatus(namespace, remoteId).catch(() => []);
+  return statuses.some((status) => ['current', 'idle', 'catching_up'].includes(status.health));
 }
 
 /** Explicit opt-in. Both daemon and desktop read the same variable. */
@@ -796,6 +833,71 @@ export async function importLegacyRoom(
     { op: 'put', key: marker, value: { publishedAt: Date.now(), entries } },
   ]);
   return 'imported';
+}
+
+/**
+ * A replica's legacy backlog progress: items replayed or refused for good, kept
+ * in the migrations room so that a write-back (`clearMigrationMarkers`) resets it
+ * and enabling the engine again replays what the replica holds by then.
+ */
+export async function readLegacyBacklogProgress(
+  client: RepoClient,
+  namespace: string,
+  source: string
+): Promise<Set<string>> {
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  const settled = new Set<string>();
+  let start: (string | number)[] | undefined;
+  for (;;) {
+    const page = await client.flockScanPage(
+      namespace,
+      MIGRATIONS_ROOM,
+      {
+        prefix: ['backlog', source],
+        ...(start ? { start: { bound: 'exclusive', key: start } } : {}),
+      },
+      PAGE_BUDGET
+    );
+    for (const entry of page.entries)
+      if (!entry.deleted && typeof entry.key[2] === 'string') settled.add(entry.key[2]);
+    if (page.eof) return settled;
+    const last = page.entries.at(-1);
+    if (!last) throw new Error('native_repo_page_without_progress');
+    start = last.key as (string | number)[];
+  }
+}
+
+/**
+ * Forgets a replica's backlog progress, so its next replay reads all of it
+ * again: the replica was written on the legacy path after its last complete
+ * replay. Replaying is safe to repeat (turns already present are skipped; Meta
+ * and Flock merge).
+ */
+export async function resetLegacyBacklogProgress(
+  client: RepoClient,
+  namespace: string,
+  source: string
+) {
+  const settled = await readLegacyBacklogProgress(client, namespace, source);
+  if (settled.size === 0) return;
+  await client.flockBatch(
+    namespace,
+    MIGRATIONS_ROOM,
+    [...settled].map((key) => ({ op: 'delete' as const, key: ['backlog', source, key] }))
+  );
+}
+
+export async function settleLegacyBacklogItem(
+  client: RepoClient,
+  namespace: string,
+  source: string,
+  key: string,
+  outcome: 'written' | 'refused' | 'skipped'
+) {
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  await client.flockBatch(namespace, MIGRATIONS_ROOM, [
+    { op: 'put', key: ['backlog', source, key], value: { outcome, at: Date.now() } },
+  ]);
 }
 
 /** Whether a source's replica of a room was already migrated. */

@@ -18,9 +18,18 @@ import {
   isNativeDocId,
   NATIVE_META_CHANNEL,
   isNativeFlockDocId,
+  isNativeReplicaDocId,
+  isNativeSessionDocId,
   ownedLegacyFlockDocIds,
 } from '@lody/shared/native-workspace-meta-ipc';
 import { registersToBundle } from '@lody/shared/native-flock-bundle';
+import {
+  legacyConfirmedVersions,
+  replayLegacyBacklog,
+  replayLegacyBacklogUntilDone,
+  type LegacyBacklogReplay,
+  type LegacyBacklogScope,
+} from '@lody/shared/native-legacy-backlog';
 import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
 import {
   RemoteWriteConflictError,
@@ -309,4 +318,107 @@ export function createRendererRemoteSessionPort(
       };
     },
   };
+}
+
+/**
+ * An encrypted workspace's legacy replica on the native engine: what it holds
+ * beyond what its remote confirmed (written offline, or refused) is replayed
+ * through main as this window's ordinary writes, checked by main's Session write
+ * rules and signed by the desktop's writer, so other devices receive it once the
+ * engine uploads. Main never imports the replica itself. Progress lives in the
+ * engine's migrations room, so a write-back resets it; one window replays a
+ * replica at a time. While items are deferred and the window is open, it runs
+ * again once the content remote replicates, or after a bounded backoff.
+ */
+const legacyUseKey = (replicaName: string) => `lody.native-backlog.legacy-used.${replicaName}`;
+
+/**
+ * Records that this window runs `replicaName` on the legacy path, before it can
+ * write. The next replay on the engine reads the whole replica again instead of
+ * trusting a "done" from before those writes.
+ */
+export function markLegacyReplicaUse(replicaName: string) {
+  try {
+    globalThis.localStorage?.setItem(legacyUseKey(replicaName), String(Date.now()));
+  } catch {
+    // Storage unavailable: nothing to record, and nothing will read it.
+  }
+}
+
+const readLegacyUse = (replicaName: string) => {
+  try {
+    return globalThis.localStorage?.getItem(legacyUseKey(replicaName)) ?? null;
+  } catch {
+    return null;
+  }
+};
+
+export async function replayRendererLegacyBacklog(input: {
+  workspaceId: string;
+  replicaName: string;
+  bucketId: () => string | undefined;
+  gatewayOrigins: readonly string[];
+  storage: StorageAdapter;
+  docCursors: Parameters<typeof legacyConfirmedVersions>[0]['docCursors'];
+  meta: IncrementalExternalMetadataAdapter<JsonObject>;
+  signal: AbortSignal;
+  onRound?: (replay: LegacyBacklogReplay) => void;
+}) {
+  const api = getIpcServices()?.nativeWorkspaceMeta;
+  if (!api) throw new Error('native_meta_ipc_unavailable');
+  const { workspaceId, storage, signal } = input;
+  const source = `renderer:${input.replicaName.replace(/[^\w.-]/g, '_').slice(0, 128)}`;
+  const legacyUse = readLegacyUse(input.replicaName);
+  let restart = legacyUse !== null;
+  const once = async (scope?: LegacyBacklogScope) => {
+    const settled = await api.beginLegacyBacklog({
+      workspaceId,
+      source,
+      ...(restart ? { restart: true } : {}),
+    });
+    if (!settled) return undefined;
+    restart = false;
+    try {
+      return await replayLegacyBacklog({
+        storage,
+        confirmed: legacyConfirmedVersions({
+          workspaceId,
+          bucketId: input.bucketId,
+          storage,
+          docCursors: input.docCursors,
+          docStreamUrls: async (docId) => (await storage.docCursorIndex?.load(docId)) ?? [],
+          gatewayOrigins: () => input.gatewayOrigins,
+        }),
+        progress: {
+          settled: new Set(settled),
+          settle: (key, outcome) => api.settleLegacyBacklog({ workspaceId, source, key, outcome }),
+        },
+        ownsFlock: (id) => isNativeFlockDocId(workspaceId, id),
+        isSessionDoc: isNativeSessionDocId,
+        isReplicaDoc: isNativeReplicaDocId,
+        ...(scope ? { scope } : {}),
+        ports: {
+          commitMeta: (command) => input.meta.commit(command),
+          commitFlock: (flockDocId, bundle) =>
+            api.commitFlockDoc({ workspaceId, flockDocId, payloads: [bundle] }),
+          commitReplicaDoc: (docId, update) =>
+            api.commitDoc({ workspaceId, docId, updates: [update] }),
+          sessionPort: (docId) => createRendererRemoteSessionPort(workspaceId, docId),
+          sessionVersion: (docId) => api.sessionVersion({ workspaceId, docId }),
+        },
+      });
+    } finally {
+      await api.endLegacyBacklog({ workspaceId, source }).catch(() => {});
+    }
+  };
+  const done = await replayLegacyBacklogUntilDone({
+    round: once,
+    waitForRemote: (timeoutMs) => api.waitForContentRemote({ workspaceId, timeoutMs }),
+    signal,
+    ...(input.onRound ? { onRound: input.onRound } : {}),
+  });
+  // Cleared only if no window used the replica on the legacy path meanwhile.
+  if (done && !done.deferred.length && !restart && readLegacyUse(input.replicaName) === legacyUse)
+    globalThis.localStorage?.removeItem(legacyUseKey(input.replicaName));
+  return done;
 }
