@@ -243,6 +243,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       sessionVersion: offSession,
       syncShortcutRoom: { ...scope, room: { kind: 'flock', id: 'lw_test:shortcut-index' } },
       observeFileIndex: { ...scope, flockDocId: 'lw_test:fi:s1', observationId: off },
+      ownsTodayPages: scope,
       waitForContentRemote: { ...scope, timeoutMs: 1 },
       applyDocPatch: {
         ...offSession,
@@ -511,6 +512,27 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       await handlers.get('nativeWorkspaceMeta.readShortcutHandoff')(primary, scope),
       null
     )
+    assert.equal(await handlers.get('nativeWorkspaceMeta.ownsTodayPages')(primary, scope), true)
+    const todayEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_DOC_CHANNEL, (event) => {
+      if (event.observationId === '00000000-0000-4000-8000-00000000000d') todayEvents.push(event)
+    })
+    const todayPage = new LoroDoc()
+    todayPage.getTree('outline').createNode()
+    todayPage.commit()
+    await handlers.get('nativeWorkspaceMeta.commitDoc')(primary, {
+      ...scope,
+      docId: 'today-local%3Ame-2026-12-05',
+      updates: [todayPage.export({ mode: 'update' })]
+    })
+    await handlers.get('nativeWorkspaceMeta.openDoc')(auxiliary, {
+      ...scope,
+      docId: 'today-local%3Ame-2026-12-05',
+      observationId: '00000000-0000-4000-8000-00000000000d'
+    })
+    const opened = new LoroDoc()
+    opened.import(todayEvents[0].event.file)
+    assert.equal(opened.getTree('outline').getNodes().length, 1)
     const fileIndexId = 'lw_test:fi:s1'
     for (const method of ['openFlockDoc', 'commitFlockDoc'])
       await assert.rejects(

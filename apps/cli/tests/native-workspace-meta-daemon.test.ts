@@ -19,6 +19,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { createHistoryWriter } from '@lody/shared/history-writer';
+import { getTodayDocId, openTodayOutline, type TodayDate } from '@lody/shared';
 import {
   attachNativeEncryptedWorkspace,
   NATIVE_CONTENT_REMOTE_ID,
@@ -268,6 +269,24 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await manager.repo.persistDocNow(sessionDoc, doc);
     };
     await appendTurn(legacy.manager, 'legacy-turn');
+    const todayPage = getTodayDocId(identity.userId, '2026-12-05' as TodayDate);
+    const todayLines = async (manager: LoroDocumentManager) =>
+      openTodayOutline((await manager.repo.openPersistedDoc(todayPage)).doc)
+        .getAllNodes()
+        .map((node) => node.text);
+    const addTodayLine = async (manager: LoroDocumentManager, line: string) => {
+      const { doc } = await manager.repo.openPersistedDoc(todayPage);
+      const outline = openTodayOutline(doc);
+      const last = outline.getAllNodes().at(-1);
+      if (!last) outline.insertFirst(line);
+      else {
+        outline.split(last.id, last.text.length);
+        outline.getText(outline.getAllNodes().at(-1)!.id)!.insert(0, line);
+        doc.commit();
+      }
+      await manager.repo.persistDocNow(todayPage, doc);
+    };
+    await addTodayLine(legacy.manager, 'legacy-line');
     await legacy.manager.repo.deleteDoc(getSessionRoomId(removed));
     await legacy.close();
 
@@ -293,6 +312,8 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await putRow(daemon.manager, ['mcpServer', 'native'], { name: 'native' });
       expect(await turns(daemon.manager)).toEqual(['legacy-turn']);
       await appendTurn(daemon.manager, 'native-turn');
+      expect(await todayLines(daemon.manager)).toEqual(['legacy-line']);
+      await addTodayLine(daemon.manager, 'native-line');
       const fileIndexId = ownedIds.at(-1)!;
       expect(await daemon.manager.repo.getDocMeta(fileIndexId)).toBeUndefined();
       const registered = (await daemon.manager.repo.listFlockDoc()).find(
@@ -371,6 +392,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await legacyAgain.manager.repo.upsertDocMeta(getSessionRoomId(kept), { title: 'offline' });
       await putRow(legacyAgain.manager, ['mcpServer', 'offline'], { name: 'offline' });
       expect(await turns(legacyAgain.manager)).toEqual(['legacy-turn', 'native-turn']);
+      expect(await todayLines(legacyAgain.manager)).toEqual(['legacy-line', 'native-line']);
       expect(
         (await legacyAgain.manager.repo.openPersistedDoc(patchedDoc)).doc
           .getList('history')

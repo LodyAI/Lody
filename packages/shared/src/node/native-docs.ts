@@ -17,6 +17,7 @@ import {
   isNativePreviewCommentDocId,
   isNativeScheduleDocId,
   isNativeShortcutDocId,
+  isNativeTodayDocId,
 } from '../native-workspace-meta-ipc';
 import { previewVisualCommentDocSchema } from '../preview-comment-schema';
 import {
@@ -80,6 +81,11 @@ const SHORTCUT_ENGINE_DOC_SCHEMA: DocSchema = {
   defaultString: 'value',
   cidPatterns: [],
 };
+/**
+ * A Today page: its outline is a `LoroTree`, which engine patches cannot write.
+ * Only raw updates from the renderer's replica reach it, so no root is declared.
+ */
+const TODAY_ENGINE_DOC_SCHEMA: DocSchema = { ...SHORTCUT_ENGINE_DOC_SCHEMA, roots: {} };
 /** Each owned document type declares the roots and containers of its Mirror. */
 const engineDocSchemaFor = (docId: string) =>
   isNativeScheduleDocId(docId)
@@ -88,7 +94,24 @@ const engineDocSchemaFor = (docId: string) =>
       ? PREVIEW_COMMENT_ENGINE_DOC_SCHEMA
       : isNativeShortcutDocId(docId)
         ? SHORTCUT_ENGINE_DOC_SCHEMA
-        : SESSION_ENGINE_DOC_SCHEMA;
+        : isNativeTodayDocId(docId)
+          ? TODAY_ENGINE_DOC_SCHEMA
+          : SESSION_ENGINE_DOC_SCHEMA;
+
+const todayRoutes = new WeakMap<RepoClient, Promise<boolean>>();
+/**
+ * Whether this engine routes Today pages to their streams (`route_tail`). A
+ * workspace without a remote (local) needs no routing.
+ */
+export function nativeRoutesTodayPages(client: RepoClient): Promise<boolean> {
+  let routes = todayRoutes.get(client);
+  if (!routes) {
+    routes = client.engineInfo().then((info) => info.capabilities.includes('route_tail'));
+    todayRoutes.set(client, routes);
+    routes.catch(() => todayRoutes.delete(client));
+  }
+  return routes;
+}
 /** Migration and native-write markers share one prefix per document. */
 const marker = (docId: string, source: string) => ['loro_doc', docId, source];
 export const NATIVE_WRITE_SOURCE = 'native';
@@ -195,6 +218,8 @@ export async function commitDocUpdates(
   docId: string,
   updates: readonly Uint8Array[]
 ) {
+  // A replayed legacy replica may write before any window opened the room.
+  await createDocRoom(client, namespace, docId);
   const local = nativeLocalImportOptions(client, namespace);
   for (const update of updates)
     await withNativeWriter(client, namespace, () =>
