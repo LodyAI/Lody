@@ -42,6 +42,8 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
 
 ## Launch and runtimes
 
+- Mutate custom Sorbet Provider definitions through the shared service. Close only the requesting connector, never its descendant tree.
+
 - `acp-runner.ts`: spawn + initialize + `newSession`/`loadSession` go through
   `acp-session-start-gate.ts` (default 2, `LODY_MAX_CONCURRENT_ACP_SESSION_STARTS`). Never bypass
   that gate.

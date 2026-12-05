@@ -29,10 +29,13 @@ import {
 } from './drivers/protocol-driver';
 import { v4 as uuidV4 } from 'uuid';
 
-import type { Logger } from '@/utils/logger';
+import { rootLogger, type Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
   ProcessCleanupFailed,
+  childTree,
+  terminateTree,
+  waitUntilGone,
   runCommandOk,
   runPromiseSquashedLegacy,
   startProcessLegacy,
@@ -77,7 +80,6 @@ import type {
 } from '@lody/shared';
 
 import { createStdinWritableStream, createStdoutReadableStream } from '@/utils/stream';
-import type { SorbetCustomProviderInput } from '@lody/shared/local-machine-rpc';
 import type {
   LodyPromptSuggestion,
   RateLimitsSnapshot,
@@ -568,6 +570,37 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
   }
 }
 
+// The connector can start a shared service on a cold launch. EOF disconnects it;
+// fallback signals may target the owned connector PID only, never its Windows process tree.
+async function closeSorbetConnector(proxy: ChildProcess) {
+  proxy.stdin?.end();
+  const owned = childTree(proxy);
+  await runPromiseSquashedLegacy(
+    Effect.gen(function* () {
+      if (!(yield* waitUntilGone(owned, 3000)))
+        yield* terminateTree(owned, { graceMs: 1000, killWaitMs: 3000 });
+    })
+  );
+}
+
+export async function runLocalSorbetProviderOperation<T>(
+  signal: AbortSignal,
+  operation: (stream: Stream) => Promise<T>
+): Promise<T> {
+  const started = await startLocalAcpProtocol(
+    { cliType: 'builtin', agentType: 'sorbet', workdir: os.tmpdir(), logger: rootLogger, signal },
+    async ({ stream, startupAbort }) => ({
+      result: await Promise.race([operation(stream), ...(startupAbort ? [startupAbort] : [])]),
+    }),
+    true,
+    true,
+    undefined,
+    closeSorbetConnector
+  );
+  await closeSorbetConnector(started.agentProcess);
+  return started.result;
+}
+
 export type SessionArchiveResult = StandaloneSessionArchiveResult;
 
 /** Negotiates only Core, with no session creation, permissions, filesystem or MCP access. */
@@ -652,7 +685,8 @@ async function startLocalAcpProtocol<T>(
   startClient: (options: LocalAcpConnectionOptions) => Promise<T>,
   retainCleanupFailure = false,
   sensitiveOutput = false,
-  safeOfflineBeforeInitialization?: () => boolean
+  safeOfflineBeforeInitialization?: () => boolean,
+  cleanupOnFailure?: (child: ChildProcess) => Promise<void>
 ) {
   options.signal?.throwIfAborted();
   // Async resolve so registry agents distributed as a platform binary are
@@ -934,11 +968,15 @@ async function startLocalAcpProtocol<T>(
         });
       }
       // Report a survivor, but keep the startup error: it is why the call failed.
-      await terminateAcpProcessTree(agentProcess, {
-        logger: options.logger,
-        sessionLabel: 'acp-startup',
-        exitTimeoutMs: 3000,
-      }).catch((terminationError: unknown) => {
+      await (
+        cleanupOnFailure
+          ? cleanupOnFailure(agentProcess)
+          : terminateAcpProcessTree(agentProcess, {
+              logger: options.logger,
+              sessionLabel: 'acp-startup',
+              exitTimeoutMs: 3000,
+            })
+      ).catch((terminationError: unknown) => {
         if (retainCleanupFailure) throw new AcpQuotaCleanupError(agentProcess, terminationError);
         options.logger.warn(
           `[acp-startup] ACP agent process could not be terminated after a failed start: ${formatErrorMessage(terminationError)}`
