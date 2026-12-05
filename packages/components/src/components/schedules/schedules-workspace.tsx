@@ -1166,7 +1166,8 @@ function ScheduleEditor({
   const realOnlineMachineIds = useRealOnlineMachineIds();
   const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
     useWorkspaceCloudMachines();
-  const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm } = useCloudMachineScheduleAlarms();
+  const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm, ensureCloudAlarmSyncReady } =
+    useCloudMachineScheduleAlarms();
   const local = useVisibleLocalProjects({ includeMachineFlock: true });
   const repos = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
@@ -1459,9 +1460,30 @@ function ScheduleEditor({
     const savedWorkspaceId = runtime.workspaceId;
     const isEncrypted = runtime.contentMode === 'e2ee';
     const targetMachine = machines.get(selected.machineId as never);
+    const previousMachineId = document?.definition.machineId;
+    const previousMachine = previousMachineId
+      ? machines.get(previousMachineId as never)
+      : undefined;
     setSaving(true);
     setError(undefined);
     try {
+      if (!isEncrypted) {
+        ensureCloudAlarmSyncReady({
+          workspaceId: savedWorkspaceId,
+          isEncryptedWorkspace: false,
+          targets: [
+            { lodyMachineId: selected.machineId, machineOwnerUserId: targetMachine?.ownerUserId },
+            ...(previousMachineId && previousMachineId !== selected.machineId
+              ? [
+                  {
+                    lodyMachineId: previousMachineId,
+                    machineOwnerUserId: previousMachine?.ownerUserId,
+                  },
+                ]
+              : []),
+          ],
+        });
+      }
       const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
       const savedAgent = reconcileScheduleAgentRunRef(agent, selected, machine);
       const now = getServerNow();
@@ -1509,7 +1531,7 @@ function ScheduleEditor({
         );
       } catch (err) {
         if (didSyncAlarm) {
-          if (!document) {
+          if (!document || document.definition.machineId !== selected.machineId) {
             void syncDeleteScheduleAlarm({
               workspaceId: savedWorkspaceId,
               isEncryptedWorkspace: false,
@@ -1517,7 +1539,7 @@ function ScheduleEditor({
               machineOwnerUserId: targetMachine?.ownerUserId,
               scheduleId: identity.scheduleId,
             }).catch(() => {});
-          } else if (document.definition.machineId === selected.machineId) {
+          } else {
             void syncUpsertScheduleAlarm({
               workspaceId: savedWorkspaceId,
               isEncryptedWorkspace: false,
@@ -1537,14 +1559,13 @@ function ScheduleEditor({
         document &&
         document.definition.machineId !== savedDocument.definition.machineId
       ) {
-        const previousMachine = machines.get(document.definition.machineId as never);
-        void syncDeleteScheduleAlarm({
+        await syncDeleteScheduleAlarm({
           workspaceId: savedWorkspaceId,
           isEncryptedWorkspace: false,
           lodyMachineId: document.definition.machineId,
           machineOwnerUserId: previousMachine?.ownerUserId,
           scheduleId: savedDocument.definition.scheduleId,
-        }).catch(() => {});
+        });
       }
       onSaved(identity.scheduleId);
     } catch (e) {

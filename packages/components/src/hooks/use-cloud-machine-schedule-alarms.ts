@@ -7,6 +7,7 @@ import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { isHostedCloudMachineTarget } from '@/lib/cloud-machines';
+import { cloudPlatformApi, useHasConvexClient } from '@/providers/cloud-platform-api';
 
 export const CLOUD_MACHINE_SHORT_SCHEDULE_INTERVAL_MINUTES = 10;
 export const CLOUD_MACHINE_SHORT_SCHEDULE_INTERVAL_MS =
@@ -61,11 +62,16 @@ function isWorkspaceEncryptedInStore(
 
 export function useCloudMachineScheduleAlarms() {
   const platform = useContext(PlatformContext);
+  const hasConvexClient = useHasConvexClient();
   const hasCloudAccount = Boolean(platform?.capabilities.has('cloudAccount'));
-  const upsertMutation = hasCloudAccount
+  const canInvokeCloudMutation =
+    hasCloudAccount &&
+    Boolean(platform?.cloudApi) &&
+    (platform?.cloudApi?.useMutation !== cloudPlatformApi.useMutation || hasConvexClient);
+  const upsertMutation = canInvokeCloudMutation
     ? useCloudMutation(cloudOperations.cloudMachines.upsertScheduleAlarm)
     : null;
-  const deleteMutation = hasCloudAccount
+  const deleteMutation = canInvokeCloudMutation
     ? useCloudMutation(cloudOperations.cloudMachines.deleteScheduleAlarm)
     : null;
   const store = useStore();
@@ -97,7 +103,7 @@ export function useCloudMachineScheduleAlarms() {
   );
 
   const assertOnlineWithCloudAccount = useCallback(() => {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    if ((typeof navigator !== 'undefined' && navigator.onLine === false) || !hasCloudAccount) {
       throw new CloudMachineScheduleAlarmError(
         t(
           'cloudMachines.schedules.offlineRequired',
@@ -105,15 +111,38 @@ export function useCloudMachineScheduleAlarms() {
         )
       );
     }
-    if (!hasCloudAccount || !upsertMutation || !deleteMutation) {
+    if (!upsertMutation || !deleteMutation) {
       throw new CloudMachineScheduleAlarmError(
         t(
-          'cloudMachines.schedules.offlineRequired',
-          'Connect to the internet before saving or updating a Cloud Machine schedule.'
+          'cloudMachines.schedules.syncFailed',
+          'Could not sync the Cloud Machine schedule alarm. Check your connection and try again.'
         )
       );
     }
   }, [deleteMutation, hasCloudAccount, t, upsertMutation]);
+
+  const ensureCloudAlarmSyncReady = useCallback(
+    (params: {
+      workspaceId: string;
+      isEncryptedWorkspace?: boolean;
+      targets: ReadonlyArray<{ lodyMachineId: string; machineOwnerUserId?: string | null }>;
+    }): boolean => {
+      const hasCloudTarget = params.targets.some((target) =>
+        isTargetCloudMachine({
+          workspaceId: params.workspaceId,
+          isEncryptedWorkspace: params.isEncryptedWorkspace,
+          lodyMachineId: target.lodyMachineId,
+          machineOwnerUserId: target.machineOwnerUserId,
+        })
+      );
+      if (!hasCloudTarget) {
+        return false;
+      }
+      assertOnlineWithCloudAccount();
+      return true;
+    },
+    [assertOnlineWithCloudAccount, isTargetCloudMachine]
+  );
 
   const syncUpsertScheduleAlarm = useCallback(
     async (params: {
@@ -212,5 +241,6 @@ export function useCloudMachineScheduleAlarms() {
   return {
     syncUpsertScheduleAlarm,
     syncDeleteScheduleAlarm,
+    ensureCloudAlarmSyncReady,
   };
 }
