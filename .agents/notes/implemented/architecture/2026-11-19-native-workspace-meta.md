@@ -14,7 +14,7 @@ because the repo runs with an incremental external metadata adapter. Legacy Meta
 migrates by LWW import with bounded coverage verification. The change needed two
 SDK additions shipped in the pinned `0.2.0-next.0`. The design page records
 the conditions and limits of the original Linux benchmark. Implementation design: [native Workspace Meta](../../../docs/native-workspace-meta.md).
-This is the local design requested by the [rejected native Repo record](../../rejected/architecture/2026-10-16-native-workspace-repo.md); the [WorkspaceData proposal](../../proposed/architecture/2026-10-14-workspace-data-services.md) still
+This is the local design that followed the pruned 2026-10-16 native Repo rejection record; the [WorkspaceData proposal](../../proposed/architecture/2026-10-14-workspace-data-services.md) still
 owns the long-term directory contract, and both stay active.
 
 ## Decisions and rejected alternatives

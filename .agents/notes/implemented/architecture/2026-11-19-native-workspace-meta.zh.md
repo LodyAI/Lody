@@ -11,9 +11,7 @@ IndexedDB）迁到一个 native loro-repo-rs 房间。独立宿主进程持有�
 各保持一条连接；renderer 经 main 的领域 IPC 访问。现有 `LoroRepo` 调用方保持原 API，
 因为 repo 使用增量 external metadata 适配器。旧 Meta 经 LWW 导入迁移，并做有界覆盖校验。
 所需的 SDK 能力已随固定版本 `0.2.0-next.0` 发布。设计页记录了原 Linux 基准的条件和限制。实现设计见
-[native Workspace Meta](../../../docs/native-workspace-meta.md)。这是
-[被拒的 native Repo 记录](../../rejected/architecture/2026-10-16-native-workspace-repo.zh.md)
-要求的本地设计；[WorkspaceData 提案](../../proposed/architecture/2026-10-14-workspace-data-services.zh.md)仍拥有长期目录契约，两者都保持有效。
+[native Workspace Meta](../../../docs/native-workspace-meta.md)。这是继已清理的 2026-10-16 native Repo 否决记录之后落地的本地设计；[WorkspaceData 提案](../../proposed/architecture/2026-10-14-workspace-data-services.zh.md)仍拥有长期目录契约，两者都保持有效。
 
 ## 决策与被否方案
 
