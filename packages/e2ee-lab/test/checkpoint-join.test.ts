@@ -617,6 +617,62 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             expect(tightenedManifestFetches).toBe(2);
             expect(tightenedChunkFetches).toBe(1);
             expect(tightenedOutcome.retryWide.length).toBe(chunk0.body.length);
+
+            let stalledStreamCancelled = false;
+            const stalledAt100 = yield* Deferred.make<void>();
+            const stalledManifestFetch: typeof globalThis.fetch = async (input, init) => {
+              const url = new Request(input, init).url;
+              if (!url.endsWith('/manifest')) return joinerAuth.fetch(input, init);
+              let sent = false;
+              const body = new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  if (!sent) {
+                    sent = true;
+                    controller.enqueue(new Uint8Array(100));
+                    return;
+                  }
+                  Deferred.doneUnsafe(stalledAt100, Exit.void);
+                  return new Promise<void>(() => {});
+                },
+                cancel() {
+                  stalledStreamCancelled = true;
+                },
+              });
+              return new Response(body, {
+                status: 200,
+                headers: { 'content-length': '120' },
+              });
+            };
+            const stalledOutcome = yield* Effect.gen(function* () {
+              const src = yield* LedgerJoinSource;
+              const wideFiber = yield* Effect.forkChild(
+                Effect.result(src.readSnapshot(digest, 4 * 1024 * 1024))
+              );
+              yield* Deferred.await(stalledAt100);
+              const tightFiber = yield* Effect.forkChild(
+                Effect.result(src.readSnapshot(digest, 1024))
+              );
+              const [wide, tight] = yield* Effect.all([
+                Fiber.join(wideFiber),
+                Fiber.join(tightFiber),
+              ]);
+              return { wide, tight };
+            }).pipe(
+              Effect.provide(
+                labJoinSource({
+                  baseUrl: host.baseUrl,
+                  genesis: f.anchor,
+                  fetch: stalledManifestFetch,
+                })
+              )
+            );
+            expect(refusalOf(stalledOutcome.wide)).toEqual(
+              expect.objectContaining({ status: 200, code: 'oversize' })
+            );
+            expect(refusalOf(stalledOutcome.tight)).toEqual(
+              expect.objectContaining({ status: 200, code: 'oversize' })
+            );
+            expect(stalledStreamCancelled).toBe(true);
           })
         )
       );

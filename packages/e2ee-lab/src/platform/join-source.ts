@@ -73,6 +73,7 @@ export const labJoinSource = (input: {
         string,
         {
           minBudget: number;
+          readonly onTighten: Set<() => void>;
           readonly done: Deferred.Deferred<Uint8Array, LedgerLogError>;
         }
       >();
@@ -131,6 +132,7 @@ export const labJoinSource = (input: {
         options?: {
           readonly exactLength?: boolean;
           readonly onChunk?: (byteLength: number) => void;
+          readonly watchCap?: (notify: () => void) => () => void;
         }
       ) =>
         Effect.tryPromise({
@@ -171,8 +173,9 @@ export const labJoinSource = (input: {
             const bytes = response.body
               ? await readBoundedBody(
                   response.body,
-                  () => Math.min(declared, cap()),
-                  options?.onChunk
+                  () => (declared > cap() ? -1 : cap()),
+                  options?.onChunk,
+                  options?.watchCap
                 )
               : new Uint8Array();
             if (bytes === undefined) throw refused(200, 'oversize');
@@ -201,24 +204,34 @@ export const labJoinSource = (input: {
               digestHex = hex(digest);
             const running = snapshotInFlight.get(digestHex);
             if (running) {
-              running.minBudget = Math.min(running.minBudget, budget);
+              if (budget < running.minBudget) {
+                running.minBudget = budget;
+                for (const notify of running.onTighten) notify();
+              }
               const bytes = yield* Deferred.await(running.done);
               if (bytes.byteLength > budget) return yield* refused(null, 'oversize');
               return bytes;
             }
             const done = Deferred.makeUnsafe<Uint8Array, LedgerLogError>();
-            const entry = { minBudget: budget, done };
+            const entry = { minBudget: budget, onTighten: new Set<() => void>(), done };
             snapshotInFlight.set(digestHex, entry);
             const step = <A>(result: Result.Result<A, { readonly code: string }>) =>
               Effect.fromResult(Result.mapError(result, (error) => refused(null, error.code)));
             const currentCap = () => Math.min(budget, entry.minBudget);
+            const watchCap = (notify: () => void) => {
+              entry.onTighten.add(notify);
+              return () => {
+                entry.onTighten.delete(notify);
+              };
+            };
             const work = Effect.gen(function* () {
               let active = snapshotDownloads.get(digestHex);
               if (active?.exhausted) {
                 if (currentCap() <= active.budget) return yield* refused(null, 'oversize');
                 const manifestBytes = yield* fetchBody(
                   e2eeSnapshotManifestPath(workspace, digestHex),
-                  () => maxSnapshotManifestBytes(currentCap())
+                  () => maxSnapshotManifestBytes(currentCap()),
+                  { watchCap }
                 );
                 const manifestCap = currentCap();
                 if (manifestBytes.length > maxSnapshotManifestBytes(manifestCap))
@@ -231,7 +244,8 @@ export const labJoinSource = (input: {
               } else if (!active) {
                 const manifestBytes = yield* fetchBody(
                   e2eeSnapshotManifestPath(workspace, digestHex),
-                  () => maxSnapshotManifestBytes(currentCap())
+                  () => maxSnapshotManifestBytes(currentCap()),
+                  { watchCap }
                 );
                 const manifestCap = currentCap();
                 if (manifestBytes.length > maxSnapshotManifestBytes(manifestCap))
