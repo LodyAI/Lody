@@ -6,7 +6,7 @@ import { Effect, Layer } from 'effect';
 import { Automations, AutomationHost } from './runtime/engine';
 import { evaluateAutomationProgram as evaluate } from './programs/codemode';
 import { readAutomationContext } from './context/reads-legacy';
-import { observePullRequests } from './sources/pull-requests';
+import { observePullRequests, pullRequestCheckpointId } from './sources/pull-requests';
 import { observeWorkflows } from './sources/workflows';
 import {
   getSessionRoomId,
@@ -255,6 +255,153 @@ describe('Automation Session authority', () => {
         reason: 'owner_unavailable',
       });
       await vi.advanceTimersByTimeAsync(15_000);
+      expect(await backend.getMessageQueue()).toMatchObject([{ operationId: receipt.id }]);
+      expect(host.ledger.receipt(receipt.id)).toMatchObject({ state: 'queued' });
+    } finally {
+      await host?.dispose();
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('scopes pull-request observations per member so a child Tab archives itself after merge', async () => {
+    const f = groupFixture();
+    const prUrl = 'https://github.com/owner/repo/pull/1';
+    const rootMeta = {
+      ...required(f.meta.get(f.rootId)),
+      pullRequests: [{ url: prUrl, status: 'open' as const }],
+    };
+    f.meta.set(f.rootId, rootMeta);
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-archive-tab-'));
+    vi.useFakeTimers();
+    vi.setSystemTime(100_000);
+    vi.stubEnv('LODY_DATA_DIR', dataDir);
+    let host: Awaited<ReturnType<typeof createAutomationWorkspaceLegacy>> | undefined;
+    try {
+      host = await createAutomationWorkspaceLegacy({
+        lody: {
+          documentManager: f.manager,
+          getAutomationSessionAuthority: () => f.authority,
+          hasAutomationSessionWork: () => false,
+        } as unknown as Lody,
+        auth: { userId: 'user', machineId: 'machine' } as AuthContext,
+        workspace: { id: 'workspace', contentMode: 'plaintext' } as WorkspaceSummary,
+        logger: f.logger,
+      });
+      const observe = (status: 'open' | 'merged', updatedAt: string, observedAt: number) =>
+        host!.recordObservations(
+          rootMeta,
+          'owner/repo',
+          [
+            {
+              number: 1,
+              url: prUrl,
+              status,
+              headSha: 'a'.repeat(40),
+              headRefName: 'feature',
+              ciState: 's',
+              mergeState: 'c',
+              updatedAt,
+            },
+          ],
+          observedAt,
+          [rootMeta, required(f.meta.get(f.childId))]
+        );
+      await observe('open', '2026-01-01T00:00:00Z', 99_000);
+      expect(host.ledger.checkpoint(pullRequestCheckpointId(f.childId, prUrl))?.data.status).toBe(
+        'open'
+      );
+      expect(host.ledger.checkpoint(pullRequestCheckpointId(f.rootId, prUrl))?.data.status).toBe(
+        'open'
+      );
+
+      await host.command({
+        type: 'configure',
+        sessionId: f.childId,
+        settings: { archiveAfterMerge: true },
+      });
+      rootMeta.pullRequests = [{ url: prUrl, status: 'merged' as const }];
+      await observe('merged', '2026-01-01T00:01:00Z', 100_000);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(f.meta.get(f.childId)?.isArchived).toBe(true);
+      expect(f.meta.get(f.rootId)?.isArchived).toBe(false);
+      expect(f.writes).toEqual([f.childId]);
+      expect(host.ledger.activities()).toEqual([
+        expect.objectContaining({
+          state: 'settled',
+          reason: 'session_archived',
+          intent: expect.objectContaining({
+            action: expect.objectContaining({ kind: 'session.archive' }),
+          }),
+        }),
+      ]);
+    } finally {
+      await host?.dispose();
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads owner pull-request facts for Auto delivery enabled on a child Tab', async () => {
+    const f = groupFixture();
+    const prUrl = 'https://github.com/owner/repo/pull/1';
+    const rootMeta = {
+      ...required(f.meta.get(f.rootId)),
+      pullRequests: [{ url: prUrl, status: 'open' as const }],
+    };
+    f.meta.set(f.rootId, rootMeta);
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-delivery-tab-'));
+    vi.useFakeTimers();
+    vi.stubEnv('LODY_DATA_DIR', dataDir);
+    let host: Awaited<ReturnType<typeof createAutomationWorkspaceLegacy>> | undefined;
+    try {
+      host = await createAutomationWorkspaceLegacy({
+        lody: {
+          documentManager: f.manager,
+          getAutomationSessionAuthority: () => f.authority,
+          hasAutomationSessionWork: () => false,
+        } as unknown as Lody,
+        auth: { userId: 'user', machineId: 'machine' } as AuthContext,
+        workspace: { id: 'workspace', contentMode: 'plaintext' } as WorkspaceSummary,
+        logger: f.logger,
+      });
+      await host.recordObservations(
+        rootMeta,
+        'owner/repo',
+        [
+          {
+            number: 1,
+            url: prUrl,
+            status: 'open',
+            headSha: 'a'.repeat(40),
+            headRefName: 'feature',
+            ciState: 'f',
+            mergeState: null,
+            updatedAt: new Date(Date.now()).toISOString(),
+          },
+        ],
+        Date.now(),
+        [rootMeta, required(f.meta.get(f.childId))]
+      );
+      await host.command({
+        type: 'configure',
+        sessionId: f.childId,
+        settings: { autoDeliver: { fixCi: true, resolveConflicts: false, merge: false } },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+
+      const receipt = required(
+        host.ledger.activities().find((activity) => activity.event.source === 'lody/auto-delivery')
+      );
+      expect(receipt.intent.action).toMatchObject({
+        kind: 'agent.invoke',
+        parameters: { target: { kind: 'existing', sessionId: f.childId } },
+      });
+      await vi.advanceTimersByTimeAsync(15_000);
+      const backend = await createSessionBackend(await f.manager.getOrCreateSessionDoc(f.childId));
       expect(await backend.getMessageQueue()).toMatchObject([{ operationId: receipt.id }]);
       expect(host.ledger.receipt(receipt.id)).toMatchObject({ state: 'queued' });
     } finally {
@@ -1224,5 +1371,55 @@ describe('Automation Session authority', () => {
       reason: 'automation_work_pending',
     });
     expect(await f.authority.settled(f.rootId, 'user', 'compact')).toMatchObject({ value: 'yes' });
+  });
+
+  it('archives a child Tab alone without the root or its other Tabs', async () => {
+    const f = groupFixture();
+    const siblingId = 'sibling-tab' as SessionId;
+    const openedId = 'opened-session' as SessionId;
+    for (const [id, relations] of [
+      [siblingId, { parentSessionId: f.rootId }],
+      [openedId, { openedBySessionId: f.childId }],
+    ] as Array<[SessionId, Partial<SessionMeta>]>) {
+      f.meta.set(id, {
+        ...required(f.meta.get(f.childId)),
+        id,
+        ...relations,
+      } as SessionMeta);
+    }
+
+    expect(await f.authority.archive(f.childId, 'user', allowed)).toEqual({
+      value: 'yes',
+      reason: 'session_archived',
+    });
+    expect(f.meta.get(f.childId)?.isArchived).toBe(true);
+    expect(f.meta.get(f.rootId)?.isArchived).toBe(false);
+    expect(f.meta.get(siblingId)?.isArchived).toBe(false);
+    expect(f.meta.get(openedId)?.isArchived).toBe(false);
+    expect(f.writes).toEqual([f.childId]);
+  });
+
+  it('waits only on contained Tabs, never on a busy root or a busy opened Session', async () => {
+    const f = groupFixture();
+    const openedId = 'opened-session' as SessionId;
+    f.meta.set(openedId, {
+      ...required(f.meta.get(f.childId)),
+      id: openedId,
+      parentSessionId: undefined,
+      openedBySessionId: f.rootId,
+    } as SessionMeta);
+
+    f.barriers.add(f.rootId);
+    f.barriers.add(openedId);
+    expect(await f.authority.settled(f.childId, 'user', undefined, 'contained')).toEqual({
+      value: 'yes',
+      reason: 'group_settled',
+    });
+    expect(await f.authority.archive(f.childId, 'user', allowed)).toEqual({
+      value: 'yes',
+      reason: 'session_archived',
+    });
+    expect(f.meta.get(f.rootId)?.isArchived).toBe(false);
+    expect(f.meta.get(openedId)?.isArchived).toBe(false);
   });
 });
