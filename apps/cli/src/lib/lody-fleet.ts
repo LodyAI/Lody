@@ -464,6 +464,15 @@ export class LodyFleet {
               },
               localOnly: this.localPlatform,
               requesterSessionId: message.requesterSessionId as SessionId | undefined,
+              authorizeMember: async ({ ownerId, machineId, localProjectId }) => {
+                const verdict = await this.cloudPort.access.verifyMachineAccess({
+                  workspaceId: runtime.workspace.id as WorkspaceId,
+                  machineId: (machineId ?? this.machineId) as MachineId,
+                  requesterUserId: ownerId,
+                  ...(localProjectId ? { localProjectId } : {}),
+                });
+                return verdict.allowed;
+              },
             },
             message.command
           );
@@ -1480,7 +1489,18 @@ export class LodyFleet {
                 machineName: this.machineName,
               },
               localOnly: this.localPlatform,
+              isEncryptedWorkspace: workspace.contentMode === 'e2ee',
+              tonboHold: this.tonboHold,
               authorize: (request) => startedLody.authorizeScheduleExecution(request),
+              authorizeMember: async ({ ownerId, localProjectId }) => {
+                const verdict = await this.cloudPort.access.verifyMachineAccess({
+                  workspaceId: workspace.id as WorkspaceId,
+                  machineId: this.machineId,
+                  requesterUserId: ownerId,
+                  ...(localProjectId ? { localProjectId } : {}),
+                });
+                return verdict.allowed;
+              },
               logger: workspaceLogger,
               hasSessionWork: (sessionId) => startedLody.hasAutomationSessionWork(sessionId),
               dispatchQuotaSchedule: async (run, prepared) => {
