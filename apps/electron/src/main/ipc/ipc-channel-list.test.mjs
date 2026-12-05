@@ -114,8 +114,12 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     }
   })
   new cli.CliIpc()
+  const { EventEmitter } = await import('node:events')
   const window = () => {
-    const sender = { mainFrame: { url: 'file:///app/out/renderer/index.html' } }
+    const sender = new EventEmitter()
+    sender.mainFrame = { url: 'file:///app/out/renderer/index.html' }
+    sender.isDestroyed = () => false
+    sender.send = (channel, value) => sender.emit(channel, value)
     const owner = { webContents: sender, isDestroyed: () => false }
     windows.set(sender, owner)
     productWindows.add(owner)
@@ -148,6 +152,229 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     running = true
     sends.get('terminal.input')(event, { data: 'synthetic' })
     assert.equal(running, false)
+  }
+  const { mkdir, mkdtemp, rm, writeFile, readFile: readText } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const nativeRepo = await import('@lody/shared/node/native-repo')
+  const nativeMeta = await import('@lody/shared/node/native-workspace-meta')
+  const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
+  const nativeFlockDocs = await import('@lody/shared/node/native-flock-docs')
+  const registryProtocol = {
+    '@lody/shared/electron-ipc': await import('@lody/shared/electron-ipc'),
+    '@lody/shared/local-loro-data-plane': await import('@lody/shared/local-loro-data-plane'),
+    '@lody/shared/terminal-protocol': await import('@lody/shared/terminal-protocol')
+  }
+  const fixtureDir = await mkdtemp(join(tmpdir(), 'lody-native-meta-ipc-'))
+  const nativeDir = join(fixtureDir, 'engine')
+  const hostScript = fileURLToPath(
+    new URL('../../../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
+  )
+  const meta = await load('./services/native-workspace-meta-ipc.ts', {
+    'electron-ipc-decorator': decoratorExports,
+    '../product-window-ipc-service': service,
+    '../../platform': {
+      nativeWorkspaceMetaEnabled: true,
+      readLocalPlatformSnapshot: async () => ({ workspace: { workspaceId: 'lw_test' } })
+    },
+    '../../services/cli-service': {
+      bundledNativeRepoHostLauncher: () => ({ command: process.execPath, args: [hostScript] })
+    },
+    '@lody/shared/node/native-repo': {
+      ...nativeRepo,
+      connectNativeRepo: (options) =>
+        nativeRepo.connectNativeRepo({ ...options, dataDir: nativeDir })
+    },
+    '@lody/shared/node/native-workspace-meta': nativeMeta,
+    '@lody/shared/node/native-flock-docs': nativeFlockDocs,
+    '@lody/shared/native-workspace-meta-ipc': nativeIpc
+  })
+  const otherIpc = [
+    ['app', 'AppIpc', { installNativeThemeWatch: () => {} }],
+    ['auth', 'AuthIpc'],
+    ['cli', 'CliIpc'],
+    ['e2ee', 'E2eeIpc', { installE2eePowerLifecycle: () => {} }],
+    ['image', 'ImageIpc'],
+    ['local-projects', 'LocalProjectsIpc'],
+    ['loro', 'LoroIpc'],
+    ['machine-rpc', 'MachineRpcIpc'],
+    ['notifications', 'NotificationsIpc'],
+    ['public-browser', 'PublicBrowserIpc'],
+    ['session-control', 'SessionControlIpc'],
+    ['storage-guard', 'StorageGuardIpc'],
+    ['terminal', 'TerminalIpc'],
+    ['updater', 'UpdaterIpc'],
+    ['workspace-bundle', 'WorkspaceBundleIpc']
+  ]
+  const legacyDir = join(fixtureDir, 'legacy')
+  const localSnapshot = { userId: 'local:synthetic', workspace: { workspaceId: 'lw_test' } }
+  const register = async (nativeWorkspaceMetaEnabled) => {
+    const localPlatform = await load('./services/local-platform-ipc.ts', {
+      'electron-ipc-decorator': decoratorExports,
+      '../product-window-ipc-service': service,
+      '../../platform': {
+        nativeWorkspaceMetaEnabled,
+        isLocalPlatform: () => true,
+        readLocalPlatformSnapshot: async () => localSnapshot
+      },
+      '@lody/shared/node/installation-profile': { getLoroRepoStorageBaseDir: () => legacyDir },
+      '@lody/shared/node/native-repo': nativeRepo
+    })
+    const registry = await load('./register-services.ts', {
+      'electron-ipc-decorator': decoratorExports,
+      '../platform': { nativeWorkspaceMetaEnabled },
+      '../services/e2ee-client-loss-probe': { registerClientLossProbe: () => {} },
+      './ipc-service-deps': { setIpcServiceDeps: () => {} },
+      './product-window-ipc-service': service,
+      './services/native-workspace-meta-ipc': meta,
+      './services/local-platform-ipc': localPlatform,
+      ...registryProtocol,
+      ...Object.fromEntries(
+        otherIpc.map(([group, name, exports]) => [
+          `./services/${group}-ipc`,
+          {
+            [name]: class {
+              static groupName = group
+            },
+            ...exports
+          }
+        ])
+      )
+    })
+    registry.registerIpcServices({})
+  }
+  const scope = { workspaceId: 'lw_test' }
+  try {
+    await register(false)
+    assert.deepEqual(
+      [...handlers.keys()].filter((key) => key.startsWith('nativeWorkspaceMeta.')),
+      []
+    )
+    await assert.rejects(readText(join(nativeDir, 'engine.json')), { code: 'ENOENT' })
+    const localBootstrap = handlers.get('localPlatform.getSnapshot')
+    assert.deepEqual(await localBootstrap(primary), localSnapshot)
+    await mkdir(legacyDir)
+    const marker = nativeRepo.nativeMetaWriteBackMarker(legacyDir)
+    await writeFile(marker, 'lw_test')
+    await assert.rejects(localBootstrap(primary), /native_meta_write_back_pending/)
+    await rm(marker)
+    assert.deepEqual(await localBootstrap(primary), localSnapshot)
+    await register(true)
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.available')(unknown, scope),
+      /untrusted renderer/
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.open')(primary, {
+        workspaceId: 'lw_foreign',
+        observationId: '00000000-0000-4000-8000-000000000001'
+      }),
+      /scope_denied/
+    )
+    const first = '00000000-0000-4000-8000-000000000001'
+    const second = '00000000-0000-4000-8000-000000000002'
+    const primaryUpdates = []
+    const auxiliaryUpdates = []
+    primary.sender.on(nativeIpc.NATIVE_META_CHANNEL, (event) => primaryUpdates.push(event))
+    auxiliary.sender.on(nativeIpc.NATIVE_META_CHANNEL, (event) => auxiliaryUpdates.push(event))
+    const snapshot = await handlers.get('nativeWorkspaceMeta.open')(primary, {
+      ...scope,
+      observationId: first
+    })
+    assert.deepEqual(snapshot.docs, [])
+    await handlers.get('nativeWorkspaceMeta.open')(auxiliary, { ...scope, observationId: second })
+    const receipt = await handlers.get('nativeWorkspaceMeta.commit')(primary, {
+      ...scope,
+      command: { kind: 'upsert-doc', docId: 'session-a', patch: { title: 'Synthetic' } }
+    })
+    assert.equal(receipt.outcome, 'committed')
+    const delivered = auxiliaryUpdates.at(-1)
+    assert.equal(delivered.observationId, second)
+    assert.equal(delivered.update.changes.revision, receipt.revision)
+    assert.deepEqual(delivered.update.changes.docs[0].meta, { title: 'Synthetic' })
+    primary.sender.emit(
+      'did-start-navigation',
+      { isSameDocument: true },
+      'file:///app/out/renderer/index.html#local',
+      true,
+      true
+    )
+    const afterNavigation = await handlers.get('nativeWorkspaceMeta.commit')(auxiliary, {
+      ...scope,
+      command: { kind: 'upsert-doc', docId: 'session-a', patch: { title: 'After routing' } }
+    })
+    assert.equal(primaryUpdates.at(-1).update.changes.revision, afterNavigation.revision)
+    primary.sender.emit('did-start-navigation', {}, 'file:///other', false, true)
+    const seen = primaryUpdates.length
+    await handlers.get('nativeWorkspaceMeta.commit')(auxiliary, {
+      ...scope,
+      command: { kind: 'delete-doc', docId: 'session-a' }
+    })
+    assert.equal(primaryUpdates.length, seen)
+    assert.equal(auxiliaryUpdates.at(-1).update.changes.docs[0].deleted, true)
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.commit')(primary, {
+        ...scope,
+        command: { kind: 'upsert-doc', docId: 'x', patch: {}, extra: 1 }
+      })
+    )
+    const catalogId = nativeIpc.nativeFlockDocIds('lw_test')[0]
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.openFlockDoc')(auxiliary, {
+        ...scope,
+        flockDocId: 'lw_foreign:mf:other',
+        observationId: '00000000-0000-4000-8000-000000000003'
+      }),
+      /scope_denied/
+    )
+    const flockEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_FLOCK_CHANNEL, (event) => flockEvents.push(event))
+    await handlers.get('nativeWorkspaceMeta.openFlockDoc')(auxiliary, {
+      ...scope,
+      flockDocId: catalogId,
+      observationId: '00000000-0000-4000-8000-000000000004'
+    })
+    assert.equal(flockEvents[0].event.kind, 'snapshot')
+    const bundle = {
+      version: 0,
+      entries: { '["mcpServer","a"]': { c: '1,0,renderer', d: { name: 'a' } } }
+    }
+    await handlers.get('nativeWorkspaceMeta.commitFlockDoc')(auxiliary, {
+      ...scope,
+      flockDocId: catalogId,
+      payloads: [new TextEncoder().encode(JSON.stringify(bundle))]
+    })
+    while (!flockEvents.some((event) => event.event.kind === 'changes'))
+      await new Promise((resolve) => setImmediate(resolve))
+    const changed = flockEvents.find((event) => event.event.kind === 'changes').event.registers
+    assert.deepEqual(changed[0].key, ['mcpServer', 'a'])
+    assert.equal(changed[0].clockEncoded, '1,0,renderer')
+  } finally {
+    const raw = await readText(join(nativeDir, 'engine.json'), 'utf8').catch((error) => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (raw) {
+      const connection = await nativeRepo.connectNativeRepo({
+        dataDir: nativeDir,
+        launcher: () => {}
+      })
+      await connection.close()
+      const { pid } = JSON.parse(raw)
+      process.kill(pid, 'SIGTERM')
+      while (
+        (() => {
+          try {
+            process.kill(pid, 0)
+            return true
+          } catch {
+            return false
+          }
+        })()
+      )
+        await new Promise((resolve) => setImmediate(resolve))
+    }
+    await rm(fixtureDir, { recursive: true, force: true })
   }
   let recovered = false
   let reported = false
@@ -243,7 +470,12 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
   const ts = require('typescript')
   const shared = await import('@lody/shared/electron-ipc')
   const policy = await import('../../preload/ipc-invoke-policy.ts')
-  for (const contextIsolated of [true, false]) {
+  for (const [contextIsolated, nativeEnabled] of [
+    [true, false],
+    [true, true],
+    [false, false],
+    [false, true]
+  ]) {
     const exposed = {}
     const transmitted = []
     const electron = {
@@ -283,7 +515,7 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
             arch: 'arm64',
             versions: {},
             env: { SYNTHETIC_SECRET: 'must-stay-in-preload' },
-            argv: [],
+            argv: nativeEnabled ? [shared.NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [],
             getSystemVersion: () => 'synthetic'
           },
           require: (id) => {
@@ -320,7 +552,17 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
     assert.equal(await exposed.ipc.invoke('cli.getState'), 'state')
     await assert.rejects(exposed.ipc.invoke('arbitrary.channel'), /Blocked IPC invoke/)
     assert.throws(() => exposed.ipc.send('arbitrary.channel'), /Blocked IPC send/)
-    assert.deepEqual(transmitted, ['cli.getState'])
+    assert.equal(exposed.ipc.nativeWorkspaceMeta, nativeEnabled)
+    if (nativeEnabled) {
+      assert.equal(await exposed.ipc.invoke('nativeWorkspaceMeta.available'), 'state')
+      assert.deepEqual(transmitted, ['cli.getState', 'nativeWorkspaceMeta.available'])
+    } else {
+      await assert.rejects(
+        exposed.ipc.invoke('nativeWorkspaceMeta.available'),
+        /Blocked IPC invoke/
+      )
+      assert.deepEqual(transmitted, ['cli.getState'])
+    }
   }
 })
 

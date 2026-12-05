@@ -6,6 +6,7 @@ import {
   installEmbeddedNodePtyBinding,
   installEmbeddedKeyringBinding,
   installEmbeddedEsbuildBinary,
+  installEmbeddedNativeRepoEngineBinding,
   installEmbeddedRoostBinding,
   installEmbeddedSqliteBinding,
   stageCliRuntimePackages
@@ -73,6 +74,7 @@ installEmbeddedSqliteBinding({ platform: process.platform, arch: process.arch })
 installEmbeddedNodePtyBinding({ platform: process.platform, arch: process.arch })
 installEmbeddedKeyringBinding({ platform: process.platform, arch: process.arch })
 installEmbeddedEsbuildBinary({ platform: process.platform, arch: process.arch })
+installEmbeddedNativeRepoEngineBinding({ platform: process.platform, arch: process.arch })
 installEmbeddedRoostBinding({ platform: process.platform, arch: process.arch })
 
 console.log(`Synced CLI dist to ${destDir}`)

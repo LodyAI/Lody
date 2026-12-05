@@ -1,0 +1,139 @@
+import { existsSync } from 'node:fs';
+import { rm, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { META_ROOM } from '@loro-dev/loro-repo-client';
+import { Flock } from '@loro-dev/flock-wasm';
+import {
+  ExternalMetadataNotCommittedError,
+  type ExternalFlockDocsAdapter,
+  type LoroRepo,
+  type StorageAdapter,
+} from 'loro-repo';
+import { isNativeFlockDocId, ownedLegacyFlockDocIds } from '@lody/shared/native-workspace-meta-ipc';
+import {
+  connectNativeRepo,
+  importLegacyRoom,
+  nativeMetaWriteBackMarker,
+  nativeRepoDataDir,
+  readNativeMetaWriteBackMarker,
+  unpublishLegacyRoom,
+  type LegacyFlockBundle,
+  type NativeRepoHostLauncher,
+} from '@lody/shared/node/native-repo';
+import { isNativeWorkspaceMetaEnabled } from '@lody/shared/node/installation-profile';
+import { createNativeFlockDocs } from '@lody/shared/node/native-flock-docs';
+import {
+  createNativeWorkspaceMeta,
+  type NativeWorkspaceMeta,
+} from '@lody/shared/node/native-workspace-meta';
+import { getCliPlatformKind } from '@/lib/cli-platform';
+import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
+import type { Logger } from '@/utils/logger';
+
+const HOST_ENTRY = 'native-repo-host.js';
+const CLI_SOURCE = 'cli-sqlite';
+
+/** The emitted sibling entry; chunked modules resolve it from their parent. */
+function cliNativeRepoHostLauncher(): NativeRepoHostLauncher {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const entry = [here, path.dirname(here)]
+    .map((dir) => path.join(dir, HOST_ENTRY))
+    .find((candidate) => existsSync(candidate));
+  if (!entry) throw new Error(`native_repo_host_missing: ${HOST_ENTRY} is not built`);
+  return { command: getCliNodeExecutable(), args: [entry] };
+}
+
+/** Local, unencrypted workspaces only; the OSS desktop has no cloud Meta. */
+export const usesNativeWorkspaceMeta = (encrypted: boolean) =>
+  !encrypted && getCliPlatformKind() === 'local' && isNativeWorkspaceMetaEnabled();
+
+const flockRoom = (id: string) => ({ kind: 'flock' as const, id });
+
+/**
+ * Opens native Meta and the owned named Flock documents for one workspace on
+ * the process-wide connection. The CLI replicas are frozen by construction: in
+ * this mode their legacy copies are never opened for writing, so each export is
+ * final when imported.
+ */
+export async function openNativeWorkspaceMeta(
+  workspaceId: string,
+  legacyStorage: StorageAdapter,
+  legacyDbPath: string,
+  logger: Logger
+): Promise<{ meta: NativeWorkspaceMeta; flockDocs: ExternalFlockDocsAdapter }> {
+  const { client } = await connectNativeRepo({ launcher: cliNativeRepoHostLauncher });
+  const stored = (await legacyStorage.inventory?.())?.flockDocIds ?? [];
+  const results = [
+    await importLegacyRoom(client, workspaceId, META_ROOM, CLI_SOURCE, async () => {
+      const legacy = await legacyStorage.loadMeta();
+      return legacy?.exportJson() as LegacyFlockBundle | undefined;
+    }),
+  ];
+  for (const id of ownedLegacyFlockDocIds(workspaceId, stored))
+    results.push(
+      await importLegacyRoom(client, workspaceId, flockRoom(id), CLI_SOURCE, async () => {
+        const legacy = await legacyStorage.loadFlockDoc?.(id);
+        return legacy?.exportJson() as LegacyFlockBundle | undefined;
+      })
+    );
+  await writeFile(nativeMetaWriteBackMarker(path.dirname(legacyDbPath)), workspaceId);
+  logger.info(`[${workspaceId}] Native Workspace Meta: legacy CLI sources ${results.join(', ')}`);
+  return {
+    meta: createNativeWorkspaceMeta(
+      client,
+      workspaceId,
+      (reason) => new ExternalMetadataNotCommittedError(reason)
+    ),
+    flockDocs: createNativeFlockDocs(
+      client,
+      workspaceId,
+      (id) => isNativeFlockDocId(workspaceId, id),
+      (file) => Flock.fromFile(file).exportJson()
+    ),
+  };
+}
+
+/**
+ * Flag-off after native use: merge the native room (complete Flock export with
+ * clocks and tombstones) back into the legacy replica, then return the source to
+ * legacy ownership. Renderers receive it through the local data plane. Native
+ * mode has no released data, so this is a development switch-back, not a
+ * compatibility path; a failure keeps the marker and retries on next start.
+ */
+export async function writeBackNativeWorkspaceMeta(
+  workspaceId: string,
+  legacyRepo: LoroRepo,
+  legacyDbPath: string,
+  logger: Logger
+): Promise<void> {
+  if (getCliPlatformKind() !== 'local') return;
+  const repoDir = path.dirname(legacyDbPath);
+  const owner = await readNativeMetaWriteBackMarker(repoDir);
+  if (owner === null) return;
+  if (owner !== workspaceId) throw new Error('native_meta_write_back_marker_mismatch');
+  const dataDir = nativeRepoDataDir();
+  const data = await stat(dataDir).catch((error: unknown) => {
+    throw new Error('native_meta_write_back_data_unavailable', { cause: error });
+  });
+  if (!data.isDirectory()) throw new Error('native_meta_write_back_data_unavailable');
+  const connection = await connectNativeRepo({ dataDir, launcher: cliNativeRepoHostLauncher });
+  try {
+    const { client } = connection;
+    legacyRepo.getMeta().importFile((await client.exportFlockRaw(workspaceId, META_ROOM)).bytes);
+    await legacyRepo.persistMetaNow();
+    const registered = (await legacyRepo.listFlockDoc()).map((row) => row.flockDocId);
+    for (const id of ownedLegacyFlockDocIds(workspaceId, registered)) {
+      const handle = await legacyRepo.openFlockDoc(id);
+      await client.createRoom(workspaceId, flockRoom(id), 'plaintext');
+      handle.flock.importFile((await client.exportFlockRaw(workspaceId, flockRoom(id))).bytes);
+      await legacyRepo.persistFlockDocNow(id, handle.flock);
+      await unpublishLegacyRoom(client, workspaceId, flockRoom(id), CLI_SOURCE);
+    }
+    await unpublishLegacyRoom(client, workspaceId, META_ROOM, CLI_SOURCE);
+    await rm(nativeMetaWriteBackMarker(repoDir), { force: true });
+    logger.info(`[${workspaceId}] Native Workspace Meta written back to the legacy replica`);
+  } finally {
+    await connection.close();
+  }
+}

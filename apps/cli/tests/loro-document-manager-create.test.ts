@@ -286,7 +286,6 @@ const originalSyncTimeoutEnv = process.env.LODY_LORO_SYNC_META_TIMEOUT_MS;
 const originalReconnectDelayEnv = process.env.LODY_LORO_AUTO_RECONNECT_DELAY_MS;
 const originalReconnectMaxDelayEnv = process.env.LODY_LORO_AUTO_RECONNECT_MAX_DELAY_MS;
 const originalReconnectIntervalEnv = process.env.LODY_LORO_AUTO_RECONNECT_INTERVAL_MS;
-const originalHomeEnv = process.env.HOME;
 let tempHomeDir: string | undefined;
 
 describe('LoroDocumentManager.create degraded startup behavior', () => {
@@ -299,7 +298,8 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     mocks.transportOptions.length = 0;
     mocks.transportStatus = 'connected';
     tempHomeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-loro-doc-manager-home-'));
-    process.env.HOME = tempHomeDir;
+    vi.stubEnv('LODY_DATA_DIR', tempHomeDir);
+    vi.stubEnv('LODY_NATIVE_WORKSPACE_META', undefined);
     delete process.env.LODY_LORO_SYNC_META_TIMEOUT_MS;
     delete process.env.LODY_LORO_AUTO_RECONNECT_DELAY_MS;
     delete process.env.LODY_LORO_AUTO_RECONNECT_MAX_DELAY_MS;
@@ -309,11 +309,7 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
-    if (originalHomeEnv === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = originalHomeEnv;
-    }
+    vi.unstubAllEnvs();
     if (tempHomeDir) {
       await fs.rm(tempHomeDir, { recursive: true, force: true });
       tempHomeDir = undefined;
