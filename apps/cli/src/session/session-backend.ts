@@ -122,6 +122,16 @@ export interface SessionBackend {
     options?: { readonly turnId?: string }
   ): Promise<boolean>;
   /**
+   * Read all candidate permission responses recorded for a request ID (e.g., all
+   * sealed multi-writer Roost response records), so encrypted execution owners can
+   * verify each candidate independently without an unauthorized record shadowing an
+   * authorized signer.
+   */
+  readPermissionResponses?(
+    requestId: string,
+    options?: { readonly turnId?: string }
+  ): Promise<import('@lody/shared').PermissionOutcome[]>;
+  /**
    * Execution-machine authoritative permission persistence (Roost multi-writer):
    * writes the adopted outcome directly onto the assistant turn body (if
    * unsealed) or its state record (if sealed) so all replicas converge.
