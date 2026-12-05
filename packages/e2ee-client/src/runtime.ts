@@ -1399,6 +1399,11 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     prepareAccountIdentity: (pin) => checked(requester.prepareAccountIdentity(pin)),
     pendingPersonalJoin: () => checked(requester.pendingPersonalJoin()),
     acceptAccountHistory: (input) => checked(requester.acceptAccountHistory(input)),
+    ...(requester.acceptAccountCheckpoint
+      ? {
+          acceptAccountCheckpoint: (input) => checked(requester.acceptAccountCheckpoint!(input)),
+        }
+      : {}),
   };
   const exposed = Object.assign(runtime, { accountRequester });
   requesters.set(exposed, accountRequester);

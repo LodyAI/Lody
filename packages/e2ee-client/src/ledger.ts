@@ -92,6 +92,10 @@ export const personalLedgerControl = (input: {
         yield* Effect.fromResult(requireLedgerContinuation(verified.view, approval.view));
         origin = { kind: 'snapshot', snapshot: verified.snapshot };
         originView = verified.view;
+      } else if (approval.kind === 'checkpoint') {
+        yield* Effect.fromResult(requireLedgerContinuation(approval.view, approval.view));
+        origin = approval.origin;
+        originView = approval.view;
       } else {
         yield* Effect.fromResult(requireLedgerContinuation(approval.view, approval.view));
         if (approval.originalOrigin) {
@@ -117,12 +121,16 @@ export const personalLedgerControl = (input: {
           ? [Layer.succeed(LedgerFeedInvalidation, invalidation.value)]
           : [])
       );
+      const originBytes =
+        origin.kind === 'checkpoint'
+          ? origin.checkpoint.join.budget + 32 * 1024 * 1024
+          : 32 * 1024 * 1024;
       const services = yield* Layer.build(
         LedgerFeed.layer({
           origin,
           expected,
           // Counts the suffix after the verified origin, not the absolute ledger sequence.
-          budget: { maxRecords: 16384, maxBytes: 32 * 1024 * 1024 },
+          budget: { maxRecords: 16384, maxBytes: Math.max(32 * 1024 * 1024, originBytes) },
         }).pipe(Layer.provide(feedDeps))
       );
       const feed = Context.get(services, LedgerFeed);

@@ -8,12 +8,15 @@ import {
   type E2eeAppendRecordReply,
   type E2eeWorkspaceHistoryRequest,
 } from '@lody/cloud-api';
+import type { Bytes } from '@lody/e2ee-core/protocol';
+import type { LedgerJoinSource } from '@lody/e2ee-core/services';
 import type { AccountPairingRelay, AccountPairingStore } from '@lody/e2ee-client/account-pairing';
 import { makeIndexedDbAccountPairingStore } from '@lody/e2ee-client/account-pairing/browser';
 import {
   gatewayRequest,
   historyPage,
   mailboxStatus,
+  makePersonalCloudNetwork,
   refusalCode,
   type PersonalCloudConnection,
 } from './network';
@@ -159,6 +162,11 @@ export function makePersonalCloudAccountPairingPorts(
     readonly retryBackoffMs?: readonly number[];
     /** Runs each bounded call; owning tests pass a TestClock runtime. */
     readonly runExit?: <A, E>(effect: Effect.Effect<A, E>) => Promise<Exit.Exit<A, E>>;
+    readonly snapshotRoutes?: {
+      readonly origin: string;
+      readonly sessionToken: () => Effect.Effect<string | null, unknown>;
+      readonly fetch?: typeof fetch;
+    };
   }
 ) {
   const runExit = input.runExit ?? Effect.runPromiseExit;
@@ -243,6 +251,25 @@ export function makePersonalCloudAccountPairingPorts(
           historyPage.parse(await input.client.action(api.e2eeWorkspaces.history, original))
         );
       },
+      ...(input.snapshotRoutes
+        ? {
+            joinSource: (
+              accountId: string,
+              workspaceId: string,
+              genesis: Bytes.GenesisHash
+            ): LedgerJoinSource['Service'] =>
+              makePersonalCloudNetwork({
+                client: input.client,
+                currentAccount: input.currentAccount,
+                scope: { accountId, workspaceId, genesis },
+                ...(input.requestTimeoutMs !== undefined
+                  ? { requestTimeoutMs: input.requestTimeoutMs }
+                  : {}),
+                ...(input.retryBackoffMs ? { retryBackoffMs: input.retryBackoffMs } : {}),
+                snapshotRoutes: input.snapshotRoutes,
+              }).ledger('').join,
+          }
+        : {}),
     },
   };
 }

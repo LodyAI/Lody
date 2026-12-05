@@ -50,3 +50,12 @@ export {
   readSnapshotChunk,
   type SnapshotRouteAccess,
 } from './snapshot-reader';
+export {
+  isSnapshotBudgetExceeded,
+  joinWorkspaceFromAnchor,
+  joinWorkspaceFromAdmission,
+  encodeCheckpointOrigin,
+  decodeCheckpointOrigin,
+  encodeCheckpointOriginBlob,
+  decodeCheckpointOriginBlob,
+} from './checkpoint-join';

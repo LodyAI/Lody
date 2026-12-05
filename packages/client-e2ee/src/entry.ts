@@ -22,7 +22,7 @@ import type {
   E2eeWorkspaceHistoryRequest,
   E2eeWorkspaceHistoryPage,
 } from '@lody/cloud-api';
-import type { ClientCustodyBinding } from '@lody/e2ee-core/services';
+import type { ClientCustodyBinding, LedgerJoinSource } from '@lody/e2ee-core/services';
 import {
   makeAccountPairing,
   type AccountPairingRelay,
@@ -100,6 +100,11 @@ export interface PersonalEntryOptions {
       readonly historyBatch?: (
         items: E2eeWorkspaceHistoryRequest[]
       ) => Promise<E2eeWorkspaceBatchReply<E2eeWorkspaceHistoryPage>>;
+      readonly joinSource?: (
+        accountId: string,
+        workspaceId: string,
+        genesis: Bytes.GenesisHash
+      ) => LedgerJoinSource['Service'];
     };
     /** Observes the background key delivery the shared approver starts after each
      * committed admission; it retries on its own bounded schedule until mailbox
@@ -1158,6 +1163,12 @@ export function personalEntry(options: PersonalEntryOptions) {
                       bounded(() => configured.requester!.historyBatch!(items)),
                   }
                 : {}),
+              ...(configured.requester.joinSource
+                ? {
+                    joinSource: (workspaceId: string, genesis: Bytes.GenesisHash) =>
+                      configured.requester!.joinSource!(owner, workspaceId, genesis),
+                  }
+                : {}),
               host: (workspaceId, suppliedHint) =>
                 Effect.gen(function* () {
                   const hint =
@@ -1209,6 +1220,14 @@ export function personalEntry(options: PersonalEntryOptions) {
                       ),
                     acceptAccountHistory: (input) =>
                       call(() => accept(input, (host) => host.acceptAccountHistory(input))),
+                    acceptAccountCheckpoint: (input) =>
+                      call(() =>
+                        accept(input, (host) =>
+                          host.acceptAccountCheckpoint
+                            ? host.acceptAccountCheckpoint(input)
+                            : Effect.fail(fail('unsupported'))
+                        )
+                      ),
                     activate: (preview) =>
                       call(async () => {
                         const opened = await target();

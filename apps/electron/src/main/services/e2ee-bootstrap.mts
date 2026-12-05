@@ -712,6 +712,15 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
         memberJoins.accept(workspaceId, pages),
         memberJoins.origin(workspaceId)
       ),
+    acceptMemberJoinCheckpoint: (
+      workspaceId: string,
+      joined: import('@lody/e2ee-core').LedgerJoin
+    ) =>
+      acceptJoin(
+        workspaceId,
+        memberJoins.acceptCheckpoint(workspaceId, joined),
+        memberJoins.origin(workspaceId)
+      ),
     retirePersonalJoin: (workspaceId: string, pairingSessionId: string) =>
       withLock(joins.retire(workspaceId, pairingSessionId)),
     preparePersonalJoin: (offer: PersonalPairingOffer) => withLock(joins.prepare(offer)),
@@ -736,6 +745,12 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       acceptJoin(workspaceId, joins.accept(workspaceId, invitationHex), joins.origin(workspaceId)),
     acceptPersonalHistory: (workspaceId: string, pages: readonly E2eeWorkspaceHistoryPage[]) =>
       acceptJoin(workspaceId, joins.acceptHistory(workspaceId, pages), joins.origin(workspaceId)),
+    acceptPersonalCheckpoint: (workspaceId: string, joined: import('@lody/e2ee-core').LedgerJoin) =>
+      acceptJoin(
+        workspaceId,
+        joins.acceptCheckpoint(workspaceId, joined),
+        joins.origin(workspaceId)
+      ),
     prepareCreation: (input: DesktopE2eeCreationIntent) => withLock(prepare(input)),
     recordCreated,
     creationFor,

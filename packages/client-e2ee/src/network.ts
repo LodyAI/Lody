@@ -535,6 +535,7 @@ export function makePersonalCloudNetwork(
         } as PersonalExchangeResponse;
       });
     },
+    joinSource: (credential) => ledger(hex(credential)).join,
   };
   function checkJoin(reply: z.infer<typeof join>, original: PersonalExchange) {
     return reply.accountId === scope.accountId &&
@@ -837,7 +838,7 @@ export function makePersonalCloudNetwork(
       },
       join: {
         readRecords: (fromIndex, limit) =>
-          history({ credential, fromIndex, limit }).pipe(
+          history({ ...(credential ? { credential } : {}), fromIndex, limit }).pipe(
             Effect.flatMap((page) =>
               page.startIndex === fromIndex &&
               page.recordsHex.length <= limit &&
@@ -870,7 +871,8 @@ export function makePersonalCloudNetwork(
             if (running) {
               running.minBudget = Math.min(running.minBudget, budget);
               const bytes = yield* Deferred.await(running.done);
-              if (bytes.byteLength > budget) return yield* new LedgerLogError({});
+              if (bytes.byteLength > budget)
+                return yield* new LedgerLogError({ cause: { code: 'oversize' } });
               return bytes;
             }
             const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, LedgerLogError>();
@@ -881,14 +883,15 @@ export function makePersonalCloudNetwork(
                 origin: snapshotRoutes.origin,
                 workspaceId: scope.workspaceId,
                 stateDigest: digestHex,
-                credential,
+                ...(credential ? { credential } : {}),
                 ...(sessionToken ? { sessionToken } : {}),
                 ...(snapshotRoutes.fetch ? { fetch: snapshotRoutes.fetch } : {}),
               };
               let active = snapshotDownloads.get(digestHex);
               if (active?.exhausted) {
                 const cap = Math.min(budget, entry.minBudget);
-                if (cap <= active.budget) return yield* new LedgerLogError({});
+                if (cap <= active.budget)
+                  return yield* new LedgerLogError({ cause: { code: 'oversize' } });
                 const started = yield* readSnapshotManifest(access, cap, digest).pipe(
                   Effect.mapError((cause) => new LedgerLogError({ cause }))
                 );

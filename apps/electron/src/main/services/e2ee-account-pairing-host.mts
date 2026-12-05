@@ -18,7 +18,9 @@ import {
   accountPairingMailboxPreview,
   type AccountPairingIdentityHost
 } from '@lody/e2ee-client/account-requester'
-import type { EpochStagingStore, KeyMailbox } from '@lody/e2ee-core/services'
+import type { LedgerJoin } from '@lody/e2ee-core'
+import type { Bytes } from '@lody/e2ee-core/protocol'
+import type { EpochStagingStore, KeyMailbox, LedgerJoinSource } from '@lody/e2ee-core/services'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import {
   makeDesktopAccountPairing,
@@ -49,6 +51,7 @@ export interface AccountPairingCloud {
   appendRecordsBatch?(
     items: E2eeAppendRecordRequest[]
   ): Effect.Effect<E2eeWorkspaceBatchReply<E2eeAppendRecordReply>, unknown>
+  joinSource?(workspaceId: string, genesis: Bytes.GenesisHash): LedgerJoinSource['Service']
   /** Key-round services for one device, bound to the current signed-in client. */
   keyServices(access: E2eeDeviceAccess): Effect.Effect<KeyRoundServices, unknown>
   pairingSubmit(
@@ -148,6 +151,10 @@ export interface AccountPairingOwner {
     acceptPersonalHistory(
       workspaceId: string,
       pages: readonly E2eeWorkspaceHistoryPage[]
+    ): Effect.Effect<unknown, unknown>
+    acceptPersonalCheckpoint(
+      workspaceId: string,
+      joined: LedgerJoin
     ): Effect.Effect<unknown, unknown>
     pendingPersonalJoin(
       workspaceId: string
@@ -595,6 +602,14 @@ export function makeDesktopAccountPairingWorkspaces(
               )
             )
           : Effect.fail(fail('invalid-ledger')),
+      acceptAccountCheckpoint: (accepted) =>
+        accepted.endorser
+          ? Effect.asVoid(
+              install({ ...accepted, endorser: accepted.endorser }, (current) =>
+                current.bootstrap.acceptPersonalCheckpoint(workspaceId, accepted.joined)
+              )
+            )
+          : Effect.fail(fail('invalid-ledger')),
       // Like the per-workspace claim: open, refresh and install current keys now. Best
       // effort: the shared requester only records a failure, and opening repeats this.
       activate: (preview) => Effect.asVoid(activate(workspaceId, preview))
@@ -606,6 +621,11 @@ export function makeDesktopAccountPairingWorkspaces(
     workspaces: input.workspaces,
     history: (request) => cloud.history(request),
     ...(cloud.historyBatch ? { historyBatch: cloud.historyBatch } : {}),
+    ...(cloud.joinSource
+      ? {
+          joinSource: (workspaceId, genesis) => cloud.joinSource!(workspaceId, genesis)
+        }
+      : {}),
     verifyHistory: verifyMemberHistory,
     diagnostics: rememberDesktopE2eeFailure,
     // Workspaces where this device already holds an active personal identity need no

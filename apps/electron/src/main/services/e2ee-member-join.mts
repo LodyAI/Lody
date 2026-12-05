@@ -1,5 +1,10 @@
+import type { LedgerJoin } from '@lody/e2ee-core'
 import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { verifyPersonalHistory } from '@lody/e2ee-client/history'
+import {
+  decodeCheckpointOriginBlob,
+  encodeCheckpointOriginBlob
+} from '@lody/e2ee-client/checkpoint-join'
 import { PersonalHostError } from '@lody/e2ee-client/errors'
 import {
   decodeMemberKeyPackage,
@@ -83,17 +88,23 @@ type JoinRow = { offer: string; key_package: string | null; history: string | nu
 export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: DesktopE2eeCustody }) {
   const { db, custody } = input
   db.exec(
-    'CREATE TABLE IF NOT EXISTS member_joins(workspace_id TEXT PRIMARY KEY,offer TEXT NOT NULL,key_package TEXT,history TEXT)'
+    'CREATE TABLE IF NOT EXISTS member_joins(workspace_id TEXT PRIMARY KEY,offer TEXT NOT NULL,key_package TEXT,history TEXT); CREATE TABLE IF NOT EXISTS member_join_checkpoints(workspace_id TEXT PRIMARY KEY,origin BLOB NOT NULL)'
   )
   const rowFor = (id: string) =>
     db.prepare('SELECT * FROM member_joins WHERE workspace_id=?').get(id) as JoinRow | undefined
+  const checkpointRowFor = (id: string) =>
+    db.prepare('SELECT origin FROM member_join_checkpoints WHERE workspace_id=?').get(id) as
+      | { origin: Uint8Array }
+      | undefined
+  const isAccepted = (id: string, row: JoinRow | undefined) =>
+    Boolean(row?.history || checkpointRowFor(id))
   /** The unaccepted join of a workspace. A row saved from a v1 invitation can never be
    * admitted; it is reported as `legacy`, with its exact original, so a new invitation
    * can retire it. Joining itself only accepts v2 offers. */
   const pending = (workspaceId: string) =>
     sql(() => {
       const row = rowFor(workspaceId)
-      if (!row || row.history) return null
+      if (!row || isAccepted(workspaceId, row)) return null
       const value: unknown = JSON.parse(row.offer)
       const current = MemberOfferSchema.safeParse(value)
       if (current.success)
@@ -107,14 +118,28 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
     })
   const origin = Effect.fnUntraced(function* (workspaceId: string) {
     const row = yield* sql(() => rowFor(workspaceId))
-    if (!row?.history || !row.key_package) return yield* Effect.fail(fail('missing-binding'))
+    const checkpointRow = yield* sql(() => checkpointRowFor(workspaceId))
+    if ((!row?.history && !checkpointRow) || !row?.key_package)
+      return yield* Effect.fail(fail('missing-binding'))
     // Reopening depends only on the retained genesis pins, so a join retained before
     // invitations were signed (or with fields this version does not know) still opens.
     const offer = yield* sql(() => MemberOfferPinsSchema.parse(JSON.parse(row.offer)))
-    const historyPages = yield* sql(() => JSON.parse(row.history!) as E2eeWorkspaceHistoryPage[])
-    const view = yield* verifyMemberHistory(offer, historyPages)
+    const genesis = ok(Bytes.genesisHash(raw(offer.genesisHash)))
+    let view: LedgerView
+    let historyPages: E2eeWorkspaceHistoryPage[] | undefined
+    let checkpointOrigin: LedgerJoin | undefined
+    if (checkpointRow) {
+      checkpointOrigin = yield* decodeCheckpointOriginBlob(
+        genesis,
+        new Uint8Array(checkpointRow.origin)
+      ).pipe(Effect.mapError(() => fail('corrupt')))
+      view = checkpointOrigin.view
+    } else {
+      historyPages = yield* sql(() => JSON.parse(row.history!) as E2eeWorkspaceHistoryPage[])
+      view = yield* verifyMemberHistory(offer, historyPages)
+    }
     const proof = yield* sql(() => decodeMemberKeyPackage(row.key_package!))
-    const device = yield* custody.openDevice(ok(Bytes.genesisHash(raw(offer.genesisHash))))
+    const device = yield* custody.openDevice(genesis)
     const own = deviceByTransportKey(view.inspectState(), device.publicKey)
     const member = own && view.inspectState().members.get(hex(own.membershipId.toBytes()))
     if (
@@ -127,10 +152,7 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       hex(own.deviceId.toBytes()) !== hex(device.deviceId)
     )
       return yield* Effect.fail(fail('invalid-ledger'))
-    const credential = yield* custody.deviceCredential(
-      ok(Bytes.genesisHash(raw(offer.genesisHash))),
-      device.deviceId
-    )
+    const credential = yield* custody.deviceCredential(genesis, device.deviceId)
     if (createHash('sha256').update(raw(credential)).digest('hex') !== proof.credentialHash)
       return yield* Effect.fail(fail('corrupt'))
     return {
@@ -138,7 +160,8 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       record: raw(offer.genesisRecordHex),
       epochBlob: null,
       invitation: undefined,
-      historyPages
+      ...(historyPages ? { historyPages } : {}),
+      ...(checkpointOrigin ? { checkpointOrigin } : {})
     }
   })
   return {
@@ -148,19 +171,19 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
         const row = rowFor(expected.offer.workspaceId)
         if (
           !row ||
-          row.history ||
+          isAccepted(expected.offer.workspaceId, row) ||
           row.offer !== JSON.stringify(expected.offer) ||
           row.key_package !== expected.keyPackageHex
         )
           throw fail('conflict')
         db.prepare('DELETE FROM member_joins WHERE workspace_id=?').run(expected.offer.workspaceId)
       }),
-    has: (workspaceId: string) => sql(() => Boolean(rowFor(workspaceId)?.history)),
+    has: (workspaceId: string) => sql(() => isAccepted(workspaceId, rowFor(workspaceId))),
     /** The request id of this account's accepted (verified-history) join, else null. */
     accepted: (workspaceId: string) =>
       sql(() => {
         const row = rowFor(workspaceId)
-        if (!row?.history || !row.key_package) return null
+        if (!isAccepted(workspaceId, row) || !row?.key_package) return null
         return hex(decodeMemberKeyPackage(row.key_package).request.requestId.toBytes())
       }),
     prepare: Effect.fnUntraced(function* (source: E2eeMemberOffer, userId: Bytes.UserId) {
@@ -252,10 +275,48 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       )
         return yield* Effect.fail(fail('invalid-ledger'))
       yield* sql(() => {
-        if (row.history) return
+        if (row.history || checkpointRowFor(workspaceId)) return
         db.prepare(
           'UPDATE member_joins SET history=? WHERE workspace_id=? AND history IS NULL'
         ).run(JSON.stringify(pages), workspaceId)
+      })
+      yield* origin(workspaceId)
+      return undefined
+    }),
+    acceptCheckpoint: Effect.fnUntraced(function* (workspaceId: string, joined: LedgerJoin) {
+      const row = yield* sql(() => rowFor(workspaceId))
+      if (!row?.key_package) return yield* Effect.fail(fail('missing-binding'))
+      const offer = yield* sql(() => MemberOfferPinsSchema.parse(JSON.parse(row.offer)))
+      const invitation = MemberOfferSchema.safeParse(JSON.parse(row.offer))
+      const genesis = ok(Bytes.genesisHash(raw(offer.genesisHash)))
+      const blob = encodeCheckpointOriginBlob(joined.origin)
+      const verified = yield* decodeCheckpointOriginBlob(genesis, blob).pipe(
+        Effect.mapError(() => fail('invalid-ledger'))
+      )
+      if (
+        !invitation.success ||
+        (invitation.data.mode !== 'email' && !memberCheckpointHolds(verified.view, invitation.data))
+      )
+        return yield* Effect.fail(fail('invalid-ledger'))
+      const proof = yield* sql(() => decodeMemberKeyPackage(row.key_package!))
+      const own = deviceByTransportKey(
+        verified.view.inspectState(),
+        proof.request.keyBundle.transportPublicKey
+      )
+      const member =
+        own && verified.view.inspectState().members.get(hex(own.membershipId.toBytes()))
+      if (
+        !own ||
+        own.kind !== 'personal' ||
+        !member?.userId.equals(proof.request.userId) ||
+        hex(own.deviceId.toBytes()) !== requestDeviceId(proof.request)
+      )
+        return yield* Effect.fail(fail('invalid-ledger'))
+      yield* sql(() => {
+        if (row.history || checkpointRowFor(workspaceId)) return
+        db.prepare(
+          'INSERT OR IGNORE INTO member_join_checkpoints(workspace_id,origin) VALUES(?,?)'
+        ).run(workspaceId, blob)
       })
       yield* origin(workspaceId)
       return undefined

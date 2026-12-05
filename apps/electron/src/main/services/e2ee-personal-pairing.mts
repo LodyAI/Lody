@@ -41,6 +41,11 @@ import {
 } from '@lody/e2ee-core/protocol'
 import type { DesktopE2eeCustody } from '../e2ee-custody.mjs'
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api'
+import type { LedgerJoin } from '@lody/e2ee-core'
+import {
+  decodeCheckpointOriginBlob,
+  encodeCheckpointOriginBlob
+} from '@lody/e2ee-client/checkpoint-join'
 import { verifyMemberHistory } from './e2ee-member-join.mjs'
 
 const hex = (value: Uint8Array): string => Buffer.from(value).toString('hex')
@@ -71,6 +76,7 @@ interface PersonalJoinOrigin {
   invitation?: Result.Result.Success<ReturnType<typeof verifyWorkspaceInvitationSnapshot>>
   invitationHex?: string
   historyPages?: E2eeWorkspaceHistoryPage[]
+  checkpointOrigin?: LedgerJoin
 }
 /** One workspace's account-pairing identity: `possess/v3` evidence naming its key bundle. */
 export interface AccountIdentity {
@@ -115,6 +121,7 @@ interface PersonalJoins {
     workspaceId: string,
     pages: readonly E2eeWorkspaceHistoryPage[]
   ): Effect.Effect<void, unknown>
+  acceptCheckpoint(workspaceId: string, joined: LedgerJoin): Effect.Effect<void, unknown>
   origin(workspaceId: string, supplied?: string): Effect.Effect<PersonalJoinOrigin, unknown>
 }
 interface PersonalPairing {
@@ -164,7 +171,7 @@ export function makeDesktopPersonalJoins(input: {
     'CREATE TABLE IF NOT EXISTS personal_joins(workspace_id TEXT PRIMARY KEY, pin TEXT NOT NULL, request_hex TEXT, invitation_hex TEXT); CREATE TABLE IF NOT EXISTS retired_personal_joins(workspace_id TEXT NOT NULL, pin TEXT NOT NULL, request_hex TEXT, PRIMARY KEY(workspace_id,pin))'
   )
   db.exec(
-    'CREATE TABLE IF NOT EXISTS personal_join_histories(workspace_id TEXT PRIMARY KEY,history TEXT NOT NULL)'
+    'CREATE TABLE IF NOT EXISTS personal_join_histories(workspace_id TEXT PRIMARY KEY,history TEXT NOT NULL); CREATE TABLE IF NOT EXISTS personal_join_checkpoints(workspace_id TEXT PRIMARY KEY,origin BLOB NOT NULL)'
   )
   const rowFor = (workspaceId: string): PersonalJoinRow | undefined =>
     db.prepare('SELECT * FROM personal_joins WHERE workspace_id=?').get(workspaceId) as
@@ -384,21 +391,42 @@ export function makeDesktopPersonalJoins(input: {
   })
   const origin = Effect.fnUntraced(function* (workspaceId: string, supplied?: string) {
     const row = yield* sql(() => rowFor(workspaceId))
+    const retainedCheckpoint = yield* sql(
+      () =>
+        db
+          .prepare('SELECT origin FROM personal_join_checkpoints WHERE workspace_id=?')
+          .get(workspaceId) as { origin: Uint8Array } | undefined
+    )
     const retainedHistory = yield* sql(() =>
       db
         .prepare('SELECT history FROM personal_join_histories WHERE workspace_id=?')
         .get(workspaceId)
     )
-    if (row?.request_hex && !row.invitation_hex && supplied === undefined && retainedHistory) {
+    if (
+      row?.request_hex &&
+      !row.invitation_hex &&
+      supplied === undefined &&
+      (retainedCheckpoint || retainedHistory)
+    ) {
       const pin = yield* sql(() => PersonalPairingOfferSchema.parse(JSON.parse(row.pin)))
       const request = yield* sql(() => decodeRequest(row.request_hex!))
-      const historyPages = yield* sql(
-        () => JSON.parse(String(retainedHistory.history)) as E2eeWorkspaceHistoryPage[]
-      )
-      const view = yield* verifyMemberHistory(pin, historyPages)
-      const device = yield* custody.openDevice(
-        Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash)))
-      )
+      const genesis = Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash)))
+      let view: LedgerView
+      let historyPages: E2eeWorkspaceHistoryPage[] | undefined
+      let checkpointOrigin: LedgerJoin | undefined
+      if (retainedCheckpoint) {
+        checkpointOrigin = yield* decodeCheckpointOriginBlob(
+          genesis,
+          new Uint8Array(retainedCheckpoint.origin)
+        ).pipe(Effect.mapError(() => fail('corrupt')))
+        view = checkpointOrigin.view
+      } else {
+        historyPages = yield* sql(
+          () => JSON.parse(String(retainedHistory!.history)) as E2eeWorkspaceHistoryPage[]
+        )
+        view = yield* verifyMemberHistory(pin, historyPages)
+      }
+      const device = yield* custody.openDevice(genesis)
       const own = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
       if (
         !own ||
@@ -410,10 +438,7 @@ export function makeDesktopPersonalJoins(input: {
         !own.encryptionPublicKey.equals(device.enc)
       )
         return yield* Effect.fail(fail('invalid-ledger'))
-      const credential = yield* custody.deviceCredential(
-        Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash))),
-        device.deviceId
-      )
+      const credential = yield* custody.deviceCredential(genesis, device.deviceId)
       if (createHash('sha256').update(raw(credential)).digest('hex') !== request.credentialHash)
         return yield* Effect.fail(fail('corrupt'))
       return {
@@ -421,7 +446,8 @@ export function makeDesktopPersonalJoins(input: {
         record: raw(pin.genesisRecordHex),
         epochBlob: null,
         invitation: undefined,
-        historyPages
+        ...(historyPages ? { historyPages } : {}),
+        ...(checkpointOrigin ? { checkpointOrigin } : {})
       }
     }
     if (!row || !row.request_hex || (!row.invitation_hex && supplied === undefined))
@@ -466,7 +492,12 @@ export function makeDesktopPersonalJoins(input: {
         if (
           !row ||
           row.invitation_hex ||
-          db.prepare('SELECT 1 FROM personal_join_histories WHERE workspace_id=?').get(workspaceId)
+          db
+            .prepare('SELECT 1 FROM personal_join_histories WHERE workspace_id=?')
+            .get(workspaceId) ||
+          db
+            .prepare('SELECT 1 FROM personal_join_checkpoints WHERE workspace_id=?')
+            .get(workspaceId)
         )
           return null
         const offer = PersonalPairingOfferSchema.parse(JSON.parse(row.pin))
@@ -574,6 +605,34 @@ export function makeDesktopPersonalJoins(input: {
             'INSERT OR IGNORE INTO personal_join_histories(workspace_id,history) VALUES(?,?)'
           )
           .run(workspaceId, JSON.stringify(pages))
+      )
+      yield* origin(workspaceId)
+      return undefined
+    }),
+    acceptCheckpoint: Effect.fnUntraced(function* (workspaceId: string, joined: LedgerJoin) {
+      const row = yield* sql(() => rowFor(workspaceId))
+      if (!row?.request_hex) return yield* Effect.fail(fail('missing-binding'))
+      const pin = yield* sql(() => PersonalPairingOfferSchema.parse(JSON.parse(row.pin)))
+      const request = yield* sql(() => decodeRequest(row.request_hex!))
+      const genesis = Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash)))
+      const blob = encodeCheckpointOriginBlob(joined.origin)
+      const verified = yield* decodeCheckpointOriginBlob(genesis, blob).pipe(
+        Effect.mapError(() => fail('invalid-ledger'))
+      )
+      const device = deviceByTransportKey(verified.view.inspectState(), request.signingPublicKey)
+      if (
+        !device ||
+        device.kind !== 'personal' ||
+        hex(device.membershipId.toBytes()) !== pin.membershipId ||
+        hex(device.encryptionPublicKey.toBytes()) !== request.encryptionPublicKey
+      )
+        return yield* Effect.fail(fail('invalid-ledger'))
+      yield* sql(() =>
+        db
+          .prepare(
+            'INSERT OR IGNORE INTO personal_join_checkpoints(workspace_id,origin) VALUES(?,?)'
+          )
+          .run(workspaceId, blob)
       )
       yield* origin(workspaceId)
       return undefined

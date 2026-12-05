@@ -17,12 +17,14 @@ import {
   E2eeDeviceRevokedError,
   E2eeMemberRemovedError
 } from '../../services/e2ee-cloud-errors.mjs'
-import { Effect, Exit } from 'effect'
+import { Effect, Exit, Layer, Result } from 'effect'
 import { z } from 'zod'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import type { E2eeRefreshKeyMode, E2eeRefreshOptions, E2eeWorkspaceRuntime } from '@lody/platform'
-import type { RecoveryVaultStore } from '@lody/e2ee-core/services'
-import { deviceIdOf } from '@lody/e2ee-core/protocol'
+import { LedgerJoinSource, LedgerLogError, type RecoveryVaultStore } from '@lody/e2ee-core/services'
+import { Bytes, deviceIdOf, type JoinAnchor } from '@lody/e2ee-core/protocol'
+import { joinWorkspaceFromAnchor } from '@lody/e2ee-client/checkpoint-join'
+import { PersonalHostError } from '@lody/e2ee-client/errors'
 import { isLocalPlatform } from '../../platform'
 import {
   validateDesktopE2eeCreationIntent,
@@ -281,6 +283,25 @@ function liveAccountPairingCloud(accountId: string): AccountPairingCloud {
           ? client.appendRecordsBatch(items)
           : Effect.fail(new Error('e2ee_batch_unsupported'))
       ),
+    joinSource: (workspaceId, genesis) =>
+      LedgerJoinSource.of({
+        readRecords: (fromIndex, limit) =>
+          Effect.flatMap(current, (client) =>
+            client.joinSource(workspaceId, genesis).readRecords(fromIndex, limit)
+          ).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+            )
+          ),
+        readSnapshot: (stateDigest, budget) =>
+          Effect.flatMap(current, (client) =>
+            client.joinSource(workspaceId, genesis).readSnapshot(stateDigest, budget)
+          ).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+            )
+          )
+      }),
     keyServices: (access) =>
       Effect.map(current, (client) => ({
         mailbox: (signal: AbortSignal) => client.mailbox(access, signal),
@@ -1075,13 +1096,44 @@ export class E2eeIpc extends ProductWindowIpcService {
       logMemberKeys('member-claim', requestId, { phase: 'relay', state: result.state })
       return { ready: false, state: result.state }
     }
-    const pages = await this.permissionHistory(workspaceId, cloud)
-    await scope((owner) =>
+    const pending = await scope((owner) =>
       owner.accountId === cloud.accountId
-        ? owner.bootstrap.acceptMemberJoin(workspaceId, pages)
+        ? owner.bootstrap.pendingMemberJoin(workspaceId)
         : Effect.fail(new Error('e2ee_account_mismatch'))
     )
-    return this.readyMemberJoin(workspaceId, requestId, reader, scope, cloud, pages, false)
+    if (!pending || pending.legacy) throw new Error('e2ee_missing-binding')
+    const genesis = Result.getOrThrow(
+      Bytes.genesisHash(new Uint8Array(Buffer.from(pending.offer.genesisHash, 'hex')))
+    )
+    const anchor: JoinAnchor =
+      pending.offer.mode === 'email'
+        ? { kind: 'first-use', genesis }
+        : {
+            kind: 'checkpoint',
+            genesis,
+            position: pending.offer.checkpointPosition,
+            checkpointHash: Result.getOrThrow(
+              Bytes.recordHash(new Uint8Array(Buffer.from(pending.offer.checkpointHash, 'hex')))
+            )
+          }
+    const joined = await Effect.runPromise(
+      joinWorkspaceFromAnchor({ anchor }).pipe(
+        Effect.provide(
+          Layer.succeed(LedgerJoinSource, cloud.client.joinSource(workspaceId, genesis))
+        ),
+        Effect.mapError((error) =>
+          error instanceof PersonalHostError && error.code === 'snapshot-budget-exceeded'
+            ? new Error('e2ee_snapshot-budget-exceeded')
+            : error
+        )
+      )
+    )
+    await scope((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.acceptMemberJoinCheckpoint(workspaceId, joined)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
+    return this.readyMemberJoin(workspaceId, requestId, reader, scope, cloud, [], true)
   }
   private async readyMemberJoin(
     workspaceId: string,

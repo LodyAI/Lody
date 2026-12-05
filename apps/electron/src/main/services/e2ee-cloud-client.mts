@@ -1610,7 +1610,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   download.consumed() + download.chunkLength(nextIndex) > cap
                 ) {
                   releaseIfOwnBudgetExhausted()
-                  return yield* new LedgerLogError({})
+                  return yield* new LedgerLogError({ cause: { code: 'oversize' } })
                 }
                 const chunkExit = yield* Effect.exit(
                   readSnapshotChunk(routeAccess, download).pipe(
@@ -1624,7 +1624,8 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
               }
               if (isClosedOrSwitched()) return yield* new LedgerLogError({})
               const finalCap = Math.min(budget, entry.minBudget)
-              if (manifest.totalBytes > finalCap) return yield* new LedgerLogError({})
+              if (manifest.totalBytes > finalCap)
+                return yield* new LedgerLogError({ cause: { code: 'oversize' } })
               const bytes = yield* Effect.fromResult(download.complete()).pipe(
                 Effect.mapError((cause) => new LedgerLogError({ cause }))
               )

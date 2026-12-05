@@ -460,12 +460,18 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       })
       const openingObservation = observed ? yield* readObservation(observed) : undefined
       const invitation = creation.invitation
-      const initialOrigin: Parameters<typeof LedgerFeed.layer>[0]['origin'] = invitation
-        ? { kind: 'snapshot', snapshot: invitation.snapshot }
-        : { kind: 'genesis', record: creation.record }
-      const initialPoint = invitation
-        ? { head: invitation.view.head, length: invitation.view.length }
-        : { head: hashRecordBytes(creation.record), length: 1 }
+      const checkpointOrigin =
+        'checkpointOrigin' in creation ? creation.checkpointOrigin : undefined
+      const initialOrigin: Parameters<typeof LedgerFeed.layer>[0]['origin'] = checkpointOrigin
+        ? checkpointOrigin.origin
+        : invitation
+          ? { kind: 'snapshot', snapshot: invitation.snapshot }
+          : { kind: 'genesis', record: creation.record }
+      const initialPoint = checkpointOrigin
+        ? { head: checkpointOrigin.view.head, length: checkpointOrigin.view.length }
+        : invitation
+          ? { head: invitation.view.head, length: invitation.view.length }
+          : { head: hashRecordBytes(creation.record), length: 1 }
       const initialCount = initialPoint.length
       const directory = join(options.directory, 'workspaces', workspaceId)
       yield* Effect.tryPromise({
@@ -683,19 +689,34 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           import('@lody/e2ee-core/protocol').LedgerView,
           unknown
         > =>
-          invitation
+          checkpointOrigin
             ? extendLedgerEffect(
-                invitation.view,
+                checkpointOrigin.view,
                 rows()
                   .filter((row) => row.position >= initialCount)
                   .map((row) => row.record),
                 endpoint
               )
-            : verifyLedgerEffect({
-                anchor: genesis,
-                records: rows().map((row) => row.record),
-                checkpoint: endpoint
-              })
+            : invitation
+              ? extendLedgerEffect(
+                  invitation.view,
+                  rows()
+                    .filter((row) => row.position >= initialCount)
+                    .map((row) => row.record),
+                  endpoint
+                )
+              : verifyLedgerEffect({
+                  anchor: genesis,
+                  records: rows().map((row) => row.record),
+                  checkpoint: endpoint
+                })
+        const checkpointOffset =
+          checkpointOrigin?.origin.kind === 'checkpoint'
+            ? (checkpointOrigin.origin.checkpoint.suffix?.offset ??
+              checkpointOrigin.origin.checkpoint.offset)
+            : checkpointOrigin?.origin.kind === 'genesis'
+              ? (checkpointOrigin.origin.suffix?.offset ?? null)
+              : null
         const currentLocator = () => {
           const row = db
             .prepare(
@@ -704,7 +725,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             .get()
           return typeof row?.locator === 'string'
             ? row.locator
-            : (invitation?.snapshot.offset ?? null)
+            : (checkpointOffset ?? invitation?.snapshot.offset ?? null)
         }
         // Core calls append only after authenticating the complete page. Persist
         // its originals first so a crash can never leave the pin ahead of them.
@@ -768,10 +789,14 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.gen(function* () {
             if (!/^[a-z0-9-]+\.sqlite$/.test(name)) return yield* fail('corrupt')
             const feedScope = yield* Scope.make()
+            const originBudget =
+              origin.kind === 'checkpoint'
+                ? origin.checkpoint.join.budget + 64 * 1024 * 1024
+                : 64 * 1024 * 1024
             const layer = LedgerFeed.layer({
               origin,
               expected,
-              budget: { maxRecords: 1_000_000, maxBytes: 64 * 1024 * 1024 }
+              budget: { maxRecords: 1_000_000, maxBytes: Math.max(64 * 1024 * 1024, originBudget) }
             }).pipe(
               Layer.provideMerge(journaledFeedStore(name)),
               Layer.provideMerge(
