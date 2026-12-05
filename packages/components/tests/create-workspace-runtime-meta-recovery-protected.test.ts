@@ -1289,7 +1289,10 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     }
   });
 
-  it('routes remote authentication and probing through protected interaction with translated IDs', async () => {
+  it.each(['sorbet', 'antigravity'])('runs protected %s sign-in', async (agentType) => {
+    const submitCode = agentType === 'antigravity';
+    const action = submitCode ? 'submit-code' : 'submit-input';
+    const authorizationCode = 'https://antigravity.google/oauth-callback?code=synthetic';
     vi.useRealTimers();
     const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
     const repo = await RealRepo.create({});
@@ -1346,7 +1349,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                       type: 'machine/acp-authenticate_response',
                       machineId: 'remote-machine',
                       requestId: interactionId,
-                      agentType: 'sorbet',
+                      agentType,
                       success: true,
                       disposition: 'authenticated',
                     }
@@ -1355,7 +1358,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                       machineId: 'remote-machine',
                       configId: 'config',
                       cliType: 'builtin',
-                      agentType: 'sorbet',
+                      agentType,
                       success: true,
                     },
             },
@@ -1366,8 +1369,14 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                 type: 'machine/acp-authentication-progress',
                 machineId: 'remote-machine',
                 requestId: interactionId,
-                agentType: 'sorbet',
-                status: 'starting',
+                agentType,
+                ...(submitCode
+                  ? {
+                      status: 'authorization',
+                      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
+                      acceptsAuthorizationCode: true,
+                    }
+                  : { status: 'starting' }),
               },
               progressCursor: 1,
             }
@@ -1446,18 +1455,22 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       } as never);
       const first = await Promise.race([progress.promise, result]);
       if ('error' in first) throw new Error(String(first.error));
-      expect(first).toMatchObject({ requestId, status: 'starting' });
+      expect(first).toMatchObject({
+        requestId,
+        status: submitCode ? 'authorization' : 'starting',
+        ...(submitCode ? { acceptsAuthorizationCode: true } : {}),
+      });
       const submitId = '11234567-89ab-4cde-8fab-0123456789ab';
       const receipt = runtime.waitForMachineAcpAuthenticateResponse(machine, submitId);
       runtime.sendControl({
         type: 'machine/acp-authenticate',
-        action: 'submit-input',
         workspaceId: 'workspace-1',
         machineId: machine,
         requestId: submitId,
         authenticationRequestId: requestId,
-        interactionId: 'form',
-        authenticationInput: 'synthetic-input',
+        ...(submitCode
+          ? { action, authorizationCode }
+          : { action, interactionId: 'form', authenticationInput: 'synthetic-input' }),
       } as never);
       expect(await receipt).toMatchObject({ success: true, disposition: 'input-accepted' });
       expect(await result).toMatchObject({
@@ -1465,7 +1478,12 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         requestId,
         disposition: 'authenticated',
       });
-      expect(inputs).toEqual([{ action: 'submit-input', authenticationInput: 'synthetic-input' }]);
+      expect(inputs).toEqual([
+        submitCode
+          ? { action, authorizationCode }
+          : { action, authenticationInput: 'synthetic-input' },
+      ]);
+      if (submitCode) expect(JSON.stringify(calls)).not.toContain(authorizationCode);
       expect(calls[0].options.requestId).toBe(requestId.replaceAll('-', ''));
       expect(calls.slice(0, 2).map((call) => call.request.params.action)).toEqual([
         'start',

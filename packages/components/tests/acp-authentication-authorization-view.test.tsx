@@ -8,10 +8,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getMachineRoomId,
   type AgentConfigId,
+  type ClientToServer,
+  type MachineAcpAuthenticationProgressMessage,
   type MachineAcpAuthenticateResponse,
   type MachineId,
+  type WorkspaceId,
 } from '@lody/shared';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
+import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
+import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 import * as authenticationHook from '../src/hooks/use-machine-acp-authentication';
 import * as machineFlock from '../src/hooks/use-machine-flock-rows';
 
@@ -72,6 +77,179 @@ describe('AcpAuthenticationAuthorizationView', () => {
     } finally {
       Reflect.deleteProperty(window, '__LODY_ELECTRON__');
     }
+  });
+
+  it.each([false, true])('recovers Google sign-in with unknown receipt=%s', async (unknown) => {
+    const signInUrl = 'https://accounts.google.com/o/oauth2/auth?state=synthetic';
+    let canOpen = true;
+    const browser = vi.spyOn(window, 'open').mockImplementation((url) => {
+      if (canOpen && url === signInUrl) return { opener: null } as Window;
+      return null;
+    });
+    const store = createStore();
+    const machineId = 'remote' as MachineId;
+    const workspaceId = 'workspace' as WorkspaceId;
+    const configId = 'provider-agy' as AgentConfigId;
+    const redirect = 'https://antigravity.google/oauth-callback?code=synthetic';
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        protocolCapabilities: { acpAuthenticationInteractions: 2 },
+      } as never,
+    });
+    let onProgress: ((progress: MachineAcpAuthenticationProgressMessage) => void) | undefined;
+    const waiters = new Map<string, (value: MachineAcpAuthenticateResponse | null) => void>();
+    let startRequestId: string | undefined;
+    const submitted: string[] = [];
+    const requestBase = { machineId, agentType: 'antigravity' };
+    const respond = (
+      requestId: string,
+      disposition: MachineAcpAuthenticateResponse['disposition'],
+      error?: string
+    ) =>
+      waiters.get(requestId)?.({
+        type: 'machine/acp-authenticate_response',
+        ...requestBase,
+        requestId,
+        success: disposition !== 'error',
+        disposition,
+        error,
+      });
+    const runtime = {
+      workspaceId,
+      subscribeMachineAcpAuthenticationProgress: (
+        _machine: MachineId,
+        _requestId: string,
+        listener: typeof onProgress
+      ) => {
+        onProgress = listener;
+        return () => {
+          onProgress = undefined;
+        };
+      },
+      waitForMachineAcpAuthenticateResponse: (_machine: MachineId, requestId: string) =>
+        new Promise<MachineAcpAuthenticateResponse | null>((resolve) =>
+          waiters.set(requestId, resolve)
+        ),
+      sendControl: (message: ClientToServer) => {
+        expect(message).toMatchObject({ type: 'machine/acp-authenticate', machineId, workspaceId });
+        if (message.type !== 'machine/acp-authenticate') return;
+        if (message.action === 'start') {
+          expect(message.configId).toBe(configId);
+          startRequestId = message.requestId;
+          queueMicrotask(() =>
+            onProgress?.({
+              type: 'machine/acp-authentication-progress',
+              ...requestBase,
+              requestId: message.requestId,
+              status: 'authorization',
+              authorizationUrl: signInUrl,
+              acceptsAuthorizationCode: true,
+            })
+          );
+        } else if (message.action === 'submit-code') {
+          expect(message.authorizationCode).toBe(redirect);
+          expect(message.authenticationRequestId).toBe(startRequestId);
+          submitted.push(message.requestId);
+        }
+      },
+    } as unknown as WorkspaceRuntime;
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(runtimeAtom, runtime);
+    vi.spyOn(machineFlock, 'resyncMachineFlockRows').mockResolvedValue(undefined as never);
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <AcpAuthenticationPanel
+            machineId={machineId}
+            configId={configId}
+            cliType="builtin"
+            agentType="antigravity"
+          />
+        </Provider>
+      );
+    });
+    const button = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find(
+        (item) => item.textContent?.trim() === label
+      );
+    const signIn = button('Sign in with Google');
+    expect(signIn?.disabled).toBe(false);
+    await act(async () => signIn?.click());
+    expect(browser.mock.calls.filter(([url]) => url === signInUrl)).toHaveLength(1);
+    const reopen = button('Open authorization page');
+    expect(reopen?.disabled).toBe(false);
+    canOpen = false;
+    await act(async () => reopen?.click());
+    expect(browser.mock.calls.filter(([url]) => url === signInUrl)).toHaveLength(2);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Could not open the authorization page'
+    );
+    canOpen = true;
+    await act(async () => reopen?.click());
+    expect(browser.mock.calls.filter(([url]) => url === signInUrl)).toHaveLength(3);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    const input = container.querySelector('input');
+    expect(input?.type).toBe('password');
+    expect(input?.placeholder).toBe('Paste the code or final redirect URL');
+    expect(container.textContent).toContain(
+      'After signing in, paste the authorization code or final URL here.'
+    );
+    expect(container.textContent).not.toContain('Only needed if');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        input,
+        redirect
+      );
+      input?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const submit = button('Continue');
+    expect(submit?.disabled).toBe(false);
+    const pressEnter = (isComposing = false) =>
+      input?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing })
+      );
+    await act(async () => pressEnter(true));
+    expect(submitted).toHaveLength(0);
+    await act(async () => {
+      pressEnter();
+      pressEnter();
+    });
+    expect(submitted).toHaveLength(1);
+    expect(input?.readOnly).toBe(true);
+    expect(submit?.disabled).toBe(true);
+    await act(async () => pressEnter());
+    expect(submitted).toHaveLength(1);
+
+    const [submitRequestId] = submitted;
+    if (!submitRequestId || !startRequestId) throw new Error('Missing sign-in requests');
+    await act(async () => respond(submitRequestId, 'error', 'Could not send the result'));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      'Could not send the result'
+    );
+    expect(input?.readOnly).toBe(false);
+    expect(input?.value).toBe(redirect);
+    await act(async () => submit?.click());
+    const [, retryRequestId] = submitted;
+    if (!retryRequestId) throw new Error('Missing retry');
+    if (unknown) {
+      await act(async () => waiters.get(retryRequestId)?.(null));
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        'The response may have been received'
+      );
+      expect(button('Cancel')?.disabled).toBe(false);
+      expect(button('Open authorization page')).toBeUndefined();
+    } else {
+      await act(async () => respond(retryRequestId, 'input-accepted'));
+      expect(container.textContent).toContain('Submitted');
+    }
+    expect(container.textContent).not.toContain('Google sign-in completed');
+    expect(container.querySelector('input')).toBeNull();
+    await act(async () => respond(startRequestId, 'authenticated'));
+    expect(container.textContent).toContain('Google sign-in completed');
+    expect(container.querySelector('input')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
   it('ignores an old authenticated result after machine and config change', async () => {
@@ -532,15 +710,17 @@ describe('AcpAuthenticationAuthorizationView', () => {
           onCopyUserCode={vi.fn()}
           onAuthorizationCodeChange={vi.fn()}
           onSubmitAuthorizationCode={vi.fn()}
-          remoteSorbet
+          manualAuthorizationResult
         />
       );
     });
-    expect(container.textContent).toContain('Authorization result');
+    expect(container.textContent).toContain('Authorization code or URL');
     expect(container.querySelector('input')?.placeholder).toBe(
       'Paste the code or final redirect URL'
     );
-    expect(container.textContent).toContain('Paste the code or return URL');
+    expect(container.textContent).toContain(
+      'After signing in, paste the authorization code or final URL here.'
+    );
     expect(container.textContent).not.toContain('returning automatically');
   });
 
