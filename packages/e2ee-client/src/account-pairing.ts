@@ -614,9 +614,12 @@ export function makeAccountPairing(input: {
     const request = yield* fromResult(decodePairingRequest(row.request), 'corrupt');
     const joined = yield* sql(joinedSet(row.lookup_id));
     const joinedIdByGenesis = new Map<string, string>();
+    const haltedIdByGenesis = new Map<string, string>();
     for (const entry of joined) {
       if (entry.startsWith('genesis:') && entry.length > 73 && entry[72] === ':') {
         joinedIdByGenesis.set(entry.slice(8, 72), entry.slice(73));
+      } else if (entry.startsWith('halt:') && entry.length > 70 && entry[69] === ':') {
+        haltedIdByGenesis.set(entry.slice(5, 69), entry.slice(70));
       }
     }
     const settled = (yield* terminal(row.lookup_id))?.state;
@@ -650,8 +653,12 @@ export function makeAccountPairing(input: {
           workspaces.find((candidate) => hex(candidate.genesis) === genesisHex) ??
           listedByGenesis.get(genesisHex);
         const workspaceId =
-          workspace?.workspaceId ?? joinedIdByGenesis.get(genesisHex) ?? genesisHex;
+          workspace?.workspaceId ??
+          joinedIdByGenesis.get(genesisHex) ??
+          haltedIdByGenesis.get(genesisHex) ??
+          genesisHex;
         const isJoined = joined.has(workspaceId) || joinedIdByGenesis.has(genesisHex);
+        const isUpgradeHalted = halted && haltedIdByGenesis.has(genesisHex);
         return {
           workspaceId,
           name: workspace?.name ?? workspaceId,
@@ -666,6 +673,7 @@ export function makeAccountPairing(input: {
               : covered?.seen
                 ? ('omitted' as const)
                 : ('waiting' as const),
+          ...(isUpgradeHalted ? { upgradeRequired: true } : {}),
         };
       }),
     } satisfies AccountPairingState;
@@ -764,14 +772,24 @@ export function makeAccountPairing(input: {
         const decoded = decodePairingRequest(row.request);
         if (Result.isFailure(decoded)) return false;
         const rowGeneses = new Set(decoded.success.rows.map((item) => hex(item.genesis)));
-        if (options.workspace?.genesisHash) return rowGeneses.has(options.workspace.genesisHash);
-        for (const genesisHex of rowGeneses) {
+        const joined = yield* sql(joinedSet(row.lookup_id));
+        const haltedGeneses = new Set<string>();
+        const haltedWorkspaceIds = new Set<string>();
+        for (const entry of joined) {
+          if (entry.startsWith('halt:') && entry.length > 70 && entry[69] === ':') {
+            haltedGeneses.add(entry.slice(5, 69));
+            haltedWorkspaceIds.add(entry.slice(70));
+          }
+        }
+        const matchGeneses = haltedGeneses.size > 0 ? haltedGeneses : rowGeneses;
+        if (haltedWorkspaceIds.has(targetWorkspaceId)) return true;
+        if (options.workspace?.genesisHash) return matchGeneses.has(options.workspace.genesisHash);
+        for (const genesisHex of matchGeneses) {
           if (listedByGenesis.get(genesisHex)?.workspaceId === targetWorkspaceId) return true;
         }
-        const joined = yield* sql(joinedSet(row.lookup_id));
         for (const entry of joined) {
           if (entry.startsWith('genesis:') && entry.length > 73 && entry[72] === ':') {
-            if (rowGeneses.has(entry.slice(8, 72)) && entry.slice(73) === targetWorkspaceId)
+            if (matchGeneses.has(entry.slice(8, 72)) && entry.slice(73) === targetWorkspaceId)
               return true;
           }
         }
@@ -780,7 +798,7 @@ export function makeAccountPairing(input: {
         }).pipe(Effect.catch(() => Effect.succeed(null)));
         if (resolved === null || resolved.length === 0) return true;
         return resolved.some(
-          (w) => w.workspaceId === targetWorkspaceId && rowGeneses.has(hex(w.genesis))
+          (w) => w.workspaceId === targetWorkspaceId && matchGeneses.has(hex(w.genesis))
         );
       });
     if (
@@ -927,6 +945,12 @@ export function makeAccountPairing(input: {
             if (Result.isFailure(signer)) {
               rememberDesktopE2eeFailure('account-pairing-approver', signer.failure);
               if (isUpgradeRequiredFailure(signer.failure)) {
+                yield* sql(
+                  store.addJoined(
+                    row.lookup_id,
+                    `halt:${hex(firstWorkspace.genesis)}:${firstWorkspace.workspaceId}`
+                  )
+                );
                 yield* recordHalt(row.lookup_id);
                 return;
               }
@@ -999,12 +1023,13 @@ export function makeAccountPairing(input: {
               Effect.map(Effect.result(install), (accepted) => ({ workspace, accepted })),
             { concurrency: WORKSPACE_CONCURRENCY }
           );
-          let sawUpgradeRequired = false;
+          const haltedWorkspaces: AccountPairingRequesterWorkspace[] = [];
+          const succeededWorkspaces: AccountPairingRequesterWorkspace[] = [];
           for (const { workspace, accepted } of installed) {
             if (Result.isFailure(accepted)) {
               rememberDesktopE2eeFailure('account-pairing-accept', accepted.failure);
               if (isUpgradeRequiredFailure(accepted.failure)) {
-                sawUpgradeRequired = true;
+                haltedWorkspaces.push(workspace);
                 continue;
               }
               const code =
@@ -1024,6 +1049,20 @@ export function makeAccountPairing(input: {
               }
               continue;
             }
+            succeededWorkspaces.push(workspace);
+          }
+          if (haltedWorkspaces.length > 0) {
+            for (const workspace of haltedWorkspaces) {
+              yield* sql(
+                store.addJoined(
+                  row.lookup_id,
+                  `halt:${hex(workspace.genesis)}:${workspace.workspaceId}`
+                )
+              );
+            }
+            yield* recordHalt(row.lookup_id);
+          }
+          for (const workspace of succeededWorkspaces) {
             blocked.get(row.lookup_id)?.delete(workspace.workspaceId);
             permanentlyFailed.get(row.lookup_id)?.delete(workspace.workspaceId);
             yield* sql(
@@ -1034,10 +1073,7 @@ export function makeAccountPairing(input: {
             );
             yield* sql(store.addJoined(row.lookup_id, workspace.workspaceId));
           }
-          if (sawUpgradeRequired) {
-            yield* recordHalt(row.lookup_id);
-            return;
-          }
+          if (haltedWorkspaces.length > 0) return;
         }
       })
     );

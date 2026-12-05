@@ -65,6 +65,7 @@ export type E2eeAccountPairingRequestState = {
      * a verified approval arrived without it; `waiting` means none arrived yet. Hosts
      * that do not report it leave it absent. */
     approval?: 'waiting' | 'approved' | 'omitted';
+    upgradeRequired?: boolean;
   })[];
 };
 

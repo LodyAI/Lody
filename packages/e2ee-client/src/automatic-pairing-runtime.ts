@@ -670,16 +670,23 @@ export function makeAutomaticPairingRuntime(options: {
     state: E2eeAccountPairingRequestState | null | undefined,
     workspaceId: string,
     genesisHash: string
-  ) =>
-    Boolean(
-      state?.status === 'upgrade-required' &&
-      state.workspaces.some(
+  ) => {
+    if (state?.status !== 'upgrade-required') return false;
+    const hasExplicitHalts = state.workspaces.some((w) => w.upgradeRequired);
+    if (hasExplicitHalts) {
+      return state.workspaces.some(
         (w) =>
-          (w.workspaceId === workspaceId || w.workspaceId === genesisHash) &&
-          w.state !== 'joined' &&
-          w.approval !== 'omitted'
-      )
+          w.upgradeRequired === true &&
+          (w.workspaceId === workspaceId || w.workspaceId === genesisHash)
+      );
+    }
+    return state.workspaces.some(
+      (w) =>
+        (w.workspaceId === workspaceId || w.workspaceId === genesisHash) &&
+        w.state !== 'joined' &&
+        w.approval !== 'omitted'
     );
+  };
 
   const syncPersistedUpgradeHalt = Effect.fnUntraced(function* (value: RequesterEntry) {
     if (
@@ -689,22 +696,12 @@ export function makeAutomaticPairingRuntime(options: {
       isRequesterUpgradeHalted(value.state)
     )
       return false;
-    const persisted = yield* Effect.result(promise(() => runtime.accountPairingRequest!()));
-    if (Result.isFailure(persisted) || !persisted.success) return false;
+    const persisted = yield* promise(() => runtime.accountPairingRequest!());
+    if (!persisted) return false;
     const expectedLookupId = requesterLookupIdOf(value.state);
-    if (
-      expectedLookupId &&
-      persisted.success.lookupId &&
-      persisted.success.lookupId !== expectedLookupId
-    )
+    if (expectedLookupId && persisted.lookupId && persisted.lookupId !== expectedLookupId)
       return false;
-    if (
-      stateHaltedForWorkspace(
-        persisted.success,
-        value.context.workspaceId,
-        value.context.genesisHash
-      )
-    ) {
+    if (stateHaltedForWorkspace(persisted, value.context.workspaceId, value.context.genesisHash)) {
       settleRequesterTerminal(value, 'upgrade-required');
       return true;
     }
@@ -713,9 +710,12 @@ export function makeAutomaticPairingRuntime(options: {
 
   const requesterTick = Effect.fnUntraced(function* (value: RequesterEntry) {
     if (
-      value.state._tag !== 'Terminal' &&
-      value.state._tag !== 'AdmittedSyncing' &&
-      (yield* now) >= value.context.expiresAt
+      (value.state._tag !== 'Terminal' &&
+        value.state._tag !== 'AdmittedSyncing' &&
+        (yield* now) >= value.context.expiresAt) ||
+      (value.state._tag === 'Terminal' &&
+        value.state.outcome === 'expired' &&
+        value.state.attempted)
     ) {
       if (yield* syncPersistedUpgradeHalt(value)) return snapshotRequester(value);
     }
@@ -910,12 +910,16 @@ export function makeAutomaticPairingRuntime(options: {
     const value = yield* setup.withPermit(
       Effect.gen(function* () {
         for (const other of requesting.values()) {
-          if (
-            other.context.workspaceId !== workspaceId &&
-            !isRequesterAdmitted(other.state) &&
-            !(yield* expiresRequester(other))
-          )
-            return yield* Effect.fail(refuse('pairing-elsewhere'));
+          if (other.context.workspaceId !== workspaceId && !isRequesterAdmitted(other.state)) {
+            if (
+              other.state._tag !== 'Terminal' &&
+              (yield* now) >= other.context.expiresAt &&
+              (yield* syncPersistedUpgradeHalt(other))
+            )
+              continue;
+            if (!(yield* expiresRequester(other)))
+              return yield* Effect.fail(refuse('pairing-elsewhere'));
+          }
         }
         let retained = requesting.get(workspaceId);
         if (retained) yield* syncPersistedUpgradeHalt(retained);
@@ -1001,7 +1005,17 @@ export function makeAutomaticPairingRuntime(options: {
     if (!runtime.inspectAccountPairing || !runtime.approveAccountPairing) return [];
     const clock = yield* now;
     for (const [id, value] of approving) if (value.context.expiresAt <= clock) approving.delete(id);
-    for (const value of requesting.values()) yield* expiresRequester(value);
+    for (const value of requesting.values()) {
+      if (
+        value.state._tag !== 'Terminal' &&
+        value.state._tag !== 'AdmittedSyncing' &&
+        clock >= value.context.expiresAt
+      ) {
+        const synced = yield* Effect.result(syncPersistedUpgradeHalt(value));
+        if (Result.isFailure(synced) || synced.success) continue;
+      }
+      yield* expiresRequester(value);
+    }
     for (const [id, expiry] of notified) if (expiry <= clock) notified.delete(id);
     const rows = (yield* relay.pending()).slice(0, 10);
     const result: E2eeAutomaticPairingReview[] = [];
