@@ -86,6 +86,7 @@ import { usePostHog } from '@/lib/posthog-context';
 import {
   ArrowUp,
   ChevronsUpDown,
+  Cloud,
   Folders,
   FolderOpen,
   CircleSlash2,
@@ -95,6 +96,7 @@ import {
   LockKeyhole,
   Monitor,
   RefreshCw,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
@@ -122,6 +124,7 @@ import {
   settingsSelectedMachineIdAtom,
   showNavigationSidebarAtom,
   cloudMachinesDeveloperGateAtom,
+  requestMachinePairingDialogAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
@@ -178,7 +181,12 @@ import {
   useAutoWakeCloudMachineOnIntent,
   useEnsureCloudMachineAwake,
 } from '@/hooks/use-ensure-cloud-machine-awake';
-import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
+import {
+  buildCloudMachineDisplayInfo,
+  formatCloudMachineDisplayStateLabel,
+  formatCloudMachineShapeCompactLabel,
+  resolveCloudMachineDisplayState,
+} from '@/lib/cloud-machines';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import {
   getChatLandingAgentSelectionsForMachine,
@@ -1001,8 +1009,14 @@ function WorkspaceChatLanding({
   const pendingCloudMachineSelectRef = useRef<MachineId | null>(null);
   const setSettingsSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
   const cloudMachinesDeveloperGate = useAtomValue(cloudMachinesDeveloperGateAtom);
-  const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
-    useWorkspaceCloudMachines();
+  const {
+    machines: cloudMachines,
+    machinesById: cloudMachinesById,
+    wakingMachineIds: wakingCloudMachineIds,
+  } = useWorkspaceCloudMachines();
+  const [requestMachinePairingDialog, setRequestMachinePairingDialog] = useAtom(
+    requestMachinePairingDialogAtom
+  );
   const realOnlineMachineIds = useRealOnlineMachineIds();
   const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
   const provisionCloudMachine = useCloudAction(cloudOperations.cloudMachines.provision);
@@ -2688,6 +2702,12 @@ function WorkspaceChatLanding({
     machinePairing,
     machinePairingStatus,
   ]);
+
+  useEffect(() => {
+    if (!requestMachinePairingDialog) return;
+    setRequestMachinePairingDialog(false);
+    handleAddMachine();
+  }, [handleAddMachine, requestMachinePairingDialog, setRequestMachinePairingDialog]);
 
   useEffect(() => {
     if (
@@ -4769,20 +4789,41 @@ function WorkspaceChatLanding({
   const onlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
   const desktopMachineOptions = useMemo(
     () =>
-      Array.from(reachableMachines.values()).map((machine) => ({
-        value: machine.id,
-        label: machine.name,
-        isPrivate:
-          showProjectSharing && accessByMachineId.get(machine.id)?.sharedWithTeam === false,
-        resources: onlineMachineResources.get(machine.id),
-      })),
-    [accessByMachineId, onlineMachineResources, reachableMachines, showProjectSharing]
+      Array.from(reachableMachines.values()).map((machine) => {
+        const cloudMachine = cloudMachinesById.get(machine.id);
+        return {
+          value: machine.id,
+          label: machine.name,
+          isPrivate:
+            showProjectSharing && accessByMachineId.get(machine.id)?.sharedWithTeam === false,
+          resources: onlineMachineResources.get(machine.id),
+          cloud: cloudMachine
+            ? buildCloudMachineDisplayInfo({
+                cloudMachine,
+                isRealOnline: realOnlineMachineIds.has(machine.id),
+                isWaking: wakingCloudMachineIds.has(machine.id),
+              })
+            : null,
+        };
+      }),
+    [
+      accessByMachineId,
+      cloudMachinesById,
+      onlineMachineResources,
+      reachableMachines,
+      realOnlineMachineIds,
+      showProjectSharing,
+      wakingCloudMachineIds,
+    ]
   );
   // An offline selection stays visible and marked rather than reading as unset.
   const desktopSelectedMachineId =
     selectedMachineState === 'offline' ? selectedMachineId : scopedMachineId;
   const desktopSelectedMachineLabel = desktopSelectedMachineId
     ? machines.get(desktopSelectedMachineId)?.name
+    : null;
+  const desktopSelectedCloudMachine = desktopSelectedMachineId
+    ? (cloudMachinesById.get(desktopSelectedMachineId) ?? null)
     : null;
   const desktopLocalProjectOptions = useMemo(
     () =>
@@ -4848,6 +4889,28 @@ function WorkspaceChatLanding({
               : handleAddMachine
           }
         />
+        {desktopSelectedCloudMachine && desktopSelectedMachineId ? (
+          <Tooltip.Root>
+            <Tooltip.Trigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="mini"
+                  icon
+                  data-testid="chat-cloud-machine-settings"
+                  aria-label={t('cloudMachines.openSettingsAction', 'Cloud machine settings')}
+                  onClick={() => openSettings('machines', { machineId: desktopSelectedMachineId })}
+                />
+              }
+            >
+              <SlidersHorizontal {...stylex.props(composerSurface.glyph12)} aria-hidden="true" />
+            </Tooltip.Trigger>
+            <Tooltip.Content side="top">
+              {t('cloudMachines.openSettingsTooltip', 'Cloud machine power & compute size')}
+            </Tooltip.Content>
+          </Tooltip.Root>
+        ) : null}
         {/* Embedded, the project label is the one that gives way first, but
             never below its icon and a few characters. */}
         <div
@@ -4965,6 +5028,9 @@ function WorkspaceChatLanding({
   const mobileSheetSelectedMachineLabel = mobileProjectSelectedMachineId
     ? (machines.get(mobileProjectSelectedMachineId)?.name ?? null)
     : null;
+  const mobileSheetSelectedCloudMachine = mobileProjectSelectedMachineId
+    ? (cloudMachinesById.get(mobileProjectSelectedMachineId) ?? null)
+    : null;
   const mobileProjectMachines = useMemo(() => {
     const onlineIds = new Set(mobileSheetOnlineMachines.map((machine) => machine.id));
     const localMachineIds = new Set(
@@ -4975,28 +5041,45 @@ function WorkspaceChatLanding({
         (machine) =>
           onlineIds.has(machine.id) ||
           localMachineIds.has(machine.id) ||
+          cloudMachinesById.has(machine.id) ||
           machine.id === mobileProjectSelectedMachineId ||
           machine.id === activeAgentRole?.machineId
       )
-      .map((machine) => ({
-        id: machine.id,
-        name: machine.name,
-        online: onlineIds.has(machine.id),
-        disabledReason:
-          !onlineIds.has(machine.id) && machine.id !== mobileProjectSelectedMachineId
-            ? t('chat.machineSelector.offline', 'Offline')
-            : undefined,
-        resources: onlineIds.has(machine.id) ? onlineMachineResources.get(machine.id) : undefined,
-      }))
+      .map((machine) => {
+        const cloudMachine = cloudMachinesById.get(machine.id);
+        const cloudDisplay = cloudMachine
+          ? buildCloudMachineDisplayInfo({
+              cloudMachine,
+              isRealOnline: realOnlineMachineIds.has(machine.id),
+              isWaking: wakingCloudMachineIds.has(machine.id),
+            })
+          : null;
+        return {
+          id: machine.id,
+          name: machine.name,
+          online: onlineIds.has(machine.id),
+          cloud: cloudDisplay,
+          disabledReason:
+            !cloudMachine &&
+            !onlineIds.has(machine.id) &&
+            machine.id !== mobileProjectSelectedMachineId
+              ? t('chat.machineSelector.offline', 'Offline')
+              : undefined,
+          resources: onlineIds.has(machine.id) ? onlineMachineResources.get(machine.id) : undefined,
+        };
+      })
       .sort((left, right) => left.name.localeCompare(right.name));
   }, [
     activeAgentRole?.machineId,
+    cloudMachinesById,
     machines,
     mobileProjectSelectedMachineId,
     mobileSheetOnlineMachines,
     onlineMachineResources,
+    realOnlineMachineIds,
     t,
     visibleLocalProjectMap,
+    wakingCloudMachineIds,
   ]);
   const mobileProjectFolders = useMemo(
     () =>
@@ -5347,13 +5430,14 @@ function WorkspaceChatLanding({
   const selectedCloudMachine = selectedMachineId
     ? cloudMachinesById.get(selectedMachineId)
     : undefined;
-  const isSelectedCloudMachineWaking = Boolean(
-    selectedMachineId &&
-    selectedCloudMachine &&
-    isReadyCloudMachineLifecycle(selectedCloudMachine.lifecycleState) &&
-    !realOnlineMachineIds.has(selectedMachineId) &&
-    (wakingCloudMachineIds.has(selectedMachineId) || selectedCloudMachine.powerState === 'waking')
-  );
+  const selectedCloudDisplayState =
+    selectedMachineId && selectedCloudMachine
+      ? resolveCloudMachineDisplayState({
+          cloudMachine: selectedCloudMachine,
+          isRealOnline: realOnlineMachineIds.has(selectedMachineId),
+          isWaking: wakingCloudMachineIds.has(selectedMachineId),
+        })
+      : null;
   const visibleComposerStatus = projectGroupStatusMessage
     ? { message: projectGroupStatusMessage, tone: 'warning' as const }
     : (getChatLandingVisibleComposerStatus({
@@ -5364,12 +5448,28 @@ function WorkspaceChatLanding({
           ? { message: selectedMachineProjectStatusMessage, tone: 'warning' }
           : null,
       }) ??
-      (isSelectedCloudMachineWaking
+      (selectedCloudDisplayState === 'waking'
         ? {
             message: t('cloudMachines.wakingIndicator', 'Waking cloud machine…'),
             tone: 'info' as const,
           }
-        : null));
+        : selectedCloudDisplayState === 'updating_spec'
+          ? {
+              message: t(
+                'cloudMachines.updatingSpecIndicator',
+                'Updating cloud machine compute size…'
+              ),
+              tone: 'info' as const,
+            }
+          : selectedCloudDisplayState === 'asleep' || selectedCloudDisplayState === 'stopping'
+            ? {
+                message: t(
+                  'cloudMachines.sleepingHint',
+                  'Cloud machine sleeping · sends will auto-wake it'
+                ),
+                tone: 'info' as const,
+              }
+            : null));
 
   // Rotate the landing heading once per (UTC) day: stable within a day, no
   // flicker across re-renders, no Math.random().
@@ -7317,12 +7417,14 @@ function WorkspaceChatLanding({
                     'chat.mobileNewChat.switchClearsRole',
                     'Changing machine clears the selected Role'
                   )
-                : machine.resources
-                  ? formatMachineResourceText(
-                      machine.resources,
-                      t('chat.machineSelector.diskFreeSuffix', 'free')
-                    )
-                  : undefined),
+                : machine.cloud
+                  ? `${formatCloudMachineShapeCompactLabel(machine.cloud.shape, t)} · ${formatCloudMachineDisplayStateLabel(machine.cloud.displayState, t)}`
+                  : machine.resources
+                    ? formatMachineResourceText(
+                        machine.resources,
+                        t('chat.machineSelector.diskFreeSuffix', 'free')
+                      )
+                    : undefined),
           }))}
           onChange={(id) => {
             setRestoreMobileProject(false);
@@ -7335,10 +7437,28 @@ function WorkspaceChatLanding({
           triggerXstyle={landingStyles.inlineTrigger}
           expansionPanelXstyle={landingStyles.inlinePanel}
           triggerContent={mobileInlineValue(
-            <Monitor {...stylex.props(landingStyles.glyph16)} />,
-            mobileSheetSelectedMachineLabel ?? t('chat.machineSelector.placeholder', 'Machine')
+            mobileSheetSelectedCloudMachine ? (
+              <Cloud {...stylex.props(landingStyles.glyph16)} />
+            ) : (
+              <Monitor {...stylex.props(landingStyles.glyph16)} />
+            ),
+            mobileSheetSelectedCloudMachine
+              ? `${mobileSheetSelectedMachineLabel ?? mobileSheetSelectedCloudMachine.displayName} (${formatCloudMachineShapeCompactLabel(mobileSheetSelectedCloudMachine.shape, t)})`
+              : (mobileSheetSelectedMachineLabel ??
+                  t('chat.machineSelector.placeholder', 'Machine'))
           )}
         />
+        {mobileSheetSelectedCloudMachine && mobileProjectSelectedMachineId ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="mini"
+            onClick={() => openSettings('machines', { machineId: mobileProjectSelectedMachineId })}
+          >
+            <SlidersHorizontal {...stylex.props(landingStyles.glyph16)} aria-hidden="true" />
+            {t('cloudMachines.openSettingsAction', 'Cloud machine settings')}
+          </Button>
+        ) : null}
         <MobileInlinePicker
           id="new-project"
           preserveOptionOrder
@@ -8201,7 +8321,13 @@ function WorkspaceChatLanding({
                     }
                     return result.machine;
                   },
-                  onOpenMachineSettings: () => openSettings('machines'),
+                  onOpenMachineSettings: () =>
+                    openSettings(
+                      'machines',
+                      cloudMachines[0]
+                        ? { machineId: cloudMachines[0].lodyMachineId as MachineId }
+                        : undefined
+                    ),
                   onConfigureAgents: (newMachineId) => {
                     setSettingsSelectedMachineId(newMachineId as MachineId);
                     openSettings('agents');

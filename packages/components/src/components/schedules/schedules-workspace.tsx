@@ -60,6 +60,11 @@ import {
 import { useScheduleDocument, useSchedules } from '@/hooks/use-schedules';
 import { useScheduledMessageContents } from './use-scheduled-message-content';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
+import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
+import { buildCloudMachineDisplayInfo } from '@/lib/cloud-machines';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useOpenSettings } from '@/hooks/use-open-settings';
@@ -217,6 +222,7 @@ function SupportedSchedulesWorkspace({
     (item.scheduledMessage ? scheduledMessageContents.get(item.scheduleId)?.trim() : undefined) ||
     item.title;
   const agents = useAtomValue(getAllAgentConfigAtom);
+  const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
   const localProjects = useVisibleLocalProjects({ includeMachineFlock: true });
   const onlineMachines = useAtomValue(onlineMachineIdsAtom);
   const presenceSync = useAtomValue(lodyPresenceSyncStateAtom);
@@ -254,7 +260,6 @@ function SupportedSchedulesWorkspace({
     },
     []
   );
-  const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
   // ScheduleRepository builds a Mirror over the schedule doc, so the class is
   // lazy-loaded: a static import would keep `loro-crdt` (WASM) in the boot
   // chunk. The repository is null until the module resolves; every consumer
@@ -316,6 +321,8 @@ function SupportedSchedulesWorkspace({
       createScheduleRef.current = null;
     };
   }, [createScheduleRef]);
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm } = useCloudMachineScheduleAlarms();
   const mutate = async <T,>(action: () => Promise<T>): Promise<T | undefined> => {
     try {
       setError(undefined);
@@ -336,16 +343,25 @@ function SupportedSchedulesWorkspace({
         throw new Error(
           t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
         );
+      const nextEnabled = !row.enabled;
+      const now = getServerNow();
       await runtime!.withScheduleStore(row.scheduleId, () =>
         repository.setEnabled({
           scheduleId: row.scheduleId,
-          enabled: !row.enabled,
+          enabled: nextEnabled,
           actorId: user.id,
-          now: getServerNow(),
+          now,
           activationId: uuid(),
           requestId: uuid(),
         })
       );
+      void syncUpsertScheduleAlarm({
+        lodyMachineId: row.machineId,
+        scheduleId: row.scheduleId,
+        enabled: nextEnabled,
+        trigger: row.trigger,
+        activeFrom: now,
+      });
     };
     // Resuming does not re-ask about the permission mode. The mode is chosen and
     // shown in the editor; a second dialog here only trained people to confirm
@@ -442,6 +458,7 @@ function SupportedSchedulesWorkspace({
   ): Promise<void> => {
     const liveRow = currentRunnableRow(item);
     if (!liveRow) return;
+    void ensureCloudMachineAwake(liveRow.machineId, { reason: 'send' });
     await requestRun(liveRow.scheduleId)();
     if (options.notify) {
       toast.success(
@@ -584,21 +601,37 @@ function SupportedSchedulesWorkspace({
   };
   const deleteSchedule = (id: string) => async () => {
     if (!repository || !user) return;
+    const rowMachineId =
+      registry.rows.find((entry) => entry.scheduleId === id)?.machineId ??
+      detail.document?.definition.machineId;
     await runtime!.withScheduleStore(id, () => repository.delete(id, user.id, getServerNow()));
+    if (rowMachineId) {
+      void syncDeleteScheduleAlarm({ lodyMachineId: rowMachineId, scheduleId: id });
+    }
     if (scheduleId === id) open();
   };
   const cancelMessage = (row: ScheduleRegistryRow) => async () => {
     if (!repository || !user) return;
+    const now = getServerNow();
     await runtime!.withScheduleStore(row.scheduleId, () =>
       repository.setEnabled({
         scheduleId: row.scheduleId,
         actorId: user.id,
         enabled: false,
-        now: getServerNow(),
+        now,
         activationId: uuid(),
         requestId: uuid(),
       })
     );
+    const activeFrom =
+      row.trigger.kind === 'once' ? Date.parse(row.trigger.at) || now : (row.activeFrom ?? now);
+    void syncUpsertScheduleAlarm({
+      lodyMachineId: row.machineId,
+      scheduleId: row.scheduleId,
+      enabled: false,
+      trigger: row.trigger,
+      activeFrom,
+    });
   };
   // From the list, idle or new-chat schedules start at once with a toast;
   // bound chats that are running (or whose live status is unknown) confirm first.
@@ -979,6 +1012,10 @@ function ScheduleEditor({
   const user = useAtomValue(userAtom);
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
+  const realOnlineMachineIds = useRealOnlineMachineIds();
+  const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
+    useWorkspaceCloudMachines();
+  const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm } = useCloudMachineScheduleAlarms();
   const local = useVisibleLocalProjects({ includeMachineFlock: true });
   const repos = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
@@ -1019,8 +1056,21 @@ function ScheduleEditor({
           (entry) =>
             entry.ownerUserId === user?.id && agents.some((config) => config.machineId === entry.id)
         )
-        .map((entry) => ({ value: entry.id as MachineId, label: entry.name })),
-    [agents, machines, user?.id]
+        .map((entry) => {
+          const cloudMachine = cloudMachinesById.get(entry.id);
+          return {
+            value: entry.id as MachineId,
+            label: entry.name,
+            cloud: cloudMachine
+              ? buildCloudMachineDisplayInfo({
+                  cloudMachine,
+                  isRealOnline: realOnlineMachineIds.has(entry.id),
+                  isWaking: wakingCloudMachineIds.has(entry.id),
+                })
+              : null,
+          };
+        }),
+    [agents, cloudMachinesById, machines, realOnlineMachineIds, user?.id, wakingCloudMachineIds]
   );
   const [pickedMachineId, setPickedMachineId] = useState<MachineId | null>(null);
   const machineId =
@@ -1211,7 +1261,7 @@ function ScheduleEditor({
     try {
       const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
       const savedAgent = reconcileScheduleAgentRunRef(agent, selected, machine);
-      await runtime.withScheduleStore(
+      const savedDocument = await runtime.withScheduleStore(
         identity.scheduleId,
         () =>
           new ScheduleRepository(runtime.repo, runtime.workspaceId, {
@@ -1238,6 +1288,19 @@ function ScheduleEditor({
           }),
         { create: !document }
       );
+      if (document && document.definition.machineId !== savedDocument.definition.machineId) {
+        void syncDeleteScheduleAlarm({
+          lodyMachineId: document.definition.machineId,
+          scheduleId: savedDocument.definition.scheduleId,
+        });
+      }
+      void syncUpsertScheduleAlarm({
+        lodyMachineId: savedDocument.definition.machineId,
+        scheduleId: savedDocument.definition.scheduleId,
+        enabled: savedDocument.definition.enabled,
+        trigger: savedDocument.definition.trigger,
+        activeFrom: savedDocument.definition.activeFrom,
+      });
       onSaved(identity.scheduleId);
     } catch (e) {
       setError(
@@ -1315,6 +1378,7 @@ function ScheduleEditor({
           : undefined
       }
       stickyFooter
+      targetIsCloudMachine={Boolean(machineId && cloudMachinesById.has(machineId))}
       onCancel={onCancel}
       initial={initial}
       saving={saving}

@@ -639,7 +639,13 @@ function PositionControl({ position }: { position: PermissionPromptPosition }) {
 }
 
 export interface FloatingPermissionRequestProps {
-  onResolved?: (requestId: string, kind: 'permission' | 'elicitation', outcome:Parameters<ReturnType<typeof usePermissionResponse>['respondToPermission']>[2],turnId?:string) => void;
+  onRespond?: () => void;
+  onResolved?: (
+    requestId: string,
+    kind: 'permission' | 'elicitation',
+    outcome: Parameters<ReturnType<typeof usePermissionResponse>['respondToPermission']>[2],
+    turnId?: string
+  ) => void;
   /** Mobile session drawers render outside the workspace keyboard padding. */
   liftAboveKeyboard?: boolean;
   sessionId: SessionId;
@@ -663,6 +669,7 @@ type SendError = { requestId: string; message: string } | null;
  * them, and answering one brings up the next in the same place.
  */
 export function FloatingPermissionRequest({
+  onRespond,
   onResolved,
   liftAboveKeyboard = false,
   sessionId,
@@ -704,6 +711,7 @@ export function FloatingPermissionRequest({
       outcome: Parameters<typeof respondToPermission>[2]
     ) => {
       if (!isReady || sending) return;
+      onRespond?.();
       setSending({ requestId: entry.permission.requestId, optionId });
       setSendError(null);
       try {
@@ -712,7 +720,9 @@ export function FloatingPermissionRequest({
         });
         onResolved?.(
           entry.permission.requestId,
-          entry.isAskUserQuestion ? 'elicitation' : 'permission',outcome,entry.turnId
+          entry.isAskUserQuestion ? 'elicitation' : 'permission',
+          outcome,
+          entry.turnId
         );
       } catch (error) {
         console.error('Failed to respond to permission request:', error);
@@ -727,7 +737,7 @@ export function FloatingPermissionRequest({
         setSending(null);
       }
     },
-    [isReady, onResolved, respondToPermission, sending, sessionId, t]
+    [isReady, onResolved, onRespond, respondToPermission, sending, sessionId, t]
   );
 
   if (!current) return null;

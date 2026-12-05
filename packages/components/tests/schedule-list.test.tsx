@@ -34,10 +34,7 @@ import zh from '../../../locales/zh_CN.json';
 import { ScheduleForm, ScheduleListView } from '../src/components/schedules/schedule-view';
 import { ScheduleDetailHeader } from '../src/components/schedules/schedule-detail';
 import { SchedulesWorkspace } from '../src/components/schedules/schedules-workspace';
-import {
-  WINDOW_DRAG_REGION_CLASS,
-  WINDOWS_CAPTION_PAD_CLASS,
-} from '../src/ui/window-drag-region';
+import { WINDOW_DRAG_REGION_CLASS, WINDOWS_CAPTION_PAD_CLASS } from '../src/ui/window-drag-region';
 import {
   inspectBoundSessionBeforeRun,
   resolveScheduleBoundSessionTarget,
@@ -52,9 +49,12 @@ import {
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { scheduleRegistryAtom } from '../src/atoms/schedules';
 import { currentWorkspaceSlugAtom, userAtom } from '../src/atoms';
+import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 import { agentConfigMetaCacheAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS } from '../src/lib/session-dispatch-state';
-import { TestCloudPlatformProvider } from './test-platform';
+import { PlatformContext } from '@lody/platform/react';
+import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 
 const layout = vi.hoisted(() => ({
   mobile: false,
@@ -711,6 +711,66 @@ describe('Chinese is a product language, not an Intl locale', () => {
     expect(monday).not.toBeNull();
     expect(monday!.getAttribute('aria-label')).toBeTruthy();
   });
+
+  it('shows short-interval auto-sleep hint only for intervals under 10 minutes on a Cloud Machine', () => {
+    render(
+      <ScheduleForm
+        key="short"
+        now={NOW}
+        saving={false}
+        targetIsCloudMachine
+        onSave={() => {}}
+        initial={{
+          title: 'Fast poll',
+          prompt: 'Check health',
+          trigger: { kind: 'interval', everyMs: 5 * 60_000, anchorAt: new Date(NOW).toISOString() },
+          misfire: 'run_once',
+          overlap: 'queue_one',
+        }}
+      />
+    );
+    expect(container.textContent).toContain(zh['schedules.cloudMachineShortIntervalHint']);
+
+    render(
+      <ScheduleForm
+        key="long"
+        now={NOW}
+        saving={false}
+        targetIsCloudMachine
+        onSave={() => {}}
+        initial={{
+          title: 'Long poll',
+          prompt: 'Check health',
+          trigger: {
+            kind: 'interval',
+            everyMs: 15 * 60_000,
+            anchorAt: new Date(NOW).toISOString(),
+          },
+          misfire: 'run_once',
+          overlap: 'queue_one',
+        }}
+      />
+    );
+    expect(container.textContent).not.toContain(zh['schedules.cloudMachineShortIntervalHint']);
+
+    render(
+      <ScheduleForm
+        key="local"
+        now={NOW}
+        saving={false}
+        targetIsCloudMachine={false}
+        onSave={() => {}}
+        initial={{
+          title: 'Local fast poll',
+          prompt: 'Check health',
+          trigger: { kind: 'interval', everyMs: 5 * 60_000, anchorAt: new Date(NOW).toISOString() },
+          misfire: 'run_once',
+          overlap: 'queue_one',
+        }}
+      />
+    );
+    expect(container.textContent).not.toContain(zh['schedules.cloudMachineShortIntervalHint']);
+  });
 });
 
 describe('bound-session pre-run check', () => {
@@ -746,13 +806,14 @@ describe('bound-session pre-run check', () => {
   });
 
   it('classifies presence busy, fresh vs stale pointers, RPC busy/idle, check-to-dispatch race, and failures', async () => {
-    const rpc = vi.fn<
-      (
-        machineId: MachineId,
-        sessionId: SessionId,
-        options?: { timeoutMs?: number }
-      ) => Promise<SessionLiveStatusResponse | null>
-    >();
+    const rpc =
+      vi.fn<
+        (
+          machineId: MachineId,
+          sessionId: SessionId,
+          options?: { timeoutMs?: number }
+        ) => Promise<SessionLiveStatusResponse | null>
+      >();
 
     // 1. Live presence immediately reports busy without waiting for RPC.
     expect(
@@ -918,6 +979,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     sessionId: SessionId
   ) => Promise<SessionLiveStatusResponse | null>;
   let liveStatusCalls: Array<{ machineId: MachineId; sessionId: SessionId }>;
+  let cloudCalls: Array<{ name: string; args: unknown }>;
   let withScheduleStoreOverride:
     | ((id: string, fn: () => Promise<unknown>) => Promise<unknown>)
     | undefined;
@@ -1013,15 +1075,30 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
   };
 
   const mountWorkspace = async (scheduleId?: string) => {
+    const testPlatform = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi: {
+        ...TEST_CLOUD_PLATFORM.cloudApi!,
+        useQuery: () => undefined as never,
+        useMutation: ((op: { name: string }) => async (args: unknown) => {
+          cloudCalls.push({ name: op.name, args });
+          return op.name.includes('delete') ? { deleted: true } : { synced: true };
+        }) as never,
+        useAction: ((op: { name: string }) => async (args: unknown) => {
+          cloudCalls.push({ name: op.name, args });
+          return { status: 'waking', powerState: 'waking' };
+        }) as never,
+      },
+    };
     await act(async () => {
       root.render(
-        <TestCloudPlatformProvider>
+        <PlatformContext.Provider value={testPlatform}>
           <I18nextProvider i18n={i18nInstance}>
             <Provider store={store}>
               <SchedulesWorkspace scheduleId={scheduleId} />
             </Provider>
           </I18nextProvider>
-        </TestCloudPlatformProvider>
+        </PlatformContext.Provider>
       );
     });
     // Wait for lazy ScheduleRepository dynamic import in SchedulesWorkspace.
@@ -1058,6 +1135,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
       ],
     ]);
     liveStatusCalls = [];
+    cloudCalls = [];
     withScheduleStoreOverride = undefined;
     liveStatusResponder = async () => ({
       type: 'session/live-status_response',
@@ -1069,6 +1147,8 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     });
     repo = await LoroRepo.create({});
     store = createStore();
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(setWorkspaceCloudMachinesAtom, { workspaceId, machines: [] });
     store.set(userAtom, { id: 'owner', name: 'Owner' } as never);
     store.set(currentWorkspaceSlugAtom, 'ws-slug');
     store.set(sessionMetaCacheAtom, {
@@ -1135,7 +1215,9 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         el.textContent?.includes(title)
       )!;
     const runBtn = (title: string) =>
-      rowOf(title).querySelector<HTMLButtonElement>(`button[aria-label="${en['schedules.runNow']}"]`)!;
+      rowOf(title).querySelector<HTMLButtonElement>(
+        `button[aria-label="${en['schedules.runNow']}"]`
+      )!;
 
     await act(async () => {
       runBtn('Fresh Chat Task').click();
@@ -1167,7 +1249,9 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
       await mountWorkspace();
 
       const runLabel = i18nInstance.t('schedules.runNow');
-      const runBtn = container.querySelector<HTMLButtonElement>(`button[aria-label="${runLabel}"]`)!;
+      const runBtn = container.querySelector<HTMLButtonElement>(
+        `button[aria-label="${runLabel}"]`
+      )!;
       await act(async () => {
         runBtn.click();
       });
@@ -1435,6 +1519,129 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
       modelId: 'openai/o3-mini',
       configOptionValues: { thinking: 'high' },
     });
+  });
+
+  it('wakes cloud machine on Run now and syncs server schedule alarms on pause and delete without waking', async () => {
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId,
+      machines: [
+        {
+          id: 'cm-cloud-sched',
+          workspaceId,
+          lodyMachineId: machineId,
+          displayName: 'Cloud Sched Box',
+          shape: 'm-4',
+          appliedShape: 'm-4',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    const repository = new ScheduleRepository(repo, workspaceId);
+    await repository.save({
+      scheduleId: 'sched-cloud',
+      activationId: 'act-cloud',
+      activityId: 'ev-cloud',
+      actorId: 'owner',
+      now: NOW,
+      create: true,
+      draft: {
+        title: 'Cloud Hourly Check',
+        prompt: 'Check status',
+        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date(NOW).toISOString() },
+        machineId,
+        agent: { agentConfigId: 'agent-1' },
+        destination: { kind: 'new_session' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+    });
+    await seedSchedule({
+      scheduleId: 'sched-cloud-manual',
+      title: 'Cloud Manual Task',
+      destination: { kind: 'new_session' },
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: await repository.list(),
+      runtimes: [],
+      ready: true,
+    });
+
+    await mountWorkspace();
+
+    const rowOf = (title: string) =>
+      [...container.querySelectorAll('[data-schedule-row]')].find((el) =>
+        el.textContent?.includes(title)
+      )!;
+
+    const pauseLabel = i18nInstance.t('schedules.pause', 'Pause');
+    const pauseBtn = rowOf('Cloud Hourly Check').querySelector<HTMLButtonElement>(
+      `button[aria-label="${pauseLabel}"]`
+    )!;
+    expect(pauseBtn).toBeTruthy();
+    await act(async () => {
+      pauseBtn.click();
+    });
+    await flushUi();
+    expect(cloudCalls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'cloudMachines:upsertScheduleAlarm',
+          args: expect.objectContaining({
+            workspaceId,
+            lodyMachineId: machineId,
+            scheduleId: 'sched-cloud',
+            enabled: false,
+          }),
+        }),
+      ])
+    );
+    expect(cloudCalls.some((c) => c.name === 'cloudMachines:ensureAwake')).toBe(false);
+
+    const runLabel = i18nInstance.t('schedules.runNow');
+    const runBtn = rowOf('Cloud Manual Task').querySelector<HTMLButtonElement>(
+      `button[aria-label="${runLabel}"]`
+    )!;
+    expect(runBtn).toBeTruthy();
+    await act(async () => {
+      runBtn.click();
+    });
+    await flushUi();
+    expect(cloudCalls.some((c) => c.name === 'cloudMachines:ensureAwake')).toBe(true);
+
+    const moreLabel = i18nInstance.t('schedules.more', 'More actions');
+    const moreBtn = rowOf('Cloud Hourly Check').querySelector<HTMLButtonElement>(
+      `button[aria-label="${moreLabel}"]`
+    )!;
+    expect(moreBtn).toBeTruthy();
+    await act(async () => {
+      moreBtn.click();
+    });
+    await flushUi();
+    const deleteMenuItem = [
+      ...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+    ].find((item) => item.textContent?.includes(i18nInstance.t('schedules.delete', 'Delete')));
+    expect(deleteMenuItem).toBeTruthy();
+    await act(async () => {
+      deleteMenuItem!.click();
+    });
+    await flushUi();
+    await clickButtonText(findDialog()!, i18nInstance.t('schedules.delete', 'Delete'));
+    expect(cloudCalls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'cloudMachines:deleteScheduleAlarm',
+          args: { workspaceId, lodyMachineId: machineId, scheduleId: 'sched-cloud' },
+        }),
+      ])
+    );
   });
 });
 

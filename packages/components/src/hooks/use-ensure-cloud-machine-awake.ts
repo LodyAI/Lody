@@ -296,7 +296,7 @@ export type EnsureCloudMachineAwakeOptions = {
   force?: boolean;
 };
 
-/** Debounced, non-blocking wake trigger for ready Tonbo cloud machines. */
+/** Debounced, non-blocking wake trigger for ready cloud machines. */
 export function useEnsureCloudMachineAwake() {
   const store = useStore();
   const cloudAccountAvailable = usePlatformCapability('cloudAccount');

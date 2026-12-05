@@ -12,6 +12,8 @@ import { useState } from 'react';
 import type { ClientHostBindings, LodyClient } from '@lody/plugin-sdk/client';
 import type { SessionId } from '@lody/shared';
 import { useSessionActions } from '../hooks/use-session-actions';
+import { useEnsureCloudMachineAwake } from '../hooks/use-ensure-cloud-machine-awake';
+import { useCloudMachineScheduleAlarms } from '../hooks/use-cloud-machine-schedule-alarms';
 
 export function usePluginCommandBindings(
   workspaceId: string,
@@ -24,6 +26,8 @@ export function usePluginCommandBindings(
   pluginId?: string
 ): Pick<LodyClient, 'execute'> & Pick<ClientHostBindings, 'useLodyCommand'> {
   const { executePluginSessionCommand } = useSessionActions();
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom),
     store = useStore(),
     guard = useSessionManagementGuard(runtime);
@@ -153,7 +157,15 @@ export function usePluginCommandBindings(
         machineId,
         'projectId' in target ? target.projectId : undefined,
         actor!,
-        check
+        check,
+        {
+          onEnabledChanged: (info) => {
+            void syncUpsertScheduleAlarm(info);
+          },
+          onRunNow: (targetMachineId) => {
+            void ensureCloudMachineAwake(targetMachineId, { reason: 'send' });
+          },
+        }
       )) as never;
     }
     if (command.id.startsWith('pinSection'))

@@ -1,10 +1,26 @@
 import type { TFunction } from 'i18next';
 import type {
   CloudMachineLifecycleState,
+  CloudMachinePowerState,
   CloudMachineRedemptionErrorCode,
   CloudMachineShape,
+  CloudMachineSummary,
 } from '@lody/cloud-api';
 import { isConvexError, isConvexUnauthenticatedError } from '@lody/shared';
+
+export type CloudMachineDisplayState =
+  | 'awake'
+  | 'asleep'
+  | 'waking'
+  | 'updating_spec'
+  | 'stopping'
+  | 'error';
+
+export type CloudMachineDisplayInfo = {
+  shape: CloudMachineShape;
+  region: string;
+  displayState: CloudMachineDisplayState;
+};
 
 export type CloudMachineShapeOption = {
   shape: CloudMachineShape;
@@ -26,6 +42,105 @@ export function formatCloudMachineShapeLabel(shape: CloudMachineShape, t: TFunct
       return t('cloudMachines.shapes.m8', '8 vCPU · 16 GB');
     case 'b-16':
       return t('cloudMachines.shapes.b16', '16 vCPU · 32 GB');
+  }
+}
+
+export function formatCloudMachineShapeCompactLabel(
+  shape: CloudMachineShape,
+  t: TFunction
+): string {
+  switch (shape) {
+    case 'm-4':
+      return t('cloudMachines.shapesCompact.m4', '4C · 8G');
+    case 'm-8':
+      return t('cloudMachines.shapesCompact.m8', '8C · 16G');
+    case 'b-16':
+      return t('cloudMachines.shapesCompact.b16', '16C · 32G');
+  }
+}
+
+export function resolveCloudMachineDisplayState(args: {
+  cloudMachine: Pick<CloudMachineSummary, 'lifecycleState' | 'powerState'>;
+  isRealOnline: boolean;
+  isWaking: boolean;
+}): CloudMachineDisplayState {
+  const { cloudMachine, isRealOnline, isWaking } = args;
+  if (cloudMachine.lifecycleState === 'error') {
+    return 'error';
+  }
+  if (cloudMachine.lifecycleState === 'updating_spec') {
+    return 'updating_spec';
+  }
+  if (
+    isWaking ||
+    cloudMachine.powerState === 'waking' ||
+    cloudMachine.lifecycleState === 'provisioning'
+  ) {
+    return 'waking';
+  }
+  if (cloudMachine.powerState === 'stopping') {
+    return 'stopping';
+  }
+  if (cloudMachine.powerState === 'asleep') {
+    return 'asleep';
+  }
+  if (isRealOnline || cloudMachine.powerState === 'awake') {
+    return 'awake';
+  }
+  return 'asleep';
+}
+
+export function buildCloudMachineDisplayInfo(args: {
+  cloudMachine: Pick<CloudMachineSummary, 'lifecycleState' | 'powerState' | 'shape' | 'region'>;
+  isRealOnline: boolean;
+  isWaking: boolean;
+}): CloudMachineDisplayInfo {
+  return {
+    shape: args.cloudMachine.shape,
+    region: args.cloudMachine.region,
+    displayState: resolveCloudMachineDisplayState(args),
+  };
+}
+
+export function formatCloudMachineDisplayStateLabel(
+  state: CloudMachineDisplayState | CloudMachinePowerState | string,
+  t: TFunction
+): string {
+  switch (state) {
+    case 'awake':
+      return t('cloudMachines.powerState.awake', 'Awake');
+    case 'waking':
+      return t('cloudMachines.powerState.waking', 'Waking…');
+    case 'updating_spec':
+      return t('cloudMachines.powerState.updatingSpec', 'Updating compute size…');
+    case 'stopping':
+      return t('cloudMachines.powerState.stopping', 'Stopping…');
+    case 'asleep':
+      return t('cloudMachines.powerState.asleep', 'Sleeping · auto-wakes on use');
+    case 'error':
+      return t('cloudMachines.powerState.error', 'Error');
+    default:
+      return t('cloudMachines.powerState.unknown', 'Unknown');
+  }
+}
+
+export function formatCloudMachineDisplayStateShortLabel(
+  state: CloudMachineDisplayState,
+  t: TFunction
+): string {
+  switch (state) {
+    case 'awake':
+      return t('cloudMachines.powerStateShort.awake', 'Running');
+    case 'asleep':
+      return t('cloudMachines.powerStateShort.asleep', 'Sleeping · auto-wakes');
+    case 'waking':
+      return t('cloudMachines.powerState.waking', 'Waking…');
+    case 'updating_spec':
+      return t('cloudMachines.powerStateShort.updatingSpec', 'Updating size…');
+    case 'stopping':
+      return t('cloudMachines.powerState.stopping', 'Stopping…');
+    case 'error':
+      return t('cloudMachines.powerState.error', 'Error');
   }
 }
 

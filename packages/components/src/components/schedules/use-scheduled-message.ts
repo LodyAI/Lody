@@ -20,6 +20,7 @@ import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useWorkspaceFeatureReason } from '@/hooks/use-workspace-feature';
+import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { toast } from '@/lib/toast';
 import {
@@ -154,6 +155,7 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
   const { key, runtime, user, draft, disabledReason } = shared;
   const token = useAtomValue(authTokenAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
   const [pickerKey, setPickerKey] = useState<string | null>(null);
   const owner = useRef<{ key: string; controller: AbortController } | null>(null);
   useEffect(() => {
@@ -234,7 +236,7 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
           });
           signal.throwIfAborted();
           const prompt = scheduledMessagePrompt(message);
-          await saveScheduledMessage({
+          const saved = await saveScheduledMessage({
             runtime,
             actorId: user.id,
             ...draft,
@@ -249,6 +251,13 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
               agent: args.agent,
               ...SCHEDULED_MESSAGE_POLICY,
             },
+          });
+          void syncUpsertScheduleAlarm({
+            lodyMachineId: saved.definition.machineId,
+            scheduleId: saved.definition.scheduleId,
+            enabled: saved.definition.enabled,
+            trigger: saved.definition.trigger,
+            activeFrom: saved.definition.activeFrom,
           });
         }, owned.controller.signal);
         // The write may have completed after navigation; retire only this draft identity.

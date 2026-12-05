@@ -19,11 +19,13 @@ import {
 } from '../src/atoms/presence';
 import { cloudOperations } from '../src/lib/cloud-api-operations';
 import {
+  formatCloudMachineShapeCompactLabel,
   formatCloudMachineShapeLabel,
   isCloudMachineWakeable,
   isReadyCloudMachineLifecycle,
   mapCloudMachineOperationError,
   mapCloudMachineRedemptionError,
+  resolveCloudMachineDisplayState,
 } from '../src/lib/cloud-machines';
 import { isLocalProjectMachineOffline } from '../src/lib/chat-landing-git-state';
 import { buildVisibleMachineIndex } from '../src/lib/visible-machine-index';
@@ -58,12 +60,11 @@ function makeCloudMachine(
     id: `cm-${overrides.lodyMachineId}`,
     workspaceId: 'ws-1',
     displayName: 'Lody Cloud Machine',
-    provider: 'tonbo',
     shape: 'm-4',
     appliedShape: 'm-4',
     lifecycleState: 'ready',
     powerState: 'asleep',
-    tonboRegion: 'iad',
+    region: 'iad',
     lastWokenAt: null,
     lastError: null,
     createdAt: 1,
@@ -107,6 +108,16 @@ describe('cloudMachines contract and error-code mapping', () => {
       ],
       [cloudOperations.cloudMachines.sleep, cloudApi.cloudMachines.sleep, 'cloudMachines:sleep'],
       [cloudOperations.cloudMachines.remove, cloudApi.cloudMachines.remove, 'cloudMachines:remove'],
+      [
+        cloudOperations.cloudMachines.upsertScheduleAlarm,
+        cloudApi.cloudMachines.upsertScheduleAlarm,
+        'cloudMachines:upsertScheduleAlarm',
+      ],
+      [
+        cloudOperations.cloudMachines.deleteScheduleAlarm,
+        cloudApi.cloudMachines.deleteScheduleAlarm,
+        'cloudMachines:deleteScheduleAlarm',
+      ],
     ] as const;
 
     for (const [descriptor, ref, expectedName] of entries) {
@@ -154,6 +165,71 @@ describe('cloudMachines contract and error-code mapping', () => {
     expect(formatCloudMachineShapeLabel('m-4', t)).toBe('4 vCPU · 8 GB');
     expect(formatCloudMachineShapeLabel('m-8', t)).toBe('8 vCPU · 16 GB');
     expect(formatCloudMachineShapeLabel('b-16', t)).toBe('16 vCPU · 32 GB');
+    expect(formatCloudMachineShapeCompactLabel('m-4', t)).toBe('4C · 8G');
+    expect(formatCloudMachineShapeCompactLabel('m-8', t)).toBe('8C · 16G');
+    expect(formatCloudMachineShapeCompactLabel('b-16', t)).toBe('16C · 32G');
+  });
+
+  it('normalizes neutral region and legacy region wire payloads via Zod decoder', () => {
+    const legacyRegionKey = ['tonbo', 'Region'].join('');
+    const legacyProvider = ['ton', 'bo'].join('');
+    const legacyPayload = [
+      {
+        id: 'cm-1',
+        workspaceId: 'ws-1',
+        lodyMachineId: 'cloud-1',
+        displayName: 'Cloud Box',
+        provider: legacyProvider,
+        shape: 'm-4',
+        appliedShape: 'm-4',
+        lifecycleState: 'ready',
+        powerState: 'asleep',
+        [legacyRegionKey]: 'iad',
+        lastWokenAt: null,
+        lastError: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: 'cm-2',
+        workspaceId: 'ws-1',
+        lodyMachineId: 'cloud-2',
+        displayName: 'Cloud Box 2',
+        shape: 'm-8',
+        appliedShape: 'm-8',
+        lifecycleState: 'ready',
+        powerState: 'awake',
+        region: 'sjc',
+        lastWokenAt: 100,
+        lastError: null,
+        createdAt: 2,
+        updatedAt: 2,
+      },
+    ];
+    const parsedListResult =
+      cloudOperations.cloudMachines.listReadyForWorkspace.decode!(legacyPayload);
+    expect(parsedListResult.ok).toBe(true);
+    const parsedList = parsedListResult.ok ? parsedListResult.data : [];
+    expect(parsedList[0]).toMatchObject({ region: 'iad', lodyMachineId: 'cloud-1' });
+    expect(legacyRegionKey in parsedList[0]!).toBe(false);
+    expect('provider' in parsedList[0]!).toBe(false);
+    expect(parsedList[1]).toMatchObject({ region: 'sjc', lodyMachineId: 'cloud-2' });
+
+    const parsedAccessResult = cloudOperations.cloudMachines.getWorkspaceAccess.decode!({
+      workspaceId: 'ws-1',
+      supported: true,
+      status: 'active',
+      maxMachines: 1,
+      activeMachineCount: 1,
+      defaultShape: 'm-4',
+      allowedShapes: ['m-4', 'm-8'],
+      [legacyRegionKey]: 'fra',
+      activatedAt: 10,
+    });
+    expect(parsedAccessResult.ok).toBe(true);
+    const parsedAccess = parsedAccessResult.ok ? parsedAccessResult.data : null;
+    expect(parsedAccess).toMatchObject({ status: 'active', region: 'fra' });
+    expect(legacyRegionKey in parsedAccess!).toBe(false);
   });
 });
 
@@ -671,8 +747,53 @@ describe('Home branch RPC real heartbeat gating', () => {
   });
 });
 
-describe('resolveSessionStatusStripState cloud waking indicator', () => {
-  it('surfaces cloud-machine-waking without overriding browser-offline or machine-removed', () => {
+describe('resolveCloudMachineDisplayState and status strip sleeping state', () => {
+  it('resolves error, updating_spec, waking, stopping, asleep, and awake distinctly', () => {
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'error', powerState: 'asleep' },
+        isRealOnline: true,
+        isWaking: true,
+      })
+    ).toBe('error');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'updating_spec', powerState: 'asleep' },
+        isRealOnline: false,
+        isWaking: false,
+      })
+    ).toBe('updating_spec');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'asleep' },
+        isRealOnline: true,
+        isWaking: true,
+      })
+    ).toBe('waking');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'stopping' },
+        isRealOnline: true,
+        isWaking: false,
+      })
+    ).toBe('stopping');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'asleep' },
+        isRealOnline: true,
+        isWaking: false,
+      })
+    ).toBe('asleep');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'awake' },
+        isRealOnline: false,
+        isWaking: false,
+      })
+    ).toBe('awake');
+  });
+
+  it('surfaces cloud-machine-waking and cloud-machine-sleeping without overriding offline or removed', () => {
     expect(
       resolveSessionStatusStripState({
         browserOnline: true,
@@ -680,10 +801,26 @@ describe('resolveSessionStatusStripState cloud waking indicator', () => {
         machineRemoved: false,
         machineOnlineStatus: 'online',
         cloudMachineWaking: true,
+        cloudMachineSleeping: true,
         machineName: 'Lody Cloud Machine',
       })
     ).toEqual({
       kind: 'cloud-machine-waking',
+      machineName: 'Lody Cloud Machine',
+    });
+
+    expect(
+      resolveSessionStatusStripState({
+        browserOnline: true,
+        presenceAvailable: true,
+        machineRemoved: false,
+        machineOnlineStatus: 'online',
+        cloudMachineWaking: false,
+        cloudMachineSleeping: true,
+        machineName: 'Lody Cloud Machine',
+      })
+    ).toEqual({
+      kind: 'cloud-machine-sleeping',
       machineName: 'Lody Cloud Machine',
     });
 

@@ -3,9 +3,11 @@ import {
   getServerNow,
   machineSupportsSchedulesProtocol,
   type MachineId,
+  type ScheduleTrigger,
 } from '@lody/shared';
 import { scheduleCommandInputs as inputs } from '@lody/shared/commands/host-commands';
 import type { WorkspaceRuntime } from '../atoms/runtime';
+
 export async function executeScheduleCommand(
   runtime: WorkspaceRuntime,
   id: keyof typeof inputs,
@@ -13,7 +15,17 @@ export async function executeScheduleCommand(
   machineId: string,
   projectId: string | undefined,
   actor: string,
-  check: () => void
+  check: () => void,
+  hooks?: {
+    onEnabledChanged?: (info: {
+      lodyMachineId: string;
+      scheduleId: string;
+      enabled: boolean;
+      trigger: ScheduleTrigger;
+      activeFrom: number;
+    }) => void;
+    onRunNow?: (lodyMachineId: string) => void;
+  }
 ) {
   await runtime.waitForContentAdmission?.();
   check();
@@ -45,14 +57,25 @@ export async function executeScheduleCommand(
         throw Error('Machine schedule protocol unavailable');
     }
     check();
-    const base = { scheduleId: args.scheduleId, actorId: actor, now: getServerNow() };
-    if (enabled !== undefined)
-      return repository.setEnabled({
+    const now = getServerNow();
+    const base = { scheduleId: args.scheduleId, actorId: actor, now };
+    if (enabled !== undefined) {
+      await repository.setEnabled({
         ...base,
         enabled,
         activationId: crypto.randomUUID(),
         requestId: crypto.randomUUID(),
       });
+      hooks?.onEnabledChanged?.({
+        lodyMachineId: def.machineId,
+        scheduleId: args.scheduleId,
+        enabled,
+        trigger: def.trigger,
+        activeFrom: enabled ? now : def.activeFrom,
+      });
+      return undefined;
+    }
+    hooks?.onRunNow?.(def.machineId);
     await repository.requestRun({ ...base, manualRunId: crypto.randomUUID() });
     return {};
   });

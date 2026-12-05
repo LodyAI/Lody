@@ -37,6 +37,11 @@ import { useScheduleDocument, useSchedules } from '@/hooks/use-schedules';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
+import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
+import {
+  isShortIntervalForCloudRecurrence,
+  useCloudMachineScheduleAlarms,
+} from '@/hooks/use-cloud-machine-schedule-alarms';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Tabs } from '@lody/ui/tabs';
@@ -297,6 +302,8 @@ export function ScheduleProposalNotice({
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
   const { roles } = useWorkspaceAgentRoles();
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
+  const { machinesById: cloudMachinesById } = useWorkspaceCloudMachines();
+  const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
   const local = useVisibleLocalProjects({ includeMachineFlock: true });
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -454,7 +461,7 @@ export function ScheduleProposalNotice({
         // write cannot create two schedules.
         const scheduleId = meta.proposalId;
         const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-        await runtime.withScheduleStore(
+        const saved = await runtime.withScheduleStore(
           scheduleId,
           () =>
             new ScheduleRepository(runtime.repo, runtime.workspaceId, {
@@ -482,6 +489,13 @@ export function ScheduleProposalNotice({
             }),
           { create: true }
         );
+        void syncUpsertScheduleAlarm({
+          lodyMachineId: saved.definition.machineId,
+          scheduleId: saved.definition.scheduleId,
+          enabled: saved.definition.enabled,
+          trigger: saved.definition.trigger,
+          activeFrom: saved.definition.activeFrom,
+        });
         await writeOutcome({ ...meta, outcome: 'created', scheduleId });
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
@@ -499,6 +513,7 @@ export function ScheduleProposalNotice({
     runtime,
     session,
     sessionId,
+    syncUpsertScheduleAlarm,
     target,
     title,
     user,
@@ -646,6 +661,9 @@ export function ScheduleProposalNotice({
                 onChange={(next) => setEdit({ ...edit, recurrence: next })}
                 now={getServerNow()}
                 timeZone={machineTimeZone}
+                targetIsCloudMachine={Boolean(
+                  target && cloudMachinesById.has(target.agentConfig.machineId)
+                )}
               />
             )}
           </div>
@@ -666,6 +684,18 @@ export function ScheduleProposalNotice({
           </div>
         ))}
       </dl>
+      {!editing &&
+      recurrence &&
+      target &&
+      cloudMachinesById.has(target.agentConfig.machineId) &&
+      isShortIntervalForCloudRecurrence(recurrence) ? (
+        <p role="note" {...stylex.props(styles.reason)}>
+          {t(
+            'schedules.cloudMachineShortIntervalHint',
+            'Cloud machines sleep automatically after 5 minutes of idle time. Intervals under 10 minutes will keep this cloud machine running continuously.'
+          )}
+        </p>
+      ) : null}
       {reasons.length ? (
         <ul {...stylex.props(styles.reasons)} aria-live="polite">
           {reasons.map((reason) => (
@@ -723,6 +753,7 @@ export function ScheduleEditProposalNotice({
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
   const local = useVisibleLocalProjects({ includeMachineFlock: true });
   const { document, ready } = useScheduleDocument(meta.outcome ? undefined : meta.scheduleId);
+  const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
   const registry = useSchedules();
   const [busy, setBusy] = useState(false);
   const { patch } = meta;
@@ -751,7 +782,7 @@ export function ScheduleEditProposalNotice({
         if (await readOutcome()) return;
         if (outcome === 'applied') {
           const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-          await runtime.withScheduleStore(meta.scheduleId, async () => {
+          const saved = await runtime.withScheduleStore(meta.scheduleId, async () => {
             const repository = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
               protectedContent: runtime.contentMode === 'e2ee',
               signDeclaration: runtime.signScheduleDeclaration,
@@ -769,7 +800,7 @@ export function ScheduleEditProposalNotice({
               activityId
             );
             if (!draft) throw new Error(stale);
-            await repository.save({
+            return repository.save({
               scheduleId: meta.scheduleId,
               draft,
               actorId: user.id,
@@ -777,6 +808,13 @@ export function ScheduleEditProposalNotice({
               activationId: uuid(),
               activityId,
             });
+          });
+          void syncUpsertScheduleAlarm({
+            lodyMachineId: saved.definition.machineId,
+            scheduleId: saved.definition.scheduleId,
+            enabled: saved.definition.enabled,
+            trigger: saved.definition.trigger,
+            activeFrom: saved.definition.activeFrom,
           });
         } else if (notOwner) {
           throw new Error(t('schedules.ownerOnly', 'Only the schedule owner can save changes.'));

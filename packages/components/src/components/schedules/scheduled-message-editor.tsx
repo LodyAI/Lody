@@ -23,6 +23,7 @@ import { userAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
+import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
 import { ChatComposer } from '@/components/chat/chat-composer';
 import { formatFileSize } from '@/lib/session-file-presentation';
 import { splitImageAndFileAttachments } from '@/lib/file-drop';
@@ -75,6 +76,7 @@ export function ScheduledMessageEditor({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [progress, setProgress] = useState<number | null>(null);
+  const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
   const fileInput = useRef<HTMLInputElement>(null);
   const [identity] = useState(() => ({
     activationId: crypto.randomUUID(),
@@ -159,7 +161,7 @@ export function ScheduledMessageEditor({
           overlapPolicy,
           retryPolicy,
         } = document.definition;
-        await saveScheduledMessage({
+        const saved = await saveScheduledMessage({
           runtime,
           actorId: user.id,
           scheduleId,
@@ -177,6 +179,13 @@ export function ScheduledMessageEditor({
             message,
             trigger: { kind: 'once', at },
           },
+        });
+        void syncUpsertScheduleAlarm({
+          lodyMachineId: saved.definition.machineId,
+          scheduleId: saved.definition.scheduleId,
+          enabled: saved.definition.enabled,
+          trigger: saved.definition.trigger,
+          activeFrom: saved.definition.activeFrom,
         });
       });
       onSaved();

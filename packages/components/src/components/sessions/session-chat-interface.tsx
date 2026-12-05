@@ -242,7 +242,8 @@ import {
   useAutoWakeCloudMachineOnIntent,
   useEnsureCloudMachineAwake,
 } from '@/hooks/use-ensure-cloud-machine-awake';
-import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
+import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
+import { buildCloudMachineDisplayInfo } from '@/lib/cloud-machines';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
@@ -3162,13 +3163,21 @@ export const SessionChatInterface = memo(
     const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
       useWorkspaceCloudMachines();
     const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+    const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
     const sessionCloudMachine = cloudMachinesById.get(session.machineId);
-    const isSessionCloudMachineWaking = Boolean(
-      sessionCloudMachine &&
-      isReadyCloudMachineLifecycle(sessionCloudMachine.lifecycleState) &&
-      !realOnlineMachineIds.has(session.machineId) &&
-      (wakingCloudMachineIds.has(session.machineId) || sessionCloudMachine.powerState === 'waking')
-    );
+    const sessionCloudDisplay = sessionCloudMachine
+      ? buildCloudMachineDisplayInfo({
+          cloudMachine: sessionCloudMachine,
+          isRealOnline: realOnlineMachineIds.has(session.machineId),
+          isWaking: wakingCloudMachineIds.has(session.machineId),
+        })
+      : null;
+    const isSessionCloudMachineWaking =
+      sessionCloudDisplay?.displayState === 'waking' ||
+      sessionCloudDisplay?.displayState === 'updating_spec';
+    const isSessionCloudMachineSleeping =
+      sessionCloudDisplay?.displayState === 'asleep' ||
+      sessionCloudDisplay?.displayState === 'stopping';
 
     useAutoWakeCloudMachineOnIntent({
       intentKey: `${session.id}:${session.machineId}`,
@@ -3731,6 +3740,7 @@ export const SessionChatInterface = memo(
           machineRemoved: isMachineRemoved,
           machineOnlineStatus: sessionMachineOnlineStatus,
           cloudMachineWaking: isSessionCloudMachineWaking,
+          cloudMachineSleeping: isSessionCloudMachineSleeping,
           machineName: sessionMachine?.name ?? null,
         }),
       [
@@ -3738,6 +3748,7 @@ export const SessionChatInterface = memo(
         presenceAvailable,
         isMachineRemoved,
         sessionMachineOnlineStatus,
+        isSessionCloudMachineSleeping,
         isSessionCloudMachineWaking,
         sessionMachine?.name,
       ]
@@ -6580,7 +6591,7 @@ export const SessionChatInterface = memo(
         setScheduledTimeEdit(null);
         const definition = document.definition;
         try {
-          await saveScheduledMessage({
+          const saved = await saveScheduledMessage({
             runtime,
             actorId: currentUser.id,
             scheduleId: item.scheduleId,
@@ -6600,11 +6611,18 @@ export const SessionChatInterface = memo(
               trigger: { kind: 'once', at },
             },
           });
+          void syncUpsertScheduleAlarm({
+            lodyMachineId: saved.definition.machineId,
+            scheduleId: saved.definition.scheduleId,
+            enabled: saved.definition.enabled,
+            trigger: saved.definition.trigger,
+            activeFrom: saved.definition.activeFrom,
+          });
         } catch {
           toast.error(t('scheduledMessage.saveError'));
         }
       },
-      [currentUser, runtime, scheduledTimeEdit, t]
+      [currentUser, runtime, scheduledTimeEdit, syncUpsertScheduleAlarm, t]
     );
 
     const cancelScheduledMessage = useCallback(
@@ -6612,6 +6630,7 @@ export const SessionChatInterface = memo(
         if (!runtime || !currentUser) return false;
         try {
           const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
+          const now = getServerNow();
           await runtime.withScheduleStore(item.scheduleId, () =>
             new ScheduleRepository(runtime.repo, runtime.workspaceId, {
               protectedContent: runtime.contentMode === 'e2ee',
@@ -6620,18 +6639,25 @@ export const SessionChatInterface = memo(
               scheduleId: item.scheduleId,
               actorId: currentUser.id,
               enabled: false,
-              now: getServerNow(),
+              now,
               activationId: uuidv4(),
               requestId: uuidv4(),
             })
           );
+          void syncUpsertScheduleAlarm({
+            lodyMachineId: session.machineId,
+            scheduleId: item.scheduleId,
+            enabled: false,
+            trigger: { kind: 'once', at: new Date(item.at).toISOString() },
+            activeFrom: item.at || now,
+          });
           return true;
         } catch {
           toast.error(t('scheduledMessage.saveError'));
           return false;
         }
       },
-      [currentUser, runtime, t]
+      [currentUser, runtime, session.machineId, syncUpsertScheduleAlarm, t]
     );
 
     const scheduledMessageDisabledReason =
@@ -8401,6 +8427,9 @@ export const SessionChatInterface = memo(
 
                       {/* The one place a pending permission request is answered; it stands in for the composer. */}
                       <FloatingPermissionRequest
+                        onRespond={() => {
+                          void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+                        }}
                         onResolved={(requestId, kind, outcome, turnId) => {
                           if (workspaceId) {
                             const { workspace, session: ref } = eventRefs(workspaceId, session);
@@ -8457,6 +8486,7 @@ export const SessionChatInterface = memo(
                                   sessionMachine.ownerUserId === currentUser.id,
                                 isCurrent: localMachineId ? isLocalSession : undefined,
                                 onlineStatus: sessionMachineOnlineStatus,
+                                cloud: sessionCloudDisplay,
                               }
                             : null
                         }
