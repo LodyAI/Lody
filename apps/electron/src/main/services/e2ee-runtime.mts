@@ -55,6 +55,7 @@ import {
   inspectContentFrame,
   exportVerifiedState,
   hashRecordBytes,
+  historicalDeviceIdentity,
   ledgerStateDigest,
   checkLedgerCommand,
   hasVerifiedTip,
@@ -2083,11 +2084,14 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               const target = state.devices.get(
                 deviceIdHex(deviceIdOf(decoded.success.body.operation.keyBundle))
               )
-              const signer = state.devices.get(deviceIdHex(decoded.success.body.signer))
+              const own = state.devices.get(deviceIdHex(device.ledgerSigner.deviceId))
+              const signer = historicalDeviceIdentity(view, decoded.success.body.signer)
               return Boolean(
                 target?.kind === 'personal' &&
-                signer &&
-                target.membershipId.equals(signer.membershipId) &&
+                own?.kind === 'personal' &&
+                Result.isSuccess(signer) &&
+                target.membershipId.equals(own.membershipId) &&
+                target.membershipId.equals(signer.success.memberInstance) &&
                 state.members.has(hex(target.membershipId.toBytes()))
               )
             }),

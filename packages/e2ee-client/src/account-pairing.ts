@@ -514,11 +514,12 @@ export function makeAccountPairing(input: {
   /** Per request: whether a verified approval arrived, and the genesis set it covers.
    * Kept across polls so a later failed claim never forgets an approval already seen. */
   const coverage = new Map<string, { seen: boolean; approved: Set<string> }>();
-  /** Exact approvals per request whose `approverDeviceId` this device already matched with
-   * the signer of the first row's admission. The first workspace leaves the requester list
-   * once it joins, so later rounds for the remaining rows rely on this check. In memory,
-   * like the request secret it depends on. */
-  const verifiedApprovals = new Map<string, Set<string>>();
+  /** Verified first-row admission signers per request, keyed by
+   * `(requestDigest, firstRow.genesis, firstRow.admissionRecordHash)` -> signer hex.
+   * The first workspace leaves the requester list once it joins, so a later full
+   * approval `[A, B]` after a partial `[A]` still verifies `approverDeviceId`
+   * against the cached signer. In memory, like the request secret it depends on. */
+  const verifiedSigners = new Map<string, Map<string, string>>();
   /** Each workspace this device listed for pairing, by genesis. A workspace that
    * joined needs no pairing afterwards and leaves the requester list, while the
    * request still names it. */
@@ -551,6 +552,7 @@ export function makeAccountPairing(input: {
         if (role === 'requester') secrets.get(lookupId)?.fill(0);
         secrets.delete(lookupId);
         permanentlyFailed.delete(lookupId);
+        verifiedSigners.delete(lookupId);
       })
     );
   const withKeys = <A, E, R>(
@@ -801,13 +803,16 @@ export function makeAccountPairing(input: {
             continue;
           // The approval is accepted only while this device's own expiry holds.
           if (Result.isFailure(checkPairingRequestLifetime(request, now()))) return;
-          const verified = verifiedApprovals.get(row.lookup_id) ?? new Set<string>();
-          if (!verified.has(published.approvalHex)) {
-            const first = approval.success.rows[0];
+          const first = approval.success.rows[0];
+          if (!first) continue;
+          const signerKey = `${hex(digest)}:${hex(first.genesis)}:${hex(first.admissionRecordHash)}`;
+          const verified = verifiedSigners.get(row.lookup_id) ?? new Map<string, string>();
+          let signerHex = verified.get(signerKey);
+          if (signerHex === undefined) {
             const firstWorkspace = workspaces.find(
-              (item) => first && hex(item.genesis) === hex(first.genesis)
+              (item) => hex(item.genesis) === hex(first.genesis)
             );
-            if (!first || !firstWorkspace) continue;
+            if (!firstWorkspace) continue;
             const signer = yield* Effect.result(
               firstWorkspace.admissionSigner(first.admissionRecordHash)
             );
@@ -815,10 +820,11 @@ export function makeAccountPairing(input: {
               rememberDesktopE2eeFailure('account-pairing-approver', signer.failure);
               continue;
             }
-            if (hex(signer.success) !== hex(approval.success.approverDeviceId)) continue;
-            verified.add(published.approvalHex);
-            verifiedApprovals.set(row.lookup_id, verified);
+            signerHex = hex(signer.success);
+            verified.set(signerKey, signerHex);
+            verifiedSigners.set(row.lookup_id, verified);
           }
+          if (signerHex !== hex(approval.success.approverDeviceId)) continue;
           const covers = coverage.get(row.lookup_id) ?? { seen: false, approved: new Set() };
           covers.seen = true;
           for (const approved of approval.success.rows)

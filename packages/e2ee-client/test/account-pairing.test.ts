@@ -1792,4 +1792,42 @@ describe('account pairing approval v2 (formats-v1 §17.2)', () => {
     await Effect.runPromise(requester.accountPairingRequest());
     expect(installed).toEqual([first, second]);
   });
+
+  it('installs the second workspace when a partial approval [A] is followed by a full approval [A, B]', async () => {
+    const bytes = (value: string) => Uint8Array.from(Buffer.from(value, 'hex'));
+    const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
+    const [firstWs, secondWs] = pairingV2.workspaces;
+    const { requester, published, installed } = vectorRequester();
+    await Effect.runPromise(
+      requester.requestAccountPairing({ expiresAt: pairingV2.request.expiresAt })
+    );
+    const keys = Result.getOrThrow(derivePairingKeys(bytes(pairingV2.secret)));
+    const partial = pairingApprovalOf(bytes(pairingV2.request.requestDigest), [
+      {
+        genesis: bytes(firstWs!.genesis),
+        approver: bytes(firstWs!.approverDeviceId),
+        record: bytes(firstWs!.admissionRecordHex),
+      },
+    ]);
+    published.push({
+      approvalHex: hex(Result.getOrThrow(encodePairingApproval(partial))),
+      approvalTagHex: hex(Result.getOrThrow(pairingApprovalTag(keys, partial))),
+    });
+    await Effect.runPromise(requester.accountPairingRequest());
+    expect(installed).toEqual([firstWs!.name]);
+
+    const wrong = pairingV2.invalidCases.find(
+      (item) => item.name === 'approval-wrong-approver-second-row'
+    )!;
+    published.push({ approvalHex: wrong.approvalBytes!, approvalTagHex: wrong.approvalTag! });
+    await Effect.runPromise(requester.accountPairingRequest());
+    expect(installed).toEqual([firstWs!.name]);
+
+    published.push({
+      approvalHex: pairingV2.approval.approvalBytes,
+      approvalTagHex: pairingV2.approval.approvalTag,
+    });
+    await Effect.runPromise(requester.accountPairingRequest());
+    expect(installed).toEqual([firstWs!.name, secondWs!.name]);
+  });
 });

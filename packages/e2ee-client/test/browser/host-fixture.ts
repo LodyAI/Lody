@@ -1481,6 +1481,66 @@ export async function invoke(action: string) {
               unadmitted: yield* session!.accountApproval.original(yield* evidenceOf(18, 19, 0x63)),
             };
           }
+          case 'accountApproveOriginalAfterSignerRevoked': {
+            const genesis = Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash)));
+            const membershipId = Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId)));
+            const device4 = yield* importBrowserDevice({
+              signingPrivate: new Uint8Array(32).fill(20),
+              encryptionPrivate: new Uint8Array(32).fill(21),
+            }).pipe(Scope.provide(scope));
+            const device4Ledger = yield* ledgerSignerOf(device4, 0x64);
+            const proof4 = yield* prepareDeviceAdmission({
+              genesis,
+              membershipId,
+              kind: 'personal',
+              signer: device4Ledger,
+            });
+            const admit4 = yield* signLedgerRecord(
+              Result.getOrThrow(
+                prepareLedgerCommand(
+                  view(),
+                  Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)),
+                  {
+                    _tag: 'AdmitDevice',
+                    kind: 'personal',
+                    keyBundle: Result.getOrThrow(evidenceKeyBundle(proof4.evidence)),
+                    possessionDigest: possessionDigestOf(proof4.evidence),
+                  }
+                )
+              ),
+              ownerLedger
+            );
+            records.push(admit4);
+            const device3 = yield* importBrowserDevice({
+              signingPrivate: new Uint8Array(32).fill(14),
+              encryptionPrivate: new Uint8Array(32).fill(15),
+            }).pipe(Scope.provide(scope));
+            const device3Ledger = yield* ledgerSignerOf(device3, 0x61);
+            const revokeOwner = yield* signLedgerRecord(
+              Result.getOrThrow(
+                prepareLedgerCommand(
+                  view(),
+                  Result.getOrThrow(Bytes.deviceId(device3Ledger.deviceId)),
+                  {
+                    _tag: 'RevokeDevice',
+                    target: Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)),
+                  }
+                )
+              ),
+              device3Ledger
+            );
+            records.push(revokeOwner);
+            retain();
+            const settledWithRefresh = yield* session!.accountApproval.settle(admit4, true);
+            const redelivered = yield* session!.accountApproval.original({
+              possessionEvidence: proof4.evidence,
+            });
+            return {
+              settledWithRefresh,
+              onLedger: redelivered !== null && toHex(redelivered) === toHex(admit4),
+              settled: redelivered && (yield* session!.accountApproval.settle(redelivered, false)),
+            };
+          }
           case 'accountApproveRace': {
             const fresh = yield* importBrowserDevice({
               signingPrivate: new Uint8Array(32).fill(16),

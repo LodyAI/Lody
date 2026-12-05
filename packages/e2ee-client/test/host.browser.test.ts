@@ -106,6 +106,13 @@ it.each(['chromium', 'webkit'] as const)(
       const original = await call(page, 'accountApproveOriginal');
       expect(original.ok, JSON.stringify(original)).toBe(true);
       expect(original.value).toEqual({ onLedger: true, settled: 'committed', unadmitted: null });
+      const afterRevoke = await call(page, 'accountApproveOriginalAfterSignerRevoked');
+      expect(afterRevoke.ok, JSON.stringify(afterRevoke)).toBe(true);
+      expect(afterRevoke.value).toEqual({
+        settledWithRefresh: 'committed',
+        onLedger: true,
+        settled: 'committed',
+      });
     } finally {
       await context?.close();
       await rm(dir, { recursive: true, force: true });

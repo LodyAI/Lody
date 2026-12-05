@@ -33,6 +33,7 @@ import {
   decodeRecord,
   hashRecordBytes,
   hasVerifiedRecordHash,
+  historicalDeviceIdentity,
   checkLedgerCommand,
   prepareLedgerCommand,
   signLedgerRecord,
@@ -1380,10 +1381,15 @@ export const openPersonalSession = Effect.fnUntraced(function* (
                 return signed.previousHash.equals(view.head)
                   ? ('unknown' as const)
                   : ('lost' as const);
-              const signer = view.inspectState().devices.get(deviceIdHex(signed.signer));
+              const state = view.inspectState();
+              const own = state.devices.get(selfDevice);
+              const signer = historicalDeviceIdentity(view, signed.signer);
               return admittedDevice?.kind === 'personal' &&
-                signer !== undefined &&
-                admittedDevice.membershipId.equals(signer.membershipId)
+                own?.kind === 'personal' &&
+                Result.isSuccess(signer) &&
+                admittedDevice.membershipId.equals(own.membershipId) &&
+                admittedDevice.membershipId.equals(signer.success.memberInstance) &&
+                state.members.has(toHex(admittedDevice.membershipId.toBytes()))
                 ? ('committed' as const)
                 : ('lost' as const);
             })

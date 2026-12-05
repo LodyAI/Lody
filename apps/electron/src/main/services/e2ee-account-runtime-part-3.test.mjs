@@ -952,6 +952,73 @@ void test('a newer request for keys already admitted receives the admission stil
   assert.equal(opened.deviceKind, 'personal')
 })
 
+void test('another active device of the same member redelivers a still-valid admission after the original approver was revoked', async (t) => {
+  const { f, approver, newDevice, genesisHash, requester, approving, appended, hostFor } =
+    await accountPairingFixture(t)
+  const approveWith = async (host, request) => {
+    const preview = await Effect.runPromise(host.inspectAccountPairing(request.pairingString))
+    return Effect.runPromise(
+      host.approveAccountPairing({
+        pairingString: request.pairingString,
+        requestId: preview.requestId,
+        workspaceIds: [f.workspaceId]
+      })
+    )
+  }
+  const secondApprover = await f.open('apprvr-2')
+  const secondRequester = hostFor(secondApprover, 'account-pairing-req2.sqlite')
+  const pairSecond = await Effect.runPromise(secondRequester.requestAccountPairing({}))
+  assert.deepEqual((await approveWith(approving, pairSecond)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  const secondJoined = await Effect.runPromise(secondRequester.accountPairingRequest())
+  assert.equal(secondJoined.status, 'joined')
+
+  const earlier = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.deepEqual((await approveWith(approving, earlier)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  const appendsBeforeRevoke = appended.length
+
+  const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHash, 'hex')))
+  const ledger = await Effect.runPromise(approver.host.ledgerView(f.workspaceId))
+  const records = ledger.recordsHex.map((value) => Buffer.from(value, 'hex'))
+  const view = Result.getOrThrow(
+    verifyLedger({
+      anchor: genesis,
+      records,
+      checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+    })
+  )
+  const firstSigner = await Effect.runPromise(approver.custody.openDevice(genesis))
+  const secondSigner = await Effect.runPromise(secondApprover.custody.openDevice(genesis))
+  const revoke = await Effect.runPromise(
+    signLedgerRecord(
+      Result.getOrThrow(
+        prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(secondSigner.deviceId)), {
+          _tag: 'RevokeDevice',
+          target: Result.getOrThrow(Bytes.deviceId(firstSigner.deviceId))
+        })
+      ),
+      secondSigner.ledgerSigner
+    )
+  )
+  await f.append(approver, genesisHash, Buffer.from(revoke).toString('hex'))
+
+  await Effect.runPromise(requester.cancelAccountPairing())
+  const newer = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.notEqual(newer.pairingString, earlier.pairingString)
+  const secondApproving = hostFor(secondApprover, 'account-pairing-appr2.sqlite')
+  assert.deepEqual((await approveWith(secondApproving, newer)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  assert.equal(appended.length, appendsBeforeRevoke)
+  const joined = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(joined.status, 'joined')
+  const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
+  assert.equal(opened.deviceKind, 'personal')
+})
+
 void test('an approver retrying a lost append reply publishes nothing once the new device was revoked', async (t) => {
   const { f, approver, genesisHash, cloud, requester, approving } = await accountPairingFixture(t)
   const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHash, 'hex')))
