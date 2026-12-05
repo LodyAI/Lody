@@ -10,9 +10,11 @@ The daemon accepts only definitions explicitly registered in [`internal/index.ts
 
 [`plugin-workflow-harness.ts`](plugin-workflow-harness.ts) separately owns MCP and ACP process isolation. It reuses unchanged contribution generations and closes replaced children. An internal MCP registration must name a bundled entry explicitly; it is not permission to load caller-supplied code.
 
-## Bounded teardown
+## Bounded teardown and diagnostics
 
-Disable, removal and host disposal immediately revoke a generation's authority. They wait at most two seconds for existing work and cleanup, then report incomplete shutdown rather than confirming release. Independent generations are still cleaned up. A stalled generation retains its actual completion promise in a process-owned fence keyed by workspace, machine, extension and data directory; a replacement cannot start while it remains unresolved, including through a newly created host. Completion clears the fence; failed cleanup remains blocked until explicitly retried by its existing host or the daemon process exits. No timeout claims to cancel an already executing repository write.
+Disable, removal and host disposal immediately revoke a generation's authority; disabling also clears persisted enablement and workflow grants before waiting on teardown. They wait at most two seconds for existing work and cleanup, then report incomplete shutdown rather than confirming release. Independent generations and workflow subprocesses are still cleaned up. A stalled generation retains its actual completion promise and live stage snapshot in a process-owned fence keyed by workspace, machine, extension and data directory; a replacement cannot start while it remains unresolved, including through a newly created host. Completion clears the fence; failed cleanup remains blocked until explicitly retried by its existing host or the daemon process exits. No timeout claims to cancel an already executing repository write.
+
+`PluginHost` and `Registry` expose the current lifecycle phase (`disabled`, `pending_configuration`, `starting`, `running`, `draining`, `closing`, `start_failed`, `cleanup_failed`, `faulted`), bounded chronological logs, in-flight work labels, the last sanitized error, any active restart blocker, and concrete recovery actions (`lody plugin inspect <id>` and Settings → Plugins), preserving the distinction between unfinished teardown and failed completion ([diagnostics decision](../../../../../.agents/notes/implemented/architecture/2026-12-05-extension-host-diagnostics.md)).
 
 ## Owner authorization
 

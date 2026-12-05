@@ -20,7 +20,7 @@ With Developer mode and **Beta → Internal extensions** enabled, open **Setting
 | `workspace-plugin-registry.ts` / `surface-factory.tsx` | Query, command, configuration and UI extension bindings |
 | `workspace-client.ts` / `workspace-resources.ts` | Visible workspace projections and authorized resource reads |
 | `shell-surfaces.tsx` / `plugin-route.tsx` | Sidebar, screen, project-page, settings and Session-panel surfaces |
-| `../components/settings/plugin-inspector.tsx` | Internal extension controls and portable workflow sharing entry |
+| `../components/settings/plugin-inspector.tsx` | Internal extension controls, lifecycle/fence diagnostics and portable workflow sharing entry |
 
 ## Lifetime and calls
 
