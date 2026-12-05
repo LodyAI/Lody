@@ -1,7 +1,8 @@
 import {
   Context,
+  Deferred,
   Effect,
-  Fiber,
+  Exit,
   HashMap,
   HashSet,
   Layer,
@@ -248,6 +249,10 @@ export class EpochPublisher extends Context.Service<
       const staging = own(yield* EpochStagingStore);
       const submission = yield* LedgerSubmission;
       const candidates = own(yield* EpochCandidateStore);
+      const protecting = new Set<Deferred.Deferred<Exit.Exit<Uint8Array, unknown>>>();
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach([...protecting], (settled) => Deferred.await(settled), { discard: true })
+      );
       const gate = yield* makeAdmissionGate(() => fail('closed'));
       const serial = yield* Semaphore.make(1);
       const org = keyId(anchor.toBytes()),
@@ -768,31 +773,37 @@ export class EpochPublisher extends Context.Service<
           binding: null,
           consumed: false,
         };
-        let expired = false;
-        const output = yield* Effect.acquireUseRelease(
+        const settled = yield* Deferred.make<Exit.Exit<Uint8Array, unknown>>();
+        yield* Effect.uninterruptible(
           Effect.gen(function* () {
             const raw = payload(row, key);
-            const native = yield* Effect.forkDetach(
-              Effect.uninterruptible(Effect.exit(protector.protect(raw)))
+            protecting.add(settled);
+            yield* Effect.forkDetach(
+              Effect.uninterruptible(
+                Effect.exit(protector.protect(raw)).pipe(
+                  Effect.flatMap((exit) =>
+                    Effect.sync(() => raw.fill(0)).pipe(
+                      Effect.andThen(Deferred.succeed(settled, exit))
+                    )
+                  ),
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      raw.fill(0);
+                      protecting.delete(settled);
+                    })
+                  )
+                )
+              )
             );
-            return { raw, native };
-          }),
-          ({ native }) =>
-            Fiber.join(native).pipe(
-              Effect.flatten,
-              Effect.mapError(() => fail('native-failed')),
-              Effect.timeoutOption(CANDIDATE_PROTECTION_WAIT_MS),
-              Effect.flatMap((waited) => {
-                if (Option.isSome(waited)) return Effect.succeed(waited.value);
-                expired = true;
-                return Effect.fail(fail('native-failed'));
-              })
-            ),
-          ({ raw, native }) => {
-            const wipe = Fiber.await(native).pipe(Effect.andThen(Effect.sync(() => raw.fill(0))));
-            return expired ? Effect.asVoid(Effect.forkDetach(wipe)) : wipe;
-          }
+          })
         );
+        const waited = yield* Deferred.await(settled).pipe(
+          Effect.flatten,
+          Effect.mapError(() => fail('native-failed')),
+          Effect.timeoutOption(CANDIDATE_PROTECTION_WAIT_MS)
+        );
+        if (Option.isNone(waited)) return yield* fail('native-failed');
+        const output = waited.value;
         if (!(output instanceof Uint8Array) || output.length < 1 || output.length > MAX_BLOB)
           return yield* fail('corrupt');
         return { ...row, blob: new Uint8Array(output) };

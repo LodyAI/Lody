@@ -76,7 +76,8 @@ Behavior: [workflows](../../../docs/workflows.md). Ports: [services](../../../do
   exact frame copy it verified. Group checks on publish, receipt and recovery verify
   asynchronously. The publisher seals against one genuine pre-state and rechecks the head
   after. Only sealing, signing and group verification run inside `LocalCryptoWork`;
-  candidate custody keeps its own bound (`CANDIDATE_PROTECTION_WAIT_MS`) and the native
-  call wipes its plaintext only after it settles.
+  candidate custody keeps its own bound (`CANDIDATE_PROTECTION_WAIT_MS`). Any deadline
+  releases the round at once; the native call wipes its plaintext only after it settles,
+  and closing the publisher waits for every such call.
 - Ordinary history packets keep the v1 commitment/AAD domains and epoch-zero exception; tag11 uses a distinct abandonment AAD bound to both epochs. No
   nonce override. `recoverLedgerHistory` requires a genuine view and returns the complete reachable chain or no keys, skipping abandoned epochs.

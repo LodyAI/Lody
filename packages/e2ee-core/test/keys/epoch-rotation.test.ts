@@ -1477,6 +1477,75 @@ describe('durable local epoch rotation', () => {
       ).pipe(Effect.provide(TestClock.layer()))
     );
   });
+  const blockedCustody = (f: ReturnType<typeof fixture>) => {
+    let enter: (body: Uint8Array) => void = () => {},
+      releaseNative: () => void = () => {};
+    const entered = new Promise<Uint8Array>((resolve) => (enter = resolve));
+    const released = new Promise<void>((resolve) => (releaseNative = resolve));
+    const native = {
+      ...f.native.protector,
+      protect: async (body: Uint8Array) => {
+        enter(body);
+        await released;
+        return f.native.protector.protect(body);
+      },
+    };
+    return { native, entered, release: () => releaseNative() };
+  };
+  const within = <A, E>(work: Effect.Effect<A, E>, ms: number) =>
+    Effect.gen(function* () {
+      const raced = yield* Effect.forkChild(
+        Effect.raceFirst(
+          Effect.map(work, () => 'settled' as const),
+          Effect.as(Effect.sleep(ms), 'still waiting' as const)
+        )
+      );
+      yield* TestClock.adjust(ms);
+      return yield* Fiber.join(raced);
+    });
+  it('releases the rotation round at a caller deadline while candidate custody is still pending', async () => {
+    const f = fixture();
+    const custody = blockedCustody(f);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { rotation } = yield* f.open('create', { native: custody.native });
+          const round = yield* Effect.forkChild(Effect.timeoutOption(rotation.publish(), 10_000));
+          yield* Effect.promise(() => custody.entered);
+          yield* TestClock.adjust(10_000);
+          expect(yield* within(Fiber.join(round), 1_000)).toBe('settled');
+          expect(yield* within(rotation.result(), 1_000)).toBe('settled');
+          custody.release();
+        })
+      ).pipe(Effect.provide(TestClock.layer()))
+    );
+  });
+  it('closing the publisher waits for a timed-out custody call to settle and wipe its plaintext', async () => {
+    const f = fixture();
+    const custody = blockedCustody(f);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const child = yield* Scope.make();
+          yield* Effect.addFinalizer(() => Effect.sync(custody.release));
+          const { rotation } = yield* f
+            .open('create', { native: custody.native })
+            .pipe(Effect.provideService(Scope.Scope, child));
+          const round = yield* Effect.forkChild(Effect.exit(rotation.publish()));
+          const body = yield* Effect.promise(() => custody.entered);
+          yield* TestClock.adjust(CANDIDATE_PROTECTION_WAIT_MS);
+          const exit = yield* Fiber.join(round);
+          expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain('native-failed');
+          const closing = yield* Effect.forkChild(Scope.close(child, Exit.void));
+          expect(yield* within(Fiber.await(closing), 1_000)).toBe('still waiting');
+          expect(body.some((byte) => byte !== 0)).toBe(true);
+          custody.release();
+          yield* Fiber.await(closing);
+          expect(body.every((byte) => byte === 0)).toBe(true);
+        })
+      ).pipe(Effect.provide(TestClock.layer()))
+    );
+  });
   it.each([2, 35])('publishes and ACKs for %i devices', async (activeDevices) => {
     const f = fixture(0, activeDevices);
     expect(f.view().inspectState().devices.size).toBe(activeDevices);
