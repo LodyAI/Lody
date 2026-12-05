@@ -2,6 +2,7 @@ use crate::{DaemonDependencies, McpStdioMountBuilder, parse_agent_config_record}
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use lody_app::McpHttpEndpointConfig;
+use lody_kernel::{LoroRunnerEffect, LoroRunnerEvent, LoroRunnerMachine};
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpPromptBlock, AcpSessionPort, AgentConfigRecord,
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn,
@@ -12,11 +13,10 @@ use lody_ports::{
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, emit_parity_event, session_turn_span,
 };
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::{Mutex, RwLock};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -56,33 +56,15 @@ struct WarmLoroAgent {
 }
 
 struct SessionSlot {
-    busy: bool,
-    dirty: bool,
-    phase: String,
-    turn_started_at: Option<u64>,
-    last_output_at: Option<u64>,
-    current_action: Option<String>,
+    fsm: LoroRunnerMachine,
     warm: Option<WarmLoroAgent>,
-    active_turn_id: Option<String>,
-    pending_permissions: BTreeMap<String, String>,
-    seen_cancel_markers: BTreeSet<String>,
-    cancel_requested: Arc<AtomicBool>,
 }
 
-impl Default for SessionSlot {
-    fn default() -> Self {
+impl SessionSlot {
+    fn new(session_id: &str) -> Self {
         Self {
-            busy: false,
-            dirty: false,
-            phase: "idle".to_string(),
-            turn_started_at: None,
-            last_output_at: None,
-            current_action: None,
+            fsm: LoroRunnerMachine::new(session_id),
             warm: None,
-            active_turn_id: None,
-            pending_permissions: BTreeMap::new(),
-            seen_cancel_markers: BTreeSet::new(),
-            cancel_requested: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -127,7 +109,7 @@ impl LoroSessionRunner {
         let mut map = self.slots.lock();
         Arc::clone(
             map.entry((workspace_id.to_string(), session_id.to_string()))
-                .or_insert_with(|| Arc::new(Mutex::new(SessionSlot::default()))),
+                .or_insert_with(|| Arc::new(Mutex::new(SessionSlot::new(session_id)))),
         )
     }
 
@@ -166,14 +148,18 @@ impl LoroSessionRunner {
             } else {
                 vec![self.slot_for(&workspace_id.0, session_id)]
             };
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let mut any = false;
         for slot in targets {
             let port = {
-                let guard = slot.lock();
-                if !guard.busy && guard.warm.is_none() {
+                let mut guard = slot.lock();
+                if !guard.fsm.is_busy() && guard.warm.is_none() {
                     continue;
                 }
-                guard.cancel_requested.store(true, Ordering::SeqCst);
+                guard
+                    .fsm
+                    .step(LoroRunnerEvent::CancelRequested { marker: None }, now_ms)
+                    .log_debug_if_err("loro_runner.cancel_fsm");
                 any = true;
                 guard.warm.as_ref().map(|w| Arc::clone(&w.port))
             };
@@ -206,19 +192,13 @@ impl LoroSessionRunner {
         let (resolved_ws, state, turn_started_at, last_output_at, current_action) =
             if let Some((ws, slot)) = slot_opt {
                 let guard = slot.lock();
-                let st = if !guard.busy {
-                    "idle".to_string()
-                } else if !guard.pending_permissions.is_empty() {
-                    "waiting".to_string()
-                } else {
-                    guard.phase.clone()
-                };
+                let snap = guard.fsm.live_snapshot();
                 (
                     ws,
-                    st,
-                    guard.turn_started_at,
-                    guard.last_output_at,
-                    guard.current_action.clone(),
+                    snap.state.to_string(),
+                    snap.turn_started_at,
+                    snap.last_output_at,
+                    snap.current_action,
                 )
             } else {
                 let exists_in_meta = self
@@ -275,15 +255,23 @@ impl LoroSessionRunner {
                     self.slot_for(&workspace_id.0, session_id),
                 )]
             };
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         for (ws, slot) in targets {
-            let port = {
+            let (port, publish_running) = {
                 let mut guard = slot.lock();
-                guard.pending_permissions.remove(&decision.request_id);
-                if guard.pending_permissions.is_empty() && guard.busy {
-                    guard.phase = "running".to_string();
-                    guard.current_action = Some("running".to_string());
-                }
-                guard.warm.as_ref().map(|w| Arc::clone(&w.port))
+                let effects = guard
+                    .fsm
+                    .step(
+                        LoroRunnerEvent::PermissionResolved {
+                            request_id: decision.request_id.clone(),
+                        },
+                        now_ms,
+                    )
+                    .unwrap_or_default();
+                let publish_running = effects
+                    .iter()
+                    .any(|e| matches!(e, LoroRunnerEffect::PublishRunningMeta));
+                (guard.warm.as_ref().map(|w| Arc::clone(&w.port)), publish_running)
             };
             if let Some(p) = port {
                 let ok = p.reply_permission(decision).is_ok();
@@ -297,13 +285,15 @@ impl LoroSessionRunner {
                             .clone()
                             .unwrap_or_else(|| "cancelled".to_string()),
                     });
-                    let mut fields = BTreeMap::new();
-                    fields.insert("status".to_string(), json!({ "type": "running" }));
-                    self.data_plane
-                        .update_loro_session_meta_fields(&ws, session_id, &fields)
-                        .log_warn_if_err("loro_runner.permission_reply_update_meta");
-                    self.push_presence(&ws.0, session_id, Some(json!({ "type": "running" })));
-                    self.notify_room(&ws.0, DataPlaneRoom::Meta);
+                    if publish_running {
+                        let mut fields = BTreeMap::new();
+                        fields.insert("status".to_string(), json!({ "type": "running" }));
+                        self.data_plane
+                            .update_loro_session_meta_fields(&ws, session_id, &fields)
+                            .log_warn_if_err("loro_runner.permission_reply_update_meta");
+                        self.push_presence(&ws.0, session_id, Some(json!({ "type": "running" })));
+                        self.notify_room(&ws.0, DataPlaneRoom::Meta);
+                    }
                     return true;
                 }
             }
@@ -312,6 +302,7 @@ impl LoroSessionRunner {
     }
 
     pub(crate) fn shutdown(&self) {
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let slots: Vec<Arc<Mutex<SessionSlot>>> = {
             let map = self.slots.lock();
             map.values().cloned().collect::<Vec<_>>()
@@ -319,7 +310,10 @@ impl LoroSessionRunner {
         for slot in slots {
             let warm = {
                 let mut guard = slot.lock();
-                guard.cancel_requested.store(true, Ordering::SeqCst);
+                guard
+                    .fsm
+                    .step(LoroRunnerEvent::ShutdownRequested, now_ms)
+                    .log_debug_if_err("loro_runner.shutdown_fsm");
                 guard.warm.take()
             };
             if let Some(w) = warm {
@@ -355,9 +349,13 @@ impl LoroSessionRunner {
                             | MachineFlockSessionCommand::Delete { session_id } => session_id,
                         };
                         let slot = self.slot_for(&workspace_id.0, &sid);
+                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                         let warm = {
                             let mut guard = slot.lock();
-                            guard.cancel_requested.store(true, Ordering::SeqCst);
+                            guard
+                                .fsm
+                                .step(LoroRunnerEvent::ArchiveRequested, now_ms)
+                                .log_debug_if_err("loro_runner.flock_archive_fsm");
                             guard.warm.take()
                         };
                         if let Some(w) = warm
@@ -399,12 +397,13 @@ impl LoroSessionRunner {
                             .get(&(workspace_id.0.clone(), info.session_id.clone()))
                             .cloned();
                         if let Some(slot) = slot_opt {
+                            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                             let warm = {
                                 let mut guard = slot.lock();
-                                guard.cancel_requested.store(true, Ordering::SeqCst);
-                                guard.phase = "idle".to_string();
-                                guard.turn_started_at = None;
-                                guard.current_action = None;
+                                guard
+                                    .fsm
+                                    .step(LoroRunnerEvent::ArchiveRequested, now_ms)
+                                    .log_debug_if_err("loro_runner.meta_archive_fsm");
                                 guard.warm.take()
                             };
                             if let Some(w) = warm
@@ -453,9 +452,7 @@ impl LoroSessionRunner {
                     for (req_id, outcome) in ctrl.resolved_permissions {
                         let pending = {
                             let slot = self.slot_for(&workspace_id.0, &session_id);
-                            slot.lock()
-                                .pending_permissions
-                                .contains_key(&req_id)
+                            slot.lock().fsm.has_pending_permission(&req_id)
                         };
                         if pending {
                             let cancelled =
@@ -491,31 +488,49 @@ impl LoroSessionRunner {
         if marker.trim().is_empty() {
             return;
         }
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let slot = self.slot_for(&workspace_id.0, session_id);
-        let should_cancel = {
+        let port = {
             let mut guard = slot.lock();
-            if guard.seen_cancel_markers.contains(marker) {
-                false
+            let effects = guard
+                .fsm
+                .step(
+                    LoroRunnerEvent::CancelRequested {
+                        marker: Some(marker.to_string()),
+                    },
+                    now_ms,
+                )
+                .unwrap_or_default();
+            if effects
+                .iter()
+                .any(|e| matches!(e, LoroRunnerEffect::SendAcpCancel))
+            {
+                guard.warm.as_ref().map(|w| Arc::clone(&w.port))
             } else {
-                guard.seen_cancel_markers.insert(marker.to_string());
-                guard.busy
+                None
             }
         };
-        if should_cancel {
-            self.cancel_session(workspace_id, session_id);
+        if let Some(p) = port {
+            p.cancel_turn()
+                .log_debug_if_err("loro_runner.cancel_marker_turn");
         }
     }
 
     fn schedule_session_drain(&self, workspace_id: WorkspaceId, session_id: String) {
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let slot = self.slot_for(&workspace_id.0, &session_id);
-        {
+        let should_spawn = {
             let mut guard = slot.lock();
-            if guard.busy {
-                guard.dirty = true;
-                return;
-            }
-            guard.busy = true;
-            guard.dirty = false;
+            let effects = guard
+                .fsm
+                .step(LoroRunnerEvent::ScheduleDrain, now_ms)
+                .unwrap_or_default();
+            effects
+                .iter()
+                .any(|e| matches!(e, LoroRunnerEffect::StartDrainLoop))
+        };
+        if !should_spawn {
+            return;
         }
         let runner = self.clone();
         tokio::spawn(async move {
@@ -557,10 +572,7 @@ impl LoroSessionRunner {
             if let Some(turn) = pending.into_iter().next() {
                 self.execute_turn(&workspace_id, &session_id, &meta, turn, &slot)
                     .await;
-                let was_cancelled = slot
-                    .lock()
-                    .cancel_requested
-                    .load(Ordering::SeqCst);
+                let was_cancelled = slot.lock().fsm.last_turn_was_cancelled();
                 skip_auto_promote = was_cancelled;
                 if !was_cancelled && self.promote_first_queued(&workspace_id, &session_id).await {
                     continue;
@@ -572,21 +584,29 @@ impl LoroSessionRunner {
                 continue;
             }
 
-            let mut guard = slot.lock();
-            if guard.dirty {
-                guard.dirty = false;
+            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+            let continue_loop = {
+                let mut guard = slot.lock();
+                let effects = guard
+                    .fsm
+                    .step(LoroRunnerEvent::DrainExhausted, now_ms)
+                    .unwrap_or_default();
+                effects
+                    .iter()
+                    .any(|e| matches!(e, LoroRunnerEffect::ContinueDrainLoop))
+            };
+            if continue_loop {
                 skip_auto_promote = false;
                 continue;
             }
-            guard.busy = false;
-            guard.phase = "idle".to_string();
             return;
         }
 
-        let mut guard = slot.lock();
-        guard.busy = false;
-        guard.dirty = false;
-        guard.phase = "idle".to_string();
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        slot.lock()
+            .fsm
+            .step(LoroRunnerEvent::DrainExhausted, now_ms)
+            .log_debug_if_err("loro_runner.drain_exit_fsm");
     }
 
     async fn promote_first_queued(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
@@ -779,13 +799,20 @@ impl LoroSessionRunner {
 
         {
             let mut guard = slot.lock();
-            guard.active_turn_id = Some(turn_id.clone());
-            guard.phase = "initializing".to_string();
-            guard.turn_started_at = Some(started_ms);
-            guard.last_output_at = Some(started_ms);
-            guard.current_action = Some("initializing".to_string());
-            guard.pending_permissions.clear();
-            guard.cancel_requested.store(false, Ordering::SeqCst);
+            if guard
+                .fsm
+                .step(
+                    LoroRunnerEvent::TurnDequeued {
+                        turn_id: turn_id.clone(),
+                        assistant_id: assistant_id.clone(),
+                    },
+                    started_ms,
+                )
+                .warn_on_err("loro_runner.turn_dequeued_fsm")
+                .is_none()
+            {
+                return;
+            }
         }
 
         let turn_span = session_turn_span(&workspace_id.0, session_id, &turn_id);
@@ -906,10 +933,11 @@ impl LoroSessionRunner {
         .log_warn_if_err("loro_runner.apply_config_options_join");
 
         {
-            let mut guard = slot.lock();
-            guard.phase = "running".to_string();
-            guard.current_action = Some("running".to_string());
-            guard.last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
+            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+            slot.lock()
+                .fsm
+                .step(LoroRunnerEvent::AcpReady, now_ms)
+                .log_debug_if_err("loro_runner.acp_ready_fsm");
         }
         let running_status = json!({ "type": "running" });
         let mut run_meta = BTreeMap::new();
@@ -975,14 +1003,22 @@ impl LoroSessionRunner {
                             if !thought_buf.is_empty() {
                                 self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             }
-                            slot.lock().last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
+                            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                            slot.lock()
+                                .fsm
+                                .step(LoroRunnerEvent::OutputObserved, now_ms)
+                                .log_trace_if_err("loro_runner.msg_output_fsm");
                             text_buf.push_str(&text);
                         }
                         AcpInboundEvent::ThoughtChunk { text } => {
                             if !text_buf.is_empty() {
                                 self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             }
-                            slot.lock().last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
+                            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                            slot.lock()
+                                .fsm
+                                .step(LoroRunnerEvent::OutputObserved, now_ms)
+                                .log_trace_if_err("loro_runner.thought_output_fsm");
                             thought_buf.push_str(&text);
                         }
                         AcpInboundEvent::ToolCallDetail {
@@ -1028,11 +1064,17 @@ impl LoroSessionRunner {
                             });
                             self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             {
-                                let mut guard = slot.lock();
-                                guard.pending_permissions.insert(request_id.clone(), tool_call_id.clone());
-                                guard.phase = "waiting".to_string();
-                                guard.current_action = Some("waiting_permission".to_string());
-                                guard.last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
+                                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                                slot.lock()
+                                    .fsm
+                                    .step(
+                                        LoroRunnerEvent::PermissionRequested {
+                                            request_id: request_id.clone(),
+                                            tool_call_id: tool_call_id.clone(),
+                                        },
+                                        now_ms,
+                                    )
+                                    .log_debug_if_err("loro_runner.permission_requested_fsm");
                             }
                             let pr = json!({
                                 "requestId": request_id,
@@ -1067,7 +1109,7 @@ impl LoroSessionRunner {
                         AcpInboundEvent::PromptFinished { stop_reason } => {
                             self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             let cancelled = stop_reason == "cancelled"
-                                || slot.lock().cancel_requested.load(Ordering::SeqCst);
+                                || slot.lock().fsm.is_cancelling();
                             if cancelled {
                                 break ("canceled", None);
                             }
@@ -1083,7 +1125,7 @@ impl LoroSessionRunner {
                         } => {
                             self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             self.drop_warm_agent(slot);
-                            if slot.lock().cancel_requested.load(Ordering::SeqCst) {
+                            if slot.lock().fsm.is_cancelling() {
                                 break ("canceled", None);
                             }
                             if prompt_was_in_flight {
@@ -1308,12 +1350,15 @@ impl LoroSessionRunner {
         );
         self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
 
-        let mut guard = slot.lock();
-        guard.active_turn_id = None;
-        guard.phase = "idle".to_string();
-        guard.turn_started_at = None;
-        guard.current_action = None;
-        guard.pending_permissions.clear();
+        slot.lock()
+            .fsm
+            .step(
+                LoroRunnerEvent::TurnCompleted {
+                    cancelled: user_status == "canceled",
+                },
+                ended_ms,
+            )
+            .log_debug_if_err("loro_runner.turn_completed_fsm");
     }
 
     async fn mutate_doc(

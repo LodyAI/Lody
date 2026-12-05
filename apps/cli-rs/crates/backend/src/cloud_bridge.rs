@@ -7,12 +7,13 @@ use crate::loro_streams::{
     StreamsHttpClient, decode_items, machine_flock_stream_url, meta_stream_url,
     presence_stream_url, session_doc_stream_url,
 };
+use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, ErrorDisposition, LocalMachineRegistration,
-    PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge,
-    RemoteSyncContext, RemoteSyncHandle, WorkspaceId,
+    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, LocalMachineRegistration, PortError,
+    PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge, RemoteSyncContext,
+    RemoteSyncHandle, WorkspaceId,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event,
@@ -48,6 +49,7 @@ struct CloudCoordinator {
     presence_instance_id: String,
     shutdown: Arc<Notify>,
     workspace_auth: Mutex<BTreeMap<String, WorkspaceRemoteAuth>>,
+    sync_machines: Mutex<BTreeMap<String, CloudSyncMachine>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Arc<RoomSyncEntry>>>,
     synced_sessions: Mutex<BTreeSet<(String, String)>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
@@ -329,55 +331,77 @@ impl CloudCoordinator {
                     .await;
                 offset = next_offset_holder.lock().clone();
                 let reconnect_delay = match res {
-                    Ok(()) => SSE_RECONNECT_DELAY,
-                    Err(err) if err.disposition.is_auth_revoked() => {
-                        lody_telemetry::tracing::warn!(
-                            workspace_id = %workspace_id,
-                            error_code = err.code.as_str(),
-                            error = %err,
-                            "cloud crdt sse auth revoked; attempting token refresh"
-                        );
-                        match coord
-                            .convex
-                            .fetch_loro_streams_token(&workspace_id, &coord.ctx.machine_id)
-                            .await
-                        {
-                            Ok(refreshed) => {
-                                active_token = refreshed.token.clone();
-                                coord.workspace_auth.lock().insert(
-                                    workspace_id.clone(),
-                                    WorkspaceRemoteAuth {
-                                        token: refreshed.token,
-                                        gateway_base_url: refreshed.gateway_base_url,
-                                    },
-                                );
-                                SSE_RECONNECT_DELAY
-                            }
-                            Err(refresh_err) if refresh_err.disposition.is_auth_revoked() => {
-                                lody_telemetry::tracing::warn!(
-                                    workspace_id = %workspace_id,
-                                    error_code = refresh_err.code.as_str(),
-                                    error = %refresh_err,
-                                    "cloud token refresh revoked; stopping crdt sse loop"
-                                );
-                                return;
-                            }
-                            Err(_) => SSE_RECONNECT_DELAY,
+                    Ok(()) => {
+                        if let Some(fsm) = coord.sync_machines.lock().get_mut(&workspace_id) {
+                            fsm.on_stream_connected();
                         }
+                        SSE_RECONNECT_DELAY
                     }
                     Err(err) => {
-                        let delay = match err.disposition {
-                            ErrorDisposition::Retryable {
-                                retry_after_ms: Some(ms),
-                            } => Duration::from_millis(ms.max(100)),
-                            _ => SSE_RECONNECT_DELAY,
-                        };
-                        lody_telemetry::tracing::debug!(
-                            op = "cloud_bridge.crdt_sse_stream",
-                            error_code = err.code.as_str(),
-                            error = %err,
-                            "cloud crdt sse ended"
-                        );
+                        let now = coord.ctx.clock.now_epoch_ms();
+                        let effects = coord
+                            .sync_machines
+                            .lock()
+                            .entry(workspace_id.clone())
+                            .or_default()
+                            .on_stream_error(&err, now);
+                        let mut delay = SSE_RECONNECT_DELAY;
+                        for fx in effects {
+                            match fx {
+                                CloudSyncEffect::StopSync { reason } => {
+                                    lody_telemetry::tracing::warn!(
+                                        workspace_id = %workspace_id,
+                                        error_code = err.code.as_str(),
+                                        reason = %reason,
+                                        "cloud crdt sse auth revoked; stopping loop"
+                                    );
+                                    return;
+                                }
+                                CloudSyncEffect::RefreshAuthToken => {
+                                    if let Ok(refreshed) = coord
+                                        .convex
+                                        .fetch_loro_streams_token(
+                                            &workspace_id,
+                                            &coord.ctx.machine_id,
+                                        )
+                                        .await
+                                    {
+                                        let new_exp = coord
+                                            .ctx
+                                            .clock
+                                            .now_epoch_ms()
+                                            .as_u64()
+                                            .saturating_add(
+                                                refreshed.expires_in_secs.saturating_mul(1_000),
+                                            );
+                                        active_token = refreshed.token.clone();
+                                        coord.workspace_auth.lock().insert(
+                                            workspace_id.clone(),
+                                            WorkspaceRemoteAuth {
+                                                token: refreshed.token,
+                                                gateway_base_url: refreshed.gateway_base_url,
+                                            },
+                                        );
+                                        if let Some(fsm) =
+                                            coord.sync_machines.lock().get_mut(&workspace_id)
+                                        {
+                                            fsm.on_token_refreshed(new_exp);
+                                        }
+                                    }
+                                }
+                                CloudSyncEffect::ScheduleReconnect { delay_ms } => {
+                                    lody_telemetry::tracing::debug!(
+                                        op = "cloud_bridge.crdt_sse_stream",
+                                        error_code = err.code.as_str(),
+                                        delay_ms,
+                                        error = %err,
+                                        "cloud crdt sse ended"
+                                    );
+                                    delay = Duration::from_millis(delay_ms);
+                                }
+                                _ => {}
+                            }
+                        }
                         delay
                     }
                 };
@@ -499,28 +523,40 @@ impl CloudCoordinator {
                     .await
                 {
                     Ok(()) => SSE_RECONNECT_DELAY,
-                    Err(err) if err.disposition.is_auth_revoked() => {
-                        lody_telemetry::tracing::warn!(
-                            workspace_id = %sse_ws,
-                            error_code = err.code.as_str(),
-                            error = %err,
-                            "cloud presence sse auth revoked; stopping loop"
-                        );
-                        return;
-                    }
                     Err(err) => {
-                        lody_telemetry::tracing::debug!(
-                            op = "cloud_bridge.presence_sse_stream",
-                            error_code = err.code.as_str(),
-                            error = %err,
-                            "cloud presence sse ended"
-                        );
-                        match err.disposition {
-                            ErrorDisposition::Retryable {
-                                retry_after_ms: Some(ms),
-                            } => Duration::from_millis(ms.max(100)),
-                            _ => SSE_RECONNECT_DELAY,
+                        let now = sse_coord.ctx.clock.now_epoch_ms();
+                        let effects = sse_coord
+                            .sync_machines
+                            .lock()
+                            .entry(sse_ws.clone())
+                            .or_default()
+                            .on_stream_error(&err, now);
+                        let mut chosen = SSE_RECONNECT_DELAY;
+                        for fx in effects {
+                            match fx {
+                                CloudSyncEffect::StopSync { reason } => {
+                                    lody_telemetry::tracing::warn!(
+                                        workspace_id = %sse_ws,
+                                        error_code = err.code.as_str(),
+                                        reason = %reason,
+                                        "cloud presence sse auth revoked; stopping loop"
+                                    );
+                                    return;
+                                }
+                                CloudSyncEffect::ScheduleReconnect { delay_ms } => {
+                                    lody_telemetry::tracing::debug!(
+                                        op = "cloud_bridge.presence_sse_stream",
+                                        error_code = err.code.as_str(),
+                                        delay_ms,
+                                        error = %err,
+                                        "cloud presence sse ended"
+                                    );
+                                    chosen = Duration::from_millis(delay_ms);
+                                }
+                                _ => {}
+                            }
                         }
+                        chosen
                     }
                 };
                 tokio::select! {
@@ -559,7 +595,7 @@ impl CloudCoordinator {
         let LoroStreamsAuthToken {
             token,
             gateway_base_url,
-            expires_in_secs: _,
+            expires_in_secs,
         } = match self
             .convex
             .fetch_loro_streams_token(workspace_id, &self.ctx.machine_id)
@@ -575,6 +611,12 @@ impl CloudCoordinator {
                 return;
             }
         };
+        let token_expires_at_ms = self
+            .ctx
+            .clock
+            .now_epoch_ms()
+            .as_u64()
+            .saturating_add(expires_in_secs.saturating_mul(1_000));
         self.convex
             .upsert_machine_registration(
                 workspace_id,
@@ -593,6 +635,17 @@ impl CloudCoordinator {
             },
         );
 
+        let bootstrap_effects = self
+            .sync_machines
+            .lock()
+            .entry(workspace_id.to_string())
+            .or_default()
+            .begin_bootstrap()
+            .unwrap_or_default();
+        if !bootstrap_effects.contains(&CloudSyncEffect::FetchMetaBootstrap) {
+            return;
+        }
+
         let meta_url = meta_stream_url(&gateway_base_url, workspace_id);
         let meta_entry =
             self.register_room_entry(workspace_id, DataPlaneRoom::Meta, meta_url, true);
@@ -600,30 +653,60 @@ impl CloudCoordinator {
             .bootstrap_room_from_remote(workspace_id, &DataPlaneRoom::Meta, &meta_entry, &token)
             .await;
 
-        let reg = LocalMachineRegistration {
-            machine_id: self.ctx.machine_id.clone(),
-            machine_name: self.ctx.default_machine_name.clone(),
-            owner_user_id: self.ctx.bootstrap.user_id.clone(),
-            cli_version: self.ctx.cli_version.clone(),
-            os: self.ctx.os.clone(),
-        };
-        let reg_name = reg.machine_name.clone();
-        let sync_port = Arc::clone(&self.ctx.sync_port);
-        let ws_owned = WorkspaceId(workspace_id.to_string());
-        if let Some(res) =
-            tokio::task::spawn_blocking(move || sync_port.register_local_machine(&ws_owned, &reg))
+        let post_meta_effects = self
+            .sync_machines
+            .lock()
+            .entry(workspace_id.to_string())
+            .or_default()
+            .on_meta_bootstrapped(None, meta_offset)
+            .unwrap_or_default();
+        for fx in post_meta_effects {
+            if let CloudSyncEffect::RegisterLocalMachine {
+                preserved_remote_name,
+            } = fx
+            {
+                let reg = LocalMachineRegistration {
+                    machine_id: self.ctx.machine_id.clone(),
+                    machine_name: preserved_remote_name
+                        .unwrap_or_else(|| self.ctx.default_machine_name.clone()),
+                    owner_user_id: self.ctx.bootstrap.user_id.clone(),
+                    cli_version: self.ctx.cli_version.clone(),
+                    os: self.ctx.os.clone(),
+                };
+                let reg_name = reg.machine_name.clone();
+                let sync_port = Arc::clone(&self.ctx.sync_port);
+                let ws_owned = WorkspaceId(workspace_id.to_string());
+                if let Some(res) = tokio::task::spawn_blocking(move || {
+                    sync_port.register_local_machine(&ws_owned, &reg)
+                })
                 .await
                 .warn_on_err("cloud_bridge.register_local_machine_join")
-            && res
-                .warn_on_err("cloud_bridge.register_local_machine")
-                .is_some()
-        {
-            emit_parity_event(&ParityTraceEvent::MachineRegistered {
-                workspace_id: workspace_id.to_string(),
-                machine_id: self.ctx.machine_id.clone(),
-                machine_name: reg_name,
-            });
+                    && res
+                        .warn_on_err("cloud_bridge.register_local_machine")
+                        .is_some()
+                {
+                    emit_parity_event(&ParityTraceEvent::MachineRegistered {
+                        workspace_id: workspace_id.to_string(),
+                        machine_id: self.ctx.machine_id.clone(),
+                        machine_name: reg_name,
+                    });
+                }
+            }
         }
+
+        let live_effects = self
+            .sync_machines
+            .lock()
+            .entry(workspace_id.to_string())
+            .or_default()
+            .on_local_machine_registered(token_expires_at_ms)
+            .unwrap_or_default();
+        let Some(meta_offset) = live_effects.into_iter().find_map(|fx| match fx {
+            CloudSyncEffect::StartLiveStreams { meta_offset } => Some(meta_offset),
+            _ => None,
+        }) else {
+            return;
+        };
 
         {
             let _guard = meta_entry.lock.lock().await;
@@ -807,6 +890,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             presence_instance_id,
             shutdown: Arc::clone(&shutdown),
             workspace_auth: Mutex::new(BTreeMap::new()),
+            sync_machines: Mutex::new(BTreeMap::new()),
             rooms: Mutex::new(BTreeMap::new()),
             synced_sessions: Mutex::new(BTreeSet::new()),
             active_session_presence: Mutex::new(BTreeMap::new()),

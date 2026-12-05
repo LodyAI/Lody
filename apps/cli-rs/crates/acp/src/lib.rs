@@ -6,10 +6,12 @@ pub mod github_poller;
 mod launch_resolver;
 mod managed_runtime;
 pub mod protocol;
+pub mod protocol_fsm;
 pub mod pty;
 
 pub use github_poller::HttpGithubPollerClient;
 pub use protocol::ProtocolVersionCache;
+pub use protocol_fsm::{AcpProtocolMachine, AcpProtocolPhase, AcpSessionOpenMethod};
 
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
@@ -601,6 +603,7 @@ struct SharedProcessState {
     v2_protocol: AtomicBool,
     v2_prompt_accepted: AtomicBool,
     current_acp_session_id: Mutex<Option<String>>,
+    protocol_fsm: Mutex<protocol_fsm::AcpProtocolMachine>,
     active_prompt_id: AtomicU64,
     prompt_in_flight: AtomicBool,
     terminated: AtomicBool,
@@ -686,6 +689,7 @@ impl SharedProcessState {
         if self.terminated.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.protocol_fsm.lock().on_closed();
         drop(self.stdin.lock().take());
         for _ in 0..10 {
             if let Ok(Some(_)) = self.child.lock().try_wait() {
@@ -792,6 +796,7 @@ fn spawn_acp_process(
         v2_protocol: AtomicBool::new(false),
         v2_prompt_accepted: AtomicBool::new(false),
         current_acp_session_id: Mutex::new(None),
+        protocol_fsm: Mutex::new(protocol_fsm::AcpProtocolMachine::new()),
         active_prompt_id: AtomicU64::new(0),
         prompt_in_flight: AtomicBool::new(false),
         terminated: AtomicBool::new(false),
@@ -867,6 +872,10 @@ impl StdioAcpSession {
             };
 
             let negotiated = protocol::extract_negotiated_capabilities(protocol_version, &init_res);
+            shared
+                .protocol_fsm
+                .lock()
+                .on_initialized(protocol_version, negotiated.session_resume)?;
             let (mut advertises_activity, _, steer_capability) =
                 parse_lody_extension_capabilities(&init_res);
             if protocol_version == AcpProtocolVersion::V2 {
@@ -946,14 +955,14 @@ impl StdioAcpSession {
                 })
                 .collect();
 
-            let resumed_sid = if let Some(existing_sid) = spec
-                .resume_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && negotiated.session_resume
-            {
-                match shared.call_blocking(
+            let open_method = shared
+                .protocol_fsm
+                .lock()
+                .select_session_open_method(spec.resume_session_id.as_deref())?;
+            let resumed_sid = match open_method {
+                protocol_fsm::AcpSessionOpenMethod::Resume {
+                    session_id: existing_sid,
+                } => match shared.call_blocking(
                     "session/resume",
                     json!({
                         "sessionId": existing_sid,
@@ -968,13 +977,12 @@ impl StdioAcpSession {
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .unwrap_or(existing_sid)
+                            .unwrap_or(&existing_sid)
                             .to_string(),
                     ),
                     Err(_) => None,
-                }
-            } else {
-                None
+                },
+                protocol_fsm::AcpSessionOpenMethod::New => None,
             };
 
             let sid = match resumed_sid {
@@ -1002,6 +1010,7 @@ impl StdioAcpSession {
                         .map(ToOwned::to_owned)?
                 }
             };
+            shared.protocol_fsm.lock().on_session_opened(sid.clone())?;
             *shared
                 .current_acp_session_id
                 .lock() = Some(sid.clone());
@@ -1117,6 +1126,11 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
+        self.shared
+            .protocol_fsm
+            .lock()
+            .on_prompt_started()
+            .log_debug_if_err("acp.prompt_started_fsm");
         let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
         self.shared
             .v2_prompt_accepted
@@ -1152,6 +1166,11 @@ impl AcpSessionPort for StdioAcpSession {
         }));
         if res.is_err() {
             self.shared.prompt_in_flight.store(false, Ordering::SeqCst);
+            self.shared
+                .protocol_fsm
+                .lock()
+                .on_turn_finished()
+                .log_debug_if_err("acp.prompt_send_err_fsm");
         }
         res
     }
@@ -1263,6 +1282,11 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {
+        self.shared
+            .protocol_fsm
+            .lock()
+            .on_permission_replied(&decision.request_id)
+            .log_debug_if_err("acp.permission_replied_fsm");
         let raw_id = self
             .shared
             .pending_permissions
@@ -1287,6 +1311,11 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn cancel_turn(&self) -> PortResult<()> {
+        self.shared
+            .protocol_fsm
+            .lock()
+            .on_cancel_requested()
+            .log_debug_if_err("acp.cancel_requested_fsm");
         if self.protocol_version == AcpProtocolVersion::V2 {
             return self.shared.write_json(&json!({
                 "jsonrpc": "2.0",
@@ -1538,6 +1567,11 @@ fn run_stdout_reader(
                     if let Some(err) = msg.get("error") {
                         shared.prompt_in_flight.store(false, Ordering::SeqCst);
                         shared.v2_prompt_accepted.store(false, Ordering::SeqCst);
+                        shared
+                            .protocol_fsm
+                            .lock()
+                            .on_turn_finished()
+                            .log_debug_if_err("acp.prompt_err_finished_fsm");
                         notify_steer_waiters_on_turn_end(&shared, id_num);
                         let message = err
                             .get("message")
@@ -1553,6 +1587,11 @@ fn run_stdout_reader(
                         if let Some(sr) = explicit_stop_reason {
                             shared.prompt_in_flight.store(false, Ordering::SeqCst);
                             shared.v2_prompt_accepted.store(false, Ordering::SeqCst);
+                            shared
+                                .protocol_fsm
+                                .lock()
+                                .on_turn_finished()
+                                .log_debug_if_err("acp.prompt_stop_reason_finished_fsm");
                             notify_steer_waiters_on_turn_end(&shared, id_num);
                             sink.on_acp_event(AcpInboundEvent::PromptFinished {
                                 stop_reason: sr.to_string(),
@@ -1562,6 +1601,11 @@ fn run_stdout_reader(
                         } else {
                             shared.prompt_in_flight.store(false, Ordering::SeqCst);
                             shared.v2_prompt_accepted.store(false, Ordering::SeqCst);
+                            shared
+                                .protocol_fsm
+                                .lock()
+                                .on_turn_finished()
+                                .log_debug_if_err("acp.v1_prompt_finished_fsm");
                             notify_steer_waiters_on_turn_end(&shared, id_num);
                             sink.on_acp_event(AcpInboundEvent::PromptFinished {
                                 stop_reason: "end_turn".to_string(),
@@ -1682,6 +1726,11 @@ fn run_stdout_reader(
                         .cloned()
                         .unwrap_or_default();
                     shared
+                        .protocol_fsm
+                        .lock()
+                        .on_permission_requested(req_id.clone())
+                        .log_debug_if_err("acp.permission_requested_fsm");
+                    shared
                         .pending_permissions
                         .lock()
                         .insert(req_id.clone(), raw_id);
@@ -1703,6 +1752,7 @@ fn run_stdout_reader(
     }
 
     drain_steer_waiters_as_unknown(&shared);
+    shared.protocol_fsm.lock().on_closed();
     if shared.terminated.load(Ordering::SeqCst) {
         return;
     }
@@ -1796,6 +1846,11 @@ fn dispatch_session_update(
                         && (shared.v2_prompt_accepted.load(Ordering::SeqCst)
                             || update.get("stopReason").is_some());
                     if ready_to_finish && shared.prompt_in_flight.swap(false, Ordering::SeqCst) {
+                        shared
+                            .protocol_fsm
+                            .lock()
+                            .on_turn_finished()
+                            .log_debug_if_err("acp.v2_turn_finished_fsm");
                         shared.v2_prompt_accepted.store(false, Ordering::SeqCst);
                         let active_id = shared.active_prompt_id.load(Ordering::SeqCst);
                         notify_steer_waiters_on_turn_end(shared, active_id);

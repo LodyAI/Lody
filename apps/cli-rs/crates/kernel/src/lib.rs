@@ -3,6 +3,7 @@
 pub mod automation;
 pub mod error;
 pub mod inbox;
+pub mod loro_runner_fsm;
 pub mod pr_poller;
 pub mod schedule;
 pub mod session;
@@ -21,6 +22,9 @@ pub use automation::{
 };
 pub use error::KernelError;
 pub use inbox::{InboxAdmitOutcome, InboxEntry, InboxState};
+pub use loro_runner_fsm::{
+    LoroRunnerEffect, LoroRunnerEvent, LoroRunnerLiveSnapshot, LoroRunnerMachine, LoroRunnerPhase,
+};
 pub use pr_poller::{
     PR_POLLER_BASE_COOLDOWN_MS, PR_POLLER_DEFAULT_CAPACITY, PR_POLLER_DEFAULT_REFILL_PER_SEC,
     PR_POLLER_MAX_COOLDOWN_MS, PollTargetCandidate, RepoCooldownState, TokenBucketConfig,

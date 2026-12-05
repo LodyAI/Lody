@@ -5,9 +5,11 @@ pub mod cloud_config;
 mod cloud_monitor;
 pub mod convex_client;
 pub mod loro_streams;
+pub mod sync_fsm;
 
 pub use cloud_bridge::CloudSyncBridge;
 pub use cloud_config::CloudEnvConfig;
+pub use sync_fsm::{CloudSyncEffect, CloudSyncMachine, CloudSyncPhase};
 
 use lody_ports::{
     BackendNetworkPolicy, BackendPort, BackendProfile, ControlPlanePort, EntitlementPort,

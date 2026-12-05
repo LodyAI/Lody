@@ -3,7 +3,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     ClockPort, ErrorDisposition, LODY_MACHINE_MONITOR_STATE_TTL_MS, MachineMonitorObserverState,
-    MachineMonitorSampler, get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
+    MachineMonitorSampler, MonitorLeaseEffect, MonitorLeaseMachine,
+    get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
 };
 use lody_telemetry::{ResultObserveExt as _, monitor_span};
 use loro::LoroValue;
@@ -67,46 +68,25 @@ fn loro_to_json(val: &LoroValue) -> Value {
     }
 }
 
-fn resolve_active_observers(
-    store: &EphemeralStore,
-    machine_id: &str,
-    now_ms: u64,
-    last_force: u64,
-) -> (bool, u64) {
-    let mut has_observer = false;
-    let mut newest_force = last_force;
-    for val in store.get_all_states().values() {
-        let json_val = loro_to_json(val);
-        let Ok(obs) = serde_json::from_value::<MachineMonitorObserverState>(json_val) else {
-            continue;
-        };
-        if obs.kind != "observer" || obs.protocol_version != 1 || obs.machine_id != machine_id {
-            continue;
-        }
-        if obs.expires_at_ms <= now_ms {
-            continue;
-        }
-        has_observer = true;
-        if let Some(force_at) = obs.force_sample_at_ms {
-            newest_force = newest_force.max(force_at);
-        }
-    }
-    (has_observer, newest_force)
+fn decode_observers(store: &EphemeralStore) -> Vec<MachineMonitorObserverState> {
+    store
+        .get_all_states()
+        .values()
+        .filter_map(|val| serde_json::from_value::<MachineMonitorObserverState>(loro_to_json(val)).ok())
+        .collect()
 }
 
 struct WorkspaceMonitorState {
     store: EphemeralStore,
-    last_force_sample_at_ms: u64,
-    sampler_running: bool,
+    lease: MonitorLeaseMachine,
     force_notify: Arc<Notify>,
 }
 
 impl WorkspaceMonitorState {
-    fn new() -> Self {
+    fn new(machine_id: &str, sample_interval_ms: u64) -> Self {
         Self {
             store: EphemeralStore::new(LODY_MACHINE_MONITOR_STATE_TTL_MS),
-            last_force_sample_at_ms: 0,
-            sampler_running: false,
+            lease: MonitorLeaseMachine::new(machine_id, sample_interval_ms),
             force_notify: Arc::new(Notify::new()),
         }
     }
@@ -217,37 +197,24 @@ impl CloudMachineMonitor {
         if bytes.is_empty() || self.sampler.is_none() {
             return;
         }
-        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let now = self.clock.now_epoch_ms();
+        let sample_interval_ms = platform_machine_monitor_sample_ms();
         let (should_spawn, force_notify) = {
             let mut map = self.states.lock();
             let state = map
                 .entry(workspace_id.to_string())
-                .or_insert_with(WorkspaceMonitorState::new);
+                .or_insert_with(|| WorkspaceMonitorState::new(&self.machine_id, sample_interval_ms));
             if state.store.apply(bytes).is_err() {
                 return;
             }
-            let (has_observer, newest_force) = resolve_active_observers(
-                &state.store,
-                &self.machine_id,
-                now_ms,
-                state.last_force_sample_at_ms,
-            );
-            if !has_observer {
-                return;
+            let observers = decode_observers(&state.store);
+            let effects = state.lease.on_observers_updated(&observers, now);
+            let start = effects.contains(&MonitorLeaseEffect::StartSampling);
+            let sample_now = effects.contains(&MonitorLeaseEffect::SampleNow);
+            if !start && sample_now {
+                state.force_notify.notify_one();
             }
-            let force_triggered = newest_force > state.last_force_sample_at_ms;
-            if force_triggered {
-                state.last_force_sample_at_ms = newest_force;
-            }
-            if !state.sampler_running {
-                state.sampler_running = true;
-                (true, Arc::clone(&state.force_notify))
-            } else {
-                if force_triggered {
-                    state.force_notify.notify_one();
-                }
-                (false, Arc::clone(&state.force_notify))
-            }
+            (start, Arc::clone(&state.force_notify))
         };
         if should_spawn {
             let monitor = Arc::clone(self);
@@ -262,36 +229,62 @@ impl CloudMachineMonitor {
         }
     }
 
-    fn has_active_observer(&self, workspace_id: &str) -> bool {
-        let now_ms = self.clock.now_epoch_ms().as_u64();
-        let map = self.states.lock();
-        let Some(state) = map.get(workspace_id) else {
-            return false;
+    fn tick_lease(&self, workspace_id: &str) -> Vec<MonitorLeaseEffect> {
+        let now = self.clock.now_epoch_ms();
+        let mut map = self.states.lock();
+        let Some(state) = map.get_mut(workspace_id) else {
+            return vec![MonitorLeaseEffect::StopSampling];
         };
-        let (has_obs, _) = resolve_active_observers(
-            &state.store,
-            &self.machine_id,
-            now_ms,
-            state.last_force_sample_at_ms,
-        );
-        has_obs
+        state.lease.on_tick(now)
     }
 
     fn mark_stopped(&self, workspace_id: &str) {
         let mut map = self.states.lock();
         if let Some(state) = map.get_mut(workspace_id) {
-            state.sampler_running = false;
+            state.lease.mark_stopped();
         }
     }
 
     fn encode_snapshot(&self, workspace_id: &str, key: &str, val: &Value) -> Option<Vec<u8>> {
+        let sample_interval_ms = platform_machine_monitor_sample_ms();
         let mut map = self.states.lock();
         let state = map
             .entry(workspace_id.to_string())
-            .or_insert_with(WorkspaceMonitorState::new);
+            .or_insert_with(|| WorkspaceMonitorState::new(&self.machine_id, sample_interval_ms));
         state.store.set(key, json_to_loro_value(val));
         let encoded = state.store.encode_all();
         (!encoded.is_empty()).then_some(encoded)
+    }
+
+    async fn sample_and_post(
+        &self,
+        sampler: &Arc<dyn MachineMonitorSampler>,
+        workspace_id: &str,
+        post_url: &str,
+        token: &str,
+    ) {
+        let s = Arc::clone(sampler);
+        if let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || s.sample()).await
+            && let Ok(val) = serde_json::to_value(&snapshot)
+        {
+            let key = get_machine_monitor_snapshot_key(&snapshot.machine_id, &snapshot.instance_id);
+            if let Some(bytes) = self.encode_snapshot(workspace_id, &key, &val)
+                && self
+                    .streams
+                    .post_raw(post_url, token, bytes)
+                    .await
+                    .warn_on_err("cloud_monitor.post_snapshot")
+                    .is_some()
+            {
+                lody_telemetry::emit_parity_event(
+                    &lody_telemetry::ParityTraceEvent::MonitorSnapshotPublished {
+                        workspace_id: workspace_id.to_string(),
+                        machine_id: self.machine_id.clone(),
+                        source: "cloud".to_string(),
+                    },
+                );
+            }
+        }
     }
 
     async fn run_sampling_loop(
@@ -310,55 +303,26 @@ impl CloudMachineMonitor {
             lody_telemetry::tracing::debug!(workspace_id = %workspace_id, "starting cloud monitor sampling loop");
         });
         let post_url = machine_monitor_stream_url(&gateway, &workspace_id);
-        let sample_interval_ms = platform_machine_monitor_sample_ms();
+        self.sample_and_post(&sampler, &workspace_id, &post_url, &token)
+            .await;
         loop {
-            if !self.has_active_observer(&workspace_id) {
-                self.mark_stopped(&workspace_id);
-                return;
-            }
-            let s = Arc::clone(&sampler);
-            if let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || s.sample()).await
-                && let Ok(val) = serde_json::to_value(&snapshot)
-            {
-                let key =
-                    get_machine_monitor_snapshot_key(&snapshot.machine_id, &snapshot.instance_id);
-                if let Some(bytes) = self.encode_snapshot(&workspace_id, &key, &val)
-                    && self
-                        .streams
-                        .post_raw(&post_url, &token, bytes)
-                        .await
-                        .warn_on_err("cloud_monitor.post_snapshot")
-                        .is_some()
-                {
-                    lody_telemetry::emit_parity_event(
-                        &lody_telemetry::ParityTraceEvent::MonitorSnapshotPublished {
-                            workspace_id: workspace_id.clone(),
-                            machine_id: self.machine_id.clone(),
-                            source: "cloud".to_string(),
-                        },
-                    );
+            tokio::select! {
+                _ = self.shutdown.notified() => {
+                    self.mark_stopped(&workspace_id);
+                    return;
                 }
-            }
-            let deadline = self.clock.now_monotonic_ms().add_ms(sample_interval_ms);
-            loop {
-                let remaining_ms = deadline.elapsed_since(self.clock.now_monotonic_ms());
-                if remaining_ms == 0 {
-                    break;
+                _ = force_notify.notified() => {
+                    self.sample_and_post(&sampler, &workspace_id, &post_url, &token)
+                        .await;
                 }
-                let step = Duration::from_millis(remaining_ms.min(MONITOR_LEASE_RECHECK_MS));
-                tokio::select! {
-                    _ = self.shutdown.notified() => {
-                        self.mark_stopped(&workspace_id);
+                _ = tokio::time::sleep(Duration::from_millis(MONITOR_LEASE_RECHECK_MS)) => {
+                    let effects = self.tick_lease(&workspace_id);
+                    if effects.contains(&MonitorLeaseEffect::StopSampling) {
                         return;
                     }
-                    _ = force_notify.notified() => {
-                        break;
-                    }
-                    _ = tokio::time::sleep(step) => {
-                        if !self.has_active_observer(&workspace_id) {
-                            self.mark_stopped(&workspace_id);
-                            return;
-                        }
+                    if effects.contains(&MonitorLeaseEffect::SampleNow) {
+                        self.sample_and_post(&sampler, &workspace_id, &post_url, &token)
+                            .await;
                     }
                 }
             }
