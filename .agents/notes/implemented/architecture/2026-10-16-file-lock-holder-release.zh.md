@@ -11,7 +11,7 @@ Translation: current
 
 ## 问题
 
-2026-10-16，同一台 Linux daemon 上有三个 turn 以这种方式失败。每份日志都是先在 `createWorktree` 内部记录 `Worktree ready` 或 `Worktree already exists`，然后 14 到 19 秒没有任何输出，接着 `SessionManager.createSessionInner` 内的 `squashFileLockFailure` 抛出 `FileLockCleanupFailed`。新会话报的是 `turn_pre_prompt_failed`，恢复中的会话报的是 `session_restore_failed`。每次重发同一条消息都成功了。当时运行的构建早于[准备清理诊断](../bug-fix/2026-10-16-preparation-cleanup-diagnostics.zh.md)，所以用户看到的失败原因是空的。那份 note 在准备态回收中记录了同样的"两次等待"特征，但把这里要回答的问题留作待决。
+2026-10-16，同一台 Linux daemon 上有三个 turn 以这种方式失败。每份日志都是先在 `createWorktree` 内部记录 `Worktree ready` 或 `Worktree already exists`，然后 14 到 19 秒没有任何输出，接着 `SessionManager.createSessionInner` 内的 `squashFileLockFailure` 抛出 `FileLockCleanupFailed`。新会话报的是 `turn_pre_prompt_failed`，恢复中的会话报的是 `session_restore_failed`。每次重发同一条消息都成功了。当时运行的构建早于准备清理诊断，所以用户看到的失败原因是空的。那份 note 在准备态回收中记录了同样的"两次等待"特征，但把这里要回答的问题留作待决。
 
 旧契约把释放放在 body 的 finalizer 里执行。锁文件和临时目录各有一个清理租约，各自最多等 5 秒。超时会变成 `LockReleaseFailed`，`acquireUseRelease` 再把它和 body 的退出结果合并，于是成功的 body 变成失败，返回值被丢弃。三次失败里有两次正好碰上日志记录的 5 到 7 秒事件循环卡顿。在这样的主机上，5 秒定时器可能先于已经完成的 unlink 回调触发，但日志无法证明是这个顺序。
 

@@ -31,7 +31,7 @@ Operation 续跑可以在深度 16 运行：它能读取结果并汇报，但不
 说明有多少结果在等待。
 
 实验性的 Review agent 自动化已移除，不再在 MCP 委派链之外运行。
-参见 [Review agent 移除](review-agent-retirement.zh.md)。
+参见 [Review agent 移除](../.agents/notes/implemented/simplification/2026-10-10-remove-review-agent.zh.md)。
 
 ## 回复当前任务的发信人
 

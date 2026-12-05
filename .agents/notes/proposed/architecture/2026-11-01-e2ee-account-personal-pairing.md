@@ -283,7 +283,7 @@ The real coordinator/HMAC workflow tests and native-host fixture cover admission
 
 Running desktop apps can show one generic OS notification per locally verified request while backgrounded; only clicking it focuses Lody. Discovery uses a live query subscription, with scoped polling on subscription failure and while waiting for native progress. No new APNs/FCM path wakes a suspended mobile app.
 
-Approvals and their inbox hold [private telemetry surface leases](../../implemented/bug-fix/2026-10-29-workspace-telemetry-privacy.md) even above an ordinary workspace. Disposal occurs once admission is verified; waiting for a delayed content key does not retain the temporary pairing secret.
+Approvals and their inbox hold [private telemetry surface leases](../../implemented/simplification/2026-12-05-remove-telemetry-allowlist.md) even above an ordinary workspace. Disposal occurs once admission is verified; waiting for a delayed content key does not retain the temporary pairing secret.
 
 ## Instant QR join (2026-11-12)
 
