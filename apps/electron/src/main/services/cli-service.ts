@@ -341,18 +341,20 @@ interface EmbeddedEngine {
  * `resources/cli/node_modules` when packaged or synced, the CLI workspace's
  * dependency for a bare `apps/cli/dist` build.
  */
-export function bundledNativeRepoHostLauncher(): NativeRepoHostLauncher {
+export async function bundledNativeRepoHostLauncher(): Promise<NativeRepoHostLauncher> {
   const entry = resolveBundledCliEntry()
   if (!entry) throw new Error(`Bundled CLI not found (${BUNDLED_CLI_ENTRY_FILE})`)
+  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  applyProxyEnvFallback(env, await resolveSystemProxyEnv(buildSystemProxyProbeUrls()))
   return {
     command: resolveBundledCliRuntime(),
     args: [join(dirname(entry), 'native-repo-host.js')],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-    spawn: (command, args, env) =>
+    env,
+    spawn: (command, args, spawnEnv) =>
       (createRequire(entry)('@loro-dev/loro-repo-engine') as EmbeddedEngine).spawnDetachedHost(
         command,
         args,
-        { env }
+        { env: spawnEnv }
       )
   }
 }
@@ -475,6 +477,10 @@ function buildSystemProxyProbeUrls(): string[] {
     const serverUrl = import.meta.env.VITE_SERVER_URL?.trim()
     if (serverUrl) {
       urls.add(serverUrl)
+    }
+    const streamsUrl = process.env.VITE_LORO_STREAMS_BASE_URL?.trim()
+    if (streamsUrl) {
+      urls.add(streamsUrl)
     }
   }
   return [...urls]

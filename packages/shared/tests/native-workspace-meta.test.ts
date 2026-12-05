@@ -1427,4 +1427,47 @@ describe('native document ownership', () => {
     expect(native).toContain('session-owned');
     expect(native).not.toContain('session-comment-legacy');
   });
+
+  it('supports async host launchers and normalizes loopback NO_PROXY when spawning', async () => {
+    const { spawnDetachedHost } = await import('@loro-dev/loro-repo-engine');
+    const dataDir = await mkdtemp(join(tmpdir(), 'lody-native-proxy-env-'));
+    let capturedEnv: Record<string, string> | undefined;
+    const connection = await connectNativeRepo({
+      dataDir,
+      launcher: async () => ({
+        command: process.execPath,
+        args: [hostScript],
+        env: {
+          ...process.env,
+          HTTP_PROXY: 'http://127.0.0.1:7890',
+          HTTPS_PROXY: 'http://127.0.0.1:7890',
+          NO_PROXY: '',
+          no_proxy: 'corp.internal',
+        },
+        spawn: (command, args, env) => {
+          capturedEnv = env;
+          return spawnDetachedHost(command, args, { env });
+        },
+      }),
+    });
+    cleanups.push(async () => {
+      const pid = (await connection.client.engineInfo().catch(() => undefined))?.pid;
+      await connection.close();
+      if (pid) {
+        try {
+          process.kill(pid, 'SIGTERM');
+        } catch {
+          // already exited
+        }
+      }
+      await rm(dataDir, { recursive: true, force: true });
+    });
+    expect(capturedEnv?.HTTP_PROXY).toBe('http://127.0.0.1:7890');
+    expect(capturedEnv?.HTTPS_PROXY).toBe('http://127.0.0.1:7890');
+    expect(capturedEnv?.NO_PROXY).toContain('127.0.0.1');
+    expect(capturedEnv?.NO_PROXY).toContain('localhost');
+    expect(capturedEnv?.NO_PROXY).toContain('::1');
+    expect(capturedEnv?.NO_PROXY).toContain('corp.internal');
+    expect(capturedEnv?.no_proxy).toBe(capturedEnv?.NO_PROXY);
+  });
 });
