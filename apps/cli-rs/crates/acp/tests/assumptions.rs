@@ -193,6 +193,7 @@ fn pty_cap_never_exceeds_max_per_session_and_offline_bundle_rejects_sha256_misma
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn acknowledged_steer_enforces_three_state_verdict_boundary() {
     let launcher = StdioAcpLauncher::default();
     let bin = scripted_acp_binary();
@@ -678,6 +679,7 @@ rl.on('line', (line) => {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn acp_v2_async_prompt_waits_for_root_state_update_idle_and_cancel_is_notification() {
     let temp = tempfile::tempdir().unwrap();
     let script_path = temp.path().join("mock-v2-async-prompt.mjs");

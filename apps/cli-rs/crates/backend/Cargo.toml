@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+hex.workspace = true
 lody-ports.workspace = true
 loro.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }

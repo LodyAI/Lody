@@ -11,11 +11,13 @@ axum.workspace = true
 base64.workspace = true
 clap.workspace = true
 futures-core.workspace = true
+hex.workspace = true
 lody-app.workspace = true
 loro.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

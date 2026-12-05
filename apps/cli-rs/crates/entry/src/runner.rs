@@ -1,15 +1,14 @@
 #![forbid(unsafe_code)]
 
 use crate::ipc::{DaemonRunMetadata, probe_live_daemon, send_unix_http};
-use lody_app::{PortError, PortErrorKind, PortResult};
+use lody_app::{ClockPort, PortError, PortErrorKind, PortResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const RUNNER_STATE_FILENAME: &str = "runner-state.json";
 
@@ -69,14 +68,6 @@ pub struct RunnerStateRecord {
     pub last_outcome: Option<UpgradeOutcomeRecord>,
 }
 
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
-
 pub fn runner_state_path(data_dir: &Path) -> PathBuf {
     data_dir.join("run").join(RUNNER_STATE_FILENAME)
 }
@@ -103,12 +94,7 @@ pub fn compute_file_sha256_hex(path: &Path) -> PortResult<String> {
         }
         hasher.update(&buf[..n]);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(hex, "{b:02x}");
-    }
-    Ok(hex)
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub fn verify_release_binary(spec: &ReleaseSpec) -> PortResult<()> {
@@ -191,6 +177,7 @@ fn request_graceful_stop_and_confirm(
     data_dir: &Path,
     child: &mut Child,
     drain_timeout: Duration,
+    clock: &dyn ClockPort,
 ) -> bool {
     if let Some(meta) = DaemonRunMetadata::read(data_dir)
         && let Some(token) = meta.token.as_deref()
@@ -203,16 +190,17 @@ fn request_graceful_stop_and_confirm(
             Some(&serde_json::json!({})),
         );
     }
-    let deadline = Instant::now() + drain_timeout;
-    while Instant::now() < deadline {
+    let drain_ms = u64::try_from(drain_timeout.as_millis()).unwrap_or(u64::MAX);
+    let started = clock.now_monotonic_ms();
+    while clock.now_monotonic_ms().elapsed_since(started) < drain_ms {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = child.kill();
-    let kill_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < kill_deadline {
+    let kill_started = clock.now_monotonic_ms();
+    while clock.now_monotonic_ms().elapsed_since(kill_started) < 2_000 {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return true;
         }
@@ -226,10 +214,12 @@ fn wait_for_healthy_release(
     child: &mut Child,
     expected_version: &str,
     health_timeout: Duration,
+    clock: &dyn ClockPort,
 ) -> bool {
     let expected_pid = child.id();
-    let deadline = Instant::now() + health_timeout;
-    while Instant::now() < deadline {
+    let timeout_ms = u64::try_from(health_timeout.as_millis()).unwrap_or(u64::MAX);
+    let started = clock.now_monotonic_ms();
+    while clock.now_monotonic_ms().elapsed_since(started) < timeout_ms {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return false;
         }
@@ -249,6 +239,7 @@ pub fn execute_managed_upgrade_step(
     state: &mut RunnerStateRecord,
     active_child: &mut Option<Child>,
     op: PendingUpgradeOp,
+    clock: &dyn ClockPort,
 ) -> PortResult<UpgradeOutcomeRecord> {
     if let Err(err) = verify_release_binary(&op.candidate) {
         let outcome = UpgradeOutcomeRecord {
@@ -256,7 +247,7 @@ pub fn execute_managed_upgrade_step(
             outcome: UpgradeOutcomeKind::PreparationFailed,
             running_version: state.current_release.version.clone(),
             reason: Some(err.message),
-            recorded_at_ms: current_epoch_ms(),
+            recorded_at_ms: clock.now_epoch_ms().as_i64(),
         };
         state.pending_upgrade = None;
         state.last_outcome = Some(outcome.clone());
@@ -273,14 +264,14 @@ pub fn execute_managed_upgrade_step(
     save_runner_state(&cfg.data_dir, state)?;
 
     if let Some(child) = active_child.as_mut()
-        && !request_graceful_stop_and_confirm(&cfg.data_dir, child, cfg.drain_timeout)
+        && !request_graceful_stop_and_confirm(&cfg.data_dir, child, cfg.drain_timeout, clock)
     {
         let outcome = UpgradeOutcomeRecord {
             operation_id: op.operation_id,
             outcome: UpgradeOutcomeKind::DrainFailed,
             running_version: state.current_release.version.clone(),
             reason: Some("previous daemon termination unconfirmed".to_string()),
-            recorded_at_ms: current_epoch_ms(),
+            recorded_at_ms: clock.now_epoch_ms().as_i64(),
         };
         state.pending_upgrade = None;
         state.last_outcome = Some(outcome.clone());
@@ -299,6 +290,7 @@ pub fn execute_managed_upgrade_step(
                 &mut cand_child,
                 &op.candidate.version,
                 cfg.health_timeout,
+                clock,
             ) {
                 candidate_healthy = true;
                 *active_child = Some(cand_child);
@@ -307,6 +299,7 @@ pub fn execute_managed_upgrade_step(
                     &cfg.data_dir,
                     &mut cand_child,
                     Duration::from_secs(2),
+                    clock,
                 );
                 candidate_failure_reason = "candidate failed local health probe".to_string();
             }
@@ -325,7 +318,7 @@ pub fn execute_managed_upgrade_step(
             outcome: UpgradeOutcomeKind::Applied,
             running_version: op.candidate.version,
             reason: None,
-            recorded_at_ms: current_epoch_ms(),
+            recorded_at_ms: clock.now_epoch_ms().as_i64(),
         };
         state.last_outcome = Some(outcome.clone());
         save_runner_state(&cfg.data_dir, state)?;
@@ -339,6 +332,7 @@ pub fn execute_managed_upgrade_step(
                 &mut rollback_child,
                 &previous_healthy.version,
                 cfg.health_timeout,
+                clock,
             ) {
                 *active_child = Some(rollback_child);
                 state.current_release = previous_healthy.clone();
@@ -348,7 +342,7 @@ pub fn execute_managed_upgrade_step(
                     outcome: UpgradeOutcomeKind::RolledBack,
                     running_version: previous_healthy.version,
                     reason: Some(candidate_failure_reason),
-                    recorded_at_ms: current_epoch_ms(),
+                    recorded_at_ms: clock.now_epoch_ms().as_i64(),
                 };
                 state.last_outcome = Some(outcome.clone());
                 save_runner_state(&cfg.data_dir, state)?;
@@ -358,6 +352,7 @@ pub fn execute_managed_upgrade_step(
                     &cfg.data_dir,
                     &mut rollback_child,
                     Duration::from_secs(2),
+                    clock,
                 );
                 state.pending_upgrade = None;
                 let outcome = UpgradeOutcomeRecord {
@@ -367,7 +362,7 @@ pub fn execute_managed_upgrade_step(
                     reason: Some(format!(
                         "{candidate_failure_reason}; rollback release failed health check"
                     )),
-                    recorded_at_ms: current_epoch_ms(),
+                    recorded_at_ms: clock.now_epoch_ms().as_i64(),
                 };
                 state.last_outcome = Some(outcome.clone());
                 save_runner_state(&cfg.data_dir, state)?;
@@ -384,7 +379,7 @@ pub fn execute_managed_upgrade_step(
                     "{candidate_failure_reason}; rollback spawn: {}",
                     err.message
                 )),
-                recorded_at_ms: current_epoch_ms(),
+                recorded_at_ms: clock.now_epoch_ms().as_i64(),
             };
             state.last_outcome = Some(outcome.clone());
             save_runner_state(&cfg.data_dir, state)?;
@@ -397,6 +392,7 @@ pub fn run_daemon_runner_foreground(
     data_dir: &Path,
     current_exe: &Path,
     version: &str,
+    clock: &dyn ClockPort,
 ) -> PortResult<()> {
     let sha256_hex = compute_file_sha256_hex(current_exe)?;
     let initial_release = ReleaseSpec {
@@ -425,7 +421,8 @@ pub fn run_daemon_runner_foreground(
         if let Ok(Some(disk_state)) = load_runner_state(data_dir)
             && let Some(op) = disk_state.pending_upgrade
         {
-            let outcome = execute_managed_upgrade_step(&cfg, &mut state, &mut active_child, op)?;
+            let outcome =
+                execute_managed_upgrade_step(&cfg, &mut state, &mut active_child, op, clock)?;
             if outcome.outcome == UpgradeOutcomeKind::RollbackFailed {
                 return Err(PortError::new(
                     PortErrorKind::Unavailable,

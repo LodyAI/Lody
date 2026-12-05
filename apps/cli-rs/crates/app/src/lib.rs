@@ -10,36 +10,36 @@ pub use lody_ports::{
     AutomationActivityPage, AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord,
     BackendProfile, BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
     BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
-    CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
-    DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
-    DirectoryChildEntry, DirectoryListPage, EntitlementStatus, FileSearchResult, HistoryBlock,
-    HistoryTurnRecord, InboxCategory, LocalImageSource, LocalMachineRegistration,
-    LocalProjectGitSummary, LocalProjectId, LocalProjectRecord, LocalProjectRemovalPreflight,
-    LocalProjectWorktreeCleanupItem, LoroMetaSessionInfo, LoroPendingUserTurn,
-    LoroSessionControlSnapshot, LoroSessionDocMutation, LODY_MACHINE_MONITOR_STATE_TTL_MS,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineId,
-    MachineIdentityRestoreOutcome, MachineMonitorObserverState, MachineMonitorResourceUsage,
-    MachineMonitorSampler, MachineMonitorSnapshot, McpEnvVar, McpHttpHeader,
-    McpServerMount, McpServerTransport, PendingInboxInputSummary, PermissionDecision,
-    PlatformCapability, PortError, PortErrorKind, PortResult, PrepareAttachmentRequest,
-    PrepareLocalImageRequest, PreparedAttachmentResult, PreparedProjectAdd, PreparedSessionImage,
-    PreviewCandidateRecord, ProfileId, ProjectFileReadResult, ProjectLocalMemberProbe,
-    ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
-    RemoteCatalogBootstrap, RemoteCatalogWorkspace, RemoteSyncBridge, RemoteSyncContext,
-    RemoteSyncHandle, ResolveLocalImageRequest, RoomChangedNotifier, SESSION_FILE_MAX_COUNT,
-    SESSION_FILE_MAX_SIZE_BYTES,
+    ClockPort, CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
+    DataPlaneSyncPort, DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
+    DirectoryChildEntry, DirectoryListPage, EntitlementStatus, EpochMs, FileSearchResult,
+    HistoryBlock, HistoryTurnRecord, IdGeneratorPort, InboxCategory, LocalImageSource,
+    LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId, LocalProjectRecord,
+    LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, LoroMetaSessionInfo,
+    LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
+    LODY_MACHINE_MONITOR_STATE_TTL_MS, MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand,
+    MachineId, MachineIdentityRestoreOutcome, MachineMonitorObserverState,
+    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot, McpEnvVar,
+    McpHttpHeader, McpServerMount, McpServerTransport, MonotonicMs, PendingInboxInputSummary,
+    PermissionDecision, PlatformCapability, PortError, PortErrorKind, PortResult,
+    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
+    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
+    ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
+    RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle, ResolveLocalImageRequest,
+    RoomChangedNotifier, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
     SESSION_IMAGE_MAX_SIZE_BYTES, ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch,
     ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest, SentLocalFileRecord,
-    SessionAttachmentPort, SessionHistoryReadResult, SessionHistoryRpcPort,
+    SequentialIdGenerator, SessionAttachmentPort, SessionHistoryReadResult, SessionHistoryRpcPort,
     SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId, SessionLiveActivity,
-    SessionLiveStatus, SessionMetaSnapshot,
-    SteerVerdict, StorageLeaseMode, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
-    TerminalEventSink, TerminalOpenOutcome, TerminalOutboundEvent, TerminalSnapshot,
-    TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal,
-    WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
-    WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
-    WorkspaceBundlePort, WorkspaceId, WorkspaceSecurityMode, get_machine_monitor_observer_key,
-    get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
+    SessionLiveStatus, SessionMetaSnapshot, SteerVerdict, StorageLeaseMode,
+    TERMINAL_MAX_PER_SESSION, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
+    TerminalOutboundEvent, TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId,
+    VerifiedPrincipal, VirtualClock, WorkspaceBundleExportSummary, WorkspaceBundleGap,
+    WorkspaceBundleImportCounts, WorkspaceBundleImportOutcome, WorkspaceBundlePlan,
+    WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceId, WorkspaceSecurityMode,
+    encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
+    platform_machine_monitor_sample_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -883,5 +883,11 @@ pub trait ApplicationService: Send + Sync {
     }
     fn workspace_bundle(&self) -> Option<Arc<dyn WorkspaceBundlePort>> {
         None
+    }
+    fn clock(&self) -> Arc<dyn ClockPort> {
+        Arc::new(VirtualClock::default())
+    }
+    fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+        Arc::new(SequentialIdGenerator::default())
     }
 }

@@ -1,25 +1,26 @@
 use lody_ports::{
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult,
-    WorkspaceBundleExportSummary, WorkspaceBundleImportCounts, WorkspaceBundleImportOutcome,
-    WorkspaceBundlePlan, WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceId,
+    ClockPort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind,
+    PortResult, WorkspaceBundleExportSummary, WorkspaceBundleImportCounts,
+    WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
+    WorkspaceBundlePort, WorkspaceId,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) struct LocalWorkspaceBundleService {
     machine_id: String,
+    clock: Arc<dyn ClockPort>,
     data_plane: RwLock<Option<Arc<dyn DataPlaneSyncPort>>>,
 }
 
 impl LocalWorkspaceBundleService {
-    pub(crate) fn new(machine_id: String) -> Self {
+    pub(crate) fn new(machine_id: String, clock: Arc<dyn ClockPort>) -> Self {
         Self {
             machine_id,
+            clock,
             data_plane: RwLock::new(None),
         }
     }
@@ -42,21 +43,8 @@ impl LocalWorkspaceBundleService {
     }
 }
 
-fn current_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn classify_room_kind(room_id: &str) -> &'static str {
@@ -122,7 +110,7 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             "formatVersion": 1,
             "workspaceId": workspace_id.0,
             "machineId": self.machine_id,
-            "exportedAtMs": current_epoch_ms(),
+            "exportedAtMs": self.clock.now_epoch_ms().as_u64(),
             "rooms": exported_rooms,
         });
         let raw_bytes = serde_json::to_vec_pretty(&bundle_doc)
@@ -133,7 +121,7 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             fs::create_dir_all(parent)
                 .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
         }
-        let tmp_path = out_path.with_extension(format!("lodybundle.{}.tmp", current_epoch_ms()));
+        let tmp_path = out_path.with_extension(format!("lodybundle.{}.tmp", self.clock.now_epoch_ms().as_u64()));
         fs::write(&tmp_path, &raw_bytes)
             .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
         #[cfg(unix)]

@@ -12,8 +12,11 @@ mod project_ops;
 pub mod remote_sync_runner;
 mod roost_history;
 pub mod schedule_runner;
+pub mod system_effects;
 pub mod workspace;
 mod workspace_bundle;
+
+pub use system_effects::{SystemClock, SystemIdGenerator};
 
 use acp_helpers::{
     build_acp_capability_cache_entry, normalize_auth_methods_json, parse_agent_config_record,
@@ -42,13 +45,12 @@ use lody_ports::{
     AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
     AcpCapabilityRefreshRequest, AcpLauncherPort, AdmittedTurnInput, AgentConfigRecord,
     ArtifactRegistryPort, AutomationProgramContext, AutomationSandboxPort, AutomationStorePort,
-    AutomationWaitRecord, AutomationWorkspaceScope, BackendPort, DataPlaneSyncPort, DiffStorePort,
-    EnginePort, GithubPollerClientPort, HistoryPort, InboxCategory, InboxStorePort,
-    MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
-    PreviewCandidateRecord,
-    ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput, ScheduleRepoPort,
-    SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus, SessionRunStatus,
-    StorageLeasePort, TerminalOpenSpec, WorkspaceBundlePort, WorktreePort,
+    AutomationWaitRecord, AutomationWorkspaceScope, BackendPort, ClockPort, DataPlaneSyncPort,
+    DiffStorePort, EnginePort, GithubPollerClientPort, HistoryPort, IdGeneratorPort, InboxCategory,
+    InboxStorePort, MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
+    PreviewCandidateRecord, ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput,
+    ScheduleRepoPort, SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus,
+    SessionRunStatus, StorageLeasePort, TerminalOpenSpec, WorkspaceBundlePort, WorktreePort,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
     validate_schedule_title,
 };
@@ -61,7 +63,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 pub use workspace::{DetachDisposition, DrainedSupervisor, FleetWorkspaceTable, WorkspaceMount};
 
@@ -97,6 +99,8 @@ pub struct DaemonDependencies {
     pub pty: Arc<dyn PtyPort>,
     pub worktree: Arc<dyn WorktreePort>,
     pub backend: Option<Arc<dyn BackendPort>>,
+    pub clock: Arc<dyn ClockPort>,
+    pub ids: Arc<dyn IdGeneratorPort>,
 }
 
 #[derive(Clone)]
@@ -115,22 +119,6 @@ pub struct DaemonRuntime {
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     settling_timeout: Duration,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
-}
-
-fn current_epoch_ms_u64() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
-
-fn current_epoch_ms_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 fn ignore_unwired(res: PortResult<()>) -> PortResult<()> {
@@ -156,15 +144,22 @@ impl DaemonRuntime {
                 .map(Arc::new)
         });
         let machine_monitor: Arc<dyn MachineMonitorSampler> = Arc::new(
-            machine_monitor::HostMachineMonitorSampler::new(deps.machine_id.0.clone()),
+            machine_monitor::HostMachineMonitorSampler::new(
+                deps.machine_id.0.clone(),
+                Arc::clone(&deps.clock),
+                Arc::clone(&deps.ids),
+            ),
         );
         let roost_history = Arc::new(roost_history::RoostHistoryService::new());
         let attachments = Arc::new(attachments::LocalSessionAttachmentStore::new(
             deps.machine_id.0.clone(),
             std::env::temp_dir().join("lody-attachments"),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
         ));
         let workspace_bundle = Arc::new(workspace_bundle::LocalWorkspaceBundleService::new(
             deps.machine_id.0.clone(),
+            Arc::clone(&deps.clock),
         ));
         Self {
             deps: Arc::new(deps),
@@ -415,7 +410,7 @@ impl DaemonRuntime {
                 if *shutdown_rx.borrow_and_update() {
                     break;
                 }
-                let now_ms = current_epoch_ms_i64();
+                let now_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
                 let remote_next =
                     tick_workspace_remote_sync(&rt_clone, &ws_clone, &remote_sync_state, now_ms)
                         .await;
@@ -483,7 +478,7 @@ impl DaemonRuntime {
                     .into_iter()
                     .flatten()
                     .min();
-                let after_ms = current_epoch_ms_i64();
+                let after_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
                 let deadline_ms = next_supervisor_wake_deadline_ms(after_ms, combined);
                 let sleep_dur = Duration::from_millis((deadline_ms - after_ms).max(10) as u64);
 
@@ -1544,7 +1539,7 @@ impl DaemonRuntime {
                 target_session_id,
                 registration,
             } => {
-                let now_ms = current_epoch_ms_i64();
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
                 let (principal_uid, sid_opt) = self
                     .authorize_automation_context(
                         caller,
@@ -1593,7 +1588,7 @@ impl DaemonRuntime {
                 target_session_id,
                 run_spec,
             } => {
-                let now_ms = current_epoch_ms_i64();
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
                 let (principal_uid, sid_opt) = self
                     .authorize_automation_context(
                         caller,
@@ -1635,7 +1630,7 @@ impl DaemonRuntime {
                 target_session_id,
                 settings,
             } => {
-                let now_ms = current_epoch_ms_i64();
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
                 let (principal_uid, sid_opt) = self
                     .authorize_automation_context(
                         caller,
@@ -1665,7 +1660,7 @@ impl DaemonRuntime {
                 invoking_session_id: _,
                 item_id,
             } => {
-                let now_ms = current_epoch_ms_i64();
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
                 let principal_uid = self.resolve_session_dispatch_requester(caller).await?;
                 let scope = AutomationWorkspaceScope {
                     machine_id: self.deps.machine_id.clone(),
@@ -1724,7 +1719,7 @@ impl DaemonRuntime {
                 workspace_id,
                 now_ms,
             } => {
-                let effective_now = now_ms.unwrap_or_else(current_epoch_ms_i64);
+                let effective_now = now_ms.unwrap_or_else(|| self.deps.clock.now_epoch_ms().as_i64());
                 let sched_next =
                     tick_workspace_schedules(self, &workspace_id, effective_now).await?;
                 let auto_next = if let Some((runs, active_checks, wake)) =
@@ -1826,7 +1821,7 @@ impl DaemonRuntime {
                     ));
                 }
                 if candidate.reported_at_ms <= 0 {
-                    candidate.reported_at_ms = current_epoch_ms_i64();
+                    candidate.reported_at_ms = self.deps.clock.now_epoch_ms().as_i64();
                 }
                 self.preview_candidates
                     .write()
@@ -1852,7 +1847,7 @@ impl DaemonRuntime {
                 workspace_id,
                 session_ids,
             } => {
-                let now_ms = current_epoch_ms_u64();
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                 let mut statuses = Vec::with_capacity(session_ids.len());
                 for sid in session_ids {
                     if let Some(handle) = self.session_handle(&workspace_id, &sid)
@@ -2403,7 +2398,7 @@ impl DaemonRuntime {
                     &workspace_id,
                     &session_id,
                     &turn_id,
-                    current_epoch_ms_i64(),
+                    self.deps.clock.now_epoch_ms().as_i64(),
                 )?;
                 Ok(AppResponse::TurnDiff { diff })
             }
@@ -2563,7 +2558,10 @@ impl DaemonRuntime {
         )?;
         if let Some(dp) = &self.data_plane {
             if outcome.success {
-                let entry = build_acp_capability_cache_entry(&outcome);
+                let entry = build_acp_capability_cache_entry(
+                    &outcome,
+                    self.deps.clock.now_epoch_ms().as_u64(),
+                );
                 let _ = dp.write_acp_capabilities(
                     &request.workspace_id,
                     &self.deps.machine_id.0,
@@ -2763,7 +2761,7 @@ impl ApplicationService for DaemonRuntime {
         }
         Ok(SessionLiveStatus {
             state: "unknown".to_string(),
-            observed_at_ms: current_epoch_ms_u64(),
+            observed_at_ms: self.deps.clock.now_epoch_ms().as_u64(),
             reason: None,
             activity: None,
         })
@@ -2787,5 +2785,13 @@ impl ApplicationService for DaemonRuntime {
         } else {
             None
         }
+    }
+
+    fn clock(&self) -> Arc<dyn ClockPort> {
+        Arc::clone(&self.deps.clock)
+    }
+
+    fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+        Arc::clone(&self.deps.ids)
     }
 }

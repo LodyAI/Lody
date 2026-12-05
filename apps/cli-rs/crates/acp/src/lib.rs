@@ -16,17 +16,15 @@ use lody_ports::{
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
     AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpPromptBlock,
     AcpProtocolVersion, AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort,
-    AcpSpawnSpec,
-    AgentConfigRecord, ArtifactRegistryPort, InstalledArtifact, ManagedArtifactSource,
-    McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision, PortError,
-    PortErrorKind, PortResult, SteerVerdict,
+    AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, ClockPort, IdGeneratorPort,
+    InstalledArtifact, ManagedArtifactSource, McpHttpHeader, McpServerMount, McpServerTransport,
+    PermissionDecision, PortError, PortErrorKind, PortResult, SteerVerdict,
 };
 pub use pty::PortablePtyManager;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -45,12 +43,7 @@ struct ArtifactManifestEntry {
 }
 
 fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    hex::encode(Sha256::digest(bytes))
 }
 
 pub struct ManagedArtifactInstaller {
@@ -83,6 +76,19 @@ impl ManagedArtifactInstaller {
 
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
         self.proxy_url = proxy_url;
+        self
+    }
+
+    pub fn with_effects(
+        mut self,
+        clock: Arc<dyn ClockPort>,
+        ids: Arc<dyn IdGeneratorPort>,
+    ) -> Self {
+        self.in_flight = managed_runtime::InFlightRegistry::with_effects(
+            Arc::clone(&clock),
+            Arc::clone(&ids),
+        );
+        self.auth_coordinator = authentication::AcpAuthCoordinator::with_effects(clock, ids);
         self
     }
 
@@ -681,8 +687,7 @@ impl SharedProcessState {
             return;
         }
         let _ = self.stdin.lock().expect("acp stdin lock").take();
-        let deadline = std::time::Instant::now() + Duration::from_millis(150);
-        while std::time::Instant::now() < deadline {
+        for _ in 0..10 {
             if let Ok(mut child) = self.child.lock()
                 && let Ok(Some(_)) = child.try_wait()
             {

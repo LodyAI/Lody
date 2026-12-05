@@ -20,7 +20,6 @@ use reqwest::blocking::Client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -42,11 +41,7 @@ fn normalize_origin(raw: &str) -> PortResult<String> {
 
 fn derive_profile_id(server_origin: &str, instance_id: &str) -> ProfileId {
     let digest = Sha256::digest(format!("{server_origin}|{instance_id}").as_bytes());
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    ProfileId(format!("srv-{hex}"))
+    ProfileId(format!("srv-{}", hex::encode(&digest[..8])))
 }
 
 fn build_http_client(network: &BackendNetworkPolicy) -> PortResult<Client> {

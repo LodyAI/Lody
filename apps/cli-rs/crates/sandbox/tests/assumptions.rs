@@ -1,14 +1,48 @@
 use lody_ports::{
     AutomationEvidenceEntry, AutomationHostOps, AutomationMatchResult, AutomationProgramContext,
-    AutomationReadObservation, AutomationSandboxPort, PortError, PortErrorKind, PortResult,
-    SessionId, WorkspaceId,
+    AutomationReadObservation, AutomationSandboxPort, ClockPort, EpochMs, MonotonicMs, PortError,
+    PortErrorKind, PortResult, SessionId, WorkspaceId,
 };
 use lody_sandbox::{QuickJsAutomationSandbox, resolve_contained_cwd};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct TestWallClock {
+    origin: Instant,
+}
+
+impl TestWallClock {
+    #[allow(clippy::disallowed_methods)]
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl ClockPort for TestWallClock {
+    #[allow(clippy::disallowed_methods)]
+    fn now_epoch_ms(&self) -> EpochMs {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        EpochMs(ms)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn now_monotonic_ms(&self) -> MonotonicMs {
+        MonotonicMs(u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn now_iso_utc(&self) -> String {
+        format!("epoch-ms:{}", self.now_epoch_ms().as_u64())
+    }
+}
 
 struct TestHostOps {
     workdir: Option<PathBuf>,
@@ -99,7 +133,8 @@ fn sandbox_validates_function_shape_evaluates_async_reads_and_enforces_call_time
         8 * 1024 * 1024,
         Duration::from_millis(400),
         Duration::from_millis(200),
-    );
+    )
+    .with_clock(Arc::new(TestWallClock::new()));
     let ctx = sample_ctx();
 
     assert!(sandbox.validate_program("42", &ctx).is_err());

@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
 use lody_ports::{
-    GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot, GithubWorkflowRunItem,
-    GithubWorkflowRunsSnapshot,
+    ClockPort, GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot,
+    GithubWorkflowRunItem, GithubWorkflowRunsSnapshot, VirtualClock,
 };
 use serde_json::Value;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::Duration;
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 
@@ -13,6 +14,7 @@ pub struct HttpGithubPollerClient {
     api_base: String,
     proxy_url: Option<String>,
     timeout: Duration,
+    clock: Arc<dyn ClockPort>,
 }
 
 impl Default for HttpGithubPollerClient {
@@ -27,11 +29,17 @@ impl HttpGithubPollerClient {
             api_base: api_base.into().trim_end_matches('/').to_string(),
             proxy_url: None,
             timeout: Duration::from_secs(15),
+            clock: Arc::new(VirtualClock::default()),
         }
     }
 
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
         self.proxy_url = proxy_url;
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn ClockPort>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -55,6 +63,7 @@ impl HttpGithubPollerClient {
         let client = self.build_client()?;
         let url_owned = url.to_string();
         let token_owned = token.map(ToOwned::to_owned);
+        let clock = Arc::clone(&self.clock);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -77,7 +86,7 @@ impl HttpGithubPollerClient {
                 message: e.to_string(),
             })?;
             let status = resp.status();
-            let now_ms = current_epoch_ms();
+            let now_ms = clock.now_epoch_ms().as_i64();
             let retry_after_ms = parse_retry_after_ms(resp.headers(), now_ms);
             if status.as_u16() == 429
                 || (status.as_u16() == 403
@@ -114,14 +123,6 @@ impl HttpGithubPollerClient {
             })
         })
     }
-}
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap, now_ms: i64) -> Option<i64> {
@@ -179,7 +180,7 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
             state,
             merged,
             head_sha,
-            updated_at_ms: current_epoch_ms(),
+            updated_at_ms: self.clock.now_epoch_ms().as_i64(),
         })
     }
 
@@ -232,7 +233,7 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
         }
         let gap = (total_count > runs.len() as u64)
             .then(|| format!("truncated:{}/{}", runs.len(), total_count));
-        let now_ms = current_epoch_ms();
+        let now_ms = self.clock.now_epoch_ms().as_i64();
         Ok(GithubWorkflowRunsSnapshot {
             repository: repository.to_string(),
             head_sha: head_sha.to_string(),

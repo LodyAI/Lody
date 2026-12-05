@@ -517,6 +517,7 @@ fn read_session_history_cli(
     out.parse_json()
 }
 
+#[allow(clippy::disallowed_methods)]
 fn wait_for_settled_turn(
     sandbox: &ConformanceSandbox,
     target: &TargetBinary,
@@ -545,6 +546,7 @@ fn wait_for_settled_turn(
     ))
 }
 
+#[allow(clippy::disallowed_methods)]
 fn wait_for_turn_terminal_status(
     sandbox: &ConformanceSandbox,
     target: &TargetBinary,
@@ -572,6 +574,7 @@ fn wait_for_turn_terminal_status(
     ))
 }
 
+#[allow(clippy::disallowed_methods)]
 fn wait_for_pending_permission_request(
     sandbox: &ConformanceSandbox,
     target: &TargetBinary,

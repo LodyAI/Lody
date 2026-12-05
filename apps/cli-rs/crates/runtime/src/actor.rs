@@ -9,8 +9,8 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
-    AdmittedTurnInput, CustomCommandSpec, DelegatedResultRecord, DiffCaptureScope, HistoryBlock,
-    HistoryTurnRecord, InboxCategory, LocalProjectId, McpHttpHeader, McpServerMount,
+    AdmittedTurnInput, ClockPort, CustomCommandSpec, DelegatedResultRecord, DiffCaptureScope,
+    HistoryBlock, HistoryTurnRecord, InboxCategory, LocalProjectId, McpHttpHeader, McpServerMount,
     McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult, SessionId,
     SteerVerdict, SubmissionStage, TurnId, TurnTerminalOutcome, UserId, WorkspaceId, WorktreeLease,
 };
@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
@@ -257,6 +257,7 @@ impl SessionHandle {
 struct ActorAcpSink {
     event_tx: mpsc::Sender<ActorEvent>,
     active_generation: Arc<AtomicU64>,
+    clock: Arc<dyn ClockPort>,
 }
 
 impl AcpEventSink for ActorAcpSink {
@@ -266,7 +267,7 @@ impl AcpEventSink for ActorAcpSink {
             AcpInboundEvent::MessageChunk { text } => Some(KernelEvent::AgentOutputChunk {
                 generation,
                 text,
-                observed_at_ms: current_epoch_ms_u64(),
+                observed_at_ms: self.clock.now_epoch_ms().as_u64(),
             }),
             AcpInboundEvent::ThoughtChunk { .. }
             | AcpInboundEvent::ToolCallDetail { .. }
@@ -406,22 +407,6 @@ pub fn spawn_session_actor(
     }
 }
 
-fn current_epoch_ms_u64() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
-
-fn current_epoch_ms_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
-
 fn check_user_turn_durable_or_unwired(
     deps: &DaemonDependencies,
     workspace_id: &WorkspaceId,
@@ -546,7 +531,7 @@ impl SessionActor {
                 }
                 _ = presence_interval.tick(), if late_timer => {
                     self.process_event_loop(KernelEvent::AdvanceClock {
-                        now_ms: current_epoch_ms_u64(),
+                        now_ms: self.deps.clock.now_epoch_ms().as_u64(),
                     })
                     .await;
                     self.maybe_claim_from_durable_inbox().await;
@@ -1114,6 +1099,7 @@ impl SessionActor {
                 let sink = Arc::new(ActorAcpSink {
                     event_tx: self.event_tx.clone(),
                     active_generation: Arc::clone(&active_generation),
+                    clock: Arc::clone(&self.deps.clock),
                 });
                 let sem = Arc::clone(&self.acp_start_semaphore);
                 let deps = Arc::clone(&self.deps);
@@ -1302,7 +1288,7 @@ impl SessionActor {
                     None => DiffCaptureScope::UncommittedOnly,
                 };
                 let timeout_dur = self.opts.settling_timeout;
-                let now_ms = current_epoch_ms_i64();
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
                 let res = tokio::time::timeout(timeout_dur, async move {
                     if let Some(dir) = workdir {
                         let _ = tokio::task::spawn_blocking(move || {

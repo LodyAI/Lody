@@ -15,57 +15,14 @@ use lody_ports::{
     RemoteSyncHandle, WorkspaceId,
 };
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const SSE_RECONNECT_DELAY: Duration = Duration::from_millis(500);
-
-fn current_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
-fn generate_instance_id(machine_id: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seed = format!(
-        "lody-cloud-presence:{machine_id}:{}:{nanos}",
-        std::process::id()
-    );
-    let digest = Sha256::digest(seed.as_bytes());
-    let mut b = [0u8; 16];
-    b.copy_from_slice(&digest[..16]);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0],
-        b[1],
-        b[2],
-        b[3],
-        b[4],
-        b[5],
-        b[6],
-        b[7],
-        b[8],
-        b[9],
-        b[10],
-        b[11],
-        b[12],
-        b[13],
-        b[14],
-        b[15],
-    )
-}
 
 struct RoomSyncEntry {
     stream_url: String,
@@ -430,7 +387,7 @@ impl CloudCoordinator {
 
     async fn post_machine_presence(&self, workspace_id: &str, token: &str, gateway: &str) {
         let presence_url = presence_stream_url(gateway, workspace_id);
-        let now_ms = current_epoch_ms();
+        let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
         if let Ok(Some(b64)) = self.ctx.sync_port.encode_local_machine_presence(
             &self.ctx.machine_id,
             &self.presence_instance_id,
@@ -650,7 +607,7 @@ impl DataPlanePushSink for CloudSyncHandle {
             &self.coordinator.presence_instance_id,
             session_id,
             status.as_ref(),
-            current_epoch_ms(),
+            self.coordinator.ctx.clock.now_epoch_ms().as_u64(),
         ) else {
             return;
         };
@@ -718,10 +675,11 @@ impl RemoteSyncBridge for CloudSyncBridge {
         let monitor = CloudMachineMonitor::new(
             ctx.machine_id.clone(),
             ctx.machine_monitor_sampler.clone(),
+            Arc::clone(&ctx.clock),
             streams.clone(),
             Arc::clone(&shutdown),
         );
-        let presence_instance_id = generate_instance_id(&ctx.machine_id);
+        let presence_instance_id = ctx.ids.next_uuid();
         let coordinator = Arc::new(CloudCoordinator {
             ctx,
             convex,

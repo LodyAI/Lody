@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::process::{Child, ChildStdin};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Default)]
 pub struct ProtocolVersionCache {
@@ -690,8 +690,11 @@ pub fn forward_mcp_message_to_http(
 
 pub fn graceful_shutdown_child(child: &mut Child, stdin: Option<ChildStdin>, grace: Duration) {
     drop(stdin);
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
+    let steps = u64::try_from(grace.as_millis())
+        .unwrap_or(400)
+        .div_ceil(25)
+        .max(1);
+    for _ in 0..steps {
         if let Ok(Some(_)) = child.try_wait() {
             return;
         }

@@ -1,4 +1,5 @@
 use super::*;
+use lody_app::ClockPort;
 use lody_kernel::{pull_request_checkpoint_id, workflow_checkpoint_id};
 use lody_ports::{
     AutomationActivityCursor, AutomationActivityPage, AutomationHostOps, AutomationManagedRun,
@@ -672,6 +673,8 @@ async fn schedule_and_automation_runners_dispatch_due_slots_and_block_continuati
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
         },
         Duration::from_millis(100),
     );
@@ -1083,6 +1086,8 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
         },
         Duration::from_millis(100),
     );
@@ -1356,9 +1361,10 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
         .await
         .unwrap();
 
-    let drain_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let poll_clock = SystemClock::new();
+    let drain_started = poll_clock.now_monotonic_ms();
     let mut recorded_exit = None;
-    while std::time::Instant::now() < drain_deadline {
+    while poll_clock.now_monotonic_ms().elapsed_since(drain_started) < 3_000 {
         if let Some(w) = auto_store.get_wait(&scope, &drain_run.id).unwrap()
             && let Some(r) = w.run
             && r.exit.is_some()
@@ -1408,9 +1414,9 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
         )
         .await
         .unwrap();
-    let spawn_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let spawn_started = poll_clock.now_monotonic_ms();
     let mut sub_pid: Option<u32> = None;
-    while std::time::Instant::now() < spawn_deadline {
+    while poll_clock.now_monotonic_ms().elapsed_since(spawn_started) < 3_000 {
         if let Ok(raw) = std::fs::read_to_string(&child_pid_file)
             && let Ok(parsed) = raw.trim().parse::<u32>()
         {
@@ -1431,9 +1437,9 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
         )
         .await
         .unwrap();
-    let kill_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let kill_started = poll_clock.now_monotonic_ms();
     let mut descendant_gone = false;
-    while std::time::Instant::now() < kill_deadline {
+    while poll_clock.now_monotonic_ms().elapsed_since(kill_started) < 3_000 {
         let probe = std::process::Command::new("/bin/kill")
             .args(["-0", &descendant_pid.to_string()])
             .stderr(std::process::Stdio::null())
@@ -1642,6 +1648,8 @@ async fn github_pr_poller_runner_writes_automation_checkpoints_and_backs_off_on_
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
         },
         Duration::from_millis(100),
     );
@@ -1922,6 +1930,8 @@ async fn local_first_remote_sync_configures_refreshes_on_401_and_backs_off_offli
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: Some(backend),
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
         },
         Duration::from_millis(100),
     );

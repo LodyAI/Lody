@@ -1,27 +1,23 @@
 use crate::sha256_hex;
 use lody_ports::{
-    AnchorSyncStatus, MachineId, MachineIdentityPort, MachineIdentityRestoreOutcome, PortError,
-    PortErrorKind, PortResult, parse_machine_id,
+    AnchorSyncStatus, ClockPort, MachineId, MachineIdentityPort, MachineIdentityRestoreOutcome,
+    PortError, PortErrorKind, PortResult, VirtualClock, parse_machine_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 const MACHINE_ID_FILE_NAME: &str = "machine-id";
 const CREDENTIALS_FILE_NAME: &str = "credentials.json";
 const ANCHOR_FILE_NAME: &str = "machine-identity.json";
 const LINUX_CONTAINER_MARKERS: [&str; 2] = ["/.dockerenv", "/run/.containerenv"];
 const LINUX_MACHINE_ID_PATHS: [&str; 2] = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
-
-static RANDOM_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HardwareProbeResult {
@@ -165,54 +161,16 @@ pub fn derive_deterministic_machine_id(
 }
 
 fn format_uuid_bytes(bytes: &[u8; 16]) -> String {
-    let mut hex = String::with_capacity(32);
-    for b in bytes {
-        let _ = write!(hex, "{b:02x}");
-    }
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
+    Uuid::from_bytes(*bytes).hyphenated().to_string()
 }
 
-fn random_entropy_bytes(seed_path: &Path) -> [u8; 16] {
-    #[cfg(unix)]
-    {
-        use std::io::Read as _;
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            let mut buf = [0u8; 16];
-            if f.read_exact(&mut buf).is_ok() {
-                return buf;
-            }
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = RANDOM_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let digest = Sha256::digest(
-        format!(
-            "lody-uuid:{}:{nanos}:{seq}:{}",
-            std::process::id(),
-            seed_path.to_string_lossy()
-        )
-        .as_bytes(),
-    );
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
+fn short_random_hex(len: usize) -> String {
+    let raw = Uuid::new_v4().simple().to_string();
+    raw[..len.min(raw.len())].to_string()
 }
 
-pub fn generate_random_uuid_v4(seed_path: &Path) -> MachineId {
-    let mut bytes = random_entropy_bytes(seed_path);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    MachineId(format_uuid_bytes(&bytes))
+pub fn generate_random_uuid_v4(_seed_path: &Path) -> MachineId {
+    MachineId(Uuid::new_v4().hyphenated().to_string())
 }
 
 fn probe_os_hardware_id(platform: &str) -> HardwareProbeResult {
@@ -284,11 +242,7 @@ fn write_private_file_atomic(target: &Path, content: &str) -> std::io::Result<()
     if let Some(parent) = target.parent() {
         create_private_dir(parent)?;
     }
-    let rand = random_entropy_bytes(target);
-    let suffix = format!(
-        "{:02x}{:02x}{:02x}{:02x}",
-        rand[0], rand[1], rand[2], rand[3]
-    );
+    let suffix = short_random_hex(8);
     let file_name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -390,11 +344,7 @@ fn create_machine_id_file_exclusive(candidate: &MachineId, data_dir: &Path) -> M
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            let rand = random_entropy_bytes(&target);
-            let suffix = format!(
-                "{:02x}{:02x}{:02x}{:02x}",
-                rand[0], rand[1], rand[2], rand[3]
-            );
+            let suffix = short_random_hex(8);
             let temp = data_dir.join(format!("{MACHINE_ID_FILE_NAME}.{suffix}.tmp"));
             let write_res = (|| -> std::io::Result<()> {
                 let mut f = fs::OpenOptions::new()
@@ -432,6 +382,7 @@ fn create_machine_id_file_exclusive(candidate: &MachineId, data_dir: &Path) -> M
 pub struct LocalMachineIdentityStore {
     cfg: MachineIdentityConfig,
     probe: Arc<HardwareProbeFn>,
+    clock: Arc<dyn ClockPort>,
     cached_probe: Mutex<Option<Option<String>>>,
 }
 
@@ -445,8 +396,14 @@ impl LocalMachineIdentityStore {
         Self {
             cfg,
             probe,
+            clock: Arc::new(VirtualClock::default()),
             cached_probe: Mutex::new(None),
         }
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn ClockPort>) -> Self {
+        self.clock = clock;
+        self
     }
 
     fn anchor_file_path(&self) -> Option<PathBuf> {
@@ -673,16 +630,13 @@ impl MachineIdentityPort for LocalMachineIdentityStore {
 
         let mut backup_dir: Option<PathBuf> = None;
         if raw_machine_id.is_some() || strict_creds.is_some() {
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let rand = random_entropy_bytes(&self.cfg.data_dir);
+            let secs = self.clock.now_epoch_ms().as_u64() / 1_000;
+            let suffix = short_random_hex(4);
             let dir = self
                 .cfg
                 .data_dir
                 .join("identity-restore-backups")
-                .join(format!("manual-{secs}-{:02x}{:02x}", rand[0], rand[1]));
+                .join(format!("manual-{secs}-{suffix}"));
             create_private_dir(&dir)
                 .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
             if let Some(raw_mid) = &raw_machine_id {

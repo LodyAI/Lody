@@ -10,6 +10,7 @@ license.workspace = true
 base64.workspace = true
 fastcdc.workspace = true
 flate2.workspace = true
+hex.workspace = true
 ignore.workspace = true
 lody-ports.workspace = true
 rusqlite.workspace = true

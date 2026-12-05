@@ -12,18 +12,17 @@ use axum::{Json, Router};
 use futures_core::Stream;
 use lody_app::{
     AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
-    AcpCapabilityRefreshRequest, AppCommand, AppQuery, AppResponse, ApplicationService,
+    AcpCapabilityRefreshRequest, AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort,
     CustomCommandSpec, DataPlanePushSink, DataPlaneRoom, HistoryBlock, HistoryTurnRecord,
-    LocalMachineRegistration, LocalProjectId, PermissionDecision, PortError, PortErrorKind,
-    PortResult, RemoteSyncBridge, RemoteSyncContext, SessionId, TurnId, TurnTerminalOutcome,
-    UserId, VerifiedPrincipal, WorkspaceId,
+    IdGeneratorPort, LocalMachineRegistration, LocalProjectId, PermissionDecision, PortError,
+    PortErrorKind, PortResult, RemoteSyncBridge, RemoteSyncContext, SessionId, TurnId,
+    TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
-use std::fmt::Write as _;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -31,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 
 pub const IPC_TOKEN_HEADER: &str = "x-lody-local-token";
@@ -83,31 +82,6 @@ fn resolve_socket_paths(data_dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
     ))
 }
 
-fn generate_ipc_token(data_dir: &Path) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seed = format!(
-        "lody-ipc:{}:{nanos}:{}",
-        std::process::id(),
-        data_dir.to_string_lossy()
-    );
-    let digest = Sha256::digest(seed.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
-}
-
-fn current_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
 pub(crate) struct ServerState {
     pub(crate) service: Arc<dyn ApplicationService>,
     mcp_dispatcher: Arc<crate::mcp_http::McpDispatcher>,
@@ -129,7 +103,7 @@ pub(crate) fn check_token(
         .get(IPC_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if supplied != expected {
+    if !crate::mcp_http::timing_safe_token_equal(supplied, expected) {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "local_ipc_unauthorized" })),
@@ -338,7 +312,7 @@ async fn handle_probe_state(
         "machineId": st.machine_id,
         "userId": st.local_user_id,
         "pid": std::process::id(),
-        "updatedAtMs": current_epoch_ms(),
+        "updatedAtMs": st.service.clock().now_epoch_ms().as_u64(),
         "issues": [],
         "protocolCapabilities": {
             "localProjectFileSearch": true,
@@ -1293,11 +1267,7 @@ fn derive_local_hex_id(domain: &str, seed: &str) -> String {
     hasher.update(b"\0");
     hasher.update(seed.as_bytes());
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(32);
-    for b in &digest[..16] {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    hex::encode(&digest[..16])
 }
 
 #[cfg(unix)]
@@ -1323,12 +1293,15 @@ fn resolve_local_machine_name(fallback: &str) -> String {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn read_local_machine_data_plane_config(
     catalog_path: &Path,
     machine_id: &str,
     cli_version: &str,
     default_user_id: &str,
     default_machine_name: &str,
+    clock: Arc<dyn ClockPort>,
+    ids: Arc<dyn IdGeneratorPort>,
 ) -> crate::data_plane::LocalMachineDataPlaneConfig {
     let mut owner_user_id = default_user_id.to_string();
     let mut machine_name = default_machine_name.to_string();
@@ -1390,6 +1363,8 @@ fn read_local_machine_data_plane_config(
         workspace_owners,
         machine_monitor_sampler: None,
         defer_initial_registration: false,
+        clock,
+        ids,
     }
 }
 
@@ -1489,7 +1464,7 @@ pub async fn serve_local_daemon_with_remote_sync(
     let _ = fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600));
 
     let shutdown = Arc::new(Notify::new());
-    let token = generate_ipc_token(data_dir);
+    let token = service.ids().next_secret_hex();
 
     let mcp_task = if enable_mcp_http {
         let (_mcp_ep, task) = crate::mcp_http::start_mcp_http_server(
@@ -1526,12 +1501,14 @@ pub async fn serve_local_daemon_with_remote_sync(
         None
     };
 
+    let now_ms = service.clock().now_epoch_ms().as_u64();
     let default_user_id = if let Some(ref boot) = remote_bootstrap {
         crate::data_plane::write_remote_workspace_catalog(
             &catalog_path,
             &machine_id,
             &default_machine_name,
             boot,
+            now_ms,
         );
         boot.user_id.clone()
     } else {
@@ -1550,6 +1527,7 @@ pub async fn serve_local_daemon_with_remote_sync(
             &default_machine_name,
             &derived_uid,
             &derived_ws,
+            now_ms,
         )
     };
 
@@ -1559,6 +1537,8 @@ pub async fn serve_local_daemon_with_remote_sync(
         version,
         &default_user_id,
         &default_machine_name,
+        service.clock(),
+        service.ids(),
     );
     let local_user_id = local_machine_cfg.registration.owner_user_id.clone();
     local_machine_cfg.machine_monitor_sampler = service.machine_monitor_sampler();
@@ -1595,6 +1575,8 @@ pub async fn serve_local_daemon_with_remote_sync(
                     svc_for_remote.notify_data_plane_room_changed(ws, room);
                 }),
                 machine_monitor_sampler: service.machine_monitor_sampler(),
+                clock: service.clock(),
+                ids: service.ids(),
             };
             let rt_handle = tokio::runtime::Handle::current();
             let handle = tokio::task::spawn_blocking(move || {

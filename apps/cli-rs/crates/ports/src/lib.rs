@@ -3,6 +3,7 @@
 pub mod attachments;
 pub mod backend;
 pub mod data_plane;
+pub mod effects;
 pub mod error;
 pub mod execution;
 pub mod identity;
@@ -39,6 +40,10 @@ pub use data_plane::{
     UnavailableScheduleRepo, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth,
     WorkspaceRemoteSyncOutcome, validate_schedule_identifier, validate_schedule_prompt,
     validate_schedule_rule, validate_schedule_title,
+};
+pub use effects::{
+    ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
+    encode_uri_component,
 };
 pub use error::{PortError, PortErrorKind, PortResult};
 pub use execution::{

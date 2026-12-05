@@ -1,7 +1,6 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use lody_ports::{MachineSignTurnRequest, PortError, PortErrorKind, PortResult};
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 
 pub const EXECUTION_INTENT_DOMAIN: &[u8] = b"lody-e2ee/execution-intent/v1\0";
 pub const E2EE_INTENT_KIND_MEMBER_INPUT: u8 = 1;
@@ -21,11 +20,7 @@ pub struct ExecutionIntentInput<'a> {
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    hex::encode(bytes)
 }
 
 pub fn hex_decode_exact<const N: usize>(raw: &str) -> PortResult<[u8; N]> {

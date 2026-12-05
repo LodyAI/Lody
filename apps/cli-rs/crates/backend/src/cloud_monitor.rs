@@ -2,26 +2,19 @@ use crate::loro_streams::{StreamsHttpClient, machine_monitor_stream_url};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    LODY_MACHINE_MONITOR_STATE_TTL_MS, MachineMonitorObserverState, MachineMonitorSampler,
-    get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
+    ClockPort, LODY_MACHINE_MONITOR_STATE_TTL_MS, MachineMonitorObserverState,
+    MachineMonitorSampler, get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
 };
 use loro::LoroValue;
 use loro::awareness::EphemeralStore;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 const SSE_RECONNECT_DELAY: Duration = Duration::from_millis(500);
-const MONITOR_LEASE_RECHECK: Duration = Duration::from_secs(1);
-
-fn current_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
+const MONITOR_LEASE_RECHECK_MS: u64 = 1_000;
 
 fn json_to_loro_value(val: &Value) -> LoroValue {
     match val {
@@ -120,6 +113,7 @@ impl WorkspaceMonitorState {
 pub(crate) struct CloudMachineMonitor {
     machine_id: String,
     sampler: Option<Arc<dyn MachineMonitorSampler>>,
+    clock: Arc<dyn ClockPort>,
     streams: StreamsHttpClient,
     shutdown: Arc<Notify>,
     states: Mutex<BTreeMap<String, WorkspaceMonitorState>>,
@@ -129,12 +123,14 @@ impl CloudMachineMonitor {
     pub(crate) fn new(
         machine_id: String,
         sampler: Option<Arc<dyn MachineMonitorSampler>>,
+        clock: Arc<dyn ClockPort>,
         streams: StreamsHttpClient,
         shutdown: Arc<Notify>,
     ) -> Arc<Self> {
         Arc::new(Self {
             machine_id,
             sampler,
+            clock,
             streams,
             shutdown,
             states: Mutex::new(BTreeMap::new()),
@@ -193,7 +189,7 @@ impl CloudMachineMonitor {
         if bytes.is_empty() || self.sampler.is_none() {
             return;
         }
-        let now_ms = current_epoch_ms();
+        let now_ms = self.clock.now_epoch_ms().as_u64();
         let (should_spawn, force_notify) = {
             let mut map = self.states.lock().expect("cloud mm lock");
             let state = map
@@ -239,7 +235,7 @@ impl CloudMachineMonitor {
     }
 
     fn has_active_observer(&self, workspace_id: &str) -> bool {
-        let now_ms = current_epoch_ms();
+        let now_ms = self.clock.now_epoch_ms().as_u64();
         let map = self.states.lock().expect("cloud mm lock");
         let Some(state) = map.get(workspace_id) else {
             return false;
@@ -282,7 +278,7 @@ impl CloudMachineMonitor {
             return;
         };
         let post_url = machine_monitor_stream_url(&gateway, &workspace_id);
-        let sample_interval = Duration::from_millis(platform_machine_monitor_sample_ms());
+        let sample_interval_ms = platform_machine_monitor_sample_ms();
         loop {
             if !self.has_active_observer(&workspace_id) {
                 self.mark_stopped(&workspace_id);
@@ -298,13 +294,13 @@ impl CloudMachineMonitor {
                     let _ = self.streams.post_raw(&post_url, &token, bytes).await;
                 }
             }
-            let deadline = tokio::time::Instant::now() + sample_interval;
+            let deadline = self.clock.now_monotonic_ms().add_ms(sample_interval_ms);
             loop {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
+                let remaining_ms = deadline.elapsed_since(self.clock.now_monotonic_ms());
+                if remaining_ms == 0 {
                     break;
                 }
-                let step = remaining.min(MONITOR_LEASE_RECHECK);
+                let step = Duration::from_millis(remaining_ms.min(MONITOR_LEASE_RECHECK_MS));
                 tokio::select! {
                     _ = self.shutdown.notified() => {
                         self.mark_stopped(&workspace_id);

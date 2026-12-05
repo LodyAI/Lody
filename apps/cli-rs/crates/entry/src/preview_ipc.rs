@@ -8,15 +8,7 @@ use lody_app::{
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
+use std::time::Duration;
 
 fn is_loopback_host(host: &str) -> bool {
     let lower = host.trim().to_ascii_lowercase();
@@ -150,7 +142,7 @@ pub(crate) async fn handle_preview_candidate_report(
         .await
         .unwrap_or(false);
     let status_str = if reachable { "available" } else { "reported" };
-    let now_ms = current_epoch_ms();
+    let now_ms = st.service.clock().now_epoch_ms().as_i64();
     let candidate_id = format!("cand-{}-{port}", session_id_str);
 
     let record = PreviewCandidateRecord {

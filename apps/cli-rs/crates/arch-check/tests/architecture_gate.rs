@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_LINES_PER_FILE: usize = 3000;
-const MAX_PRODUCTION_SYSTEM_TIME_NOW: usize = 29;
-const MAX_PRODUCTION_INSTANT_NOW: usize = 33;
+const MAX_PRODUCTION_SYSTEM_TIME_NOW: usize = 2;
+const MAX_PRODUCTION_INSTANT_NOW: usize = 2;
 const MAX_PRODUCTION_LET_UNDERSCORE: usize = 355;
 
 fn workspace_root() -> PathBuf {
@@ -233,18 +233,33 @@ fn library_crates_never_write_directly_to_stdout_or_stderr() {
 #[test]
 fn side_effect_and_swallow_ratchet_never_regresses() {
     let root = workspace_root();
+    let allowed_clock_file = root.join("crates/runtime/src/system_effects.rs");
     let mut system_time_now = 0usize;
     let mut instant_now = 0usize;
     let mut let_underscore = 0usize;
+    let mut clock_violations = Vec::new();
 
     for (_, file) in production_src_files(&root) {
         let content = fs::read_to_string(&file).expect("read rs file");
         let prod = strip_cfg_test_tail(&content);
-        system_time_now += prod.matches("SystemTime::now").count();
-        instant_now += prod.matches("Instant::now").count();
+        let file_system_time = prod.matches("SystemTime::now").count();
+        let file_instant = prod.matches("Instant::now").count();
+        if (file_system_time > 0 || file_instant > 0) && file != allowed_clock_file {
+            clock_violations.push(format!(
+                "direct clock call outside system_effects.rs in {} (SystemTime::now={file_system_time}, Instant::now={file_instant})",
+                file.display()
+            ));
+        }
+        system_time_now += file_system_time;
+        instant_now += file_instant;
         let_underscore += prod.matches("let _ =").count();
     }
 
+    assert!(
+        clock_violations.is_empty(),
+        "Clock isolation violations:\n{}",
+        clock_violations.join("\n")
+    );
     assert!(
         system_time_now <= MAX_PRODUCTION_SYSTEM_TIME_NOW,
         "SystemTime::now ratchet exceeded: {system_time_now} > {MAX_PRODUCTION_SYSTEM_TIME_NOW}"

@@ -6,8 +6,9 @@ use crate::protocol::{
 };
 use lody_ports::{
     AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
-    AcpAuthenticationProgress, AcpBinaryProgress, AcpProtocolVersion, AgentConfigRecord,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult,
+    AcpAuthenticationProgress, AcpBinaryProgress, AcpProtocolVersion, AgentConfigRecord, ClockPort,
+    IdGeneratorPort, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
+    SequentialIdGenerator, VirtualClock,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -16,7 +17,7 @@ use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 enum InteractionReply {
@@ -134,7 +135,12 @@ impl ActiveAuthHandle {
         });
     }
 
-    fn wait_for_interaction(&self, interaction_id: &str, timeout: Duration) -> InteractionReply {
+    fn wait_for_interaction(
+        &self,
+        interaction_id: &str,
+        timeout: Duration,
+        clock: &dyn ClockPort,
+    ) -> InteractionReply {
         let mut slot = self.interaction.lock().expect("auth interaction lock");
         let already_registered = slot
             .as_ref()
@@ -145,7 +151,8 @@ impl ActiveAuthHandle {
                 reply: None,
             });
         }
-        let deadline = std::time::Instant::now() + timeout;
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let deadline = clock.now_monotonic_ms().add_ms(timeout_ms);
         loop {
             if self.cancelled.load(Ordering::SeqCst) {
                 *slot = None;
@@ -155,14 +162,17 @@ impl ActiveAuthHandle {
                 *slot = None;
                 return reply;
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
+            let remaining_ms = deadline.elapsed_since(clock.now_monotonic_ms());
+            if remaining_ms == 0 {
                 *slot = None;
                 return InteractionReply::Cancel;
             }
             let (guard, _) = self
                 .interaction_cv
-                .wait_timeout(slot, remaining.min(Duration::from_millis(250)))
+                .wait_timeout(
+                    slot,
+                    Duration::from_millis(remaining_ms).min(Duration::from_millis(250)),
+                )
                 .expect("auth interaction cv");
             slot = guard;
         }
@@ -256,17 +266,30 @@ fn schema_to_authentication_form(schema: &Value) -> Option<Value> {
     Some(Value::Object(form))
 }
 
-#[derive(Default)]
 pub(crate) struct AcpAuthCoordinator {
     active: Mutex<BTreeMap<String, Arc<ActiveAuthHandle>>>,
+    clock: Arc<dyn ClockPort>,
+    ids: Arc<dyn IdGeneratorPort>,
 }
 
-fn new_interaction_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("auth-int-{nanos:x}")
+impl Default for AcpAuthCoordinator {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(BTreeMap::new()),
+            clock: Arc::new(VirtualClock::default()),
+            ids: Arc::new(SequentialIdGenerator::default()),
+        }
+    }
+}
+
+impl AcpAuthCoordinator {
+    pub(crate) fn with_effects(clock: Arc<dyn ClockPort>, ids: Arc<dyn IdGeneratorPort>) -> Self {
+        Self {
+            active: Mutex::new(BTreeMap::new()),
+            clock,
+            ids,
+        }
+    }
 }
 
 fn base_progress(request_id: &str, agent_type: &str, status: &str) -> AcpAuthenticationProgress {
@@ -544,6 +567,7 @@ impl AcpAuthCoordinator {
                 &config.agent_type,
                 request_id,
                 handle,
+                self.clock.as_ref(),
                 on_progress,
             );
         }
@@ -558,6 +582,8 @@ impl AcpAuthCoordinator {
             request_id,
             requested_method_id,
             handle,
+            self.clock.as_ref(),
+            self.ids.as_ref(),
             &bin_progress,
             on_progress,
         )
@@ -569,6 +595,7 @@ fn run_builtin_cli_auth(
     agent_type: &str,
     request_id: &str,
     handle: &Arc<ActiveAuthHandle>,
+    clock: &dyn ClockPort,
     on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
 ) -> PortResult<AcpAuthenticateOutcome> {
     let mut cmd = Command::new(&launch.command);
@@ -614,7 +641,7 @@ fn run_builtin_cli_auth(
 
     let mut last_url: Option<String> = None;
     let mut last_code: Option<String> = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(285);
+    let deadline = clock.now_monotonic_ms().add_ms(285_000);
 
     loop {
         if handle.cancelled.load(Ordering::SeqCst) {
@@ -632,7 +659,7 @@ fn run_builtin_cli_auth(
                 error: None,
             });
         }
-        if std::time::Instant::now() >= deadline {
+        if clock.now_monotonic_ms() >= deadline {
             let stdin = handle.stdin.lock().expect("auth stdin lock").take();
             graceful_shutdown_child(&mut child, stdin, Duration::from_millis(400));
             let err_msg = format!("{agent_type} login timed out");
@@ -730,6 +757,8 @@ fn run_protocol_auth(
     request_id: &str,
     requested_method_id: Option<&str>,
     handle: &Arc<ActiveAuthHandle>,
+    clock: &dyn ClockPort,
+    ids: &dyn IdGeneratorPort,
     bin_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
     on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
 ) -> PortResult<AcpAuthenticateOutcome> {
@@ -820,13 +849,13 @@ fn run_protocol_auth(
     } else if methods.len() == 1 {
         methods[0].id.clone()
     } else {
-        let int_id = new_interaction_id();
+        let int_id = ids.next_prefixed("auth-int");
         handle.begin_interaction(&int_id);
         let mut ev = base_progress(request_id, &config.agent_type, "auth-methods");
         ev.interaction_id = Some(int_id.clone());
         ev.auth_methods = Some(methods.clone());
         on_progress(ev);
-        match handle.wait_for_interaction(&int_id, Duration::from_secs(280)) {
+        match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock) {
             InteractionReply::Accept {
                 method_id: Some(mid),
                 ..
@@ -879,7 +908,7 @@ fn run_protocol_auth(
         };
         let params = inbound.get("params").cloned().unwrap_or_else(|| json!({}));
         let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
-        let int_id = new_interaction_id();
+        let int_id = ids.next_prefixed("auth-int");
 
         if mode == "url" {
             let url = params.get("url").and_then(Value::as_str).unwrap_or("");
@@ -899,7 +928,8 @@ fn run_protocol_auth(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             on_progress(ev);
-            let reply = match handle.wait_for_interaction(&int_id, Duration::from_secs(280)) {
+            let reply = match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock)
+            {
                 InteractionReply::Accept { .. } => json!({ "action": "accept" }),
                 InteractionReply::Cancel => json!({ "action": "cancel" }),
                 InteractionReply::Decline => json!({ "action": "decline" }),
@@ -925,7 +955,7 @@ fn run_protocol_auth(
             .get("requestedSchema")
             .and_then(schema_to_authentication_form);
         on_progress(ev);
-        let reply = match handle.wait_for_interaction(&int_id, Duration::from_secs(280)) {
+        let reply = match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock) {
             InteractionReply::Accept { content, .. } => {
                 json!({ "action": "accept", "content": content.unwrap_or_else(|| json!({})) })
             }

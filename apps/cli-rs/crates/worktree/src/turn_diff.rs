@@ -12,7 +12,6 @@ use lody_ports::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -165,10 +164,7 @@ pub fn safe_workspace_segment(workspace_id: &str) -> String {
         safe.push_str("workspace");
     }
     let digest = Sha256::digest(workspace_id.as_bytes());
-    let mut hash_prefix = String::with_capacity(12);
-    for b in &digest[..6] {
-        let _ = write!(hash_prefix, "{b:02x}");
-    }
+    let hash_prefix = hex::encode(&digest[..6]);
     format!("{safe}-{hash_prefix}")
 }
 

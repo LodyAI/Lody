@@ -1,7 +1,6 @@
 use crate::{DaemonDependencies, McpStdioMountBuilder, parse_agent_config_record};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::SecondsFormat;
 use lody_app::McpHttpEndpointConfig;
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpPromptBlock, AcpSessionPort, AgentConfigRecord,
@@ -15,23 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
-
-fn now_iso_utc() -> String {
-    chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
-        .to_rfc3339_opts(SecondsFormat::Millis, true)
-}
 
 struct RoutingAcpSink {
     target: Mutex<Option<mpsc::UnboundedSender<AcpInboundEvent>>>,
@@ -200,7 +186,7 @@ impl LoroSessionRunner {
         session_id: &str,
         include_activity: bool,
     ) -> SessionLiveStatus {
-        let now = now_epoch_ms();
+        let now = self.deps.clock.now_epoch_ms().as_u64();
         let slot_opt = {
             let map = self.slots.lock().expect("loro slots lock");
             if workspace_id.0 == "*" || workspace_id.0.is_empty() {
@@ -587,8 +573,8 @@ impl LoroSessionRunner {
         let dp_q = Arc::clone(&self.data_plane);
         let ws_q = workspace_id.clone();
         let sid_q = session_id.to_string();
-        let new_turn_id = format!("queued-{}", now_epoch_ms());
-        let ts = now_iso_utc();
+        let new_turn_id = format!("queued-{}", self.deps.clock.now_epoch_ms().as_u64());
+        let ts = self.deps.clock.now_iso_utc();
         let promoted = tokio::task::spawn_blocking(move || {
             dp_q.mutate_loro_session_doc(
                 &ws_q,
@@ -770,8 +756,8 @@ impl LoroSessionRunner {
         let doc_room = DataPlaneRoom::Doc {
             doc_id: format!("session-{session_id}"),
         };
-        let started_ms = now_epoch_ms();
-        let started_iso = now_iso_utc();
+        let started_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let started_iso = self.deps.clock.now_iso_utc();
 
         {
             let mut guard = slot.lock().expect("slot lock");
@@ -887,13 +873,13 @@ impl LoroSessionRunner {
             let mut guard = slot.lock().expect("slot lock");
             guard.phase = "running".to_string();
             guard.current_action = Some("running".to_string());
-            guard.last_output_at = Some(now_epoch_ms());
+            guard.last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
         }
         let running_status = json!({ "type": "running" });
         let mut run_meta = BTreeMap::new();
         run_meta.insert("status".to_string(), running_status.clone());
         run_meta.insert("acpSessionId".to_string(), json!(acp_sid));
-        run_meta.insert("lastRunningSeen".to_string(), json!(now_epoch_ms()));
+        run_meta.insert("lastRunningSeen".to_string(), json!(self.deps.clock.now_epoch_ms().as_u64()));
         self.update_meta(workspace_id, session_id, run_meta).await;
         self.push_presence(&workspace_id.0, session_id, Some(running_status));
         self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
@@ -953,14 +939,14 @@ impl LoroSessionRunner {
                             if !thought_buf.is_empty() {
                                 self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             }
-                            slot.lock().expect("slot lock").last_output_at = Some(now_epoch_ms());
+                            slot.lock().expect("slot lock").last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
                             text_buf.push_str(&text);
                         }
                         AcpInboundEvent::ThoughtChunk { text } => {
                             if !text_buf.is_empty() {
                                 self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             }
-                            slot.lock().expect("slot lock").last_output_at = Some(now_epoch_ms());
+                            slot.lock().expect("slot lock").last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
                             thought_buf.push_str(&text);
                         }
                         AcpInboundEvent::ToolCallDetail {
@@ -1002,7 +988,7 @@ impl LoroSessionRunner {
                                 guard.pending_permissions.insert(request_id.clone(), tool_call_id.clone());
                                 guard.phase = "waiting".to_string();
                                 guard.current_action = Some("waiting_permission".to_string());
-                                guard.last_output_at = Some(now_epoch_ms());
+                                guard.last_output_at = Some(self.deps.clock.now_epoch_ms().as_u64());
                             }
                             let pr = json!({
                                 "requestId": request_id,
@@ -1217,7 +1203,7 @@ impl LoroSessionRunner {
         error_text: Option<String>,
         slot: &Arc<Mutex<SessionSlot>>,
     ) {
-        let ended_ms = now_epoch_ms();
+        let ended_ms = self.deps.clock.now_epoch_ms().as_u64();
         let _ = self
             .mutate_doc(
                 workspace_id,

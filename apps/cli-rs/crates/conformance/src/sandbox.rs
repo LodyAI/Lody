@@ -119,6 +119,7 @@ impl ConformanceSandbox {
         Ok(path)
     }
 
+    #[allow(clippy::disallowed_methods)]
     pub fn wait_for_barrier(&self, barrier_dir: &Path, timeout: Duration) -> io::Result<()> {
         let entered = barrier_dir.join("entered");
         let deadline = Instant::now() + timeout;
@@ -209,6 +210,7 @@ impl ConformanceSandbox {
         Ok(LocalIpcClient::from_run_file(&run_file))
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn wait_until_daemon_ready(&self, timeout: Duration) -> Result<LocalIpcClient, String> {
         let deadline = Instant::now() + timeout;
         let mut last_err = String::from("daemon.json not yet written");

@@ -5,4 +5,8 @@ disallowed-methods = [
   { path = "std::env::vars_os", reason = "Read environment variables exclusively through lody_env" },
   { path = "std::env::set_var", reason = "Mutating process environment is forbidden; pass env maps via Command::env" },
   { path = "std::env::remove_var", reason = "Mutating process environment is forbidden; pass env maps via Command::env" },
+  { path = "std::time::SystemTime::now", reason = "Read wall clock exclusively through injected ClockPort" },
+  { path = "std::time::Instant::now", reason = "Read monotonic clock exclusively through injected ClockPort" },
+  { path = "chrono::Utc::now", reason = "Read wall clock exclusively through injected ClockPort", allow-invalid = true },
+  { path = "tokio::time::Instant::now", reason = "Read monotonic clock exclusively through injected ClockPort", allow-invalid = true },
 ]

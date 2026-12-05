@@ -1,22 +1,21 @@
-use chrono::SecondsFormat;
 use lody_ports::{
-    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, ManagedArtifactSource, PortError,
-    PortErrorKind, PortResult,
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, ClockPort, IdGeneratorPort,
+    ManagedArtifactSource, PortError, PortErrorKind, PortResult, SequentialIdGenerator,
+    VirtualClock, encode_uri_component,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const COMPLETE_MARKER: &str = ".lody-complete";
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(400);
+const PROGRESS_MIN_INTERVAL_MS: u64 = 400;
 
 const ANTIGRAVITY_MANIFEST_JSON: &str =
     include_str!("../../../../cli/src/agent/antigravity-runtime-manifest.json");
@@ -134,12 +133,26 @@ type InFlightSlot = Arc<(Mutex<InFlightState>, Condvar)>;
 #[derive(Clone)]
 pub(crate) struct InFlightRegistry {
     entries: Arc<Mutex<BTreeMap<String, InFlightSlot>>>,
+    clock: Arc<dyn ClockPort>,
+    ids: Arc<dyn IdGeneratorPort>,
 }
 
 impl Default for InFlightRegistry {
     fn default() -> Self {
         Self {
             entries: Arc::new(Mutex::new(BTreeMap::new())),
+            clock: Arc::new(VirtualClock::default()),
+            ids: Arc::new(SequentialIdGenerator::default()),
+        }
+    }
+}
+
+impl InFlightRegistry {
+    pub(crate) fn with_effects(clock: Arc<dyn ClockPort>, ids: Arc<dyn IdGeneratorPort>) -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(BTreeMap::new())),
+            clock,
+            ids,
         }
     }
 }
@@ -178,23 +191,6 @@ fn sanitize_segment(segment: &str) -> String {
         .collect()
 }
 
-fn encode_uri_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-            );
-        if unreserved {
-            out.push(*byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
-}
-
 fn sha256_file_hex_and_size(path: &Path) -> PortResult<(String, u64)> {
     let mut file =
         File::open(path).map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
@@ -211,12 +207,7 @@ fn sha256_file_hex_and_size(path: &Path) -> PortResult<(String, u64)> {
         hasher.update(&buf[..n]);
         total = total.saturating_add(n as u64);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(hex, "{b:02x}");
-    }
-    Ok((hex, total))
+    Ok((hex::encode(hasher.finalize()), total))
 }
 
 fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
@@ -713,6 +704,7 @@ fn download_archive(
     agent_type: &str,
     archive: &ResolvedArchive,
     part_path: &Path,
+    clock: &dyn ClockPort,
     emit: &dyn Fn(AcpBinaryProgress),
 ) -> PortResult<()> {
     if let Some(parent) = part_path.parent() {
@@ -815,7 +807,7 @@ fn download_archive(
             compute_percent(downloaded, archive.size),
             None,
         ));
-        let mut last_emit = Instant::now();
+        let mut last_emit = clock.now_monotonic_ms();
 
         loop {
             let chunk_res = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, resp.chunk())
@@ -844,7 +836,10 @@ fn download_archive(
             file.write_all(&chunk)
                 .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
             downloaded = downloaded.saturating_add(chunk.len() as u64);
-            if last_emit.elapsed() >= PROGRESS_MIN_INTERVAL || downloaded >= archive.size {
+            let now_mono = clock.now_monotonic_ms();
+            if now_mono.elapsed_since(last_emit) >= PROGRESS_MIN_INTERVAL_MS
+                || downloaded >= archive.size
+            {
                 emit(make_progress(
                     agent_type,
                     archive,
@@ -853,7 +848,7 @@ fn download_archive(
                     compute_percent(downloaded, archive.size),
                     None,
                 ));
-                last_emit = Instant::now();
+                last_emit = now_mono;
             }
         }
         file.flush()
@@ -862,12 +857,15 @@ fn download_archive(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_install_uncached(
     source: &ManagedArtifactSource,
     install_root: &Path,
     proxy_url: Option<&str>,
     agent_type: &str,
     archive: &ResolvedArchive,
+    clock: &dyn ClockPort,
+    ids: &dyn IdGeneratorPort,
     emit: &dyn Fn(AcpBinaryProgress),
 ) -> PortResult<AcpBinaryInstallOutcome> {
     if let Some(inst) = read_current_installation(install_root, archive)
@@ -916,6 +914,8 @@ fn run_install_uncached(
                 archive,
                 &offline_file,
                 false,
+                clock,
+                ids,
                 emit,
             );
         }
@@ -932,16 +932,36 @@ fn run_install_uncached(
         .join(".downloads")
         .join(format!("{part_key}.part"));
 
-    download_archive(base_url, proxy_url, agent_type, archive, &part_path, emit)?;
-    finalize_install_from_archive(install_root, agent_type, archive, &part_path, true, emit)
+    download_archive(
+        base_url,
+        proxy_url,
+        agent_type,
+        archive,
+        &part_path,
+        clock,
+        emit,
+    )?;
+    finalize_install_from_archive(
+        install_root,
+        agent_type,
+        archive,
+        &part_path,
+        true,
+        clock,
+        ids,
+        emit,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_install_from_archive(
     install_root: &Path,
     agent_type: &str,
     archive: &ResolvedArchive,
     archive_path: &Path,
     remove_archive_on_success: bool,
+    clock: &dyn ClockPort,
+    ids: &dyn IdGeneratorPort,
     emit: &dyn Fn(AcpBinaryProgress),
 ) -> PortResult<AcpBinaryInstallOutcome> {
     emit(make_progress(
@@ -1051,12 +1071,9 @@ fn finalize_install_from_archive(
 
     let base_target = version_dir.join(sanitize_segment(&archive.platform_arch));
     let target_dir = if base_target.exists() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let generation = ids.next_uuid();
         version_dir.join(format!(
-            "{}.gen-{nanos:x}",
+            "{}.gen-{generation}",
             sanitize_segment(&archive.platform_arch)
         ))
     } else {
@@ -1065,8 +1082,7 @@ fn finalize_install_from_archive(
     fs::rename(&unpack_dir, &target_dir)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
 
-    let installed_at = chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let installed_at = clock.now_iso_utc();
     let metadata = InstallMetadataV1 {
         schema_version: 1,
         runtime_name: archive.runtime_name.to_string(),
@@ -1259,8 +1275,16 @@ pub(crate) fn install_acp_binary_deduped(
         }
     };
 
-    let outcome =
-        match run_install_uncached(source, install_root, proxy_url, agent_type, &archive, &emit) {
+    let outcome = match run_install_uncached(
+        source,
+        install_root,
+        proxy_url,
+        agent_type,
+        &archive,
+        registry.clock.as_ref(),
+        registry.ids.as_ref(),
+        &emit,
+    ) {
             Ok(ok) => ok,
             Err(err) => {
                 emit(AcpBinaryProgress {

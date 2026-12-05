@@ -1,19 +1,16 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    LocalImageSource, PortError, PortErrorKind, PortResult, PrepareAttachmentRequest,
-    PrepareLocalImageRequest, PreparedAttachmentResult, PreparedSessionImage,
-    ResolveLocalImageRequest, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
-    SESSION_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest, SentLocalFileRecord,
-    SessionAttachmentPort,
+    ClockPort, IdGeneratorPort, LocalImageSource, PortError, PortErrorKind, PortResult,
+    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    PreparedSessionImage, ResolveLocalImageRequest, SESSION_FILE_MAX_COUNT,
+    SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
+    SentLocalFileRecord, SessionAttachmentPort,
 };
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, RwLock};
 
 const ALLOWED_IMAGE_MIME_TYPES: &[(&str, &str)] = &[
     ("image/png", "png"),
@@ -22,17 +19,24 @@ const ALLOWED_IMAGE_MIME_TYPES: &[(&str, &str)] = &[
     ("image/gif", "gif"),
 ];
 
-static NEXT_ATTACHMENT_SEQ: AtomicU64 = AtomicU64::new(1);
-
 pub(crate) struct LocalSessionAttachmentStore {
     machine_id: String,
+    clock: Arc<dyn ClockPort>,
+    ids: Arc<dyn IdGeneratorPort>,
     data_dir: RwLock<PathBuf>,
 }
 
 impl LocalSessionAttachmentStore {
-    pub(crate) fn new(machine_id: String, data_dir: PathBuf) -> Self {
+    pub(crate) fn new(
+        machine_id: String,
+        data_dir: PathBuf,
+        clock: Arc<dyn ClockPort>,
+        ids: Arc<dyn IdGeneratorPort>,
+    ) -> Self {
         Self {
             machine_id,
+            clock,
+            ids,
             data_dir: RwLock::new(data_dir),
         }
     }
@@ -49,54 +53,8 @@ impl LocalSessionAttachmentStore {
     }
 }
 
-fn current_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
-
-fn generate_uuid_v4(salt: &str) -> String {
-    let seq = NEXT_ATTACHMENT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seed = format!("lody-att:{salt}:{}:{nanos}:{seq}", std::process::id());
-    let digest = Sha256::digest(seed.as_bytes());
-    let mut b = [0u8; 16];
-    b.copy_from_slice(&digest[..16]);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0],
-        b[1],
-        b[2],
-        b[3],
-        b[4],
-        b[5],
-        b[6],
-        b[7],
-        b[8],
-        b[9],
-        b[10],
-        b[11],
-        b[12],
-        b[13],
-        b[14],
-        b[15],
-    )
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn validate_safe_id(label: &str, raw: &str) -> PortResult<String> {
@@ -198,14 +156,14 @@ fn ensure_dir_private(dir: &Path) -> PortResult<()> {
     Ok(())
 }
 
-fn write_file_atomic(dest: &Path, bytes: &[u8]) -> PortResult<()> {
+fn write_file_atomic(dest: &Path, bytes: &[u8], ids: &dyn IdGeneratorPort) -> PortResult<()> {
     if let Some(parent) = dest.parent() {
         ensure_dir_private(parent)?;
     }
     let tmp_name = format!(
         ".{}.{}.tmp",
         dest.file_name().and_then(|n| n.to_str()).unwrap_or("att"),
-        generate_uuid_v4("tmp")
+        ids.next_uuid()
     );
     let tmp_path = dest.with_file_name(tmp_name);
     fs::write(&tmp_path, bytes)
@@ -306,7 +264,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             .join(&safe_sid)
             .join("images");
         let dest = images_dir.join(format!("{safe_image_id}.{ext}"));
-        write_file_atomic(&dest, &bytes)?;
+        write_file_atomic(&dest, &bytes, self.ids.as_ref())?;
 
         let file_name = sanitize_file_name(&request.file_name);
         Ok(PreparedSessionImage {
@@ -398,8 +356,8 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             .join("session-files")
             .join(&safe_sid)
             .join("attachments");
-        let dest = att_dir.join(format!("{}.data", generate_uuid_v4(&safe_sid)));
-        write_file_atomic(&dest, &bytes)?;
+        let dest = att_dir.join(format!("{}.data", self.ids.next_uuid()));
+        write_file_atomic(&dest, &bytes, self.ids.as_ref())?;
         let canonical = fs::canonicalize(&dest).unwrap_or(dest);
         Ok(PreparedAttachmentResult {
             attachment_type: "local_attachment".to_string(),
@@ -430,7 +388,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             .join("files");
 
         let mut records = Vec::with_capacity(request.paths.len());
-        let uploaded_at = current_epoch_ms();
+        let uploaded_at = self.clock.now_epoch_ms().as_u64();
         for path in &request.paths {
             let (canonical, bytes) = read_regular_file(path, SESSION_FILE_MAX_SIZE_BYTES, true)?;
             let raw_name = canonical
@@ -441,9 +399,9 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             let mime_type = infer_mime_type(&canonical).to_string();
             let text_preview = is_text_previewable(&mime_type, &bytes);
             let sha256 = sha256_hex(&bytes);
-            let file_id = format!("file-{}", generate_uuid_v4(&file_name));
+            let file_id = self.ids.next_prefixed("file");
             let dest = files_dir.join(&file_id);
-            write_file_atomic(&dest, &bytes)?;
+            write_file_atomic(&dest, &bytes, self.ids.as_ref())?;
             records.push(SentLocalFileRecord {
                 block_type: "file".to_string(),
                 file_id,

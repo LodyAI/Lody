@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use lody_entry::{
     DaemonRunMetadata, find_peer_uid_in_proc_net_tcp, resolve_terminal_socket_path, send_unix_http,
 };
@@ -672,12 +674,30 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
         health_timeout: Duration::from_millis(150),
     };
     let mut child: Option<Child> = None;
+    let clock = lody_app::VirtualClock::new(1_700_000_000_000);
     let tampered_op = state.pending_upgrade.clone().unwrap();
     let prep_outcome =
-        execute_managed_upgrade_step(&cfg, &mut state, &mut child, tampered_op).unwrap();
+        execute_managed_upgrade_step(&cfg, &mut state, &mut child, tampered_op, &clock).unwrap();
     assert_eq!(prep_outcome.outcome, UpgradeOutcomeKind::PreparationFailed);
     assert_eq!(state.current_release.version, "0.1.0");
     assert!(state.pending_upgrade.is_none());
+
+    struct TestWallClock(Instant);
+    impl lody_app::ClockPort for TestWallClock {
+        #[allow(clippy::disallowed_methods)]
+        fn now_epoch_ms(&self) -> lody_app::EpochMs {
+            lody_app::EpochMs(1_700_000_000_000)
+        }
+        #[allow(clippy::disallowed_methods)]
+        fn now_monotonic_ms(&self) -> lody_app::MonotonicMs {
+            lody_app::MonotonicMs(u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX))
+        }
+        fn now_iso_utc(&self) -> String {
+            "2026-01-01T00:00:00Z".to_string()
+        }
+    }
+    #[allow(clippy::disallowed_methods)]
+    let real_clock = TestWallClock(Instant::now());
 
     let bad_op = PendingUpgradeOp {
         operation_id: "upg_bad_exit".to_string(),
@@ -689,7 +709,7 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
         switch_policy: SwitchPolicy::Immediate,
     };
     let rollback_outcome =
-        execute_managed_upgrade_step(&cfg, &mut state, &mut child, bad_op).unwrap();
+        execute_managed_upgrade_step(&cfg, &mut state, &mut child, bad_op, &real_clock).unwrap();
     if let Some(mut c) = child.take() {
         let _ = c.kill();
         let _ = c.wait();

@@ -1,4 +1,3 @@
-use crate::current_epoch_ms_u64;
 use lody_app::CustomCommandSpec;
 use lody_ports::{AcpAuthMethodSummary, AcpCapabilityRefreshOutcome, AgentConfigRecord};
 use serde_json::{Value, json};
@@ -128,7 +127,10 @@ pub(crate) fn normalize_auth_methods_json(methods: &[AcpAuthMethodSummary]) -> V
         .collect()
 }
 
-pub(crate) fn build_acp_capability_cache_entry(outcome: &AcpCapabilityRefreshOutcome) -> Value {
+pub(crate) fn build_acp_capability_cache_entry(
+    outcome: &AcpCapabilityRefreshOutcome,
+    fetched_at_ms: u64,
+) -> Value {
     let mut entry = serde_json::Map::new();
     entry.insert("cliType".to_string(), json!(outcome.cli_type));
     entry.insert("agentType".to_string(), json!(outcome.agent_type));
@@ -167,6 +169,6 @@ pub(crate) fn build_acp_capability_cache_entry(outcome: &AcpCapabilityRefreshOut
     if !outcome.goal_actions.is_empty() {
         entry.insert("goalActions".to_string(), json!(outcome.goal_actions));
     }
-    entry.insert("fetchedAt".to_string(), json!(current_epoch_ms_u64()));
+    entry.insert("fetchedAt".to_string(), json!(fetched_at_ms));
     Value::Object(entry)
 }

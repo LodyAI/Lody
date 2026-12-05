@@ -4,33 +4,16 @@ use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
     MachineFlockSessionCommand, PortError, PortErrorKind, PortResult, WorkspaceId,
+    encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
 use loro_repo_engine::{ClientRequest, RoomKey, RoomKind, RpcResult, V2Error};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
-
-fn encode_uri_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-            );
-        if unreserved {
-            out.push(*byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
-}
 
 pub(crate) fn json_to_loro_value(val: &Value) -> LoroValue {
     match val {

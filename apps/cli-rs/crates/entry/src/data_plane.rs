@@ -1,11 +1,10 @@
 use crate::machine_monitor_plane::{MachineMonitorBroadcastFn, MachineMonitorPlane};
 use lody_app::{
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration,
-    MachineMonitorSampler, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
-    WorkspaceId,
+    ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
+    IdGeneratorPort, LocalMachineRegistration, MachineMonitorSampler, PortError, PortErrorKind,
+    PortResult, RemoteCatalogBootstrap, SequentialIdGenerator, VirtualClock, WorkspaceId,
 };
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
 
@@ -34,61 +33,8 @@ pub struct LocalMachineDataPlaneConfig {
     pub workspace_owners: BTreeMap<String, String>,
     pub machine_monitor_sampler: Option<Arc<dyn MachineMonitorSampler>>,
     pub defer_initial_registration: bool,
-}
-
-fn current_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
-fn generate_presence_instance_id(machine_id: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seed = format!(
-        "lody-presence-instance:{machine_id}:{}:{nanos}",
-        std::process::id()
-    );
-    let digest = Sha256::digest(seed.as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15],
-    )
-}
-
-fn constant_time_eq(left: &str, right: &str) -> bool {
-    let a = left.as_bytes();
-    let b = right.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    pub clock: Arc<dyn ClockPort>,
+    pub ids: Arc<dyn IdGeneratorPort>,
 }
 
 fn hash_path(path: &Path) -> u64 {
@@ -129,6 +75,7 @@ type RoomPushLockMap = BTreeMap<(String, DataPlaneRoom), Arc<tokio::sync::Mutex<
 struct DataPlaneHub {
     sync_port: Arc<dyn DataPlaneSyncPort>,
     local_machine: Option<LocalMachineDataPlaneConfig>,
+    clock: Arc<dyn ClockPort>,
     presence_instance_id: Option<String>,
     registered_workspaces: Mutex<BTreeSet<String>>,
     presence_receivers: Mutex<BTreeMap<(u64, String), mpsc::UnboundedSender<String>>>,
@@ -147,9 +94,15 @@ impl DataPlaneHub {
         local_machine: Option<LocalMachineDataPlaneConfig>,
         shutdown: Arc<Notify>,
     ) -> Arc<Self> {
-        let presence_instance_id = local_machine
+        let clock: Arc<dyn ClockPort> = local_machine
             .as_ref()
-            .map(|cfg| generate_presence_instance_id(&cfg.registration.machine_id));
+            .map(|cfg| Arc::clone(&cfg.clock))
+            .unwrap_or_else(|| Arc::new(VirtualClock::default()));
+        let ids: Arc<dyn IdGeneratorPort> = local_machine
+            .as_ref()
+            .map(|cfg| Arc::clone(&cfg.ids))
+            .unwrap_or_else(|| Arc::new(SequentialIdGenerator::default()));
+        let presence_instance_id = local_machine.as_ref().map(|_| ids.next_uuid());
         let monitor_setup = local_machine.as_ref().and_then(|cfg| {
             cfg.machine_monitor_sampler
                 .as_ref()
@@ -158,6 +111,7 @@ impl DataPlaneHub {
         let hub = Arc::new(Self {
             sync_port,
             local_machine,
+            clock: Arc::clone(&clock),
             presence_instance_id,
             registered_workspaces: Mutex::new(BTreeSet::new()),
             presence_receivers: Mutex::new(BTreeMap::new()),
@@ -186,7 +140,7 @@ impl DataPlaneHub {
                     hub.broadcast_raw(&line);
                 }
             });
-            let plane = MachineMonitorPlane::new(machine_id, sampler, shutdown, broadcast);
+            let plane = MachineMonitorPlane::new(machine_id, sampler, clock, shutdown, broadcast);
             *hub.machine_monitor.lock().expect("dp mm lock") = Some(plane);
         }
         hub
@@ -224,7 +178,7 @@ impl DataPlaneHub {
             instance_id,
             session_id,
             status.as_ref(),
-            current_epoch_ms(),
+            self.clock.now_epoch_ms().as_u64(),
         ) else {
             return;
         };
@@ -291,7 +245,7 @@ impl DataPlaneHub {
         if let Ok(Some(data_b64)) = self.sync_port.encode_local_machine_presence(
             &cfg.registration.machine_id,
             instance_id,
-            current_epoch_ms(),
+            self.clock.now_epoch_ms().as_u64(),
         ) {
             send_json(
                 tx,
@@ -347,7 +301,7 @@ impl DataPlaneHub {
         let Ok(Some(data_b64)) = self.sync_port.encode_local_machine_presence(
             &cfg.registration.machine_id,
             instance_id,
-            current_epoch_ms(),
+            self.clock.now_epoch_ms().as_u64(),
         ) else {
             return;
         };
@@ -371,7 +325,7 @@ impl DataPlaneHub {
                 .map(|((ws, sid), st)| (ws.clone(), sid.clone(), st.clone()))
                 .collect()
         };
-        let now_ms = current_epoch_ms();
+        let now_ms = self.clock.now_epoch_ms().as_u64();
         for (ws_id, sid, st) in active_sessions {
             if let Ok(Some(sess_b64)) = self.sync_port.encode_session_presence(
                 &cfg.registration.machine_id,
@@ -650,6 +604,7 @@ pub(crate) fn write_remote_workspace_catalog(
     machine_id: &str,
     fallback_machine_name: &str,
     bootstrap: &RemoteCatalogBootstrap,
+    now_ms: u64,
 ) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -671,7 +626,6 @@ pub(crate) fn write_remote_workspace_catalog(
         .map(ToOwned::to_owned)
         .or(existing_name)
         .unwrap_or_else(|| fallback_machine_name.to_string());
-    let now_ms = current_epoch_ms();
     let workspaces: Vec<Value> = bootstrap
         .workspaces
         .iter()
@@ -725,6 +679,7 @@ pub(crate) fn ensure_local_identity_and_catalog(
     default_machine_name: &str,
     derived_user_id: &str,
     derived_workspace_id: &str,
+    now_ms: u64,
 ) -> String {
     use std::os::unix::fs::PermissionsExt;
 
@@ -754,7 +709,6 @@ pub(crate) fn ensure_local_identity_and_catalog(
             derived_user_id.to_string()
         });
     if !catalog_path.exists() {
-        let now_ms = current_epoch_ms();
         let tmp_catalog = data_dir.join("workspace-catalog.json.tmp");
         let default_catalog = json!({
             "version": 1,
@@ -1504,7 +1458,10 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
                         let hello_type = hello.get("type").and_then(Value::as_str);
                         let supplied_token = hello.get("token").and_then(Value::as_str).unwrap_or("");
                         if hello_type != Some("authenticate")
-                            || !constant_time_eq(&expected_token, supplied_token)
+                            || !crate::mcp_http::timing_safe_token_equal(
+                                supplied_token,
+                                &expected_token,
+                            )
                         {
                             return;
                         }

@@ -1,8 +1,8 @@
 use lody_ports::{
-    AdmissionVerdict, AdmittedTurnInput, InboxCategory, InboxStorePort, MachineId,
-    MachineIdentityPort, PortErrorKind, ScheduleCursorRecord, ScheduleLedgerPort,
-    ScheduleLedgerRunRecord, ScheduleRunState, SessionId, StorageLeaseMode, StorageLeasePort,
-    SubmissionStage, TurnId, UserId, WorkspaceId,
+    AdmissionVerdict, AdmittedTurnInput, ClockPort, EpochMs, InboxCategory, InboxStorePort,
+    MachineId, MachineIdentityPort, MonotonicMs, PortErrorKind, ScheduleCursorRecord,
+    ScheduleLedgerPort, ScheduleLedgerRunRecord, ScheduleRunState, SessionId, StorageLeaseMode,
+    StorageLeasePort, SubmissionStage, TurnId, UserId, WorkspaceId,
 };
 use lody_sqlite::{
     FileStorageLease, HardwareProbeResult, LocalMachineIdentityStore, MachineIdentityConfig,
@@ -12,7 +12,40 @@ use rusqlite::Connection;
 use std::fs;
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct TestWallClock {
+    origin: Instant,
+}
+
+impl TestWallClock {
+    #[allow(clippy::disallowed_methods)]
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl ClockPort for TestWallClock {
+    #[allow(clippy::disallowed_methods)]
+    fn now_epoch_ms(&self) -> EpochMs {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        EpochMs(ms)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn now_monotonic_ms(&self) -> MonotonicMs {
+        MonotonicMs(u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn now_iso_utc(&self) -> String {
+        format!("epoch-ms:{}", self.now_epoch_ms().as_u64())
+    }
+}
 
 #[test]
 fn duplicate_admission_pause_gate_and_ended_claim_reconciliation_persist_across_reopen() {
@@ -112,11 +145,13 @@ fn duplicate_admission_pause_gate_and_ended_claim_reconciliation_persist_across_
 fn storage_lease_prevents_concurrent_owners_and_signals_storage_only_to_yield() {
     let dir = tempfile::tempdir().unwrap();
     let locks_dir = dir.path().join("locks");
+    let clock = TestWallClock::new();
 
     let storage_only = FileStorageLease::acquire(
         &locks_dir,
         StorageLeaseMode::StorageOnly,
         Duration::from_secs(1),
+        &clock,
     )
     .expect("acquire storage-only lease");
     assert!(!storage_only.yield_requested());
@@ -126,11 +161,13 @@ fn storage_lease_prevents_concurrent_owners_and_signals_storage_only_to_yield() 
     let entered_bg = Arc::clone(&entered);
 
     let online_join = thread::spawn(move || {
+        let bg_clock = TestWallClock::new();
         entered_bg.wait();
         FileStorageLease::acquire(
             &locks_for_online,
             StorageLeaseMode::OnlineHost,
             Duration::from_secs(5),
+            &bg_clock,
         )
     });
 
@@ -151,6 +188,7 @@ fn storage_lease_prevents_concurrent_owners_and_signals_storage_only_to_yield() 
         &locks_dir,
         StorageLeaseMode::OnlineHost,
         Duration::from_millis(50),
+        &clock,
     );
     assert_eq!(
         dup_online.err().map(|e| e.kind),
@@ -161,6 +199,7 @@ fn storage_lease_prevents_concurrent_owners_and_signals_storage_only_to_yield() 
         &locks_dir,
         StorageLeaseMode::StorageOnly,
         Duration::from_millis(50),
+        &clock,
     );
     assert_eq!(
         blocked_oneshot.err().map(|e| e.kind),
@@ -173,6 +212,7 @@ fn storage_lease_prevents_concurrent_owners_and_signals_storage_only_to_yield() 
         &locks_dir,
         StorageLeaseMode::StorageOnly,
         Duration::from_secs(1),
+        &clock,
     );
     assert!(after_release.is_ok());
 }

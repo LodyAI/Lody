@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::effects::{ClockPort, IdGeneratorPort};
 use crate::error::{PortError, PortErrorKind, PortResult};
 use crate::identity::{
     LocalProjectId, MachineId, SessionId, TurnId, UserId, WorkspaceId, WorkspaceSecurityMode,
@@ -901,6 +902,8 @@ pub struct RemoteSyncContext {
     pub local_push_sink: Arc<dyn DataPlanePushSink>,
     pub room_changed_notifier: RoomChangedNotifier,
     pub machine_monitor_sampler: Option<Arc<dyn MachineMonitorSampler>>,
+    pub clock: Arc<dyn ClockPort>,
+    pub ids: Arc<dyn IdGeneratorPort>,
 }
 
 pub trait RemoteSyncHandle: DataPlanePushSink {

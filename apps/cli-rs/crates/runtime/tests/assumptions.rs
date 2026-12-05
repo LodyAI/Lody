@@ -15,7 +15,7 @@ use lody_ports::{
     UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
     UnavailableScheduleRepo, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
 };
-use lody_runtime::{DaemonDependencies, DaemonRuntime};
+use lody_runtime::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -523,6 +523,8 @@ fn build_test_runtime(
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
         },
         Duration::from_millis(100),
     )
@@ -964,6 +966,8 @@ async fn schedule_service_boundary_rejects_non_owners_and_unwired_engine_while_p
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
         },
         Duration::from_millis(100),
     );
@@ -1026,6 +1030,8 @@ async fn schedule_service_boundary_rejects_non_owners_and_unwired_engine_while_p
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::clone(&worktree) as Arc<dyn WorktreePort>,
             backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
         },
         Duration::from_millis(100),
     );

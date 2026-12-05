@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
+use crate::effects::encode_uri_component;
 use crate::error::PortResult;
 use serde::{Deserialize, Serialize};
-use std::fmt::Write as _;
 
 pub const LODY_MACHINE_MONITOR_STATE_TTL_MS: i64 = 30_000;
 pub const LODY_MACHINE_MONITOR_UNIX_SAMPLE_MS: u64 = 2_000;
@@ -84,23 +84,6 @@ pub struct MachineMonitorObserverState {
 
 pub trait MachineMonitorSampler: Send + Sync {
     fn sample(&self) -> PortResult<MachineMonitorSnapshot>;
-}
-
-fn encode_uri_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-            );
-        if unreserved {
-            out.push(*byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 pub fn get_machine_monitor_snapshot_key(machine_id: &str, instance_id: &str) -> String {

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::{DaemonDependencies, DaemonRuntime, current_epoch_ms_i64, ignore_unwired};
+use crate::{DaemonDependencies, DaemonRuntime, ignore_unwired};
 use lody_app::{
     HistoryTurnRecord, PortError, PortErrorKind, PortResult, SessionId, StorageLeaseMode, TurnId,
     WorkspaceId,
@@ -128,7 +128,7 @@ impl ManagedRunRegistry {
         tokio::spawn(async move {
             let wait_id = spec.wait_id.clone();
             let scope = spec.scope.clone();
-            let now_start = current_epoch_ms_i64();
+            let now_start = deps.clock.now_epoch_ms().as_i64();
             if let Some(parent) = spec.log_path.parent() {
                 let _ = fs::create_dir_all(parent);
                 prune_old_logs(parent, now_start);
@@ -175,7 +175,7 @@ impl ManagedRunRegistry {
                         &scope,
                         &wait_id,
                         &AutomationRunExit {
-                            ended_at: current_epoch_ms_i64(),
+                            ended_at: deps.clock.now_epoch_ms().as_i64(),
                             outcome: AutomationRunOutcome::SpawnFailed,
                             exit_code: None,
                             signal: None,
@@ -183,7 +183,7 @@ impl ManagedRunRegistry {
                             tail: String::new(),
                             log_truncated: false,
                         },
-                        current_epoch_ms_i64(),
+                        deps.clock.now_epoch_ms().as_i64(),
                     );
                     wake_notify.notify_one();
                     return;
@@ -196,7 +196,7 @@ impl ManagedRunRegistry {
                     &scope,
                     &wait_id,
                     pid,
-                    current_epoch_ms_i64(),
+                    deps.clock.now_epoch_ms().as_i64(),
                 );
             }
 
@@ -268,7 +268,7 @@ impl ManagedRunRegistry {
                         .lock()
                         .expect("managed runs lock")
                         .remove(&wait_id);
-                    let ended_at = current_epoch_ms_i64();
+                    let ended_at = deps.clock.now_epoch_ms().as_i64();
                     let (tail_bytes, _, truncated) = shared_buf.lock().expect("run buf").clone();
                     let tail = String::from_utf8_lossy(&tail_bytes)
                         .trim_start_matches('\u{fffd}')

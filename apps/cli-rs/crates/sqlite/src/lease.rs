@@ -1,11 +1,13 @@
 use fd_lock::RwLock;
-use lody_ports::{PortError, PortErrorKind, PortResult, StorageLeaseMode, StorageLeasePort};
+use lody_ports::{
+    ClockPort, PortError, PortErrorKind, PortResult, StorageLeaseMode, StorageLeasePort,
+};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct HeldFdLock {
     release_tx: Option<mpsc::Sender<()>>,
@@ -108,6 +110,7 @@ impl FileStorageLease {
         locks_dir: &Path,
         mode: StorageLeaseMode,
         wait_timeout: Duration,
+        clock: &dyn ClockPort,
     ) -> PortResult<Self> {
         fs::create_dir_all(locks_dir)
             .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
@@ -115,7 +118,8 @@ impl FileStorageLease {
         let online_lock_path = locks_dir.join("online-host.lock");
         let storage_lock_path = locks_dir.join("storage.lock");
         let yield_signal_path = locks_dir.join("storage-yield.signal");
-        let deadline = Instant::now() + wait_timeout;
+        let wait_ms = u64::try_from(wait_timeout.as_millis()).unwrap_or(u64::MAX);
+        let deadline = clock.now_monotonic_ms().add_ms(wait_ms);
 
         match mode {
             StorageLeaseMode::OnlineHost => {
@@ -138,7 +142,7 @@ impl FileStorageLease {
                             _storage_guard: storage_guard,
                         });
                     }
-                    if Instant::now() >= deadline {
+                    if clock.now_monotonic_ms() >= deadline {
                         let _ = fs::remove_file(&yield_signal_path);
                         return Err(PortError::new(
                             PortErrorKind::Timeout,
@@ -173,7 +177,7 @@ impl FileStorageLease {
                         _storage_guard: storage_guard,
                     });
                 }
-                if Instant::now() >= deadline {
+                if clock.now_monotonic_ms() >= deadline {
                     return Err(PortError::new(
                         PortErrorKind::Timeout,
                         "timed out waiting for local storage lease",

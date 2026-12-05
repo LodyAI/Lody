@@ -27,18 +27,12 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 pub use schedule::SqliteScheduleLedgerStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    hex::encode(Sha256::digest(input.as_bytes()))
 }
 
 #[derive(Debug, Clone)]

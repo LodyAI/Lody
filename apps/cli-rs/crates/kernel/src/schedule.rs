@@ -359,13 +359,7 @@ pub fn canonical_schedule_json(value: &Value) -> String {
 pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    let out = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in out {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    hex::encode(hasher.finalize())
 }
 
 pub fn schedule_digest(value: &Value) -> String {

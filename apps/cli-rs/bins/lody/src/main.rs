@@ -16,13 +16,13 @@ use lody_entry::{
 };
 use lody_env::{HostEnv, McpStdioEnv};
 use lody_ports::{
-    AutomationSandboxPort, AutomationStorePort, BackendPort, DataPlaneSyncPort,
-    GithubPollerClientPort, MachineIdentityPort, ManagedArtifactSource, McpEnvVar, McpServerMount,
-    McpServerTransport, PortErrorKind, PortResult, PrPollerStorePort, RemoteSyncBridge,
-    ScheduleLedgerPort, ScheduleRepoPort, SessionId, StorageLeaseMode, StorageLeasePort,
-    WorkspaceId,
+    AutomationSandboxPort, AutomationStorePort, BackendPort, ClockPort, DataPlaneSyncPort,
+    GithubPollerClientPort, IdGeneratorPort, MachineIdentityPort, ManagedArtifactSource, McpEnvVar,
+    McpServerMount, McpServerTransport, PortErrorKind, PortResult, PrPollerStorePort,
+    RemoteSyncBridge, ScheduleLedgerPort, ScheduleRepoPort, SessionId, StorageLeaseMode,
+    StorageLeasePort, WorkspaceId,
 };
-use lody_runtime::{DaemonDependencies, DaemonRuntime};
+use lody_runtime::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
 use lody_sandbox::QuickJsAutomationSandbox;
 use lody_sqlite::{
     FileStorageLease, LocalMachineIdentityStore, MachineIdentityConfig, SqliteAutomationStore,
@@ -124,15 +124,19 @@ fn build_identity_store(
     host_env: &HostEnv,
     effective_data_dir: &std::path::Path,
     has_isolated_backend_profile: bool,
+    clock: Arc<dyn ClockPort>,
 ) -> Arc<LocalMachineIdentityStore> {
-    Arc::new(LocalMachineIdentityStore::new(MachineIdentityConfig {
-        data_dir: effective_data_dir.to_path_buf(),
-        is_default_data_dir: host_env.is_default_data_dir && !has_isolated_backend_profile,
-        namespace: host_env.platform.namespace().to_string(),
-        user_identity: host_env.user_identity.clone(),
-        state_anchor_dir: host_env.state_anchor_dir.clone(),
-        platform: HostEnv::os_platform_tag(),
-    }))
+    Arc::new(
+        LocalMachineIdentityStore::new(MachineIdentityConfig {
+            data_dir: effective_data_dir.to_path_buf(),
+            is_default_data_dir: host_env.is_default_data_dir && !has_isolated_backend_profile,
+            namespace: host_env.platform.namespace().to_string(),
+            user_identity: host_env.user_identity.clone(),
+            state_anchor_dir: host_env.state_anchor_dir.clone(),
+            platform: HostEnv::os_platform_tag(),
+        })
+        .with_clock(clock),
+    )
 }
 
 fn compose_runtime(
@@ -140,6 +144,8 @@ fn compose_runtime(
     effective_data_dir: PathBuf,
     backend: Option<Arc<dyn BackendPort>>,
     lease_mode: StorageLeaseMode,
+    clock: Arc<dyn ClockPort>,
+    ids: Arc<dyn IdGeneratorPort>,
 ) -> PortResult<(DaemonRuntime, Arc<dyn DataPlaneSyncPort>)> {
     let locks_dir = host_env.locks_dir(&effective_data_dir);
     let wait_timeout = match lease_mode {
@@ -150,9 +156,15 @@ fn compose_runtime(
         &locks_dir,
         lease_mode,
         wait_timeout,
+        clock.as_ref(),
     )?) as Arc<dyn StorageLeasePort>;
 
-    let identity_store = build_identity_store(host_env, &effective_data_dir, backend.is_some());
+    let identity_store = build_identity_store(
+        host_env,
+        &effective_data_dir,
+        backend.is_some(),
+        Arc::clone(&clock),
+    );
     let machine_id = identity_store.get_or_create_machine_id()?;
 
     let artifact_source = resolve_artifact_source(host_env, backend.as_ref());
@@ -176,8 +188,8 @@ fn compose_runtime(
         as Arc<dyn ScheduleLedgerPort>;
     let automation_store =
         Arc::new(SqliteAutomationStore::new(layout.clone())) as Arc<dyn AutomationStorePort>;
-    let automation_sandbox =
-        Arc::new(QuickJsAutomationSandbox::default()) as Arc<dyn AutomationSandboxPort>;
+    let automation_sandbox = Arc::new(QuickJsAutomationSandbox::default().with_clock(Arc::clone(&clock)))
+        as Arc<dyn AutomationSandboxPort>;
     let pr_poller_store =
         Arc::new(SqlitePrPollerStore::open(layout.pr_poller_db())?) as Arc<dyn PrPollerStorePort>;
     let sqlite = Arc::new(SqliteStore::open(layout)?);
@@ -205,17 +217,22 @@ fn compose_runtime(
         automation_sandbox,
         pr_poller_store,
         github_poller: Arc::new(
-            HttpGithubPollerClient::default().with_proxy_url(host_env.https_proxy.clone()),
+            HttpGithubPollerClient::default()
+                .with_proxy_url(host_env.https_proxy.clone())
+                .with_clock(Arc::clone(&clock)),
         ) as Arc<dyn GithubPollerClientPort>,
         diff_store,
         artifacts: Arc::new(
             ManagedArtifactInstaller::with_install_root(artifact_source, runtimes_root)
-                .with_proxy_url(host_env.https_proxy.clone()),
+                .with_proxy_url(host_env.https_proxy.clone())
+                .with_effects(Arc::clone(&clock), Arc::clone(&ids)),
         ),
         acp: Arc::new(StdioAcpLauncher::new(host_env.max_concurrent_acp_starts)),
         pty: Arc::new(PortablePtyManager::new()),
         worktree: Arc::new(GitWorktreeManager::new(repos_root)),
         backend,
+        clock,
+        ids,
     })
     .with_data_dir(effective_data_dir.clone())
     .with_data_plane(Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>);
@@ -271,23 +288,29 @@ fn main() -> ExitCode {
         }
     };
     let (effective_data_dir, backend) = resolve_effective_data_dir(&host_env);
+    let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
 
     match plan {
         DispatchPlan::PrintVersion => ExitCode::SUCCESS,
-        DispatchPlan::StartDaemonBackground => match start_daemon_detached(&effective_data_dir) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::FAILURE
+        DispatchPlan::StartDaemonBackground => {
+            match start_daemon_detached(&effective_data_dir, clock.as_ref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
             }
-        },
-        DispatchPlan::StopDaemon => match stop_running_daemon(&effective_data_dir) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::FAILURE
+        }
+        DispatchPlan::StopDaemon => {
+            match stop_running_daemon(&effective_data_dir, clock.as_ref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         DispatchPlan::RunDaemonRunner => {
             let current_exe = match std::env::current_exe() {
                 Ok(p) => p,
@@ -300,6 +323,7 @@ fn main() -> ExitCode {
                 &effective_data_dir,
                 &current_exe,
                 env!("CARGO_PKG_VERSION"),
+                clock.as_ref(),
             ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -424,6 +448,8 @@ fn main() -> ExitCode {
                     effective_data_dir.clone(),
                     backend,
                     StorageLeaseMode::OnlineHost,
+                    Arc::clone(&clock),
+                    Arc::clone(&ids),
                 ) {
                     Ok((rt, dp)) => (Arc::new(rt), dp),
                     Err(err) => {
@@ -459,8 +485,12 @@ fn main() -> ExitCode {
         }
         DispatchPlan::OneShot(OneShotAction::MachineRestoreId { machine_id, json }) => {
             let active_host_pid = probe_live_daemon(&effective_data_dir).map(|m| m.pid);
-            let identity_store =
-                build_identity_store(&host_env, &effective_data_dir, backend.is_some());
+            let identity_store = build_identity_store(
+                &host_env,
+                &effective_data_dir,
+                backend.is_some(),
+                Arc::clone(&clock),
+            );
             match identity_store.restore_local_machine_id(&machine_id, active_host_pid) {
                 Ok(outcome) => match format_restore_machine_id_output(&outcome, json) {
                     Ok(rendered) => {
@@ -527,6 +557,8 @@ fn main() -> ExitCode {
                 effective_data_dir.clone(),
                 backend,
                 StorageLeaseMode::StorageOnly,
+                Arc::clone(&clock),
+                Arc::clone(&ids),
             ) {
                 Ok((rt, _)) => rt,
                 Err(err) if err.kind == PortErrorKind::Conflict => {

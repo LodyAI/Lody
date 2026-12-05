@@ -1,31 +1,15 @@
 use crate::convex_client::build_async_http_client;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_ports::{BackendNetworkPolicy, PortError, PortErrorKind, PortResult};
+use lody_ports::{
+    BackendNetworkPolicy, PortError, PortErrorKind, PortResult, encode_uri_component,
+};
 use reqwest::StatusCode;
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
 pub const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
-
-pub fn encode_uri_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-            );
-        if unreserved {
-            out.push(*byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
-}
 
 pub fn durable_stream_url(gateway_base_url: &str, stream_id: &str) -> String {
     let base = gateway_base_url.trim_end_matches('/');

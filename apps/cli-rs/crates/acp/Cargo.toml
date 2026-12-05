@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-chrono.workspace = true
+hex.workspace = true
 lody-ports.workspace = true
 portable-pty.workspace = true
 reqwest.workspace = true

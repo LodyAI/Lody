@@ -2,7 +2,8 @@
 
 use lody_ports::{
     AutomationEvidenceEntry, AutomationHostOps, AutomationMatchResult, AutomationProgramContext,
-    AutomationProgramEvaluation, AutomationSandboxPort, PortError, PortErrorKind, PortResult,
+    AutomationProgramEvaluation, AutomationSandboxPort, ClockPort, MonotonicMs, PortError,
+    PortErrorKind, PortResult, VirtualClock,
 };
 use reqwest::Url;
 use reqwest::blocking::Client;
@@ -15,7 +16,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const SANDBOX_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 pub const SANDBOX_MAX_STACK_BYTES: usize = 512 * 1024;
@@ -29,11 +30,12 @@ pub const SANDBOX_MAX_RESULT_BYTES: usize = 64 * 1024;
 pub const SANDBOX_MAX_RESUME_TEXT_BYTES: usize = 32 * 1024;
 pub const SANDBOX_MAX_EVIDENCE_ITEMS: usize = 32;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QuickJsAutomationSandbox {
     memory_limit_bytes: usize,
     eval_timeout: Duration,
     validate_timeout: Duration,
+    clock: Arc<dyn ClockPort>,
 }
 
 impl Default for QuickJsAutomationSandbox {
@@ -42,11 +44,17 @@ impl Default for QuickJsAutomationSandbox {
             memory_limit_bytes: SANDBOX_MEMORY_LIMIT_BYTES,
             eval_timeout: SANDBOX_EVAL_TIMEOUT,
             validate_timeout: SANDBOX_VALIDATE_TIMEOUT,
+            clock: Arc::new(VirtualClock::default()),
         }
     }
 }
 
 impl QuickJsAutomationSandbox {
+    pub fn with_clock(mut self, clock: Arc<dyn ClockPort>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     pub fn with_limits(
         memory_limit_bytes: usize,
         eval_timeout: Duration,
@@ -56,6 +64,7 @@ impl QuickJsAutomationSandbox {
             memory_limit_bytes,
             eval_timeout,
             validate_timeout,
+            clock: Arc::new(VirtualClock::default()),
         }
     }
 
@@ -66,9 +75,11 @@ impl QuickJsAutomationSandbox {
         rt.set_max_stack_size(SANDBOX_MAX_STACK_BYTES);
         let timed_out = Arc::new(Mutex::new(false));
         let flag = Arc::clone(&timed_out);
-        let deadline = Instant::now() + timeout;
+        let clock = Arc::clone(&self.clock);
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let deadline = clock.now_monotonic_ms().add_ms(timeout_ms);
         rt.set_interrupt_handler(Some(Box::new(move || {
-            if Instant::now() >= deadline {
+            if clock.now_monotonic_ms() >= deadline {
                 if let Ok(mut guard) = flag.lock() {
                     *guard = true;
                 }
@@ -324,7 +335,8 @@ fn execute_bounded_command(
     request: &Value,
     session_workdir: Option<&Path>,
     command_env: &BTreeMap<String, String>,
-    deadline: Instant,
+    deadline: MonotonicMs,
+    clock: &dyn ClockPort,
 ) -> PortResult<Value> {
     let Some(root) = session_workdir else {
         return Err(PortError::new(
@@ -462,7 +474,7 @@ fn execute_bounded_command(
                 break st;
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if clock.now_monotonic_ms() >= deadline {
                     terminate_process_group_sync(pgid);
                     let _ = child.kill();
                     let _ = child.wait();
@@ -481,8 +493,7 @@ fn execute_bounded_command(
         }
     };
 
-    let drain_wait = deadline
-        .saturating_duration_since(Instant::now())
+    let drain_wait = Duration::from_millis(deadline.elapsed_since(clock.now_monotonic_ms()))
         .min(Duration::from_secs(1))
         .max(Duration::from_millis(50));
     let stdout_bytes = out_rx
@@ -617,7 +628,9 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
         host_ops: Arc<dyn AutomationHostOps>,
     ) -> PortResult<AutomationProgramEvaluation> {
         validate_program_size(source)?;
-        let eval_deadline = Instant::now() + self.eval_timeout;
+        let eval_timeout_ms = u64::try_from(self.eval_timeout.as_millis()).unwrap_or(u64::MAX);
+        let eval_deadline = self.clock.now_monotonic_ms().add_ms(eval_timeout_ms);
+        let eval_clock = Arc::clone(&self.clock);
         let (rt, timed_out) = self.build_runtime(self.eval_timeout)?;
         let ctx = Context::full(&rt)
             .map_err(|e| PortError::new(PortErrorKind::Internal, format!("quickjs ctx: {e}")))?;
@@ -704,9 +717,11 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
                                         {
                                             overridden?
                                         } else {
-                                            let remaining = eval_deadline
-                                                .saturating_duration_since(Instant::now())
-                                                .max(Duration::from_millis(50));
+                                            let remaining = Duration::from_millis(
+                                                eval_deadline
+                                                    .elapsed_since(eval_clock.now_monotonic_ms()),
+                                            )
+                                            .max(Duration::from_millis(50));
                                             execute_bounded_fetch(&req_val, remaining)?
                                         }
                                     }
@@ -718,6 +733,7 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
                                             workdir.as_deref(),
                                             &env_map,
                                             eval_deadline,
+                                            eval_clock.as_ref(),
                                         )?
                                     }
                                     _ => {

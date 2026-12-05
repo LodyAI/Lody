@@ -28,8 +28,9 @@ pub use ipc::{
     serve_local_daemon_with_data_plane, serve_local_daemon_with_remote_sync,
 };
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, ApplicationService, MachineIdentityRestoreOutcome,
-    PortError, PortErrorKind, PortResult, SessionId, TurnId, VerifiedPrincipal, WorkspaceId,
+    AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort,
+    MachineIdentityRestoreOutcome, PortError, PortErrorKind, PortResult, SessionId, TurnId,
+    VerifiedPrincipal, WorkspaceId,
 };
 pub use mcp_http::{
     MCP_HTTP_MACHINE_ID_HEADER, MCP_HTTP_SESSION_ID_HEADER, MCP_HTTP_WORKDIR_B64_HEADER,
@@ -46,7 +47,7 @@ pub use runner::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 pub use terminal::{resolve_terminal_socket_path, start_local_terminal_server};
 
 #[derive(Debug, Parser)]
@@ -361,7 +362,7 @@ pub fn format_restore_machine_id_error(message: &str, json_mode: bool) -> String
     }
 }
 
-pub fn start_daemon_detached(data_dir: &Path) -> Result<(), String> {
+pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(), String> {
     if probe_live_daemon(data_dir).is_some() {
         return Ok(());
     }
@@ -374,8 +375,8 @@ pub fn start_daemon_detached(data_dir: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("spawn daemon run: {e}"))?;
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
+    let started = clock.now_monotonic_ms();
+    while clock.now_monotonic_ms().elapsed_since(started) < 15_000 {
         if probe_live_daemon(data_dir).is_some() {
             return Ok(());
         }
@@ -384,7 +385,7 @@ pub fn start_daemon_detached(data_dir: &Path) -> Result<(), String> {
     Err("timed out waiting for background lody daemon readiness".to_string())
 }
 
-pub fn stop_running_daemon(data_dir: &Path) -> Result<(), String> {
+pub fn stop_running_daemon(data_dir: &Path, clock: &dyn ClockPort) -> Result<(), String> {
     let Some(meta) = DaemonRunMetadata::read(data_dir) else {
         return Ok(());
     };
@@ -395,8 +396,8 @@ pub fn stop_running_daemon(data_dir: &Path) -> Result<(), String> {
         meta.token.as_deref(),
         Some(&json!({})),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
+    let started = clock.now_monotonic_ms();
+    while clock.now_monotonic_ms().elapsed_since(started) < 10_000 {
         if !DaemonRunMetadata::file_path(data_dir).exists() && probe_live_daemon(data_dir).is_none()
         {
             return Ok(());

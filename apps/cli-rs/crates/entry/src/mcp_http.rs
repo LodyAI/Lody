@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -72,28 +72,10 @@ pub struct McpRequestContext {
     pub workdir: String,
 }
 
-fn generate_mcp_bearer_token(machine_id: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seed = format!("lody-mcp-http:{}:{nanos}:{machine_id}", std::process::id());
-    let digest = Sha256::digest(seed.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
-}
-
 pub fn timing_safe_token_equal(provided: &str, expected: &str) -> bool {
     let a = Sha256::digest(provided.as_bytes());
     let b = Sha256::digest(expected.as_bytes());
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    bool::from(a.ct_eq(&b))
 }
 
 pub fn ip_to_proc_net_hexes(addr: IpAddr) -> Vec<String> {
@@ -1196,10 +1178,7 @@ async fn execute_tool_call(
                     true,
                 );
             };
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+            let now_ms = service.clock().now_epoch_ms().as_i64();
             let candidate = PreviewCandidateRecord {
                 session_id: ctx.session_id.clone(),
                 host: host.to_string(),
@@ -1780,7 +1759,8 @@ pub async fn start_mcp_http_server(
         .local_addr()
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
 
-    let token = generate_mcp_bearer_token(machine_id);
+    let _ = machine_id;
+    let token = service.ids().next_secret_hex();
     let endpoint = McpHttpEndpointConfig {
         url: format!("http://127.0.0.1:{}/mcp", local_addr.port()),
         token: token.clone(),

@@ -1,25 +1,18 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_app::{
-    LODY_MACHINE_MONITOR_STATE_TTL_MS, MachineMonitorObserverState, MachineMonitorSampler,
-    get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
+    ClockPort, LODY_MACHINE_MONITOR_STATE_TTL_MS, MachineMonitorObserverState,
+    MachineMonitorSampler, get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
 };
 use loro::LoroValue;
 use loro::awareness::EphemeralStore;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::Notify;
 
-const LEASE_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
-
-fn current_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
+const LEASE_RECHECK_INTERVAL_MS: u64 = 1_000;
 
 fn json_to_loro_value(val: &Value) -> LoroValue {
     match val {
@@ -120,6 +113,7 @@ pub type MachineMonitorBroadcastFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub struct MachineMonitorPlane {
     machine_id: String,
     sampler: Arc<dyn MachineMonitorSampler>,
+    clock: Arc<dyn ClockPort>,
     shutdown: Arc<Notify>,
     broadcast: MachineMonitorBroadcastFn,
     workspaces: Mutex<BTreeMap<String, WorkspaceMonitorState>>,
@@ -129,12 +123,14 @@ impl MachineMonitorPlane {
     pub fn new(
         machine_id: String,
         sampler: Arc<dyn MachineMonitorSampler>,
+        clock: Arc<dyn ClockPort>,
         shutdown: Arc<Notify>,
         broadcast: MachineMonitorBroadcastFn,
     ) -> Arc<Self> {
         Arc::new(Self {
             machine_id,
             sampler,
+            clock,
             shutdown,
             broadcast,
             workspaces: Mutex::new(BTreeMap::new()),
@@ -145,7 +141,7 @@ impl MachineMonitorPlane {
         let Ok(bytes) = STANDARD.decode(data_base64) else {
             return;
         };
-        let now_ms = current_epoch_ms();
+        let now_ms = self.clock.now_epoch_ms().as_u64();
         let (should_spawn, force_notify) = {
             let mut map = self.workspaces.lock().expect("mm plane lock");
             let state = map
@@ -188,7 +184,7 @@ impl MachineMonitorPlane {
     }
 
     fn has_active_observer(&self, workspace_id: &str) -> bool {
-        let now_ms = current_epoch_ms();
+        let now_ms = self.clock.now_epoch_ms().as_u64();
         let map = self.workspaces.lock().expect("mm plane lock");
         let Some(state) = map.get(workspace_id) else {
             return false;
@@ -229,7 +225,7 @@ impl MachineMonitorPlane {
         workspace_id: String,
         force_notify: Arc<Notify>,
     ) {
-        let sample_interval = Duration::from_millis(platform_machine_monitor_sample_ms());
+        let sample_interval_ms = platform_machine_monitor_sample_ms();
         loop {
             if !self.has_active_observer(&workspace_id) {
                 self.mark_sampler_stopped(&workspace_id);
@@ -247,13 +243,13 @@ impl MachineMonitorPlane {
                 }
             }
 
-            let deadline = tokio::time::Instant::now() + sample_interval;
+            let deadline = self.clock.now_monotonic_ms().add_ms(sample_interval_ms);
             loop {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
+                let remaining_ms = deadline.elapsed_since(self.clock.now_monotonic_ms());
+                if remaining_ms == 0 {
                     break;
                 }
-                let step = remaining.min(LEASE_RECHECK_INTERVAL);
+                let step = Duration::from_millis(remaining_ms.min(LEASE_RECHECK_INTERVAL_MS));
                 tokio::select! {
                     _ = self.shutdown.notified() => {
                         self.mark_sampler_stopped(&workspace_id);
