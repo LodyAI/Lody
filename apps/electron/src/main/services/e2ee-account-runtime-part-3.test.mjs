@@ -2390,3 +2390,42 @@ void test('makeDesktopIrohClient.reset closes stale pre-sleep endpoint so next p
   )
   assert.equal(closed, 2)
 })
+
+void test('account pairing retries activation after a transient mailbox outage even once registered as personal', async (t) => {
+  const { f, cloud, requester, approving } = await accountPairingFixture(t)
+  const originalKeyServices = cloud.keyServices
+  let failMailbox = true
+  let fetchAttempts = 0
+  cloud.keyServices = (access) =>
+    Effect.map(originalKeyServices(access), (services) => ({
+      ...services,
+      mailbox: () => {
+        const inner = services.mailbox()
+        return {
+          ...inner,
+          fetch: (...args) => {
+            fetchAttempts++
+            if (failMailbox) return Effect.fail(new Error('transient mailbox outage'))
+            return inner.fetch(...args)
+          }
+        }
+      }
+    }))
+  const request = await Effect.runPromise(requester.requestAccountPairing({}))
+  const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+  await Effect.runPromise(
+    approving.approveAccountPairing({
+      pairingString: request.pairingString,
+      requestId: preview.requestId,
+      workspaceIds: [f.workspaceId]
+    })
+  )
+  const firstPoll = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(firstPoll.status, 'waiting')
+  assert.ok(fetchAttempts >= 1)
+
+  failMailbox = false
+  const secondPoll = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(secondPoll.status, 'joined')
+  assert.ok(fetchAttempts >= 2)
+})

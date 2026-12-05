@@ -252,29 +252,58 @@ export function E2eeMemberJoinSurface(
     () => LOADING_WORKSPACES
   );
   const session = useStableSession();
+  const sessionLoading = session.isPending || session.isRetrying || session.isOptimistic;
+  const accountId = session.data?.user?.id ?? null;
   const [haltState, setHaltState] = useState<'checking' | 'clear' | 'halted'>(
     runtime?.pendingMemberJoin ? 'checking' : 'clear'
   );
   useEffect(() => {
     let disposed = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     if (!runtime?.pendingMemberJoin) {
       setHaltState('clear');
       return undefined;
     }
+    if (sessionLoading) {
+      setHaltState('checking');
+      return undefined;
+    }
+    if (!accountId) {
+      setHaltState('clear');
+      return undefined;
+    }
     setHaltState('checking');
-    void runtime
-      .pendingMemberJoin(props.offer.workspaceId)
-      .then((pending) => {
-        if (!disposed) setHaltState(pending?.upgradeRequired ? 'halted' : 'clear');
-      })
-      .catch((cause: unknown) => {
-        if (!disposed) setHaltState(isUpgradeRequired(cause) ? 'halted' : 'clear');
-      });
+    const checkHalt = () => {
+      void runtime.pendingMemberJoin!(props.offer.workspaceId)
+        .then((pending) => {
+          if (!disposed) setHaltState(pending?.upgradeRequired ? 'halted' : 'clear');
+        })
+        .catch((cause: unknown) => {
+          if (disposed) return;
+          if (isUpgradeRequired(cause)) {
+            setHaltState('halted');
+            return;
+          }
+          const code = requestFailureCode(cause);
+          const accountUnavailable =
+            code === 'account_unavailable' ||
+            code === 'e2ee_account_unavailable' ||
+            (cause instanceof Error && cause.message.includes('account_unavailable'));
+          if (accountUnavailable) {
+            retryTimer = setTimeout(() => {
+              if (!disposed) checkHalt();
+            }, 300);
+            return;
+          }
+          setHaltState('clear');
+        });
+    };
+    checkHalt();
     return () => {
       disposed = true;
+      clearTimeout(retryTimer);
     };
-  }, [runtime, props.offer.workspaceId]);
-  const sessionLoading = session.isPending || session.isRetrying || session.isOptimistic;
+  }, [runtime, props.offer.workspaceId, sessionLoading, accountId]);
   const existingWorkspace =
     workspaces.status === 'ready'
       ? workspaces.workspaces.find((workspace) => workspace.id === props.offer.workspaceId)
@@ -282,7 +311,7 @@ export function E2eeMemberJoinSurface(
   const shared = {
     ...props,
     runtime,
-    accountId: session.data?.user?.id ?? null,
+    accountId,
     email: session.data?.user?.email,
     emailVerified: session.isOptimistic ? undefined : session.data?.user?.emailVerified,
     loading: sessionLoading || haltState === 'checking',

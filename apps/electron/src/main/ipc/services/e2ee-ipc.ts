@@ -1228,10 +1228,7 @@ export class E2eeIpc extends ProductWindowIpcService {
             : Effect.void
         ),
         Effect.mapError((error) => {
-          if (error instanceof PersonalHostError && error.code === 'snapshot-budget-exceeded')
-            return new Error('e2ee_snapshot-budget-exceeded')
-          if (error instanceof PersonalHostError && error.code === 'upgrade-required')
-            return new Error('e2ee_upgrade-required')
+          if (error instanceof PersonalHostError) return new Error(`e2ee_${error.code}`)
           return error
         })
       )

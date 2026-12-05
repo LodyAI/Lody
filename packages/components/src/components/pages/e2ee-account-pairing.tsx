@@ -277,7 +277,12 @@ export function E2eeAccountPairingRequest(props: {
       try {
         const retained = (await runtime.accountPairingRequest?.()) ?? null;
         if (cancelled) return;
-        if (retained?.status === 'waiting' || !props.autoStart) accept(retained);
+        if (
+          retained?.status === 'waiting' ||
+          retained?.status === 'upgrade-required' ||
+          !props.autoStart
+        )
+          accept(retained);
         else await start();
       } catch (failure) {
         if (cancelled) return;

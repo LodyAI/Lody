@@ -6834,6 +6834,7 @@
   "e2ee.team.member": "Miembro del equipo",
   "e2ee.team.memberNumber": "Miembro {{number}}",
   "e2ee.team.joinUpgrade": "Actualiza Lody Desktop para unirte a este equipo cifrado.",
+  "e2ee.team.updateClient": "Actualizar Lody",
   "schedules.back": "Volver",
   "schedules.clear": "Limpiar",
   "schedules.clearEnded": "Limpiar finalizados ({{count}})",

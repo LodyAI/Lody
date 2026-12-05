@@ -1159,13 +1159,17 @@ async function accountPairingFixture(t, options = {}) {
         return {
           mailbox: () => ({
             put: refuse,
-            read: refuse,
-            fetch: refuse,
-            status: refuse,
+            read: () => Effect.succeed(null),
+            fetch: () => Effect.succeed({ items: [], next: null }),
+            status: (slot) => Effect.succeed({ ...slot, revision: 0, status: 'pending' }),
             report: refuse,
             repair: refuse
           }),
-          staging: () => ({ stageGroup: refuse, readGroup: refuse, deleteGroup: refuse }),
+          staging: () => ({
+            stageGroup: refuse,
+            readGroup: () => Effect.succeed(null),
+            deleteGroup: refuse
+          }),
           history: () => (request) => Effect.promise(() => ledgerPage(request))
         }
       }),

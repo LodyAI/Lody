@@ -633,7 +633,7 @@ export function makeDesktopAccountPairingWorkspaces(
     // pairing. Each status read opens its store, so it is released right after.
     host: (workspaceId, hint) =>
       Effect.map(statusOf(workspaceId), (status) =>
-        status?.deviceKind === 'personal' ? null : identityHost(hint)
+        status?.deviceKind === 'personal' && status.hasCurrentKey ? null : identityHost(hint)
       )
   })
   /** Routing hints come only from this account's workspace list, never from the caller. */

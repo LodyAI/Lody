@@ -612,11 +612,12 @@ export function makeAccountPairing(input: {
     knownWorkspaces?: readonly AccountPairingRequesterWorkspace[]
   ) {
     const request = yield* fromResult(decodePairingRequest(row.request), 'corrupt');
-    const workspaces =
-      knownWorkspaces ?? (yield* requesterWorkspaces(undefined, requestedGeneses(request)));
     const joined = yield* sql(joinedSet(row.lookup_id));
     const settled = (yield* terminal(row.lookup_id))?.state;
     const halted = yield* isHalted(row.lookup_id);
+    const workspaces =
+      knownWorkspaces ??
+      (halted ? [] : yield* requesterWorkspaces(undefined, requestedGeneses(request)));
     const secret = secrets.get(row.lookup_id);
     const covered = coverage.get(row.lookup_id);
     const status: AccountPairingState['status'] = halted
@@ -712,6 +713,9 @@ export function makeAccountPairing(input: {
     )
       return yield* Effect.fail(fail('pairing-expired'));
     const current = yield* expireStale();
+    if (current && (yield* isHalted(current.lookup_id))) {
+      return yield* stateOf(current, []);
+    }
     const open = current && !(yield* terminal(current.lookup_id));
     const sameCode =
       current && open && options.pairingString !== undefined
@@ -921,12 +925,13 @@ export function makeAccountPairing(input: {
               Effect.map(Effect.result(install), (accepted) => ({ workspace, accepted })),
             { concurrency: WORKSPACE_CONCURRENCY }
           );
+          let sawUpgradeRequired = false;
           for (const { workspace, accepted } of installed) {
             if (Result.isFailure(accepted)) {
               rememberDesktopE2eeFailure('account-pairing-accept', accepted.failure);
               if (isUpgradeRequiredFailure(accepted.failure)) {
-                yield* recordHalt(row.lookup_id);
-                return;
+                sawUpgradeRequired = true;
+                continue;
               }
               const code =
                 accepted.failure &&
@@ -949,9 +954,14 @@ export function makeAccountPairing(input: {
             permanentlyFailed.get(row.lookup_id)?.delete(workspace.workspaceId);
             yield* sql(store.addJoined(row.lookup_id, workspace.workspaceId));
           }
+          if (sawUpgradeRequired) {
+            yield* recordHalt(row.lookup_id);
+            return;
+          }
         }
       })
     );
+    if (yield* isHalted(row.lookup_id)) return yield* stateOf(row, workspaces);
     const joined = yield* sql(joinedSet(row.lookup_id));
     const requested = request.rows.flatMap((item) => {
       const workspace =

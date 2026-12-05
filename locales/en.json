@@ -7015,6 +7015,7 @@
   "e2ee.team.member": "Team member",
   "e2ee.team.memberNumber": "Member {{number}}",
   "e2ee.team.joinUpgrade": "Update Lody Desktop to join this encrypted team.",
+  "e2ee.team.updateClient": "Update Lody",
   "schedules.back": "Back",
   "schedules.clear": "Clear",
   "schedules.clearEnded": "Clear finished ({{count}})",
