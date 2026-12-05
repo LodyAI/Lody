@@ -114,7 +114,7 @@ export function makeContentLedgerCatchUp(options: ContentLedgerCatchUpOptions) {
       if (!stopped.signal.aborted) stopped.abort(new Error('e2ee_closed'));
     },
     openWithCatchUp: async <A>(
-      model: 'loro' | 'flock',
+      model: 'loro' | 'flock' | 'roost',
       frame: PayloadProtectionOpenInput,
       open: () => Promise<A>
     ): Promise<A> => {
@@ -129,15 +129,18 @@ export function makeContentLedgerCatchUp(options: ContentLedgerCatchUpOptions) {
         )
           throw error;
         const snapshot = frame.context?.kind === 'snapshot';
+        if (model === 'roost' && snapshot) throw error;
         const metadata = inspectContentFrame(
           frame.sealed,
           model === 'loro'
             ? snapshot
               ? 'doc-snapshot'
               : 'doc-update'
-            : snapshot
-              ? 'flock-snapshot'
-              : 'flock-update'
+            : model === 'roost'
+              ? 'roost-update'
+              : snapshot
+                ? 'flock-snapshot'
+                : 'flock-update'
         );
         if (Result.isFailure(metadata)) throw error;
         const state = await options
