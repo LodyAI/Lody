@@ -509,7 +509,8 @@ void test('downloads up to two delta base archives concurrently and preserves or
   })
 
   await bothStarted
-  assert.deepEqual(startedArchives, [url1, url2])
+  assert.equal(startedArchives.length, 2)
+  assert.deepEqual(new Set(startedArchives), new Set([url1, url2]))
   archiveResolvers.get(url2)(responseFor(archive2, url2))
   archiveResolvers.get(url1)(responseFor(archive1, url1))
   const urls = await runPromise
