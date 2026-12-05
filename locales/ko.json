@@ -7597,5 +7597,13 @@
   "sessions.prTab.approvalError": "승인 상태를 업데이트하지 못했습니다",
   "sessions.prTab.resolveDiscussionError": "토론 상태를 업데이트하지 못했습니다",
   "sessions.detailTabs.mr": "MR",
-  "sessions.detailTabs.mergeRequest": "머지 리퀘스트"
+  "sessions.detailTabs.mergeRequest": "머지 리퀘스트",
+  "sessions.prTab.rebaseScheduled": "GitLab에서 리베이스가 예약되었습니다",
+  "sessions.prTab.closeErrorGitLab": "머지 리퀘스트를 닫지 못했습니다",
+  "sessions.prTab.reopenErrorGitLab": "머지 리퀘스트를 다시 열지 못했습니다",
+  "sessions.prTab.openJobOnGitLab": "GitLab에서 작업 열기",
+  "sessions.prTab.closeActionGitLab": "머지 리퀘스트 닫기",
+  "sessions.prTab.mergeConflictBodyGitLab": "이 브랜치에 충돌이 있습니다. 병합하기 전에 GitLab 또는 로컬 저장소에서 해결하세요.",
+  "sessions.prTab.mergedAlreadyGitLab": "머지 리퀘스트 병합됨",
+  "sessions.prMergeStatus.failedNumberGitLab": "{{ref}} 병합 실패"
 }

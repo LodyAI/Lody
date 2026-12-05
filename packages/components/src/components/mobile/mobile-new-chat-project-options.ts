@@ -1,6 +1,14 @@
+import {
+  DEFAULT_GITLAB_BASE_URL,
+  remoteRepoKey,
+  type GitHostRepositorySummary,
+  type MachineId,
+} from '@lody/shared';
 import { compareUnifiedProjectOptions } from '../chat/chat-landing-derived';
-import type { UnifiedProjectSelection } from '../chat/unified-project-selector';
-import type { MachineId } from '@lody/shared';
+import {
+  getUnifiedProjectSelectionValue,
+  type UnifiedProjectSelection,
+} from '../chat/unified-project-selector';
 import type { ChatLandingDefaults } from '@/lib/chat-landing-defaults';
 import type {
   MobileProjectFolder,
@@ -54,6 +62,7 @@ export type MobileProjectOption = {
   value: string;
   label: string;
   description?: string;
+  searchText?: string;
   disabledReason?: string;
   lastUsedAt?: number;
   selection: Exclude<UnifiedProjectSelection, { kind: 'none' }>;
@@ -73,51 +82,109 @@ export function resolveMobileNewChatDefaultProject(
           selection.kind === remembered.kind &&
           (selection.kind === 'github' && remembered.kind === 'github'
             ? selection.repoFullName === remembered.repoFullName
-            : selection.kind === 'local' && remembered.kind === 'local'
+            : selection.kind === 'gitlab' && remembered.kind === 'gitlab'
               ? selection.machineId === remembered.machineId &&
-                selection.localProjectId === remembered.localProjectId
-              : selection.kind === 'group' && remembered.kind === 'group'
-                ? selection.projectId === remembered.projectId
-                : false)
+                remoteRepoKey(selection.remoteRepo) === remoteRepoKey(remembered.remoteRepo)
+              : selection.kind === 'local' && remembered.kind === 'local'
+                ? selection.machineId === remembered.machineId &&
+                  selection.localProjectId === remembered.localProjectId
+                : selection.kind === 'group' && remembered.kind === 'group'
+                  ? selection.projectId === remembered.projectId
+                  : false)
         );
       })
     : [...available]
         .sort(compareUnifiedProjectOptions)
         .find((option) => option.lastUsedAt !== undefined);
-  return match?.selection ?? { kind: 'none' };
+  if (match) return match.selection;
+  if (remembered?.kind === 'gitlab') {
+    // Allow restoring a remembered GitLab repo even while the machine's repo list is still loading.
+    return {
+      kind: 'gitlab',
+      machineId: remembered.machineId as MachineId,
+      remoteRepo: remembered.remoteRepo,
+      defaultBranch: remembered.defaultBranch,
+    };
+  }
+  return { kind: 'none' };
 }
 
 /** One recent-first list across all sources, using the desktop tie breakers. */
 export function getMobileProjectOptions(
-  input: Parameters<typeof filterMobileProjectOptions>[0]
+  input: Parameters<typeof filterMobileProjectOptions>[0] & {
+    gitlabRepositories?: ReadonlyArray<GitHostRepositorySummary>;
+    gitlabMachineId?: MachineId | null;
+    latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
+  }
 ): MobileProjectOption[] {
   const { folders, repositories, groups } = filterMobileProjectOptions(input);
+  const term = input.query.trim().toLocaleLowerCase();
   const options: MobileProjectOption[] = [
-    ...groups.map((group) => ({
-      value: `group:${group.projectId}`,
-      label: group.name,
-      description: group.availability,
-      disabledReason: group.disabledReason,
-      lastUsedAt: group.lastUsedAt,
-      selection: { kind: 'group' as const, projectId: group.projectId },
-    })),
-    ...folders.map((folder) => ({
-      value: `local:${folder.machineId}:${folder.localProjectId}`,
-      label: folder.name,
-      description: folder.rootPath,
-      lastUsedAt: folder.lastUsedAt,
-      selection: {
+    ...groups.map((group) => {
+      const selection = { kind: 'group' as const, projectId: group.projectId };
+      return {
+        value: getUnifiedProjectSelectionValue(selection)!,
+        label: group.name,
+        description: group.availability,
+        disabledReason: group.disabledReason,
+        lastUsedAt: group.lastUsedAt,
+        selection,
+      };
+    }),
+    ...folders.map((folder) => {
+      const selection = {
         kind: 'local' as const,
         machineId: folder.machineId,
         localProjectId: folder.localProjectId,
-      },
-    })),
-    ...repositories.map((repo) => ({
-      value: `github:${repo.fullName}`,
-      label: repo.fullName,
-      lastUsedAt: repo.lastUsedAt,
-      selection: { kind: 'github' as const, repoFullName: repo.fullName },
-    })),
+      };
+      return {
+        value: getUnifiedProjectSelectionValue(selection)!,
+        label: folder.name,
+        description: folder.rootPath,
+        lastUsedAt: folder.lastUsedAt,
+        selection,
+      };
+    }),
+    ...repositories.map((repo) => {
+      const selection = { kind: 'github' as const, repoFullName: repo.fullName };
+      return {
+        value: getUnifiedProjectSelectionValue(selection)!,
+        label: repo.fullName,
+        lastUsedAt: repo.lastUsedAt,
+        selection,
+      };
+    }),
   ];
+  if (input.gitlabMachineId && input.gitlabRepositories) {
+    for (const repo of input.gitlabRepositories) {
+      const searchText = `${repo.remoteRepo.repoPath} ${repo.remoteRepo.baseUrl} ${repo.name}`;
+      if (term && !searchText.toLocaleLowerCase().includes(term)) continue;
+      const selection: Exclude<UnifiedProjectSelection, { kind: 'none' }> = {
+        kind: 'gitlab',
+        machineId: input.gitlabMachineId,
+        remoteRepo: repo.remoteRepo,
+        defaultBranch: repo.defaultBranch ?? undefined,
+      };
+      const repoKey = remoteRepoKey(repo.remoteRepo);
+      const sessionRecency = input.latestMessageAtByGitLabRepo?.get(repoKey);
+      const activityRecency = repo.lastActivityAt
+        ? Date.parse(repo.lastActivityAt) || undefined
+        : undefined;
+      options.push({
+        value: getUnifiedProjectSelectionValue(selection)!,
+        label: repo.remoteRepo.repoPath,
+        description:
+          repo.remoteRepo.baseUrl !== DEFAULT_GITLAB_BASE_URL
+            ? repo.remoteRepo.baseUrl.replace(/^https?:\/\//i, '')
+            : undefined,
+        searchText,
+        lastUsedAt:
+          sessionRecency !== undefined && activityRecency !== undefined
+            ? Math.max(sessionRecency, activityRecency)
+            : (sessionRecency ?? activityRecency),
+        selection,
+      });
+    }
+  }
   return options.sort(compareUnifiedProjectOptions);
 }

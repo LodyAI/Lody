@@ -1169,9 +1169,11 @@ export const SessionChatInputArea = memo(
     const sessionProjectKind =
       session.project?.kind === 'local'
         ? 'local'
-        : session.project?.kind === 'github' || session.repoFullName
-          ? 'github'
-          : null;
+        : session.project?.kind === 'gitlab'
+          ? 'gitlab'
+          : session.project?.kind === 'github' || session.repoFullName
+            ? 'github'
+            : null;
     const sessionLocalProjectId =
       session.project?.kind === 'local' ? session.project.localProjectId : null;
 

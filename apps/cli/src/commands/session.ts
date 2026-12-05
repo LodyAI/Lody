@@ -1,5 +1,9 @@
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
-import { isDefaultGitHubRemoteRepo, type RemoteRepoRef } from '@lody/shared';
+import {
+  isDefaultGitHubRemoteRepo,
+  isManagedRemoteProject,
+  type RemoteRepoRef,
+} from '@lody/shared';
 import { getDefaultGitHostService } from '@/lib/git-hosts';
 import type { SessionBackend } from '@/session/session-backend';
 import {
@@ -3810,13 +3814,7 @@ async function resolveLocalProjectRefOnMachineOrThrow(
 
 function resolveParentProjectRef(parentSession: SessionMeta): ProjectRef | undefined {
   const project = parentSession.project;
-  if (project?.kind === 'github') {
-    return {
-      ...project,
-      branch: normalizeCliValue(project.branch) ?? parentSession.baseBranch ?? 'main',
-    };
-  }
-  if (project?.kind === 'gitlab') {
+  if (isManagedRemoteProject(project)) {
     return {
       ...project,
       branch: normalizeCliValue(project.branch) ?? parentSession.baseBranch ?? 'main',

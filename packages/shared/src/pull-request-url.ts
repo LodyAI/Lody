@@ -28,22 +28,43 @@ export type PullRequestUrlParts = {
 
 type ProviderParser = (
   url: URL,
-  knownInstances: readonly GitHostInstanceDescriptor[]
+  knownInstances: readonly GitHostInstanceDescriptor[],
+  options?: ParsePullRequestUrlOptions
 ) => PullRequestUrlParts | null;
 
-const parseGitHub: ProviderParser = (parsed) => {
-  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'github.com') return null;
-  const match = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/|$)/);
+export type ParsePullRequestUrlOptions = {
+  /** Also accept `http:`, `www.github.com`, and case-insensitive `/pull/` (for user-authored markdown links). */
+  allowLooseGitHub?: boolean;
+};
+
+const parseGitHub: ProviderParser = (parsed, _knownInstances, options) => {
+  const allowLoose = options?.allowLooseGitHub === true;
+  const protocolOk = allowLoose
+    ? parsed.protocol === 'https:' || parsed.protocol === 'http:'
+    : parsed.protocol === 'https:';
+  const host = parsed.hostname.toLowerCase();
+  const hostOk = allowLoose
+    ? host === 'github.com' || host === 'www.github.com'
+    : host === 'github.com';
+  if (!protocolOk || !hostOk) return null;
+
+  const pattern = allowLoose
+    ? /^\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/|$)/i
+    : /^\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/|$)/;
+  const match = parsed.pathname.match(pattern);
   const owner = match?.[1]?.trim();
   const repo = match?.[2]?.trim();
   const number = Number(match?.[3]);
   if (!owner || !repo || !Number.isSafeInteger(number) || number <= 0) return null;
-  const canonicalUrl = `${DEFAULT_GITHUB_BASE_URL}/${owner}/${repo}/pull/${number}`;
+  const normalizedSegments = normalizeRepoPathSegments(`${owner}/${repo}`);
+  if (!normalizedSegments || normalizedSegments.length !== 2) return null;
+  const repoFullName = normalizedSegments.join('/');
+  const canonicalUrl = `${DEFAULT_GITHUB_BASE_URL}/${repoFullName}/pull/${number}`;
   return {
     provider: 'github',
     host: 'github.com',
     baseUrl: DEFAULT_GITHUB_BASE_URL,
-    repoFullName: `${owner}/${repo}`,
+    repoFullName,
     number,
     canonicalUrl,
     key: canonicalUrl.toLowerCase(),
@@ -99,7 +120,8 @@ const PROVIDERS: readonly ProviderParser[] = [parseGitHub, parseGitLab];
 
 export function parsePullRequestUrl(
   url: string,
-  knownInstances: readonly GitHostInstanceDescriptor[] = []
+  knownInstances: readonly GitHostInstanceDescriptor[] = [],
+  options?: ParsePullRequestUrlOptions
 ): PullRequestUrlParts | null {
   let parsed: URL;
   try {
@@ -108,10 +130,25 @@ export function parsePullRequestUrl(
     return null;
   }
   for (const parse of PROVIDERS) {
-    const result = parse(parsed, knownInstances);
+    const result = parse(parsed, knownInstances, options);
     if (result) return result;
   }
   return null;
+}
+
+/** Build the canonical web URL for a GitHub PR or GitLab MR. */
+export function formatPullRequestUrl(
+  target:
+    | { provider: 'github'; repoFullName: string; number: number }
+    | { provider: 'gitlab'; baseUrl: string; repoFullName: string; number: number }
+): string {
+  if (target.provider === 'gitlab') {
+    const cleanBase = target.baseUrl.trim().replace(/\/+$/g, '');
+    const cleanRepo = target.repoFullName.trim().replace(/^\/+|\/+$/g, '');
+    return `${cleanBase}/${cleanRepo}/-/merge_requests/${target.number}`;
+  }
+  const cleanRepo = target.repoFullName.trim().replace(/^\/+|\/+$/g, '');
+  return `${DEFAULT_GITHUB_BASE_URL}/${cleanRepo}/pull/${target.number}`;
 }
 
 /** Comparison key of a supported URL; null when no provider accepts it. */

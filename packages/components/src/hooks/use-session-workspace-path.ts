@@ -37,9 +37,9 @@ export function useSessionWorkspacePath(
       ownerSessionId: session.parentSessionId,
       isWorktree: session.isWorktree,
       dotlodyPath: resolveMachineDotlodyPath(rows, homeDir),
+      project: session.project,
       localProjectRootPath: projectRoot,
       repoFullName: resolveSessionRepoFullName(session),
-      gitlabRepo: session.project?.kind === 'gitlab' ? session.project.remoteRepo : null,
       legacyWorkspacePath: machine?.workspacePaths?.[session.id],
     });
   }, [session, machine, rows, homeDir]);

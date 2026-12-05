@@ -1,33 +1,119 @@
 import {
   DEFAULT_GITLAB_BASE_URL,
   getSessionPullRequestLegacyFields,
+  machineSupportsGitHostMrControl,
   normalizeGitHostBaseUrl,
   normalizeRepoPathSegments,
   parsePullRequestUrl,
   type GitHostKind,
+  type MachineId,
   type SessionPullRequestMeta,
   type SessionPullRequestView,
 } from '@lody/shared';
 
-export interface ActivePrTab {
-  provider: GitHostKind;
-  /** Canonical base URL for GitLab instances (e.g. `https://gitlab.com` or `https://git.corp.internal`). */
-  baseUrl?: string;
-  repoFullName: string;
-  prNumber: number;
+export type PrTarget =
+  | {
+      provider: 'github';
+      repoFullName: string;
+      prNumber: number;
+    }
+  | {
+      provider: 'gitlab';
+      /** Canonical base URL for GitLab instances (e.g. `https://gitlab.com` or `https://git.corp.internal`). */
+      baseUrl: string;
+      repoFullName: string;
+      prNumber: number;
+    };
+
+export type SelectedPrTab = PrTarget & {
   headCommitSha?: string;
+};
+
+export type ActivePrTab = SelectedPrTab & {
   /** True when this PR/MR is already associated with the current session. */
   isAssociated: boolean;
   /** True when this PR/MR is the session's current primary work PR/MR. */
   isCurrentWorkPr: boolean;
-}
+};
 
-export interface SelectedPrTab {
+export function normalizePrTarget(input: {
   provider?: GitHostKind;
-  baseUrl?: string;
+  baseUrl?: string | null;
   repoFullName: string;
   prNumber: number;
-  headCommitSha?: string;
+}): PrTarget {
+  const normalizedBase = normalizeOptionalBaseUrl(input.baseUrl);
+  if (input.provider === 'gitlab' || (!input.provider && normalizedBase)) {
+    return {
+      provider: 'gitlab',
+      baseUrl: normalizedBase ?? DEFAULT_GITLAB_BASE_URL,
+      repoFullName: input.repoFullName,
+      prNumber: input.prNumber,
+    };
+  }
+  return {
+    provider: 'github',
+    repoFullName: input.repoFullName,
+    prNumber: input.prNumber,
+  };
+}
+
+export function prTabKey(target: PrTarget): string {
+  if (target.provider === 'gitlab') {
+    return `gitlab|${target.baseUrl.toLowerCase()}|${target.repoFullName.toLowerCase()}|${target.prNumber}`;
+  }
+  return `github|${target.repoFullName.toLowerCase()}|${target.prNumber}`;
+}
+
+export function prTargetToSearchParams(target: PrTarget): {
+  pr: number;
+  prRepo: string;
+  prBaseUrl?: string;
+} {
+  return {
+    pr: target.prNumber,
+    prRepo: target.repoFullName,
+    ...(target.provider === 'gitlab' ? { prBaseUrl: target.baseUrl } : {}),
+  };
+}
+
+export function prViewToSelectedTab(view: SessionPullRequestView): SelectedPrTab | null {
+  if (!view.repoFullName || view.number == null) return null;
+  const headCommitSha = getSessionPullRequestLegacyFields(view.pr).headCommitSha;
+  if (view.provider === 'gitlab') {
+    const baseUrl =
+      normalizeOptionalBaseUrl(parsePullRequestUrl(view.url)?.baseUrl) ?? DEFAULT_GITLAB_BASE_URL;
+    return {
+      provider: 'gitlab',
+      baseUrl,
+      repoFullName: view.repoFullName,
+      prNumber: view.number,
+      ...(headCommitSha ? { headCommitSha } : {}),
+    };
+  }
+  return {
+    provider: 'github',
+    repoFullName: view.repoFullName,
+    prNumber: view.number,
+    ...(headCommitSha ? { headCommitSha } : {}),
+  };
+}
+
+export function canMachineHandleGitLabMrRpc(
+  machineId: MachineId | null | undefined,
+  onlineStatus: string | undefined,
+  machine: Parameters<typeof machineSupportsGitHostMrControl>[0]
+): boolean {
+  return Boolean(
+    machineId && onlineStatus !== 'offline' && machineSupportsGitHostMrControl(machine)
+  );
+}
+
+export function canOpenPrTargetInApp(
+  target: Pick<PrTarget, 'provider'>,
+  caps: { hasHostedGitHub: boolean; canUseGitLabMrRpc: boolean }
+): boolean {
+  return target.provider === 'gitlab' ? caps.canUseGitLabMrRpc : caps.hasHostedGitHub;
 }
 
 export function parsePrRepoSearchParam(value: unknown): string | undefined {
@@ -61,21 +147,21 @@ function inferProviderAndBaseUrlFromMeta(meta?: SessionPullRequestMeta | null): 
 }
 
 export function matchesPrTabUrl(
-  tab: Pick<ActivePrTab, 'repoFullName' | 'prNumber'> & {
-    provider?: GitHostKind;
-    baseUrl?: string;
-  },
+  tab: PrTarget,
   urlPrNumber: number | undefined,
   urlPrRepo: string | undefined,
   urlPrBaseUrl?: string
 ): boolean {
   if (urlPrNumber == null || tab.prNumber !== urlPrNumber) return false;
   if (urlPrRepo && tab.repoFullName.toLowerCase() !== urlPrRepo.toLowerCase()) return false;
-  if (urlPrBaseUrl) {
-    const normalizedUrlBase = normalizeOptionalBaseUrl(urlPrBaseUrl);
-    const tabBase = normalizeOptionalBaseUrl(tab.baseUrl);
-    if (normalizedUrlBase && tabBase && normalizedUrlBase !== tabBase) return false;
-    if (normalizedUrlBase && !tabBase && (tab.provider ?? 'github') === 'github') return false;
+  const normalizedUrlBase = normalizeOptionalBaseUrl(urlPrBaseUrl);
+  if (normalizedUrlBase) {
+    if (tab.provider === 'github') return false;
+    const tabBase = normalizeOptionalBaseUrl(tab.baseUrl) ?? DEFAULT_GITLAB_BASE_URL;
+    if (normalizedUrlBase !== tabBase) return false;
+  } else if (urlPrRepo && tab.provider === 'gitlab') {
+    // An explicit `prRepo` without `prBaseUrl` identifies a GitHub PR, not a GitLab MR.
+    return false;
   }
   return true;
 }
@@ -150,18 +236,23 @@ export function resolveActivePrTab({
       (normalizedExplicitBase ? 'gitlab' : undefined) ??
       inferredFromMeta.provider ??
       'github';
-    const baseUrl =
-      provider === 'gitlab'
-        ? (normalizedExplicitBase ?? inferredFromMeta.baseUrl ?? DEFAULT_GITLAB_BASE_URL)
-        : undefined;
-    return {
-      provider,
-      ...(baseUrl ? { baseUrl } : {}),
+    const baseMeta = {
       repoFullName: canonicalRepo,
       prNumber,
       headCommitSha: resolvedHeadSha,
       isAssociated: Boolean(associatedMatch || isCurrentWorkPr),
       isCurrentWorkPr,
+    };
+    if (provider === 'gitlab') {
+      return {
+        provider: 'gitlab',
+        baseUrl: normalizedExplicitBase ?? inferredFromMeta.baseUrl ?? DEFAULT_GITLAB_BASE_URL,
+        ...baseMeta,
+      };
+    }
+    return {
+      provider: 'github',
+      ...baseMeta,
     };
   };
 
@@ -174,7 +265,7 @@ export function resolveActivePrTab({
       selectedPrTab.prNumber,
       selectedPrTab.headCommitSha,
       selectedPrTab.provider,
-      selectedPrTab.baseUrl
+      selectedPrTab.provider === 'gitlab' ? selectedPrTab.baseUrl : undefined
     );
   }
 
@@ -184,7 +275,7 @@ export function resolveActivePrTab({
         urlPrRepo,
         urlPrNumber,
         undefined,
-        urlPrBaseUrl ? 'gitlab' : undefined,
+        urlPrBaseUrl ? 'gitlab' : 'github',
         urlPrBaseUrl
       );
     }
@@ -219,7 +310,7 @@ export function resolveActivePrTab({
       selectedPrTab.prNumber,
       selectedPrTab.headCommitSha,
       selectedPrTab.provider,
-      selectedPrTab.baseUrl
+      selectedPrTab.provider === 'gitlab' ? selectedPrTab.baseUrl : undefined
     );
   }
 

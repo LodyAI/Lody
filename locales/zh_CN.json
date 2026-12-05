@@ -7594,5 +7594,13 @@
   "sessions.prTab.approvalError": "更新批准状态失败",
   "sessions.prTab.resolveDiscussionError": "更新讨论状态失败",
   "sessions.detailTabs.mr": "MR",
-  "sessions.detailTabs.mergeRequest": "合并请求"
+  "sessions.detailTabs.mergeRequest": "合并请求",
+  "sessions.prTab.rebaseScheduled": "已在 GitLab 安排变基",
+  "sessions.prTab.closeErrorGitLab": "关闭合并请求失败",
+  "sessions.prTab.reopenErrorGitLab": "重新打开合并请求失败",
+  "sessions.prTab.openJobOnGitLab": "在 GitLab 上打开作业",
+  "sessions.prTab.closeActionGitLab": "关闭合并请求",
+  "sessions.prTab.mergeConflictBodyGitLab": "此分支存在冲突，必须先在 GitLab 或本地仓库中解决后再合并。",
+  "sessions.prTab.mergedAlreadyGitLab": "合并请求已合并",
+  "sessions.prMergeStatus.failedNumberGitLab": "合并 {{ref}} 失败"
 }

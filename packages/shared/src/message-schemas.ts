@@ -3,6 +3,7 @@ import {
   ManagedDaemonUpgradeOptionsSchema,
 } from './daemon-update';
 import { EncryptedAttachmentSchema } from './encrypted-attachment';
+import { GitLabRepoRefSchema } from './git-host';
 import { ProjectLocalMemberProbeSchema, SessionProjectRunSchema } from './workspace-project';
 import { automationOriginSchema } from './automations/contracts';
 import { AgentRoleProposalMetaSchema } from './agent-role-proposal';
@@ -633,13 +634,7 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('gitlab'),
-      remoteRepo: z
-        .object({
-          provider: z.literal('gitlab'),
-          baseUrl: z.string().trim().min(1).max(512),
-          repoPath: z.string().trim().min(1).max(512),
-        })
-        .strict(),
+      remoteRepo: GitLabRepoRefSchema,
       branch: SharedTrimmedNonEmptyStringSchema,
     })
     .strict(),

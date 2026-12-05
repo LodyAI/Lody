@@ -7598,5 +7598,13 @@
   "sessions.prTab.approvalError": "No se pudo actualizar la aprobación",
   "sessions.prTab.resolveDiscussionError": "No se pudo actualizar la discusión",
   "sessions.detailTabs.mr": "MR",
-  "sessions.detailTabs.mergeRequest": "Solicitud de fusión"
+  "sessions.detailTabs.mergeRequest": "Solicitud de fusión",
+  "sessions.prTab.rebaseScheduled": "Rebase programado en GitLab",
+  "sessions.prTab.closeErrorGitLab": "No se pudo cerrar la solicitud de fusión",
+  "sessions.prTab.reopenErrorGitLab": "No se pudo reabrir la solicitud de fusión",
+  "sessions.prTab.openJobOnGitLab": "Abrir trabajo en GitLab",
+  "sessions.prTab.closeActionGitLab": "Cerrar solicitud de fusión",
+  "sessions.prTab.mergeConflictBodyGitLab": "Esta rama tiene conflictos que deben resolverse en GitLab o en tu repositorio local antes de fusionar.",
+  "sessions.prTab.mergedAlreadyGitLab": "Solicitud de fusión fusionada",
+  "sessions.prMergeStatus.failedNumberGitLab": "No se pudo fusionar {{ref}}"
 }

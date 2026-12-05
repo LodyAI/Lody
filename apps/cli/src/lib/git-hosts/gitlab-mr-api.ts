@@ -1,6 +1,5 @@
 import type {
   GitHostBranchListResult,
-  GitHostInstanceConfig,
   GitHostMrActionInput,
   GitHostMrActionResult,
   GitHostMrChangesPayload,
@@ -12,7 +11,6 @@ import type {
   GitHubCheckRunConclusion,
   GitHubCheckRunsSummary,
   GitHubIssueComment,
-  GitHubMergeableState,
   GitHubPullRequestCommit,
   GitHubPullRequestDetails,
   GitHubPullRequestFile,
@@ -21,21 +19,21 @@ import type {
   GitHubReviewThread,
   GitHubUser,
 } from '@lody/shared';
-import type { GitLabInstanceConfig } from './gitlab-protocol';
+import {
+  classifyGitLabCiStatus,
+  classifyGitLabMergeability,
+  type GitLabInstanceConfig,
+} from './gitlab-protocol';
+import {
+  buildGitLabProjectApiBase,
+  GitLabHttpError,
+  type GitLabTransport,
+} from './gitlab-transport';
 
 const MAX_FILE_PATCH_BYTES = 256 * 1024;
 const MAX_CHANGES_TOTAL_BYTES = 1_500_000;
 const MAX_RAW_FILE_BYTES = 512 * 1024;
 const DRAFT_PREFIX_RE = /^(?:draft:\s*|wip:\s*|\[draft\]\s*|\(draft\)\s*|\[wip\]\s*)+/i;
-
-export type GitLabApiRequester = {
-  apiRequest(
-    instance: Pick<GitHostInstanceConfig, 'baseUrl' | 'tls'> & { id?: string },
-    url: string,
-    init: RequestInit,
-    timeoutMs?: number
-  ): Promise<Response>;
-};
 
 type ApiAuth = {
   instance: GitLabInstanceConfig;
@@ -43,61 +41,6 @@ type ApiAuth = {
   viewerUserId?: string | null;
   signal?: AbortSignal;
 };
-
-function authHeaders(token: string, jsonBody = false): Record<string, string> {
-  return {
-    'PRIVATE-TOKEN': token,
-    Accept: 'application/json',
-    ...(jsonBody ? { 'Content-Type': 'application/json' } : {}),
-  };
-}
-
-function projectApiBase(
-  instance: Pick<GitHostInstanceConfig, 'baseUrl'>,
-  repoPath: string
-): string {
-  return `${instance.baseUrl}/api/v4/projects/${encodeURIComponent(repoPath)}`;
-}
-
-async function readGitLabError(res: Response): Promise<string> {
-  const text = await res.text().catch(() => '');
-  try {
-    const parsed = JSON.parse(text) as { message?: unknown; error?: unknown };
-    const msg = parsed.message ?? parsed.error;
-    if (typeof msg === 'string' && msg.trim()) return msg.trim();
-    if (Array.isArray(msg) && msg.length > 0) return msg.map(String).join('; ');
-    if (msg && typeof msg === 'object') return JSON.stringify(msg);
-  } catch {
-    // Plain text body.
-  }
-  const trimmed = text.trim();
-  return trimmed
-    ? `GitLab HTTP ${res.status}: ${trimmed.slice(0, 300)}`
-    : `GitLab HTTP ${res.status}`;
-}
-
-async function fetchJson<T>(
-  req: GitLabApiRequester,
-  auth: ApiAuth,
-  url: string,
-  init: Omit<RequestInit, 'headers' | 'signal'> & { jsonBody?: unknown } = {}
-): Promise<{ data: T; headers: Headers }> {
-  const hasBody = init.jsonBody !== undefined;
-  const res = await req.apiRequest(auth.instance, url, {
-    method: init.method ?? 'GET',
-    headers: authHeaders(auth.token, hasBody),
-    ...(hasBody ? { body: JSON.stringify(init.jsonBody) } : {}),
-    signal: auth.signal,
-  });
-  if (!res.ok) {
-    throw new Error(await readGitLabError(res));
-  }
-  if (res.status === 204) {
-    return { data: undefined as T, headers: res.headers };
-  }
-  const data = (await res.json().catch(() => undefined)) as T;
-  return { data, headers: res.headers };
-}
 
 function mapGitLabUser(raw: unknown): GitHubUser | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -113,114 +56,23 @@ function mapGitLabUser(raw: unknown): GitHubUser | null {
   };
 }
 
-function mapDetailedMergeStatus(args: {
-  state: string;
-  draft: boolean;
-  hasConflicts: boolean;
-  detailedMergeStatus?: string | null;
-  mergeStatus?: string | null;
-}): { mergeable: boolean | null; mergeableState: GitHubMergeableState } {
-  if (args.state === 'merged' || args.state === 'closed') {
-    return { mergeable: null, mergeableState: 'unknown' };
-  }
-  if (args.draft) return { mergeable: false, mergeableState: 'draft' };
-  if (args.hasConflicts) return { mergeable: false, mergeableState: 'dirty' };
-
-  switch (args.detailedMergeStatus?.toLowerCase()) {
-    case 'mergeable':
-      return { mergeable: true, mergeableState: 'clean' };
-    case 'checking':
-    case 'unchecked':
-    case 'preparing':
-      return { mergeable: null, mergeableState: 'unknown' };
-    case 'conflict':
-    case 'broken_status':
-      return { mergeable: false, mergeableState: 'dirty' };
-    case 'draft_status':
-      return { mergeable: false, mergeableState: 'draft' };
-    case 'need_rebase':
-      return { mergeable: false, mergeableState: 'behind' };
-    case 'ci_still_running':
-    case 'ci_must_pass':
-      return { mergeable: true, mergeableState: 'unstable' };
-    case 'not_approved':
-    case 'discussions_not_resolved':
-    case 'approvals_syncing':
-    case 'blocked_status':
-    case 'requested_changes':
-    case 'not_open':
-    case 'jira_association_missing':
-    case 'external_status_checks':
-      return { mergeable: false, mergeableState: 'blocked' };
-    default:
-      break;
-  }
-
-  switch (args.mergeStatus?.toLowerCase()) {
-    case 'can_be_merged':
-      return { mergeable: true, mergeableState: 'clean' };
-    case 'cannot_be_merged':
-    case 'cannot_be_merged_recheck':
-      return { mergeable: false, mergeableState: 'dirty' };
-    case 'checking':
-    case 'unchecked':
-    case 'preparing':
-      return { mergeable: null, mergeableState: 'unknown' };
-    default:
-      return { mergeable: null, mergeableState: 'unknown' };
-  }
-}
-
 function mapJobToCheckRun(raw: unknown): GitHubCheckRun | null {
   if (!raw || typeof raw !== 'object') return null;
   const j = raw as Record<string, unknown>;
   const id = typeof j.id === 'number' ? j.id : Number(j.id);
   const name = typeof j.name === 'string' ? j.name : '';
   if (!Number.isFinite(id) || !name) return null;
-  const rawStatus = typeof j.status === 'string' ? j.status.toLowerCase() : '';
+  const rawStatus = typeof j.status === 'string' ? j.status : '';
   const allowFailure = j.allow_failure === true;
-
-  let status: GitHubCheckRun['status'] = 'completed';
-  let conclusion: GitHubCheckRunConclusion = null;
-  switch (rawStatus) {
-    case 'created':
-    case 'waiting_for_resource':
-    case 'preparing':
-    case 'pending':
-    case 'scheduled':
-    case 'manual':
-      status = 'queued';
-      break;
-    case 'running':
-      status = 'in_progress';
-      break;
-    case 'success':
-      status = 'completed';
-      conclusion = 'success';
-      break;
-    case 'failed':
-      status = 'completed';
-      conclusion = allowFailure ? 'neutral' : 'failure';
-      break;
-    case 'canceled':
-    case 'cancelled':
-      status = 'completed';
-      conclusion = 'cancelled';
-      break;
-    case 'skipped':
-      status = 'completed';
-      conclusion = 'skipped';
-      break;
-    default:
-      status = 'completed';
-      conclusion = 'neutral';
-      break;
-  }
+  const classified = classifyGitLabCiStatus(rawStatus, allowFailure) ?? {
+    status: 'completed' as const,
+    conclusion: 'neutral' as const,
+  };
   return {
     id,
     name,
-    status,
-    conclusion,
+    status: classified.status,
+    conclusion: classified.conclusion,
     htmlUrl: typeof j.web_url === 'string' ? j.web_url : null,
     startedAt: typeof j.started_at === 'string' ? j.started_at : null,
     completedAt: typeof j.finished_at === 'string' ? j.finished_at : null,
@@ -233,19 +85,11 @@ function summarizeCheckRuns(
   fallbackPipelineStatus?: string | null
 ): GitHubCheckRunsSummary {
   if (runs.length === 0) {
-    const raw = fallbackPipelineStatus?.toLowerCase();
-    if (!raw) return { status: 'none', conclusion: null, total: 0, runs: [] };
-    if (raw === 'running') return { status: 'in_progress', conclusion: null, total: 0, runs: [] };
-    if (raw === 'pending' || raw === 'created' || raw === 'preparing' || raw === 'scheduled') {
-      return { status: 'queued', conclusion: null, total: 0, runs: [] };
+    const classified = classifyGitLabCiStatus(fallbackPipelineStatus);
+    if (!classified || classified.conclusion === 'skipped') {
+      return { status: 'none', conclusion: null, total: 0, runs: [] };
     }
-    if (raw === 'success')
-      return { status: 'completed', conclusion: 'success', total: 0, runs: [] };
-    if (raw === 'failed') return { status: 'completed', conclusion: 'failure', total: 0, runs: [] };
-    if (raw === 'canceled' || raw === 'cancelled') {
-      return { status: 'completed', conclusion: 'cancelled', total: 0, runs: [] };
-    }
-    return { status: 'none', conclusion: null, total: 0, runs: [] };
+    return { status: classified.status, conclusion: classified.conclusion, total: 0, runs: [] };
   }
   const hasInProgress = runs.some((r) => r.status === 'in_progress');
   const hasQueued = runs.some((r) => r.status === 'queued');
@@ -356,6 +200,7 @@ function parseDiscussions(
       const resolved =
         resolvable && notes.every((n) => n.resolvable !== true || n.resolved === true);
 
+      const subjectType: 'file' | 'line' = newLine === null && oldLine === null ? 'file' : 'line';
       const comments: GitHubReviewComment[] = notes.map((note, idx) => {
         const noteId = typeof note.id === 'number' ? note.id : Number(note.id ?? 0) || idx + 1;
         return {
@@ -379,7 +224,7 @@ function parseDiscussions(
           startLine: null,
           originalStartLine: null,
           startSide: null,
-          subjectType: line !== null ? 'line' : 'file',
+          subjectType,
         };
       });
 
@@ -392,7 +237,7 @@ function parseDiscussions(
         comments,
         outdated: false,
         diffHunk: '',
-        subjectType: newLine === null && oldLine === null ? 'file' : 'line',
+        subjectType,
       });
       continue;
     }
@@ -417,25 +262,28 @@ function parseDiscussions(
 }
 
 export async function fetchGitLabMrDetails(
-  req: GitLabApiRequester,
+  transport: GitLabTransport,
   args: ApiAuth & { repoPath: string; mrNumber: number }
 ): Promise<GitHostMrDetailsPayload> {
-  const base = projectApiBase(args.instance, args.repoPath);
+  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
   const mrBase = `${base}/merge_requests/${args.mrNumber}`;
 
   const [mrRes, discussionsRes, approvalsRes, commitsRes] = await Promise.all([
-    fetchJson<Record<string, unknown>>(req, args, mrBase),
-    fetchJson<unknown[]>(req, args, `${mrBase}/discussions?per_page=100`).catch(() => ({
+    transport.restJson<Record<string, unknown>>(args, mrBase),
+    transport.restJson<unknown[]>(args, `${mrBase}/discussions?per_page=100`).catch(() => ({
       data: [] as unknown[],
       headers: new Headers(),
+      status: 200,
     })),
-    fetchJson<Record<string, unknown>>(req, args, `${mrBase}/approvals`).catch(() => ({
+    transport.restJson<Record<string, unknown>>(args, `${mrBase}/approvals`).catch(() => ({
       data: null as Record<string, unknown> | null,
       headers: new Headers(),
+      status: 200,
     })),
-    fetchJson<unknown[]>(req, args, `${mrBase}/commits?per_page=1`).catch(() => ({
+    transport.restJson<unknown[]>(args, `${mrBase}/commits?per_page=1`).catch(() => ({
       data: [] as unknown[],
       headers: new Headers(),
+      status: 200,
     })),
   ]);
 
@@ -460,43 +308,59 @@ export async function fetchGitLabMrDetails(
       ? String(headPipeline.id)
       : null;
 
-  let checkRuns: GitHubCheckRunsSummary = summarizeCheckRuns(
-    [],
-    typeof headPipeline?.status === 'string' ? headPipeline.status : null
-  );
-  if (headPipelineId) {
-    const [jobsRes, bridgesRes] = await Promise.all([
-      fetchJson<unknown[]>(
-        req,
-        args,
-        `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100`
-      ).catch(() => ({ data: [] as unknown[], headers: new Headers() })),
-      fetchJson<unknown[]>(
-        req,
-        args,
-        `${base}/pipelines/${encodeURIComponent(headPipelineId)}/bridges?per_page=50`
-      ).catch(() => ({ data: [] as unknown[], headers: new Headers() })),
-    ]);
-    const runs = [
-      ...(Array.isArray(jobsRes.data) ? jobsRes.data : []),
-      ...(Array.isArray(bridgesRes.data) ? bridgesRes.data : []),
-    ]
-      .map(mapJobToCheckRun)
-      .filter((r): r is GitHubCheckRun => r !== null);
-    checkRuns = summarizeCheckRuns(
-      runs,
-      typeof headPipeline?.status === 'string' ? headPipeline.status : null
-    );
-  }
+  const headRef = typeof mr.source_branch === 'string' ? mr.source_branch : '';
+  const [checkRuns, branchExists] = await Promise.all([
+    (async (): Promise<GitHubCheckRunsSummary> => {
+      const fallbackStatus = typeof headPipeline?.status === 'string' ? headPipeline.status : null;
+      if (!headPipelineId) return summarizeCheckRuns([], fallbackStatus);
+      const [jobsRes, bridgesRes] = await Promise.all([
+        transport
+          .restJson<unknown[]>(
+            args,
+            `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100`
+          )
+          .catch(() => ({ data: [] as unknown[], headers: new Headers(), status: 200 })),
+        transport
+          .restJson<unknown[]>(
+            args,
+            `${base}/pipelines/${encodeURIComponent(headPipelineId)}/bridges?per_page=50`
+          )
+          .catch(() => ({ data: [] as unknown[], headers: new Headers(), status: 200 })),
+      ]);
+      const runs = [
+        ...(Array.isArray(jobsRes.data) ? jobsRes.data : []),
+        ...(Array.isArray(bridgesRes.data) ? bridgesRes.data : []),
+      ]
+        .map(mapJobToCheckRun)
+        .filter((r): r is GitHubCheckRun => r !== null);
+      return summarizeCheckRuns(runs, fallbackStatus);
+    })(),
+    (async (): Promise<boolean | null> => {
+      if (!merged || !headRef) return null;
+      try {
+        const res = await transport.restRaw(
+          args,
+          `${base}/repository/branches/${encodeURIComponent(headRef)}`
+        );
+        if (res.status === 200) return true;
+        if (res.status === 404) return false;
+        return null;
+      } catch {
+        return null;
+      }
+    })(),
+  ]);
 
-  const { mergeable, mergeableState } = mapDetailedMergeStatus({
-    state: rawState,
-    draft,
-    hasConflicts: mr.has_conflicts === true,
-    detailedMergeStatus:
-      typeof mr.detailed_merge_status === 'string' ? mr.detailed_merge_status : null,
-    mergeStatus: typeof mr.merge_status === 'string' ? mr.merge_status : null,
-  });
+  const { mergeable, mergeableState } =
+    rawState === 'merged' || rawState === 'closed'
+      ? { mergeable: null, mergeableState: 'unknown' as const }
+      : classifyGitLabMergeability({
+          draft,
+          hasConflicts: mr.has_conflicts === true,
+          detailedMergeStatus:
+            typeof mr.detailed_merge_status === 'string' ? mr.detailed_merge_status : null,
+          mergeStatus: typeof mr.merge_status === 'string' ? mr.merge_status : null,
+        });
 
   const totalCommitsHeader = Number(commitsRes.headers.get('x-total'));
   const commitsCount =
@@ -524,7 +388,7 @@ export async function fetchGitLabMrDetails(
     htmlUrl: mrUrl,
     baseRef: typeof mr.target_branch === 'string' ? mr.target_branch : '',
     baseSha: typeof diffRefs?.base_sha === 'string' ? diffRefs.base_sha : undefined,
-    headRef: typeof mr.source_branch === 'string' ? mr.source_branch : '',
+    headRef,
     headSha:
       (typeof diffRefs?.head_sha === 'string' && diffRefs.head_sha) ||
       (typeof mr.sha === 'string' && mr.sha) ||
@@ -580,25 +444,27 @@ export async function fetchGitLabMrDetails(
     approvedByViewer,
     approvalsCount: reviews.length,
     mergeMethods: ['merge', 'squash', 'rebase'],
+    ...(branchExists !== null ? { branchExists } : {}),
   };
 }
 
 export async function fetchGitLabMrChanges(
-  req: GitLabApiRequester,
+  transport: GitLabTransport,
   args: ApiAuth & {
     repoPath: string;
     mrNumber: number;
     selection?: GitHostMrCommitSelection;
   }
 ): Promise<GitHostMrChangesPayload> {
-  const base = projectApiBase(args.instance, args.repoPath);
+  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
   const mrBase = `${base}/merge_requests/${args.mrNumber}`;
 
   const [mrRes, commitsRes] = await Promise.all([
-    fetchJson<Record<string, unknown>>(req, args, mrBase),
-    fetchJson<unknown[]>(req, args, `${mrBase}/commits?per_page=100`).catch(() => ({
+    transport.restJson<Record<string, unknown>>(args, mrBase),
+    transport.restJson<unknown[]>(args, `${mrBase}/commits?per_page=100`).catch(() => ({
       data: [] as unknown[],
       headers: new Headers(),
+      status: 200,
     })),
   ]);
 
@@ -647,8 +513,7 @@ export async function fetchGitLabMrChanges(
 
   if (selection.type === 'commit') {
     const selectedCommit = commits.find((c) => c.sha === selection.sha);
-    const diffRes = await fetchJson<unknown[]>(
-      req,
+    const diffRes = await transport.restJson<unknown[]>(
       args,
       `${base}/repository/commits/${encodeURIComponent(selection.sha)}/diff?per_page=100`
     );
@@ -658,8 +523,7 @@ export async function fetchGitLabMrChanges(
   } else if (selection.type === 'range') {
     const startCommit = commits.find((c) => c.sha === selection.startSha);
     const fromRef = startCommit?.parentSha ?? selection.startSha;
-    const compareRes = await fetchJson<{ diffs?: unknown[] }>(
-      req,
+    const compareRes = await transport.restJson<{ diffs?: unknown[] }>(
       args,
       `${base}/repository/compare?from=${encodeURIComponent(fromRef)}&to=${encodeURIComponent(selection.endSha)}`
     );
@@ -668,11 +532,17 @@ export async function fetchGitLabMrChanges(
     headSha = selection.endSha;
   } else {
     try {
-      const diffsRes = await fetchJson<unknown[]>(req, args, `${mrBase}/diffs?per_page=100`);
+      const diffsRes = await transport.restJson<unknown[]>(args, `${mrBase}/diffs?per_page=100`);
       rawDiffs = Array.isArray(diffsRes.data) ? diffsRes.data : [];
-    } catch {
-      // Older GitLab (< 15.7) uses `/changes` instead of `/diffs`.
-      const changesRes = await fetchJson<{ changes?: unknown[] }>(req, args, `${mrBase}/changes`);
+    } catch (error) {
+      // Older GitLab (< 15.7) uses `/changes` instead of `/diffs`; never mask auth/rate-limit errors.
+      if (!(error instanceof GitLabHttpError) || (error.status !== 404 && error.status !== 405)) {
+        throw error;
+      }
+      const changesRes = await transport.restJson<{ changes?: unknown[] }>(
+        args,
+        `${mrBase}/changes`
+      );
       rawDiffs = Array.isArray(changesRes.data?.changes) ? changesRes.data.changes : [];
     }
   }
@@ -697,7 +567,7 @@ export async function fetchGitLabMrChanges(
 }
 
 async function fetchRawFileAtSha(
-  req: GitLabApiRequester,
+  transport: GitLabTransport,
   auth: ApiAuth,
   base: string,
   filePath: string,
@@ -706,11 +576,7 @@ async function fetchRawFileAtSha(
   { ok: true; text: string } | { ok: false; reason: 'binary' | 'large' | 'missing' | 'error' }
 > {
   const url = `${base}/repository/files/${encodeURIComponent(filePath)}/raw?ref=${encodeURIComponent(sha)}`;
-  const res = await req.apiRequest(auth.instance, url, {
-    method: 'GET',
-    headers: { 'PRIVATE-TOKEN': auth.token },
-    signal: auth.signal,
-  });
+  const res = await transport.restRaw(auth, url);
   if (res.status === 404) return { ok: false, reason: 'missing' };
   if (!res.ok) return { ok: false, reason: 'error' };
   const contentLength = Number(res.headers.get('content-length'));
@@ -728,7 +594,7 @@ async function fetchRawFileAtSha(
 }
 
 export async function fetchGitLabFilePair(
-  req: GitLabApiRequester,
+  transport: GitLabTransport,
   args: ApiAuth & {
     repoPath: string;
     path: string;
@@ -738,15 +604,15 @@ export async function fetchGitLabFilePair(
     status: GitHubPullRequestFile['status'];
   }
 ): Promise<GitHostMrFileContentPayload> {
-  const base = projectApiBase(args.instance, args.repoPath);
+  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
   const oldPath = args.previousPath ?? args.path;
   const [oldRes, newRes] = await Promise.all([
     args.status === 'added'
       ? Promise.resolve({ ok: true as const, text: '' })
-      : fetchRawFileAtSha(req, args, base, oldPath, args.baseSha),
+      : fetchRawFileAtSha(transport, args, base, oldPath, args.baseSha),
     args.status === 'removed'
       ? Promise.resolve({ ok: true as const, text: '' })
-      : fetchRawFileAtSha(req, args, base, args.path, args.headSha),
+      : fetchRawFileAtSha(transport, args, base, args.path, args.headSha),
   ]);
   if (!oldRes.ok) return { status: 'unavailable', reason: oldRes.reason };
   if (!newRes.ok) return { status: 'unavailable', reason: newRes.reason };
@@ -754,24 +620,23 @@ export async function fetchGitLabFilePair(
 }
 
 export async function performGitLabMrAction(
-  req: GitLabApiRequester,
+  transport: GitLabTransport,
   args: ApiAuth & { repoPath: string; mrNumber: number; mrAction: GitHostMrActionInput }
 ): Promise<GitHostMrActionResult> {
-  const base = projectApiBase(args.instance, args.repoPath);
+  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
   const mrBase = `${base}/merge_requests/${args.mrNumber}`;
   const action = args.mrAction;
 
   switch (action.kind) {
     case 'comment': {
-      await fetchJson(req, args, `${mrBase}/notes`, {
+      await transport.restJson(args, `${mrBase}/notes`, {
         method: 'POST',
         jsonBody: { body: action.body },
       });
       return { ok: true };
     }
     case 'reply': {
-      await fetchJson(
-        req,
+      await transport.restJson(
         args,
         `${mrBase}/discussions/${encodeURIComponent(action.discussionId)}/notes`,
         { method: 'POST', jsonBody: { body: action.body } }
@@ -779,8 +644,7 @@ export async function performGitLabMrAction(
       return { ok: true };
     }
     case 'resolve-discussion': {
-      await fetchJson(
-        req,
+      await transport.restJson(
         args,
         `${mrBase}/discussions/${encodeURIComponent(action.discussionId)}`,
         { method: 'PUT', jsonBody: { resolved: action.resolved } }
@@ -788,19 +652,19 @@ export async function performGitLabMrAction(
       return { ok: true };
     }
     case 'approve': {
-      await fetchJson(req, args, `${mrBase}/approve`, { method: 'POST', jsonBody: {} });
+      await transport.restJson(args, `${mrBase}/approve`, { method: 'POST', jsonBody: {} });
       return { ok: true };
     }
     case 'unapprove': {
-      await fetchJson(req, args, `${mrBase}/unapprove`, { method: 'POST', jsonBody: {} });
+      await transport.restJson(args, `${mrBase}/unapprove`, { method: 'POST', jsonBody: {} });
       return { ok: true };
     }
     case 'merge': {
       if (action.method === 'rebase') {
-        await fetchJson(req, args, `${mrBase}/rebase`, { method: 'PUT' });
+        await transport.restJson(args, `${mrBase}/rebase`, { method: 'PUT' });
         return { ok: true, merged: false, message: 'Rebase scheduled on GitLab.' };
       }
-      const { data } = await fetchJson<Record<string, unknown>>(req, args, `${mrBase}/merge`, {
+      const { data } = await transport.restJson<Record<string, unknown>>(args, `${mrBase}/merge`, {
         method: 'PUT',
         jsonBody: {
           squash: action.method === 'squash',
@@ -816,25 +680,24 @@ export async function performGitLabMrAction(
       return { ok: true, merged: true, ...(mergeSha ? { sha: mergeSha } : {}) };
     }
     case 'set-state': {
-      await fetchJson(req, args, mrBase, {
+      await transport.restJson(args, mrBase, {
         method: 'PUT',
         jsonBody: { state_event: action.state === 'closed' ? 'close' : 'reopen' },
       });
       return { ok: true };
     }
     case 'mark-ready': {
-      const current = await fetchJson<{ title?: unknown }>(req, args, mrBase);
+      const current = await transport.restJson<{ title?: unknown }>(args, mrBase);
       const currentTitle = typeof current.data?.title === 'string' ? current.data.title : '';
       const cleanedTitle = currentTitle.replace(DRAFT_PREFIX_RE, '').trim() || currentTitle;
-      await fetchJson(req, args, mrBase, {
+      await transport.restJson(args, mrBase, {
         method: 'PUT',
         jsonBody: { title: cleanedTitle },
       });
       return { ok: true };
     }
     case 'delete-branch': {
-      await fetchJson(
-        req,
+      await transport.restJson(
         args,
         `${base}/repository/branches/${encodeURIComponent(action.branch)}`,
         { method: 'DELETE' }
@@ -845,7 +708,7 @@ export async function performGitLabMrAction(
 }
 
 export async function listGitLabProjects(
-  req: GitLabApiRequester,
+  transport: GitLabTransport,
   args: ApiAuth & { query?: string; page?: number; perPage?: number }
 ): Promise<{ repos: GitHostRepositorySummary[]; nextPage?: number }> {
   const params = new URLSearchParams({
@@ -857,8 +720,7 @@ export async function listGitLabProjects(
     per_page: String(args.perPage ?? 30),
   });
   if (args.query?.trim()) params.set('search', args.query.trim());
-  const { data, headers } = await fetchJson<unknown[]>(
-    req,
+  const { data, headers } = await transport.restJson<unknown[]>(
     args,
     `${args.instance.baseUrl}/api/v4/projects?${params.toString()}`
   );
@@ -899,10 +761,10 @@ export async function listGitLabProjects(
 }
 
 export async function listGitLabBranches(
-  req: GitLabApiRequester,
+  transport: GitLabTransport,
   args: ApiAuth & { repoPath: string; query?: string; page?: number; perPage?: number }
 ): Promise<GitHostBranchListResult> {
-  const base = projectApiBase(args.instance, args.repoPath);
+  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
   const page = args.page ?? 1;
   const params = new URLSearchParams({
     page: String(page),
@@ -911,15 +773,17 @@ export async function listGitLabBranches(
   if (args.query?.trim()) params.set('search', args.query.trim());
 
   const [branchesRes, projectRes] = await Promise.all([
-    fetchJson<unknown[]>(req, args, `${base}/repository/branches?${params.toString()}`),
+    transport.restJson<unknown[]>(args, `${base}/repository/branches?${params.toString()}`),
     page === 1
-      ? fetchJson<{ default_branch?: unknown }>(req, args, base).catch(() => ({
+      ? transport.restJson<{ default_branch?: unknown }>(args, base).catch(() => ({
           data: null as { default_branch?: unknown } | null,
           headers: new Headers(),
+          status: 200,
         }))
       : Promise.resolve({
           data: null as { default_branch?: unknown } | null,
           headers: new Headers(),
+          status: 200,
         }),
   ]);
 

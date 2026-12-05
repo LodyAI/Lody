@@ -1,16 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue, useStore } from 'jotai';
 import {
   DEFAULT_GITLAB_BASE_URL,
   normalizeGitHostBaseUrl,
   type GitHostMrActionInput,
+  type GitHostMrActionResult,
   type GitHostMrDetailsPayload,
   type GitHubMergeMethod,
   type GitLabRepoRef,
   type MachineId,
 } from '@lody/shared';
+import { currentWorkspaceIdAtom } from '@/atoms';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
+  clearSessionPrMergeStatus,
   setSessionPrMergeFailed,
   setSessionPrMergedOptimistic,
   setSessionPrMerging,
@@ -25,23 +28,50 @@ import type {
 const CACHE_TTL_MS = 15_000;
 const MERGEABILITY_POLL_MS = 2_000;
 const CHECKS_POLL_MS = 15_000;
+const MAX_CACHE_ENTRIES = 64;
 
 interface CachedMrEntry {
   payload: GitHostMrDetailsPayload;
   fetchedAtMs: number;
+  seq: number;
 }
 
 const mrDetailsCache = new Map<string, CachedMrEntry>();
 const mrInFlight = new Map<string, Promise<GitHostMrDetailsPayload>>();
 const mrListeners = new Map<string, Set<(payload: GitHostMrDetailsPayload) => void>>();
+const mrRequestSeq = new Map<string, number>();
 
-function notifyMrListeners(key: string, payload: GitHostMrDetailsPayload): void {
-  mrDetailsCache.set(key, { payload, fetchedAtMs: Date.now() });
-  const listeners = mrListeners.get(key);
-  if (!listeners) return;
-  for (const listener of listeners) {
-    listener(payload);
+function nextRequestSeq(key: string): number {
+  const next = (mrRequestSeq.get(key) ?? 0) + 1;
+  mrRequestSeq.set(key, next);
+  return next;
+}
+
+function setCachedMrEntry(key: string, entry: CachedMrEntry): void {
+  mrDetailsCache.delete(key);
+  mrDetailsCache.set(key, entry);
+  while (mrDetailsCache.size > MAX_CACHE_ENTRIES) {
+    const oldest = mrDetailsCache.keys().next().value;
+    if (oldest === undefined) break;
+    mrDetailsCache.delete(oldest);
+    mrRequestSeq.delete(oldest);
   }
+}
+
+function notifyMrListeners(key: string, payload: GitHostMrDetailsPayload, seq: number): boolean {
+  const current = mrDetailsCache.get(key);
+  if (current && seq < current.seq) {
+    // Discard stale out-of-order responses so a slow poll never clobbers a newer refresh/action.
+    return false;
+  }
+  setCachedMrEntry(key, { payload, fetchedAtMs: Date.now(), seq });
+  const listeners = mrListeners.get(key);
+  if (listeners) {
+    for (const listener of listeners) {
+      listener(payload);
+    }
+  }
+  return true;
 }
 
 function subscribeMrKey(
@@ -62,6 +92,13 @@ function subscribeMrKey(
   };
 }
 
+export function clearGitLabMrDetailsCacheForTest(): void {
+  mrDetailsCache.clear();
+  mrInFlight.clear();
+  mrListeners.clear();
+  mrRequestSeq.clear();
+}
+
 function toPrDetailsData(payload: GitHostMrDetailsPayload): GitHubPrDetailsData {
   return {
     pullRequest: payload.pullRequest,
@@ -71,6 +108,14 @@ function toPrDetailsData(payload: GitHostMrDetailsPayload): GitHubPrDetailsData 
     checkRuns: payload.checkRuns,
   };
 }
+
+type PendingActionKey =
+  | 'comment'
+  | 'merge'
+  | 'state'
+  | 'mark-ready'
+  | 'delete-branch'
+  | 'approval';
 
 export interface UseGitLabMrDetailsInput {
   sessionId?: string;
@@ -103,6 +148,7 @@ export function useGitLabMrDetails({
   visible = true,
 }: UseGitLabMrDetailsInput): UseGitLabMrDetailsResult {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const store = useStore();
 
   const normalizedBaseUrl =
@@ -112,13 +158,16 @@ export function useGitLabMrDetails({
     enabled && runtime && machineId && normalizedRepoPath && mrNumber != null && mrNumber > 0
   );
   const cacheKey = active
-    ? `${machineId}::${normalizedBaseUrl}::${normalizedRepoPath.toLowerCase()}::${mrNumber}`
+    ? `${workspaceId ?? 'local'}::${machineId}::${normalizedBaseUrl}::${normalizedRepoPath.toLowerCase()}::${mrNumber}`
     : null;
 
-  const remoteRepo: GitLabRepoRef | null =
-    active && normalizedRepoPath
-      ? { provider: 'gitlab', baseUrl: normalizedBaseUrl, repoPath: normalizedRepoPath }
-      : null;
+  const remoteRepo = useMemo<GitLabRepoRef | null>(
+    () =>
+      active && normalizedRepoPath
+        ? { provider: 'gitlab', baseUrl: normalizedBaseUrl, repoPath: normalizedRepoPath }
+        : null,
+    [active, normalizedBaseUrl, normalizedRepoPath]
+  );
 
   const [payload, setPayload] = useState<GitHostMrDetailsPayload | null>(() =>
     cacheKey ? (mrDetailsCache.get(cacheKey)?.payload ?? null) : null
@@ -129,15 +178,33 @@ export function useGitLabMrDetails({
   });
   const [error, setError] = useState<Error | null>(null);
   const [isRevalidating, setIsRevalidating] = useState(false);
-  const [isPostingComment, setIsPostingComment] = useState(false);
-  const [isMerging, setIsMerging] = useState(false);
-  const [isUpdatingState, setIsUpdatingState] = useState(false);
-  const [isMarkingReady, setIsMarkingReady] = useState(false);
-  const [isDeletingBranch, setIsDeletingBranch] = useState(false);
-  const [isUpdatingApproval, setIsUpdatingApproval] = useState(false);
+  const [pendingActions, setPendingActions] = useState<ReadonlySet<PendingActionKey>>(
+    () => new Set()
+  );
 
   const activeKeyRef = useRef(cacheKey);
   activeKeyRef.current = cacheKey;
+
+  const runWithPending = useCallback(
+    async <T,>(key: PendingActionKey, fn: () => Promise<T>): Promise<T> => {
+      setPendingActions((prev) => {
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+      try {
+        return await fn();
+      } finally {
+        setPendingActions((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    },
+    []
+  );
 
   const fetchDetails = useCallback(
     async (options?: { force?: boolean }): Promise<GitHubPrDetailsData | null> => {
@@ -153,6 +220,7 @@ export function useGitLabMrDetails({
       }
 
       const existingInFlight = !options?.force ? mrInFlight.get(cacheKey) : undefined;
+      const reqSeq = existingInFlight ? (mrRequestSeq.get(cacheKey) ?? 0) : nextRequestSeq(cacheKey);
       setIsRevalidating(Boolean(cached));
       if (!cached) {
         setState('loading');
@@ -181,8 +249,8 @@ export function useGitLabMrDetails({
 
       try {
         const next = await promise;
-        notifyMrListeners(cacheKey, next);
-        if (activeKeyRef.current === cacheKey) {
+        const applied = notifyMrListeners(cacheKey, next, reqSeq);
+        if (applied && activeKeyRef.current === cacheKey) {
           setPayload(next);
           setState('ready');
           setError(null);
@@ -250,7 +318,7 @@ export function useGitLabMrDetails({
   }, [active, fetchDetails, mergeabilityPending, prState, visible]);
 
   const runMrAction = useCallback(
-    async (mrAction: GitHostMrActionInput): Promise<void> => {
+    async (mrAction: GitHostMrActionInput): Promise<GitHostMrActionResult | undefined> => {
       if (!active || !runtime || !machineId || !remoteRepo || !mrNumber) {
         throw new Error('GitLab machine RPC is unavailable.');
       }
@@ -263,9 +331,20 @@ export function useGitLabMrDetails({
       if (!res.ok) {
         throw new Error(res.error);
       }
+      if (mrAction.kind === 'delete-branch' && cacheKey) {
+        const existing = mrDetailsCache.get(cacheKey);
+        if (existing) {
+          notifyMrListeners(
+            cacheKey,
+            { ...existing.payload, branchExists: false },
+            nextRequestSeq(cacheKey)
+          );
+        }
+      }
       await fetchDetails({ force: true });
+      return res.mrAction;
     },
-    [active, fetchDetails, machineId, mrNumber, remoteRepo, runtime]
+    [active, cacheKey, fetchDetails, machineId, mrNumber, remoteRepo, runtime]
   );
 
   const refresh = useCallback(() => fetchDetails({ force: true }), [fetchDetails]);
@@ -279,107 +358,98 @@ export function useGitLabMrDetails({
   }, [fetchDetails]);
 
   const postComment = useCallback(
-    async (body: string) => {
-      setIsPostingComment(true);
-      try {
-        await runMrAction({ kind: 'comment', body });
-      } finally {
-        setIsPostingComment(false);
-      }
-    },
-    [runMrAction]
+    (body: string) => runWithPending('comment', () => runMrAction({ kind: 'comment', body }).then(() => undefined)),
+    [runMrAction, runWithPending]
   );
 
   const mergePullRequest = useCallback(
-    async (method: GitHubMergeMethod): Promise<boolean> => {
-      setIsMerging(true);
-      if (sessionId && mrNumber) {
-        setSessionPrMerging(store, sessionId, {
-          prNumber: mrNumber,
-          repoFullName: normalizedRepoPath || undefined,
-        });
-      }
-      try {
-        await runMrAction({
-          kind: 'merge',
-          method,
-          sha: payload?.pullRequest.headSha,
-        });
-        if (sessionId && mrNumber) {
-          setSessionPrMergedOptimistic(store, sessionId, {
+    (method: GitHubMergeMethod): Promise<boolean> =>
+      runWithPending('merge', async () => {
+        if (sessionId && mrNumber && method !== 'rebase') {
+          setSessionPrMerging(store, sessionId, {
             prNumber: mrNumber,
             repoFullName: normalizedRepoPath || undefined,
           });
         }
-        return true;
-      } catch (err) {
-        if (sessionId && mrNumber) {
-          setSessionPrMergeFailed(store, sessionId, {
-            prNumber: mrNumber,
-            repoFullName: normalizedRepoPath || undefined,
-            error: err instanceof Error ? err.message : String(err),
+        try {
+          const actionResult = await runMrAction({
+            kind: 'merge',
+            method,
+            sha: payload?.pullRequest.headSha,
           });
+          const actuallyMerged = actionResult?.merged !== false;
+          if (!actuallyMerged) {
+            if (sessionId) clearSessionPrMergeStatus(store, sessionId, 'merging');
+            return false;
+          }
+          if (sessionId && mrNumber) {
+            setSessionPrMergedOptimistic(store, sessionId, {
+              prNumber: mrNumber,
+              repoFullName: normalizedRepoPath || undefined,
+            });
+          }
+          return true;
+        } catch (err) {
+          if (sessionId && mrNumber) {
+            setSessionPrMergeFailed(store, sessionId, {
+              prNumber: mrNumber,
+              repoFullName: normalizedRepoPath || undefined,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          throw err;
         }
-        throw err;
-      } finally {
-        setIsMerging(false);
-      }
-    },
-    [mrNumber, normalizedRepoPath, payload?.pullRequest.headSha, runMrAction, sessionId, store]
+      }),
+    [
+      mrNumber,
+      normalizedRepoPath,
+      payload?.pullRequest.headSha,
+      runMrAction,
+      runWithPending,
+      sessionId,
+      store,
+    ]
   );
 
   const setPullRequestState = useCallback(
-    async (nextState: 'open' | 'closed') => {
-      setIsUpdatingState(true);
-      try {
-        await runMrAction({ kind: 'set-state', state: nextState });
-      } finally {
-        setIsUpdatingState(false);
-      }
-    },
-    [runMrAction]
+    (nextState: 'open' | 'closed') =>
+      runWithPending('state', () =>
+        runMrAction({ kind: 'set-state', state: nextState }).then(() => undefined)
+      ),
+    [runMrAction, runWithPending]
   );
 
-  const markReadyForReview = useCallback(async (): Promise<boolean> => {
-    setIsMarkingReady(true);
-    try {
-      await runMrAction({ kind: 'mark-ready' });
-      return true;
-    } finally {
-      setIsMarkingReady(false);
-    }
-  }, [runMrAction]);
+  const markReadyForReview = useCallback(
+    (): Promise<boolean> =>
+      runWithPending('mark-ready', async () => {
+        await runMrAction({ kind: 'mark-ready' });
+        return true;
+      }),
+    [runMrAction, runWithPending]
+  );
 
-  const deleteBranch = useCallback(async () => {
-    const branch = payload?.pullRequest.headRef?.trim();
-    if (!branch) {
-      throw new Error('Source branch name is unavailable.');
-    }
-    setIsDeletingBranch(true);
-    try {
-      await runMrAction({ kind: 'delete-branch', branch });
-    } finally {
-      setIsDeletingBranch(false);
-    }
-  }, [payload?.pullRequest.headRef, runMrAction]);
+  const deleteBranch = useCallback(
+    () =>
+      runWithPending('delete-branch', async () => {
+        const branch = payload?.pullRequest.headRef?.trim();
+        if (!branch) {
+          throw new Error('Source branch name is unavailable.');
+        }
+        await runMrAction({ kind: 'delete-branch', branch });
+      }),
+    [payload?.pullRequest.headRef, runMrAction, runWithPending]
+  );
 
-  const approve = useCallback(async () => {
-    setIsUpdatingApproval(true);
-    try {
-      await runMrAction({ kind: 'approve' });
-    } finally {
-      setIsUpdatingApproval(false);
-    }
-  }, [runMrAction]);
+  const approve = useCallback(
+    () => runWithPending('approval', () => runMrAction({ kind: 'approve' }).then(() => undefined)),
+    [runMrAction, runWithPending]
+  );
 
-  const unapprove = useCallback(async () => {
-    setIsUpdatingApproval(true);
-    try {
-      await runMrAction({ kind: 'unapprove' });
-    } finally {
-      setIsUpdatingApproval(false);
-    }
-  }, [runMrAction]);
+  const unapprove = useCallback(
+    () =>
+      runWithPending('approval', () => runMrAction({ kind: 'unapprove' }).then(() => undefined)),
+    [runMrAction, runWithPending]
+  );
 
   const replyToDiscussion = useCallback(
     async (discussionId: string, body: string) => {
@@ -405,22 +475,22 @@ export function useGitLabMrDetails({
     refresh,
     refreshCheckRuns,
     postComment,
-    isPostingComment,
+    isPostingComment: pendingActions.has('comment'),
     mergePullRequest,
-    isMerging,
+    isMerging: pendingActions.has('merge'),
     setPullRequestState,
-    isUpdatingState,
+    isUpdatingState: pendingActions.has('state'),
     markReadyForReview,
-    isMarkingReady,
+    isMarkingReady: pendingActions.has('mark-ready'),
     deleteBranch,
-    isDeletingBranch,
-    branchExists: payload?.pullRequest.merged ? true : null,
+    isDeletingBranch: pendingActions.has('delete-branch'),
+    branchExists: payload?.branchExists ?? null,
     approvedByViewer: payload?.approvedByViewer ?? false,
     approvalsCount: payload?.approvalsCount ?? 0,
     canApprove: active,
     approve,
     unapprove,
-    isUpdatingApproval,
+    isUpdatingApproval: pendingActions.has('approval'),
     replyToDiscussion,
     resolveDiscussion,
   };

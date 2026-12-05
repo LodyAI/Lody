@@ -23,6 +23,7 @@ import { Spinner } from '@/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import {
   DEFAULT_GITLAB_BASE_URL,
+  formatPullRequestUrl,
   type GitHostKind,
   type GitHubCheckRun,
   type GitHubCheckRunsSummary,
@@ -907,7 +908,13 @@ function CheckRunIcon({ run }: { run: GitHubCheckRun }) {
   return <CircleDashed {...stylex.props(styles.glyph14, styles.muted)} />;
 }
 
-const CheckRunRow = memo(function CheckRunRow({ run }: { run: GitHubCheckRun }) {
+const CheckRunRow = memo(function CheckRunRow({
+  run,
+  provider = 'github',
+}: {
+  run: GitHubCheckRun;
+  provider?: GitHostKind;
+}) {
   const { t } = useTranslation();
   return (
     <li {...stylex.props(styles.runRow, styles.ruled)}>
@@ -921,7 +928,11 @@ const CheckRunRow = memo(function CheckRunRow({ run }: { run: GitHubCheckRun }) 
       {run.htmlUrl && (
         <GitHubLink
           href={run.htmlUrl}
-          label={t('sessions.prTab.openCheck', 'Open check on GitHub')}
+          label={
+            provider === 'gitlab'
+              ? t('sessions.prTab.openJobOnGitLab', 'Open job on GitLab')
+              : t('sessions.prTab.openCheck', 'Open check on GitHub')
+          }
         />
       )}
     </li>
@@ -963,13 +974,16 @@ function EntryHeader({
   verb,
   when,
   href,
+  provider = 'github',
 }: {
   user: { login: string; avatarUrl: string } | null;
   verb: React.ReactNode;
   when: string;
   href: string;
+  provider?: GitHostKind;
 }) {
   const { t } = useTranslation();
+  const presentation = getGitHostPresentation(provider);
   const login = user?.login ?? 'ghost';
   return (
     <header {...stylex.props(styles.entryHeader)}>
@@ -981,7 +995,7 @@ function EntryHeader({
       </span>
       <GitHubLink
         href={href}
-        label={t('sessions.prTab.openOnGitHub', 'Open on GitHub')}
+        label={t(presentation.openExternalLabelKey, presentation.openExternalLabelFallback)}
         pushEnd
         revealOnHover
       />
@@ -991,8 +1005,10 @@ function EntryHeader({
 
 const IssueCommentItem = memo(function IssueCommentItem({
   comment,
+  provider = 'github',
 }: {
   comment: GitHubIssueComment;
+  provider?: GitHostKind;
 }) {
   const { t } = useTranslation();
   return (
@@ -1008,6 +1024,7 @@ const IssueCommentItem = memo(function IssueCommentItem({
         }
         when={comment.createdAt}
         href={comment.htmlUrl}
+        provider={provider}
       />
       <div {...stylex.props(styles.entryBody)}>
         <SessionCommentMarkdown body={comment.body} allowHtml />
@@ -1053,9 +1070,11 @@ function ReviewVerb({ state }: { state: GitHubReview['state'] }) {
 const ReviewSubmissionItem = memo(function ReviewSubmissionItem({
   review,
   threads,
+  provider = 'github',
 }: {
   review: GitHubReview;
   threads: GitHubReviewThread[];
+  provider?: GitHostKind;
 }) {
   const hasBody = review.body.trim().length > 0;
   return (
@@ -1065,6 +1084,7 @@ const ReviewSubmissionItem = memo(function ReviewSubmissionItem({
         verb={<ReviewVerb state={review.state} />}
         when={review.submittedAt ?? ''}
         href={review.htmlUrl}
+        provider={provider}
       />
       {hasBody && (
         <div {...stylex.props(styles.entryBody)}>
@@ -1075,7 +1095,7 @@ const ReviewSubmissionItem = memo(function ReviewSubmissionItem({
         <ul {...stylex.props(styles.entryThreads)}>
           {threads.map((thread) => (
             <li key={`thread-${thread.id}`}>
-              <GitHubCommentThread thread={thread} surface="inset" showAnchor />
+              <GitHubCommentThread thread={thread} surface="inset" showAnchor provider={provider} />
             </li>
           ))}
         </ul>
@@ -1260,6 +1280,7 @@ function readyTone(tally: ChecksTally): Tone {
  * Close — closing is never the next step, so it never gets a button of its own.
  */
 function PrPrimaryAction({
+  provider = 'github',
   pr,
   checks,
   mergeMethod = 'merge',
@@ -1276,11 +1297,15 @@ function PrPrimaryAction({
   onResolveConflicts,
   isResolvingConflicts,
   menuContentClassName,
-}: PrPrimaryActionProps & { checks: GitHubCheckRunsSummary | null }) {
+}: PrPrimaryActionProps & { checks: GitHubCheckRunsSummary | null; provider?: GitHostKind }) {
   const { t } = useTranslation();
+  const isGitLab = provider === 'gitlab';
   const kind = resolveMergeKind(pr);
   const busy = isPrBusy({ isMerging, isUpdatingState, isMarkingReady, isDeletingBranch });
   const canClose = Boolean(onSetState) && !pr.merged && pr.state !== 'closed';
+  const closeLabel = isGitLab
+    ? t('sessions.prTab.closeActionGitLab', 'Close merge request')
+    : t('sessions.prTab.closeAction', 'Close pull request');
 
   const closeItem = canClose ? (
     <Menu.Item
@@ -1288,7 +1313,7 @@ function PrPrimaryAction({
       icon={GitPullRequestClosed}
       onClick={() => void onSetState?.('closed')}
     >
-      {t('sessions.prTab.closeAction', 'Close pull request')}
+      {closeLabel}
     </Menu.Item>
   ) : null;
 
@@ -1404,10 +1429,15 @@ function PrPrimaryAction({
                 'Merging is blocked — required reviews, failing checks, or the branch is behind.'
               )
             : kind === 'conflict'
-              ? t(
-                  'sessions.prTab.mergeConflictBody',
-                  'This branch has conflicts that must be resolved on GitHub or your local repo before merging.'
-                )
+              ? isGitLab
+                ? t(
+                    'sessions.prTab.mergeConflictBodyGitLab',
+                    'This branch has conflicts that must be resolved on GitLab or your local repo before merging.'
+                  )
+                : t(
+                    'sessions.prTab.mergeConflictBody',
+                    'This branch has conflicts that must be resolved on GitHub or your local repo before merging.'
+                  )
               : t('sessions.prTab.mergeChecking', 'Checking if the branch can be merged…')
         }
       >
@@ -1519,7 +1549,7 @@ function PrPrimaryAction({
         ) : (
           <GitPullRequestClosed {...stylex.props(styles.glyph14)} />
         )}
-        {t('sessions.prTab.closeAction', 'Close pull request')}
+        {closeLabel}
       </Button>
     );
   }
@@ -1607,7 +1637,12 @@ function readyVerdict(tally: ChecksTally, t: RelativeTimeT): Verdict {
   };
 }
 
-function mergeVerdict(kind: MergeKind, tally: ChecksTally, t: RelativeTimeT): Verdict {
+function mergeVerdict(
+  kind: MergeKind,
+  tally: ChecksTally,
+  t: RelativeTimeT,
+  provider: GitHostKind = 'github'
+): Verdict {
   const detail = checksContext(tally, t);
   switch (kind) {
     case 'ready':
@@ -1640,7 +1675,10 @@ function mergeVerdict(kind: MergeKind, tally: ChecksTally, t: RelativeTimeT): Ve
     case 'merged':
       return {
         mark: markOf(GitMerge, 'merged'),
-        title: t('sessions.prTab.mergedAlready', 'Pull request merged'),
+        title:
+          provider === 'gitlab'
+            ? t('sessions.prTab.mergedAlreadyGitLab', 'Merge request merged')
+            : t('sessions.prTab.mergedAlready', 'Pull request merged'),
         detail,
       };
     case 'closed':
@@ -1666,15 +1704,17 @@ function assertNever(value: never): never {
 function MergeCard({
   pr,
   checks,
+  provider = 'github',
 }: {
   pr: GitHubPullRequestDetails;
   checks: GitHubCheckRunsSummary | null;
+  provider?: GitHostKind;
 }) {
   const { t } = useTranslation();
   const kind = resolveMergeKind(pr);
   const tally = tallyChecks(checks);
   const total = tally.total;
-  const verdict = mergeVerdict(kind, tally, t);
+  const verdict = mergeVerdict(kind, tally, t, provider);
   // Collapse the run list once everything is green — the detail line already
   // says so; expand by default when something needs attention.
   const [open, setOpen] = useState(tally.state !== 'passed');
@@ -1723,7 +1763,7 @@ function MergeCard({
       {open && total > 0 && checks && (
         <ul {...stylex.props(styles.list)}>
           {checks.runs.map((run) => (
-            <CheckRunRow key={run.id} run={run} />
+            <CheckRunRow key={run.id} run={run} provider={provider} />
           ))}
         </ul>
       )}
@@ -2066,20 +2106,30 @@ export const PrTabView = memo(function PrTabView({
   const [commentDraft, setCommentDraft] = useState('');
   useEffect(() => {
     setCommentDraft('');
-  }, [prNumber, repoFullName]);
+  }, [baseUrl, prNumber, provider, repoFullName]);
   const pr = data?.pullRequest;
   const changes = data?.changes;
   const changesAvailable = changes != null;
   useEffect(() => {
     setActiveTab(initialTab === 'changes' && changesAvailable ? 'changes' : 'summary');
-  }, [changesAvailable, initialTab, prNumber, repoFullName]);
+  }, [baseUrl, changesAvailable, initialTab, prNumber, provider, repoFullName]);
   const conversation = data
     ? buildConversation(data.issueComments, data.reviewThreads, data.reviews)
     : [];
-  const fallbackUrl =
+  const fallbackUrl = formatPullRequestUrl(
     provider === 'gitlab'
-      ? `${(baseUrl ?? DEFAULT_GITLAB_BASE_URL).replace(/\/+$/, '')}/${repoFullName}/-/merge_requests/${prNumber}`
-      : `https://github.com/${repoFullName}/pull/${prNumber}`;
+      ? {
+          provider: 'gitlab',
+          baseUrl: baseUrl ?? DEFAULT_GITLAB_BASE_URL,
+          repoFullName,
+          number: prNumber,
+        }
+      : {
+          provider: 'github',
+          repoFullName,
+          number: prNumber,
+        }
+  );
   const badgeMeta: SessionPullRequestMeta = pr
     ? prToBadgeMeta(pr)
     : {
@@ -2090,6 +2140,7 @@ export const PrTabView = memo(function PrTabView({
   const primaryAction =
     pr != null ? (
       <PrPrimaryAction
+        provider={provider}
         pr={pr}
         checks={checksPermissionError ? null : (data?.checkRuns ?? null)}
         mergeMethod={mergeMethod}
@@ -2231,7 +2282,11 @@ export const PrTabView = memo(function PrTabView({
               <ChecksPermissionNotice onGrantChecksPermission={onGrantChecksPermission} />
             )}
 
-            <MergeCard pr={pr} checks={checksPermissionError ? null : (data?.checkRuns ?? null)} />
+            <MergeCard
+              pr={pr}
+              checks={checksPermissionError ? null : (data?.checkRuns ?? null)}
+              provider={provider}
+            />
 
             <section
               {...stylex.props(styles.sectionStack, embedded && styles.sectionStackEmbedded)}
@@ -2243,7 +2298,7 @@ export const PrTabView = memo(function PrTabView({
                     if (item.kind === 'issue') {
                       return (
                         <li key={`issue-${item.comment.id}`} {...row}>
-                          <IssueCommentItem comment={item.comment} />
+                          <IssueCommentItem comment={item.comment} provider={provider} />
                         </li>
                       );
                     }
@@ -2277,7 +2332,11 @@ export const PrTabView = memo(function PrTabView({
                     }
                     return (
                       <li key={`review-${item.review.id}`} {...row}>
-                        <ReviewSubmissionItem review={item.review} threads={item.threads} />
+                        <ReviewSubmissionItem
+                          review={item.review}
+                          threads={item.threads}
+                          provider={provider}
+                        />
                       </li>
                     );
                   })}

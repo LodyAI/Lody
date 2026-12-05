@@ -86,6 +86,7 @@ import {
 } from '@/agent/managed-agent-runtime';
 import { buildGitHubCloneUrl, deriveRepoIdFromGitHubRepo, redactUrlAuth } from '@/utils/github';
 import { getDefaultGitHostService } from '@/lib/git-hosts';
+import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
 import { createSessionPullRequestLinks } from '@/lib/session-pr-links';
 import {
   GitCredentialBroker,
@@ -1330,27 +1331,16 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       const transport = await getDefaultGitHostService().resolveGitLabGitTransport(
         config.project.remoteRepo
       );
-      config.gitlabRepoUrl = transport.cloneUrl;
-      config.gitlabGitEnv = transport.env;
-      const sessionEnv: Record<string, string> = { ...config.env };
-      const existingCount = Number.parseInt(sessionEnv.GIT_CONFIG_COUNT ?? '0', 10);
-      const baseIndex = Number.isFinite(existingCount) && existingCount > 0 ? existingCount : 0;
-      const addedCount = Number.parseInt(transport.env.GIT_CONFIG_COUNT ?? '0', 10);
-      if (Number.isFinite(addedCount) && addedCount > 0) {
-        for (let i = 0; i < addedCount; i++) {
-          const key = transport.env[`GIT_CONFIG_KEY_${i}`];
-          const val = transport.env[`GIT_CONFIG_VALUE_${i}`];
-          if (key !== undefined && val !== undefined) {
-            sessionEnv[`GIT_CONFIG_KEY_${baseIndex + i}`] = key;
-            sessionEnv[`GIT_CONFIG_VALUE_${baseIndex + i}`] = val;
-          }
-        }
-        sessionEnv.GIT_CONFIG_COUNT = String(baseIndex + addedCount);
-      }
-      if (transport.env.GIT_TERMINAL_PROMPT) {
-        sessionEnv.GIT_TERMINAL_PROMPT = transport.env.GIT_TERMINAL_PROMPT;
-      }
-      config.env = sessionEnv;
+      config.gitlabTransport = transport;
+      const overlay = appendGitConfigEnvOverlay(
+        { ...process.env, ...config.env },
+        transport.configEntries
+      );
+      config.env = {
+        ...config.env,
+        ...overlay,
+        GIT_TERMINAL_PROMPT: '0',
+      };
       return nativeSessionCredentials;
     }
 
@@ -1729,6 +1719,35 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       return parentWorkdir;
     }
 
+    if (parentProject.kind === 'gitlab') {
+      const gitlabRepoId = repoId ?? deriveRepoIdFromGitLabRepo(parentProject.remoteRepo);
+      const transport =
+        config.gitlabTransport ??
+        (await getDefaultGitHostService().resolveGitLabGitTransport(parentProject.remoteRepo));
+      const worktreeManager = getWorktreeManager({
+        repoId: gitlabRepoId,
+        source: { kind: 'gitlab', repoUrl: transport.cloneUrl },
+        logger: this.logger,
+      });
+      if (!worktreeManager.hasWorktree(config.parentSessionId)) {
+        config.onPresencePhase?.('git-clone', 'Cloning repository');
+        this.logger.debug(
+          `[${config.sessionId}] Shared GitLab parent worktree missing for ${config.parentSessionId}; creating it now`
+        );
+        const sharedWorktree = await worktreeManager.createWorktree(
+          config.parentSessionId,
+          parentMeta?.baseBranch?.trim() || config.branch,
+          parentMeta?.branchName?.trim() || undefined,
+          undefined,
+          { kind: 'gitlab-config', configEntries: transport.configEntries }
+        );
+        await parentSessionDoc.setBranchName(sharedWorktree.branch);
+        await parentSessionDoc.setIsWorktree(true);
+        return sharedWorktree.hostPath;
+      }
+      return worktreeManager.getWorktreeHostPath(config.parentSessionId);
+    }
+
     if (!repoId || !config.githubRepoUrl) {
       return undefined;
     }
@@ -1743,16 +1762,17 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.logger.debug(
         `[${config.sessionId}] Shared parent worktree missing for ${config.parentSessionId}; creating it now`
       );
+      const brokerAuth = await this.resolveHostGitBrokerAuth(
+        { kind: 'github', repoUrl: config.githubRepoUrl },
+        config,
+        credentials
+      );
       const sharedWorktree = await worktreeManager.createWorktree(
         config.parentSessionId,
         parentMeta?.baseBranch?.trim() || config.branch,
         parentMeta?.branchName?.trim() || undefined,
         undefined,
-        await this.resolveHostGitBrokerAuth(
-          { kind: 'github', repoUrl: config.githubRepoUrl },
-          config,
-          credentials
-        )
+        brokerAuth ? { kind: 'github-broker', broker: brokerAuth } : undefined
       );
       await parentSessionDoc.setBranchName(sharedWorktree.branch);
       await parentSessionDoc.setIsWorktree(true);
@@ -1801,7 +1821,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       : config.project?.kind === 'gitlab'
         ? {
             kind: 'gitlab',
-            repoUrl: config.gitlabRepoUrl,
+            repoUrl: config.gitlabTransport?.cloneUrl,
           }
         : {
             kind: 'github',
@@ -1996,17 +2016,25 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
             : 'Preparing worktree'
         );
       }
+      const worktreeAuth =
+        worktreeTarget.managerConfig.source?.kind === 'gitlab'
+          ? config.gitlabTransport
+            ? ({
+                kind: 'gitlab-config',
+                configEntries: config.gitlabTransport.configEntries,
+              } as const)
+            : undefined
+          : await this.resolveHostGitBrokerAuth(
+              worktreeTarget.managerConfig.source,
+              config,
+              credentials
+            ).then((broker) => (broker ? ({ kind: 'github-broker', broker } as const) : undefined));
       const worktreeInfo = await worktreeManager.createWorktree(
         config.sessionId!,
         config.branch,
         config.restoreBranchName,
         config.worktreeStartPoint,
-        await this.resolveHostGitBrokerAuth(
-          worktreeTarget.managerConfig.source,
-          config,
-          credentials
-        ),
-        worktreeTarget.managerConfig.source?.kind === 'gitlab' ? config.gitlabGitEnv : undefined
+        worktreeAuth
       );
       branchName = worktreeInfo.branch;
       if (!config.deferWorktreeMetaPersistence) {

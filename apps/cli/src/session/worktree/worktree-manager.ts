@@ -25,6 +25,7 @@ import { formatErrorMessage } from '@/utils/format-error';
 import { CommandTimedOut } from '@lody/shared/node/process';
 import type { NodeProcessApi } from '@lody/shared/node/process';
 import { ensureLodyDataDir, getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
 import {
   BEST_EFFORT_FETCH_TIMEOUT_MS,
   WorktreeGitCommandFailed,
@@ -184,12 +185,26 @@ const buildBrokerAuthEnv = (auth: GitCredentialBrokerAuth | undefined): NodeJS.P
         LODY_GIT_CRED_BROKER_STATE_FILE: undefined,
       };
 
-const buildGitAuthEnv = (
-  auth: GitCredentialBrokerAuth | undefined,
-  extraGitEnv?: Record<string, string>
-): NodeJS.ProcessEnv => {
-  const base = buildBrokerAuthEnv(auth);
-  return extraGitEnv ? { ...base, ...extraGitEnv } : base;
+export type WorktreeGitAuth =
+  | { kind: 'github-broker'; broker: GitCredentialBrokerAuth }
+  | { kind: 'gitlab-config'; configEntries: ReadonlyArray<readonly [string, string]> };
+
+function normalizeWorktreeGitAuth(
+  auth: WorktreeGitAuth | GitCredentialBrokerAuth | undefined
+): WorktreeGitAuth | undefined {
+  if (!auth) return undefined;
+  if ('kind' in auth) return auth;
+  return { kind: 'github-broker', broker: auth };
+}
+
+const buildGitAuthEnv = (auth: WorktreeGitAuth | undefined): NodeJS.ProcessEnv => {
+  if (!auth) return buildBrokerAuthEnv(undefined);
+  if (auth.kind === 'github-broker') return buildBrokerAuthEnv(auth.broker);
+  return {
+    ...buildBrokerAuthEnv(undefined),
+    GIT_TERMINAL_PROMPT: '0',
+    ...appendGitConfigEnvOverlay(process.env, auth.configEntries),
+  };
 };
 
 export type RemoveWorktreeOptions = {
@@ -370,7 +385,10 @@ export class WorktreeManager {
 
   updateRepoUrl(repoUrl?: string): void {
     if (!repoUrl) return;
-    this.updateSource({ kind: 'github', repoUrl });
+    this.updateSource({
+      kind: this.source.kind === 'gitlab' ? 'gitlab' : 'github',
+      repoUrl,
+    });
   }
 
   updateSource(source?: WorktreeManagerSource): void {
@@ -704,9 +722,9 @@ export class WorktreeManager {
    */
   private async ensureRepoLocked(
     fetchMode: RepoFetchMode = 'best-effort',
-    brokerAuth?: GitCredentialBrokerAuth,
-    extraGitEnv?: Record<string, string>
+    auth?: WorktreeGitAuth
   ): Promise<void> {
+    const brokerAuth = auth?.kind === 'github-broker' ? auth.broker : undefined;
     // Both branches below build every path they hand git out of this root, so prove it
     // is reachable once, here, and report it as Lody's own directory when it is not.
     if (this.source.kind === 'local-shared') {
@@ -737,7 +755,7 @@ export class WorktreeManager {
         await this.runGit(
           ['clone', '--bare', cloneUrl, this.bareGitDir],
           this.baseDir,
-          buildGitAuthEnv(brokerAuth, extraGitEnv)
+          buildGitAuthEnv(auth)
         );
       } catch (error) {
         rethrowWorktreeGitInfrastructureFailure(error);
@@ -774,7 +792,7 @@ export class WorktreeManager {
       await this.runGit(
         ['fetch', 'origin', '--prune'],
         this.bareGitDir,
-        buildGitAuthEnv(brokerAuth, extraGitEnv),
+        buildGitAuthEnv(auth),
         fetchMode === 'best-effort' ? BEST_EFFORT_FETCH_TIMEOUT_MS : undefined
       );
       let originHead: string | null = null;
@@ -1097,11 +1115,12 @@ export class WorktreeManager {
    * Ensure the base repository is cloned/fetched
    */
   async ensureRepo(options?: {
+    auth?: WorktreeGitAuth;
     brokerAuth?: GitCredentialBrokerAuth;
-    extraGitEnv?: Record<string, string>;
   }): Promise<void> {
+    const auth = options?.auth ?? normalizeWorktreeGitAuth(options?.brokerAuth);
     return withRepoLock(this.repoId, async () => {
-      await this.ensureRepoLocked('best-effort', options?.brokerAuth, options?.extraGitEnv);
+      await this.ensureRepoLocked('best-effort', auth);
     });
   }
 
@@ -1321,9 +1340,9 @@ export class WorktreeManager {
     baseBranch?: string,
     restoreBranchName?: string,
     exactStartPoint?: string,
-    brokerAuth?: GitCredentialBrokerAuth,
-    extraGitEnv?: Record<string, string>
+    authOrBroker?: WorktreeGitAuth | GitCredentialBrokerAuth
   ): Promise<WorktreeInfo & { baseRef?: string; localBase?: LocalProjectWorktreeBase }> {
+    const auth = normalizeWorktreeGitAuth(authOrBroker);
     return withRepoLock(this.repoId, async () => {
       assertSafeSessionId(sessionId);
       let baseRef: string | undefined;
@@ -1351,9 +1370,9 @@ export class WorktreeManager {
       // Existing caches are fetched only once below; first clones also need that
       // fetch to populate origin/* after installing the bare-clone refspec.
       if (!this.isLocalSharedSource() && !fs.existsSync(this.bareGitDir)) {
-        await this.ensureRepoLocked('skip', brokerAuth, extraGitEnv);
+        await this.ensureRepoLocked('skip', auth);
       }
-      const gitEnv = buildGitAuthEnv(brokerAuth, extraGitEnv);
+      const gitEnv = buildGitAuthEnv(auth);
       const existingBranchName = await this.resolveRestoreBranchName(restoreBranchName);
 
       // Cutting a fresh branch needs up-to-date origin refs for its base, so the
@@ -1362,8 +1381,7 @@ export class WorktreeManager {
       // dead proxy) does not block the restore.
       await this.ensureRepoLocked(
         this.repoUrl ? (existingBranchName ? 'best-effort' : 'required') : 'skip',
-        brokerAuth,
-        extraGitEnv
+        auth
       );
 
       if (existingBranchName) {

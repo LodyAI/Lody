@@ -7597,5 +7597,13 @@
   "sessions.prTab.approvalError": "更新核准狀態失敗",
   "sessions.prTab.resolveDiscussionError": "更新討論狀態失敗",
   "sessions.detailTabs.mr": "MR",
-  "sessions.detailTabs.mergeRequest": "合併請求"
+  "sessions.detailTabs.mergeRequest": "合併請求",
+  "sessions.prTab.rebaseScheduled": "已在 GitLab 排程變基",
+  "sessions.prTab.closeErrorGitLab": "關閉合併請求失敗",
+  "sessions.prTab.reopenErrorGitLab": "重新開啟合併請求失敗",
+  "sessions.prTab.openJobOnGitLab": "在 GitLab 上開啟作業",
+  "sessions.prTab.closeActionGitLab": "關閉合併請求",
+  "sessions.prTab.mergeConflictBodyGitLab": "此分支有衝突，必須先在 GitLab 或本機儲存庫中解決後再合併。",
+  "sessions.prTab.mergedAlreadyGitLab": "合併請求已合併",
+  "sessions.prMergeStatus.failedNumberGitLab": "合併 {{ref}} 失敗"
 }

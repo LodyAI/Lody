@@ -12,6 +12,7 @@ import {
   type DiscoveredGitHostSource,
 } from '@lody/shared';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
+import { mapWithConcurrency } from '@/lib/bounded-concurrency';
 import { toShared } from '@/platform/process-options';
 import type { GitLabInstanceConfig } from './gitlab-protocol';
 import type { GitLabTransport } from './gitlab-transport';
@@ -201,24 +202,6 @@ const PROBE_ORDER: Record<DiscoveredGitHostProbeStatus, number> = {
   unreachable: 4,
 };
 
-async function runWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T) => Promise<R>
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (true) {
-      const idx = cursor++;
-      if (idx >= items.length) return;
-      results[idx] = await worker(items[idx]!);
-    }
-  });
-  await Promise.all(runners);
-  return results;
-}
-
 export async function discoverGitLabHostCandidates(args: {
   store: GitHostStore;
   transport: GitLabTransport;
@@ -265,7 +248,7 @@ export async function discoverGitLabHostCandidates(args: {
     }
   }
 
-  await runWithConcurrency(args.localProjects ?? [], 6, async (project) => {
+  await mapWithConcurrency(args.localProjects ?? [], 6, async (project) => {
     const remotes = await readRemoteUrls(project.rootPath);
     for (const remoteUrl of remotes) {
       const derived = deriveCandidateFromRemoteUrl(remoteUrl, sshAliasToHost);
@@ -307,7 +290,7 @@ export async function discoverGitLabHostCandidates(args: {
     ? AbortSignal.any([args.signal, AbortSignal.timeout(totalTimeoutMs)])
     : AbortSignal.timeout(totalTimeoutMs);
 
-  const resolved = await runWithConcurrency(
+  const resolved = await mapWithConcurrency(
     [...candidates.values()],
     4,
     async (acc): Promise<DiscoveredGitHostCandidate> => {

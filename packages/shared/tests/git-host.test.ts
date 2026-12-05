@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  assertSafeRepoId,
   DEFAULT_GITHUB_BASE_URL,
   DEFAULT_GITLAB_BASE_URL,
   deriveGitHostInstanceId,
   deriveRepoIdFromGitLabRepo,
   extractUnmatchedRemoteHost,
   formatRemoteRepoLabel,
+  GitLabRepoRefSchema,
   isGitLabRepoId,
+  isLocalRepoId,
   isWorktreeSessionMeta,
   MachineGitHostControlOperationSchema,
   MachineGitHostResultSecretEnvelopeSchema,
@@ -274,7 +277,28 @@ describe('GitLab MR URL parsing and session lifecycle convergence', () => {
     expect(idA).toBe(idB);
     expect(idA).toMatch(/^gitlab---git-corp-internal---[0-9a-f]{12}$/);
     expect(isGitLabRepoId(idA)).toBe(true);
-    expect(isGitLabRepoId('github---lodyai---lody' as never)).toBe(false);
+    expect(isGitLabRepoId('github---lodyai---lody')).toBe(false);
+    // Security boundary: path traversal / malformed repoIds must fail closed.
+    expect(isGitLabRepoId('gitlab---corp/../../etc/passwd')).toBe(false);
+    expect(isGitLabRepoId('gitlab---corp---nothex123456')).toBe(false);
+    expect(isLocalRepoId('local---../etc')).toBe(false);
+    expect(() => assertSafeRepoId('gitlab---corp/../../etc')).toThrow();
+    expect(() => assertSafeRepoId('repo\\name')).toThrow();
+    expect(() => assertSafeRepoId('repo\0name')).toThrow();
+    expect(
+      GitLabRepoRefSchema.safeParse({
+        provider: 'gitlab',
+        baseUrl: 'https://user:secret@gitlab.com',
+        repoPath: 'org/repo',
+      }).success
+    ).toBe(false);
+    expect(
+      GitLabRepoRefSchema.safeParse({
+        provider: 'gitlab',
+        baseUrl: 'https://gitlab.com',
+        repoPath: 'org/../escape',
+      }).success
+    ).toBe(false);
 
     const parsedProject = ProjectRefSchema.parse({
       kind: 'gitlab',

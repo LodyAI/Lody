@@ -7595,5 +7595,13 @@
   "sessions.prTab.approvalError": "Failed to update approval",
   "sessions.prTab.resolveDiscussionError": "Failed to update discussion",
   "sessions.detailTabs.mr": "MR",
-  "sessions.detailTabs.mergeRequest": "Merge Request"
+  "sessions.detailTabs.mergeRequest": "Merge Request",
+  "sessions.prTab.rebaseScheduled": "Rebase scheduled on GitLab",
+  "sessions.prTab.closeErrorGitLab": "Failed to close merge request",
+  "sessions.prTab.reopenErrorGitLab": "Failed to reopen merge request",
+  "sessions.prTab.openJobOnGitLab": "Open job on GitLab",
+  "sessions.prTab.closeActionGitLab": "Close merge request",
+  "sessions.prTab.mergeConflictBodyGitLab": "This branch has conflicts that must be resolved on GitLab or your local repo before merging.",
+  "sessions.prTab.mergedAlreadyGitLab": "Merge request merged",
+  "sessions.prMergeStatus.failedNumberGitLab": "Failed to merge {{ref}}"
 }

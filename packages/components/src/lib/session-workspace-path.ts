@@ -1,13 +1,11 @@
 import {
-  deriveRepoIdFromGitHubRepo,
-  deriveRepoIdFromGitLabRepo,
-  deriveRepoIdFromLocalProjectPath,
+  deriveWorktreeRepoId,
   getDefaultSessionWorkdirFromDotlodyPath,
   getLodyDotlodyPath,
   getMachineFlockDotlodyPath,
   getWorktreeHostPathFromDotlodyPath,
-  type GitLabRepoRef,
   type MachineFlockRowMap,
+  type ProjectRef,
   type SessionId,
 } from '@lody/shared';
 
@@ -26,9 +24,9 @@ export function resolveSessionWorkspacePath(args: {
   ownerSessionId?: SessionId | null;
   isWorktree?: boolean;
   dotlodyPath?: string | null;
+  project?: ProjectRef | null;
   localProjectRootPath?: string | null;
   repoFullName?: string | null;
-  gitlabRepo?: GitLabRepoRef | null;
   legacyWorkspacePath?: string | null;
 }): string | null {
   const dotlodyPath = args.dotlodyPath?.trim();
@@ -39,13 +37,11 @@ export function resolveSessionWorkspacePath(args: {
 
   if (args.isWorktree === true && dotlodyPath) {
     try {
-      const repoId = localProjectRootPath
-        ? deriveRepoIdFromLocalProjectPath(localProjectRootPath)
-        : args.gitlabRepo
-          ? deriveRepoIdFromGitLabRepo(args.gitlabRepo)
-          : repoFullName
-            ? deriveRepoIdFromGitHubRepo(repoFullName)
-            : null;
+      const repoId = deriveWorktreeRepoId({
+        project: args.project,
+        localProjectRootPath,
+        repoFullName,
+      });
       if (repoId) {
         return getWorktreeHostPathFromDotlodyPath(repoId, ownerSessionId, dotlodyPath);
       }

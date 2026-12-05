@@ -633,13 +633,17 @@ function sessionMatchesArchiveQuery(
   >
 ): boolean {
   if (!query) return true;
+  const project = session.project;
+  const repoLabel =
+    project?.kind === 'gitlab'
+      ? project.remoteRepo.repoPath
+      : (session.repoFullName ?? '');
   const haystacks: string[] = [
     sessionTitle(session),
-    session.repoFullName ?? '',
+    repoLabel,
     session.branchName ?? '',
     session.userId ?? '',
   ];
-  const project = session.project;
   if (project?.kind === 'local') {
     const key = `local:${session.machineId}:${project.localProjectId}`;
     const localLabel = localProjectLabelByKey.get(key);
@@ -691,7 +695,10 @@ function groupSessionsForArchive({
       continue;
     }
 
-    const repoFullName = session.repoFullName?.trim();
+    const repoFullName =
+      project?.kind === 'gitlab'
+        ? project.remoteRepo.repoPath.trim()
+        : session.repoFullName?.trim();
     if (repoFullName) {
       const existing = groups.get(repoFullName);
       if (existing) {

@@ -492,8 +492,22 @@ export const MachineGitHostResultSecretEnvelopeSchema =
 export const GitLabRepoRefSchema = z
   .object({
     provider: z.literal('gitlab'),
-    baseUrl: z.string().trim().min(1).max(512),
-    repoPath: z.string().trim().min(1).max(512),
+    baseUrl: z
+      .string()
+      .trim()
+      .min(1)
+      .max(512)
+      .refine((value) => normalizeGitHostBaseUrl(value) !== null, {
+        message: 'Invalid GitLab base URL',
+      }),
+    repoPath: z
+      .string()
+      .trim()
+      .min(1)
+      .max(512)
+      .refine((value) => normalizeRepoPathSegments(value) !== null, {
+        message: 'Invalid GitLab repository path',
+      }),
   })
   .strict();
 
@@ -571,6 +585,7 @@ export type GitHostMrDetailsPayload = {
   checkRuns: GitHubCheckRunsSummary;
   approvedByViewer?: boolean;
   approvalsCount?: number;
+  branchExists?: boolean | null;
   mergeMethods?: GitHubMergeMethod[];
 };
 
@@ -582,9 +597,22 @@ export type GitHostMrChangesPayload = {
   truncated?: boolean;
 };
 
-export type GitHostMrFileContentPayload =
-  | { status: 'ready'; oldText: string; newText: string }
-  | { status: 'unavailable'; reason: 'binary' | 'large' | 'missing' | 'error' };
+export const GitHostMrFileContentPayloadSchema = z.discriminatedUnion('status', [
+  z
+    .object({
+      status: z.literal('ready'),
+      oldText: z.string(),
+      newText: z.string(),
+    })
+    .strict(),
+  z
+    .object({
+      status: z.literal('unavailable'),
+      reason: z.enum(['binary', 'large', 'missing', 'error']),
+    })
+    .strict(),
+]);
+export type GitHostMrFileContentPayload = z.infer<typeof GitHostMrFileContentPayloadSchema>;
 
 export const GitHostMrActionResultSchema = z
   .object({
@@ -717,11 +745,26 @@ export const MachineGitHostControlResultSchema = z.discriminatedUnion('ok', [
       repos: z.array(GitHostRepositorySummarySchema).optional(),
       nextPage: z.number().int().positive().optional(),
       branches: GitHostBranchListResultSchema.optional(),
-      mrDetails: z.custom<GitHostMrDetailsPayload>((v) => v !== null && typeof v === 'object').optional(),
-      mrChanges: z.custom<GitHostMrChangesPayload>((v) => v !== null && typeof v === 'object').optional(),
-      mrFileContent: z
-        .custom<GitHostMrFileContentPayload>((v) => v !== null && typeof v === 'object')
+      mrDetails: z
+        .custom<GitHostMrDetailsPayload>(
+          (v) =>
+            v !== null &&
+            typeof v === 'object' &&
+            'pullRequest' in v &&
+            Array.isArray((v as GitHostMrDetailsPayload).reviewThreads) &&
+            Array.isArray((v as GitHostMrDetailsPayload).issueComments)
+        )
         .optional(),
+      mrChanges: z
+        .custom<GitHostMrChangesPayload>(
+          (v) =>
+            v !== null &&
+            typeof v === 'object' &&
+            Array.isArray((v as GitHostMrChangesPayload).commits) &&
+            Array.isArray((v as GitHostMrChangesPayload).files)
+        )
+        .optional(),
+      mrFileContent: GitHostMrFileContentPayloadSchema.optional(),
       mrAction: GitHostMrActionResultSchema.optional(),
     })
     .strict(),

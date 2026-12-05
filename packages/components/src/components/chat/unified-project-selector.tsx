@@ -2,6 +2,7 @@ import { compareUnifiedProjectOptions } from './chat-landing-derived';
 import { useDeferredValue, useMemo, useState, type ReactNode } from 'react';
 import {
   DEFAULT_GITLAB_BASE_URL,
+  remoteRepoKey,
   type GitHostRepositorySummary,
   type GitLabRepoRef,
   type LocalProjectId,
@@ -525,6 +526,7 @@ export interface UnifiedProjectSelectorViewProps extends Omit<
   /** Machine-local GitLab repositories fetched via `machine/git-host-control`. */
   gitlabRepositories?: ReadonlyArray<GitHostRepositorySummary>;
   gitlabMachineId?: MachineId | null;
+  latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
   onGitLabQueryChange?: (query: string) => void;
   /** Project groups; omitted by surfaces that cannot start multi-repository work. */
   projectGroups?: ReadonlyArray<UnifiedProjectGroupOption>;
@@ -635,14 +637,16 @@ function ProjectAccessStatus({
   );
 }
 
-function getSelectionValue(selection: UnifiedProjectSelection): string | null {
+export function getUnifiedProjectSelectionValue(
+  selection: UnifiedProjectSelection
+): string | null {
   switch (selection.kind) {
     case 'local':
       return `local:${selection.machineId}:${selection.localProjectId}`;
     case 'github':
       return `github:${selection.repoFullName}`;
     case 'gitlab':
-      return `gitlab:${selection.machineId}:${selection.remoteRepo.baseUrl}:${selection.remoteRepo.repoPath.toLowerCase()}`;
+      return `gitlab:${selection.machineId}:${remoteRepoKey(selection.remoteRepo)}`;
     case 'group':
       return `group:${selection.projectId}`;
     case 'none':
@@ -698,6 +702,7 @@ export function UnifiedProjectSelectorView({
   localProjects,
   gitlabRepositories,
   gitlabMachineId,
+  latestMessageAtByGitLabRepo,
   onGitLabQueryChange,
   projectGroups,
   repositories,
@@ -782,18 +787,27 @@ export function UnifiedProjectSelectorView({
           repo.remoteRepo.baseUrl !== DEFAULT_GITLAB_BASE_URL
             ? repo.remoteRepo.baseUrl.replace(/^https?:\/\//i, '')
             : undefined;
+        const repoKey = remoteRepoKey(repo.remoteRepo);
+        const selection: Exclude<UnifiedProjectSelection, { kind: 'none' }> = {
+          kind: 'gitlab',
+          machineId: gitlabMachineId,
+          remoteRepo: repo.remoteRepo,
+          defaultBranch: repo.defaultBranch ?? undefined,
+        };
+        const sessionRecency = latestMessageAtByGitLabRepo?.get(repoKey);
+        const activityRecency = repo.lastActivityAt
+          ? Date.parse(repo.lastActivityAt) || undefined
+          : undefined;
         combined.push({
-          value: `gitlab:${gitlabMachineId}:${repo.remoteRepo.baseUrl}:${repo.remoteRepo.repoPath.toLowerCase()}`,
+          value: getUnifiedProjectSelectionValue(selection)!,
           label: repo.remoteRepo.repoPath,
           description: hostLabel,
           icon: <GitLabIcon {...stylex.props(styles.ownerGlyph)} />,
-          selection: {
-            kind: 'gitlab',
-            machineId: gitlabMachineId,
-            remoteRepo: repo.remoteRepo,
-            defaultBranch: repo.defaultBranch ?? undefined,
-          },
-          lastUsedAt: repo.lastActivityAt ? Date.parse(repo.lastActivityAt) || undefined : undefined,
+          selection,
+          lastUsedAt:
+            sessionRecency !== undefined && activityRecency !== undefined
+              ? Math.max(sessionRecency, activityRecency)
+              : (sessionRecency ?? activityRecency),
         });
       }
     }
@@ -802,6 +816,7 @@ export function UnifiedProjectSelectorView({
     folderIconXstyle,
     gitlabMachineId,
     gitlabRepositories,
+    latestMessageAtByGitLabRepo,
     latestMessageAtByRepo,
     localProjects,
     projectGroups,
@@ -809,10 +824,18 @@ export function UnifiedProjectSelectorView({
     t,
   ]);
 
-  const selectedValue = getSelectionValue(value);
+  const selectedValue = getUnifiedProjectSelectionValue(value);
   const selectedOption = useMemo(
-    () => options.find((option) => option.value === selectedValue),
-    [options, selectedValue]
+    () =>
+      options.find((option) => option.value === selectedValue) ??
+      (value.kind === 'gitlab' && !value.machineId
+        ? options.find(
+            (option) =>
+              option.selection.kind === 'gitlab' &&
+              remoteRepoKey(option.selection.remoteRepo) === remoteRepoKey(value.remoteRepo)
+          )
+        : undefined),
+    [options, selectedValue, value]
   );
   const filteredOptions = useMemo(() => {
     return selectUnifiedProjectOptionsForRender(options, deferredQuery, renderLimit);

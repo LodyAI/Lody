@@ -30,11 +30,11 @@ const GLAB_REFRESH_MS = 60_000;
 const VIEWER_CACHE_TTL_MS = 5 * 60_000;
 const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-type PersistedGitHostsFile = { version: 1; instances: GitHostInstanceConfig[] };
+type PersistedGitHostsFile = { version: 1; instances: GitLabInstanceConfig[] };
 type PersistedGitHostCredentialsFile = { version: 1; tokens: Record<string, string> };
 
 export type StoredGitHostEntry = {
-  config: GitHostInstanceConfig;
+  config: GitLabInstanceConfig;
   source: GitHostInstanceSource;
   hasToken: boolean;
 };
@@ -215,11 +215,10 @@ function sanitizeTls(raw: GitHostTlsConfig | null | undefined): GitHostTlsConfig
   };
 }
 
-function normalizePersistedConfig(value: unknown): GitHostInstanceConfig | null {
+function normalizePersistedConfig(value: unknown): GitLabInstanceConfig | null {
   if (!value || typeof value !== 'object') return null;
   const record = value as Record<string, unknown>;
-  const kind = record.kind;
-  if (kind !== 'github' && kind !== 'gitlab') return null;
+  if (record.kind !== 'gitlab') return null;
   if (typeof record.baseUrl !== 'string') return null;
   const baseUrl = normalizeGitHostBaseUrl(record.baseUrl);
   if (!baseUrl) return null;
@@ -246,8 +245,8 @@ function normalizePersistedConfig(value: unknown): GitHostInstanceConfig | null 
       ? sanitizeTls(record.tls as GitHostTlsConfig)
       : undefined;
   return {
-    id: deriveGitHostInstanceId(kind, baseUrl),
-    kind,
+    id: deriveGitHostInstanceId('gitlab', baseUrl),
+    kind: 'gitlab',
     ...(displayName ? { displayName } : {}),
     baseUrl,
     ...(sshHosts ? { sshHosts } : {}),
@@ -329,7 +328,7 @@ export class GitHostStore {
   private readonly fetchGlabCliToken: NonNullable<GitHostStoreDeps['fetchGlabCliToken']>;
   private readonly listeners = new Set<() => void>();
 
-  private configCache: CachedFile<GitHostInstanceConfig[]> | null = null;
+  private configCache: CachedFile<GitLabInstanceConfig[]> | null = null;
   private tokensCache: CachedFile<Record<string, string>> | null = null;
   private glabHostsCache: DiscoveredGlabHost[] = [];
   private glabLoadedAtMs = 0;
@@ -365,7 +364,7 @@ export class GitHostStore {
     }
   }
 
-  private readManualConfigs(): GitHostInstanceConfig[] {
+  private readManualConfigs(): GitLabInstanceConfig[] {
     const mtimeMs = readMtimeMs(this.configPath);
     if (this.configCache && this.configCache.mtimeMs === mtimeMs) {
       return this.configCache.data;
@@ -378,7 +377,7 @@ export class GitHostStore {
       const parsed = JSON.parse(
         fs.readFileSync(this.configPath, 'utf8')
       ) as Partial<PersistedGitHostsFile>;
-      const deduped = new Map<string, GitHostInstanceConfig>();
+      const deduped = new Map<string, GitLabInstanceConfig>();
       if (Array.isArray(parsed.instances)) {
         for (const item of parsed.instances) {
           const normalized = normalizePersistedConfig(item);
@@ -394,7 +393,7 @@ export class GitHostStore {
     }
   }
 
-  private writeManualConfigs(instances: GitHostInstanceConfig[]): void {
+  private writeManualConfigs(instances: GitLabInstanceConfig[]): void {
     const payload = `${JSON.stringify({ version: STORE_VERSION, instances } satisfies PersistedGitHostsFile, null, 2)}\n`;
     writeConfigFileAtomic(this.configPath, payload);
     this.configCache = { mtimeMs: readMtimeMs(this.configPath), data: instances };
@@ -521,8 +520,11 @@ export class GitHostStore {
 
   buildCandidateConfig(
     input: UpsertGitHostInstanceInput,
-    previous?: GitHostInstanceConfig
-  ): GitHostInstanceConfig {
+    previous?: GitLabInstanceConfig
+  ): GitLabInstanceConfig {
+    if (input.kind !== 'gitlab') {
+      throw new Error(`Unsupported locally stored Git host kind: ${JSON.stringify(input.kind)}`);
+    }
     const baseUrl = normalizeGitHostBaseUrl(input.baseUrl);
     if (!baseUrl) {
       throw new Error(`Invalid Git host URL: ${JSON.stringify(input.baseUrl)}`);
@@ -534,8 +536,8 @@ export class GitHostStore {
     const sshHosts = sanitizeSshHosts(input.sshHosts);
     const tls = sanitizeTls(input.tls === undefined ? previous?.tls : input.tls);
     return {
-      id: deriveGitHostInstanceId(input.kind, baseUrl),
-      kind: input.kind,
+      id: deriveGitHostInstanceId('gitlab', baseUrl),
+      kind: 'gitlab',
       ...(input.displayName?.trim() ? { displayName: input.displayName.trim() } : {}),
       baseUrl,
       ...(sshHosts ? { sshHosts } : {}),

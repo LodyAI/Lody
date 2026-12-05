@@ -132,8 +132,11 @@ function deriveRepoIdFromLocalProjectPath(absolutePath) {
   return `${LOCAL_REPO_ID_PREFIX}${hash}`;
 }
 
+const LOCAL_REPO_ID_RE = /^local---[0-9a-f]{12}$/;
+const GITLAB_REPO_ID_RE = /^gitlab---[a-z0-9](?:[a-z0-9-]{0,31})---[0-9a-f]{12}$/;
+
 function isLocalRepoId(repoId) {
-  return String(repoId).startsWith(LOCAL_REPO_ID_PREFIX);
+  return LOCAL_REPO_ID_RE.test(String(repoId));
 }
 
 const GITLAB_REPO_ID_PREFIX = 'gitlab---';
@@ -171,10 +174,12 @@ function deriveRepoIdFromGitLabRepo(ref) {
 }
 
 function isGitLabRepoId(repoId) {
-  return String(repoId).startsWith(GITLAB_REPO_ID_PREFIX);
+  return GITLAB_REPO_ID_RE.test(String(repoId));
 }
 
 module.exports = {
+  LOCAL_REPO_ID_RE,
+  GITLAB_REPO_ID_RE,
   parseGitHubRepo,
   deriveRepoIdFromGitHubRepo,
   deriveRepoIdFromGitLabRepo,

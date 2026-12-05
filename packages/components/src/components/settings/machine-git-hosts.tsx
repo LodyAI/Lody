@@ -39,6 +39,7 @@ import { corner, radius, space, text as uiText } from '@lody/ui/tokens/scales.st
 import { Dialog } from '@/ui/dialog';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { invalidateGitLabMachineCache } from '@/hooks/use-gitlab-machine-repos';
 import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { GitLabIcon } from '@/lib/git-host-presentation';
@@ -429,6 +430,7 @@ function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate
       });
       if (!activeRef.current) return { ok: false as const, aborted: true as const };
       if (!result.ok) return { ok: false as const, error: result.error };
+      invalidateGitLabMachineCache(machineId);
       if (result.hosts) {
         hostsGenRef.current += 1;
         setHosts(result.hosts);
@@ -534,6 +536,7 @@ function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate
           );
           return;
         }
+        invalidateGitLabMachineCache(machineId);
         if (result.hosts) {
           hostsGenRef.current += 1;
           setHosts(result.hosts);

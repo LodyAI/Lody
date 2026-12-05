@@ -34,9 +34,17 @@ and `gitlab-transport.ts`.
   `upsertInstance` and `removeInstance`. Every `GitHostService` owner must call
   `dispose()` on shutdown (`LodyFleet.finishGlobalShutdownOnce()`, CLI
   `lody git-host` commands, and tests).
-- **Scoped GraphQL → REST v4 fallback.** Latch REST v4 fallback per instance
-  only on GraphQL schema incompatibility or disabled endpoints (`404`/`405`),
-  never on transient `403`, `429`, or network failures.
+- **Scoped GraphQL → REST v4 and `/diffs` → `/changes` fallbacks.** Latch REST
+  v4 fallback per instance only on GraphQL schema incompatibility or disabled
+  endpoints (`404`/`405`), never on transient `403`, `429`, or network failures.
+  Similarly, `fetchGitLabMrChanges` falls back from `/diffs` to legacy `/changes`
+  strictly on `GitLabHttpError` `404`/`405`, and all interactive MR RPCs go
+  through `GitLabTransport.restJson`/`restRaw` on the interactive semaphore lane
+  (isolated from background PR polling) with `401` credential invalidation.
+- **Canonical protocol classifiers.** `classifyGitLabCiStatus` and
+  `classifyGitLabMergeability` in `gitlab-protocol.ts` are the single source of
+  truth for both background Info Bar polling and in-app MR review tabs; do not
+  duplicate GitLab status switches in `gitlab-mr-api.ts`.
 - **Stable non-secret credential scopes.** Derive `credentialScope` from
   instance identity and `/api/v4/user` numeric ID (`gitlab:<id>:user:<uid>` or
   `gitlab:<id>:unidentified`) with a single `gitlab:` prefix, never from token
@@ -47,10 +55,12 @@ and `gitlab-transport.ts`.
   timeout, and classify TLS failures via structured error codes before message
   heuristics.
 - **Secret-free managed worktree remotes.** `resolveGitLabGitTransport` must keep
-  the Git `origin` clone URL free of embedded credentials and supply auth/TLS
-  overrides strictly via per-call host-scoped `GIT_CONFIG_*` environment
-  variables (never stored on globally cached `WorktreeManager` instances or in
-  `.git/config`). Never set `SessionMeta.repoFullName` for `project.kind === 'gitlab'`.
+  the Git `origin` clone URL free of embedded credentials and return host-scoped
+  `(key, value)` config entries applied via `appendGitConfigEnvOverlay` (never
+  clobbering existing `GIT_CONFIG_*` env vars, never stored on globally cached
+  `WorktreeManager` instances or in `.git/config`). Managed GitLab repo IDs must
+  match `GITLAB_REPO_ID_RE` (`assertSafeRepoId` rejects traversal/control chars).
+  Never set `SessionMeta.repoFullName` for `project.kind === 'gitlab'`.
 - **Capability-gated v2 RPC payloads.** M2 MR review and M3 repository/branch
   actions require `gitHostControl >= 2` and use the wider sealed RPC envelope
   schemas (`MachineGitHostRequestSecretEnvelopeSchema` /

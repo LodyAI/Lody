@@ -15,6 +15,7 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Textarea } from '@lody/ui/textarea';
 import { withClassName } from '@/lib/stylex';
+import { getGitHostPresentation } from '@/lib/git-host-presentation';
 import type { GitHubReviewThread, GitHubReviewComment } from './session-comment-types';
 import { SessionCommentMarkdown } from './session-comment-markdown';
 import { useSendToChatState } from '@/components/chat/comment-reference-state';
@@ -266,10 +267,12 @@ export function threadHunkExcerpt(thread: GitHubReviewThread): string[] {
 
 interface GitHubCommentItemProps {
   comment: GitHubReviewComment;
+  provider?: GitHostKind;
 }
 
-export function GitHubCommentItem({ comment }: GitHubCommentItemProps) {
+export function GitHubCommentItem({ comment, provider = 'github' }: GitHubCommentItemProps) {
   const { t } = useTranslation();
+  const presentation = getGitHostPresentation(provider);
   const login = comment.user?.login ?? 'ghost';
   const avatarUrl = comment.user?.avatarUrl;
 
@@ -289,7 +292,10 @@ export function GitHubCommentItem({ comment }: GitHubCommentItemProps) {
             href={comment.htmlUrl}
             target="_blank"
             rel="noopener noreferrer"
-            aria-label={t('sessions.prTab.openOnGitHub', 'Open on GitHub')}
+            aria-label={t(
+              presentation.openExternalLabelKey,
+              presentation.openExternalLabelFallback
+            )}
             {...stylex.props(styles.commentLink)}
           >
             <ExternalLink {...stylex.props(styles.glyph)} />
@@ -515,7 +521,7 @@ export function GitHubCommentThread({
 
           <div {...stylex.props(styles.comments)}>
             {thread.comments.map((comment) => (
-              <GitHubCommentItem key={comment.id} comment={comment} />
+              <GitHubCommentItem key={comment.id} comment={comment} provider={provider} />
             ))}
           </div>
 

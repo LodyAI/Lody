@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { Effect, Semaphore } from 'effect';
+import { Data, Effect, Semaphore } from 'effect';
 import { Agent, type Dispatcher } from 'undici';
 import type { GitHostInstanceConfig, GitHostTlsConfig } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
@@ -23,13 +23,55 @@ import {
 } from './gitlab-protocol';
 
 const DEFAULT_TIMEOUT_MS = 20_000;
-const DEFAULT_CONCURRENCY = 2;
+const DEFAULT_POLL_CONCURRENCY = 2;
+const DEFAULT_INTERACTIVE_CONCURRENCY = 4;
 const REST_DETAIL_CONCURRENCY = 4;
+
+export class GitLabHttpError extends Data.TaggedError('GitLabHttpError')<{
+  readonly status: number;
+  readonly message: string;
+  readonly headers?: Headers;
+  readonly tlsError?: boolean;
+}> {}
+
+export type GitLabRestAuth = {
+  instance: Pick<GitHostInstanceConfig, 'baseUrl' | 'tls'> & { id?: string };
+  token: string;
+  signal?: AbortSignal;
+};
 
 type CachedDispatcher = {
   key: string;
   dispatcher: Dispatcher;
 };
+
+async function readGitLabHttpErrorMessage(res: Response): Promise<string> {
+  const text = await res.text().catch(() => '');
+  try {
+    const parsed = JSON.parse(text) as { message?: unknown; error?: unknown };
+    const msg = parsed.message ?? parsed.error;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+    if (Array.isArray(msg) && msg.length > 0) return msg.map(String).join('; ');
+    if (msg && typeof msg === 'object') return JSON.stringify(msg);
+  } catch {
+    // Plain text fallback below.
+  }
+  const trimmed = text.trim();
+  return trimmed
+    ? `GitLab HTTP ${res.status}: ${trimmed.slice(0, 300)}`
+    : `GitLab HTTP ${res.status}`;
+}
+
+export function buildGitLabProjectApiBase(
+  instance: Pick<GitHostInstanceConfig, 'baseUrl'>,
+  repoPath: string
+): string {
+  const clean = repoPath
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/i, '');
+  return `${instance.baseUrl}/api/v4/projects/${encodeURIComponent(clean)}`;
+}
 
 function computeTlsCacheKey(tls: GitHostTlsConfig | undefined): {
   key: string;
@@ -66,8 +108,11 @@ export class GitLabTransport {
   private readonly hasCustomFetch: boolean;
   private readonly nowMs: () => number;
   private readonly timeoutMs: number;
-  private readonly semaphore: Semaphore.Semaphore;
+  /** Separate pools so background PR polling never starves interactive MR review RPCs. */
+  private readonly pollSemaphore: Semaphore.Semaphore;
+  private readonly interactiveSemaphore: Semaphore.Semaphore;
   private readonly dispatchers = new Map<string, CachedDispatcher>();
+  private readonly pendingCloses = new Set<Promise<void>>();
   /** Instances where GraphQL failed due to schema incompatibility / disabled endpoint fall back to REST v4. */
   private readonly restFallbackInstances = new Set<string>();
 
@@ -76,7 +121,22 @@ export class GitLabTransport {
     this.hasCustomFetch = deps.fetchImpl !== undefined;
     this.nowMs = deps.nowMs ?? (() => Date.now());
     this.timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.semaphore = Effect.runSync(Semaphore.make(deps.concurrency ?? DEFAULT_CONCURRENCY));
+    this.pollSemaphore = Effect.runSync(
+      Semaphore.make(deps.concurrency ?? DEFAULT_POLL_CONCURRENCY)
+    );
+    this.interactiveSemaphore = Effect.runSync(
+      Semaphore.make(Math.max(deps.concurrency ?? DEFAULT_INTERACTIVE_CONCURRENCY, 2))
+    );
+  }
+
+  private scheduleDispatcherClose(dispatcher: Dispatcher): void {
+    const closePromise = dispatcher
+      .close()
+      .catch(() => undefined)
+      .finally(() => {
+        this.pendingCloses.delete(closePromise);
+      });
+    this.pendingCloses.add(closePromise);
   }
 
   clearInstanceState(instanceId: string): void {
@@ -84,7 +144,7 @@ export class GitLabTransport {
     const cached = this.dispatchers.get(instanceId);
     if (cached) {
       this.dispatchers.delete(instanceId);
-      void cached.dispatcher.close().catch(() => undefined);
+      this.scheduleDispatcherClose(cached.dispatcher);
     }
   }
 
@@ -98,7 +158,7 @@ export class GitLabTransport {
         const prev = this.dispatchers.get(instanceId);
         if (prev) {
           this.dispatchers.delete(instanceId);
-          void prev.dispatcher.close().catch(() => undefined);
+          this.scheduleDispatcherClose(prev.dispatcher);
         }
       }
       return null;
@@ -110,7 +170,7 @@ export class GitLabTransport {
       return existing.dispatcher;
     }
     if (existing) {
-      void existing.dispatcher.close().catch(() => undefined);
+      this.scheduleDispatcherClose(existing.dispatcher);
     }
 
     const connect: { ca?: string; rejectUnauthorized?: boolean } = {};
@@ -122,17 +182,84 @@ export class GitLabTransport {
     return agent;
   }
 
+  private runWithLane<A>(lane: 'poll' | 'interactive', fn: () => Promise<A>): Promise<A> {
+    const sem = lane === 'poll' ? this.pollSemaphore : this.interactiveSemaphore;
+    return Effect.runPromise(
+      Semaphore.withPermits(
+        sem,
+        1
+      )(
+        Effect.tryPromise({
+          try: fn,
+          catch: (error) => error,
+        })
+      )
+    );
+  }
+
   async apiRequest(
     instance: Pick<GitHostInstanceConfig, 'baseUrl' | 'tls'> & { id?: string },
     url: string,
     init: RequestInit,
-    timeoutMs = this.timeoutMs
+    timeoutMs = this.timeoutMs,
+    lane: 'poll' | 'interactive' = 'interactive'
   ): Promise<Response> {
-    return await Effect.runPromise(
-      Semaphore.withPermits(
-        this.semaphore,
-        1
-      )(Effect.promise(() => this.request(instance, url, init, timeoutMs)))
+    return await this.runWithLane(lane, () => this.request(instance, url, init, timeoutMs));
+  }
+
+  /** Interactive GitLab REST JSON request with typed `GitLabHttpError` on non-2xx responses. */
+  async restJson<T = unknown>(
+    auth: GitLabRestAuth,
+    url: string,
+    options?: { method?: string; jsonBody?: unknown; timeoutMs?: number }
+  ): Promise<{ data: T; headers: Headers; status: number }> {
+    const headers: Record<string, string> = {
+      'PRIVATE-TOKEN': auth.token,
+      Accept: 'application/json',
+    };
+    let body: string | undefined;
+    if (options?.jsonBody !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(options.jsonBody);
+    }
+    const res = await this.apiRequest(
+      auth.instance,
+      url,
+      { method: options?.method ?? 'GET', headers, body, signal: auth.signal },
+      options?.timeoutMs,
+      'interactive'
+    );
+    if (!res.ok) {
+      const message = await readGitLabHttpErrorMessage(res);
+      throw new GitLabHttpError({ status: res.status, message, headers: res.headers });
+    }
+    if (res.status === 204) {
+      return { data: undefined as T, headers: res.headers, status: res.status };
+    }
+    const text = await res.text();
+    const data = text.trim() ? (JSON.parse(text) as T) : (undefined as T);
+    return { data, headers: res.headers, status: res.status };
+  }
+
+  /** Interactive GitLab REST raw response (e.g. raw file bytes or status probe). */
+  async restRaw(
+    auth: GitLabRestAuth,
+    url: string,
+    options?: { method?: string; accept?: string; timeoutMs?: number }
+  ): Promise<Response> {
+    return await this.apiRequest(
+      auth.instance,
+      url,
+      {
+        method: options?.method ?? 'GET',
+        headers: {
+          'PRIVATE-TOKEN': auth.token,
+          ...(options?.accept ? { Accept: options.accept } : {}),
+        },
+        signal: auth.signal,
+      },
+      options?.timeoutMs,
+      'interactive'
     );
   }
 
@@ -331,24 +458,15 @@ export class GitLabTransport {
       };
     }
 
-    return await Effect.runPromise(
-      Semaphore.withPermits(
-        this.semaphore,
-        1
-      )(
-        Effect.promise(async () => {
-          if (!this.restFallbackInstances.has(args.instance.id)) {
-            const gqlOutcome = await this.executeBatchGraphQl(args);
-            if (gqlOutcome !== 'fallback-to-rest') return gqlOutcome;
-            this.restFallbackInstances.add(args.instance.id);
-            this.deps.logger?.info?.(
-              `[gitlab-transport] Falling back to REST v4 for instance ${args.instance.id}`
-            );
-          }
-          return await this.executeBatchRest(args);
-        })
-      )
-    );
+    if (!this.restFallbackInstances.has(args.instance.id)) {
+      const gqlOutcome = await this.executeBatchGraphQl(args);
+      if (gqlOutcome !== 'fallback-to-rest') return gqlOutcome;
+      this.restFallbackInstances.add(args.instance.id);
+      this.deps.logger?.info?.(
+        `[gitlab-transport] Falling back to REST v4 for instance ${args.instance.id}`
+      );
+    }
+    return await this.executeBatchRest(args);
   }
 
   private async executeBatchGraphQl(args: {
@@ -367,16 +485,22 @@ export class GitLabTransport {
 
     let res: Response;
     try {
-      res = await this.request(args.instance, `${args.instance.baseUrl}/api/graphql`, {
-        method: 'POST',
-        headers: {
-          'PRIVATE-TOKEN': args.token,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
+      res = await this.apiRequest(
+        args.instance,
+        `${args.instance.baseUrl}/api/graphql`,
+        {
+          method: 'POST',
+          headers: {
+            'PRIVATE-TOKEN': args.token,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ query, variables }),
+          signal: args.signal,
         },
-        body: JSON.stringify({ query, variables }),
-        signal: args.signal,
-      });
+        this.timeoutMs,
+        'poll'
+      );
     } catch (error) {
       return { kind: 'network-error', message: formatErrorMessage(error) };
     }
@@ -490,11 +614,17 @@ export class GitLabTransport {
     > => {
       let res: Response;
       try {
-        res = await this.request(args.instance, url, {
-          method: 'GET',
-          headers,
-          signal: args.signal,
-        });
+        res = await this.apiRequest(
+          args.instance,
+          url,
+          {
+            method: 'GET',
+            headers,
+            signal: args.signal,
+          },
+          this.timeoutMs,
+          'poll'
+        );
       } catch (error) {
         return {
           ok: false,
@@ -620,6 +750,7 @@ export class GitLabTransport {
     );
     this.dispatchers.clear();
     this.restFallbackInstances.clear();
-    await Promise.all(closing);
+    await Promise.all([...closing, ...this.pendingCloses]);
+    this.pendingCloses.clear();
   }
 }

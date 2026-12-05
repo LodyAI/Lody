@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
 import { parseSshConfigHosts } from './discovery';
+import { classifyGitLabCiStatus, classifyGitLabMergeability } from './gitlab-protocol';
 import { GitLabTransport } from './gitlab-transport';
 import { GitHostStore, parseGlabConfigYaml } from './host-store';
 import { GitHostService, handleMachineGitHostControl } from './index';
@@ -785,7 +787,7 @@ Host corp-gl
     const service = track(
       new GitHostService({
         dataDir: dir,
-        store: { readGlabConfig: () => null, env: {} },
+        store: { readGlabConfigText: () => null, env: {} },
         transport: { fetchImpl },
       })
     );
@@ -876,17 +878,167 @@ Host corp-gl
       service
     );
     expect(actionRes.ok).toBe(true);
-    expect(
-      postedCalls.some((c) => c.method === 'PUT' && c.url.includes('/discussions/disc-1'))
-    ).toBe(true);
 
     const gitTransport = await service.resolveGitLabGitTransport(remoteRepo);
     expect(gitTransport.cloneUrl).toBe('https://git.corp.internal/org/team/app.git');
     expect(gitTransport.cloneUrl).not.toContain('glpat-');
-    expect(gitTransport.env.GIT_TERMINAL_PROMPT).toBe('0');
-    expect(gitTransport.env.GIT_CONFIG_KEY_0).toBe('http.https://git.corp.internal.extraHeader');
-    expect(gitTransport.env.GIT_CONFIG_VALUE_0).toContain('Authorization: Basic ');
-    expect(gitTransport.env.GIT_CONFIG_KEY_2).toBe('http.https://git.corp.internal.sslCAInfo');
-    expect(gitTransport.env.GIT_CONFIG_VALUE_2).toBe('/etc/ssl/corp-ca.pem');
+    expect(gitTransport.configEntries).toEqual(
+      expect.arrayContaining([
+        [
+          'http.https://git.corp.internal.extraHeader',
+          expect.stringContaining('Authorization: Basic '),
+        ],
+        ['credential.https://git.corp.internal.helper', ''],
+        ['http.https://git.corp.internal.sslCAInfo', '/etc/ssl/corp-ca.pem'],
+      ])
+    );
+
+    // Appending onto existing GIT_CONFIG_COUNT must preserve prior entries without clobbering.
+    const mergedOverlay = appendGitConfigEnvOverlay(
+      {
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'http.proxy',
+        GIT_CONFIG_VALUE_0: 'http://proxy.corp.internal:3128',
+      },
+      gitTransport.configEntries
+    );
+    expect(mergedOverlay.GIT_CONFIG_COUNT).toBe('4');
+    expect(mergedOverlay.GIT_CONFIG_KEY_0).toBeUndefined();
+    expect(mergedOverlay.GIT_CONFIG_KEY_1).toBe('http.https://git.corp.internal.extraHeader');
+    expect(mergedOverlay.GIT_CONFIG_KEY_3).toBe('http.https://git.corp.internal.sslCAInfo');
+  });
+
+  it('keeps GitLab CI and mergeability classifiers canonical, scopes /changes fallback to 404/405, and probes merged branchExists', async () => {
+    expect(classifyGitLabMergeability({ detailedMergeStatus: 'ci_must_pass' })).toEqual({
+      mergeable: false,
+      mergeableState: 'blocked',
+      compactState: 'b',
+    });
+    expect(classifyGitLabMergeability({ detailedMergeStatus: 'need_rebase' })).toEqual({
+      mergeable: false,
+      mergeableState: 'behind',
+      compactState: 'h',
+    });
+    expect(classifyGitLabCiStatus('failed', true)).toEqual({
+      status: 'completed',
+      conclusion: 'neutral',
+      compactState: 's',
+    });
+
+    const dir = createTempDir();
+    let diffsStatus = 429;
+    let changesCalled = false;
+    let branchStatus = 200;
+
+    const fetchImpl = (async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.endsWith('/api/v4/version')) {
+        return new Response(JSON.stringify({ version: '17.0.0' }), { status: 200 });
+      }
+      if (href.endsWith('/api/v4/user')) {
+        return new Response(JSON.stringify({ id: 7, username: 'alice' }), { status: 200 });
+      }
+      if (href.endsWith('/api/graphql')) {
+        return new Response(JSON.stringify({ data: { __typename: 'Query' } }), { status: 200 });
+      }
+      if (href.endsWith('/merge_requests/5')) {
+        return new Response(
+          JSON.stringify({
+            id: 500,
+            iid: 5,
+            title: 'Merged MR',
+            state: 'merged',
+            source_branch: 'feat/done',
+            target_branch: 'main',
+            diff_refs: { base_sha: 'b1', head_sha: 'h1' },
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/merge_requests/5/diffs')) {
+        return new Response(JSON.stringify({ message: 'err' }), { status: diffsStatus });
+      }
+      if (href.includes('/merge_requests/5/changes')) {
+        changesCalled = true;
+        return new Response(
+          JSON.stringify({
+            changes: [{ old_path: 'a.ts', new_path: 'a.ts', diff: '+x\n' }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/repository/branches/feat%2Fdone')) {
+        return new Response(branchStatus === 200 ? '{}' : 'not found', { status: branchStatus });
+      }
+      if (href.includes('/repository/files/bin.dat/raw')) {
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch;
+
+    const service = track(
+      new GitHostService({
+        dataDir: dir,
+        store: { readGlabConfigText: () => null, env: {} },
+        transport: { fetchImpl },
+      })
+    );
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'https://git.corp.internal',
+      token: 'glpat-secret-token',
+    });
+    const remoteRepo = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://git.corp.internal',
+      repoPath: 'org/app',
+    };
+
+    // 429 on /diffs must NOT fall back to /changes.
+    const rateLimited = await handleMachineGitHostControl(
+      { action: 'mr-get-changes', remoteRepo, mrNumber: 5 },
+      service
+    );
+    expect(rateLimited.ok).toBe(false);
+    expect(changesCalled).toBe(false);
+
+    // 404 on /diffs falls back to legacy /changes.
+    diffsStatus = 404;
+    const legacyFallback = await handleMachineGitHostControl(
+      { action: 'mr-get-changes', remoteRepo, mrNumber: 5 },
+      service
+    );
+    expect(legacyFallback.ok).toBe(true);
+    expect(changesCalled).toBe(true);
+
+    // Merged MR probes real branch existence (200 -> true, 404 -> false).
+    const mergedExists = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 5 },
+      service
+    );
+    expect(mergedExists.ok && mergedExists.mrDetails?.branchExists).toBe(true);
+    branchStatus = 404;
+    const mergedDeleted = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 5 },
+      service
+    );
+    expect(mergedDeleted.ok && mergedDeleted.mrDetails?.branchExists).toBe(false);
+
+    // Binary file returns unavailable/binary rather than corrupt UTF-8.
+    const binRes = await handleMachineGitHostControl(
+      {
+        action: 'mr-get-file-content',
+        remoteRepo,
+        path: 'bin.dat',
+        baseSha: 'b1',
+        headSha: 'h1',
+        status: 'added',
+      },
+      service
+    );
+    expect(binRes.ok && binRes.mrFileContent).toEqual({
+      status: 'unavailable',
+      reason: 'binary',
+    });
   });
 });

@@ -7597,5 +7597,13 @@
   "sessions.prTab.approvalError": "承認状態の更新に失敗しました",
   "sessions.prTab.resolveDiscussionError": "ディスカッションの更新に失敗しました",
   "sessions.detailTabs.mr": "MR",
-  "sessions.detailTabs.mergeRequest": "マージリクエスト"
+  "sessions.detailTabs.mergeRequest": "マージリクエスト",
+  "sessions.prTab.rebaseScheduled": "GitLab でリベースがスケジュールされました",
+  "sessions.prTab.closeErrorGitLab": "マージリクエストを閉じられませんでした",
+  "sessions.prTab.reopenErrorGitLab": "マージリクエストを再度開けませんでした",
+  "sessions.prTab.openJobOnGitLab": "GitLab でジョブを開く",
+  "sessions.prTab.closeActionGitLab": "マージリクエストを閉じる",
+  "sessions.prTab.mergeConflictBodyGitLab": "このブランチには競合があります。マージする前に GitLab またはローカルリポジトリで解決してください。",
+  "sessions.prTab.mergedAlreadyGitLab": "マージリクエストはマージされました",
+  "sessions.prMergeStatus.failedNumberGitLab": "{{ref}} のマージに失敗しました"
 }

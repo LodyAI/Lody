@@ -7740,5 +7740,13 @@
   "sessions.prTab.approvalError": "Не удалось обновить статус одобрения",
   "sessions.prTab.resolveDiscussionError": "Не удалось обновить обсуждение",
   "sessions.detailTabs.mr": "MR",
-  "sessions.detailTabs.mergeRequest": "Запрос на слияние"
+  "sessions.detailTabs.mergeRequest": "Запрос на слияние",
+  "sessions.prTab.rebaseScheduled": "Перебазирование запланировано в GitLab",
+  "sessions.prTab.closeErrorGitLab": "Не удалось закрыть запрос на слияние",
+  "sessions.prTab.reopenErrorGitLab": "Не удалось повторно открыть запрос на слияние",
+  "sessions.prTab.openJobOnGitLab": "Открыть задание в GitLab",
+  "sessions.prTab.closeActionGitLab": "Закрыть запрос на слияние",
+  "sessions.prTab.mergeConflictBodyGitLab": "В этой ветке есть конфликты, которые необходимо разрешить в GitLab или в локальном репозитории перед слиянием.",
+  "sessions.prTab.mergedAlreadyGitLab": "Запрос на слияние объединён",
+  "sessions.prMergeStatus.failedNumberGitLab": "Не удалось выполнить слияние {{ref}}"
 }

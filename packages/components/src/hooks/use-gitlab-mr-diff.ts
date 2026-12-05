@@ -41,17 +41,29 @@ export function useGitLabMrDiff(input: {
     input.headSha
   );
 
-  const remoteRepo: GitLabRepoRef | null =
-    enabled && normalizedRepoPath
-      ? { provider: 'gitlab', baseUrl: normalizedBaseUrl, repoPath: normalizedRepoPath }
-      : null;
+  const remoteRepo = useMemo<GitLabRepoRef | null>(
+    () =>
+      enabled && normalizedRepoPath
+        ? { provider: 'gitlab', baseUrl: normalizedBaseUrl, repoPath: normalizedRepoPath }
+        : null,
+    [enabled, normalizedBaseUrl, normalizedRepoPath]
+  );
 
   const [state, setState] = useState<GitHubPrDiffState>('idle');
   const [commits, setCommits] = useState<GitHubPullRequestCommit[]>([]);
   const [files, setFiles] = useState<GitHubPullRequestFile[]>([]);
   const [mergeBaseSha, setMergeBaseSha] = useState<string | null>(null);
   const [error, setError] = useState<Error | null>(null);
-  const [contentByPath, setContentByPath] = useState<Map<string, GitHubPrFileContent>>(new Map());
+  const [contentByPath, setContentByPath] = useState<Map<string, GitHubPrFileContent>>(
+    () => new Map()
+  );
+
+  const selectionKey =
+    input.selection.type === 'all'
+      ? 'all'
+      : input.selection.type === 'commit'
+        ? `commit:${input.selection.sha}`
+        : `range:${input.selection.startSha}:${input.selection.endSha}`;
 
   const requestKey = JSON.stringify([
     input.machineId,
@@ -60,13 +72,19 @@ export function useGitLabMrDiff(input: {
     input.mrNumber,
     input.baseSha,
     input.headSha,
-    input.selection,
+    selectionKey,
   ]);
   const requestKeyRef = useRef(requestKey);
-  const inFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const contentByPathRef = useRef(contentByPath);
+  const fileInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const changesInFlightRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
+
   useLayoutEffect(() => {
     requestKeyRef.current = requestKey;
   }, [requestKey]);
+  useLayoutEffect(() => {
+    contentByPathRef.current = contentByPath;
+  }, [contentByPath]);
 
   const range = useMemo(() => {
     if (!input.baseRef || !input.headSha) return null;
@@ -79,38 +97,56 @@ export function useGitLabMrDiff(input: {
     });
   }, [commits, input.baseRef, input.baseSha, input.headSha, input.selection]);
 
+  const selectionRef = useRef(input.selection);
+  selectionRef.current = input.selection;
+
   const refresh = useCallback(async () => {
     if (!enabled || !runtime || !input.machineId || !remoteRepo || !input.mrNumber) return;
     const targetKey = requestKey;
+    if (changesInFlightRef.current?.key === targetKey) {
+      return await changesInFlightRef.current.promise;
+    }
+
     setState('loading');
     setError(null);
-    setContentByPath(new Map());
-    inFlightRef.current.clear();
+    const empty = new Map<string, GitHubPrFileContent>();
+    contentByPathRef.current = empty;
+    setContentByPath(empty);
+    fileInFlightRef.current.clear();
 
-    try {
-      const res = await runtime.requestMachineGitHostControl(input.machineId, {
-        action: 'mr-get-changes',
-        remoteRepo,
-        mrNumber: input.mrNumber,
-        selection: input.selection,
-      });
-      if (requestKeyRef.current !== targetKey) return;
-      if (!res.ok) {
-        throw new Error(res.error);
+    const work = (async () => {
+      try {
+        const res = await runtime.requestMachineGitHostControl(input.machineId!, {
+          action: 'mr-get-changes',
+          remoteRepo,
+          mrNumber: input.mrNumber!,
+          selection: selectionRef.current,
+        });
+        if (requestKeyRef.current !== targetKey) return;
+        if (!res.ok) {
+          throw new Error(res.error);
+        }
+        if (!res.mrChanges) {
+          throw new Error('Machine returned an empty GitLab changes payload.');
+        }
+        setCommits(res.mrChanges.commits);
+        setFiles(res.mrChanges.files);
+        setMergeBaseSha(res.mrChanges.mergeBaseSha);
+        setState('ready');
+      } catch (err) {
+        if (requestKeyRef.current !== targetKey) return;
+        setError(err instanceof Error ? err : new Error(String(err)));
+        setState('error');
+      } finally {
+        if (changesInFlightRef.current?.key === targetKey) {
+          changesInFlightRef.current = null;
+        }
       }
-      if (!res.mrChanges) {
-        throw new Error('Machine returned an empty GitLab changes payload.');
-      }
-      setCommits(res.mrChanges.commits);
-      setFiles(res.mrChanges.files);
-      setMergeBaseSha(res.mrChanges.mergeBaseSha);
-      setState('ready');
-    } catch (err) {
-      if (requestKeyRef.current !== targetKey) return;
-      setError(err instanceof Error ? err : new Error(String(err)));
-      setState('error');
-    }
-  }, [enabled, input.machineId, input.mrNumber, input.selection, remoteRepo, requestKey, runtime]);
+    })();
+
+    changesInFlightRef.current = { key: targetKey, promise: work };
+    await work;
+  }, [enabled, input.machineId, input.mrNumber, remoteRepo, requestKey, runtime]);
 
   useEffect(() => {
     if (!enabled) {
@@ -119,8 +155,11 @@ export function useGitLabMrDiff(input: {
       setFiles([]);
       setMergeBaseSha(null);
       setError(null);
-      setContentByPath(new Map());
-      inFlightRef.current.clear();
+      const empty = new Map<string, GitHubPrFileContent>();
+      contentByPathRef.current = empty;
+      setContentByPath(empty);
+      fileInFlightRef.current.clear();
+      changesInFlightRef.current = null;
       return;
     }
     if (input.visible === false) return;
@@ -134,17 +173,28 @@ export function useGitLabMrDiff(input: {
       const headSha = range?.to ?? input.headSha;
       if (!baseSha || !headSha) return;
 
-      const existing = contentByPath.get(file.path);
-      if (existing && (existing.status === 'ready' || existing.status === 'loading')) return;
-      const inflight = inFlightRef.current.get(file.path);
+      const existing = contentByPathRef.current.get(file.path);
+      if (
+        existing &&
+        (existing.status === 'ready' ||
+          existing.status === 'loading' ||
+          existing.status === 'unavailable')
+      ) {
+        return;
+      }
+      const inflight = fileInFlightRef.current.get(file.path);
       if (inflight) return inflight;
 
       const targetKey = requestKey;
-      setContentByPath((prev) => {
-        const next = new Map(prev);
-        next.set(file.path, { status: 'loading' });
-        return next;
-      });
+      const writeEntry = (entry: GitHubPrFileContent) => {
+        setContentByPath((prev) => {
+          const next = new Map(prev);
+          next.set(file.path, entry);
+          contentByPathRef.current = next;
+          return next;
+        });
+      };
+      writeEntry({ status: 'loading' });
 
       const work = (async () => {
         try {
@@ -159,47 +209,34 @@ export function useGitLabMrDiff(input: {
           });
           if (requestKeyRef.current !== targetKey) return;
           if (!res.ok || !res.mrFileContent) {
-            setContentByPath((prev) => {
-              const next = new Map(prev);
-              next.set(file.path, { status: 'unavailable', reason: 'error' });
-              return next;
-            });
+            writeEntry({ status: 'unavailable', reason: 'error' });
             return;
           }
           const payload = res.mrFileContent;
-          setContentByPath((prev) => {
-            const next = new Map(prev);
-            if (payload.status === 'ready') {
-              next.set(file.path, {
-                status: 'ready',
-                oldText: payload.oldText,
-                newText: payload.newText,
-              });
-            } else {
-              next.set(file.path, {
-                status: 'unavailable',
-                reason: payload.reason,
-              });
-            }
-            return next;
-          });
+          if (payload.status === 'ready') {
+            writeEntry({
+              status: 'ready',
+              oldText: payload.oldText,
+              newText: payload.newText,
+            });
+          } else {
+            writeEntry({
+              status: 'unavailable',
+              reason: payload.reason,
+            });
+          }
         } catch {
           if (requestKeyRef.current !== targetKey) return;
-          setContentByPath((prev) => {
-            const next = new Map(prev);
-            next.set(file.path, { status: 'unavailable', reason: 'error' });
-            return next;
-          });
+          writeEntry({ status: 'unavailable', reason: 'error' });
         } finally {
-          inFlightRef.current.delete(file.path);
+          fileInFlightRef.current.delete(file.path);
         }
       })();
 
-      inFlightRef.current.set(file.path, work);
+      fileInFlightRef.current.set(file.path, work);
       await work;
     },
     [
-      contentByPath,
       enabled,
       input.baseSha,
       input.headSha,

@@ -91,11 +91,15 @@ export function resolveSessionLocalFileSource(
   }
 
   if (session.project?.kind === 'gitlab') {
-    return {
-      kind: 'session-worktree',
-      repoKey: deriveRepoIdFromGitLabRepo(session.project.remoteRepo),
-      sessionId: (session.parentSessionId ?? session.id) as SessionId,
-    };
+    try {
+      return {
+        kind: 'session-worktree',
+        repoKey: deriveRepoIdFromGitLabRepo(session.project.remoteRepo),
+        sessionId: (session.parentSessionId ?? session.id) as SessionId,
+      };
+    } catch {
+      return null;
+    }
   }
 
   const repoFullName = resolveSessionRepoFullName(session);

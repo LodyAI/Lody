@@ -15,7 +15,6 @@ import { SessionReadonlyContext } from '../src/components/ai-gui/session-readonl
 import { SessionInfoBar } from '../src/components/sessions/session-info-bar';
 import {
   matchesPrTabUrl,
-  parsePrRepoSearchParam,
   resolveActivePrTab,
 } from '../src/components/sessions/pr-tab-target';
 import {
@@ -169,7 +168,11 @@ describe('linked pull requests panel', () => {
 describe('markdown GitHub PR link interception', () => {
   const renderMarkdown = async (
     text: string,
-    options: { onOpenPrTab?: (target: PrLinkTarget) => void; readonly?: boolean } = {}
+    options: {
+      onOpenPrTab?: (target: PrLinkTarget) => void;
+      canOpenPrTab?: (target: PrLinkTarget) => boolean;
+      readonly?: boolean;
+    } = {}
   ) => {
     await initI18n();
     container = document.createElement('div');
@@ -177,7 +180,7 @@ describe('markdown GitHub PR link interception', () => {
     root = createRoot(container);
     const content = createElement(
       PrLinkProvider,
-      { onOpenPrTab: options.onOpenPrTab },
+      { onOpenPrTab: options.onOpenPrTab, canOpenPrTab: options.canOpenPrTab },
       createElement(MarkdownRenderer, { text })
     );
     await act(async () => {
@@ -231,13 +234,13 @@ describe('markdown GitHub PR link interception', () => {
     }
 
     expect(opened).toEqual([
-      { repoFullName: 'LodyAI/Lody', prNumber: 101 },
-      { repoFullName: 'other-org/other-repo', prNumber: 42 },
-      { repoFullName: 'facebook/react', prNumber: 30000 },
+      { provider: 'github', repoFullName: 'LodyAI/Lody', prNumber: 101 },
+      { provider: 'github', repoFullName: 'other-org/other-repo', prNumber: 42 },
+      { provider: 'github', repoFullName: 'facebook/react', prNumber: 30000 },
     ]);
   });
 
-  it('opens gitlab.com and self-hosted GitLab MR links in-app while respecting provider gating', async () => {
+  it('opens gitlab.com and self-hosted GitLab MR links in-app while respecting canOpenPrTab gating', async () => {
     const opened: PrLinkTarget[] = [];
     const host = await renderMarkdown(
       [
@@ -266,6 +269,24 @@ describe('markdown GitHub PR link interception', () => {
         prNumber: 18,
       },
     ]);
+
+    act(() => root?.unmount());
+    container?.remove();
+    const gatedOpened: PrLinkTarget[] = [];
+    const gatedHost = await renderMarkdown(
+      [
+        'GitHub: https://github.com/LodyAI/Lody/pull/5',
+        'GitLab: https://gitlab.com/org/team/app/-/merge_requests/9',
+      ].join('\n\n'),
+      {
+        onOpenPrTab: (target) => gatedOpened.push(target),
+        canOpenPrTab: (target) => target.provider === 'github',
+      }
+    );
+    const gatedAnchors = Array.from(gatedHost.querySelectorAll<HTMLAnchorElement>('a[href]'));
+    expect(clickLink(gatedAnchors[0]!).defaultPrevented).toBe(true);
+    expect(clickLink(gatedAnchors[1]!).defaultPrevented).toBe(false);
+    expect(gatedOpened).toEqual([{ provider: 'github', repoFullName: 'LodyAI/Lody', prNumber: 5 }]);
   });
 
   it('keeps non-PR links, malformed PR URLs, modifier clicks, and read-only views external', async () => {
@@ -329,7 +350,7 @@ describe('active PR tab resolution and session isolation', () => {
 
   it('opens a cross-repo PR even when its number collides with the session primary PR', () => {
     const tab = resolveActivePrTab({
-      selectedPrTab: { repoFullName: 'other-org/other-repo', prNumber: 42 },
+      selectedPrTab: { provider: 'github', repoFullName: 'other-org/other-repo', prNumber: 42 },
       urlPrNumber: 42,
       urlPrRepo: 'other-org/other-repo',
       latestPr,
@@ -352,7 +373,7 @@ describe('active PR tab resolution and session isolation', () => {
 
   it('opens an arbitrary PR in a session with no repository binding or associated PRs', () => {
     const fromSelection = resolveActivePrTab({
-      selectedPrTab: { repoFullName: 'facebook/react', prNumber: 30000 },
+      selectedPrTab: { provider: 'github', repoFullName: 'facebook/react', prNumber: 30000 },
       associatedPrViews: [],
     });
     expect(fromSelection).toEqual({
@@ -375,7 +396,7 @@ describe('active PR tab resolution and session isolation', () => {
 
   it('marks only the session primary PR as current work PR and only associated PRs as associated', () => {
     const primary = resolveActivePrTab({
-      selectedPrTab: { repoFullName: 'lodyai/lody', prNumber: 42 },
+      selectedPrTab: { provider: 'github', repoFullName: 'lodyai/lody', prNumber: 42 },
       latestPr,
       latestPrNumber: 42,
       latestPrRepoFullName: 'LodyAI/Lody',
@@ -391,7 +412,7 @@ describe('active PR tab resolution and session isolation', () => {
     });
 
     const olderSameRepo = resolveActivePrTab({
-      selectedPrTab: { repoFullName: 'LodyAI/Lody', prNumber: 41 },
+      selectedPrTab: { provider: 'github', repoFullName: 'LodyAI/Lody', prNumber: 41 },
       latestPr,
       latestPrNumber: 42,
       latestPrRepoFullName: 'LodyAI/Lody',
@@ -407,7 +428,7 @@ describe('active PR tab resolution and session isolation', () => {
     });
 
     const unassociatedSameRepo = resolveActivePrTab({
-      selectedPrTab: { repoFullName: 'LodyAI/Lody', prNumber: 99 },
+      selectedPrTab: { provider: 'github', repoFullName: 'LodyAI/Lody', prNumber: 99 },
       latestPr,
       latestPrNumber: 42,
       latestPrRepoFullName: 'LodyAI/Lody',
@@ -421,16 +442,6 @@ describe('active PR tab resolution and session isolation', () => {
       isAssociated: false,
       isCurrentWorkPr: false,
     });
-  });
-
-  it('validates optional prRepo URL params safely including GitLab nested subgroups', () => {
-    expect(parsePrRepoSearchParam('LodyAI/Lody')).toBe('LodyAI/Lody');
-    expect(parsePrRepoSearchParam(' owner/repo ')).toBe('owner/repo');
-    expect(parsePrRepoSearchParam('org/team/sub/service')).toBe('org/team/sub/service');
-    expect(parsePrRepoSearchParam('../repo')).toBeUndefined();
-    expect(parsePrRepoSearchParam('owner/..')).toBeUndefined();
-    expect(parsePrRepoSearchParam('not-a-repo')).toBeUndefined();
-    expect(parsePrRepoSearchParam(123)).toBeUndefined();
   });
 
   it('disambiguates self-hosted GitLab MR tabs via prBaseUrl without colliding with GitHub', () => {
@@ -455,5 +466,7 @@ describe('active PR tab resolution and session isolation', () => {
     });
     expect(matchesPrTabUrl(gitlabTab!, 42, 'org/team/app', 'https://git.corp.internal')).toBe(true);
     expect(matchesPrTabUrl(gitlabTab!, 42, 'org/team/app', 'https://gitlab.com')).toBe(false);
+    // A GitHub URL (`prRepo` without `prBaseUrl`) must never match a GitLab tab.
+    expect(matchesPrTabUrl(gitlabTab!, 42, 'org/team/app', undefined)).toBe(false);
   });
 });

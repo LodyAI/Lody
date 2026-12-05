@@ -287,6 +287,111 @@ export function resolveProjectRemoteRepo(project: unknown): RemoteRepoRef | unde
  * `SessionMeta.isWorktree` is accepted separately for legacy/restored local
  * worktree Sessions whose persisted `ProjectRef` predates `useWorktree`.
  */
+export function isManagedRemoteProject(
+  project: ProjectRef | null | undefined
+): project is Extract<ProjectRef, { kind: 'github' | 'gitlab' }> {
+  return project?.kind === 'github' || project?.kind === 'gitlab';
+}
+
+/** Human-readable repository path across GitHub, GitLab, local-with-remote, or legacy repoFullName. */
+export function resolveProjectRepoLabel(
+  project: unknown,
+  legacyRepoFullName?: string | null
+): string | undefined {
+  const remote = resolveProjectRemoteRepo(project);
+  if (remote) return remote.repoPath;
+  return getTrimmedRepoFullName(legacyRepoFullName);
+}
+
+/**
+ * Reconstruct a normalized `ProjectRef` from persisted `SessionMeta` fields
+ * (supporting GitHub, GitLab, local projects, and legacy `repoFullName`-only metadata).
+ */
+export function resolveProjectFromSessionMeta(
+  meta:
+    | {
+        readonly project?: unknown;
+        readonly repoFullName?: string | null;
+        readonly baseBranch?: string | null;
+        readonly branchName?: string | null;
+      }
+    | null
+    | undefined,
+  preferredBranch?: string | null,
+  defaultBranch = 'main'
+): ProjectRef | undefined {
+  const resolvedDefaultBranch =
+    (typeof preferredBranch === 'string' && preferredBranch.trim()) ||
+    meta?.baseBranch?.trim() ||
+    meta?.branchName?.trim() ||
+    defaultBranch;
+
+  const rawProject = meta?.project as
+    | (
+        | { kind: 'github'; repoFullName?: unknown; branch?: unknown }
+        | { kind: 'gitlab'; remoteRepo?: unknown; branch?: unknown }
+        | {
+            kind: 'local';
+            localProjectId?: unknown;
+            branch?: unknown;
+            githubRepoFullName?: unknown;
+            remoteRepo?: unknown;
+            useWorktree?: unknown;
+          }
+      )
+    | undefined;
+
+  if (rawProject?.kind === 'github') {
+    const repoFullName = getTrimmedRepoFullName(rawProject.repoFullName);
+    if (!repoFullName) return undefined;
+    const projectBranch =
+      typeof rawProject.branch === 'string' && rawProject.branch.trim()
+        ? rawProject.branch.trim()
+        : resolvedDefaultBranch;
+    return { kind: 'github', repoFullName, branch: projectBranch };
+  }
+
+  if (rawProject?.kind === 'gitlab') {
+    const remoteRepo = normalizeRemoteRepoRef(rawProject.remoteRepo);
+    if (!remoteRepo || remoteRepo.provider !== 'gitlab') return undefined;
+    const projectBranch =
+      typeof rawProject.branch === 'string' && rawProject.branch.trim()
+        ? rawProject.branch.trim()
+        : resolvedDefaultBranch;
+    return { kind: 'gitlab', remoteRepo, branch: projectBranch };
+  }
+
+  if (rawProject?.kind === 'local') {
+    if (typeof rawProject.localProjectId !== 'string' || !rawProject.localProjectId.trim()) {
+      return undefined;
+    }
+    const projectBranch =
+      typeof rawProject.branch === 'string' && rawProject.branch.trim()
+        ? rawProject.branch.trim()
+        : typeof preferredBranch === 'string' && preferredBranch.trim()
+          ? preferredBranch.trim()
+          : undefined;
+    const githubRepoFullName =
+      getTrimmedRepoFullName(rawProject.githubRepoFullName) ??
+      getTrimmedRepoFullName(meta?.repoFullName);
+    const remoteRepo = normalizeRemoteRepoRef(rawProject.remoteRepo);
+    return {
+      kind: 'local',
+      localProjectId: rawProject.localProjectId as LocalProjectId,
+      ...(githubRepoFullName ? { githubRepoFullName } : {}),
+      ...(remoteRepo ? { remoteRepo } : {}),
+      ...(projectBranch ? { branch: projectBranch } : {}),
+      ...(typeof rawProject.useWorktree === 'boolean'
+        ? { useWorktree: rawProject.useWorktree }
+        : {}),
+    };
+  }
+
+  const repoFullName = getTrimmedRepoFullName(meta?.repoFullName);
+  if (!repoFullName) return undefined;
+  return { kind: 'github', repoFullName, branch: resolvedDefaultBranch };
+}
+
 export function isDirectLocalProject(project: unknown, sessionIsWorktree?: unknown): boolean {
   if (!project || typeof project !== 'object') {
     return false;

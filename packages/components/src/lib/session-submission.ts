@@ -15,6 +15,7 @@ import {
   getSessionRoomId,
   getMachineRoomId,
   getServerNow,
+  isWorktreeSessionMeta,
   LEGACY_SESSION_HISTORY_BACKEND,
   normalizeSessionTurnInputConfig,
   resolveNewSessionHistoryBackend,
@@ -96,12 +97,7 @@ function buildSessionCreateResult(
   if (payload.projectRun) {
     sessionMeta.projectRun = payload.projectRun;
   }
-  if (
-    payload.isWorktree === true ||
-    payload.project?.kind === 'github' ||
-    payload.project?.kind === 'gitlab' ||
-    payload.project?.useWorktree === true
-  ) {
+  if (isWorktreeSessionMeta(payload)) {
     sessionMeta.isWorktree = true;
   }
   const baseBranch =

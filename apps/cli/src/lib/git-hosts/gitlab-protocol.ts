@@ -1,5 +1,7 @@
 import type {
   GitHostInstanceConfig,
+  GitHubCheckRun,
+  GitHubMergeableState,
   PrStatus,
   SessionPullRequestCiState,
   SessionPullRequestMergeState,
@@ -80,47 +82,85 @@ export function mapGitLabMergeRequestStatus(
   }
 }
 
-export function mapGitLabPipelineStatus(
-  status: string | null | undefined
-): SessionPullRequestCiState | null {
-  switch (status?.toLowerCase()) {
+export type GitLabCiClassification = {
+  status: GitHubCheckRun['status'];
+  conclusion: GitHubCheckRun['conclusion'];
+  compactState: SessionPullRequestCiState | null;
+};
+
+/**
+ * Single source of truth mapping a GitLab pipeline/job/bridge status to both
+ * the full `GitHubCheckRun` shape (MR tab) and the compact Info Bar rollup.
+ */
+export function classifyGitLabCiStatus(
+  rawStatus: string | null | undefined,
+  allowFailure = false
+): GitLabCiClassification | null {
+  switch (rawStatus?.toLowerCase()) {
     case 'success':
-      return 's';
+      return { status: 'completed', conclusion: 'success', compactState: 's' };
     case 'failed':
+      return allowFailure
+        ? { status: 'completed', conclusion: 'neutral', compactState: 's' }
+        : { status: 'completed', conclusion: 'failure', compactState: 'f' };
     case 'canceled':
     case 'cancelled':
-      return 'f';
+      return { status: 'completed', conclusion: 'cancelled', compactState: 'f' };
+    case 'skipped':
+      return { status: 'completed', conclusion: 'skipped', compactState: null };
     case 'running':
+      return { status: 'in_progress', conclusion: null, compactState: 'p' };
     case 'pending':
     case 'created':
     case 'preparing':
     case 'waiting_for_resource':
     case 'scheduled':
     case 'manual':
-      return 'p';
+      return { status: 'queued', conclusion: null, compactState: 'p' };
     default:
       return null;
   }
 }
 
-export function mapGitLabMergeState(args: {
+export function mapGitLabPipelineStatus(
+  status: string | null | undefined
+): SessionPullRequestCiState | null {
+  return classifyGitLabCiStatus(status)?.compactState ?? null;
+}
+
+export type GitLabMergeabilityClassification = {
+  mergeable: boolean | null;
+  mergeableState: GitHubMergeableState;
+  compactState: SessionPullRequestMergeState | null;
+};
+
+/**
+ * Single source of truth mapping GitLab `detailed_merge_status` / legacy
+ * `merge_status` / `has_conflicts` into MR tab mergeability and Info Bar compact state.
+ */
+export function classifyGitLabMergeability(args: {
   detailedMergeStatus?: string | null;
   mergeStatus?: string | null;
   hasConflicts?: boolean | null;
   draft?: boolean | null;
-}): SessionPullRequestMergeState | null {
-  if (args.draft === true) return null;
-  if (args.hasConflicts === true) return 'd';
+}): GitLabMergeabilityClassification {
+  if (args.draft === true) {
+    return { mergeable: false, mergeableState: 'draft', compactState: null };
+  }
+  if (args.hasConflicts === true) {
+    return { mergeable: false, mergeableState: 'dirty', compactState: 'd' };
+  }
 
   switch (args.detailedMergeStatus?.toLowerCase()) {
     case 'mergeable':
-      return 'c';
+      return { mergeable: true, mergeableState: 'clean', compactState: 'c' };
     case 'conflict':
-      return 'd';
+    case 'broken_status':
+      return { mergeable: false, mergeableState: 'dirty', compactState: 'd' };
     case 'need_rebase':
-      return 'h';
+      return { mergeable: false, mergeableState: 'behind', compactState: 'h' };
     case 'ci_still_running':
-      return 'u';
+      return { mergeable: true, mergeableState: 'unstable', compactState: 'u' };
     case 'not_approved':
     case 'discussions_not_resolved':
     case 'ci_must_pass':
@@ -130,25 +170,36 @@ export function mapGitLabMergeState(args: {
     case 'external_status_checks':
     case 'jira_association_missing':
     case 'commits_status':
-      return 'b';
+      return { mergeable: false, mergeableState: 'blocked', compactState: 'b' };
     case 'draft_status':
+      return { mergeable: false, mergeableState: 'draft', compactState: null };
     case 'checking':
     case 'unchecked':
     case 'preparing':
+    case 'cannot_be_merged_recheck':
     case 'not_open':
-      return null;
+      return { mergeable: null, mergeableState: 'unknown', compactState: null };
     default:
       break;
   }
 
   switch (args.mergeStatus?.toLowerCase()) {
     case 'can_be_merged':
-      return 'c';
+      return { mergeable: true, mergeableState: 'clean', compactState: 'c' };
     case 'cannot_be_merged':
-      return 'd';
+      return { mergeable: false, mergeableState: 'dirty', compactState: 'd' };
     default:
-      return null;
+      return { mergeable: null, mergeableState: 'unknown', compactState: null };
   }
+}
+
+export function mapGitLabMergeState(args: {
+  detailedMergeStatus?: string | null;
+  mergeStatus?: string | null;
+  hasConflicts?: boolean | null;
+  draft?: boolean | null;
+}): SessionPullRequestMergeState | null {
+  return classifyGitLabMergeability(args).compactState;
 }
 
 export function parseResetOrRetryAfterMs(headers: Headers, nowMs: number): number | null {

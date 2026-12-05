@@ -149,6 +149,19 @@ export function useSessionMentionSource({
       };
     }
 
+    if (session.project?.kind === 'gitlab' && sessionLocalFileSource?.kind === 'session-worktree') {
+      return {
+        kind: 'github',
+        repoFullName: session.project.remoteRepo.repoPath,
+        issuePrEnabled: false,
+        localWorktree: {
+          machineId: session.machineId,
+          repoKey: sessionLocalFileSource.repoKey,
+          sessionId: sessionLocalFileSource.sessionId,
+        },
+      };
+    }
+
     if (repoFullName) {
       return {
         kind: 'github',

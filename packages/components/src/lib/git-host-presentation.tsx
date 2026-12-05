@@ -44,12 +44,10 @@ export type GitHostPresentation =
   | (GitHostPresentationBase & {
       readonly kind: 'github';
       readonly shortLabel: 'PR';
-      readonly supportsInAppPrTab: true;
     })
   | (GitHostPresentationBase & {
       readonly kind: 'gitlab';
       readonly shortLabel: 'MR';
-      readonly supportsInAppPrTab: true;
     });
 
 const statusToneStyles = stylex.create({
@@ -176,7 +174,6 @@ const PRESENTATIONS: Record<GitHostKind, GitHostPresentation> = {
     kind: 'github',
     displayName: 'GitHub',
     shortLabel: pullRequestShortLabel('github') as 'PR',
-    supportsInAppPrTab: true,
     BrandIcon: Github,
     formatNumber: (n) => formatPullRequestNumber('github', n),
     formatShortRef: (n) => `PR ${formatPullRequestNumber('github', n)}`,
@@ -189,7 +186,6 @@ const PRESENTATIONS: Record<GitHostKind, GitHostPresentation> = {
     kind: 'gitlab',
     displayName: 'GitLab',
     shortLabel: pullRequestShortLabel('gitlab') as 'MR',
-    supportsInAppPrTab: true,
     BrandIcon: GitLabIcon,
     formatNumber: (n) => formatPullRequestNumber('gitlab', n),
     formatShortRef: (n) => `MR ${formatPullRequestNumber('gitlab', n)}`,

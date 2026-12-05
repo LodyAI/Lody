@@ -7598,5 +7598,13 @@
   "sessions.prTab.approvalError": "Impossible de mettre à jour l’approbation",
   "sessions.prTab.resolveDiscussionError": "Impossible de mettre à jour la discussion",
   "sessions.detailTabs.mr": "MR",
-  "sessions.detailTabs.mergeRequest": "Demande de fusion"
+  "sessions.detailTabs.mergeRequest": "Demande de fusion",
+  "sessions.prTab.rebaseScheduled": "Rebase planifié sur GitLab",
+  "sessions.prTab.closeErrorGitLab": "Impossible de fermer la demande de fusion",
+  "sessions.prTab.reopenErrorGitLab": "Impossible de rouvrir la demande de fusion",
+  "sessions.prTab.openJobOnGitLab": "Ouvrir le job sur GitLab",
+  "sessions.prTab.closeActionGitLab": "Fermer la demande de fusion",
+  "sessions.prTab.mergeConflictBodyGitLab": "Cette branche présente des conflits qui doivent être résolus sur GitLab ou dans votre dépôt local avant de fusionner.",
+  "sessions.prTab.mergedAlreadyGitLab": "Demande de fusion fusionnée",
+  "sessions.prMergeStatus.failedNumberGitLab": "Échec de la fusion de {{ref}}"
 }
