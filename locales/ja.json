@@ -7801,5 +7801,21 @@
   "cloudMachines.compute.errorFallback": "クラウドマシンでエラーが発生しました。再起動（復帰）を試すか、削除して作成し直してください。",
   "cloudMachines.schedules.upgrade": "スケジュールを使用するには、このクラウドマシンを更新してください。",
   "cloudMachines.schedules.offlineRequired": "クラウドマシンのスケジュールを保存または更新する前にインターネットに接続してください。",
-  "cloudMachines.schedules.syncFailed": "クラウドマシンのスケジュールアラームを同期できませんでした。接続を確認して再試行してください。"
+  "cloudMachines.schedules.syncFailed": "クラウドマシンのスケジュールアラームを同期できませんでした。接続を確認して再試行してください。",
+  "settings.nativeEngine.label": "実験的機能：ネイティブエンジン",
+  "settings.nativeEngine.helperCloud": "このコンピューターの暗号化ワークスペースをネイティブエンジンで同期します。",
+  "settings.nativeEngine.helperLocal": "このコンピューターのワークスペースデータをネイティブエンジンで保存します。",
+  "settings.nativeEngine.environment": "環境変数で設定されています。",
+  "settings.nativeEngine.restartPending": "変更を適用するには Lody を再起動してください。",
+  "settings.nativeEngine.restartNote": "変更は Lody の再起動後に適用されます。",
+  "settings.nativeEngine.restart": "今すぐ再起動",
+  "settings.nativeEngine.remote": "Lody により一時的にオフになっています。",
+  "nativeEngine.remoteDisabled.title": "ネイティブエンジンをオフにするには Lody を再起動してください",
+  "nativeEngine.remoteDisabled.description": "Lody が実験的なネイティブエンジンをオフにしました。データは保持され、再起動時に元の方式へ戻ります。",
+  "bugReport.nativeDiagnosticsInclude": "ネイティブエンジンの診断情報を含める",
+  "bugReport.nativeDiagnosticsHint": "件数、イベントからの経過分数、状態のみです。内容、鍵、トークン、ID は含みません。これが実際に送信される内容です。",
+  "bugReport.nativeDiagnosticsPreview": "送信内容を表示",
+  "bugReport.nativeDiagnosticsUploading": "ネイティブエンジンの診断情報をアップロード中です。このウィンドウは閉じてもかまいません。",
+  "bugReport.nativeDiagnosticsFailed": "レポートは保存されましたが、ネイティブエンジンの診断情報を添付できませんでした。再試行してください。",
+  "bugReport.nativeDiagnosticsUploaded": "ネイティブエンジンの診断情報をアップロードしました。"
 }

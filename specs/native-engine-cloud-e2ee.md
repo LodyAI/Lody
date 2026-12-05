@@ -145,6 +145,66 @@ everything that was uploaded. The legacy store catches up from the cloud. The
 existing write-back hands the legacy store only the rows that were never
 uploaded, so the legacy path uploads them.
 
+For an encrypted workspace, switching off always takes effect, also while the
+engine still holds rows it could not upload. The daemon writes them back into its
+legacy store, and the legacy client uploads them. Limit, approved by the owner in
+the coordination session on 2026-12-03: this happens only when the engine is
+turned off with such a backlog. The backlog can hold rows the desktop's writer
+wrote; the daemon's legacy client then uploads them under the machine's
+signature. Both identities belong to the same member, but the signer of those
+rows becomes the machine.
+
+**Turning native on.** A legacy store can hold writes its remote never
+confirmed (written offline, or refused). They are not lost or hidden when the
+engine takes over. Each process replays its own: the daemon queues them under its
+machine writer, and the desktop hands them to main as ordinary writes, which main
+checks with its Session write rules and queues under the desktop writer. Writes
+the remote already confirmed are never re-signed. A Session's turns are replayed
+only once the engine holds the history the remote confirmed, so they land after
+it; until then they wait, and while offline such a Session can briefly show
+without them. Limit: the desktop replays its Meta edits as new metadata commands,
+stamped when they are replayed, so an offline edit can overwrite a later edit of
+the same field made on another device in between. The daemon imports its own
+with their original clocks.
+
+**Rollback controls and diagnostics.** The owner approved these in the
+coordination session on 2026-11-30, so problems after release are visible and
+reversible.
+
+- _Environment variables._ `LODY_NATIVE_WORKSPACE_META` and `LODY_NATIVE_E2EE`
+  are the only way to turn the engine on, for development and tests. Main
+  resolves the switch once per start and hands the result to its daemon. A change
+  applies after a restart; turning the engine off takes the path above.
+- _Setting, hidden._ Desktop Settings had an "Experimental: native engine"
+  switch, stored on the device. The owner decided in the coordination session on
+  2026-12-04 to show it to nobody, team members included, so users do not turn
+  the engine on out of curiosity. A value saved earlier no longer turns the
+  engine on, because nobody could see that it is on: the next start after the
+  upgrade runs legacy and takes the path above. Any user-facing way to turn the
+  engine on, this setting included, needs the owner's approval first.
+- _Remote switch (cloud builds only)._ `nativeEngine:getSwitch` returns
+  `{ disabled }`, one global flag with no permission logic. "Disabled" wins
+  over the environment variables. The desktop caches the last value, so offline
+  starts keep it; until it first receives one, the environment variables decide.
+  A running engine applies it on the next start and asks the user to restart.
+  Local builds make no product-cloud request and have no remote switch.
+- _Diagnostics._ The machine bug report gains a native engine section: the switch
+  and its source; the engine version and connection state; host launches,
+  takeovers, disconnects, reconnects, stalls, migration and write-back failures, with
+  whole minutes since the latest ones; the host's hardening records; and, for the
+  reported workspace, the live transport requested and each remote's health,
+  pending, sealed and unsealed outbox rows, blocked rooms, open failures and the
+  class of its last error (`tls_untrusted`, `network`, `auth`, `server` or
+  `other`, classified on the device; the error's text is never sent). It
+  holds only counts, minutes, states and short codes, never IDs, absolute times,
+  key material, plaintext, tokens, URLs or free-text errors. Encrypted
+  workspaces' reports carry this section alone (section 6). From the engine's
+  sync counters (0.2.0-next.2) it also reports each remote's live rooms by the
+  transport they actually use, WebSocket-to-SSE fallbacks and WebSocket
+  reconnects, whole minutes since its last successful pull and push, and the
+  workspace's open failures by reason (decryption, signature, unadmitted writer,
+  missing key, no provider). An engine without them leaves these out.
+
 ### 5. Encrypted workspaces: the engine does the crypto
 
 The engine seals, signs and opens content itself, using the SDK keyring
@@ -303,6 +363,17 @@ same-user only, and writer-bound.
 **Logs and diagnostics.** Engine errors and diagnostics must not carry
 plaintext.
 
+**Bug report diagnostics metadata.** A bug report filed from an encrypted
+workspace on the desktop may upload native engine diagnostics: counts, whole
+minutes since events, states and each remote's last-error class from a fixed
+list, with no content, keys, tokens, IDs, absolute times or error text. The
+error class is a state field within the scope the owner approved on
+2026-11-30, added in the coordination session on 2026-12-04. The user sends it deliberately and sees the exact text first,
+included by default and removable with one click. The server accepts this
+attachment, and no other, from encrypted workspaces, under a strict shape and
+size limit (`@lody/cloud-api/native-engine-diagnostics`). The owner approved
+this on 2026-11-30.
+
 ### 7. Roost
 
 Roost and native cloud sync **coexist**; neither migrates into the other in
@@ -353,12 +424,12 @@ predates most of them.
 The line counts are rough Lody product-code estimates and exclude the SDK.
 Encrypted workspaces ship first (owner decision 2).
 
-| Phase | Scope | Acceptance | Rollback | Lines |
-| ----- | ----- | ---------- | -------- | ----- |
-| 0 | Prove format equality. Land K0–K2, S1–S4 and E1 in a release. | Keyring frames open in the real `@lody/e2ee-core`, and core frames open in the keyring. Coverage: Loro and Flock updates and snapshots, rotation with old-epoch reads, held sealing, authors revoked later, and tampered AAD, document or epoch. Recorded plaintext and encrypted frames from the product client and the server writers. | None needed. | ~400 (tests) |
-| 1 | **Encrypted** workspaces on desktop and daemon, behind their own switch: the sync core (remotes after admission, token provider, live interest, legacy adoption, terminal drain), the install and notification table, pending-wipe cleanup, and renderer read gating. | Private E2E with a native device: persistence, snapshots, recovery, collaboration, the canary egress audit; layer-B `skew-convex-slow` (live rotation) and `transient-503`. A mixed native desktop and JS Web device. Host kill and handoff with reinstall. Removal while the host is down. | Switch off: the legacy store re-syncs from the cloud and unuploaded rows are written back. | ~1700 |
-| 2 | Plaintext cloud workspaces on the same core. | CLOUDSYNC-001 and the cloud journeys with native on; layer-B WAN profiles; W6 clock skew; switch off and on again. | Same as phase 1. | ~500 |
-| 3 | Default on after soak, then remove the legacy desktop and daemon path. Web and mobile are unchanged. | Full `verify:release`. | Release revert. | net negative |
+| Phase | Scope                                                                                                                                                                                                                                                                 | Acceptance                                                                                                                                                                                                                                                                                                                               | Rollback                                                                                                                                                 | Lines        |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| 0     | Prove format equality. Land K0–K2, S1–S4 and E1 in a release.                                                                                                                                                                                                         | Keyring frames open in the real `@lody/e2ee-core`, and core frames open in the keyring. Coverage: Loro and Flock updates and snapshots, rotation with old-epoch reads, held sealing, authors revoked later, and tampered AAD, document or epoch. Recorded plaintext and encrypted frames from the product client and the server writers. | None needed.                                                                                                                                             | ~400 (tests) |
+| 1     | **Encrypted** workspaces on desktop and daemon, behind their own switch: the sync core (remotes after admission, token provider, live interest, legacy adoption, terminal drain), the install and notification table, pending-wipe cleanup, and renderer read gating. | Private E2E with a native device: persistence, snapshots, recovery, collaboration, the canary egress audit; layer-B `skew-convex-slow` (live rotation) and `transient-503`. A mixed native desktop and JS Web device. Host kill and handoff with reinstall. Removal while the host is down.                                              | Switch off (environment variables, or the remote switch on cloud builds): the legacy store re-syncs from the cloud and unuploaded rows are written back. | ~1700        |
+| 2     | Plaintext cloud workspaces on the same core.                                                                                                                                                                                                                          | CLOUDSYNC-001 and the cloud journeys with native on; layer-B WAN profiles; W6 clock skew; switch off and on again.                                                                                                                                                                                                                       | Same as phase 1.                                                                                                                                         | ~500         |
+| 3     | Default on after soak, then remove the legacy desktop and daemon path. Web and mobile are unchanged.                                                                                                                                                                  | Full `verify:release`.                                                                                                                                                                                                                                                                                                                   | Release revert.                                                                                                                                          | net negative |
 
 The private harness has no native device actor yet; phase 1 adds one.
 

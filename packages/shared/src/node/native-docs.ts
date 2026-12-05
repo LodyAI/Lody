@@ -77,6 +77,12 @@ export const NATIVE_WRITE_SOURCE = 'native';
 export interface LegacyDoc {
   readonly snapshot: Uint8Array;
   readonly version: Readonly<Record<string, number>>;
+  /**
+   * Operations beyond what the replica's remote confirmed, as a Loro update.
+   * They are queued for upload under this process's writer, as the legacy
+   * client would have sent them next; the snapshot imports as synced.
+   */
+  readonly unsynced?: Uint8Array;
 }
 
 /** Whether a source's replica of a document was already migrated. */
@@ -107,6 +113,14 @@ export async function importLegacyDoc(
   const legacy = await load();
   if (legacy) {
     await createDocRoom(client, namespace, docId);
+    const unsynced = legacy.unsynced;
+    if (unsynced?.byteLength)
+      await withNativeWriter(client, namespace, () =>
+        client.importRoomState(namespace, docRoom(docId), {
+          updates: [unsynced],
+          ...nativeLocalImportOptions(client, namespace),
+        })
+      );
     await client.importRoomState(namespace, docRoom(docId), { snapshot: legacy.snapshot });
     const { version } = await client.inspectDocCausal(namespace, docRoom(docId));
     const missing = Object.entries(legacy.version).filter(

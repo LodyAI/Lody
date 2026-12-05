@@ -25,6 +25,7 @@ import type { DesktopLaunchEvent } from './services/desktop-launch-buffer'
 import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
 import { registerIpcServices } from './ipc/register-services'
+import { initNativeEngineSwitch } from './native-engine-switch'
 import {
   openMainWindow,
   openOrFocusMainWindow,
@@ -109,6 +110,7 @@ type E2EGlobal = typeof globalThis & {
 }
 
 export function startApplication(executionHost?: DesktopExecutionHost): void {
+  initNativeEngineSwitch()
   const createShellRuntime = () =>
     makeApplicationRuntime(LoginShellCacheLive.pipe(Layer.provide(loginShellEnvLayer())), {
       recover: recoverLoginShellCacheShutdown,

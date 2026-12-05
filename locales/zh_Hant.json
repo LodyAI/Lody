@@ -7801,5 +7801,21 @@
   "cloudMachines.compute.errorFallback": "雲端機器發生錯誤。請嘗試重新喚醒，或移除後重新建立。",
   "cloudMachines.schedules.upgrade": "請升級此雲端機器版本後再使用排程任務。",
   "cloudMachines.schedules.offlineRequired": "請連線至網際網路後再儲存或更新雲端機器排程任務。",
-  "cloudMachines.schedules.syncFailed": "無法同步雲端機器排程鬧鐘，請檢查網路後重試。"
+  "cloudMachines.schedules.syncFailed": "無法同步雲端機器排程鬧鐘，請檢查網路後重試。",
+  "settings.nativeEngine.label": "實驗：原生引擎",
+  "settings.nativeEngine.helperCloud": "這台電腦上的加密工作區透過原生引擎同步。",
+  "settings.nativeEngine.helperLocal": "這台電腦上的工作區資料由原生引擎儲存。",
+  "settings.nativeEngine.environment": "已由環境變數設定。",
+  "settings.nativeEngine.restartPending": "重新啟動 Lody 後生效。",
+  "settings.nativeEngine.restartNote": "變更在重新啟動 Lody 後生效。",
+  "settings.nativeEngine.restart": "立即重新啟動",
+  "settings.nativeEngine.remote": "Lody 已暫時關閉。",
+  "nativeEngine.remoteDisabled.title": "重新啟動 Lody 以完成關閉原生引擎",
+  "nativeEngine.remoteDisabled.description": "Lody 關閉了實驗性原生引擎。資料都會保留，重新啟動後切回原來的路徑。",
+  "bugReport.nativeDiagnosticsInclude": "附帶原生引擎診斷",
+  "bugReport.nativeDiagnosticsHint": "只有計數、事件距今的分鐘數和狀態，不含內容、金鑰、token 或 ID。下面就是實際傳送的內容。",
+  "bugReport.nativeDiagnosticsPreview": "查看將要傳送的內容",
+  "bugReport.nativeDiagnosticsUploading": "原生引擎診斷正在上傳，可以關閉此視窗。",
+  "bugReport.nativeDiagnosticsFailed": "報告已儲存，但原生引擎診斷沒能附上。請重試上傳。",
+  "bugReport.nativeDiagnosticsUploaded": "原生引擎診斷已上傳。"
 }

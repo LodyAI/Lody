@@ -6,6 +6,7 @@ import {
   SessionCreateReceipts,
   type CreateScope,
 } from '../../plugins/session-create-receipts';
+import { isNativeMigrationDeferred } from '@lody/shared/native-legacy-backlog';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
 import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
@@ -165,6 +166,7 @@ import {
   getLoroRepoStorageBaseDir,
   hasPersistedCatalogRemoteState,
   createDocumentRemoteCursorStore,
+  cliLegacyConfirmedVersions,
   createCliIncompleteRecoveryStore,
   createSqliteRepoMaintenanceStore,
   ProcessDocumentRemoteCursorStore,
@@ -393,6 +395,7 @@ import {
   withTimeout,
 } from './timeout-utils';
 import { FlockSyncUnavailableError } from './flock-sync-errors';
+import { Flock } from '@loro-dev/flock-wasm';
 import { ConcurrentQueue } from '../concurrent-queue';
 import type { CliSqliteRepoStore } from './sqlite-repo-store';
 import type { NativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
@@ -405,6 +408,7 @@ import {
 import { systemBackupExcluder, type BackupExcluder } from '@lody/shared/node/backup-exclusion';
 import { mentionsSqliteBusy, sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
 import type { CloudBillingPort, CloudStreamsTokenPort } from '@lody/platform';
+import { recordNativeEvent } from '@lody/shared/node/native-diagnostics';
 
 /**
  * A local SQLite flush that finishes under this budget is routine; only a
@@ -1172,6 +1176,23 @@ export class LoroDocumentManager {
   /** Native Workspace Meta owner; released after the repo on destroy. */
   private nativeMeta: NativeWorkspaceMeta | null = null;
 
+  /**
+   * Workspace Meta as raw Flock bytes when the engine holds it; null under legacy
+   * Meta, where `repo.getMeta()` is the Meta Flock. Workspace bundles use this.
+   */
+  get nativeWorkspaceMeta() {
+    const meta = this.nativeMeta;
+    if (!meta) return null;
+    return {
+      exportFile: () => meta.exportFile(),
+      async update(edit: (meta: Flock) => Promise<void>) {
+        const flock = Flock.fromFile(await meta.exportFile());
+        await edit(flock);
+        await meta.importFile(flock.exportFile());
+      },
+    };
+  }
+
   /** Reader interest belongs to the daemon, never to a discovery request. */
   isEncryptedWorkspace(): boolean {
     return this.encryptedWorkspace !== undefined;
@@ -1351,6 +1372,7 @@ export class LoroDocumentManager {
     let nativeMeta: NativeWorkspaceMeta | null = null;
     try {
       const createRepoStartMs = Date.now();
+      const encryptedWorkspace = options.encryptedWorkspace;
       const native = (await usesNativeWorkspaceMetaFor(
         workspaceId,
         !!options.encryptedWorkspace,
@@ -1361,8 +1383,21 @@ export class LoroDocumentManager {
             cliSqliteRepoStore.storageAdapter,
             cliSqliteRepoStore.dbPath,
             logger,
-            options.encryptedWorkspace
-          )
+            encryptedWorkspace && {
+              attachNativeEngine: (client, dataDir) =>
+                encryptedWorkspace.attachNativeEngine(client, dataDir),
+              confirmed: cliLegacyConfirmedVersions(cliSqliteRepoStore, () =>
+                encryptedWorkspace.bucketId()
+              ),
+            }
+          ).catch((error: unknown) => {
+            if (!isNativeMigrationDeferred(error)) throw error;
+            logger.warn(
+              `[${workspaceId}] Native engine deferred (${(error as Error).message}): ` +
+                'this start stays on the legacy path and the next start migrates'
+            );
+            return undefined;
+          })
         : undefined;
       nativeMeta = native?.meta ?? null;
       const repoOptions = {
@@ -1389,14 +1424,21 @@ export class LoroDocumentManager {
           )
       );
       const createdRepo = repo;
-      if (!externalMeta && !options.encryptedWorkspace)
+      if (!externalMeta)
         await writeBackNativeWorkspaceMeta(
           workspaceId,
           createdRepo,
           cliSqliteRepoStore.storageAdapter,
           cliSqliteRepoStore.dbPath,
-          logger
-        );
+          logger,
+          !!options.encryptedWorkspace
+        ).catch((error: unknown) => {
+          recordNativeEvent('writeBackFailure');
+          logger.warn(
+            `[${workspaceId}] Native Workspace Meta write-back failed; retrying on next start: ${formatErrorMessage(error)}`
+          );
+          throw error;
+        });
       logger.debug(`[${workspaceId}] LoroRepo created in ${Date.now() - createRepoStartMs}ms`);
       // Presence is produced locally regardless of remote sync so local-first
       // renderers get machine/session liveness over the data plane; the cloud

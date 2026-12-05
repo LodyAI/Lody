@@ -7,8 +7,40 @@ legacy Meta Flock replicas. Binding rules live in
 the decisions and rejected alternatives are in the
 [decision note](../notes/implemented/architecture/2026-11-19-native-workspace-meta.md).
 
-The mode is opt-in with `LODY_NATIVE_WORKSPACE_META=1`, read by both the daemon and
-desktop main. It applies to the local platform's unencrypted workspaces, and, in
+The mode is opt-in and, by the owner's decision of 2026-12-04, reachable only
+through the environment variables `LODY_NATIVE_WORKSPACE_META` and (cloud builds)
+`LODY_NATIVE_E2EE`, for development and tests. The "Experimental: native engine"
+row in Settings > General > Advanced is shown to nobody
+(`NATIVE_ENGINE_SETTING_AUDIENCE`), and a value it stored earlier in
+`<data dir>/native-engine.json` no longer turns the engine on
+(`NATIVE_ENGINE_SETTING_ENABLES`), so nobody runs the engine without seeing it.
+Desktop main resolves the switch once at startup (`native-engine-switch.ts`). A
+remote "disabled" wins over everything: a signed-in cloud window reads
+`nativeEngine:getSwitch` (capability `cloudSync`) and main caches the last value
+in the same file, so offline starts keep it. Local builds make no such request. A remote "disabled" that reaches a running
+native engine asks the user to restart. The machine bug report carries a
+`native-engine.json` section (`native-diagnostics.ts`, the v1 shape in
+`@lody/cloud-api/native-engine-diagnostics`): the switch and its source, engine
+version and connection state, this process's host lifecycle counts and
+migration or write-back failures with whole minutes since the latest ones, the
+host's hardening records, and for the reported workspace the live transport
+requested and each remote's outbox counts, blocked rooms, open failures and
+last-error class (`classifyRemoteError`: `tls_untrusted`, `network`, `auth`,
+`server` or `other`, from the engine's text, which stays on the device). With
+the engine's `diagnostics` capability it adds, from `getDiagnostics` matched to
+each remote by its id (which is not sent), live rooms per transport,
+WebSocket-to-SSE fallbacks and reconnects, whole minutes since the last pull and
+push (null when none since the engine started), and the workspace's open
+failures by reason; without the capability, or if the call fails, those fields
+are left out and the rest of the report is unchanged. It
+holds counts, minutes, states and short codes only; never add IDs, absolute
+times, key material, plaintext, tokens, URLs or the engine's free-text errors.
+An encrypted workspace's desktop report attaches desktop main's copy alone,
+after the user previews it (`app.collectNativeDiagnostics`). Main hands the result, with its source, to
+every CLI process it launches, so the daemon never disagrees with main until the
+next start. A change therefore applies after a restart; turning the switch off
+takes the write-back path below on that start. A standalone CLI reads only the
+environment variables. The mode applies to the local platform's unencrypted workspaces, and, in
 the cloud composition, to encrypted workspaces as phase 1 of the
 [native engine cloud/E2EE Spec](../../specs/native-engine-cloud-e2ee.md) wires
 them in (see [Encrypted workspaces](#encrypted-workspaces)). The settings page does
@@ -35,26 +67,32 @@ flowchart LR
   calls `ensureEngineHost`, closes its own client and exits when the engine idles out
   sixty seconds after the last connection closes. A second launch loses `files.lock`
   and exits.
-  Before anything else, it closes the descriptors it inherited and calls the
-  engine's `hardenHostProcess`. That sets a zero core-file limit, and on Linux it
-  also makes the process undumpable, so a crash leaves no core file holding keys.
-  The result, with no key material, is appended to `host.log` in the data
-  directory; the launch ignores the host's stdio.
-  The host is started by `startDetachedProcessLegacy`, which gives it none of
-  the launcher's descriptors or handles. Otherwise the long-lived host would keep
-  whatever started Lody (a test runner, a script, an IDE) waiting for
-  end-of-file until it idles out. Electron main leaves what it inherited
-  without close-on-exec, and the host cannot tell those from its runtime's own.
-  On Linux and macOS the launch maps every descriptor slot from 3 up to the
-  launcher's highest open one to /dev/null. On Windows libuv starts every child
-  with handle inheritance on, so the host is started through PowerShell's
-  `Start-Process` (ShellExecuteEx), which passes no handles; PowerShell exits
-  once the host has started.
+  Before anything else, it calls the engine's `hardenHostProcess`. That sets a
+  zero core-file limit, and on Linux it also makes the process undumpable, so a
+  crash leaves no core file holding keys. The result, with no key material, is
+  appended to `host.log` in the data directory.
+  The host is started by the engine's `spawnDetachedHost`, which gives it none of
+  the launcher's descriptors or handles, only stdio on the null device. Otherwise
+  the long-lived host would keep whatever started Lody (a test runner, a script,
+  an IDE) waiting for end-of-file until it idles out: Electron main leaves what it
+  inherited without close-on-exec, and on Windows libuv would start the host with
+  handle inheritance on. On POSIX the host gets its own session and no descriptor
+  above stderr; on Windows `CreateProcessW` passes it only the null device, with
+  no console, in a new process group. The daemon loads the engine package itself;
+  desktop main, whose bundle does not ship it, loads the embedded CLI's copy from
+  the CLI entry (`bundledNativeRepoHostLauncher`).
 - **Connection.** [`connectNativeRepo`](../../packages/shared/src/node/native-repo.ts)
-  is process-wide and memoized per data directory. If no endpoint answers, it launches
-  the host (the daemon with its own Node, desktop main with the embedded CLI runtime)
-  and waits for publication. Its reconnect factory never gives up: after a host crash,
-  whichever process reconnects first relaunches the host. Neither side ever stops the
+  is process-wide and memoized per data directory. If nothing holds `files.lock` (or
+  only a dead host's `engine.json` remains), it launches the host once (the daemon
+  with its own Node, desktop main with the embedded CLI runtime) and waits up to ten
+  seconds for publication. A holder that is still starting or stopping
+  (`EngineNotServingError`) is waited for, never joined by a second launch: the
+  engine bounds both phases (30 s each), and the host runs with `exitOnStall`, so
+  one past its limit records `engine.stalled.json` and exits, releasing the lock.
+  A stalled holder is counted (`hostStall`) and the attempt fails; the next one
+  launches. Only an earlier build's host gets a longer bounded wait, for this
+  build's host to take it over. Its reconnect factory never gives up: after a host
+  crash, whichever process reconnects first relaunches the host. Neither side ever stops the
   host, so one side quitting does not affect the other.
 - **Renderer.** A window never sees the engine. Main admits only the local
   platform's single workspace and exposes `available/open/release/commit/importLegacy`
@@ -401,13 +439,23 @@ clear before opening its legacy replica. Missing engine storage or a write-back
 error retains the marker and refuses the stale workspace, so the next start can
 retry.
 
-An encrypted workspace is not written back: its legacy store re-syncs from the
-cloud. What the cloud lacks is the engine's outbox. Neither the daemon nor main
-can upload another process's rows, because only the connection that installed a
-writer's key may seal for it, so switching off does not take effect while the
-namespace still holds rows not yet uploaded (`nativeEncryptedPendingUpload`). That
-process keeps the workspace native, logs why, and uploads; a later start honors
-the switch. Nothing is started where the engine was never used.
+An encrypted workspace switched off runs legacy at once. If its namespace still
+holds rows not yet uploaded (`nativeEncryptedPendingUpload`), or the CLI imported
+its replica (the marker file), the daemon writes the engine's state back into
+its legacy replica. The engine counts pending rows per remote, so a namespace
+whose content remote was never configured (a first native start offline) would
+read as empty: the attachment keeps a local row in the never-synced migrations
+room until the first configuration, and while it is there the namespace counts
+as holding unuploaded rows. A missing Meta room is skipped. Meta and owned Flocks merge by clock, and a document is
+written only when the engine holds operations the replica lacks. The legacy
+client then uploads them. The rows also stay in the namespace, so a later start
+repeats the check without growing the replica. The start-up log names the
+backlog per remote (counts, health, last error with URL queries removed, and
+blocked rooms as a hash of their id). Limit, approved by the owner on
+2026-12-03 ([Spec](../../specs/native-engine-cloud-e2ee.md)): the backlog may
+hold rows the desktop's writer wrote, which the daemon's legacy client then
+uploads under the machine's signature. Nothing is started where the engine was
+never used.
 
 ## Encrypted workspaces
 
@@ -433,8 +481,22 @@ install (attach, refresh or reconnect) configures it until a content token is
 issued; offline edits stay queued meanwhile. The host connection stays up while
 the network is down, so no reconnect follows the network's return. An
 unconfigured remote is therefore retried on its own backoff from 1 s, doubling to
-five minutes, until it is configured or the attachment closes. A refresh restarts
-the backoff.
+30 seconds, until it is configured or the attachment closes: until then nothing
+uploads or pulls, so a longer cap held offline writes for minutes after the
+network returned. A refresh restarts the backoff. Desktop main logs the first
+failed attempt and every tenth (`content remote not configured yet`). A failed
+key install (the account not open yet) no longer fails the attachment, so
+admission does not send a window to the legacy path for its whole run: the
+writer stays pending as after a host restart, the install is retried on the same
+backoff and on every refresh, and a write waits for the writer like any write in
+a restart window (`NATIVE_WRITER_WAIT_MS`). The engine refuses a write whose
+writer is not bound on this connection, so a write past that wait fails visibly,
+as an encrypted send does while the account cannot sign. Main logs the first
+failed install and every tenth (`engine keys not installed yet`). A daemon start
+that still has to import its replica writes under that writer too, so with the
+keys not installed it defers instead (`NativeMigrationDeferredError`): that start
+stays on the legacy path and a later one migrates, as when the content bucket is
+not known yet. A migrated workspace opens without writing.
 
 The engine answers reads from its local copy, so a room only another device wrote
 reads empty until something pulls it. Once the remote is configured, the
@@ -570,11 +632,61 @@ priority. That only matters when two different members share one host and one is
 downgraded: the personal device and machine identity of one installation
 normally belong to the same member and change role together.
 
-Limits: an encrypted namespace does not import the legacy local store. It
-bootstraps from the cloud, because re-uploading imported state would sign
-other authors' ops as this device. Content tokens are per remote, not per writer;
-the gateway checks only the token's scope today, and per-writer tokens become an
-SDK gap if the host ever enforces submitter = signer.
+The daemon imports its legacy encrypted replica when the engine first opens the
+workspace. What the legacy remote confirmed (each stream's cursor lower bound,
+`cliLegacyConfirmedVersions`) imports as synced; the rest is queued under the
+daemon's machine writer, exactly what the legacy client would have uploaded
+next, so a write made offline or refused reaches other devices once the remote
+accepts it, and nothing already confirmed is re-signed. A stream with no cursor
+was never synced and is queued whole. Cursors are keyed by the content bucket,
+which is read at each lookup: the live token's, or before the first token the one
+encrypted bucket the replica's own cursors recorded. When neither is known, no
+lookup guesses (`LegacyConfirmationUnavailableError`): the daemon attaches
+nothing and runs that start on the legacy path, migrating on a later start, and a
+desktop window retries its replay until the bucket is known.
+
+A desktop window replays its own legacy replica's backlog through main
+(`replayRendererLegacyBacklog`): main still refuses the replica as an import,
+and an encrypted desktop has no local plane to the daemon. `replayLegacyBacklog`
+cuts each room the same way and sends what is unconfirmed as the window's
+ordinary writes: Meta rows as metadata commands, named Flocks and Schedule or
+Preview comment documents as their usual commits. Every Session waits for a
+completed pull (`sessionVersion` reports it; a stream the remote does not hold
+completes empty), and one the legacy remote confirmed also until the engine's
+version covers that, so a turn never lands ahead of, or repeats, the history it
+followed; then new
+turns, new permission answers on existing turns (`respondPermission`, never a
+whole-turn replacement), receipts, and queued inputs that have not become turns
+are sent as checked patches. Other changes to existing turns are left as they
+are and counted. Main applies its Session write rules and
+`authorizeSessionPatch`, and queues under the desktop writer.
+
+Each item is replayed, refused for good, or deferred. Only a recognized refusal
+is final (`isPermanentReplayRefusal`: main's Session or patch rules, an invalid
+write, a refused metadata command, a deleted Session); anything else is retried.
+While items are deferred and the window is open, `replayLegacyBacklogUntilDone`
+runs again as soon as the content remote replicates (`waitForContentRemote`), or
+after a backoff bounded at five minutes; a retry covers only the rooms the
+previous round deferred (`deferredScope`). A round that defers nothing settles
+`replica-done`, after which no start reads the replica's documents. A confirmed
+Session the remote no longer holds, or Meta marks deleted, is refused as
+`session_deleted` instead of waiting forever. Settled items are kept per renderer
+source in the migrations room (`readLegacyBacklogProgress`), so a write-back
+resets them with every other marker and a later enable replays what the replica
+holds then. A window that opens the replica on the legacy path (switch off, or
+a refusal) first records that in local storage (`markLegacyReplicaUse`); the
+next replay on the engine then asks main to restart (`beginLegacyBacklog`
+`restart`, `resetLegacyBacklogProgress`) and reads the whole replica again, so a
+"done" from before those writes is not trusted. The mark is cleared after a
+complete replay unless another legacy use was recorded meanwhile. Main lets one
+window of a replica replay at a time. Limits: the Meta
+edits are replayed with the replay's timestamp (see the Spec), and a replica
+that never synced a document and has no configured gateway counts all of its
+Meta as unconfirmed.
+
+Limit: content tokens are per remote, not per writer; the gateway checks only
+the token's scope today, and per-writer tokens become an SDK gap if the host ever
+enforces submitter = signer.
 
 ## Slices and budgets
 
