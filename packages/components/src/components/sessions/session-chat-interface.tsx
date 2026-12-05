@@ -6580,6 +6580,8 @@ export const SessionChatInterface = memo(
         const { document, item } = scheduledTimeEdit;
         setScheduledTimeEdit(null);
         const definition = document.definition;
+        const activationId = uuidv4();
+        const activityId = uuidv4();
         try {
           await withPendingScheduleWrite(
             `${runtime.workspaceId}:${item.scheduleId}:message`,
@@ -6588,8 +6590,8 @@ export const SessionChatInterface = memo(
                 runtime,
                 actorId: currentUser.id,
                 scheduleId: item.scheduleId,
-                activationId: uuidv4(),
-                activityId: uuidv4(),
+                activationId,
+                activityId,
                 create: false,
                 expectedActivationId: document.definition.activationId,
                 draft: {

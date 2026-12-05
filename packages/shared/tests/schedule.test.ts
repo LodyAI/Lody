@@ -20,7 +20,12 @@ import {
 } from '../src/schedule-types';
 import { scheduleDeclarationSubject } from '../src/e2ee-execution-intent';
 import { readScheduleAuthorization } from '../src/schedule-authorization';
-import { ScheduleRepository, type ScheduleRepositoryPort } from '../src/schedule-repository';
+import {
+  ScheduleRepository,
+  ScheduleChangedError,
+  isScheduleDocumentCommittedError,
+  type ScheduleRepositoryPort,
+} from '../src/schedule-repository';
 import {
   applyScheduleEditProposal,
   zonedLocalInputToInstant,
@@ -759,7 +764,9 @@ describe('Chat-mode schedules carry no project', () => {
     await create('guarded');
     await create('intervened');
     interruptPublication = true;
-    await expect(repository.save(edit('guarded'))).rejects.toThrow('interrupted publication');
+    const interrupted = await repository.save(edit('guarded')).catch((error: unknown) => error);
+    expect(interrupted).toBeInstanceOf(Error);
+    expect(isScheduleDocumentCommittedError(interrupted)).toBe(true);
     await expect(repository.save(edit('intervened'))).rejects.toThrow('interrupted publication');
     expect(published('guarded')?.activationId).toBe('activation-1');
     expect(published('intervened')?.activationId).toBe('activation-1');
@@ -889,8 +896,8 @@ describe('Chat-mode schedules carry no project', () => {
     ).rejects.toThrow('Schedule changed');
     expect(published().activationId).toBe('activation-2');
     expect((await repository.read('guarded'))?.definition.enabled).toBe(true);
-    await expect(
-      repository.save({
+    const stale = await repository
+      .save({
         scheduleId: 'guarded',
         draft: { ...chatDraft(), title: 'Renamed after resume' },
         actorId: 'owner',
@@ -899,7 +906,9 @@ describe('Chat-mode schedules carry no project', () => {
         activityId: 'edit-2',
         expectedActivationId: 'activation-3',
       })
-    ).rejects.toThrow('Schedule changed');
+      .catch((error: unknown) => error);
+    expect(stale).toBeInstanceOf(ScheduleChangedError);
+    expect(isScheduleDocumentCommittedError(stale)).toBe(false);
     expect(published().activationId).toBe('activation-2');
   });
 

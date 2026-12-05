@@ -35,6 +35,26 @@ export class ScheduleChangedError extends Error {
   }
 }
 
+const DOCUMENT_COMMITTED = Symbol.for('lody.schedule.documentCommitted');
+
+/** Marks a write failure that happened after the schedule document committed. */
+function markScheduleDocumentCommitted(error: unknown): void {
+  if (error !== null && typeof error === 'object')
+    Object.defineProperty(error, DOCUMENT_COMMITTED, {
+      value: true,
+      configurable: true,
+    });
+}
+
+/** True when a failed write already committed the document but not the row. */
+export function isScheduleDocumentCommittedError(error: unknown): boolean {
+  return (
+    error !== null &&
+    typeof error === 'object' &&
+    (error as Record<symbol, unknown>)[DOCUMENT_COMMITTED] === true
+  );
+}
+
 export type ScheduleDraft = Pick<
   ScheduleDefinition,
   | 'title'
@@ -224,24 +244,29 @@ export class ScheduleRepository {
           requesterSessionId: entry.requesterSessionId,
         })),
       });
-      if (this.options.protectedContent && !pause)
-        recordScheduleAuthorization(handle.doc as LoroDoc, document, undefined, e2eeIntent);
-      await this.repo.flush();
-      // This publication is the execution gate. An interrupted first flush
-      // leaves an orphan definition; no discovery/repair may enable it.
-      const registry = await this.repo.openFlockDoc(
-        getScheduleRegistryFlockDocId(this.workspaceId)
-      );
-      if (
-        ScheduleTombstoneSchema.safeParse(
-          registry.flock.get(scheduleRegistryKeys.tombstone(row.scheduleId))
-        ).success
-      ) {
-        throw new Error('Schedule was deleted');
+      try {
+        if (this.options.protectedContent && !pause)
+          recordScheduleAuthorization(handle.doc as LoroDoc, document, undefined, e2eeIntent);
+        await this.repo.flush();
+        // This publication is the execution gate. An interrupted first flush
+        // leaves an orphan definition; no discovery/repair may enable it.
+        const registry = await this.repo.openFlockDoc(
+          getScheduleRegistryFlockDocId(this.workspaceId)
+        );
+        if (
+          ScheduleTombstoneSchema.safeParse(
+            registry.flock.get(scheduleRegistryKeys.tombstone(row.scheduleId))
+          ).success
+        ) {
+          throw new Error('Schedule was deleted');
+        }
+        assertCurrent?.();
+        registry.flock.set(scheduleRegistryKeys.schedule(row.scheduleId), row as never);
+        await this.repo.flush();
+      } catch (error) {
+        markScheduleDocumentCommitted(error);
+        throw error;
       }
-      assertCurrent?.();
-      registry.flock.set(scheduleRegistryKeys.schedule(row.scheduleId), row as never);
-      await this.repo.flush();
     } finally {
       mirror.dispose();
     }

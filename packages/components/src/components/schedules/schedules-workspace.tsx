@@ -336,6 +336,8 @@ function SupportedSchedulesWorkspace({
     }
   };
   const toggle = (row: ScheduleRegistryRow) => {
+    const activationId = uuid();
+    const requestId = uuid();
     const apply = async () => {
       if (!repository || !user) return;
       if (!row.enabled && !machineSupportsSchedulesProtocol(machines.get(row.machineId as never)))
@@ -351,8 +353,8 @@ function SupportedSchedulesWorkspace({
               enabled: !row.enabled,
               actorId: user.id,
               now: getServerNow(),
-              activationId: uuid(),
-              requestId: uuid(),
+              activationId,
+              requestId,
               expectedActivationId: row.activationId,
             })
           )
@@ -605,6 +607,8 @@ function SupportedSchedulesWorkspace({
   };
   const cancelMessage = (row: ScheduleRegistryRow) => async () => {
     if (!repository || !user) return;
+    const activationId = uuid();
+    const requestId = uuid();
     await withPendingScheduleWrite(
       `${runtime!.workspaceId}:${row.scheduleId}:cancel`,
       () =>
@@ -614,8 +618,8 @@ function SupportedSchedulesWorkspace({
             actorId: user.id,
             enabled: false,
             now: getServerNow(),
-            activationId: uuid(),
-            requestId: uuid(),
+            activationId,
+            requestId,
             expectedActivationId: row.activationId,
           })
         )

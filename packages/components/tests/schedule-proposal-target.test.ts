@@ -650,8 +650,6 @@ describe('pending schedule write retry', () => {
     ).rejects.toThrow('interrupted publication');
     expect(rowFor()?.activationId).toBe('activation-1');
     interruptPublication = false;
-    // A remounted editor saves a fresh operation based on the moved document;
-    // the replayed failure finishes the interrupted publish first.
     await withPendingScheduleWrite('workspace:guarded:editor', () =>
       open().save({
         ...edit,
@@ -665,6 +663,92 @@ describe('pending schedule write retry', () => {
     expect(rowFor()?.activationId).toBe('activation-3');
     const current = await open().read('guarded');
     expect(current?.definition.title).toBe('Retitled again');
+  });
+
+  it('keeps a failed write until its replay succeeds and surfaces the replay failure', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    let interruptPublication = false;
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => {
+            if (interruptPublication) throw new Error('interrupted publication');
+            rows.set(JSON.stringify(key), value);
+          },
+        },
+      }),
+      flush: async () => {},
+    };
+    const open = () => new ScheduleRepository(port, 'workspace' as never);
+    const rowFor = () =>
+      rows.get(JSON.stringify(scheduleRegistryKeys.schedule('held'))) as
+        | { activationId: string }
+        | undefined;
+    await open().save({
+      scheduleId: 'held',
+      draft,
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    interruptPublication = true;
+    await expect(
+      withPendingScheduleWrite('workspace:held:editor', () =>
+        open().save({
+          scheduleId: 'held',
+          draft: { ...draft, title: 'Retitled' },
+          actorId: 'owner',
+          now: 2,
+          activationId: 'activation-2',
+          activityId: 'edit',
+          expectedActivationId: 'activation-1',
+        })
+      )
+    ).rejects.toThrow('interrupted publication');
+    const fresh = vi.fn(() =>
+      open().save({
+        scheduleId: 'held',
+        draft: { ...draft, title: 'Fresh edit' },
+        actorId: 'owner',
+        now: 3,
+        activationId: 'activation-3',
+        activityId: 'edit-2',
+        expectedActivationId: 'activation-2',
+      })
+    );
+    // The replay still fails: the failure surfaces and the stored write stays.
+    await expect(withPendingScheduleWrite('workspace:held:editor', fresh)).rejects.toThrow(
+      'interrupted publication'
+    );
+    expect(fresh).not.toHaveBeenCalled();
+    expect(rowFor()?.activationId).toBe('activation-1');
+    interruptPublication = false;
+    await withPendingScheduleWrite('workspace:held:editor', fresh);
+    expect(fresh).toHaveBeenCalledTimes(1);
+    expect(rowFor()?.activationId).toBe('activation-3');
+  });
+
+  it('does not retain a write that failed before the document committed', async () => {
+    await expect(
+      withPendingScheduleWrite('workspace:timeout:editor', async () => {
+        throw new Error('Schedule sync is still in progress. Try again in a moment.');
+      })
+    ).rejects.toThrow('sync is still in progress');
+    const runs: string[] = [];
+    await withPendingScheduleWrite('workspace:timeout:editor', async () => {
+      runs.push('second');
+      return 'saved';
+    });
+    expect(runs).toEqual(['second']);
   });
 });
 
