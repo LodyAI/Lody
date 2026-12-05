@@ -878,3 +878,48 @@ export function checkpointDigestOfView(
   const state = states.get(view);
   return state ? checkpointStateDigest(state) : fail('unauthorized');
 }
+
+/** Classification of a signed `(position, claimedHead)` ledger claim against a verified view. */
+export type LedgerClaimClassification =
+  | { readonly status: 'match'; readonly localHead: RecordHash }
+  | { readonly status: 'unknown'; readonly reason: 'behind' | 'before-anchor' }
+  | { readonly status: 'conflict'; readonly localHead: RecordHash };
+
+/**
+ * Classify a peer's `(position, claimedHead)` ledger claim against this verified view:
+ * `match` if `position` is locally verified with the same hash, `unknown` if this view is
+ * behind (`position >= view.length`) or joined from a later checkpoint (`position < hashesOffset`),
+ * or `conflict` with the local hash if `position` is verified with a different hash.
+ *
+ * Callers halting on a historical `conflict` (`position < view.length - 1`) must first
+ * re-verify the `previousHash` chain over persisted records (formats-v1 §8.2).
+ */
+export function classifyLedgerClaim(
+  view: LedgerView,
+  position: number,
+  claimedHead: RecordHash
+): Result.Result<LedgerClaimClassification, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  if (typeof position !== 'number' || !Number.isSafeInteger(position) || position < 0)
+    return fail('canonical');
+  if (position >= view.length) return Result.succeed({ status: 'unknown', reason: 'behind' });
+  if (position === 0) {
+    const localHead = Result.getOrThrow(recordHash(view.genesis.toBytes()));
+    return Result.succeed(
+      localHead.equals(claimedHead)
+        ? { status: 'match', localHead }
+        : { status: 'conflict', localHead }
+    );
+  }
+  if (position < state.hashesOffset)
+    return Result.succeed({ status: 'unknown', reason: 'before-anchor' });
+  const hash = hashAt(state, position - state.hashesOffset);
+  if (!hash) return Result.succeed({ status: 'unknown', reason: 'before-anchor' });
+  const localHead = Result.getOrThrow(recordHash(hash.toBytes()));
+  return Result.succeed(
+    localHead.equals(claimedHead)
+      ? { status: 'match', localHead }
+      : { status: 'conflict', localHead }
+  );
+}

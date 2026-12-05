@@ -10,6 +10,7 @@ import type {
   RefusedExecutionOriginal,
   VerifiedExecutionOriginal,
 } from './agent-execution';
+import type { LedgerClaimCheckResult } from './execution-authorization';
 
 type LedgerDevice = {
   readonly machineId?: string;
@@ -78,6 +79,13 @@ export function makeVerifiedExecutionIntent(options: {
   ledger: () => Effect.Effect<{ inspectState(): LedgerState }, unknown>;
   /** One authenticated latest read; fails when the backend cannot answer. */
   refreshLedger: Effect.Effect<void, unknown>;
+  /** Verify the signed intent's `(ledgerPosition, ledgerHead)` claim against the local chain. */
+  checkLedgerClaim?: (input: {
+    readonly signerDeviceId: Bytes.DeviceId;
+    readonly ledgerPosition: number;
+    readonly ledgerHead: Bytes.RecordHash;
+    readonly evidence: Uint8Array;
+  }) => Effect.Effect<LedgerClaimCheckResult, unknown>;
 }) {
   return (
     intent: EncryptedExecutionIntent,
@@ -169,6 +177,23 @@ export function makeVerifiedExecutionIntent(options: {
         )
       )
         return refused('e2ee_signature_invalid');
+      if (options.checkLedgerClaim) {
+        const signerDeviceIdBytes = Bytes.deviceId(decoded.signerDeviceId);
+        if (Result.isFailure(signerDeviceIdBytes)) return refused('e2ee_signature_invalid');
+        const claim = yield* options.checkLedgerClaim({
+          signerDeviceId: signerDeviceIdBytes.success,
+          ledgerPosition: decoded.ledgerPosition,
+          ledgerHead: ledgerHead.success,
+          evidence: new TextEncoder().encode(JSON.stringify(record)),
+        });
+        if (claim.status === 'conflict') {
+          return refused(claim.halted ? 'e2ee_fork_halted' : 'e2ee_ledger_fork_conflict');
+        }
+        if (claim.status === 'unknown') {
+          if (claim.reason === 'behind') return { state: 'pending-evidence' };
+          return refused('e2ee_ledger_claim_unverifiable');
+        }
+      }
       const signer = hex(resolved.device.keyBundle.transportPublicKey);
       const derivedFrom =
         row?.derivedFrom === undefined ? undefined : derivedFromSchema.safeParse(row.derivedFrom);

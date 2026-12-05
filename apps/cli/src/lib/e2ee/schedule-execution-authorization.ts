@@ -12,6 +12,7 @@ import {
 } from '@lody/shared';
 import { Bytes, verifyExecutionIntent } from '@lody/e2ee-core/protocol';
 import type { AuthorizeEncryptedExecution, ExecutionAuthorization } from './agent-execution';
+import type { LedgerClaimCheckResult } from './execution-authorization';
 
 type ScheduleLedgerState = {
   readonly devices: ReadonlyMap<
@@ -52,13 +53,26 @@ export const authorizeEncryptedSchedule = Effect.fnUntraced(function* (options: 
   doc: LoroDoc;
   ledger: () => Effect.Effect<{ inspectState(): ScheduleLedgerState }, unknown>;
   refreshLedger?: Effect.Effect<void, unknown>;
+  checkLedgerClaim?: (input: {
+    readonly signerDeviceId: Bytes.DeviceId;
+    readonly ledgerPosition: number;
+    readonly ledgerHead: Bytes.RecordHash;
+    readonly evidence: Uint8Array;
+  }) => Effect.Effect<LedgerClaimCheckResult, unknown>;
   authorizeExecution: AuthorizeEncryptedExecution;
   /** Actual resolved Session target at start; omitted at handoff, which uses the signed definition. */
   executionTarget?: { localProjectId?: string };
   isExecutionOpen: () => boolean;
 }): Effect.fn.Return<ExecutionAuthorization, unknown> {
   const denied = (
-    reason: 'e2ee_schedule_not_authorized' | 'e2ee_signature_missing' | 'e2ee_signature_invalid'
+    reason:
+      | 'e2ee_schedule_not_authorized'
+      | 'e2ee_signature_missing'
+      | 'e2ee_signature_invalid'
+      | 'e2ee_fork_halted'
+      | 'e2ee_ledger_fork_conflict'
+      | 'e2ee_ledger_claim_unverifiable'
+      | 'unavailable'
   ) => ({ _tag: 'Denied', reason }) as const;
   if (!options.isExecutionOpen()) return denied('e2ee_schedule_not_authorized');
   const { request } = options;
@@ -121,6 +135,22 @@ export const authorizeEncryptedSchedule = Effect.fnUntraced(function* (options: 
       )
     )
       return denied('e2ee_signature_invalid');
+    if (options.checkLedgerClaim) {
+      const signerDeviceIdBytes = Bytes.deviceId(record.signerDeviceId);
+      if (Result.isFailure(signerDeviceIdBytes)) return denied('e2ee_signature_invalid');
+      const claim = yield* options.checkLedgerClaim({
+        signerDeviceId: signerDeviceIdBytes.success,
+        ledgerPosition: record.ledgerPosition,
+        ledgerHead: ledgerHead.success,
+        evidence: new TextEncoder().encode(JSON.stringify(selected.e2eeIntent)),
+      });
+      if (claim.status === 'conflict') {
+        return denied(claim.halted ? 'e2ee_fork_halted' : 'e2ee_ledger_fork_conflict');
+      }
+      if (claim.status === 'unknown') {
+        return denied(claim.reason === 'behind' ? 'unavailable' : 'e2ee_ledger_claim_unverifiable');
+      }
+    }
     signers.push(Buffer.from(device.keyBundle.transportPublicKey).toString('hex'));
   }
   let localProjectId = options.executionTarget?.localProjectId;

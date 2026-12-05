@@ -61,6 +61,7 @@ import {
   extendLedger,
   hashRecordBytes,
   signExecutionIntent,
+  signForkClaimResolution,
 } from '@lody/e2ee-core/protocol';
 import {
   prepareDeviceAdmission,
@@ -3827,5 +3828,291 @@ describe('encrypted Inbox result continuation authority', () => {
         ).toBe('claimed');
       })
     )
+  );
+});
+
+describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () => {
+  const withDirectory = <A, E>(body: (directory: string) => Effect.Effect<A, E>) =>
+    Effect.scoped(
+      Effect.acquireRelease(
+        Effect.promise(() => mkdtemp(join(tmpdir(), 'lody-cli-e2ee-fork-'))),
+        (path) => Effect.promise(() => rm(path, { recursive: true, force: true }))
+      ).pipe(Effect.flatMap(body))
+    );
+
+  effectIt.effect(
+    'catches up behind claims, halts only on owner-membership conflicts, verifies §8.2 history, and resolves per-tuple idempotently',
+    () =>
+      withDirectory((directory) =>
+        Effect.gen(function* () {
+          const { fixture, runtime, io, device } = yield* executionFixture(directory);
+          const forkJournal = lazyExecutionJournal(
+            join(directory, 'fork-claims.sqlite'),
+            () => io.wall
+          );
+          let haltCallbacks = 0;
+          const baseClock = yield* Clock.Clock;
+          const clock: Clock.Clock = {
+            currentTimeMillisUnsafe: () => io.wall,
+            currentTimeMillis: Effect.sync(() => io.wall),
+            currentTimeNanosUnsafe: () => BigInt(io.wall) * 1_000_000n,
+            currentTimeNanos: Effect.sync(() => BigInt(io.wall) * 1_000_000n),
+            monotonicTimeNanosUnsafe: () => BigInt(io.monotonic) * 1_000_000n,
+            monotonicTimeNanos: Effect.sync(() => BigInt(io.monotonic) * 1_000_000n),
+            sleep: (duration) => baseClock.sleep(duration),
+          };
+          const auth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime,
+            forkJournal,
+            onForkHalt: () => {
+              haltCallbacks += 1;
+            },
+            cloud: {
+              getHistory: async (input) => {
+                io.reads += 1;
+                if (io.offline) throw new Error('synthetic offline');
+                return io.respond(input);
+              },
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+
+          // Admit a non-owner member so we can test non-owner vs owner-membership conflicts.
+          const memberCustody = yield* makeNodeE2eeCustody({
+            directory: join(directory, 'member'),
+            wrapper,
+          });
+          const otherMember = yield* memberCustody.prepareDevice();
+          const joinReq = yield* prepareJoinRequest({
+            genesis: fixture.genesis,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(71))),
+            userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(72))),
+            encryptionPublicKey: otherMember.enc,
+            expiresAt: null,
+            signer: otherMember,
+          });
+          const admitMemberRecord = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(fixture.current, fixture.owner.publicKey, {
+                _tag: 'AdmitMember',
+                membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(73))),
+                request: joinReq,
+              })
+            ),
+            fixture.owner
+          );
+          const nextPosition = fixture.records.length;
+          fixture.records.push(admitMemberRecord);
+          fixture.current = Result.getOrThrow(
+            extendLedger(fixture.current, [admitMemberRecord], {
+              length: fixture.records.length,
+              head: hashRecordBytes(admitMemberRecord),
+            })
+          );
+          // Backend now serves the new record, while runtime hasn't ingested it yet (behind).
+          const headAtNext = hashRecordBytes(admitMemberRecord);
+          io.respond = async () => page(fixture.records, nextPosition);
+
+          // 1. Behind claim catches up once and matches.
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)),
+              ledgerPosition: nextPosition,
+              ledgerHead: headAtNext,
+              evidence: Uint8Array.of(1),
+            })
+          ).toEqual({ status: 'match' });
+
+          // Subsequent refreshes serve current head.
+          io.respond = async () => page(fixture.records, fixture.records.length);
+
+          // Verify §8.2 backward previousHash chain verification over persisted records.
+          expect(
+            yield* runtime.verifyHistoricalRecordHash(0, hashRecordBytes(fixture.records[0]!))
+          ).toBe(true);
+          expect(
+            yield* runtime.verifyHistoricalRecordHash(
+              0,
+              Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xaa)))
+            )
+          ).toBe(false);
+
+          // 2. Non-owner member conflict refuses input and records evidence, but does NOT halt.
+          const fakeHeadMember = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xb1)));
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)),
+              ledgerPosition: nextPosition,
+              ledgerHead: fakeHeadMember,
+              evidence: Uint8Array.of(2, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(haltCallbacks).toBe(0);
+          const ownerGrantBeforeHalt = yield* auth.authorizeExecution(
+            'workspace',
+            hex(fixture.owner.publicKey.toBytes())
+          );
+          expect(ownerGrantBeforeHalt._tag).toBe('Authorized');
+
+          // 3. Two owner-membership conflicts (A at pos 0, B at pos nextPosition) halt execution.
+          const fakeHeadA = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xc1)));
+          const fakeHeadB = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xc2)));
+          const ownerDeviceId = Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId));
+          const machineDeviceId = Result.getOrThrow(Bytes.deviceId(device.deviceId));
+
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: fakeHeadA,
+              evidence: Uint8Array.of(3, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
+          expect(haltCallbacks).toBe(1);
+          // Existing grant's isCurrent() fence immediately flips to false.
+          if (ownerGrantBeforeHalt._tag === 'Authorized') {
+            expect(ownerGrantBeforeHalt.isCurrent?.()).toBe(false);
+          }
+
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: nextPosition,
+              ledgerHead: fakeHeadB,
+              evidence: Uint8Array.of(3, 2),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
+
+          // Subsequent valid owner inputs are refused with e2ee_fork_halted.
+          expect(
+            yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes()))
+          ).toEqual({ _tag: 'Denied', reason: 'e2ee_fork_halted' });
+
+          // 4. Reject unauthorized or mismatched resolutions.
+          const wrongSignerEnv = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: hashRecordBytes(fixture.records[0]!),
+            claimedHead: fakeHeadA,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(1))),
+            signer: otherMember.ledgerSigner,
+          });
+          expect(yield* auth.applyForkClaimResolution(wrongSignerEnv)).toEqual({
+            _tag: 'Rejected',
+            reason: 'not-authorized',
+          });
+
+          const machineSignerEnv = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: hashRecordBytes(fixture.records[0]!),
+            claimedHead: fakeHeadA,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(2))),
+            signer: device.ledgerSigner,
+          });
+          expect(yield* auth.applyForkClaimResolution(machineSignerEnv)).toEqual({
+            _tag: 'Rejected',
+            reason: 'not-authorized',
+          });
+
+          const wrongWorkspaceEnv = yield* signForkClaimResolution({
+            workspaceId: 'other-workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: hashRecordBytes(fixture.records[0]!),
+            claimedHead: fakeHeadA,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(3))),
+            signer: fixture.owner.ledgerSigner,
+          });
+          expect(yield* auth.applyForkClaimResolution(wrongWorkspaceEnv)).toEqual({
+            _tag: 'Rejected',
+            reason: 'target-mismatch',
+          });
+
+          // Valid resolution for A while offline is rejected (freshness required).
+          const resolveA = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: hashRecordBytes(fixture.records[0]!),
+            claimedHead: fakeHeadA,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(4))),
+            signer: fixture.owner.ledgerSigner,
+          });
+          io.offline = true;
+          expect(yield* auth.applyForkClaimResolution(resolveA)).toEqual({
+            _tag: 'Rejected',
+            reason: 'unavailable',
+          });
+          io.offline = false;
+
+          // 5. Resolving A clears ONLY A; machine stays halted because B is still pending.
+          expect(yield* auth.applyForkClaimResolution(resolveA)).toEqual({
+            _tag: 'Applied',
+            outcome: 'resolved',
+            pendingOwnerConflicts: 1,
+            resumed: false,
+          });
+          expect(
+            yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes()))
+          ).toEqual({ _tag: 'Denied', reason: 'e2ee_fork_halted' });
+
+          // Redelivering A is idempotent and does NOT clear B.
+          expect(yield* auth.applyForkClaimResolution(resolveA)).toEqual({
+            _tag: 'Applied',
+            outcome: 'already-resolved',
+            pendingOwnerConflicts: 1,
+            resumed: false,
+          });
+
+          // 6. Resolving B clears the last pending owner conflict and resumes execution.
+          const resolveB = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: nextPosition,
+            localHead: headAtNext,
+            claimedHead: fakeHeadB,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(5))),
+            signer: fixture.owner.ledgerSigner,
+          });
+          expect(yield* auth.applyForkClaimResolution(resolveB)).toEqual({
+            _tag: 'Applied',
+            outcome: 'resolved',
+            pendingOwnerConflicts: 0,
+            resumed: true,
+          });
+          expect(
+            (yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes())))
+              ._tag
+          ).toBe('Authorized');
+
+          // 7. Re-observing resolved conflict A refuses the input permanently without re-halting.
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: fakeHeadA,
+              evidence: Uint8Array.of(3, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: false });
+          expect(
+            (yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes())))
+              ._tag
+          ).toBe('Authorized');
+        })
+      )
   );
 });

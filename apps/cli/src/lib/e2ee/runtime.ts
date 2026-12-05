@@ -19,6 +19,7 @@ import {
   epochHistoryPacket,
   Bytes,
   LedgerError,
+  decodeRecord,
   hashRecordBytes,
   getCommittedEpochStagingKey,
   hasVerifiedTip,
@@ -743,6 +744,44 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       ),
     executionGeneration: () => executionGeneration,
     executionAuthoritySignal: () => executionAuthority.signal,
+    /**
+     * Re-verify that `expectedHash` is the genuine record hash at `position` by walking
+     * the `previousHash` chain backward from `view.head` over persisted records
+     * (formats-v1 §8.2), never trusting restored `hashes[i]` bytes alone before halting.
+     */
+    verifyHistoricalRecordHash: (position: number, expectedHash: Bytes.RecordHash) =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          const view = yield* verified.current();
+          if (!Number.isSafeInteger(position) || position < 0 || position >= view.length)
+            return false;
+          if (position === view.length - 1) return view.head.equals(expectedHash);
+          const rows = yield* sql(
+            () =>
+              db
+                .prepare(
+                  'SELECT position, record FROM records WHERE position >= ? AND position < ? ORDER BY position DESC'
+                )
+                .all(position, view.length) as Array<{ position: number; record: unknown }>
+          );
+          if (rows.length !== view.length - position) return false;
+          let cursorHash = view.head;
+          for (let index = 0; index < rows.length; index++) {
+            const expectedPos = view.length - 1 - index;
+            const row = rows[index];
+            if (!row || Number(row.position) !== expectedPos || !(row.record instanceof Uint8Array))
+              return false;
+            const actualHash = hashRecordBytes(row.record);
+            if (!actualHash.equals(cursorHash)) return false;
+            if (expectedPos === position) return actualHash.equals(expectedHash);
+            const decoded = decodeRecord(row.record);
+            if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary') return false;
+            cursorHash = decoded.success.body.previousHash;
+          }
+          return false;
+        })
+      ),
     readSharingEpochKey: (epoch: number) => history.read(epoch),
     /** Pending-key / bounded ledger-lag verdict for a failed content open, matching desktop/portable. */
     keyPending: (

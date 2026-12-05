@@ -238,4 +238,72 @@ describe('encrypted execution intent verification', () => {
       reason: 'e2ee_signature_invalid',
     });
   });
+
+  it('refuses conflicting ledger claims and waits on behind claims', async () => {
+    const doc = documentWith({ e2eeIntent: await signRow(member, { ledgerPosition: 5 }) });
+    const withClaim = (
+      result:
+        | { status: 'match' }
+        | { status: 'unknown'; reason: 'behind' | 'before-anchor' }
+        | { status: 'conflict'; ownerMembership: boolean; halted: boolean }
+    ) =>
+      makeVerifiedExecutionIntent({
+        workspaceId: 'workspace',
+        genesis,
+        selfDevice: hex(machine.publicKey.toBytes()),
+        isClosed: () => false,
+        readIncoming: () => Effect.succeed(null),
+        openDispatch: () => Effect.fail(new Error('unexpected')),
+        ledger: () =>
+          Effect.succeed({
+            inspectState: () => ({
+              devices: new Map([
+                [
+                  hex(machine.deviceId),
+                  {
+                    machineId: 'machine',
+                    keyBundle: machine.ledgerSigner.keyBundle,
+                    membershipId: { toBytes: () => Uint8Array.of(1) },
+                  },
+                ],
+                [
+                  hex(member.deviceId),
+                  {
+                    keyBundle: member.ledgerSigner.keyBundle,
+                    membershipId: { toBytes: () => Uint8Array.of(2) },
+                  },
+                ],
+              ]),
+              members: new Map([
+                ['01', { userId: { toBytes: () => Uint8Array.of(10) } }],
+                ['02', { userId: { toBytes: () => Uint8Array.of(20) } }],
+              ]),
+            }),
+          }),
+        refreshLedger: Effect.void,
+        checkLedgerClaim: () => Effect.succeed(result),
+      });
+
+    expect(
+      await Effect.runPromise(
+        withClaim({ status: 'conflict', ownerMembership: true, halted: true })(intent, doc)
+      )
+    ).toEqual({ state: 'refused', reason: 'e2ee_fork_halted' });
+
+    expect(
+      await Effect.runPromise(
+        withClaim({ status: 'conflict', ownerMembership: false, halted: false })(intent, doc)
+      )
+    ).toEqual({ state: 'refused', reason: 'e2ee_ledger_fork_conflict' });
+
+    expect(
+      await Effect.runPromise(withClaim({ status: 'unknown', reason: 'behind' })(intent, doc))
+    ).toEqual({ state: 'pending-evidence' });
+
+    expect(
+      await Effect.runPromise(
+        withClaim({ status: 'unknown', reason: 'before-anchor' })(intent, doc)
+      )
+    ).toEqual({ state: 'refused', reason: 'e2ee_ledger_claim_unverifiable' });
+  });
 });

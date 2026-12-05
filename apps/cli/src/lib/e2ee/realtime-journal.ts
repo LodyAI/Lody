@@ -43,6 +43,47 @@ const responseRowSchema = z.object({
   frame: z.instanceof(Uint8Array),
   digest: z.string().regex(/^[0-9a-f]{64}$/),
 });
+const hex64 = z.string().regex(/^[0-9a-f]{64}$/);
+const forkConflictKeySchema = z.object({
+  workspaceId: z.string().min(1),
+  genesis: hex64,
+  conflictSignerDeviceId: hex64,
+  conflictPosition: z.number().int().nonnegative().safe(),
+  localHead: hex64,
+  claimedHead: hex64,
+});
+const forkConflictInputSchema = forkConflictKeySchema.extend({
+  ownerMembership: z.boolean(),
+  evidence: z.instanceof(Uint8Array).refine((bytes) => bytes.byteLength > 0),
+});
+const forkConflictResolveSchema = forkConflictKeySchema.extend({
+  resolution: z.instanceof(Uint8Array).refine((bytes) => bytes.byteLength > 0),
+});
+const forkConflictRowSchema = z.object({
+  workspace_id: z.string().min(1),
+  genesis: hex64,
+  conflict_signer_device_id: hex64,
+  conflict_position: z.number().int().nonnegative().safe(),
+  local_head: hex64,
+  claimed_head: hex64,
+  owner_membership: z.union([z.literal(0), z.literal(1)]),
+  status: z.enum(['pending', 'resolved']),
+  evidence: z.instanceof(Uint8Array),
+  resolution: z.instanceof(Uint8Array).nullable(),
+  recorded_at: timestamp,
+  resolved_at: timestamp.nullable(),
+});
+
+export type ForkConflictKey = z.infer<typeof forkConflictKeySchema>;
+export type ForkConflictInput = z.infer<typeof forkConflictInputSchema>;
+export type ForkConflictRecord = ForkConflictKey & {
+  readonly ownerMembership: boolean;
+  readonly status: 'pending' | 'resolved';
+  readonly evidence: Uint8Array;
+  readonly resolution: Uint8Array | null;
+  readonly recordedAt: number;
+  readonly resolvedAt: number | null;
+};
 
 export type RealtimeRequestKey = z.infer<typeof keySchema>;
 /** Internal host input only. The caller must independently verify and authorize the frame. */
@@ -208,15 +249,34 @@ export class RealtimeJournal {
           CREATE TABLE pending_reset (id INTEGER PRIMARY KEY CHECK(id = 1),
             archive_path TEXT NOT NULL, replacement_id TEXT NOT NULL, reason TEXT NOT NULL);
           PRAGMA user_version = 1;`);
-      } else if (version !== 1 && version !== 2)
+      } else if (version !== 1 && version !== 2 && version !== 3)
         throw new Error('Unsupported realtime journal control store');
       if (version === 0 || version === 1) {
-        database.exec(`CREATE TABLE derived_claims (
+        database.exec(`CREATE TABLE IF NOT EXISTS derived_claims (
           genesis TEXT NOT NULL, workspace_id TEXT NOT NULL,
           origin_session_id TEXT NOT NULL, origin_turn_id TEXT NOT NULL,
           request_identity TEXT NOT NULL,
           PRIMARY KEY (genesis, workspace_id, origin_session_id, origin_turn_id, request_identity)
         ) WITHOUT ROWID; PRAGMA user_version = 2;`);
+      }
+      if (version === 0 || version === 1 || version === 2) {
+        database.exec(`CREATE TABLE IF NOT EXISTS fork_conflicts (
+          workspace_id TEXT NOT NULL,
+          genesis TEXT NOT NULL,
+          conflict_signer_device_id TEXT NOT NULL,
+          conflict_position INTEGER NOT NULL CHECK(typeof(conflict_position) = 'integer' AND conflict_position >= 0),
+          local_head TEXT NOT NULL,
+          claimed_head TEXT NOT NULL,
+          owner_membership INTEGER NOT NULL CHECK(owner_membership IN (0, 1)),
+          status TEXT NOT NULL CHECK(status IN ('pending', 'resolved')),
+          evidence BLOB NOT NULL,
+          resolution BLOB,
+          recorded_at INTEGER NOT NULL,
+          resolved_at INTEGER,
+          PRIMARY KEY (workspace_id, genesis, conflict_signer_device_id, conflict_position, local_head, claimed_head),
+          CHECK ((status = 'pending' AND resolution IS NULL AND resolved_at IS NULL)
+            OR (status = 'resolved' AND resolution IS NOT NULL AND resolved_at IS NOT NULL))
+        ) WITHOUT ROWID; PRAGMA user_version = 3;`);
       }
       const result = body(database);
       // A confirmed main commit stays successful even if its handle cannot close.
@@ -563,6 +623,157 @@ export class RealtimeJournal {
       if (count >= MAX_DERIVED_TURNS_PER_ORIGIN) return false;
       db.prepare('INSERT INTO derived_claims VALUES (?, ?, ?, ?, ?)').run(...scope, identity);
       return true;
+    });
+  }
+
+  private toForkConflict(raw: unknown): ForkConflictRecord {
+    const row = forkConflictRowSchema.parse(raw);
+    return {
+      workspaceId: row.workspace_id,
+      genesis: row.genesis,
+      conflictSignerDeviceId: row.conflict_signer_device_id,
+      conflictPosition: row.conflict_position,
+      localHead: row.local_head,
+      claimedHead: row.claimed_head,
+      ownerMembership: row.owner_membership === 1,
+      status: row.status,
+      evidence: Uint8Array.from(row.evidence),
+      resolution: row.resolution ? Uint8Array.from(row.resolution) : null,
+      recordedAt: row.recorded_at,
+      resolvedAt: row.resolved_at,
+    };
+  }
+
+  /**
+   * Durably record a verified ledger fork-claim conflict in the control store (survives
+   * journal resets). Idempotent on the full conflict tuple; a previously resolved
+   * conflict is never re-opened to pending (formats-v1 §15.1).
+   */
+  recordForkConflict(input: ForkConflictInput): ForkConflictRecord {
+    const parsed = forkConflictInputSchema.parse(input);
+    const key = [
+      parsed.workspaceId,
+      parsed.genesis,
+      parsed.conflictSignerDeviceId,
+      parsed.conflictPosition,
+      parsed.localHead,
+      parsed.claimedHead,
+    ] as const;
+    const where =
+      'workspace_id = ? AND genesis = ? AND conflict_signer_device_id = ? AND conflict_position = ? AND local_head = ? AND claimed_head = ?';
+    return this.withControl((db) => {
+      const existing = db.prepare(`SELECT * FROM fork_conflicts WHERE ${where}`).get(...key);
+      if (existing !== undefined) {
+        const record = this.toForkConflict(existing);
+        if (record.status === 'pending' && parsed.ownerMembership && !record.ownerMembership) {
+          db.prepare(`UPDATE fork_conflicts SET owner_membership = 1 WHERE ${where}`).run(...key);
+          return this.toForkConflict(
+            db.prepare(`SELECT * FROM fork_conflicts WHERE ${where}`).get(...key)
+          );
+        }
+        return record;
+      }
+      const recordedAt = timestamp.parse(this.now());
+      db.prepare(
+        `INSERT INTO fork_conflicts (
+          workspace_id, genesis, conflict_signer_device_id, conflict_position,
+          local_head, claimed_head, owner_membership, status, evidence,
+          resolution, recorded_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, ?, NULL)`
+      ).run(...key, parsed.ownerMembership ? 1 : 0, Buffer.from(parsed.evidence), recordedAt);
+      return this.toForkConflict(
+        db.prepare(`SELECT * FROM fork_conflicts WHERE ${where}`).get(...key)
+      );
+    });
+  }
+
+  /** Whether any owner-membership fork conflict is currently pending for this workspace. */
+  hasPendingOwnerForkConflict(scope: {
+    readonly workspaceId: string;
+    readonly genesis: string;
+  }): boolean {
+    const parsed = z.object({ workspaceId: z.string().min(1), genesis: hex64 }).parse(scope);
+    return this.withControl(
+      (db) =>
+        db
+          .prepare(
+            `SELECT 1 FROM fork_conflicts
+             WHERE workspace_id = ? AND genesis = ? AND owner_membership = 1 AND status = 'pending'
+             LIMIT 1`
+          )
+          .get(parsed.workspaceId, parsed.genesis) !== undefined
+    );
+  }
+
+  /** List recorded fork conflicts for this workspace, optionally filtered by status or owner scope. */
+  listForkConflicts(
+    scope: { readonly workspaceId: string; readonly genesis: string },
+    filter?: { readonly status?: 'pending' | 'resolved'; readonly ownerOnly?: boolean }
+  ): ForkConflictRecord[] {
+    const parsed = z.object({ workspaceId: z.string().min(1), genesis: hex64 }).parse(scope);
+    return this.withControl((db) => {
+      const clauses = ['workspace_id = ?', 'genesis = ?'];
+      const params: Array<string | number> = [parsed.workspaceId, parsed.genesis];
+      if (filter?.status) {
+        clauses.push('status = ?');
+        params.push(filter.status);
+      }
+      if (filter?.ownerOnly) clauses.push('owner_membership = 1');
+      const rows = db
+        .prepare(
+          `SELECT * FROM fork_conflicts WHERE ${clauses.join(' AND ')}
+           ORDER BY conflict_position ASC, conflict_signer_device_id ASC, claimed_head ASC`
+        )
+        .all(...params);
+      return rows.map((row) => this.toForkConflict(row));
+    });
+  }
+
+  /**
+   * Clear one exact pending owner-membership fork conflict matched by its full tuple.
+   * Redelivery of an already-resolved tuple is idempotent and never clears any other conflict.
+   */
+  resolveForkConflict(input: ForkConflictKey & { readonly resolution: Uint8Array }): {
+    readonly outcome: 'resolved' | 'already-resolved' | 'not-found';
+    readonly pendingOwnerConflicts: number;
+  } {
+    const parsed = forkConflictResolveSchema.parse(input);
+    const key = [
+      parsed.workspaceId,
+      parsed.genesis,
+      parsed.conflictSignerDeviceId,
+      parsed.conflictPosition,
+      parsed.localHead,
+      parsed.claimedHead,
+    ] as const;
+    const where =
+      'workspace_id = ? AND genesis = ? AND conflict_signer_device_id = ? AND conflict_position = ? AND local_head = ? AND claimed_head = ?';
+    return this.withControl((db) => {
+      const countPending = () =>
+        z.object({ count: z.number().int().nonnegative().safe() }).parse(
+          db
+            .prepare(
+              `SELECT COUNT(*) AS count FROM fork_conflicts
+                 WHERE workspace_id = ? AND genesis = ? AND owner_membership = 1 AND status = 'pending'`
+            )
+            .get(parsed.workspaceId, parsed.genesis)
+        ).count;
+      const existing = db
+        .prepare(`SELECT * FROM fork_conflicts WHERE ${where} AND owner_membership = 1`)
+        .get(...key);
+      if (existing === undefined) {
+        return { outcome: 'not-found' as const, pendingOwnerConflicts: countPending() };
+      }
+      const record = this.toForkConflict(existing);
+      if (record.status === 'resolved') {
+        return { outcome: 'already-resolved' as const, pendingOwnerConflicts: countPending() };
+      }
+      const resolvedAt = timestamp.parse(this.now());
+      db.prepare(
+        `UPDATE fork_conflicts SET status = 'resolved', resolution = ?, resolved_at = ?
+         WHERE ${where} AND owner_membership = 1 AND status = 'pending'`
+      ).run(Buffer.from(parsed.resolution), resolvedAt, ...key);
+      return { outcome: 'resolved' as const, pendingOwnerConflicts: countPending() };
     });
   }
 

@@ -899,10 +899,18 @@ async function openWorkspaceOwned(
       const sharingRemote = options.cloud.machineSharing
         ? sharingRemoteFromTransport(options.cloud.machineSharing)
         : undefined;
+      const forkJournal = lazyExecutionJournal(
+        join(
+          repositoryDirectory(directory, binding.genesisHash, hex(device.publicKey.toBytes())),
+          'fork-claims.sqlite'
+        ),
+        Date.now
+      );
       const executionAuthorization = yield* makeCliE2eeExecutionAuthorization({
         workspaceId: options.workspaceId,
         credential,
         cloud: options.cloud,
+        forkJournal,
         sessionSharing: (requester, sessionId, sessionOwnerUserId) =>
           Effect.gen(function* () {
             const state = (yield* runtime.executionLedger()).inspectState();
@@ -1717,6 +1725,7 @@ async function openWorkspaceOwned(
       executionTarget,
       ledger: () => opened.runtime.executionLedger(),
       refreshLedger: opened.executionAuthorization.refreshLedger,
+      checkLedgerClaim: opened.executionAuthorization.checkLedgerClaim,
       authorizeExecution: opened.executionAuthorization.authorizeExecution,
       isExecutionOpen: () => !closed,
     });
@@ -1729,6 +1738,7 @@ async function openWorkspaceOwned(
     openDispatch: dispatchNative.openDispatch,
     ledger: () => opened.runtime.executionLedger(),
     refreshLedger: opened.executionAuthorization.refreshLedger,
+    checkLedgerClaim: opened.executionAuthorization.checkLedgerClaim,
   });
   /** This machine's own signed intent for an input it writes, in the same commit
    * (owner decision 2026-11-10): derived work, scheduled runs and automations. */
@@ -1859,6 +1869,12 @@ async function openWorkspaceOwned(
     authorizeScheduleExecution,
     authorizeScheduleExecutionLegacy: (request: ScheduleAuthorizationRequest, doc: LoroDoc) =>
       run(authorizeScheduleExecution(request, doc)),
+    applyForkClaimResolution: (envelopeBytes: Uint8Array) =>
+      run(opened.executionAuthorization.applyForkClaimResolution(envelopeBytes)),
+    listForkConflicts: (filter?: {
+      readonly status?: 'pending' | 'resolved';
+      readonly ownerOnly?: boolean;
+    }) => run(opened.executionAuthorization.listForkConflicts(filter)),
     resolveVerifiedExecutionOriginal,
     ledgerIdentity: {
       ownsDevice: (device: string) =>
