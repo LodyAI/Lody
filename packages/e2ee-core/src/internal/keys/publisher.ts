@@ -152,10 +152,12 @@ const localCrypto = <A, E, R>(work: Effect.Effect<A, E, R>) =>
   Effect.flatMap(Effect.serviceOption(LocalCryptoWork), (port) =>
     Option.isSome(port) ? port.value.run(work) : work
   );
-/** What a rotation also removes: a membership (tag 8) or another device of the signer's own membership (tag 12). */
+/** What a rotation also removes: a membership (tag 8), another device of the signer's own
+ * membership (tag 12) or an active cloud machine (tag 16). */
 type Target =
   | { readonly kind: 'member'; readonly id: Bytes.MembershipId }
-  | { readonly kind: 'device'; readonly id: Bytes.DeviceId };
+  | { readonly kind: 'device'; readonly id: Bytes.DeviceId }
+  | { readonly kind: 'cloud'; readonly id: Bytes.DeviceId };
 const matchesOperation = (
   operation: Operation,
   target: Target | undefined,
@@ -167,7 +169,10 @@ const matchesOperation = (
       ? operation.type === 'removeMemberAndPublishEpoch' && operation.membershipId.equals(target.id)
       : target?.kind === 'device'
         ? operation.type === 'revokeDeviceAndPublishEpoch' && operation.target.equals(target.id)
-        : operation.type === 'publishEpoch';
+        : target?.kind === 'cloud'
+          ? operation.type === 'revokeCloudMachineAndPublishEpoch' &&
+            operation.target.equals(target.id)
+          : operation.type === 'publishEpoch';
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (x) => parseInt(x, 16));
 const same = (a: EpochCandidateRow, b: EpochCandidateRow) =>
   a.id === b.id &&
@@ -216,6 +221,13 @@ export class EpochPublisher extends Context.Service<
      */
     publishRevokingDevice(
       device: Bytes.DeviceId
+    ): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
+    /**
+     * Retire the active cloud machine `cloudDeviceId` and publish the next epoch in one tag 16
+     * record (owner or admin), so a revoked machine never sees the new key.
+     */
+    publishRevokingCloudMachine(
+      cloudDeviceId: Bytes.DeviceId
     ): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
     /** Owner-only recovery from a held, non-abandoned base key; requires declared capability 2. */
     publishAbandoning(baseEpoch: number): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
@@ -286,6 +298,12 @@ export class EpochPublisher extends Context.Service<
           (member.role !== 'owner' ||
             target.id.equals(state.owner) ||
             !HashMap.has(state.members, keyId(target.id.toBytes())))
+        )
+          return Effect.fail(fail('unauthorized'));
+        if (
+          target?.kind === 'cloud' &&
+          !Option.getOrUndefined(HashMap.get(state.cloudMachines, keyId(target.id.toBytes())))
+            ?.active
         )
           return Effect.fail(fail('unauthorized'));
         if (target?.kind === 'device') {
@@ -702,7 +720,7 @@ export class EpochPublisher extends Context.Service<
               ? [11, epoch, commitment.toBytes(), baseEpoch, packet]
               : target
                 ? [
-                    target.kind === 'member' ? 8 : 12,
+                    target.kind === 'member' ? 8 : target.kind === 'device' ? 12 : 16,
                     target.id.toBytes(),
                     epoch,
                     commitment.toBytes(),
@@ -828,9 +846,9 @@ export class EpochPublisher extends Context.Service<
                 kind: 'member',
                 id: yield* Effect.fromResult(Bytes.membershipId(removing.id.toBytes())),
               }
-            : removing?.kind === 'device'
+            : removing?.kind === 'device' || removing?.kind === 'cloud'
               ? {
-                  kind: 'device',
+                  kind: removing.kind,
                   id: yield* Effect.fromResult(Bytes.deviceId(removing.id.toBytes())),
                 }
               : undefined;
@@ -1016,6 +1034,11 @@ export class EpochPublisher extends Context.Service<
             return yield* lease(publish({ kind: 'device', id: device }));
           }
         ),
+        publishRevokingCloudMachine: Effect.fn(
+          '@lody/e2ee-core/EpochPublisher.publishRevokingCloudMachine'
+        )(function* (cloudDeviceId) {
+          return yield* lease(publish({ kind: 'cloud', id: cloudDeviceId }));
+        }),
         publishAbandoning: Effect.fn('@lody/e2ee-core/EpochPublisher.publishAbandoning')(
           function* (baseEpoch) {
             return yield* lease(publish(undefined, baseEpoch));

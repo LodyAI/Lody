@@ -237,12 +237,24 @@ export function ledgerRecordFields(
     case 'declareCapabilities':
       return { ...base, capabilities: op.capabilities.join(', ') };
     case 'revokeDeviceAndPublishEpoch':
+    case 'revokeCloudMachineAndPublishEpoch':
       return {
         ...base,
         target: bytesToHex(op.target.toBytes()),
         epoch: op.epoch,
         commitment: bytesToHex(op.commitment.toBytes()),
       };
+    case 'admitCloudMachine':
+      return {
+        ...base,
+        cloudDeviceId: bytesToHex(deviceIdOf(op.keyBundle)),
+        machineId: op.machineId,
+        replaces: op.replaces ? bytesToHex(op.replaces.toBytes()) : null,
+        transportPublicKey: bytesToHex(op.keyBundle.transportPublicKey),
+        possessionDigest: bytesToHex(op.possessionDigest.toBytes()),
+      };
+    case 'revokeCloudMachine':
+      return { ...base, target: bytesToHex(op.target.toBytes()) };
     case 'checkpoint':
       return {
         ...base,

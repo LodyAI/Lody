@@ -70,7 +70,7 @@ write the protocol relies on for authority.
 - `appendCas(anchor, expected, record, evidence)` appends **only if** the log still ends
   at `expected`. It must never append unconditionally. Appending the same bytes
   twice must be idempotent or rejected. `evidence` is the exact possession evidence
-  of an admission (tag 1 or tag 4) and null for every other record
+  of an admission (tag 1, 4 or 14) and null for every other record
   (`checkAdmissionEvidence`); `SubmissionJournal` keeps it with the original and
   every retry resends both. The Streams adapter frames them with `frameLedgerAppend`.
   After a restart, when the verified view already holds the original's hash,

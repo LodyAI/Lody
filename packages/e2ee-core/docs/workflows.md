@@ -189,6 +189,10 @@ signed record (`publishRemoving`, owner only). `publishRevokingDevice(deviceId)`
 revokes another device of the signer's own membership and rotates in one tag 12
 record (owner or admin personal device); its envelopes go to the devices left
 after the revocation, the publisher included.
+`publishRevokingCloudMachine(cloudDeviceId)` retires an active cloud machine and
+rotates in one tag 16 record (owner or admin), so the revoked machine never sees
+the new key. Every mode shares the durable candidate, staging readback, exact CAS
+retry and `resume` path.
 
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
 envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep

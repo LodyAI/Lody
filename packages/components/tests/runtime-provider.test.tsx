@@ -1771,6 +1771,68 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(counter.refreshes).toBe(2);
   });
 
+  it('reopens a dropped native reader once per hint and closes the reopened reader', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    const pushes = new Map<string, (payload: unknown) => void>();
+    vi.stubGlobal('ipc', {
+      on: (channel: string, handler: (payload: unknown) => void) => {
+        pushes.set(channel, handler);
+        return () => pushes.delete(channel);
+      },
+    });
+    ordinaryCloud();
+    listEncrypted();
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      epoch: 0,
+      hasCurrentKey: true,
+      rotationRequired: false,
+    };
+    const opens: string[] = [];
+    const closes: (string | undefined)[] = [];
+    let reopened = Promise.withResolvers<void>();
+    environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+    environment.e2eeWorkspaces!.runtime = {
+      open: async (workspaceId: string) => {
+        opens.push(workspaceId);
+        if (opens.length > 1) await reopened.promise;
+        return { ...status, readerOwner: `owner-${opens.length}` };
+      },
+      status: async () => status,
+      refresh: async () => status,
+      close: async (_workspaceId: string, _account: string, readerOwner?: string) => {
+        closes.push(readerOwner);
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    await render();
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(opens).toEqual(['local:workspace']);
+    await act(async () =>
+      pushes.get('e2ee.accessLost')?.({ workspaceId: 'local:other', reason: 'reader-dropped' })
+    );
+    expect(opens).toHaveLength(1);
+    await act(async () =>
+      pushes.get('e2ee.accessLost')?.({ workspaceId: 'local:workspace', reason: 'reader-dropped' })
+    );
+    await act(async () =>
+      pushes.get('e2ee.accessLost')?.({ workspaceId: 'local:workspace', reason: 'reader-dropped' })
+    );
+    expect(opens).toEqual(['local:workspace', 'local:workspace']);
+    await act(async () => reopened.resolve());
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(prepared.disposed).toBe(false);
+    reopened = Promise.withResolvers<void>();
+    reopened.resolve();
+    await act(async () =>
+      pushes.get('e2ee.accessLost')?.({ workspaceId: 'local:workspace', reason: 'reader-dropped' })
+    );
+    expect(opens).toHaveLength(3);
+    await act(async () => root.render(null));
+    expect(closes).toEqual(['owner-3']);
+  });
+
   it('cancels the pending first-key timer as soon as native reports access loss', async () => {
     vi.stubGlobal('indexedDB', new IDBFactory());
     vi.stubGlobal('IDBKeyRange', IDBKeyRange);

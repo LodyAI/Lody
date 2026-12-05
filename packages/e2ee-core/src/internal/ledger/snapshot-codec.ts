@@ -18,6 +18,7 @@ import {
   hashAt,
   stateGet,
   transportKeyOf,
+  type CloudMachineRecord,
   type ComponentKeyDigests,
   type Device,
   type DeviceRecord,
@@ -32,6 +33,7 @@ import {
   encodeRetainedStateV7,
   encodeSnapshotV7,
   type AuthorizationTables,
+  type CloudMachineEntry,
   type DeviceEntry,
   type MembershipEntry,
 } from './state-v7';
@@ -191,6 +193,27 @@ export function tablesOf(s: InternalState): Result.Result<AuthorizationTables, L
       const [device, request] = join.split(':');
       return { deviceId: raw(device!), requestId: raw(request!) };
     });
+    const cloudMachines: CloudMachineEntry[] = [];
+    for (const [, row] of s.cloudMachines)
+      cloudMachines.push({
+        cloudDeviceId: row.cloudDeviceId.toBytes(),
+        active: row.active,
+        generationId: row.generationId.toBytes(),
+        machineId: yield* encodeMachineId(row.machineId),
+        mlDsaKeyDigest: row.digests.mlDsa.toBytes(),
+        controlP384KeyDigest: row.digests.controlP384.toBytes(),
+        signingP384KeyDigest: row.digests.signingP384.toBytes(),
+        encryptionKeyDigest: row.digests.encryption.toBytes(),
+        transportKeyDigest: row.digests.transport.toBytes(),
+        signingPublicKey: row.signingPublicKey,
+        ...(row.keyBundle
+          ? {
+              controlPublicKey: row.keyBundle.controlPublicKey,
+              encryptionPublicKey: row.keyBundle.encryptionPublicKey,
+              transportPublicKey: row.keyBundle.transportPublicKey,
+            }
+          : {}),
+      });
     const epochs = [...s.historyPackets].map(([, row]) => ({
       epoch: row.epoch,
       commitment: row.commitment.toBytes(),
@@ -207,6 +230,7 @@ export function tablesOf(s: InternalState): Result.Result<AuthorizationTables, L
       devices,
       closedJoins,
       epochs,
+      cloudMachines,
     };
   });
 }
@@ -319,6 +343,53 @@ function stateFromTables(
         ])
       );
     }
+    let cloudMachines = HashMap.empty<string, CloudMachineRecord>(),
+      cloudMachineIds = HashMap.empty<string, string>();
+    for (const row of tables.cloudMachines ?? []) {
+      const cloudDeviceId = yield* lift(Bytes.deviceId(row.cloudDeviceId));
+      const machineId = yield* decodeMachineId(row.machineId);
+      const digests: ComponentKeyDigests = Object.freeze({
+        mlDsa: yield* lift(Bytes.recordHash(row.mlDsaKeyDigest)),
+        controlP384: yield* lift(Bytes.recordHash(row.controlP384KeyDigest)),
+        signingP384: yield* lift(Bytes.recordHash(row.signingP384KeyDigest)),
+        encryption: yield* lift(Bytes.recordHash(row.encryptionKeyDigest)),
+        transport: yield* lift(Bytes.recordHash(row.transportKeyDigest)),
+      });
+      const keyBundle = row.active
+        ? yield* lift(
+            deviceKeyBundle({
+              controlPublicKey: row.controlPublicKey,
+              signingPublicKey: row.signingPublicKey,
+              encryptionPublicKey: row.encryptionPublicKey,
+              transportPublicKey: row.transportPublicKey,
+            })
+          )
+        : undefined;
+      cloudMachines = HashMap.set(
+        cloudMachines,
+        id(cloudDeviceId),
+        Object.freeze({
+          cloudDeviceId,
+          active: row.active,
+          generationId: yield* lift(Bytes.deviceId(row.generationId)),
+          machineId,
+          digests,
+          signingPublicKey: new Uint8Array(row.signingPublicKey),
+          ...(keyBundle ? { keyBundle } : {}),
+        })
+      );
+      if (row.active) cloudMachineIds = HashMap.set(cloudMachineIds, machineId, id(cloudDeviceId));
+      usedComponentKeys = HashSet.union(
+        usedComponentKeys,
+        HashSet.fromIterable([
+          'mldsa:' + id(digests.mlDsa),
+          'p384:' + id(digests.controlP384),
+          'p384:' + id(digests.signingP384),
+          'xwing:' + id(digests.encryption),
+          'transport:' + id(digests.transport),
+        ])
+      );
+    }
     let historyPackets = HashMap.empty<number, EpochHistoryPacket>(),
       usedCommitments = HashSet.empty<string>();
     let current: EpochHistoryPacket | undefined;
@@ -351,6 +422,8 @@ function stateFromTables(
       }),
       membershipUsers,
       deviceHistory,
+      cloudMachines,
+      cloudMachineIds,
       transportIndex,
       usedComponentKeys,
       memberUsers,

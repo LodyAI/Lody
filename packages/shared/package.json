@@ -224,6 +224,10 @@
       "types": "./src/layout.ts",
       "import": "./src/layout.ts"
     },
+    "./session-visibility": {
+      "types": "./src/session-visibility.ts",
+      "import": "./src/session-visibility.ts"
+    },
     "./node/*": {
       "types": "./src/node/*.ts",
       "import": "./src/node/*.ts",

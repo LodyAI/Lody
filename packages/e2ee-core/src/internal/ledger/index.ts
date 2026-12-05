@@ -25,8 +25,12 @@ export {
   checkAdmissionEvidence,
   JOIN_EVIDENCE_DOMAIN,
   DEVICE_EVIDENCE_DOMAIN,
+  CLOUD_MACHINE_EVIDENCE_DOMAIN,
+  signCloudMachineEvidence,
+  verifyCloudMachineEvidence,
   type MemberEvidenceFields,
   type DeviceEvidenceFields,
+  type CloudMachineEvidenceFields,
 } from './evidence';
 export {
   verifyLedger,
@@ -47,11 +51,18 @@ export type {
   LedgerState,
   Member,
   Device,
+  CloudMachine,
   DeviceIdHex,
   HistoricalContentAuthor,
   EpochHistoryPacket,
 } from './policy';
-export { deviceByTransportKey, deviceIdHex, transportKeyHex } from './policy';
+export {
+  deviceByTransportKey,
+  deviceIdHex,
+  transportKeyHex,
+  MAX_ACTIVE_CLOUD_MACHINES,
+  MAX_LIFETIME_CLOUD_MACHINES,
+} from './policy';
 export {
   requireLedgerContinuation,
   hasVerifiedRecordHash,

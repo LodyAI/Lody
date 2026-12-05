@@ -126,7 +126,17 @@ export type LedgerCommand =
   | { readonly _tag: 'DeclareCapabilities'; readonly capabilities: readonly number[] }
   | { readonly _tag: 'TransferOwner'; readonly successorMembershipId: Bytes.MembershipId }
   /** Tag 13 at the next position; its state digest is computed from the view. */
-  | { readonly _tag: 'Checkpoint' };
+  | { readonly _tag: 'Checkpoint' }
+  /** Tag 14: a cloud machine's admission, or its atomic in-place rekey of `replaces`. */
+  | {
+      readonly _tag: 'AdmitCloudMachine';
+      readonly keyBundle: DeviceKeyBundle;
+      readonly possessionDigest: Bytes.PossessionDigest;
+      readonly machineId: string;
+      readonly replaces: Bytes.DeviceId | null;
+    }
+  /** Tag 15: retires an active cloud machine. Tag 16 is signed by the epoch publisher. */
+  | { readonly _tag: 'RevokeCloudMachine'; readonly target: Bytes.DeviceId };
 function operation(
   view: LedgerView,
   command: LedgerCommand
@@ -189,6 +199,16 @@ function operation(
       return Result.succeed([5, command.target.toBytes()]);
     case 'TransferOwner':
       return Result.succeed([6, command.successorMembershipId.toBytes()]);
+    case 'AdmitCloudMachine':
+      return Result.map(encodeMachineId(command.machineId), (machineId) => [
+        14,
+        keyBundleCbor(command.keyBundle),
+        command.possessionDigest.toBytes(),
+        machineId,
+        command.replaces?.toBytes() ?? null,
+      ]);
+    case 'RevokeCloudMachine':
+      return Result.succeed([15, command.target.toBytes()]);
     case 'Checkpoint':
       return Result.map(checkpointDigestOfView(view), (digest) => [
         13,
