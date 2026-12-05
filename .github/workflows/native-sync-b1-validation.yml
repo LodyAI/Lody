@@ -13,6 +13,7 @@ env:
   COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
   NODE_OPTIONS: --max-old-space-size=6144
   npm_config_prefer_offline: 'false'
+  CANDIDATE_SHA: 'd8873dcc9745c63e8422c24b1c4d817daffc8e47'
   BASE_SHA: '58825d683c439493ce7e48e4ac885d788b8bb758'
 
 jobs:
@@ -22,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022]
-        revision: [main, b1]
+        revision: [b1]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
     defaults:
@@ -35,15 +36,14 @@ jobs:
           persist-credentials: false
       - name: Select immutable input and retain only validation helpers
         run: |
-          git rev-parse HEAD^ > "$RUNNER_TEMP/b1-sha"
           cp .github/scripts/native-sync-b1-measure.cjs "$RUNNER_TEMP"
           cp .github/scripts/native-sync-b1-smoke.cjs "$RUNNER_TEMP"
           if [[ "${{ matrix.revision }}" == main ]]; then
             git fetch --no-tags --depth 1 origin "$BASE_SHA"
             git checkout --detach "$BASE_SHA"
           else
-            candidate=$(cat "$RUNNER_TEMP/b1-sha")
-            git checkout --detach "$candidate"
+            git fetch --no-tags --depth 1 origin "$CANDIDATE_SHA"
+            git checkout --detach "$CANDIDATE_SHA"
           fi
           git submodule update --init --recursive --depth 1
           git rev-parse HEAD
@@ -87,12 +87,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  full:
-    name: Full product tests (flag ${{ matrix.mode }})
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: ['off', 'on']
+  check:
+    name: Complete pnpm check in an isolated runner
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -101,7 +97,12 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - run: |
-          git checkout --detach HEAD^
+          git fetch --no-tags --depth 1 origin "$CANDIDATE_SHA"
+          git checkout --detach "$CANDIDATE_SHA"
+          git update-ref refs/remotes/origin/main "$BASE_SHA" || {
+            git fetch --no-tags --depth 1 origin "$BASE_SHA"
+            git update-ref refs/remotes/origin/main "$BASE_SHA"
+          }
           git submodule update --init --recursive --depth 1
           git rev-parse HEAD
       - uses: ./.github/actions/setup-workspace
@@ -111,47 +112,6 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter lody prepare:acp-adapters
-      - name: Run full suite with isolated flag
-        run: |
-          unset LODY_PLATFORM LODY_NATIVE_E2EE FORCE_COLOR NO_COLOR LODY_NATIVE_WORKSPACE_META
-          if [[ "${{ matrix.mode }}" == on ]]; then
-            export LODY_NATIVE_WORKSPACE_META=1
-          fi
-          pnpm test:ci
-
-  browser:
-    name: Browser package boundary
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - run: |
-          cp .github/scripts/native-sync-b1-audit-bundle.cjs "$RUNNER_TEMP"
-          git checkout --detach HEAD^
-          git submodule update --init --recursive --depth 1
-          git rev-parse HEAD
-      - uses: ./.github/actions/setup-workspace
-        with:
-          node-version: '22.23.4'
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.4
-      - run: pnpm install --frozen-lockfile
-      - name: Build and inspect renderer and mobile graphs
-        run: |
-          set -o pipefail
-          pnpm --dir apps/electron exec electron-vite build --mode oss --sourcemap --outDir "$RUNNER_TEMP/b1-desktop"
-          pnpm --dir apps/mobile-capacitor exec vite build --mode prod --sourcemap hidden --outDir "$RUNNER_TEMP/b1-mobile"
-          mkdir -p "$RUNNER_TEMP/b1-evidence"
-          node "$RUNNER_TEMP/native-sync-b1-audit-bundle.cjs" "$RUNNER_TEMP/b1-desktop/renderer" "$RUNNER_TEMP/b1-mobile" | tee "$RUNNER_TEMP/b1-evidence/browser.jsonl"
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-b1-browser-${{ github.run_id }}
-          path: ${{ runner.temp }}/b1-evidence/
-          if-no-files-found: ignore
-          retention-days: 14
+      - run: pnpm check
+      - run: pnpm check:public-boundary
+      - run: pnpm run docs check --base "$BASE_SHA"

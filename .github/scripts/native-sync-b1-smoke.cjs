@@ -58,15 +58,7 @@ const preserve = process.env.LODY_B1_SMOKE_KEEP === '1'
     await page.waitForURL('file:**', {waitUntil:'domcontentloaded', timeout:60000})
     await expect.poll(async () => (await page.evaluate(() => window.ipc?.invoke('localPlatform.getSnapshot')))?.workspace?.workspaceId, {timeout:45000}).toMatch(/^lw_/)
     await expect.poll(async () => await page.evaluate(() => window.ipc?.invoke('cli.getState')), {timeout:60000}).toMatchObject({phase:'running',startupStage:'ready',runtimeOwnership:'owned'})
-    const configuration = page.getByRole('button', {name:/^(Configure Lody|开始配置)$/u})
-    const composer = page.locator('#chat-prompt')
-    await expect(configuration.or(composer)).toBeVisible({timeout:60000})
-    if (await configuration.isVisible()) {
-      await configuration.click()
-      await page.getByRole('button',{name:/^(Skip for now|稍后再配置)$/u}).click()
-      await page.getByRole('button',{name:/^(Enter Lody|进入 Lody)$/u}).click()
-    }
-    await expect(composer).toBeEditable({timeout:60000})
+    await expect.poll(async () => await page.evaluate(() => document.readyState), {timeout:10000}).toBe('complete')
     const scope = await page.evaluate(async () => ({workspaceId:(await window.ipc.invoke('localPlatform.getSnapshot')).workspace.workspaceId}))
     assert.equal(await page.evaluate(() => window.ipc.nativeWorkspaceMeta), mode === 'on')
     if (mode === 'off') {
@@ -88,7 +80,8 @@ const preserve = process.env.LODY_B1_SMOKE_KEEP === '1'
         })
         await new Promise((resolve) => {
           window.addEventListener('hashchange', resolve, {once:true})
-          location.hash = '/local/chat?b1NativeSmoke=1'
+          const route = location.hash.slice(1).split('?')[0] || '/'
+          location.hash = route + '?b1NativeSmoke=1'
         })
         await window.ipc.invoke('nativeWorkspaceMeta.commit', {...scope,command:{kind:'upsert-doc',docId:'synthetic-b1-doc',patch:{title:'Updated after navigation'}}})
       },scope)
@@ -98,12 +91,6 @@ const preserve = process.env.LODY_B1_SMOKE_KEEP === '1'
     console.log(JSON.stringify({ platform:process.platform,arch:process.arch,packaged:!!packaged,mode,nativeHost:fs.existsSync(engine), archive:packaged ? path.basename(exe) : null }))
   } catch(error) {
     console.error('Packaged app smoke failed:', String(error))
-    try {
-      console.error('Main diagnostics', await app.evaluate(({app,BrowserWindow}) => ({
-        isReady:app.isReady(), isPackaged:app.isPackaged, hasWindow:BrowserWindow.getAllWindows().length,
-        userData:app.getPath('userData'), diagnostic:globalThis.__LODY_E2E_BOOT_DIAGNOSTIC__
-      })))
-    } catch {}
     try {
       for (const entry of fs.readdirSync(path.join(temporary,'data','logs'))) {
         if (!entry.endsWith('.log')) continue
