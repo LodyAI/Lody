@@ -1918,6 +1918,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       expiresAt?: number
       preserveExisting?: true
       workspaceId?: string
+      primaryWorkspace?: { workspaceId: string; name: string; genesisHash: string }
     },
     workspaces: unknown
   ) {
@@ -1935,6 +1936,15 @@ export class E2eeIpc extends ProductWindowIpcService {
         !hints.some((hint) => hint.workspaceId === input.workspaceId))
     )
       throw new Error('e2ee_invalid-input')
+    if (
+      input?.primaryWorkspace !== undefined &&
+      (typeof input.primaryWorkspace !== 'object' ||
+        input.primaryWorkspace === null ||
+        typeof input.primaryWorkspace.workspaceId !== 'string' ||
+        typeof input.primaryWorkspace.name !== 'string' ||
+        typeof input.primaryWorkspace.genesisHash !== 'string')
+    )
+      throw new Error('e2ee_invalid-input')
     const pairing = await this.accountPairing(hints)
     return this.pairingCall(() =>
       Effect.runPromise(
@@ -1942,7 +1952,10 @@ export class E2eeIpc extends ProductWindowIpcService {
           ...(input?.pairingString === undefined ? {} : { pairingString: input.pairingString }),
           ...(input?.expiresAt === undefined ? {} : { expiresAt: input.expiresAt }),
           ...(input?.preserveExisting ? { preserveExisting: true as const } : {}),
-          ...(input?.workspaceId === undefined ? {} : { workspaceId: input.workspaceId })
+          ...(input?.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
+          ...(input?.primaryWorkspace === undefined
+            ? {}
+            : { primaryWorkspace: input.primaryWorkspace })
         })
       )
     )

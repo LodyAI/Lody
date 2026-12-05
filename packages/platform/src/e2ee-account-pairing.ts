@@ -102,6 +102,7 @@ export interface E2eeAccountPairingRuntime {
     preserveExisting?: true;
     workspaceId?: string;
     workspace?: { workspaceId: string; name: string; genesisHash: string; membershipId?: string };
+    primaryWorkspace?: { workspaceId: string; name: string; genesisHash: string };
   }): Promise<E2eeAccountPairingRequestState>;
   /** The retained request and its latest verified progress; never creates one. */
   accountPairingRequest?(): Promise<E2eeAccountPairingRequestState | null>;

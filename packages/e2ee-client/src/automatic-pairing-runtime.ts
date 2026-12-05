@@ -794,6 +794,11 @@ export function makeAutomaticPairingRuntime(options: {
         runtime.requestAccountPairing!({
           expiresAt: value.context.expiresAt,
           preserveExisting: true,
+          primaryWorkspace: {
+            workspaceId: hint.workspaceId,
+            name: hint.name,
+            genesisHash: hint.genesisHash,
+          },
           ...(targetOnly
             ? {
                 workspaceId: hint.workspaceId,

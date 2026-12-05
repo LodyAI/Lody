@@ -1290,6 +1290,15 @@ export function personalEntry(options: PersonalEntryOptions) {
                 return yield* portableRequester(hints, filter);
               })
             : () => Effect.succeed([]),
+          locallyJoinedWorkspaces: (geneses) =>
+            Effect.map(options.pins.listReady(owner), (pins) =>
+              pins
+                .filter(({ offer }) => geneses.has(offer.genesisHash.toLowerCase()))
+                .map(({ offer }) => ({
+                  workspaceId: offer.workspaceId,
+                  genesisHex: offer.genesisHash.toLowerCase(),
+                }))
+            ),
         });
         const runPairing = <A>(work: Effect.Effect<A, unknown>) =>
           execute(Effect.exit(work)).then(unwrap);

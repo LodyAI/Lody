@@ -302,6 +302,7 @@ export function CloudPlatformProvider({
                       expiresAt: input.expiresAt,
                       preserveExisting: input.preserveExisting,
                       workspaceId: targetWorkspaceId,
+                      primaryWorkspace: input.primaryWorkspace,
                     },
                     hints
                   )
