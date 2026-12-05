@@ -464,6 +464,15 @@ export class LodyFleet {
               },
               localOnly: this.localPlatform,
               requesterSessionId: message.requesterSessionId as SessionId | undefined,
+              authorizeMember: async ({ ownerId, machineId, localProjectId }) => {
+                const verdict = await this.cloudPort.access.verifyMachineAccess({
+                  workspaceId: runtime.workspace.id as WorkspaceId,
+                  machineId: (machineId ?? this.machineId) as MachineId,
+                  requesterUserId: ownerId,
+                  ...(localProjectId ? { localProjectId } : {}),
+                });
+                return verdict.allowed;
+              },
             },
             message.command
           );

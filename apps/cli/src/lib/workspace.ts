@@ -281,6 +281,7 @@ export type CloudMachineScheduleAlarmBatch = {
   generation: string;
   chunkIndex: number;
   totalChunks: number;
+  startedAt: number;
 };
 
 export type ReconcileMachineScheduleAlarmsInput = {

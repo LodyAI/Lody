@@ -852,4 +852,186 @@ describe('proposing a change to an existing schedule', () => {
     })) as { schedule: { definition: { mcpServerIds?: string[] } } };
     expect(shownEmpty.schedule.definition.mcpServerIds).toEqual([]);
   });
+
+  it('allows a human session on a managed cloud daemon to list/propose/propose_edit/pause their own schedules while rejecting non-members, other owners, and E2EE workspaces', async () => {
+    const h = await fixture();
+    h.context.localOnly = false;
+    h.context.auth = { ...h.context.auth, userId: 'svc_ws_workspace' };
+    h.context.requesterSessionId = 'session' as never;
+    h.notificationSync.mockResolvedValue(true);
+    h.owner('member-alice');
+
+    let allowedMembers = new Set(['member-alice']);
+    const authorizeMember = vi.fn(async ({ ownerId }: { ownerId: string }) =>
+      allowedMembers.has(ownerId)
+    );
+    h.context.authorizeMember = authorizeMember;
+
+    await h.repository.save({
+      scheduleId: 'alice-sched',
+      draft: h.draft,
+      actorId: 'member-alice',
+      now: 1,
+      activationId: 'alice-init',
+      activityId: 'create-alice',
+      create: true,
+    });
+    await h.repository.save({
+      scheduleId: 'bob-sched',
+      draft: h.draft,
+      actorId: 'member-bob',
+      now: 1,
+      activationId: 'bob-init',
+      activityId: 'create-bob',
+      create: true,
+    });
+
+    await expect(
+      executeScheduleCommand(h.context, { action: 'list', limit: 30 })
+    ).resolves.toMatchObject({ matched: 3 });
+
+    vi.stubEnv('LODY_AGENT_SESSION_ID', 'session');
+    const send = useDaemon(h);
+    await expect(
+      send({
+        action: 'propose',
+        requestId: 'cloud-propose',
+        title: 'Cloud nightly',
+        prompt: 'Summarize cloud logs.',
+        rule: { kind: 'daily', hour: 20, minute: 0 },
+      })
+    ).resolves.toMatchObject({ ok: true, pending: true, enabled: false });
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'propose_edit',
+        scheduleId: 'alice-sched',
+        requestId: 'cloud-edit',
+        patch: { prompt: 'Updated Alice prompt' },
+      })
+    ).resolves.toMatchObject({ ok: true, pending: true });
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'pause',
+        scheduleId: 'alice-sched',
+        requestId: 'cloud-pause',
+      })
+    ).resolves.toMatchObject({ ok: true, scheduleId: 'alice-sched' });
+    expect((await h.repository.read('alice-sched'))?.definition.enabled).toBe(false);
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'propose_edit',
+        scheduleId: 'bob-sched',
+        requestId: 'cloud-edit-bob',
+        patch: { prompt: 'Hijack' },
+      })
+    ).rejects.toThrow('Only the Schedule owner');
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'pause',
+        scheduleId: 'bob-sched',
+        requestId: 'cloud-pause-bob',
+      })
+    ).rejects.toThrow('Only the Schedule owner');
+
+    allowedMembers = new Set();
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'propose',
+        requestId: 'cloud-propose-removed',
+        title: 'Removed',
+        prompt: 'Should fail.',
+        rule: { kind: 'daily', hour: 20, minute: 0 },
+      })
+    ).rejects.toThrow('current workspace member');
+
+    allowedMembers = new Set(['member-alice']);
+    h.context.workspace.contentMode = 'e2ee';
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'propose',
+        requestId: 'cloud-propose-e2ee',
+        title: 'E2EE block',
+        prompt: 'Should fail.',
+        rule: { kind: 'daily', hour: 20, minute: 0 },
+      })
+    ).rejects.toThrow('invoking Session owner');
+  });
+
+  it('gates target-machine CLI actions on managed cloud machines with member auth and managedCloudSchedules capability while keeping private machines strict', async () => {
+    const h = await fixture();
+    h.context.localOnly = false;
+    let capabilities: Record<string, number> = { schedules: 4 };
+    let machineOwnerUserId = 'svc_ws_workspace';
+    const originalGetDocMeta = h.context.manager.repo.getDocMeta.bind(h.context.manager.repo);
+    h.context.manager.repo.getDocMeta = async (id: string) => {
+      if (id === 'machine-machine') {
+        return {
+          meta: {
+            id: 'machine',
+            ownerUserId: machineOwnerUserId,
+            protocolCapabilities: capabilities,
+          },
+        } as never;
+      }
+      return originalGetDocMeta(id);
+    };
+
+    h.context.auth = { ...h.context.auth, userId: 'member-alice' };
+    h.context.authorizeMember = vi.fn(async ({ ownerId }) => ownerId === 'member-alice');
+    await h.repository.save({
+      scheduleId: 'alice-cloud',
+      draft: h.draft,
+      actorId: 'member-alice',
+      now: 1,
+      activationId: 'alice-init',
+      activityId: 'create-alice',
+      create: true,
+    });
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'resume',
+        scheduleId: 'alice-cloud',
+        requestId: 'resume-pre-upgrade',
+      })
+    ).rejects.toThrow('Update the target machine CLI to manage cloud schedules');
+
+    capabilities = { schedules: 4, managedCloudSchedules: 1 };
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'resume',
+        scheduleId: 'alice-cloud',
+        requestId: 'resume-upgraded',
+      })
+    ).resolves.toEqual({ ok: true, scheduleId: 'alice-cloud' });
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'run',
+        scheduleId: 'alice-cloud',
+        requestId: 'run-upgraded',
+      })
+    ).resolves.toEqual({ ok: true, scheduleId: 'alice-cloud' });
+
+    h.context.auth = { ...h.context.auth, userId: 'outsider' };
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'run',
+        scheduleId: 'alice-cloud',
+        requestId: 'run-outsider',
+      })
+    ).rejects.toThrow('authorized workspace member');
+
+    machineOwnerUserId = 'owner';
+    h.context.auth = { ...h.context.auth, userId: 'member-alice' };
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'resume',
+        scheduleId: 'alice-cloud',
+        requestId: 'resume-private-mismatch',
+      })
+    ).rejects.toThrow('machine owned by the creator');
+  });
 });

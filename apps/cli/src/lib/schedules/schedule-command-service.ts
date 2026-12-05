@@ -11,6 +11,8 @@ import {
   getServerNow,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  isWorkspaceServicePrincipalForWorkspace,
+  machineSupportsManagedCloudSchedules,
   machineSupportsScheduleMcpProtocol,
   machineSupportsSchedulesProtocol,
   ScheduleRuntimeRowSchema,
@@ -32,7 +34,7 @@ import {
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
 import { ensureWorkspaceMetaSynced, type AuthContext } from '../command-runtime';
 import type { LoroDocumentManager } from '../loro/doc';
-import type { WorkspaceSummary } from '../workspace';
+import { canUseMachineForCliToken, type WorkspaceSummary } from '../workspace';
 import { createSessionBackend } from '@/session/session-backend';
 import { readMergedAgentConfigById } from '../agent-config-machine-flock';
 import { publishScheduleEditProposal, publishScheduleProposal } from './schedule-proposal';
@@ -49,6 +51,11 @@ export type ScheduleCommandContext = {
   auth: AuthContext;
   localOnly: boolean;
   requesterSessionId?: SessionId;
+  authorizeMember?: (request: {
+    ownerId: string;
+    machineId?: string;
+    localProjectId?: string;
+  }) => Promise<boolean>;
 };
 
 export function assertScheduleCommandAllowed(
@@ -79,17 +86,51 @@ export async function executeScheduleCommand(
   const sync = async (room: string) => {
     if (!localOnly) await manager.syncDocOrThrow(room, { reason: 'schedule:command' });
   };
+  const isPlaintextWorkspace =
+    (context.workspace.contentMode === undefined ||
+      context.workspace.contentMode === 'plaintext') &&
+    context.workspace.genesisHash === undefined;
+  const isManagedCloudDaemon =
+    !localOnly &&
+    isPlaintextWorkspace &&
+    isWorkspaceServicePrincipalForWorkspace(auth.userId, workspaceId);
+  let effectiveUserId = auth.userId;
+  const verifyCloudMachineMember = async (
+    targetMachineId: string,
+    ownerId: string,
+    localProjectId?: string
+  ): Promise<boolean> => {
+    if (context.authorizeMember) {
+      return await context.authorizeMember({
+        ownerId,
+        machineId: targetMachineId,
+        ...(localProjectId !== undefined ? { localProjectId } : {}),
+      });
+    }
+    const verdict = await canUseMachineForCliToken({
+      token: auth.token,
+      workspaceId,
+      machineId: targetMachineId,
+      requesterUserId: ownerId,
+      ...(localProjectId !== undefined ? { localProjectId } : {}),
+    });
+    return verdict.allowed;
+  };
   if (requesterSessionId) {
     if (!localOnly) await ensureWorkspaceMetaSynced(manager, 'schedule:requester');
     const record = await manager.repo.getDocMeta(getSessionRoomId(requesterSessionId));
     const meta = record?.meta as SessionMeta | undefined;
-    if (
-      !meta ||
-      isLoroRepoDocDeleted(record!) ||
-      meta.userId !== auth.userId ||
-      meta.machineId !== auth.machineId
-    )
+    if (!meta || isLoroRepoDocDeleted(record!) || meta.machineId !== auth.machineId)
       throw new Error('Schedule tools require the invoking Session owner');
+    if (isManagedCloudDaemon) {
+      if (!meta.userId || isWorkspaceServicePrincipalForWorkspace(meta.userId, workspaceId))
+        throw new Error('Schedule tools require the invoking Session owner');
+      if (!(await verifyCloudMachineMember(auth.machineId, meta.userId)))
+        throw new Error('Schedule tools require a current workspace member');
+      effectiveUserId = meta.userId;
+    } else if (meta.userId !== auth.userId) {
+      throw new Error('Schedule tools require the invoking Session owner');
+    }
     // Proposal and pause notices are idempotent by entry id; read them from a
     // synced Session so a repeated call sees the notice it already published.
     const session = await manager.getOrCreateSessionDoc(requesterSessionId);
@@ -202,7 +243,7 @@ export async function executeScheduleCommand(
       channel.backend,
       { proposalId: command.requestId, scheduleId: id, patch },
       async () => {
-        const document = await repository.owned(id, auth.userId);
+        const document = await repository.owned(id, effectiveUserId);
         if (document.message) throw new Error('A scheduled message has its own editor');
         const targetMachineRecord = await manager.repo.getDocMeta(
           getMachineRoomId(document.definition.machineId as MachineId)
@@ -245,14 +286,38 @@ export async function executeScheduleCommand(
   if (!machineId) throw new Error('Schedule not found');
   const machineRecord = await manager.repo.getDocMeta(getMachineRoomId(machineId as MachineId));
   const machine = machineRecord?.meta as MachineMeta | undefined;
+  const isManagedCloudTarget =
+    !localOnly &&
+    isPlaintextWorkspace &&
+    Boolean(
+      machine?.ownerUserId &&
+      isWorkspaceServicePrincipalForWorkspace(machine.ownerUserId, workspaceId)
+    );
   const needsTarget = command.action !== 'pause' && command.action !== 'delete';
-  if (
-    needsTarget &&
-    (!machine || isLoroRepoDocDeleted(machineRecord!) || machine.ownerUserId !== auth.userId)
-  )
-    throw new Error('Schedules can run only on a machine owned by the creator');
+  if (needsTarget) {
+    if (!machine || isLoroRepoDocDeleted(machineRecord!))
+      throw new Error('Schedules can run only on a machine owned by the creator');
+    if (isManagedCloudTarget) {
+      if (isWorkspaceServicePrincipalForWorkspace(effectiveUserId, workspaceId))
+        throw new Error('Schedules must belong to a workspace member');
+      const localProjectId =
+        command.action === 'create' || command.action === 'edit'
+          ? command.draft.project?.kind === 'local'
+            ? command.draft.project.localProjectId
+            : undefined
+          : existingDocument?.definition.project?.kind === 'local'
+            ? existingDocument.definition.project.localProjectId
+            : undefined;
+      if (!(await verifyCloudMachineMember(machine.id, effectiveUserId, localProjectId)))
+        throw new Error('Schedules can run only for an authorized workspace member');
+    } else if (machine.ownerUserId !== effectiveUserId) {
+      throw new Error('Schedules can run only on a machine owned by the creator');
+    }
+  }
   if (needsTarget && !machineSupportsSchedulesProtocol(machine))
     throw new Error('Update the target machine CLI to manage schedules');
+  if (needsTarget && isManagedCloudTarget && !machineSupportsManagedCloudSchedules(machine))
+    throw new Error('Update the target machine CLI to manage cloud schedules');
   const needsScheduleMcp =
     command.action === 'create' || command.action === 'edit'
       ? command.draft.mcpServerIds !== undefined
@@ -292,7 +357,7 @@ export async function executeScheduleCommand(
           : isLoroRepoDocDeleted(sessionRecord)
             ? { kind: 'deleted' }
             : { kind: 'present', meta: sessionRecord.meta as SessionMeta },
-        userId: auth.userId,
+        userId: effectiveUserId,
         machineId: machine.id,
         agentConfigId: configId,
       });
@@ -325,7 +390,7 @@ export async function executeScheduleCommand(
     await repository.save({
       scheduleId: id,
       draft,
-      actorId: auth.userId,
+      actorId: effectiveUserId,
       now,
       activationId: command.requestId,
       activityId: command.requestId,
@@ -335,7 +400,7 @@ export async function executeScheduleCommand(
     await repository.setEnabled({
       scheduleId: id,
       enabled: command.action === 'resume',
-      actorId: auth.userId,
+      actorId: effectiveUserId,
       now,
       activationId: command.requestId,
       requestId: command.requestId,
@@ -344,11 +409,11 @@ export async function executeScheduleCommand(
   } else if (command.action === 'run')
     await repository.requestRun({
       scheduleId: id,
-      actorId: auth.userId,
+      actorId: effectiveUserId,
       manualRunId: command.requestId,
       now,
     });
-  else await repository.delete(id, auth.userId, now);
+  else await repository.delete(id, effectiveUserId, now);
   if (!localOnly) {
     await (await manager.repo.openPersistedDoc(getScheduleRoomId(id))).syncOnce();
     await registry.syncOnce();

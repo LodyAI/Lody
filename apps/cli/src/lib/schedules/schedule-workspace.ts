@@ -163,7 +163,11 @@ export async function createScheduleWorkspace(args: {
   let disposed = false;
   let dueSoonInPass = false;
   let lastReconciledAlarmHash: string | undefined;
-  let pendingReconcileSnapshot: { hash: string; alarms: CloudMachineScheduleAlarm[] } | null = null;
+  let pendingReconcileSnapshot: {
+    hash: string;
+    alarms: CloudMachineScheduleAlarm[];
+    startedAt: number;
+  } | null = null;
   let reconcileInFlight: Promise<void> | null = null;
   let reconcileAbortController: AbortController | null = null;
   let reconcileCooldownUntilMs = 0;
@@ -516,6 +520,7 @@ export async function createScheduleWorkspace(args: {
 
   const sendReconcileBatches = async (
     alarms: readonly CloudMachineScheduleAlarm[],
+    startedAt: number,
     controller: AbortController
   ): Promise<void> => {
     if (alarms.length <= MAX_CLOUD_MACHINE_ALARMS_PER_BATCH) {
@@ -532,26 +537,39 @@ export async function createScheduleWorkspace(args: {
     }
     const generation = randomUUID();
     const totalChunks = Math.ceil(alarms.length / MAX_CLOUD_MACHINE_ALARMS_PER_BATCH);
+    let dispatchedChunk = false;
     for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
       if (disposed || controller.signal.aborted) {
+        if (dispatchedChunk) {
+          lastReconciledAlarmHash = undefined;
+        }
         throw new Error('Alarm reconcile aborted');
       }
       const start = chunkIndex * MAX_CLOUD_MACHINE_ALARMS_PER_BATCH;
       const chunk = alarms.slice(start, start + MAX_CLOUD_MACHINE_ALARMS_PER_BATCH);
-      await callReconcileMutationWithTimeout(
-        {
-          cliToken: auth.token,
-          workspaceId,
-          lodyMachineId: auth.machineId,
-          alarms: chunk,
-          batch: {
-            generation,
-            chunkIndex,
-            totalChunks,
+      dispatchedChunk = true;
+      try {
+        await callReconcileMutationWithTimeout(
+          {
+            cliToken: auth.token,
+            workspaceId,
+            lodyMachineId: auth.machineId,
+            alarms: chunk,
+            batch: {
+              generation,
+              chunkIndex,
+              totalChunks,
+              startedAt,
+            },
           },
-        },
-        controller
-      );
+          controller
+        );
+      } catch (error) {
+        if (chunkIndex > 0 || dispatchedChunk) {
+          lastReconciledAlarmHash = undefined;
+        }
+        throw error;
+      }
     }
   };
 
@@ -568,7 +586,7 @@ export async function createScheduleWorkspace(args: {
       const controller = new AbortController();
       reconcileAbortController = controller;
       try {
-        await sendReconcileBatches(next.alarms, controller);
+        await sendReconcileBatches(next.alarms, next.startedAt, controller);
         if (!disposed) {
           lastReconciledAlarmHash = next.hash;
           reconcileCooldownUntilMs = 0;
@@ -612,7 +630,7 @@ export async function createScheduleWorkspace(args: {
       pendingReconcileSnapshot = null;
       return;
     }
-    pendingReconcileSnapshot = { hash: snapshotHash, alarms };
+    pendingReconcileSnapshot = { hash: snapshotHash, alarms, startedAt: clock() };
     if (reconcileInFlight || clock() < reconcileCooldownUntilMs) {
       return;
     }
