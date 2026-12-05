@@ -19,8 +19,10 @@ export type LedgerErrorCode =
   /** Restored retained-state bytes do not hash to the `stateDigest` stored with them. */
   | 'state-digest-mismatch'
   | 'native-unavailable';
-/** Ledger parsing, verification or permission failure; `position` names the failing record when known. */
+/** Ledger parsing, verification or permission failure; `position` names the failing record when known,
+ * and for `upgrade-required` `head` is that record's 32-byte hash (the halt it starts names it). */
 export class LedgerError extends Data.TaggedError('LedgerError')<{
   readonly code: LedgerErrorCode;
   readonly position?: number;
+  readonly head?: Uint8Array;
 }> {}

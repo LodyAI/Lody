@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Data, Effect, Result, Schema } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { type LedgerCheckpoint } from '@lody/e2ee-core';
+import { type LedgerTip } from '@lody/e2ee-core';
 import { verifyLedgerEffect, epochHistoryPacket } from '@lody/e2ee-core/protocol';
 import { commitEpochKey } from '@lody/e2ee-core/protocol';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
@@ -109,7 +109,7 @@ const ErrorIdentity = Schema.Struct({ _tag: Schema.String, code: Schema.String }
 export const replayLabCapturedReads = Effect.fn('Lab.replayCapturedReads')(function* (input: {
   readonly pack: unknown;
   readonly genesis: Bytes.GenesisHash;
-  readonly checkpoint: LedgerCheckpoint;
+  readonly checkpoint: LedgerTip;
   readonly signer: DeviceSigner;
   readonly readEpochKey: (epoch: number) => Effect.Effect<Bytes.EpochKey, unknown>;
 }) {

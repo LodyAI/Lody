@@ -134,6 +134,7 @@ const paidOverview: BillingOverviewData = {
   currentPeriodEnd: Date.now() + 21 * DAY,
   seatCount: 5,
   canManageBilling: true,
+  billingDetailsPortalSupported: true,
   pricing: {
     monthlyAmountCents: 1000,
     yearlyAmountCents: 9600,
@@ -197,6 +198,7 @@ function Harness({
       onSwitchInterval={() => {}}
       switchIntervalPending={switchIntervalPending}
       onPaymentMethod={() => {}}
+      onBillingDetails={() => {}}
       onCancelSubscription={() => {}}
       onResumeSubscription={() => {}}
       onRedeemCode={() => {}}

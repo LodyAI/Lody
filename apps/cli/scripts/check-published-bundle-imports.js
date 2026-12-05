@@ -26,6 +26,9 @@ const workspacePackageNames = new Set();
 const requiredPublishedRuntimeDependencies = [
   '@loro-dev/roost-node',
   '@napi-rs/keyring',
+  '@lody/plugin-sdk',
+  'esbuild',
+  'zod',
   'better-sqlite3',
   'loro-crdt',
   '@lydell/node-pty',
@@ -42,6 +45,8 @@ const requiredPublishedRuntimeDependencies = [
 const requiredExactPublishedRuntimeDependencies = ['loro-crdt'];
 const requiredPinnedPublishedRuntimeDependencies = new Map([
   ['@lydell/node-pty', '1.2.0-beta.14'],
+  ['@sorbetai/acp', '0.1.0-alpha.34'],
+  ['@sorbetai/control', '0.1.0-alpha.34'],
   ['@loro-dev/roost-node', '0.4.0'],
 ]);
 
@@ -53,7 +58,8 @@ for (const block of dependencyBlocks) {
 
   for (const [name, version] of Object.entries(dependencies)) {
     if (typeof version === 'string' && version.startsWith('workspace:')) {
-      workspacePackageNames.add(name);
+      // prepare-publish ships this public dependency inside the npm package.
+      if (name !== '@lody/plugin-sdk') workspacePackageNames.add(name);
     }
   }
 }
@@ -119,7 +125,6 @@ runPublishedInternalCommandSmoke();
 runWorkspaceWatchWorkerSmoke();
 runDiffWorkerSmoke();
 runTurnDiffStoreWorkerSmoke();
-
 console.log('Published CLI bundle import check passed.');
 
 function listJsFiles(rootDir) {

@@ -1484,7 +1484,7 @@ describe('LodyOperationStore', () => {
             status: 'succeeded' as const,
             target: { sessionId: `target-${index}` as SessionId, userTurnId: `turn-${index}` },
             assistantTurnId: `assistant:turn-${index}`,
-            output: previewOutput(text, 8 * 1024, {
+            output: previewOutput(text, 16 * 1024, {
               sessionId: `target-${index}`,
               turnId: `assistant:turn-${index}`,
             }),
@@ -1501,7 +1501,7 @@ describe('LodyOperationStore', () => {
           throw new Error('expected preview');
         const original = Array.from(outputs[index] ?? '');
         const { from, to } = item.output.omitted;
-        expect(Buffer.byteLength(item.output.text, 'utf8')).toBeLessThan(8 * 1024);
+        expect(Buffer.byteLength(item.output.text, 'utf8')).toBeLessThan(16 * 1024);
         expect(item.output).toMatchObject({
           totalChars: original.length,
           continue: {

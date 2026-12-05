@@ -7,13 +7,13 @@ description: "실행 중인 작업 방향 조정(Steer), 슬래시 명령어, As
 
 Lody는 선택한 Agent Config에서 런타임 기능을 감지하여 지원되는 Claude Code 및 Codex 기능을 대화 UI에 직접 제공합니다.
 
-에이전트 설정을 변경한 후 기능이 보이지 않는다면, **Settings** -> **Agent Config**에서 해당 Agent Config의 기능을 새로 고치거나, 해당 설정을 소유한 머신에서 `lody agent-config refresh-capabilities <idOrName>`을 실행하세요.
+에이전트 설정을 변경한 후 기능이 보이지 않는다면, **Settings** -> **AI Providers**에서 해당 Agent Config의 기능을 새로 고치거나, 해당 설정을 소유한 머신에서 `lody agent-config refresh-capabilities <idOrName>`을 실행하세요.
 
 ## Claude Code
 
 ### 실행 중인 작업 방향 조정(Steer)
 
-Claude Code가 작업하는 동안 **Steer**를 사용하면 활성 작업을 중지하고 처음부터 다시 시작하지 않고도 방향을 바꿀 수 있습니다. 에이전트가 작업 중일 때 보낸 메시지로 방향을 조정하려면 **Settings** -> **General** -> **Queued message behavior**를 **Guide**로 설정하거나, 대기열의 첫 번째 메시지에서 **Steer**를 선택하세요. Lody는 Claude Code가 새 지시를 적용했음을 확인할 때까지 메시지를 대기 상태로 유지한 뒤, 방향이 조정된 턴으로 응답 스트리밍을 이어갑니다.
+Claude Code가 작업하는 동안 **Steer**를 사용하면 활성 작업을 중지하고 처음부터 다시 시작하지 않고도 방향을 바꿀 수 있습니다. 에이전트가 작업 중일 때 보낸 메시지로 방향을 조정하려면 **Settings** -> **Preferences** -> **Queued message behavior**를 **Guide**로 설정하거나, 대기열의 첫 번째 메시지에서 **Steer**를 선택하세요. Lody는 Claude Code가 새 지시를 적용했음을 확인할 때까지 메시지를 대기 상태로 유지한 뒤, 방향이 조정된 턴으로 응답 스트리밍을 이어갑니다.
 
 메인 작업의 방향을 조정해도 Claude Code의 백그라운드 작업이 자동으로 취소되지는 않습니다. Claude Code가 해당 작업들이 새로운 방향에 여전히 맞는지 판단하므로, 유용한 병렬 작업의 진행 상황을 잃지 않고 메인 작업을 전환할 수 있습니다.
 

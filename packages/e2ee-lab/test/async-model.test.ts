@@ -106,8 +106,8 @@ it('keeps a real append owned across plan phases and records both predictions af
     });
     expect(joined.concurrent?.before.expected).toBe('allow');
     expect(joined.concurrent?.atJoin.expected).toBe('deny');
-    expect(joined.concurrent?.beforePoint.length).toBe(2);
-    expect(joined.concurrent?.joinPoint.length).toBe(3);
+    expect(joined.concurrent?.beforePoint.length).toBe(3);
+    expect(joined.concurrent?.joinPoint.length).toBe(4);
     expect(joined.verdict).toBe('unavailable');
     expect(result.run.observations[12]!.integrity).toBe('pass');
     expect(result.run.observations[14]!.durability).toBe('pass');
@@ -120,7 +120,7 @@ it('keeps a real append owned across plan phases and records both predictions af
         (row) => row.actor === 'writer' && row.stream === 'loro' && row.method === 'POST'
       )
     ).toBe(false);
-    expect(result.originals).toHaveLength(3);
+    expect(result.originals).toHaveLength(4);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

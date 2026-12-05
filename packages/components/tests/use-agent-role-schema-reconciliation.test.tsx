@@ -21,7 +21,7 @@ const state = vi.hoisted(() => ({
 vi.mock('jotai', () => ({ useAtomValue: (key: string) => state.atoms.get(key) }));
 vi.mock('@/atoms', () => ({ userAtom: 'user' }));
 vi.mock('@/atoms/agents', () => ({ getAllAgentConfigAtom: 'configs' }));
-vi.mock('@/atoms/presence', () => ({ onlineMachineIdsAtom: 'online' }));
+vi.mock('@/atoms/presence', () => ({ realOnlineMachineIdsAtom: 'online' }));
 vi.mock('@/atoms/runtime', () => ({ activeWorkspaceRuntimeAtom: 'runtime' }));
 vi.mock('@/hooks/use-workspace-agent-roles', () => ({
   useWorkspaceAgentRoles: () => ({ roles: state.roles, synced: state.synced }),

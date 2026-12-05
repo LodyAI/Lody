@@ -11,6 +11,7 @@ import { StreamsClient } from '@loro-dev/streams-client';
 import { makeLabLoroSession } from '../src/platform/content-session';
 import { makeLabSdkOwner } from '../src/platform/sdk-owner';
 import { makeLabDocumentStore } from '../src/platform/document-sqlite';
+import { xwingPk } from './ledger-fixture';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
   StreamsCrdt as FlockStreamsCrdt,
@@ -41,9 +42,8 @@ describe('public update provider with released CRDT SDK', () => {
             const genesis = yield* signGenesisRecord({
               userId: ok(Bytes.userId(new Uint8Array(32).fill(72))),
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(73))),
               initialKey: ok(Bytes.epochKey(material)),
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
             });
             const view = ok(
               verifyLedger({
@@ -184,9 +184,8 @@ describe('public update provider with released CRDT SDK', () => {
             const genesis = yield* signGenesisRecord({
               userId: ok(Bytes.userId(new Uint8Array(32).fill(72))),
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(73))),
               initialKey: ok(Bytes.epochKey(material)),
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
             });
             const view = ok(
               verifyLedger({
@@ -398,9 +397,8 @@ describe('public update provider with released CRDT SDK', () => {
             const genesis = yield* signGenesisRecord({
               userId: ok(Bytes.userId(new Uint8Array(32).fill(82))),
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(83))),
               initialKey: ok(Bytes.epochKey(material)),
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
             });
             const view = ok(
               verifyLedger({
@@ -565,9 +563,8 @@ it('keeps transport and permission failures retryable while stopping authenticat
           const genesis = yield* signGenesisRecord({
             userId: ok(Bytes.userId(new Uint8Array(32).fill(92))),
             membershipId: f.membership,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(93))),
             initialKey: ok(Bytes.epochKey(material)),
-            signer: f.owner,
+            signer: f.owner.ledgerSigner,
           });
           const view = ok(
             verifyLedger({

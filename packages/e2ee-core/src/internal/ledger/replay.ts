@@ -1,4 +1,5 @@
 import {
+  checkpointStateDigest,
   verifiedSnapshotState,
   proposalOf,
   noteOf,
@@ -7,7 +8,8 @@ import {
   decodeRetainedState,
   type SnapshotTrust,
 } from './snapshot-codec';
-import { Chunk, Effect, HashMap, Result } from 'effect';
+import { Chunk, Effect, HashMap, HashSet, Option, Result } from 'effect';
+import { sha256 } from '@noble/hashes/sha2.js';
 import {
   genesisHash,
   recordHash,
@@ -20,35 +22,39 @@ import {
 } from '../foundation/bytes';
 import { bytesEqual, copyBytes } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
-import {
-  verifySignature,
-  verifySignatureEffect,
-  NativeSignatureError,
-} from '../foundation/signature';
+import { verifyComposite, verifyCompositeSync } from '../crypto/composite-signature';
+import { deviceIdOf } from '../crypto/device-keys';
 import { LedgerError } from './errors';
 import {
+  activeDevice,
   applyOperation,
+  CONTENT_WRITER_KINDS,
   cloneState,
+  historicalByTransport,
   stateGet,
   hashAt,
   genesisState,
   inspectState,
   type InternalState,
+  deviceIdHex,
+  type DeviceIdHex,
   type LedgerState,
   type HistoricalContentAuthor,
   type EpochHistoryPacket,
 } from './policy';
 import {
+  RECORD_SIGNATURE_CONTEXT,
   decodeRecord,
   fail,
-  hashRecordBytes,
-  joinRequestSigningBytes,
-  possessionSigningBytes,
-  recordSigningBytes,
+  decodeRecordBody,
+  fixedPositionHolds,
+  INITIAL_CAPABILITIES,
+  hashRecordBody,
+  CHECKPOINT_INTERVAL,
 } from './records';
 
-/** Independently obtained expected endpoint. Not proof of global freshness. */
-export interface LedgerCheckpoint {
+/** A ledger tip (head at a length), independently obtained as an expected endpoint. Not a tag 13 checkpoint, nor proof of global freshness. */
+export interface LedgerTip {
   readonly head: RecordHash;
   readonly length: number;
 }
@@ -63,8 +69,10 @@ export interface LedgerView {
   /** First record position for which this view carries a verified hash. */
   readonly historyStart: number;
   inspectState(): LedgerState;
-  /** Verified current/historical classification of a signing key, for an exact local refusal. */
-  classifyDevice?: (key: string) => 'active' | 'revoked' | 'member-removed' | 'unknown';
+  /** Verified current/historical classification of a deviceId (lowercase hex), for an exact local refusal. */
+  classifyDevice?: (
+    deviceIdHex: DeviceIdHex
+  ) => 'active' | 'revoked' | 'member-removed' | 'unknown';
 }
 // Derived interval lookup is cached per immutable genuine state, so ordinary
 // history recovery does not repeatedly scan every epoch publication.
@@ -112,13 +120,13 @@ function viewOf(state: InternalState): LedgerView {
       verification: state.verification,
       historyStart: state.hashesOffset,
       inspectState: () => inspectState(state),
-      classifyDevice: (key: string) => {
-        const device = stateGet(state.devices, key);
+      classifyDevice: (deviceIdHex: DeviceIdHex) => {
+        const device = activeDevice(state, deviceIdHex);
         if (device)
           return HashMap.has(state.members, keyId(device.membershipId.toBytes()))
             ? 'active'
             : 'member-removed';
-        const historical = stateGet(state.deviceHistory, key);
+        const historical = stateGet(state.deviceHistory, deviceIdHex);
         if (!historical) return 'unknown';
         return HashMap.has(state.members, keyId(historical.membershipId.toBytes()))
           ? 'revoked'
@@ -129,13 +137,19 @@ function viewOf(state: InternalState): LedgerView {
   states.set(view, state);
   return view;
 }
-const positioned = (position: number) => (error: LedgerError) =>
-  new LedgerError({ code: error.code, position });
+const positioned = (position: number, bytes: Uint8Array) => (error: LedgerError) => {
+  const body = error.code === 'upgrade-required' ? decodeRecordBody(bytes) : undefined;
+  return new LedgerError({
+    code: error.code,
+    position,
+    ...(body ? { head: hashRecordBody(body).toBytes() } : {}),
+  });
+};
 function replay(
   initial: InternalState | undefined,
   anchor: GenesisHash,
   records: readonly Uint8Array[],
-  checkpoint: LedgerCheckpoint
+  checkpoint: LedgerTip
 ) {
   return Result.gen(function* () {
     if (
@@ -150,31 +164,50 @@ function replay(
       const position = state ? state.hashesOffset + state.hashes.length : 0;
       const step = Result.gen(function* () {
         const record = yield* decodeRecord(bytes);
-        const hash = hashRecordBytes(record.recordBytes);
+        const hash = hashRecordBody(record.bodyBytes);
         const body = record.body;
+        let controlKey: Uint8Array;
         if (!state) {
           if (body.type !== 'genesis') return yield* fail('genesis-mismatch');
           if (!bytesEqual(hash.toBytes(), anchor.toBytes())) return yield* fail('wrong-anchor');
+          controlKey = body.keyBundle.controlPublicKey;
         } else {
           if (body.type !== 'ordinary') return yield* fail('genesis-mismatch');
           if (!body.previousHash.equals(hashAt(state, state.hashes.length - 1)!))
             return yield* fail('wrong-parent');
+          if (!fixedPositionHolds(position, body.operation))
+            return yield* fail('invalid-operation');
+          const signer = activeDevice(state, keyId(body.signer.toBytes()));
+          if (!signer) return yield* fail('unauthorized');
+          controlKey = signer.keyBundle.controlPublicKey;
         }
         yield* Result.mapError(
-          verifySignature(
-            body.signer.toBytes(),
-            recordSigningBytes(record.bodyBytes),
+          verifyCompositeSync(
+            controlKey,
+            RECORD_SIGNATURE_CONTEXT,
+            record.bodyBytes,
             record.signature.toBytes()
           ),
-          (error) => new LedgerError({ code: error.code })
+          (error) =>
+            new LedgerError({
+              code: error._tag === 'NativeSignatureError' ? 'native-unavailable' : error.code,
+            })
         );
         if (body.type === 'genesis') return genesisState(body, anchor, hash);
         if (!state) return yield* fail('genesis-mismatch');
+        if (body.operation.type === 'checkpoint') {
+          if (body.operation.parentPosition !== position - 1)
+            return yield* fail('invalid-operation');
+          const digest = yield* checkpointStateDigest(state);
+          if (!digest.equals(body.operation.stateDigest))
+            return yield* fail('state-digest-mismatch');
+        }
         yield* applyAuthorizedOrdinary(state, body);
         if (
           body.operation.type === 'abandonEpoch' ||
           body.operation.type === 'publishEpoch' ||
-          body.operation.type === 'removeMemberAndPublishEpoch'
+          body.operation.type === 'removeMemberAndPublishEpoch' ||
+          body.operation.type === 'revokeDeviceAndPublishEpoch'
         )
           state.epochPublications = HashMap.set(
             state.epochPublications ?? HashMap.empty(),
@@ -184,7 +217,7 @@ function replay(
         state.hashes = Chunk.append(state.hashes, hash);
         return state;
       });
-      state = yield* Result.mapError(step, positioned(position));
+      state = yield* Result.mapError(step, positioned(position, bytes));
     }
     if (!state) return yield* fail('genesis-mismatch');
     if (!hashAt(state, state.hashes.length - 1)!.equals(checkpoint.head))
@@ -192,49 +225,19 @@ function replay(
     return viewOf(state);
   });
 }
-/** Internal only: parsed body and private clone; not an authority constructor. */
+/** Internal only: parsed body and private clone; not an authority constructor.
+ * Possession evidence is verified off the ledger before admission (formats-v1 §5). */
 export function applyAuthorizedOrdinary(
   state: InternalState,
   body: Extract<import('./records').RecordBody, { type: 'ordinary' }>
 ): Result.Result<void, LedgerError> {
-  const anchor = state.genesis;
-  return Result.gen(function* () {
-    const op = body.operation;
-    if (op.type === 'admitMember') {
-      const message = yield* joinRequestSigningBytes(anchor, op.request);
-      yield* Result.mapError(
-        verifySignature(
-          op.request.signingPublicKey.toBytes(),
-          message,
-          op.request.signature.toBytes()
-        ),
-        () => new LedgerError({ code: 'bad-proof' })
-      );
-    } else if (op.type === 'admitDevice') {
-      const actor = stateGet(state.devices, keyId(body.signer.toBytes()));
-      if (!actor) return yield* fail('unauthorized');
-      const message = yield* possessionSigningBytes({
-        genesis: anchor,
-        targetMembershipId: actor.membershipId,
-        signingPublicKey: op.signingPublicKey,
-        encryptionPublicKey: op.encryptionPublicKey,
-        kind: op.kind,
-        machineId: op.machineId,
-      });
-      yield* Result.mapError(
-        verifySignature(op.signingPublicKey.toBytes(), message, op.possessionSignature.toBytes()),
-        () => new LedgerError({ code: 'bad-proof' })
-      );
-    }
-    yield* applyOperation(state, body);
-    return undefined;
-  });
+  return applyOperation(state, body, deviceIdOf);
 }
 /** Full audit from a caller-pinned genesis and expected endpoint; no URL-derived trust. */
 export function verifyLedger(input: {
   readonly anchor: GenesisHash;
   readonly records: readonly Uint8Array[];
-  readonly checkpoint: LedgerCheckpoint;
+  readonly checkpoint: LedgerTip;
 }): Result.Result<LedgerView, LedgerError> {
   return Result.gen(function* () {
     // Revalidate/copy trusted bytes at the boundary as well.
@@ -251,7 +254,7 @@ const auditLedgerEffect = Effect.fnUntraced(function* (
   input: {
     readonly anchor: GenesisHash;
     readonly records: readonly Uint8Array[];
-    readonly checkpoint: LedgerCheckpoint;
+    readonly checkpoint: LedgerTip;
   },
   initial?: LedgerView
 ) {
@@ -290,28 +293,27 @@ const auditLedgerEffect = Effect.fnUntraced(function* (
   for (let start = 0; start < count; start += 32) {
     yield* Effect.yieldNow;
     const batch = records.slice(start, start + 32);
-    // Warm only exact mathematical signature successes. The shared strict replay
-    // kernel still decides chain order, proof/permission failures and positions.
+    const known = view ? states.get(view) : undefined;
     for (const bytes of batch) {
       const parsed = decodeRecord(bytes);
-      if (Result.isSuccess(parsed)) {
-        const record = parsed.success;
-        yield* verifySignatureEffect(
-          record.body.signer.toBytes(),
-          recordSigningBytes(record.bodyBytes),
-          record.signature.toBytes()
-        ).pipe(
-          Effect.catch((error) =>
-            error instanceof NativeSignatureError
-              ? Effect.fail(new LedgerError({ code: 'native-unavailable' }))
-              : Effect.void
-          )
-        );
-      }
+      if (Result.isFailure(parsed)) continue;
+      const body = parsed.success.body;
+      const controlKey =
+        body.type === 'genesis'
+          ? body.keyBundle.controlPublicKey
+          : known && activeDevice(known, keyId(body.signer.toBytes()))?.keyBundle.controlPublicKey;
+      if (!controlKey) continue;
+      yield* verifyComposite(
+        controlKey,
+        RECORD_SIGNATURE_CONTEXT,
+        parsed.success.bodyBytes,
+        parsed.success.signature.toBytes()
+      ).pipe(Effect.catch(() => Effect.void));
     }
     const end = start + batch.length;
+    const lastBody = end === count ? undefined : decodeRecordBody(batch[batch.length - 1]!);
     const point = {
-      head: end === count ? head : hashRecordBytes(batch[batch.length - 1]!),
+      head: lastBody ? hashRecordBody(lastBody) : head,
       length: (initial?.length ?? 0) + end,
     };
     view = yield* Effect.fromResult(
@@ -328,13 +330,13 @@ const auditLedgerEffect = Effect.fnUntraced(function* (
 export const verifyLedgerEffect = (input: {
   readonly anchor: GenesisHash;
   readonly records: readonly Uint8Array[];
-  readonly checkpoint: LedgerCheckpoint;
+  readonly checkpoint: LedgerTip;
 }) => auditLedgerEffect(input);
 /** Effect form of `extendLedger` that verifies signatures cooperatively. */
 export const extendLedgerEffect = (
   view: LedgerView,
   records: readonly Uint8Array[],
-  checkpoint: LedgerCheckpoint
+  checkpoint: LedgerTip
 ) =>
   Effect.suspend(() =>
     states.has(view)
@@ -345,7 +347,7 @@ export const extendLedgerEffect = (
 export function extendLedger(
   view: LedgerView,
   records: readonly Uint8Array[],
-  checkpoint: LedgerCheckpoint
+  checkpoint: LedgerTip
 ): Result.Result<LedgerView, LedgerError> {
   const state = states.get(view);
   return state
@@ -420,7 +422,7 @@ export function contentPermissions(
     const member = active && stateGet(state.members, keyId(active.membershipId.toBytes()));
     const mayWriteDocument = !!(
       active &&
-      active.kind !== 'recovery' &&
+      CONTENT_WRITER_KINDS.has(active.kind) &&
       member &&
       member.role !== 'guest'
     );
@@ -489,7 +491,38 @@ export function authorizeUnsignedRecord(
   const state = states.get(view);
   if (!state) return fail('unauthorized');
   if (!bytesEqual(body.previousHash.toBytes(), view.head.toBytes())) return fail('wrong-parent');
+  const position = view.length;
+  if (!fixedPositionHolds(position, body.operation)) return fail('invalid-operation');
+  if (body.operation.type === 'checkpoint') {
+    if (body.operation.parentPosition !== position - 1) return fail('invalid-operation');
+    const digest = checkpointStateDigest(state);
+    if (Result.isFailure(digest)) return Result.fail(digest.failure);
+    if (!digest.success.equals(body.operation.stateDigest)) return fail('state-digest-mismatch');
+  }
   return applyAuthorizedOrdinary(cloneState(state), body);
+}
+
+/**
+ * The authority check of `authorizeUnsignedRecord` as if the writer prefix due at this
+ * view (the position-1 `[9, [1, 2]]` or a checkpoint) were already appended: no fixed-position
+ * rule, and position 1 sees capabilities 1 and 2. For read-only eligibility checks
+ * (previews, listings) whose caller appends the prefix before actually signing.
+ */
+export function authorizeAfterDuePrefix(
+  view: LedgerView,
+  body: Extract<import('./records').RecordBody, { type: 'ordinary' }>
+): Result.Result<void, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  if (!bytesEqual(body.previousHash.toBytes(), view.head.toBytes())) return fail('wrong-parent');
+  if (body.operation.type === 'checkpoint') return fail('invalid-operation');
+  const next = cloneState(state);
+  if (view.length === 1)
+    next.capabilities = HashSet.union(
+      next.capabilities,
+      HashSet.fromIterable(INITIAL_CAPABILITIES)
+    );
+  return applyAuthorizedOrdinary(next, body);
 }
 
 declare const verifiedTrust: unique symbol;
@@ -541,24 +574,29 @@ export function snapshotTrustFromView(
     return token;
   });
 }
-/** External full role/position confirmation or registered same-position view; never infer trust from disk. */
+/**
+ * External full role/position confirmation or registered same-position view; never infer trust from disk.
+ * `budget` is the receiver's download budget in bytes (larger snapshots fail `oversize`); there is
+ * no fixed total, since formats-v1 §7.2's 2 MiB limits each chunk, not the snapshot.
+ */
 export function verifyLedgerSnapshot(input: {
   readonly snapshot: Uint8Array;
   readonly trust: SnapshotTrust | VerifiedViewSnapshotTrust;
+  readonly budget?: number | undefined;
 }): Result.Result<LedgerView, LedgerError> {
   return Result.gen(function* () {
     if (!input?.trust) return yield* fail('unauthorized');
     if (input.trust.source === 'verified-view') {
       const pin = snapshotPins.get(input.trust);
       if (!pin) return yield* fail('unauthorized');
-      const state = yield* verifiedSnapshotState(input.snapshot, pin.facts);
+      const state = yield* verifiedSnapshotState(input.snapshot, pin.facts, input.budget);
       const expected = yield* proposalOf(states.get(pin.view)!, pin.facts.endorser),
         actual = yield* proposalOf(state, pin.facts.endorser);
       if (!bytesEqual(expected.bodyBytes, actual.bodyBytes))
         return yield* fail('checkpoint-mismatch');
       return pin.view;
     }
-    return viewOf(yield* verifiedSnapshotState(input.snapshot, input.trust));
+    return viewOf(yield* verifiedSnapshotState(input.snapshot, input.trust, input.budget));
   });
 }
 /** Canonical snapshot body and signing bytes of a genuine view, for `signer` to endorse. */
@@ -596,11 +634,12 @@ export function historicalContentIdentity(
       signingPublicKey(device.toBytes()),
       (error) => new LedgerError({ code: error.code })
     );
-    const record = stateGet(state.deviceHistory, keyId(key.toBytes()));
+    const record = historicalByTransport(state, key.toBytes());
     if (!record) return yield* fail('unauthorized');
     return Object.freeze({
       kind: 'member' as const,
       device: key,
+      deviceId: record.deviceId,
       actor: stateGet(state.membershipUsers, keyId(record.membershipId.toBytes()))!,
       memberInstance: record.membershipId,
     });
@@ -611,7 +650,7 @@ export function historicalContentIdentity(
 export function historicalDeviceKind(view: LedgerView, device: SigningPublicKey) {
   return Result.map(
     historicalContentIdentity(view, device),
-    (author) => stateGet(states.get(view)!.deviceHistory, keyId(author.device.toBytes()))!.kind
+    (author) => stateGet(states.get(view)!.deviceHistory, keyId(author.deviceId.toBytes()))!.kind
   );
 }
 
@@ -634,10 +673,26 @@ function importHash(hash: RecordHash) {
   return recordHash(hash.toBytes());
 }
 
-/** Whether a genuine view contains the checkpoint (head at that length) in its verified history. */
-export function hasVerifiedCheckpoint(
+/** The ledger length ending at the verified record with `hash`, or `null` when the view does not hold it. */
+export function verifiedRecordLength(
   view: LedgerView,
-  point: LedgerCheckpoint
+  hash: RecordHash
+): Result.Result<number | null, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  return Result.map(
+    Result.mapError(importHash(hash), (error) => new LedgerError({ code: error.code })),
+    (owned) => {
+      const index = Chunk.findFirstIndex(state.hashes, (known) => known.equals(owned));
+      return Option.isSome(index) ? state.hashesOffset + index.value + 1 : null;
+    }
+  );
+}
+
+/** Whether a genuine view contains the tip (head at that length) in its verified history. */
+export function hasVerifiedTip(
+  view: LedgerView,
+  point: LedgerTip
 ): Result.Result<boolean, LedgerError> {
   const state = states.get(view);
   if (!state) return fail('unauthorized');
@@ -652,4 +707,146 @@ export function hasVerifiedCheckpoint(
     const known = index >= 0 ? hashAt(state, index) : undefined;
     return !!known && known.equals(owned);
   });
+}
+
+/**
+ * The Ed25519 transport key of the device a record names by deviceId, from
+ * this view's current or historical devices. Envelopes and other device
+ * objects still carry that key until they move to deviceIds; this maps a
+ * record signer to it and grants nothing by itself. A restored state keeps only
+ * the digest of a retired device's key, so this can fail for a retired device:
+ * when the key is already in hand, check it with {@link deviceHasTransportKey}.
+ */
+export function deviceTransportKey(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId
+): Result.Result<SigningPublicKey, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const record = stateGet(state.deviceHistory, keyId(deviceId.toBytes()));
+  return record?.transportPublicKey
+    ? Result.succeed(record.transportPublicKey)
+    : fail('unauthorized');
+}
+
+/**
+ * The deviceId of the current or historical device whose Ed25519 transport key
+ * is `key`, as lowercase hex, or `undefined` when this view never admitted it.
+ * Device objects still signed with the transport key resolve their signer here
+ * before looking it up by deviceId; this grants nothing by itself.
+ */
+export function deviceIdOfTransportKey(
+  view: LedgerView,
+  key: SigningPublicKey | Uint8Array
+): DeviceIdHex | undefined {
+  const state = states.get(view);
+  if (!state) return undefined;
+  const record = historicalByTransport(state, key instanceof Uint8Array ? key : key.toBytes());
+  return record ? deviceIdHex(record.deviceId) : undefined;
+}
+
+/**
+ * Whether `key` is the Ed25519 transport key of the device a record names by
+ * deviceId, current or historical. Compares the component digest every state
+ * source retains (formats-v1 §3.3), so the answer is the same after a retained
+ * or snapshot restore that kept only the digest of a retired device's key.
+ * Grants nothing by itself.
+ */
+export function deviceHasTransportKey(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId,
+  key: SigningPublicKey
+): Result.Result<boolean, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const record = stateGet(state.deviceHistory, keyId(deviceId.toBytes()));
+  return Result.succeed(
+    !!record && bytesEqual(sha256(key.toBytes()), record.digests.transport.toBytes())
+  );
+}
+/** Admission identity of a device a record names by deviceId, current or historical; grants nothing. */
+export function historicalDeviceIdentity(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId
+): Result.Result<
+  {
+    readonly deviceId: import('../foundation/bytes').DeviceId;
+    readonly kind: import('./records').DeviceKind;
+    readonly actor: import('../foundation/bytes').UserId;
+    readonly memberInstance: import('../foundation/bytes').MembershipId;
+  },
+  LedgerError
+> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const record = stateGet(state.deviceHistory, keyId(deviceId.toBytes()));
+  if (!record) return fail('unauthorized');
+  return Result.succeed(
+    Object.freeze({
+      deviceId: record.deviceId,
+      kind: record.kind,
+      actor: stateGet(state.membershipUsers, keyId(record.membershipId.toBytes()))!,
+      memberInstance: record.membershipId,
+    })
+  );
+}
+
+/**
+ * Verify a composite control signature (formats-v1 §2.3) that a current device of this
+ * genuine view made over `message` under the object domain `ctx`, using the control key
+ * the ledger admitted for that deviceId. A retired or unknown device is `unauthorized`;
+ * a wrong signature or key fails with the validation code. Grants nothing by itself.
+ */
+export function verifyDeviceControlSignature(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId,
+  ctx: Uint8Array,
+  message: Uint8Array,
+  signature: Uint8Array
+): Result.Result<void, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const device = activeDevice(state, keyId(deviceId.toBytes()));
+  if (!device) return fail('unauthorized');
+  return Result.mapError(
+    verifyCompositeSync(device.keyBundle.controlPublicKey, ctx, message, signature),
+    (error) =>
+      new LedgerError({
+        code: error._tag === 'NativeSignatureError' ? 'native-unavailable' : error.code,
+      })
+  );
+}
+
+/**
+ * The latest checkpoint this view verified and still holds: the highest position `0` or
+ * `129·k` below its length whose record hash it retained, with that hash (the genesis
+ * hash at position `0`). Member invitations carry it (formats-v1 §18.1); it grants nothing.
+ */
+export function latestVerifiedCheckpoint(
+  view: LedgerView
+): Result.Result<{ readonly position: number; readonly hash: RecordHash }, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  for (
+    let position = Math.floor((view.length - 1) / CHECKPOINT_INTERVAL) * CHECKPOINT_INTERVAL;
+    position > 0;
+    position -= CHECKPOINT_INTERVAL
+  ) {
+    const hash =
+      position >= state.hashesOffset ? hashAt(state, position - state.hashesOffset) : undefined;
+    if (hash)
+      return Result.succeed({ position, hash: Result.getOrThrow(recordHash(hash.toBytes())) });
+  }
+  return Result.succeed({
+    position: 0,
+    hash: Result.getOrThrow(recordHash(view.genesis.toBytes())),
+  });
+}
+
+/** The `stateDigest` a checkpoint appended after this view's head must carry (formats-v1 §4.7, §6). */
+export function checkpointDigestOfView(
+  view: LedgerView
+): Result.Result<import('../foundation/bytes').StateDigest, LedgerError> {
+  const state = states.get(view);
+  return state ? checkpointStateDigest(state) : fail('unauthorized');
 }

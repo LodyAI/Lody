@@ -8,9 +8,15 @@
     "./src/visual-annotation-inspector-global.ts"
   ],
   "exports": {
+    "./commands/host-commands": "./src/commands/host-commands.ts",
+    "./plugins/*": "./src/plugins/*.ts",
     "./automations": {
       "types": "./src/automations/index.ts",
       "import": "./src/automations/index.ts"
+    },
+    "./agent-domain": {
+      "types": "./src/agent-domain/index.ts",
+      "import": "./src/agent-domain/index.ts"
     },
     "./node/e2ee-clock": "./src/node/e2ee-clock.ts",
     "./node/e2ee-identity": "./src/node/e2ee-identity.ts",
@@ -231,9 +237,11 @@
       "types": "./src/local-loro-writer/legacy.ts",
       "import": "./src/local-loro-writer/legacy.ts"
     },
-    "./e2ee-pair-link": "./src/e2ee-pair-link.ts",
     "./e2ee-remote-pairing": "./src/e2ee-remote-pairing.ts",
+    "./e2ee-device-signature": "./src/e2ee-device-signature.ts",
     "./e2ee-rpc": "./src/e2ee-rpc.ts",
+    "./ios-simulator": "./src/ios-simulator.ts",
+    "./android-emulator": "./src/android-emulator.ts",
     "./e2ee-execution-intent": "./src/e2ee-execution-intent.ts",
     "./session-mirror": {
       "types": "./src/session-mirror.ts",
@@ -270,6 +278,8 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@types/semver": "^7.8.0",
+    "semver": "^7.7.4",
     "mdast-util-from-markdown": "^2.0.2",
     "immer": "^10.2.0",
     "fzstd": "0.1.1",

@@ -29,7 +29,9 @@ PR: https://github.com/LodyAI/Lody/pull/1403
 
 考虑过直接接 safeStorage/keyring，但协议、签名/ACL 和无人值守行为需要先验证，因此 Swift
 只是测试实现，没有产品打包。Apple 对 Curve25519 建议通用密码项保存，不能为 Secure Enclave
-的 P-256 改掉 Ed25519/X25519。清零缓冲区只是尽力而为，不证明所有私密副本已消失。
+的 P-256 改掉 Ed25519/X25519。按 [2026-12-03 提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)，
+设备密钥将是 X-Wing 加密密钥、ECDSA-P384 设备签名密钥、ML-DSA-65 + ECDSA-P384 控制密钥和
+Ed25519 传输密钥，而不是这一对密钥。清零缓冲区只是尽力而为，不证明所有私密副本已消失。
 
 ## 证据和限制
 

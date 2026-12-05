@@ -203,6 +203,7 @@ export type ScheduleDocStore = {
 };
 
 export type WorkspaceRuntime = {
+  requestPlugin: import('../plugins/workspace-catalog').RequestPlugin;
   requestSessionAutomationControl?: (
     machineId: MachineId,
     sessionId: SessionId,
@@ -468,6 +469,11 @@ export type WorkspaceRuntime = {
     args: import('@lody/shared').SessionForkSpec,
     options?: { timeoutMs?: number }
   ) => Promise<import('@lody/shared').SessionForkResponse | null>;
+  requestSessionGenerateTitle: (
+    machineId: MachineId,
+    args: import('@lody/shared').SessionGenerateTitleSpec,
+    options?: { timeoutMs?: number }
+  ) => Promise<import('@lody/shared').SessionGenerateTitleResponse | null>;
   requestSessionEditAndResend: (
     machineId: MachineId,
     args: import('@lody/shared').SessionEditAndResendSpec,

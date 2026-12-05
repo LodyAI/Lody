@@ -1,6 +1,6 @@
 import { Context, Effect, Layer, Result, Schema } from 'effect';
 import { keyId } from '../foundation/identifiers';
-import type { LedgerView } from '../ledger';
+import { deviceByTransportKey, type LedgerView } from '../ledger';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeCloseGuard, own, ownIdentity } from '../lifecycle';
 import { KeyMailbox } from '../../services/keys';
@@ -125,7 +125,7 @@ export class KeyRepair extends Context.Service<
       ): 'Obsolete' | 'Revoked' | null => {
         const state = view.inspectState();
         if (state.epoch.number !== task.epoch) return 'Obsolete';
-        return state.devices.get(self) ? null : 'Revoked';
+        return deviceByTransportKey(state, self) ? null : 'Revoked';
       };
       const finish = Effect.fnUntraced(function* (
         task: RepairTaskRow,

@@ -4,6 +4,9 @@ import { colors, colors as uiColors } from '@lody/ui/tokens/colors.stylex';
 import { button as buttonTokens } from '@lody/ui/button/button.tokens.stylex';
 import { tooltip, tooltip as searchTooltipTokens } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { field as searchFieldTokens } from '@lody/ui/field/field.tokens.stylex';
+import { usePluginTurnEvents } from '../../plugins/use-session-events';
+import { clientPluginEvents } from '../../plugins/client-events';
+import { eventRefs, pluginInteractionOutcome } from '../../plugins/session-events';
 import { useSessionOwnerAccess } from '@/hooks/use-session-owner-access';
 import {
   DEFAULT_BOT_NAME,
@@ -109,14 +112,18 @@ import {
   Info,
   Link,
   LockKeyhole,
+  Mail,
   MessageCircle,
   Monitor,
   MoveHorizontal,
   Pencil,
+  Pin,
+  PinOff,
   Play,
   Plus,
   Search,
   Share2,
+  SlidersHorizontal,
   SquareArrowOutUpRight,
   Timer,
   Trash2,
@@ -138,6 +145,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { Button } from '@lody/ui/button';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
 import { isSessionContextCompacting, canStopAgentEnabled } from '@/lib/session-context-compaction';
@@ -220,6 +228,8 @@ import {
   type WorkspaceId,
   type SessionPullRequestView,
   type SessionPullRequestLinkListItem,
+  isHumanOrLegacyMessageAuthor,
+  readMessageAuthor,
   resolveSessionPullRequestLinkList,
 } from '@lody/shared';
 import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
@@ -245,14 +255,16 @@ import {
   openedSessionsAtomFamily,
   sessionMetaAtomFamily,
 } from '@/atoms/doc-meta';
-import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
+import {
+  useAutoWakeCloudMachineOnIntent,
+  useEnsureCloudMachineAwake,
+} from '@/hooks/use-ensure-cloud-machine-awake';
+import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
-import {
-  resolveSessionConversationPreparationState,
-  type SessionConversationPreparationState,
-} from '@/lib/session-conversation-preparation';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import {
   clearSessionPrMergeStatus,
@@ -471,6 +483,7 @@ import {
 import {
   getEffectiveSessionLastMessageAt,
   resolveManualUnreadLatch,
+  shouldAcknowledgeSessionFailure,
   shouldMarkSessionRead,
   type ReadReceiptSnapshot,
 } from '@/lib/session-read-receipt';
@@ -500,6 +513,10 @@ import {
   countUserTurns,
   resolveLastAssistantTurnIds,
 } from '@/lib/conversation-view';
+import {
+  useOptimisticForkChatSurface,
+  useOptimisticForkRecord,
+} from '@/hooks/use-optimistic-session-fork';
 import {
   latestGoalFromFacts,
   latestProposedPlanFromFacts,
@@ -867,6 +884,33 @@ const styles = stylex.create({
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
     color: themeColors.mutedForeground,
+  },
+  optimisticForkErrorBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    marginBottom: themeSpace[2],
+    paddingBlock: themeSpace[2],
+    paddingInline: themeSpace[3],
+    borderRadius: sharedRadius.large,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--destructive) / 0.35)',
+    backgroundColor: 'hsl(var(--destructive) / 0.08)',
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: 'hsl(var(--destructive))',
+  },
+  optimisticForkErrorText: {
+    minWidth: 0,
+    flex: '1 1 0%',
+  },
+  optimisticForkErrorActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    flexShrink: 0,
   },
   headerPills: {
     display: {
@@ -1549,6 +1593,10 @@ export function SessionHeaderMenu({
   onArchive,
   onRestore,
   onDelete,
+  pinned = false,
+  onTogglePin,
+  onMarkUnread,
+  readOnly = false,
   compact = false,
   openInIde,
   openInFileManager,
@@ -1564,7 +1612,7 @@ export function SessionHeaderMenu({
    * old composer bottom bar so the composer stays a single footer row). */
   machineName?: string | null;
   onCopyConversationHistory?: () => void | Promise<void>;
-  onCopyUrl: () => void | Promise<void>;
+  onCopyUrl?: () => void | Promise<void>;
   onCopyDeepLink?: () => void | Promise<void>;
   /** Opens the page-owned static-share editor. Omitted when publishing is unavailable. */
   onOpenPublicShare?: () => void;
@@ -1590,6 +1638,10 @@ export function SessionHeaderMenu({
   onArchive?: () => void | Promise<void>;
   onRestore?: () => void | Promise<void>;
   onDelete?: () => void | Promise<void>;
+  pinned?: boolean;
+  onTogglePin?: () => void | Promise<void>;
+  onMarkUnread?: () => void | Promise<void>;
+  readOnly?: boolean;
   compact?: boolean;
   continuationTweaks?: React.ReactNode;
   /** Electron path launchers; always listed in `⋯` so CSS-hidden pills stay reachable. */
@@ -1803,9 +1855,12 @@ export function SessionHeaderMenu({
               icon
               height="calc(var(--spacing) * 7)"
               width="calc(var(--spacing) * 7)"
-              className={
-                stylex.props(messageActionLabelTheme, messageActionMutedInkTheme).className
-              }
+              className={[
+                stylex.props(messageActionLabelTheme, messageActionMutedInkTheme).className,
+                WINDOW_DRAG_EXEMPT_CLASS,
+              ]
+                .filter(Boolean)
+                .join(' ')}
               aria-label={t('sessions.moreActions', 'More actions')}
             >
               <Ellipsis {...stylex.props(styles.historyTriggerIcon)} />
@@ -1817,6 +1872,7 @@ export function SessionHeaderMenu({
             icon
             height="calc(var(--spacing) * 7)"
             width="calc(var(--spacing) * 7)"
+            className={WINDOW_DRAG_EXEMPT_CLASS}
             xstyle={[styles.shrink, styles.muted]}
             aria-label={t('sessions.moreActions', 'More actions')}
           >
@@ -1860,6 +1916,33 @@ export function SessionHeaderMenu({
 
           <Menu.Separator />
 
+          {onTogglePin ? (
+            <Menu.Item
+              xstyle={styles.headerMenuItem}
+              icon={pinned ? PinOff : Pin}
+              onClick={() => {
+                void onTogglePin();
+              }}
+            >
+              {t(
+                pinned ? 'sessions.contextMenu.unpin' : 'sessions.contextMenu.pin',
+                pinned ? 'Unpin Session' : 'Pin Session'
+              )}
+            </Menu.Item>
+          ) : null}
+
+          {onMarkUnread ? (
+            <Menu.Item
+              xstyle={styles.headerMenuItem}
+              icon={Mail}
+              onClick={() => {
+                void onMarkUnread();
+              }}
+            >
+              {t('sessions.contextMenu.markUnread', 'Mark as unread')}
+            </Menu.Item>
+          ) : null}
+
           {onRename && !isArchived && (
             <Menu.Item
               icon={Pencil}
@@ -1883,7 +1966,7 @@ export function SessionHeaderMenu({
             </Menu.Item>
           )}
 
-          {onFork || (onCopyConversationHistory && !exportReason) ? (
+          {!readOnly && (onFork || (onCopyConversationHistory && !exportReason)) ? (
             <Menu.Submenu>
               <Menu.SubmenuTrigger
                 xstyle={styles.headerMenuItem}
@@ -1949,7 +2032,7 @@ export function SessionHeaderMenu({
 
           {continuationTweaks && (
             <Menu.Submenu>
-              <Menu.SubmenuTrigger>
+              <Menu.SubmenuTrigger icon={SlidersHorizontal}>
                 {t('sessions.continuation.tweaks.title', '自动化设置')}
               </Menu.SubmenuTrigger>
               <Menu.Content xstyle={themeStyles.glyph}>{continuationTweaks}</Menu.Content>
@@ -1974,7 +2057,13 @@ export function SessionHeaderMenu({
             </Menu.Item>
           ) : null}
 
-          <Menu.Separator />
+          {!readOnly ||
+          onTogglePin ||
+          onMarkUnread ||
+          openedByRelationRows ||
+          onChangeCoordinator ? (
+            <Menu.Separator />
+          ) : null}
 
           {showStatusMenu ? (
             <Menu.Submenu>
@@ -2041,73 +2130,75 @@ export function SessionHeaderMenu({
             </Menu.Submenu>
           ) : null}
 
-          <Menu.Submenu>
-            <Menu.SubmenuTrigger icon={Share2}>
-              {t('sharing.manager.title', 'Share')}
-            </Menu.SubmenuTrigger>
-            <Menu.Content xstyle={themeStyles.glyph2}>
-              {onOpenPublicShare && !sharingReason && (
-                <Menu.Item icon={Link} onClick={onOpenPublicShare}>
-                  {t('sessions.share.publicLink', 'Public link…')}
-                </Menu.Item>
-              )}
-              {/* Copy URL stays in the Copy submenu even for private sessions (the
-              link still works for the owner); sharing is a separate action that
-              only appears while the conversation isn't team-visible. */}
-              {sharing && !sharingReason && sharing.visibility !== 'team' ? (
-                <Menu.Item
-                  disabled={shareActionDisabled}
-                  onClick={() => {
-                    void onShareWithTeam?.();
-                  }}
-                  icon={
-                    sharing.visibility === 'unknown' ? (
-                      <Spinner size="small" label={null} />
-                    ) : sharing.privateReason === 'machine-not-registered' ? (
-                      <Monitor size="100%" />
-                    ) : sharing.canManage ? (
-                      Users
-                    ) : (
-                      LockKeyhole
-                    )
-                  }
-                >
-                  {sharing.visibility === 'unknown'
-                    ? t('sessions.sharing.loadingAction', 'Checking sharing…')
-                    : sharing.privateReason === 'machine-not-registered'
-                      ? t(
-                          'sessions.sharing.registerDeviceToShare',
-                          'Register this device before sharing'
-                        )
-                      : sharing.canManage
-                        ? t('sessions.sharing.shareWithTeam', 'Share with team…')
-                        : t(
-                            'sessions.sharing.onlyOwnerCanShare',
-                            'Only the device owner can share'
-                          )}
-                </Menu.Item>
-              ) : null}
-              {sharingReason ? (
-                <Menu.Item disabled icon={Share2}>
-                  <WorkspaceFeatureReasonText reason={sharingReason} />
-                </Menu.Item>
-              ) : null}
-              <Menu.Item
-                disabled={!!exportReason || !onShareAsImage}
-                title={exportReason}
-                onClick={() => {
-                  onShareAsImage?.();
-                }}
-                icon={Image}
-              >
-                {exportReason ? (
-                  <WorkspaceFeatureReasonText reason={exportReason} />
-                ) : (
-                  t('sessions.shareAsImage', 'Share as image…')
+          {!readOnly ? (
+            <Menu.Submenu>
+              <Menu.SubmenuTrigger icon={Share2}>
+                {t('sharing.manager.title', 'Share')}
+              </Menu.SubmenuTrigger>
+              <Menu.Content xstyle={themeStyles.glyph2}>
+                {onOpenPublicShare && !sharingReason && (
+                  <Menu.Item icon={Link} onClick={onOpenPublicShare}>
+                    {t('sessions.share.publicLink', 'Public link…')}
+                  </Menu.Item>
                 )}
-              </Menu.Item>
-            </Menu.Content>
-          </Menu.Submenu>
+                {/* Copy URL stays in the Copy submenu even for private sessions (the
+                link still works for the owner); sharing is a separate action that
+                only appears while the conversation isn't team-visible. */}
+                {sharing && !sharingReason && sharing.visibility !== 'team' ? (
+                  <Menu.Item
+                    disabled={shareActionDisabled}
+                    onClick={() => {
+                      void onShareWithTeam?.();
+                    }}
+                    icon={
+                      sharing.visibility === 'unknown' ? (
+                        <Spinner size="small" label={null} />
+                      ) : sharing.privateReason === 'machine-not-registered' ? (
+                        <Monitor size="100%" />
+                      ) : sharing.canManage ? (
+                        Users
+                      ) : (
+                        LockKeyhole
+                      )
+                    }
+                  >
+                    {sharing.visibility === 'unknown'
+                      ? t('sessions.sharing.loadingAction', 'Checking sharing…')
+                      : sharing.privateReason === 'machine-not-registered'
+                        ? t(
+                            'sessions.sharing.registerDeviceToShare',
+                            'Register this device before sharing'
+                          )
+                        : sharing.canManage
+                          ? t('sessions.sharing.shareWithTeam', 'Share with team…')
+                          : t(
+                              'sessions.sharing.onlyOwnerCanShare',
+                              'Only the device owner can share'
+                            )}
+                  </Menu.Item>
+                ) : null}
+                {sharingReason ? (
+                  <Menu.Item disabled icon={Share2}>
+                    <WorkspaceFeatureReasonText reason={sharingReason} />
+                  </Menu.Item>
+                ) : null}
+                <Menu.Item
+                  disabled={!!exportReason || !onShareAsImage}
+                  title={exportReason}
+                  onClick={() => {
+                    onShareAsImage?.();
+                  }}
+                  icon={Image}
+                >
+                  {exportReason ? (
+                    <WorkspaceFeatureReasonText reason={exportReason} />
+                  ) : (
+                    t('sessions.shareAsImage', 'Share as image…')
+                  )}
+                </Menu.Item>
+              </Menu.Content>
+            </Menu.Submenu>
+          ) : null}
 
           <Menu.Submenu>
             <Menu.SubmenuTrigger xstyle={styles.headerMenuItem} icon={Copy}>
@@ -2131,22 +2222,27 @@ export function SessionHeaderMenu({
                   <Menu.Separator />
                 </>
               ) : null}
-              <Menu.Item
-                onClick={() =>
-                  copyToClipboard(
-                    trimmedWorkspacePath,
-                    t('sessions.workspacePathCopied', 'Session workspace path copied to clipboard')
-                  )
-                }
-                disabled={!trimmedWorkspacePath}
-                title={
-                  trimmedWorkspacePath ||
-                  t('sessions.copyPathUnavailable', 'Workspace path unavailable')
-                }
-                icon={Folder}
-              >
-                {t('sessions.copyPath', 'Copy path')}
-              </Menu.Item>
+              {!readOnly || trimmedWorkspacePath ? (
+                <Menu.Item
+                  onClick={() =>
+                    copyToClipboard(
+                      trimmedWorkspacePath,
+                      t(
+                        'sessions.workspacePathCopied',
+                        'Session workspace path copied to clipboard'
+                      )
+                    )
+                  }
+                  disabled={!trimmedWorkspacePath}
+                  title={
+                    trimmedWorkspacePath ||
+                    t('sessions.copyPathUnavailable', 'Workspace path unavailable')
+                  }
+                  icon={Folder}
+                >
+                  {t('sessions.copyPath', 'Copy path')}
+                </Menu.Item>
+              ) : null}
               <Menu.Item
                 onClick={() => {
                   void onCopyConversationHistory?.();
@@ -2165,14 +2261,16 @@ export function SessionHeaderMenu({
               >
                 {t('sessions.copyAsMarkdown', 'Copy as Markdown')}
               </Menu.Item>
-              <Menu.Item
-                onClick={() => {
-                  void onCopyUrl();
-                }}
-                icon={Link}
-              >
-                {t('sessions.copyUrl', 'Copy URL')}
-              </Menu.Item>
+              {onCopyUrl ? (
+                <Menu.Item
+                  onClick={() => {
+                    void onCopyUrl();
+                  }}
+                  icon={Link}
+                >
+                  {t('sessions.copyUrl', 'Copy URL')}
+                </Menu.Item>
+              ) : null}
               {onCopyDeepLink ? (
                 <Menu.Item onClick={() => void onCopyDeepLink()} icon={SquareArrowOutUpRight}>
                   {t('sessions.copyDeepLink', 'Copy deeplink')}
@@ -2181,28 +2279,30 @@ export function SessionHeaderMenu({
             </Menu.Content>
           </Menu.Submenu>
 
-          <Menu.Item
-            xstyle={styles.headerMenuItem}
-            disabled={!!exportReason || !onShareAsImage}
-            title={exportReason}
-            onClick={() => {
-              onShareAsImage?.();
-            }}
-            icon={Image}
-          >
-            {exportReason ? (
-              <WorkspaceFeatureReasonText reason={exportReason} />
-            ) : (
-              t('sessions.shareAsImage', 'Share as image…')
-            )}
-          </Menu.Item>
+          {!readOnly ? (
+            <Menu.Item
+              xstyle={styles.headerMenuItem}
+              disabled={!!exportReason || !onShareAsImage}
+              title={exportReason}
+              onClick={() => {
+                onShareAsImage?.();
+              }}
+              icon={Image}
+            >
+              {exportReason ? (
+                <WorkspaceFeatureReasonText reason={exportReason} />
+              ) : (
+                t('sessions.shareAsImage', 'Share as image…')
+              )}
+            </Menu.Item>
+          ) : null}
 
-          {rpcReason ? (
+          {!readOnly && rpcReason ? (
             <Menu.Item disabled>
               <WorkspaceFeatureReasonText reason={rpcReason} />
             </Menu.Item>
           ) : null}
-          {previewReason ? (
+          {!readOnly && previewReason ? (
             <Menu.Item disabled>
               <WorkspaceFeatureReasonText reason={previewReason} />
             </Menu.Item>
@@ -2570,10 +2670,8 @@ export interface SessionChatInterfaceProps {
   onClearCoordinatorReplyDraft?: () => void;
   onOpenCoordinatorThread?: (threadRootId: string, previewHint?: string) => void;
   onCoordinatorThreadHostStateChange?: (state: CoordinatorThreadHostState) => void;
-  /** Signals when this mounted conversation surface has loaded durable history. */
-  onConversationPrepared?: () => void;
-  /** Signals a terminal failure while preparing this conversation surface. */
-  onConversationPrepareError?: () => void;
+  onRetryOptimisticFork?: (targetSessionId: SessionId) => void;
+  onDismissOptimisticFork?: (targetSessionId: SessionId) => void;
 }
 
 function SpinningLoaderIcon({ className }: { className?: string }) {
@@ -2733,8 +2831,8 @@ export const SessionChatInterface = memo(
       onClearCoordinatorReplyDraft,
       onOpenCoordinatorThread,
       onCoordinatorThreadHostStateChange,
-      onConversationPrepared,
-      onConversationPrepareError,
+      onRetryOptimisticFork,
+      onDismissOptimisticFork,
     },
     ref
   ) {
@@ -2904,9 +3002,11 @@ export const SessionChatInterface = memo(
       pendingRemoteHtmlFile?.sessionId === session.id ? pendingRemoteHtmlFile.fileName : null;
     // Set by the confirm action so the dialog's close does not also count as a deny.
     const remotePortAllowedRef = useRef(false);
+    const optimisticFork = useOptimisticForkRecord(session.id);
+    const isOptimisticForkRequesting = optimisticFork?.status.kind === 'requesting';
     const {
       doc: sessionDoc,
-      history: conversationView,
+      history: rawConversationView,
       addHistory: addSessionHistory,
       pushMessageQueue,
       saveMessageQueueEdit,
@@ -2920,9 +3020,21 @@ export const SessionChatInterface = memo(
       syncState: sessionDocSyncState,
       historySync,
     } = useSessionDoc(session.id, {
-      enabled: !hideMessageArea,
-      syncEnabled: !hideMessageArea && syncEnabled,
+      enabled: !hideMessageArea && !isOptimisticForkRequesting,
+      syncEnabled: !hideMessageArea && !isOptimisticForkRequesting && syncEnabled,
     });
+    const forkSurface = useOptimisticForkChatSurface({
+      sessionId: session.id,
+      runtime,
+      optimisticFork,
+      rawConversationView,
+      sessionDoc,
+      sessionDocReady,
+      sessionDocSyncState,
+      t,
+    });
+    const conversationView = forkSurface.conversationView;
+    const effectiveDocReady = forkSurface.effectiveDocReady;
     // History is read through the conversation view: the hydrated tail (which
     // always reaches the latest user turn) for every "latest turn" reader, the
     // index for counts and timing, and the per-turn fact table for the few
@@ -2958,7 +3070,7 @@ export const SessionChatInterface = memo(
       history: conversationView,
       config: durableConversationConfig,
       sourceFence: durableConversationSourceFence,
-      documentReady: sessionDocReady,
+      documentReady: effectiveDocReady,
     });
     // Runtime attribution needs turn identity, which the index already has;
     // waiting for bodies would temporarily revive the turn's old Plan request.
@@ -3003,7 +3115,7 @@ export const SessionChatInterface = memo(
       selectConfigOption: handleConfigOptionChange,
       captureForSend: captureRunConfigForSend,
     } = useAcpSessionConfigSelectionState({
-      enabled: !hideMessageArea && (sessionDocReady || hasPendingConfig),
+      enabled: !hideMessageArea && (effectiveDocReady || hasPendingConfig),
       targetKey: sessionRunConfigTargetKey,
       preferenceRevision: sessionConversationConfigRevision,
       preferences: sessionConfigPreferences,
@@ -3125,6 +3237,23 @@ export const SessionChatInterface = memo(
     const docMetaCacheReady = useAtomValue(docMetaCacheReadyAtom);
     const isMachineRemoved = !sessionMachine && docMetaCacheReady;
     const sessionMachineOnlineStatus = useMachineOnlineStatus(session.machineId);
+    const realOnlineMachineIds = useRealOnlineMachineIds();
+    const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
+      useWorkspaceCloudMachines();
+    const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+    const sessionCloudMachine = cloudMachinesById.get(session.machineId);
+    const isSessionCloudMachineWaking = Boolean(
+      sessionCloudMachine &&
+      isReadyCloudMachineLifecycle(sessionCloudMachine.lifecycleState) &&
+      !realOnlineMachineIds.has(session.machineId) &&
+      (wakingCloudMachineIds.has(session.machineId) || sessionCloudMachine.powerState === 'waking')
+    );
+
+    useAutoWakeCloudMachineOnIntent({
+      intentKey: `${session.id}:${session.machineId}`,
+      machineId: session.machineId,
+      enabled: isVisible,
+    });
     const browserOnline = useAtomValue(browserOnlineAtom);
     const externalHistorySyncLabel = isExternalHistoryRefreshing
       ? t('sessions.externalHistorySyncing', {
@@ -3466,6 +3595,7 @@ export const SessionChatInterface = memo(
     const queuedMessageBehavior = useAtomValue(queuedMessageBehaviorAtom);
     const {
       markSessionRead,
+      acknowledgeSessionFailure,
       requestSessionCancel,
       requestSessionDispatch,
       requestSessionGoal,
@@ -3613,42 +3743,10 @@ export const SessionChatInterface = memo(
     );
 
     const sessionHistoryLength = conversationView?.turnCount ?? 0;
-    const conversationPreparationSignalRef = useRef<SessionConversationPreparationState | null>(
-      null
-    );
-    useEffect(() => {
-      if (!onConversationPrepared && !onConversationPrepareError) {
-        conversationPreparationSignalRef.current = null;
-        return;
-      }
-      const preparationState = resolveSessionConversationPreparationState({
-        docReady: sessionDocReady,
-        historyLength: sessionHistoryLength,
-        syncState: sessionDocSyncState,
-      });
-      if (
-        preparationState === 'waiting' ||
-        conversationPreparationSignalRef.current === preparationState
-      ) {
-        return;
-      }
-      conversationPreparationSignalRef.current = preparationState;
-      if (preparationState === 'ready') {
-        onConversationPrepared?.();
-        return;
-      }
-      onConversationPrepareError?.();
-    }, [
-      onConversationPrepareError,
-      onConversationPrepared,
-      sessionDocReady,
-      sessionDocSyncState,
-      sessionHistoryLength,
-    ]);
     const isEmptyConversation = useMemo(() => {
-      if (!sessionDocReady) return false;
+      if (!effectiveDocReady) return false;
       return sessionHistoryLength === 0;
-    }, [sessionHistoryLength, sessionDocReady]);
+    }, [effectiveDocReady, sessionHistoryLength]);
 
     const shouldShowTitleLoading = isEmptyConversation && !sessionDocSynced;
     // The header spinner only means "actively catching up". Degraded states
@@ -3671,10 +3769,10 @@ export const SessionChatInterface = memo(
     if (sessionDocSyncState === 'synced') contentCaughtUpRef.current.caughtUp = true;
     const contentSyncState = useDisplayedContentSyncState(
       resolveSessionContentSyncState({
-        docReady: sessionDocReady,
+        docReady: effectiveDocReady,
         historyLength: sessionHistoryLength,
-        syncState: sessionDocSyncState,
-        hasCaughtUp: contentCaughtUpRef.current.caughtUp,
+        syncState: forkSurface.isShowingPreview ? 'synced' : sessionDocSyncState,
+        hasCaughtUp: contentCaughtUpRef.current.caughtUp || forkSurface.isShowingPreview,
         knownToHaveMessages: session.lastMessageAt != null,
       })
     );
@@ -3712,6 +3810,7 @@ export const SessionChatInterface = memo(
           presenceAvailable,
           machineRemoved: isMachineRemoved,
           machineOnlineStatus: sessionMachineOnlineStatus,
+          cloudMachineWaking: isSessionCloudMachineWaking,
           machineName: sessionMachine?.name ?? null,
         }),
       [
@@ -3719,6 +3818,7 @@ export const SessionChatInterface = memo(
         presenceAvailable,
         isMachineRemoved,
         sessionMachineOnlineStatus,
+        isSessionCloudMachineWaking,
         sessionMachine?.name,
       ]
     );
@@ -3858,6 +3958,16 @@ export const SessionChatInterface = memo(
 
     /** The hydrated tail; every reader below that scans backwards for the latest turn uses it. */
     const sessionHistory = sessionTailHistory;
+    usePluginTurnEvents(
+      workspaceId,
+      session,
+      !hideMessageArea &&
+        isVisible &&
+        sessionDocSynced &&
+        !!conversationView &&
+        sessionHistory.length === conversationView.turnCount - sessionTailFrom,
+      sessionHistory
+    );
     const turnFacts = useSessionTurnFacts(conversationView, isVisible && !hideMessageArea);
     const conversationIndexRows = useConversationIndexRows(conversationView, {
       includeSummary: false,
@@ -4067,17 +4177,23 @@ export const SessionChatInterface = memo(
     // Faces only when someone else has queued here; one sender needs no column.
     const showQueueSenderAvatars =
       isMultiMember &&
-      messageQueue.some((item) => Boolean(item.userId) && item.userId !== queuedEditorUserId);
+      messageQueue.some(
+        (item) =>
+          Boolean(item.userId) &&
+          item.userId !== queuedEditorUserId &&
+          isHumanOrLegacyMessageAuthor(item.author)
+      );
     const renderQueueSenderAvatar = useMemo(
       () =>
         showQueueSenderAvatars
-          ? (item: MessageQueueItem) => (
-              <QueueSenderAvatar
-                userId={item.userId}
-                userName={item.userName}
-                workspaceId={workspaceId as WorkspaceId | null}
-              />
-            )
+          ? (item: MessageQueueItem) =>
+              isHumanOrLegacyMessageAuthor(item.author) ? (
+                <QueueSenderAvatar
+                  userId={item.userId}
+                  userName={item.userName}
+                  workspaceId={workspaceId as WorkspaceId | null}
+                />
+              ) : null
           : undefined,
       [showQueueSenderAvatars, workspaceId]
     );
@@ -4884,9 +5000,8 @@ export const SessionChatInterface = memo(
       prevReadReceiptSnapshotRef.current = snapshot;
       manualUnreadAtMessageRef.current = manualUnreadAt;
 
-      if (manualUnreadAt !== null && lastMessageAt !== null && lastMessageAt <= manualUnreadAt) {
-        return;
-      }
+      const manualUnreadLatched =
+        manualUnreadAt !== null && lastMessageAt !== null && lastMessageAt <= manualUnreadAt;
 
       const liveEngagement = getLatestWindowReadEngagement();
       const readGate = {
@@ -4899,23 +5014,36 @@ export const SessionChatInterface = memo(
         session.parentSessionId && workspaceSession
           ? expiredSnoozeTimestamp(parseTimestamp(workspaceSession.snoozedUntil), getServerNow())
           : null;
-      if (
-        !shouldMarkSessionRead({ ...readGate, lastMessageAt, lastReadAt }) &&
-        !(
-          rootWokeAt !== null &&
-          shouldMarkSessionRead({
-            ...readGate,
-            lastMessageAt: rootWokeAt,
-            lastReadAt: parseTimestamp(workspaceSession?.lastReadAt),
-          })
-        )
-      ) {
-        return;
-      }
-      void markSessionRead(session.id, lastMessageAt).catch((error: unknown) => {
-        console.warn('Failed to mark session as read', error);
+      const needsRead =
+        !manualUnreadLatched &&
+        (shouldMarkSessionRead({ ...readGate, lastMessageAt, lastReadAt }) ||
+          (rootWokeAt !== null &&
+            shouldMarkSessionRead({
+              ...readGate,
+              lastMessageAt: rootWokeAt,
+              lastReadAt: parseTimestamp(workspaceSession?.lastReadAt),
+            })));
+      const needsFailureAck = shouldAcknowledgeSessionFailure({
+        ...readGate,
+        isTabClosed: session.isTabClosed,
+        isArchived: session.isArchived,
+        lastFailedUserMsgId: session.lastFailedUserMsgId,
+        lastHandledUserMsgId: session.lastHandledUserMsgId,
+        lastSeenFailedUserMsgId: session.lastSeenFailedUserMsgId,
       });
+      if (needsRead) {
+        void markSessionRead(session.id, lastMessageAt).catch((error: unknown) => {
+          console.warn('Failed to mark session as read', error);
+        });
+      } else if (needsFailureAck && session.lastFailedUserMsgId) {
+        void acknowledgeSessionFailure(session.id, session.lastFailedUserMsgId).catch(
+          (error: unknown) => {
+            console.warn('Failed to acknowledge session failure', error);
+          }
+        );
+      }
     }, [
+      acknowledgeSessionFailure,
       getLatestWindowReadEngagement,
       hasWindowReadInteraction,
       hideMessageArea,
@@ -4924,8 +5052,13 @@ export const SessionChatInterface = memo(
       markSessionRead,
       preparingWindow,
       session.id,
+      session.isArchived,
+      session.isTabClosed,
+      session.lastFailedUserMsgId,
+      session.lastHandledUserMsgId,
       session.lastMessageAt,
       session.lastReadAt,
+      session.lastSeenFailedUserMsgId,
       session.parentSessionId,
       session.snoozedUntil,
       windowReadEngagementRevision,
@@ -5101,42 +5234,44 @@ export const SessionChatInterface = memo(
       'projectMode.coordinator.defaultStatus',
       'Looking into it…'
     );
-    const agentActivityLabel = isCoordinatorConversation
-      ? isSessionActive
-        ? isAwaitingQuestion
-          ? t('sessions.statusIndicator.waitingForAnswer')
-          : liveSessionStatus?.type === 'requestPermission'
-            ? t('sessions.statusIndicator.requestPermission')
-            : isFinalizing
-              ? null
-              : coordinatorDefaultStatusLabel
-        : (hasPendingDispatch || pendingMessages.isSending) && statusStripState == null
-          ? coordinatorDefaultStatusLabel
-          : null
-      : initStatusLabel && !isEmptyConversation
-        ? initStatusLabel
-        : isSessionActive
+    const agentActivityLabel = forkSurface.isWaitingForSend
+      ? t('sessions.forkFinishing', 'Finishing fork…')
+      : isCoordinatorConversation
+        ? isSessionActive
           ? isAwaitingQuestion
             ? t('sessions.statusIndicator.waitingForAnswer')
             : liveSessionStatus?.type === 'requestPermission'
               ? t('sessions.statusIndicator.requestPermission')
               : isFinalizing
-                ? t('sessions.statusIndicator.finalizing')
-                : runningActivity === 'imageGenerating'
-                  ? t('sessions.statusIndicator.imageGenerating')
-                  : // Reading, running and editing all read as "Working"; the
-                    // collapsed tool groups above already say which.
-                    runningActivity === 'exploring' || runningActivity === 'writing'
-                    ? t('sessions.working', 'Working')
-                    : t('sessions.statusIndicator.thinking')
-          : hasPendingDispatch && statusStripState == null
-            ? // Pre-start only while the turn can actually start: any
-              // connection/machine problem (browser offline, machine removed or
-              // offline) hands the story to the status chip instead.
-              t('sessions.statusIndicator.pendingDispatch')
-            : pendingMessages.isSending && statusStripState == null
-              ? t('sessions.sendStatus.sendingWithoutSize')
-              : null;
+                ? null
+                : coordinatorDefaultStatusLabel
+          : (hasPendingDispatch || pendingMessages.isSending) && statusStripState == null
+            ? coordinatorDefaultStatusLabel
+            : null
+        : initStatusLabel && !isEmptyConversation
+          ? initStatusLabel
+          : isSessionActive
+            ? isAwaitingQuestion
+              ? t('sessions.statusIndicator.waitingForAnswer')
+              : liveSessionStatus?.type === 'requestPermission'
+                ? t('sessions.statusIndicator.requestPermission')
+                : isFinalizing
+                  ? t('sessions.statusIndicator.finalizing')
+                  : runningActivity === 'imageGenerating'
+                    ? t('sessions.statusIndicator.imageGenerating')
+                    : // Reading, running and editing all read as "Working"; the
+                      // collapsed tool groups above already say which.
+                      runningActivity === 'exploring' || runningActivity === 'writing'
+                      ? t('sessions.working', 'Working')
+                      : t('sessions.statusIndicator.thinking')
+            : hasPendingDispatch && statusStripState == null
+              ? // Pre-start only while the turn can actually start: any
+                // connection/machine problem (browser offline, machine removed or
+                // offline) hands the story to the status chip instead.
+                t('sessions.statusIndicator.pendingDispatch')
+              : pendingMessages.isSending && statusStripState == null
+                ? t('sessions.sendStatus.sendingWithoutSize')
+                : null;
     const agentActivityTone =
       isSessionActive && (isAwaitingQuestion || liveSessionStatus?.type === 'requestPermission')
         ? 'warning'
@@ -5712,7 +5847,7 @@ export const SessionChatInterface = memo(
       ]
     );
 
-    const dispatchInputBlocks = useCallback(
+    const dispatchInputBlocksCore = useCallback(
       async function dispatchWithMcpGuard(
         inputBlocks: SessionInputBlock[],
         options?: DispatchInputBlocksOptions
@@ -5748,6 +5883,23 @@ export const SessionChatInterface = memo(
         session.id,
         t,
       ]
+    );
+    const dispatchInputBlocksCoreRef = useRef(dispatchInputBlocksCore);
+    dispatchInputBlocksCoreRef.current = dispatchInputBlocksCore;
+
+    const dispatchInputBlocks = useCallback(
+      async (
+        inputBlocks: SessionInputBlock[],
+        options?: DispatchInputBlocksOptions
+      ): Promise<boolean> => {
+        if (optimisticFork) {
+          const ready = await forkSurface.gateSend();
+          if (!ready) return false;
+          return await dispatchInputBlocksCoreRef.current(inputBlocks, options);
+        }
+        return await dispatchInputBlocksCore(inputBlocks, options);
+      },
+      [dispatchInputBlocksCore, forkSurface.gateSend, optimisticFork]
     );
 
     useEffect(() => () => toast.dismiss(`mcp-defaults:${session.id}`), [session.id]);
@@ -5824,16 +5976,19 @@ export const SessionChatInterface = memo(
             },
           });
         }
+        void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
         return await dispatchInputBlocks(inputBlocks, { ...options, agentRole });
       },
       [
         buildQueuedTurnConfig,
         dispatchInputBlocks,
+        ensureCloudMachineAwake,
         queuedEdit,
         queuedEditResolved.configOptionValues,
         queuedEditResolved.selectedModeId,
         queuedEditResolved.selectedModelId,
         saveQueuedMessageEdit,
+        session.machineId,
       ]
     );
 
@@ -7294,8 +7449,13 @@ export const SessionChatInterface = memo(
           // Stop's cancellation receipt stays final. An explicit resend owns a
           // distinct, stable id so retries cannot revive or duplicate the old input.
           const userTurnId = item.paused ? `queue-resend:${originalTurnId}` : originalTurnId;
+          const queuedAuthor = !item.paused ? readMessageAuthor(item.author) : undefined;
           const { entry } = await addSessionHistory(
-            { ...pendingHistoryEntry, id: userTurnId },
+            {
+              ...pendingHistoryEntry,
+              id: userTurnId,
+              ...(queuedAuthor ? { author: queuedAuthor } : {}),
+            },
             guide && targetTurnId ? { guideExpectedTurnId: targetTurnId } : { dispatch: true }
           );
           await removeMessageQueueItem(item.$cid);
@@ -8456,6 +8616,24 @@ export const SessionChatInterface = memo(
 
                       {/* The one place a pending permission request is answered; it stands in for the composer. */}
                       <FloatingPermissionRequest
+                        onResolved={(requestId, kind, outcome, turnId) => {
+                          if (workspaceId) {
+                            const { workspace, session: ref } = eventRefs(workspaceId, session);
+                            clientPluginEvents.publish('session.interaction.resolved', {
+                              ...eventRefs(workspaceId, session),
+                              requestId,
+                              kind,
+                              outcome: pluginInteractionOutcome(outcome),
+                              turnId,
+                            });
+                            clientPluginEvents.publish('ui.interaction.resolved', {
+                              workspace,
+                              session: ref,
+                              requestId,
+                              kind,
+                            });
+                          }
+                        }}
                         liftAboveKeyboard={isMobile}
                         sessionId={session.id}
                         sessionStatus={liveSessionStatus ?? undefined}
@@ -8699,6 +8877,34 @@ export const SessionChatInterface = memo(
                         />
                       ) : null}
                       <MessageSelectionToolbar selection={shareSelection} />
+                      {forkSurface.failedErrorMessage !== null ? (
+                        <div role="alert" {...stylex.props(styles.optimisticForkErrorBanner)}>
+                          <span {...stylex.props(styles.optimisticForkErrorText)}>
+                            {forkSurface.failedErrorMessage ||
+                              t('sessions.forkFailed', 'Unable to fork session')}
+                          </span>
+                          <div {...stylex.props(styles.optimisticForkErrorActions)}>
+                            {onRetryOptimisticFork ? (
+                              <Button
+                                variant="secondary"
+                                size="small"
+                                onClick={() => onRetryOptimisticFork(session.id)}
+                              >
+                                {t('common.retry', 'Retry')}
+                              </Button>
+                            ) : null}
+                            {onDismissOptimisticFork ? (
+                              <Button
+                                variant="ghost"
+                                size="small"
+                                onClick={() => onDismissOptimisticFork(session.id)}
+                              >
+                                {t('common.close', 'Close')}
+                              </Button>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : null}
                       <div
                         {...stylex.props(
                           styles.composerContents,
@@ -8755,7 +8961,7 @@ export const SessionChatInterface = memo(
                                     sessionConversationSourceFence.currentTurnKey,
                                   durableAgentRoleKnownTurnKeys:
                                     sessionConversationSourceFence.knownTurnKeys,
-                                  durableAgentRoleReady: sessionDocReady || hasPendingConfig,
+                                  durableAgentRoleReady: effectiveDocReady || hasPendingConfig,
                                   runConfigHasUserEdits: sessionRunConfigHasUserEdits,
                                   modeOptions,
                                   modelOptions,

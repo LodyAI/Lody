@@ -1,3 +1,4 @@
+import { pluginProposalMetaSchema } from './plugins/proposal';
 import {
   ManagedDaemonUpdateStatusSchema,
   ManagedDaemonUpgradeOptionsSchema,
@@ -46,7 +47,7 @@ import { SESSION_GOAL_ACTIONS } from './goal';
 import type { AgentRoleId, SessionId } from './ids';
 import type { ProjectRef } from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
-import { RpcSecretPublicKeySchema } from './rpc-secret';
+import { AnyRpcSecretPublicKeySchema } from './rpc-secret';
 import { LodyOperationIdSchema, LodyOperationCompletionSchema } from './session-orchestration';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
 import {
@@ -69,6 +70,15 @@ export const WorkspaceIdSchema = z.string();
 export const AgentConfigIdSchema = z.string();
 export const ACPSessionIdSchema = z.string();
 export const LocalProjectIdSchema = z.string();
+
+export const SessionPendingAcpForkSchema = z
+  .object({
+    sourceAcpSessionId: SharedTrimmedNonEmptyStringSchema.transform(
+      (value) => value as ACPSessionId
+    ),
+    forkSessionTurnId: SharedTrimmedNonEmptyStringSchema,
+  })
+  .strict();
 
 export const WorktreeSetupScriptConfigSchema = z
   .object({
@@ -994,6 +1004,67 @@ export function sessionForkFailure(
   };
 }
 
+export const SessionGenerateTitleErrorCodeSchema = z.enum([
+  'SESSION_NOT_FOUND',
+  'SESSION_ARCHIVED',
+  'MACHINE_ACCESS_DENIED',
+  'EMPTY_HISTORY',
+  'PROVIDER_UNAVAILABLE',
+  'GENERATION_FAILED',
+  'TIMEOUT',
+  'CANCELLED',
+  'UNSUPPORTED',
+  'INTERNAL_ERROR',
+]);
+
+export const SessionGenerateTitleSpecSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    requestedByUserId: SharedTrimmedNonEmptyStringSchema,
+  })
+  .strict();
+
+export const SessionGenerateTitleResponseSchema = z.discriminatedUnion('success', [
+  z
+    .object({
+      type: z.literal('session/generate-title_response'),
+      sessionId: SessionIdSchema,
+      success: z.literal(true),
+      title: SharedTrimmedNonEmptyStringSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/generate-title_response'),
+      sessionId: SessionIdSchema,
+      success: z.literal(false),
+      error: z
+        .object({
+          code: SessionGenerateTitleErrorCodeSchema,
+          message: SharedTrimmedNonEmptyStringSchema,
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+
+export type SessionGenerateTitleErrorCode = z.infer<typeof SessionGenerateTitleErrorCodeSchema>;
+export type SessionGenerateTitleSpec = z.infer<typeof SessionGenerateTitleSpecSchema>;
+export type SessionGenerateTitleResponse = z.infer<typeof SessionGenerateTitleResponseSchema>;
+
+export function sessionGenerateTitleFailure(
+  sessionId: SessionGenerateTitleResponse['sessionId'],
+  code: SessionGenerateTitleErrorCode,
+  message: string
+): Extract<SessionGenerateTitleResponse, { success: false }> {
+  return {
+    type: 'session/generate-title_response',
+    sessionId,
+    success: false,
+    error: { code, message },
+  };
+}
+
 /**
  * Machine RPC fast-path dispatch of a user turn (`session/dispatch-turn`).
  * `accepted` means the machine durably holds the turn payload (or already ran
@@ -1273,6 +1344,8 @@ const AcpCapabilityCacheEntrySchema = z.object({
       z.object({
         name: SharedStringSchema,
         description: SharedOptionalStringSchema,
+        kind: z.enum(['command', 'skill']).optional(),
+        inputHint: SharedOptionalStringSchema,
       })
     )
     .optional(),
@@ -1432,6 +1505,8 @@ export const MachineAcpCapabilitiesRefreshResponseSchema = z.object({
       z.object({
         name: SharedStringSchema,
         description: SharedOptionalStringSchema,
+        kind: z.enum(['command', 'skill']).optional(),
+        inputHint: SharedOptionalStringSchema,
       })
     )
     .optional(),
@@ -1525,8 +1600,8 @@ export const MachineAcpAuthenticationProgressMessageSchema = z
       .optional(),
     userCode: z.string().trim().min(1).max(128).optional(),
     acceptsAuthorizationCode: z.boolean().optional(),
-    authorizationCodePublicKey: RpcSecretPublicKeySchema.optional(),
-    authenticationInputPublicKey: RpcSecretPublicKeySchema.optional(),
+    authorizationCodePublicKey: AnyRpcSecretPublicKeySchema.optional(),
+    authenticationInputPublicKey: AnyRpcSecretPublicKeySchema.optional(),
     requiresAuthorizationConsent: z.boolean().optional(),
     expiresInSeconds: z.number().int().positive().optional(),
     stream: z.enum(['stdout', 'stderr']).optional(),
@@ -3076,6 +3151,12 @@ export const LocalProjectGitStateSchema = z.discriminatedUnion('git', [
       githubRepoFullName: z.string().nullable(),
       workingTree: z
         .object({
+          upstream: z
+            .object({
+              ahead: z.number().int().nonnegative(),
+              behind: z.number().int().nonnegative(),
+            })
+            .optional(),
           clean: z.boolean(),
           staged: z.boolean(),
           unstaged: z.boolean(),
@@ -4226,6 +4307,11 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     type: z.literal('system_notice'),
     name: z.literal('task_proposal'),
     meta: TaskProposalMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('plugin_proposal'),
+    meta: pluginProposalMetaSchema.optional(),
   }),
   z.object({
     type: z.literal('system_notice'),

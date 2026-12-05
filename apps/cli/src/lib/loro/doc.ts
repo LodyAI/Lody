@@ -1,3 +1,11 @@
+import type { PluginRuntime } from '../../plugins/plugin-runtime';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  ActivePluginBusinessKey,
+  SessionCreateReceipts,
+  type CreateScope,
+} from '../../plugins/session-create-receipts';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
 import { Cause, Effect } from 'effect';
@@ -152,7 +160,8 @@ import type { RateLimit } from 'acp-extension-core';
 import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
 import {
   createCliSqliteRepoStore,
-  hasPersistedFlockRemoteState,
+  getLoroRepoStorageBaseDir,
+  hasPersistedCatalogRemoteState,
   createDocumentRemoteCursorStore,
   createCliIncompleteRecoveryStore,
   createSqliteRepoMaintenanceStore,
@@ -485,6 +494,122 @@ function describeDocOpener(stack: string | undefined): string {
 }
 
 export class LoroDocumentManager {
+  pluginRuntime?: () => Promise<PluginRuntime | undefined>;
+  async pluginWorkflows() {
+    const runtime = await this.pluginRuntime?.();
+    if (!runtime) return [];
+    const { Registry } = await import('../../plugins/workflow/plugin-registry');
+    return runtime.runPromise(Effect.map(Registry, (r) => r.workflow.catalog()));
+  }
+  workflowSessionAuthority?: (
+    pluginId: string,
+    installation: string,
+    projectId: string,
+    roleId: string
+  ) => Promise<() => void>;
+  async authorizeWorkflowChild(
+    sessionId: SessionId,
+    principal: string,
+    projectId: string | undefined,
+    roleId: string | undefined,
+    kind: 'acpProviders' | 'mcpServers',
+    descriptorId: string
+  ) {
+    const pluginId = descriptorId.split(':')[1],
+      prefix = `plugin-workflow:${pluginId}:`;
+    if (
+      !this.isEncryptedWorkspace() ||
+      !principal.startsWith(prefix) ||
+      !this.workflowMachineId ||
+      !projectId ||
+      !roleId ||
+      !pluginId ||
+      !existsSync(this.pluginReceiptsPath) ||
+      !this.workflowSessionAuthority
+    )
+      throw Error('Workflow child forbidden');
+    const receipts = new SessionCreateReceipts(this.pluginReceiptsPath);
+    try {
+      if (
+        !receipts.matchesScope(sessionId, {
+          workspaceId: this.workspaceId,
+          callerUserId: principal,
+          canonicalTargetKey: JSON.stringify([this.workflowMachineId, projectId]),
+          pluginId,
+        })
+      )
+        throw Error('Workflow session receipt mismatch');
+      const { pluginInitialRole } = await import('@lody/shared/plugins/machine-rpc');
+      if (pluginInitialRole.parse(receipts.initialRole(sessionId)).snapshot.id !== roleId)
+        throw Error('Workflow role mismatch');
+    } finally {
+      receipts.close();
+    }
+    const check = await this.workflowSessionAuthority(
+      pluginId,
+      principal.slice(prefix.length),
+      projectId,
+      roleId
+    );
+    const role = (await this.pluginWorkflows())
+      .find((g) => g.pluginId === pluginId)
+      ?.roles.get(roleId);
+    if (
+      !role ||
+      !(kind === 'acpProviders'
+        ? role.defaultProvider === descriptorId
+        : role.mcpServers.includes(descriptorId))
+    )
+      throw Error('Workflow child not bound to approved role');
+    check();
+    return check;
+  }
+  workflowMachineId?: MachineId;
+  async workflowProviders(machineId: MachineId): Promise<AgentConfigMeta[]> {
+    if (this.workflowMachineId !== machineId) return [];
+    return (await this.pluginWorkflows()).flatMap((g) =>
+      [...g.acpProviders.values()].map((p) => ({
+        id: p.id as AgentConfigId,
+        machineId,
+        name: p.title,
+        description: p.description,
+        cliType: 'builtin' as const,
+        agentType: p.managedAgent,
+        env: {},
+      }))
+    );
+  }
+  async workflowAgentRoles(machineId: MachineId) {
+    const { workflowAgentRoles } = await import('../../plugins/workflow/plugin-workflow-harness');
+    const rows = await this.pluginWorkflows();
+    if (!rows.length) return [];
+    return workflowAgentRoles(
+      rows,
+      machineId,
+      this.userId,
+      await listMergedAgentConfigs(this.repo, this.workspaceId, [machineId])
+    );
+  }
+  async workflowSkills() {
+    const { buildProjectSkill } = await import('@lody/shared');
+    return (await this.pluginWorkflows())
+      .filter((rows) => rows.skills.size)
+      .map((rows) => ({
+        scope: 'global' as const,
+        dir: `plugin:${rows.pluginId}`,
+        truncated: false,
+        skills: [...rows.skills.values()].map((s) => ({
+          ...buildProjectSkill({
+            groupDir: `plugin:${rows.pluginId}`,
+            displaySkillDir: s.name,
+            markdown: s.markdown,
+            relativePath: `skills/${s.name}/SKILL.md`,
+            isSymlink: false,
+          }),
+          id: s.id,
+        })),
+      }));
+  }
   public readonly repo: LoroRepo;
   // A cloud transport can be detached and replaced while this manager's replica
   // remains alive. Keep its repair budget across those adapter generations.
@@ -1115,15 +1240,17 @@ export class LoroDocumentManager {
     return this.catalogSync !== undefined;
   }
 
-  /** Past remote receipt, not current connectivity or a fresh authorization verdict. */
-  hasPersistedWorkspaceCatalog(): boolean {
+  /** Past remote receipt for metadata (`undefined`) or a catalog Flock doc. */
+  hasPersistedCatalogRemoteState(flockDocId: string | undefined): boolean {
     return (
       this.sqliteRepoStore !== null &&
-      hasPersistedFlockRemoteState(
-        this.sqliteRepoStore.dbPath,
-        getWorkspaceFlockDocId(this.workspaceId)
-      )
+      hasPersistedCatalogRemoteState(this.sqliteRepoStore.dbPath, flockDocId)
     );
+  }
+
+  /** Past remote receipt, not current connectivity or a fresh authorization verdict. */
+  hasPersistedWorkspaceCatalog(): boolean {
+    return this.hasPersistedCatalogRemoteState(getWorkspaceFlockDocId(this.workspaceId));
   }
 
   static async create(
@@ -2429,7 +2556,9 @@ export class LoroDocumentManager {
         this.encryptedWorkspace?.repositoryDirectory,
         (localStreamId) => this.enqueueRoostCloudHistory(sessionId, false, localStreamId),
         (syncOptions) => this.syncRoostCloudHistory(sessionId, syncOptions),
-        () => this.wakeRoostCloudHistory(sessionId)
+        () => this.wakeRoostCloudHistory(sessionId),
+        undefined,
+        this.workspaceId
       );
       const meta = options.historyBackend ? undefined : await this.repo.getDocMeta(docId);
       const historyBackend =
@@ -2495,7 +2624,12 @@ export class LoroDocumentManager {
         (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
         this.logger,
         this.sessionHistoryFactory ?? this.ownerHistoryRouter,
-        this.encryptedWorkspace?.repositoryDirectory
+        this.encryptedWorkspace?.repositoryDirectory,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        this.workspaceId
       );
       const meta = await this.repo.getDocMeta(docId);
       const historyBackend = !isLoroRepoDocDeleted(meta)
@@ -2552,7 +2686,8 @@ export class LoroDocumentManager {
         undefined,
         undefined,
         undefined,
-        options.remoteSyncTimeoutMs
+        options.remoteSyncTimeoutMs,
+        this.workspaceId
       );
       const meta = await this.repo.getDocMeta(docId);
       const historyBackend = !isLoroRepoDocDeleted(meta)
@@ -2681,6 +2816,243 @@ export class LoroDocumentManager {
       });
   }
 
+  async createClientPluginSession(
+    p: Omit<
+      Extract<
+        import('@lody/shared/plugins/machine-rpc').PluginMachineRequest,
+        { method: 'plugin/session-create' }
+      >['params'],
+      'clientDigest'
+    >,
+    userId: string,
+    machineId: MachineId,
+    admitWrite: () => void
+  ) {
+    const { planSessionPullRequestLink, canReadAgentRole, snapshotAgentRole } =
+      await import('@lody/shared');
+    const pr =
+      p.input.pullRequestUrl === undefined
+        ? undefined
+        : planSessionPullRequestLink(undefined, p.input.pullRequestUrl, 'user', Date.now());
+    if (pr && !pr.ok) throw Error('Unsupported pull request link');
+    const parent = p.input.parentSession
+      ? ((
+          await this.repo.getDocMeta(getSessionRoomId(p.input.parentSession.sessionId as SessionId))
+        )?.meta as SessionMeta | undefined)
+      : undefined;
+    let role: import('@lody/shared').AgentRole | undefined;
+    if (p.input.roleId) {
+      const { loadWorkspaceAgentRoleCatalog, selectAgentRoleTarget } =
+        await import('../agent-role-create');
+      const row = (await loadWorkspaceAgentRoleCatalog(this, this.workspaceId)).get(p.input.roleId);
+      if (!row || !canReadAgentRole(row, userId)) throw Error('Plugin role unavailable');
+      role = selectAgentRoleTarget([row], row.id, { machineId });
+    }
+    const selected = (p.input.skillIds ?? []).filter((id) => id.startsWith('plugin:'));
+    const contributions =
+      selected.length || role?.id.startsWith('plugin:') ? await this.pluginWorkflows() : [];
+    const workflowRole =
+      role && contributions.find((g) => g.roles.has(role.id))?.roles.get(role.id);
+    const skillPrompt = selected
+      .filter((id) => !workflowRole?.skills.includes(id))
+      .map((id) => {
+        const s = contributions.find((g) => g.skills.has(id))?.skills.get(id);
+        if (!s) throw Error('Plugin skill unavailable');
+        return s.markdown;
+      })
+      .join('\n\n');
+    const providerId = role?.agentConfigId ?? p.input.providerId;
+    const configs = [
+      ...(await listMergedAgentConfigs(this.repo, this.workspaceId, [machineId])),
+      ...(await this.workflowProviders(machineId)),
+    ];
+    const config = configs.find(
+      (c) => c.machineId === machineId && (!providerId || c.id === providerId)
+    );
+    if (!config) throw Error('No matching agent configuration');
+    admitWrite();
+    const id = await this.createReservedPluginSession(
+      {
+        callerUserId: userId,
+        pluginId: p.pluginId,
+        canonicalTargetKey: JSON.stringify([machineId, p.target.projectId ?? null]),
+      },
+      p.input.requestId,
+      p.input.businessKey ?? null,
+      p.input,
+      {
+        machineId,
+        ...(pr?.ok ? { [pr.field]: pr.value } : {}),
+        ...(role
+          ? {
+              agentRoleId: role.id,
+              agentRoleRevision: role.revision,
+            }
+          : {}),
+        ...(parent
+          ? {
+              openedBySessionId: parent.id,
+              ...(parent.parentSessionId ? { openedByRootSessionId: parent.parentSessionId } : {}),
+            }
+          : {}),
+        ...(p.input.originTurn
+          ? {
+              pluginOriginTurn: {
+                sessionId: p.input.originTurn.session.sessionId,
+                userTurnId: p.input.originTurn.userTurnId,
+              },
+            }
+          : {}),
+        createdAt: new Date().toISOString(),
+        agentConfigId: config.id,
+        cliType: config.cliType,
+        agentType: config.agentType,
+        historyBackend: this.encryptedWorkspace ? 'loro' : NEW_SESSION_HISTORY_BACKEND,
+        ...(p.target.projectId
+          ? {
+              project: {
+                kind: 'local',
+                localProjectId: p.target.projectId as import('@lody/shared').LocalProjectId,
+              },
+            }
+          : {}),
+      },
+      admitWrite,
+      role
+        ? {
+            snapshot: snapshotAgentRole(role),
+            prefix: role.promptPrefix,
+            ...role.runConfig,
+            mcpServerIds: workflowRole?.mcpServers,
+          }
+        : undefined,
+      skillPrompt
+    );
+    admitWrite();
+    const record = await this.repo.getDocMeta(getSessionRoomId(id));
+    const meta = record?.meta as SessionMeta | undefined;
+    if (!meta || meta.userId !== userId || meta.machineId !== machineId)
+      throw Error('Session receipt mismatch');
+    const { pluginInitialRole } = await import('@lody/shared/plugins/machine-rpc');
+    const receipts = new SessionCreateReceipts(this.pluginReceiptsPath);
+    let frozenRole, frozenSkills;
+    try {
+      frozenSkills = receipts.skillPrompt(id);
+      frozenRole = pluginInitialRole.optional().parse(receipts.initialRole(id));
+    } finally {
+      receipts.close();
+    }
+    return {
+      type: 'plugin/session-create' as const,
+      sessionId: id,
+      userId,
+      createdAt: meta.createdAt,
+      cliType: meta.cliType,
+      agentType: meta.agentType,
+      role: frozenRole,
+      skillPrompt: frozenSkills,
+      archived: !!record?.deleted || !!meta.isArchived,
+    };
+  }
+
+  get pluginResultRepository(): string {
+    return (
+      this.encryptedWorkspace?.repositoryDirectory ?? getLoroRepoStorageBaseDir(this.workspaceId)
+    );
+  }
+
+  private get pluginReceiptsPath(): string {
+    return join(
+      this.encryptedWorkspace?.repositoryDirectory ?? getLoroRepoStorageBaseDir(this.workspaceId),
+      'plugin-session-receipts.sqlite'
+    );
+  }
+
+  releaseArchivedPluginSession(sessionId: SessionId): void {
+    if (!existsSync(this.pluginReceiptsPath)) return;
+    const receipts = new SessionCreateReceipts(this.pluginReceiptsPath);
+    try {
+      receipts.releaseArchived(this.workspaceId, sessionId);
+    } finally {
+      receipts.close();
+    }
+  }
+
+  private readonly pendingReservedSessions = new Map<SessionId, Promise<SessionId>>();
+
+  async createReservedPluginSession(
+    scope: Omit<CreateScope, 'workspaceId'>,
+    requestId: string,
+    businessKey: string | null,
+    normalizedPayload: Parameters<SessionCreateReceipts['reserve']>[3],
+    meta: Omit<SessionMeta, 'id' | 'userId'>,
+    admitWrite: () => void,
+    initialRole?: object,
+    skillPrompt?: string
+  ): Promise<SessionId> {
+    admitWrite();
+    const receipts = new SessionCreateReceipts(this.pluginReceiptsPath);
+    let id: SessionId;
+    try {
+      const reserve = () =>
+        receipts.reserve(
+          { ...scope, workspaceId: this.workspaceId },
+          requestId,
+          businessKey,
+          normalizedPayload,
+          initialRole,
+          skillPrompt
+        ) as SessionId;
+      try {
+        id = reserve();
+      } catch (error) {
+        if (!(error instanceof ActivePluginBusinessKey)) throw error;
+        // Archive can arrive while the machine is offline; the watcher is not durable.
+        const archived = await this.repo.getDocMeta(getSessionRoomId(error.sessionId as SessionId));
+        if ((archived?.meta as SessionMeta | undefined)?.isArchived !== true) throw error;
+        admitWrite();
+        receipts.releaseArchived(this.workspaceId, error.sessionId);
+        id = reserve();
+      }
+    } finally {
+      receipts.close();
+    }
+    const pending = this.pendingReservedSessions.get(id);
+    if (pending) return pending;
+    const room = getSessionRoomId(id);
+    const create = this.repo.getDocMeta(room).then(async (existing) => {
+      admitWrite();
+      const provenance = {
+        createdByPluginId: scope.pluginId,
+        ...(businessKey !== null ? { businessKey } : {}),
+      };
+      if (!existing) {
+        await this.repo.upsertDocMeta(room, {
+          ...meta,
+          id,
+          userId: scope.callerUserId,
+          ...provenance,
+        });
+      } else if (!existing.deleted) {
+        // Replay can encounter metadata created before receipts were projected to the catalog.
+        const saved = existing.meta as SessionMeta;
+        if (
+          !saved.createdByPluginId &&
+          saved.userId === scope.callerUserId &&
+          saved.machineId === meta.machineId
+        )
+          await this.repo.upsertDocMeta(room, provenance);
+      }
+      return id;
+    });
+    this.pendingReservedSessions.set(id, create);
+    try {
+      return await create;
+    } finally {
+      this.pendingReservedSessions.delete(id);
+    }
+  }
+
   async createSession(
     machineId: string,
     cliType: AgentConfigCliType,
@@ -2765,6 +3137,16 @@ export class LoroDocumentManager {
     agentConfigId: AgentConfigId,
     machineId?: MachineId
   ): Promise<AgentConfigMeta | null> {
+    if (
+      agentConfigId.startsWith('plugin:') &&
+      this.workflowMachineId &&
+      (!machineId || machineId === this.workflowMachineId)
+    )
+      return (
+        (await this.workflowProviders(this.workflowMachineId)).find(
+          (c) => c.id === agentConfigId
+        ) ?? null
+      );
     if (machineId) {
       return (
         await readMergedAgentConfigById(this.repo, this.workspaceId, machineId, agentConfigId)
@@ -3353,7 +3735,8 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       readonly signal?: AbortSignal;
     }) => Promise<boolean>,
     readonly wakeRoostHistory?: () => void,
-    readonly transientRemoteSyncTimeoutMs?: number
+    readonly transientRemoteSyncTimeoutMs?: number,
+    readonly workspaceId?: WorkspaceId
   ) {
     this.roomId = getSessionRoomId(this.sessionId);
   }
@@ -4231,6 +4614,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     await withSlowOperationWarning(
       this.repo.upsertDocMeta(this.roomId, {
         acpSessionId,
+        pendingAcpFork: undefined,
       }),
       this.logger,
       'repo.upsertDocMeta(acpSessionId)',
@@ -4732,7 +5116,8 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
           prior.userId !== item.userId ||
           prior.task !== item.task ||
           !isDeepStrictEqual(prior.acpSessionConfig, item.acpSessionConfig) ||
-          !isDeepStrictEqual(prior.project, item.project)
+          !isDeepStrictEqual(prior.project, item.project) ||
+          !isDeepStrictEqual(prior.author, item.author)
         )
           throw new Error('Queue operation identity conflict');
         return prev;
@@ -4741,6 +5126,25 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       prev.mq = [...mq, { ...item, ...(operationId ? { operationId } : {}) }];
       return prev;
     });
+  }
+
+  /** Wake an idle dispatch watcher with causal proof of the current message queue frontiers. */
+  async signalMessageQueue(): Promise<void> {
+    if (!this.handle) {
+      throw new Error('SESSION_QUEUE_DOCUMENT_UNAVAILABLE');
+    }
+    const frontiers = this.handle.doc.frontiers();
+    const meta = await getAliveDocMeta<SessionMeta>(this.repo, this.roomId);
+    const updatedAt = Math.max(
+      getServerNow(),
+      (meta?.messageQueueUpdatedAt ?? 0) + 1,
+      (meta?.messageQueueCheckedAt ?? 0) + 1
+    );
+    await this.repo.upsertDocMeta(this.roomId, {
+      messageQueueUpdatedAt: updatedAt,
+      messageQueueUpdateVersion: { updatedAt, frontiers },
+    });
+    await this.repo.flush();
   }
 
   /** Promote only the locator, against current queue state; never replace a stale row. */

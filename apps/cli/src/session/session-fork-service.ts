@@ -1,14 +1,11 @@
-import { readSessionHistoryMetadata } from '@lody/shared/session-data';
 import { toShared } from '@/platform/process-options';
 import {
+  getServerNow,
   readSessionBotProfile,
   readSessionCoordinatorKind,
-  resolveSessionConversationConfig,
-} from '@lody/shared';
-import {
-  getServerNow,
-  resolveSessionAcpTargetId,
+  resolveForkableAcpOrigin,
   resolveSessionAcpRuntimeConfig,
+  resolveSessionConversationConfig,
   getSessionRoomId,
   isLoroRepoDocDeleted,
   SessionId,
@@ -25,7 +22,9 @@ import {
   type SessionHistoryInput,
   type SessionAcpRuntimeConfigSnapshot,
   type SessionMeta,
+  type SessionPendingAcpFork,
   type ProjectRef,
+  type WorkspaceId,
   resolveSessionMcpSelection,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
@@ -34,8 +33,13 @@ import { runCommandTextLegacy } from '@lody/shared/node/process';
 
 import { mapWithConcurrency } from '@/lib/bounded-concurrency';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
-import type { SessionManager } from './session-manager';
+import type {
+  ForkWorktreeCleanupConfig,
+  ForkWorktreePrepareConfig,
+  SessionManager,
+} from './session-manager';
 import type { SessionUserResolver } from './session-user-resolver';
+import type { SessionConfig } from './types';
 import { listAliveRoomIds } from '@/lib/loro/repo-existence';
 import {
   withForkOperationLock,
@@ -57,14 +61,30 @@ type ForkRuntimeConfig = Omit<SessionAcpRuntimeConfigSnapshot, 'acpSessionId' | 
  * (the machine owner's account or `e2ee-member:`), which every execution, credential
  * and access decision uses instead.
  */
-export type SessionForkInput = SessionForkSpec & { executionRequesterUserId?: string };
+export type SessionForkInput = SessionForkSpec & {
+  executionRequesterUserId?: string;
+  authorizeWorkflow?: () => Promise<void>;
+};
 const executionRequester = (spec: SessionForkInput) =>
   spec.executionRequesterUserId ?? spec.requestedByUserId;
+
+type AcpForkStrategy =
+  | { kind: 'deferred'; pendingAcpFork: SessionPendingAcpFork }
+  | {
+      kind: 'eager';
+      sourceAcpSessionId: NonNullable<SessionMeta['acpSessionId']>;
+      forkSessionTurnId?: string;
+      user: { name: string; email: string };
+    };
+
+type ForkAcpCommitOutcome =
+  | { kind: 'materialized'; acpSessionId: NonNullable<SessionMeta['acpSessionId']> }
+  | { kind: 'deferred'; pendingAcpFork: SessionPendingAcpFork }
+  | { kind: 'unrecovered' };
 
 type WorktreeForkPreparedInput = {
   spec: SessionForkInput;
   source: SessionMeta;
-  sourceAcpSessionId: NonNullable<SessionMeta['acpSessionId']>;
   targetDoc: Awaited<ReturnType<LoroDocumentManager['getOrCreateSessionDoc']>>;
   targetMeta: SessionMeta;
   marker: SessionForkOperationMarker;
@@ -72,8 +92,8 @@ type WorktreeForkPreparedInput = {
   sourceSnapshot: SessionBackendForkSnapshot;
   sourceRuntimeConfig?: ForkRuntimeConfig;
   agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
-  user: { name: string; email: string };
   operation: SessionForkOperation;
+  acpStrategy: AcpForkStrategy;
   targetWorkdir?: string;
 };
 
@@ -86,6 +106,74 @@ class SessionForkOperationError extends Error {
     super(message);
     this.name = 'SessionForkOperationError';
   }
+}
+
+function hasCommittedForkOrigin(meta: SessionMeta | undefined): boolean {
+  return Boolean(meta?.acpSessionId || meta?.pendingAcpFork);
+}
+
+function buildForkTargetMetaBase(input: {
+  id: SessionId;
+  machineId: MachineId;
+  createdAt: string;
+  lastMessageAt: number;
+  title: string;
+  userId: string;
+  status: SessionMeta['status'];
+  cliType: SessionMeta['cliType'];
+  agentType: SessionMeta['agentType'];
+  historyBackend: SessionMeta['historyBackend'];
+  agentConfigId: AgentConfigId;
+}): SessionMeta {
+  return {
+    id: input.id,
+    machineId: input.machineId,
+    createdAt: input.createdAt,
+    lastMessageAt: input.lastMessageAt,
+    title: input.title,
+    titleSource: 'generated',
+    userId: input.userId,
+    status: input.status,
+    isArchived: false,
+    cliType: input.cliType,
+    agentType: input.agentType,
+    // Fork snapshots are backend-specific; pin the target to the source backend.
+    historyBackend: input.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND,
+    agentConfigId: input.agentConfigId,
+  };
+}
+
+function finalizeForkTargetMeta(
+  base: SessionMeta,
+  outcome: ForkAcpCommitOutcome,
+  overrides: Partial<SessionMeta> = {}
+): SessionMeta {
+  const identityFields: Partial<SessionMeta> =
+    outcome.kind === 'materialized'
+      ? { acpSessionId: outcome.acpSessionId, pendingAcpFork: undefined }
+      : outcome.kind === 'deferred'
+        ? { acpSessionId: undefined, pendingAcpFork: outcome.pendingAcpFork }
+        : {};
+  return {
+    ...base,
+    ...overrides,
+    ...identityFields,
+    status: SessionStatusFactory.idle(),
+  };
+}
+
+function buildForkWorktreeCleanupConfig(input: {
+  sessionId: SessionId;
+  project?: ProjectRef;
+  branch?: string;
+  workdir?: string;
+}): ForkWorktreeCleanupConfig {
+  return {
+    sessionId: input.sessionId,
+    project: input.project,
+    branch: input.branch,
+    ...(input.workdir ? { workdir: input.workdir } : {}),
+  };
 }
 
 function rewriteAttachmentNamespace<T extends MessageContent>(
@@ -254,17 +342,9 @@ export class SessionForkService {
   /**
    * Recover fork operations interrupted by a process restart.
    *
-   * Discovery reads the machine-local operation store and nothing else. A
-   * preparing fork target deliberately publishes no Session meta until its
-   * final commit, so the repo meta index cannot substitute for the store; and
-   * opening every historical Session Doc to inspect `forkOperation` would join
-   * each room and pull each stream (see ../lib/loro/AGENTS.md). Recovery stays
-   * O(in-flight forks), never O(session docs).
-   *
-   * Race discipline: every candidate is re-read under `withForkOperationLock`,
-   * and liveness comes from `activeOperations`, never from timestamps — a
-   * same-target retry that already restarted must never be rolled back as
-   * "interrupted".
+   * Discovery reads the machine-local operation store only (O(in-flight forks)).
+   * Every candidate is re-read under `withForkOperationLock`, and liveness comes
+   * from `activeOperations`, never from timestamps.
    */
   async recoverPendingForks(): Promise<void> {
     let markers: SessionForkOperationMarker[];
@@ -284,9 +364,6 @@ export class SessionForkService {
       return;
     }
 
-    // The store is written before the target doc exists, so a crash can leave a
-    // marker without a doc. Skip those instead of recreating an empty doc by
-    // opening it.
     const candidateRoomIds = new Set(
       candidates.map((marker) => getSessionRoomId(marker.targetSessionId as SessionId))
     );
@@ -300,8 +377,6 @@ export class SessionForkService {
       const targetSessionId = candidate.targetSessionId as SessionId;
       try {
         await withForkOperationLock(targetSessionId, async () => {
-          // Re-read under the lock: an accept/retry may have rewritten the
-          // marker while this sweep waited on the directory-listing snapshot.
           const marker = await this.deps.forkOperationStore.read(targetSessionId);
           if (!marker || marker.operationId !== candidate.operationId) {
             return;
@@ -332,8 +407,6 @@ export class SessionForkService {
     const targetSessionId = marker.targetSessionId as SessionId;
     const roomId = getSessionRoomId(targetSessionId);
     if (!aliveRoomIds.has(roomId)) {
-      // Marker outlived its doc (crash between marker record and doc creation,
-      // i.e. before the saga could produce anything). Nothing to compensate.
       await this.deps.forkOperationStore.clear(targetSessionId).catch(() => {});
       return;
     }
@@ -344,21 +417,13 @@ export class SessionForkService {
       })
       .catch(() => null);
     if (!targetDoc) {
-      // Transient open failure — keep the marker for the next startup.
       return;
     }
-    // Judge from the doc itself, with the same terminal criteria the client's
-    // PendingWorktreeForkObserver uses (a failed receipt, or a cleared flag
-    // plus the cloned history's origin notice). The meta record is never
-    // positive proof of completion: its write is not flush-atomic with the
-    // doc's, so a durable acpSessionId can precede the history it certifies.
     const operation = targetDoc.getForkOperation();
     if (operation && operation.id !== marker.operationId) {
-      // Doc and marker disagree — leave both for the next startup to re-check.
       return;
     }
     if (operation?.state === 'failed') {
-      // The saga already compensated and left the durable receipt.
       await this.deps.forkOperationStore.clear(targetSessionId).catch(() => {});
       return;
     }
@@ -376,34 +441,18 @@ export class SessionForkService {
     );
     if (!hasOriginNotice) {
       if (!operation) {
-        // Neither the prepare persist nor any commit write landed (the flag
-        // clear is ordered after the history write, and both are flush-atomic
-        // doc writes), so nothing durable references this operation.
         await this.deps.forkOperationStore.clear(targetSessionId).catch(() => {});
         return;
       }
-      // Genuinely interrupted mid-saga: the process that owned it is gone.
-      // Compensate the worktree from the marker payload (no source doc needed),
-      // then leave the durable failed receipt for same-target retries to read.
-      const configHistory = await readSessionHistoryMetadata(targetBackend.history);
       await this.deps.sessionManager
-        .cleanupForkWorktree({
-          workspaceId: this.deps.workspaceId as never,
-          requesterUserId: marker.cleanup.requesterUserId,
-          machineId: this.deps.machineId,
-          agentConfigId: marker.cleanup.agentConfigId as never,
-          agentCliType: marker.cleanup.cliType,
-          agentType: marker.cleanup.agentType as never,
-          memory: resolveSessionConversationConfig(configHistory).memory,
-          mcpServerIds: resolveSessionMcpSelection(configHistory),
-          project: marker.cleanup.project as ProjectRef,
-          sessionId: targetSessionId,
-          githubRepo: marker.cleanup.repoFullName,
-          branch: marker.cleanup.branch,
-          ...(marker.cleanup.workdir ? { workdir: marker.cleanup.workdir } : {}),
-          userName: 'Lody',
-          userEmail: 'noreply@lody.ai',
-        })
+        .cleanupForkWorktree(
+          buildForkWorktreeCleanupConfig({
+            sessionId: targetSessionId,
+            project: marker.cleanup.project as ProjectRef,
+            branch: marker.cleanup.branch,
+            workdir: marker.cleanup.workdir,
+          })
+        )
         .catch(() => {});
       targetDoc.setForkOperation({
         ...operation,
@@ -423,49 +472,46 @@ export class SessionForkService {
       return;
     }
 
-    // The commit's doc writes landed. That is not enough: the saga publishes
-    // meta last, so a crash in the gap leaves a session whose history is
-    // complete but which has no meta record — invisible everywhere, with the
-    // client observer reporting success into a void. Check the meta record
-    // (no room join) and repair from the marker payload when it is missing.
     const record = await this.deps.workspaceDocument.repo.getDocMeta(roomId);
     const meta = isLoroRepoDocDeleted(record)
       ? undefined
       : (record?.meta as SessionMeta | undefined);
-    const needsRepair = operation !== undefined || !meta?.acpSessionId;
-    if (!needsRepair) {
+    const committedOrigin = hasCommittedForkOrigin(meta);
+    if (operation === undefined && committedOrigin) {
       await this.deps.forkOperationStore.clear(targetSessionId).catch(() => {});
       return;
     }
     if (operation) {
-      // The flag clear itself did not persist — clear it now or the client's
-      // observer reaches neither terminal branch and waits forever.
       targetDoc.setForkOperation(undefined);
     }
-    if (!meta?.acpSessionId) {
-      // The ACP session id is unrecoverable; leaving it absent means the next
-      // prompt starts a fresh ACP session against the cloned history.
-      const republishedMeta: SessionMeta = {
-        id: targetSessionId,
-        machineId: marker.machineId as MachineId,
-        createdAt: marker.createdAt,
-        lastMessageAt: getServerNow(),
-        title: marker.title,
-        titleSource: 'generated',
-        userId: marker.cleanup.requesterUserId,
-        status: SessionStatusFactory.idle(),
-        isArchived: false,
-        cliType: marker.cleanup.cliType,
-        agentType: marker.cleanup.agentType,
-        historyBackend: marker.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND,
-        agentConfigId: marker.cleanup.agentConfigId as AgentConfigId,
+    if (!committedOrigin) {
+      const baseMeta: SessionMeta = {
+        ...buildForkTargetMetaBase({
+          id: targetSessionId,
+          machineId: marker.machineId as MachineId,
+          createdAt: marker.createdAt,
+          lastMessageAt: getServerNow(),
+          title: marker.title,
+          userId: marker.cleanup.requesterUserId,
+          status: SessionStatusFactory.idle(),
+          cliType: marker.cleanup.cliType,
+          agentType: marker.cleanup.agentType,
+          historyBackend: marker.historyBackend,
+          agentConfigId: marker.cleanup.agentConfigId as AgentConfigId,
+        }),
         project: marker.cleanup.project as ProjectRef,
         repoFullName: marker.cleanup.repoFullName,
         baseBranch: marker.cleanup.branch,
         ...(marker.branchName ? { branchName: marker.branchName } : {}),
         isWorktree: true,
       };
-      await this.deps.workspaceDocument.repo.upsertDocMeta(roomId, republishedMeta);
+      const outcome: ForkAcpCommitOutcome = marker.pendingAcpFork
+        ? { kind: 'deferred', pendingAcpFork: marker.pendingAcpFork }
+        : { kind: 'unrecovered' };
+      await this.deps.workspaceDocument.repo.upsertDocMeta(
+        roomId,
+        finalizeForkTargetMeta(baseMeta, outcome)
+      );
     }
     try {
       await this.deps.workspaceDocument.persistPendingChanges('session-fork-commit');
@@ -496,35 +542,27 @@ export class SessionForkService {
       );
     }
     const sourceBusy = this.deps.isSourceBusy(sourceSessionId);
-    const sourceAcpSessionId = resolveSessionAcpTargetId(source);
-    if (!sourceAcpSessionId || !source.agentConfigId) {
+    const forkOrigin = resolveForkableAcpOrigin(source);
+    if (!forkOrigin || !source.agentConfigId) {
       return sessionForkFailure(
         spec,
         'FORK_UNAVAILABLE',
         'The source session has no forkable ACP runtime identity.'
       );
     }
-    const reusedUser = this.deps.sessionManager
-      .getSession(sourceSessionId)
-      ?.getGitIdentityForUser?.(executionRequester(spec));
+    const sourceAcpSessionId = forkOrigin.acpSessionId;
+    const sourceRuntime = this.deps.sessionManager.getSession(sourceSessionId);
+    const reusedUser = sourceRuntime?.getGitIdentityForUser?.(executionRequester(spec));
 
     const targetRoomId = getSessionRoomId(targetSessionId);
     const worktreeFork = spec.targetContext?.kind === 'new-worktree';
-    // These four reads are independent, and two of them are slow: the merged
-    // agent-config lookup scans the machine flock and user resolution is a
-    // Convex query. Awaiting them in sequence put their sum on the fork click
-    // path; the rejection order below is unchanged.
-    // This detached capture belongs to the fork operation, which may outlive
-    // the cached source document while git creates the new worktree.
     const sourceBackend = await createSessionBackend(sourceDoc, source);
-    const [targetExisting, sourceSnapshot, agentConfig, user, sourceControlState] =
-      await Promise.all([
-        this.deps.workspaceDocument.repo.getDocMeta(targetRoomId),
-        sourceBackend.captureForkSnapshot(),
-        this.deps.workspaceDocument.getAgentConfigById(source.agentConfigId, source.machineId),
-        reusedUser ?? this.deps.userResolver.resolve(executionRequester(spec)),
-        sourceDoc.getDocState(),
-      ]);
+    const [targetExisting, sourceSnapshot, agentConfig, sourceControlState] = await Promise.all([
+      this.deps.workspaceDocument.repo.getDocMeta(targetRoomId),
+      sourceBackend.captureForkSnapshot(),
+      this.deps.workspaceDocument.getAgentConfigById(source.agentConfigId, source.machineId),
+      sourceDoc.getDocState(),
+    ]);
     if (worktreeFork) {
       const targetDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId, {
         historyBackend: source.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND,
@@ -567,7 +605,7 @@ export class SessionForkService {
       }
       if (targetExisting && !('deletedAt' in targetExisting)) {
         const targetMeta = targetExisting.meta as SessionMeta | undefined;
-        if (targetMeta?.acpSessionId) {
+        if (hasCommittedForkOrigin(targetMeta)) {
           return {
             type: 'session/fork_response',
             sourceSessionId,
@@ -630,9 +668,10 @@ export class SessionForkService {
             configOptionValues: baseline.configOptionValues,
           }
         : undefined;
-    const forkSessionTurnId = historyResult.acpTurnId;
+    // Clamp to floorTurnId when re-forking an unmaterialized deferred fork so
+    // we never cross past the original fork boundary into later parent turns.
+    const forkSessionTurnId = historyResult.acpTurnId ?? forkOrigin.floorTurnId;
     if (sourceBusy) {
-      const sourceRuntime = this.deps.sessionManager.getSession(sourceSessionId);
       const sourceAgent = sourceRuntime?.agentClient;
       if (
         !sourceRuntime?.acpSessionId ||
@@ -648,240 +687,437 @@ export class SessionForkService {
       }
     }
 
-    if (worktreeFork) {
-      if (
-        !source.project ||
-        (source.project.kind !== 'local' && source.project.kind !== 'github')
-      ) {
-        return sessionForkFailure(
-          spec,
-          'SOURCE_PROJECT_NOT_WORKTREE_CAPABLE',
-          'This session is not attached to a Git worktree-capable project.'
-        );
-      }
-      let sourceWorkdir: string;
-      try {
-        sourceWorkdir = await this.deps.sessionManager.resolveSessionWorkdir(sourceSessionId);
-      } catch (error) {
-        return sessionForkFailure(
-          spec,
-          'SOURCE_PROJECT_NOT_WORKTREE_CAPABLE',
-          error instanceof Error ? error.message : 'The source workspace is unavailable.'
-        );
-      }
-      let sourceWasDirty: boolean;
-      let capturedHeadSha: string;
-      try {
-        const gitState = await (this.deps.inspectGitWorkdir
-          ? this.deps.inspectGitWorkdir(sourceWorkdir)
-          : this.inspectGitWorkdir(sourceWorkdir));
-        sourceWasDirty = gitState.dirty;
-        if (
-          sourceWasDirty &&
-          !(
-            spec.targetContext?.kind === 'new-worktree' &&
-            spec.targetContext.acknowledgeDirtySource === true
-          )
-        ) {
-          return {
-            ...sessionForkFailure(
-              spec,
-              'SOURCE_WORKTREE_DIRTY',
-              'Uncommitted and untracked files will not be copied to the new worktree.'
-            ),
-            disposition: 'confirmation-required',
-            reason: 'SOURCE_WORKTREE_DIRTY',
+    // Defer ACP spawn until the target's first dispatched turn whenever an exact
+    // turn boundary exists and any live source runtime confirms `forkAtTurn`.
+    const canDeferAcpFork =
+      Boolean(forkSessionTurnId) &&
+      (!sourceRuntime?.agentClient || sourceRuntime.agentClient.supportsActiveTurnFork());
+    const acpStrategy: AcpForkStrategy =
+      canDeferAcpFork && forkSessionTurnId
+        ? {
+            kind: 'deferred',
+            pendingAcpFork: { sourceAcpSessionId, forkSessionTurnId },
+          }
+        : {
+            kind: 'eager',
+            sourceAcpSessionId,
+            forkSessionTurnId,
+            user: reusedUser ?? (await this.deps.userResolver.resolve(executionRequester(spec))),
           };
-        }
-        capturedHeadSha = gitState.headSha;
-        if (!/^[0-9a-f]{40,64}$/u.test(capturedHeadSha)) {
-          throw new Error('Git returned an invalid commit id.');
-        }
+
+    if (worktreeFork) {
+      return await this.acceptWorktreeFork({
+        spec,
+        source,
+        sourceTitle,
+        historyResult,
+        sourceSnapshot,
+        sourceRuntimeConfig,
+        agentConfig,
+        acpStrategy,
+      });
+    }
+
+    return await this.executeSharedFork({
+      spec,
+      source,
+      sourceTitle,
+      historyResult,
+      sourceSnapshot,
+      sourceRuntimeConfig,
+      agentConfig,
+      acpStrategy,
+    });
+  }
+
+  private buildEagerForkSessionConfig(input: {
+    spec: SessionForkInput;
+    source: SessionMeta;
+    targetMeta: SessionMeta;
+    history: SessionHistoryInput[];
+    agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
+    user: { name: string; email: string };
+    parentSessionId?: SessionId;
+    worktree?: {
+      project: ProjectRef | undefined;
+      githubRepo: string | undefined;
+      branch: string | undefined;
+      startPoint?: string;
+      workdir?: string;
+    };
+  }): SessionConfig {
+    const { spec, source, targetMeta, history, agentConfig, user, parentSessionId, worktree } =
+      input;
+    return {
+      workspaceId: this.deps.workspaceId as WorkspaceId,
+      requesterUserId: executionRequester(spec),
+      machineId: source.machineId,
+      agentConfigId: source.agentConfigId,
+      agentCliType: source.cliType,
+      agentType: source.agentType,
+      coordinator: readSessionCoordinatorKind(source),
+      coordinatorProfile: readSessionBotProfile(source) ?? undefined,
+      memory: resolveSessionConversationConfig(history).memory,
+      mcpServerIds: resolveSessionMcpSelection(history),
+      customAcp: agentConfig.customAcp,
+      runtimeOverrides: agentConfig.runtimeOverrides,
+      magpieGatewayUrl: agentConfig.magpieGatewayUrl,
+      env: agentConfig.env,
+      project: worktree ? worktree.project : source.project,
+      sessionId: spec.targetSessionId,
+      assumeDocExisting: true,
+      title: targetMeta.title,
+      githubRepo: worktree ? worktree.githubRepo : source.repoFullName,
+      branch: worktree ? worktree.branch : source.baseBranch,
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(worktree
+        ? {
+            worktreeStartPoint: worktree.startPoint,
+            deferWorktreeMetaPersistence: true,
+            ...(worktree.workdir ? { workdir: worktree.workdir } : {}),
+          }
+        : {}),
+      userName: user.name,
+      userEmail: user.email,
+    };
+  }
+
+  private async commitForkTargetDoc(input: {
+    targetSessionId: SessionId;
+    targetDoc: Awaited<ReturnType<LoroDocumentManager['getOrCreateSessionDoc']>>;
+    targetMeta: SessionMeta;
+    outcome: Exclude<ForkAcpCommitOutcome, { kind: 'unrecovered' }>;
+    sourceRuntimeConfig?: ForkRuntimeConfig;
+    historyImport?: {
+      sourceSnapshot: SessionBackendForkSnapshot;
+      history: SessionHistoryInput[];
+    };
+    authorizeWorkflow?: () => Promise<void>;
+    clearForkOperation?: boolean;
+    metaOverrides?: Partial<SessionMeta>;
+  }): Promise<void> {
+    const targetRoomId = getSessionRoomId(input.targetSessionId);
+    const targetBackend = await createSessionBackend(input.targetDoc, input.targetMeta);
+    // Ordering contract: history BEFORE clearing forkOperation, meta LAST so a
+    // durable `acpSessionId` or `pendingAcpFork` implies doc writes landed too.
+    if (input.authorizeWorkflow) await input.authorizeWorkflow();
+    if (input.historyImport) {
+      await targetBackend.importForkHistory(
+        input.historyImport.sourceSnapshot,
+        input.historyImport.history
+      );
+    }
+    if (input.sourceRuntimeConfig) {
+      const patchAcpSessionId =
+        input.outcome.kind === 'materialized'
+          ? input.outcome.acpSessionId
+          : input.outcome.pendingAcpFork.sourceAcpSessionId;
+      await targetBackend.applyAcpRuntimeConfigPatch(input.sourceRuntimeConfig.basedOnUserTurnId, {
+        ...input.sourceRuntimeConfig,
+        acpSessionId: patchAcpSessionId,
+      });
+    }
+    if (input.clearForkOperation) {
+      input.targetDoc.setForkOperation(undefined);
+    }
+    if (input.authorizeWorkflow) await input.authorizeWorkflow();
+    await this.deps.workspaceDocument.repo.upsertDocMeta(
+      targetRoomId,
+      finalizeForkTargetMeta(input.targetMeta, input.outcome, input.metaOverrides)
+    );
+    if (input.authorizeWorkflow) await input.authorizeWorkflow();
+    await this.deps.workspaceDocument.persistPendingChanges('session-fork-commit');
+  }
+
+  private async acceptWorktreeFork(input: {
+    spec: SessionForkInput;
+    source: SessionMeta;
+    sourceTitle: string;
+    historyResult: NonNullable<ReturnType<typeof cloneHistoryThroughTurn>>;
+    sourceSnapshot: SessionBackendForkSnapshot;
+    sourceRuntimeConfig?: ForkRuntimeConfig;
+    agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
+    acpStrategy: AcpForkStrategy;
+  }): Promise<SessionForkResponse> {
+    const { spec, source, sourceTitle, acpStrategy } = input;
+    const { sourceSessionId, targetSessionId } = spec;
+    if (!source.project || (source.project.kind !== 'local' && source.project.kind !== 'github')) {
+      return sessionForkFailure(
+        spec,
+        'SOURCE_PROJECT_NOT_WORKTREE_CAPABLE',
+        'This session is not attached to a Git worktree-capable project.'
+      );
+    }
+    let sourceWorkdir: string;
+    try {
+      sourceWorkdir = await this.deps.sessionManager.resolveSessionWorkdir(sourceSessionId);
+    } catch (error) {
+      return sessionForkFailure(
+        spec,
+        'SOURCE_PROJECT_NOT_WORKTREE_CAPABLE',
+        error instanceof Error ? error.message : 'The source workspace is unavailable.'
+      );
+    }
+    let sourceWasDirty: boolean;
+    let capturedHeadSha: string;
+    try {
+      const gitState = await (this.deps.inspectGitWorkdir
+        ? this.deps.inspectGitWorkdir(sourceWorkdir)
+        : this.inspectGitWorkdir(sourceWorkdir));
+      sourceWasDirty = gitState.dirty;
+      if (
+        sourceWasDirty &&
+        !(
+          spec.targetContext?.kind === 'new-worktree' &&
+          spec.targetContext.acknowledgeDirtySource === true
+        )
+      ) {
+        return {
+          ...sessionForkFailure(
+            spec,
+            'SOURCE_WORKTREE_DIRTY',
+            'Uncommitted and untracked files will not be copied to the new worktree.'
+          ),
+          disposition: 'confirmation-required',
+          reason: 'SOURCE_WORKTREE_DIRTY',
+        };
+      }
+      capturedHeadSha = gitState.headSha;
+      if (!/^[0-9a-f]{40,64}$/u.test(capturedHeadSha)) {
+        throw new Error('Git returned an invalid commit id.');
+      }
+    } catch (error) {
+      return sessionForkFailure(
+        spec,
+        'SOURCE_HEAD_UNAVAILABLE',
+        error instanceof Error ? error.message : 'The source HEAD could not be captured.'
+      );
+    }
+
+    const now = getServerNow();
+    const nowIso = new Date(now).toISOString();
+    const operation: SessionForkOperation = {
+      id: `session-fork:${targetSessionId}`,
+      sourceSessionId,
+      sourceTurnId: spec.sourceTurnId,
+      requestedByUserId: spec.requestedByUserId,
+      targetContext: 'new-worktree',
+      capturedHeadSha,
+      sourceWasDirty,
+      state: 'preparing',
+      phase: 'preparing-worktree',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const targetProject: ProjectRef =
+      source.project.kind === 'local' ? { ...source.project, useWorktree: true } : source.project;
+    const targetRepoFullName =
+      source.repoFullName ??
+      (targetProject.kind === 'github'
+        ? targetProject.repoFullName
+        : targetProject.githubRepoFullName);
+    const targetWorkdir =
+      targetProject.kind === 'local'
+        ? await this.deps.sessionManager.resolveLocalProjectRootPath(targetProject.localProjectId)
+        : undefined;
+    if (targetProject.kind === 'local' && !targetWorkdir) {
+      return sessionForkFailure(
+        spec,
+        'SOURCE_PROJECT_NOT_WORKTREE_CAPABLE',
+        'The local project root is unavailable on this machine.'
+      );
+    }
+    const branch = source.branchName ?? source.baseBranch;
+    const targetMeta: SessionMeta = {
+      ...buildForkTargetMetaBase({
+        id: targetSessionId,
+        machineId: source.machineId,
+        createdAt: nowIso,
+        lastMessageAt: now,
+        title: sourceTitle,
+        userId: spec.requestedByUserId,
+        status: SessionStatusFactory.initializing(undefined, 'Creating fork worktree'),
+        cliType: source.cliType,
+        agentType: source.agentType,
+        historyBackend: source.historyBackend,
+        agentConfigId: source.agentConfigId!,
+      }),
+      project: targetProject,
+      repoFullName: targetRepoFullName,
+      baseBranch: branch,
+      isWorktree: true,
+      ...(source.coordinator ? { coordinator: source.coordinator } : {}),
+    };
+    const marker: SessionForkOperationMarker = {
+      version: 1,
+      workspaceId: this.deps.workspaceId,
+      machineId: this.deps.machineId,
+      targetSessionId,
+      operationId: operation.id,
+      createdAt: operation.createdAt,
+      title: sourceTitle,
+      historyBackend: targetMeta.historyBackend,
+      ...(acpStrategy.kind === 'deferred' ? { pendingAcpFork: acpStrategy.pendingAcpFork } : {}),
+      cleanup: {
+        project: targetProject,
+        ...(targetRepoFullName ? { repoFullName: targetRepoFullName } : {}),
+        ...(branch ? { branch } : {}),
+        ...(targetWorkdir ? { workdir: targetWorkdir } : {}),
+        requesterUserId: executionRequester(spec),
+        agentConfigId: source.agentConfigId!,
+        cliType: source.cliType,
+        agentType: source.agentType,
+      },
+    };
+    // Fail-closed: record the recovery marker before the target doc exists.
+    const acceptFailure = await withForkOperationLock(targetSessionId, async () => {
+      try {
+        await this.deps.forkOperationStore.record(marker);
       } catch (error) {
         return sessionForkFailure(
           spec,
-          'SOURCE_HEAD_UNAVAILABLE',
-          error instanceof Error ? error.message : 'The source HEAD could not be captured.'
+          'TARGET_WRITE_FAILED',
+          error instanceof Error ? error.message : 'The fork operation could not be persisted.'
         );
       }
-
-      const nowIso = new Date(getServerNow()).toISOString();
-      const operation: SessionForkOperation = {
-        id: `session-fork:${targetSessionId}`,
-        sourceSessionId,
-        sourceTurnId: spec.sourceTurnId,
-        requestedByUserId: spec.requestedByUserId,
-        targetContext: 'new-worktree',
-        capturedHeadSha,
-        sourceWasDirty,
-        state: 'preparing',
-        phase: 'preparing-worktree',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-      const targetProject: ProjectRef =
-        source.project.kind === 'local' ? { ...source.project, useWorktree: true } : source.project;
-      const targetRepoFullName =
-        source.repoFullName ??
-        (targetProject.kind === 'github'
-          ? targetProject.repoFullName
-          : targetProject.githubRepoFullName);
-      const targetWorkdir =
-        targetProject.kind === 'local'
-          ? await this.deps.sessionManager.resolveLocalProjectRootPath(targetProject.localProjectId)
-          : undefined;
-      if (targetProject.kind === 'local' && !targetWorkdir) {
+      this.activeOperations.add(operation.id);
+      let doc: WorktreeForkPreparedInput['targetDoc'] | undefined;
+      try {
+        doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId, {
+          historyBackend: targetMeta.historyBackend,
+        });
+        doc.setForkOperation(operation);
+        await this.deps.workspaceDocument.persistPendingChanges('session-fork-prepare');
+      } catch (error) {
+        doc?.setForkOperation(undefined);
+        this.activeOperations.delete(operation.id);
+        await this.deps.forkOperationStore.clear(targetSessionId).catch(() => {});
         return sessionForkFailure(
           spec,
-          'SOURCE_PROJECT_NOT_WORKTREE_CAPABLE',
-          'The local project root is unavailable on this machine.'
+          'TARGET_WRITE_FAILED',
+          error instanceof Error ? error.message : 'The fork operation could not be persisted.'
         );
       }
-      const now = getServerNow();
-      const targetMeta: SessionMeta = {
+      return undefined;
+    });
+    if (acceptFailure) {
+      return acceptFailure;
+    }
+    const targetDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId, {
+      historyBackend: targetMeta.historyBackend,
+    });
+
+    const preparedInput: WorktreeForkPreparedInput = {
+      spec,
+      source,
+      targetDoc,
+      targetMeta,
+      marker,
+      historyResult: input.historyResult,
+      sourceSnapshot: input.sourceSnapshot,
+      sourceRuntimeConfig: input.sourceRuntimeConfig,
+      agentConfig: input.agentConfig,
+      operation,
+      acpStrategy,
+      ...(targetWorkdir ? { targetWorkdir } : {}),
+    };
+    setImmediate(() => {
+      void this.executeWorktreeFork(preparedInput);
+    });
+    return {
+      type: 'session/fork_response',
+      sourceSessionId,
+      targetSessionId,
+      success: true,
+      partial: false,
+      warnings: [],
+      disposition: 'accepted',
+      operationId: operation.id,
+    };
+  }
+
+  private async executeSharedFork(input: {
+    spec: SessionForkInput;
+    source: SessionMeta;
+    sourceTitle: string;
+    historyResult: NonNullable<ReturnType<typeof cloneHistoryThroughTurn>>;
+    sourceSnapshot: SessionBackendForkSnapshot;
+    sourceRuntimeConfig?: ForkRuntimeConfig;
+    agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
+    acpStrategy: AcpForkStrategy;
+  }): Promise<SessionForkResponse> {
+    const {
+      spec,
+      source,
+      sourceTitle,
+      historyResult,
+      sourceSnapshot,
+      sourceRuntimeConfig,
+      agentConfig,
+      acpStrategy,
+    } = input;
+    const { targetSessionId } = spec;
+    const targetRoomId = getSessionRoomId(targetSessionId);
+    const now = getServerNow();
+    const parentSessionId = source.parentSessionId ?? source.id;
+    const targetMeta: SessionMeta = {
+      ...buildForkTargetMetaBase({
         id: targetSessionId,
         machineId: source.machineId,
         createdAt: new Date(now).toISOString(),
         lastMessageAt: now,
         title: sourceTitle,
-        titleSource: 'generated',
         userId: spec.requestedByUserId,
-        status: SessionStatusFactory.initializing(undefined, 'Creating fork worktree'),
-        isArchived: false,
+        status:
+          acpStrategy.kind === 'deferred'
+            ? SessionStatusFactory.idle()
+            : SessionStatusFactory.initializing(),
         cliType: source.cliType,
         agentType: source.agentType,
-        // A fork copies the source backend's opaque snapshot. Pin the target
-        // to that backend so Loro snapshots never cross into Roost (or vice
-        // versa) without an explicit migration operation.
-        historyBackend: source.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND,
-        agentConfigId: source.agentConfigId,
-        project: targetProject,
-        repoFullName: targetRepoFullName,
-        baseBranch: source.branchName ?? source.baseBranch,
-        isWorktree: true,
-        ...(source.coordinator ? { coordinator: source.coordinator } : {}),
-      };
-      const branch = source.branchName ?? source.baseBranch;
-      const marker: SessionForkOperationMarker = {
-        version: 1,
-        workspaceId: this.deps.workspaceId,
-        machineId: this.deps.machineId,
-        targetSessionId,
-        operationId: operation.id,
-        createdAt: operation.createdAt,
-        title: sourceTitle,
-        historyBackend: targetMeta.historyBackend,
-        cleanup: {
-          project: targetProject,
-          ...(targetRepoFullName ? { repoFullName: targetRepoFullName } : {}),
-          ...(branch ? { branch } : {}),
-          ...(targetWorkdir ? { workdir: targetWorkdir } : {}),
-          requesterUserId: executionRequester(spec),
-          agentConfigId: source.agentConfigId,
-          cliType: source.cliType,
-          agentType: source.agentType,
-        },
-      };
-      // Fail-closed: record the recovery marker before the target doc exists,
-      // so every durable preparing operation stays discoverable after a
-      // restart. The lock pairs with startup recovery — whichever side holds
-      // it sees the other's writes.
-      const acceptFailure = await withForkOperationLock(targetSessionId, async () => {
-        try {
-          await this.deps.forkOperationStore.record(marker);
-        } catch (error) {
-          return sessionForkFailure(
-            spec,
-            'TARGET_WRITE_FAILED',
-            error instanceof Error ? error.message : 'The fork operation could not be persisted.'
-          );
-        }
-        this.activeOperations.add(operation.id);
-        let doc: WorktreeForkPreparedInput['targetDoc'] | undefined;
-        try {
-          doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId, {
-            historyBackend: targetMeta.historyBackend,
-          });
-          doc.setForkOperation(operation);
-          await this.deps.workspaceDocument.persistPendingChanges('session-fork-prepare');
-        } catch (error) {
-          doc?.setForkOperation(undefined);
-          this.activeOperations.delete(operation.id);
-          await this.deps.forkOperationStore.clear(targetSessionId).catch(() => {});
-          return sessionForkFailure(
-            spec,
-            'TARGET_WRITE_FAILED',
-            error instanceof Error ? error.message : 'The fork operation could not be persisted.'
-          );
-        }
-        return undefined;
-      });
-      if (acceptFailure) {
-        return acceptFailure;
-      }
-      const targetDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId, {
-        historyBackend: targetMeta.historyBackend,
-      });
-
-      const preparedInput: WorktreeForkPreparedInput = {
-        spec,
-        source,
-        sourceAcpSessionId,
-        targetDoc,
-        targetMeta,
-        marker,
-        historyResult,
-        sourceSnapshot,
-        sourceRuntimeConfig,
-        agentConfig,
-        user,
-        operation,
-        ...(targetWorkdir ? { targetWorkdir } : {}),
-      };
-      setImmediate(() => {
-        void this.executeWorktreeFork(preparedInput);
-      });
-      return {
-        type: 'session/fork_response',
-        sourceSessionId,
-        targetSessionId,
-        success: true,
-        partial: false,
-        warnings: [],
-        disposition: 'accepted',
-        operationId: operation.id,
-      };
-    }
-
-    const now = getServerNow();
-    const parentSessionId = source.parentSessionId ?? source.id;
-    const targetMeta: SessionMeta = {
-      id: targetSessionId,
-      machineId: source.machineId,
-      createdAt: new Date(now).toISOString(),
-      lastMessageAt: now,
-      title: sourceTitle,
-      titleSource: 'generated',
-      userId: spec.requestedByUserId,
-      status: SessionStatusFactory.initializing(),
-      isArchived: false,
-      cliType: source.cliType,
-      agentType: source.agentType,
-      // Fork snapshots are backend-specific; preserve the source choice.
-      historyBackend: source.historyBackend ?? LEGACY_SESSION_HISTORY_BACKEND,
-      agentConfigId: source.agentConfigId,
+        historyBackend: source.historyBackend,
+        agentConfigId: source.agentConfigId!,
+      }),
+      ...(source.coordinator ? { coordinator: source.coordinator } : {}),
       project: source.project,
       repoFullName: source.repoFullName,
       baseBranch: source.baseBranch,
       branchName: source.branchName,
       isWorktree: source.isWorktree,
       parentSessionId,
+      ...(spec.authorizeWorkflow
+        ? { agentRoleId: source.agentRoleId, agentRoleRevision: source.agentRoleRevision }
+        : {}),
       ...(spec.targetPlacement ? { childSessionPlacement: spec.targetPlacement } : {}),
       ...(source.coordinator ? { coordinator: source.coordinator } : {}),
     };
 
+    if (spec.authorizeWorkflow) await spec.authorizeWorkflow();
     let targetPrepared = false;
     try {
+      if (acpStrategy.kind === 'deferred') {
+        const targetDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId, {
+          historyBackend: targetMeta.historyBackend,
+        });
+        await this.commitForkTargetDoc({
+          authorizeWorkflow: spec.authorizeWorkflow,
+          targetSessionId,
+          targetDoc,
+          targetMeta,
+          outcome: { kind: 'deferred', pendingAcpFork: acpStrategy.pendingAcpFork },
+          sourceRuntimeConfig,
+          historyImport: { sourceSnapshot, history: historyResult.history },
+        });
+        return {
+          type: 'session/fork_response',
+          sourceSessionId: spec.sourceSessionId,
+          targetSessionId,
+          success: true,
+          disposition: 'completed',
+          partial: historyResult.warnings.length > 0,
+          warnings: historyResult.warnings,
+        };
+      }
+
       await this.deps.workspaceDocument.repo.upsertDocMeta(targetRoomId, targetMeta);
       const targetDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId, {
         historyBackend: targetMeta.historyBackend,
@@ -889,44 +1125,61 @@ export class SessionForkService {
       await this.deps.workspaceDocument.persistPendingChanges('session-fork-prepare');
       targetPrepared = true;
 
-      try {
-        await this.deps.sessionManager.createSession(
-          {
-            workspaceId: this.deps.workspaceId as never,
-            requesterUserId: executionRequester(spec),
-            machineId: source.machineId,
-            agentConfigId: source.agentConfigId,
-            agentCliType: source.cliType,
-            agentType: source.agentType,
-            coordinator: readSessionCoordinatorKind(source),
-            coordinatorProfile: readSessionBotProfile(source) ?? undefined,
-            memory: resolveSessionConversationConfig(historyResult.history).memory,
-            mcpServerIds: resolveSessionMcpSelection(historyResult.history),
-            customAcp: agentConfig.customAcp,
-            runtimeOverrides: agentConfig.runtimeOverrides,
-            magpieGatewayUrl: agentConfig.magpieGatewayUrl,
-            env: agentConfig.env,
-            project: source.project,
-            sessionId: targetSessionId,
-            assumeDocExisting: true,
-            title: targetMeta.title,
-            githubRepo: source.repoFullName,
-            branch: source.baseBranch,
+      if (spec.authorizeWorkflow) await spec.authorizeWorkflow();
+      const targetBackend = await createSessionBackend(targetDoc, targetMeta);
+      // Shared eager forks run no worktree setup scripts, so history import can
+      // overlap with ACP process startup + `unstable_forkSession`. Cancel the
+      // in-flight ACP create immediately if local history import fails first.
+      let acpFailedFirst = false;
+      let historyTriggeredCancel = false;
+      const acpPromise = this.deps.sessionManager
+        .createSession(
+          this.buildEagerForkSessionConfig({
+            spec,
+            source,
+            targetMeta,
+            history: historyResult.history,
+            agentConfig,
+            user: acpStrategy.user,
             parentSessionId,
-            userName: user.name,
-            userEmail: user.email,
-          },
+          }),
           {
-            forkSessionId: sourceAcpSessionId,
-            forkSessionTurnId,
+            forkSessionId: acpStrategy.sourceAcpSessionId,
+            forkSessionTurnId: acpStrategy.forkSessionTurnId,
             deferAcpSessionIdPersistence: true,
           }
-        );
-      } catch (error) {
+        )
+        .catch((error) => {
+          if (!historyTriggeredCancel) acpFailedFirst = true;
+          throw error;
+        });
+      const historyImportPromise = targetBackend
+        .importForkHistory(sourceSnapshot, historyResult.history)
+        .catch((error) => {
+          if (!acpFailedFirst) {
+            historyTriggeredCancel = true;
+            void this.deps.sessionManager
+              .requestSessionTerminate?.(targetSessionId, true)
+              ?.catch(() => {});
+          }
+          throw error;
+        });
+      const [acpResult, historyImportResult] = await Promise.allSettled([
+        acpPromise,
+        historyImportPromise,
+      ]);
+      if (acpResult.status === 'rejected' && !historyTriggeredCancel) {
         throw new SessionForkOperationError(
           'ACP_FORK_FAILED',
           'The ACP session could not be forked.',
-          error
+          acpResult.reason
+        );
+      }
+      if (historyImportResult.status === 'rejected') {
+        throw new SessionForkOperationError(
+          'TARGET_WRITE_FAILED',
+          'The forked session could not be saved locally.',
+          historyImportResult.reason
         );
       }
       const targetSession = this.deps.sessionManager.getSession(targetSessionId);
@@ -938,19 +1191,15 @@ export class SessionForkService {
         );
       }
       try {
-        await this.deps.workspaceDocument.repo.upsertDocMeta(targetRoomId, {
-          acpSessionId: targetSession.acpSessionId,
-          status: SessionStatusFactory.idle(),
+        if (spec.authorizeWorkflow) await spec.authorizeWorkflow();
+        await this.commitForkTargetDoc({
+          authorizeWorkflow: spec.authorizeWorkflow,
+          targetSessionId,
+          targetDoc,
+          targetMeta,
+          outcome: { kind: 'materialized', acpSessionId: targetSession.acpSessionId },
+          sourceRuntimeConfig,
         });
-        const targetBackend = await createSessionBackend(targetDoc, targetMeta);
-        await targetBackend.importForkHistory(sourceSnapshot, historyResult.history);
-        if (sourceRuntimeConfig) {
-          await targetBackend.applyAcpRuntimeConfigPatch(sourceRuntimeConfig.basedOnUserTurnId, {
-            ...sourceRuntimeConfig,
-            acpSessionId: targetSession.acpSessionId,
-          });
-        }
-        await this.deps.workspaceDocument.persistPendingChanges('session-fork-commit');
       } catch (error) {
         throw new SessionForkOperationError(
           'TARGET_WRITE_FAILED',
@@ -961,8 +1210,9 @@ export class SessionForkService {
       return {
         type: 'session/fork_response',
         sourceSessionId: spec.sourceSessionId,
-        targetSessionId: spec.targetSessionId,
+        targetSessionId,
         success: true,
+        disposition: 'completed',
         partial: historyResult.warnings.length > 0,
         warnings: historyResult.warnings,
       };
@@ -1016,11 +1266,31 @@ export class SessionForkService {
     return { dirty: status.stdout.trim().length > 0, headSha: head.stdout.trim() };
   }
 
+  private async resolveWorktreeBranch(
+    workdir: string,
+    fallbackBranch: string | undefined
+  ): Promise<string | undefined> {
+    const resolved = this.deps.resolveGitBranch
+      ? await this.deps.resolveGitBranch(workdir)
+      : (
+          await runCommandTextLegacy(
+            {
+              command: 'git',
+              args: ['branch', '--show-current'],
+              cwd: workdir,
+              timeout: 10_000,
+              check: 'exit-0',
+            },
+            toShared()
+          )
+        ).stdout.trim() || undefined;
+    return resolved ?? fallbackBranch;
+  }
+
   private async executeWorktreeFork(input: WorktreeForkPreparedInput): Promise<void> {
     const {
       spec,
       source,
-      sourceAcpSessionId,
       targetDoc,
       targetMeta,
       marker,
@@ -1028,74 +1298,79 @@ export class SessionForkService {
       sourceSnapshot,
       sourceRuntimeConfig,
       agentConfig,
-      user,
       operation,
+      acpStrategy,
       targetWorkdir,
     } = input;
     const targetSessionId = spec.targetSessionId;
-    const targetRoomId = getSessionRoomId(targetSessionId);
-    const targetProject = targetMeta.project;
-    const config = {
-      workspaceId: this.deps.workspaceId as never,
-      requesterUserId: executionRequester(spec),
-      machineId: source.machineId,
-      agentConfigId: source.agentConfigId,
-      agentCliType: source.cliType,
-      agentType: source.agentType,
-      coordinator: readSessionCoordinatorKind(source),
-      coordinatorProfile: readSessionBotProfile(source) ?? undefined,
-      memory: resolveSessionConversationConfig(historyResult.history).memory,
-      mcpServerIds: resolveSessionMcpSelection(historyResult.history),
-      customAcp: agentConfig.customAcp,
-      runtimeOverrides: agentConfig.runtimeOverrides,
-      magpieGatewayUrl: agentConfig.magpieGatewayUrl,
-      env: agentConfig.env,
-      project: targetProject,
+    const branch = source.branchName ?? source.baseBranch;
+    const cleanupConfig = buildForkWorktreeCleanupConfig({
       sessionId: targetSessionId,
-      assumeDocExisting: true,
-      title: targetMeta.title,
-      githubRepo: targetMeta.repoFullName,
-      branch: source.branchName ?? source.baseBranch,
-      worktreeStartPoint: operation.capturedHeadSha,
-      deferWorktreeMetaPersistence: true,
-      ...(targetWorkdir ? { workdir: targetWorkdir } : {}),
-      userName: user.name,
-      userEmail: user.email,
-    };
+      project: targetMeta.project,
+      branch,
+      workdir: targetWorkdir,
+    });
     try {
-      await this.deps.sessionManager.createSession(config, {
-        forkSessionId: sourceAcpSessionId,
-        forkSessionTurnId: historyResult.acpTurnId,
-        deferAcpSessionIdPersistence: true,
-      });
-      const targetSession = this.deps.sessionManager.getSession(targetSessionId);
-      if (!targetSession?.acpSessionId) {
-        throw new SessionForkOperationError(
-          'ACP_FORK_FAILED',
-          'The ACP fork did not return a target session id.',
-          null
+      let outcome: Exclude<ForkAcpCommitOutcome, { kind: 'unrecovered' }>;
+      let sessionWorkdir: string;
+      let preparedBranchName: string | undefined;
+      if (acpStrategy.kind === 'deferred') {
+        const prepareConfig: ForkWorktreePrepareConfig = {
+          workspaceId: this.deps.workspaceId as WorkspaceId,
+          requesterUserId: executionRequester(spec),
+          machineId: source.machineId,
+          project: targetMeta.project,
+          sessionId: targetSessionId,
+          githubRepo: targetMeta.repoFullName,
+          branch,
+          worktreeStartPoint: operation.capturedHeadSha,
+          deferWorktreeMetaPersistence: true,
+          env: agentConfig.env,
+          ...(targetWorkdir ? { workdir: targetWorkdir } : {}),
+        };
+        const prepared = await this.deps.sessionManager.prepareForkWorktree(prepareConfig);
+        sessionWorkdir = prepared.workdir;
+        preparedBranchName = prepared.branchName;
+        outcome = { kind: 'deferred', pendingAcpFork: acpStrategy.pendingAcpFork };
+      } else {
+        await this.deps.sessionManager.createSession(
+          this.buildEagerForkSessionConfig({
+            spec,
+            source,
+            targetMeta,
+            history: historyResult.history,
+            agentConfig,
+            user: acpStrategy.user,
+            worktree: {
+              project: targetMeta.project,
+              githubRepo: targetMeta.repoFullName,
+              branch,
+              startPoint: operation.capturedHeadSha,
+              workdir: targetWorkdir,
+            },
+          }),
+          {
+            forkSessionId: acpStrategy.sourceAcpSessionId,
+            forkSessionTurnId: acpStrategy.forkSessionTurnId,
+            deferAcpSessionIdPersistence: true,
+          }
         );
+        const targetSession = this.deps.sessionManager.getSession(targetSessionId);
+        if (!targetSession?.acpSessionId) {
+          throw new SessionForkOperationError(
+            'ACP_FORK_FAILED',
+            'The ACP fork did not return a target session id.',
+            null
+          );
+        }
+        sessionWorkdir = targetSession.getWorkdir();
+        outcome = { kind: 'materialized', acpSessionId: targetSession.acpSessionId };
       }
-      const sessionWorkdir = targetSession.getWorkdir();
-      const resolvedBranch = this.deps.resolveGitBranch
-        ? await this.deps.resolveGitBranch(sessionWorkdir)
-        : (
-            await runCommandTextLegacy(
-              {
-                command: 'git',
-                args: ['branch', '--show-current'],
-                cwd: sessionWorkdir,
-                timeout: 10_000,
-                check: 'exit-0',
-              },
-              toShared()
-            )
-          ).stdout.trim() || undefined;
-      const targetAcpSessionId = targetSession.acpSessionId;
-      const branchName = resolvedBranch ?? targetMeta.baseBranch;
+      const branchName =
+        preparedBranchName ??
+        (await this.resolveWorktreeBranch(sessionWorkdir, targetMeta.baseBranch));
       // Record the real branch name so a crash inside the commit block can
-      // still republish complete meta from the marker. Best-effort: the marker
-      // stays valid without it.
+      // still republish complete meta from the marker.
       await withForkOperationLock(targetSessionId, async () => {
         await this.deps.forkOperationStore.record({ ...marker, branchName }).catch(() => {});
       });
@@ -1105,35 +1380,28 @@ export class SessionForkService {
           phase: 'committing',
           updatedAt: new Date(getServerNow()).toISOString(),
         });
-        // Ordering contract: history BEFORE the flag clear (recovery's
-        // no-operation branch relies on flag-clear being flush-atomic with a
-        // landed history), meta record LAST (repo flushes are whole-repo, so a
-        // durable acpSessionId then implies the doc writes are durable too).
-        const targetBackend = await createSessionBackend(targetDoc, targetMeta);
-        await targetBackend.importForkHistory(sourceSnapshot, historyResult.history);
-        if (sourceRuntimeConfig) {
-          await targetBackend.applyAcpRuntimeConfigPatch(sourceRuntimeConfig.basedOnUserTurnId, {
-            ...sourceRuntimeConfig,
-            acpSessionId: targetAcpSessionId,
-          });
-        }
-        targetDoc.setForkOperation(undefined);
-        await this.deps.workspaceDocument.repo.upsertDocMeta(targetRoomId, {
-          ...targetMeta,
-          acpSessionId: targetAcpSessionId,
-          status: SessionStatusFactory.idle(),
-          branchName,
+        await this.commitForkTargetDoc({
+          authorizeWorkflow: spec.authorizeWorkflow,
+          targetSessionId,
+          targetDoc,
+          targetMeta,
+          outcome,
+          sourceRuntimeConfig,
+          historyImport: { sourceSnapshot, history: historyResult.history },
+          clearForkOperation: true,
+          metaOverrides: { branchName },
         });
-        await this.deps.workspaceDocument.persistPendingChanges('session-fork-commit');
         await this.deps.forkOperationStore.clear(targetSessionId).catch(() => {});
       });
     } catch (error) {
       await this.deps.sessionManager.terminateSession(targetSessionId, true).catch(() => {});
-      await this.deps.sessionManager.cleanupForkWorktree(config).catch((cleanupError: unknown) => {
-        this.deps.logger.error(
-          `[${targetSessionId}] Failed to compensate fork worktree: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`
-        );
-      });
+      await this.deps.sessionManager
+        .cleanupForkWorktree(cleanupConfig)
+        .catch((cleanupError: unknown) => {
+          this.deps.logger.error(
+            `[${targetSessionId}] Failed to compensate fork worktree: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`
+          );
+        });
       const publicError =
         error instanceof SessionForkOperationError
           ? error
@@ -1153,8 +1421,7 @@ export class SessionForkService {
           await this.deps.workspaceDocument.persistPendingChanges('session-fork-rollback');
           await this.deps.forkOperationStore.clear(targetSessionId).catch(() => {});
         } catch {
-          // Keep the marker: the failed receipt may not be durable, so the next
-          // startup re-runs this (idempotent) compensation.
+          // Keep the marker so the next startup re-runs compensation.
         }
       });
       this.deps.logger.error(

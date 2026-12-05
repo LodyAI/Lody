@@ -228,8 +228,13 @@ function createForkHarness(
         : { acpSessionId: 'acp-target', getWorkdir: () => process.cwd() }
     ),
     terminateSession: vi.fn(async () => undefined),
+    requestSessionTerminate: vi.fn(async () => 'terminated' as const),
     resolveSessionWorkdir: vi.fn(async () => '/source/workdir'),
     resolveLocalProjectRootPath: vi.fn(async () => '/source/project-root'),
+    prepareForkWorktree: vi.fn(async () => ({
+      workdir: process.cwd(),
+      branchName: 'lody/target-session',
+    })),
     cleanupForkWorktree: vi.fn(async () => undefined),
   };
   const logger = { error: vi.fn(), warn: vi.fn() };
@@ -606,6 +611,37 @@ describe('SessionForkService durability boundary', () => {
     expect(harness.sessionManager.terminateSession).not.toHaveBeenCalled();
   });
 
+  it('retains workflow attribution and rolls back a shared fork when its grant is revoked after preparation', async () => {
+    const principal = 'plugin-workflow:example:installation';
+    for (const revokeAfterPrepare of [false, true]) {
+      const h = createForkHarness(undefined, {
+        sourceMeta: { agentRoleId: 'role' as SessionMeta['agentRoleId'] },
+      });
+      const room = getSessionRoomId(targetSessionId);
+      const result = await h.service.fork({
+        ...forkSpec,
+        requestedByUserId: principal,
+        executionRequesterUserId: principal,
+        authorizeWorkflow: async () => {
+          if (
+            revokeAfterPrepare &&
+            ((await h.repo.getDocMeta(room)) as Partial<SessionMeta> | undefined)?.userId ===
+              principal
+          )
+            throw Error('Grant revoked');
+        },
+      });
+      expect(result.success).toBe(!revokeAfterPrepare);
+      const target = await h.repo.getDocMeta(room);
+      if (revokeAfterPrepare) expect(target).toBeUndefined();
+      else
+        expect(target).toMatchObject({
+          userId: principal,
+          agentRoleId: 'role',
+          acpSessionId: expect.any(String),
+        });
+    }
+  });
   it('runs an encrypted member fork as the verified signer while the member account owns it', async () => {
     const harness = createForkHarness();
 
@@ -652,7 +688,7 @@ describe('SessionForkService durability boundary', () => {
     );
   });
 
-  it('forks through the persisted ACP turn boundary before an active turn', async () => {
+  it('defers ACP spawn via pendingAcpFork when forking through a persisted ACP turn boundary', async () => {
     const harness = createForkHarness(undefined, {
       sourceBusy: true,
       supportsActiveTurnFork: true,
@@ -667,13 +703,135 @@ describe('SessionForkService durability boundary', () => {
 
     const result = await harness.service.fork(forkSpec);
 
-    expect(result.success).toBe(true);
-    expect(harness.sessionManager.createSession).toHaveBeenCalledWith(
-      expect.any(Object),
-      expect.objectContaining({
-        forkSessionId: 'acp-source',
+    expect(result).toMatchObject({ success: true, disposition: 'completed' });
+    expect(harness.sessionManager.createSession).not.toHaveBeenCalled();
+    expect(harness.userResolver.resolve).not.toHaveBeenCalled();
+    expect(await harness.repo.getDocMeta(getSessionRoomId(targetSessionId))).toMatchObject({
+      status: SessionStatusFactory.idle(),
+      pendingAcpFork: {
+        sourceAcpSessionId: 'acp-source',
         forkSessionTurnId: 'turn-previous-answer',
+      },
+    });
+    expect(harness.targetDoc.sessionData.snapshots.copyFrom).toHaveBeenCalledTimes(1);
+    expect(harness.persistPendingChanges.mock.calls.map(([reason]) => reason)).toEqual([
+      'session-fork-commit',
+    ]);
+  });
+
+  it('defers worktree ACP spawn to first turn while preparing the worktree at captured HEAD', async () => {
+    const capturedHead = 'c'.repeat(40);
+    const markerCleared = createDeferred<void>();
+    const harness = createForkHarness(undefined, {
+      supportsActiveTurnFork: true,
+      worktree: { dirty: false, headSha: capturedHead },
+      sourceHistory: [
+        sourceHistory[0]!,
+        {
+          ...sourceHistory[1]!,
+          acpTurnId: 'turn-worktree-1',
+        },
+      ],
+    });
+    const baseClear = harness.forkOperationStore.clear.getMockImplementation()!;
+    harness.forkOperationStore.clear.mockImplementation(async (id: SessionId) => {
+      await baseClear(id);
+      markerCleared.resolve();
+    });
+
+    const result = await harness.service.fork({
+      ...forkSpec,
+      targetContext: { kind: 'new-worktree' },
+    });
+
+    expect(result).toMatchObject({ success: true, disposition: 'accepted' });
+    await markerCleared.promise;
+    expect(harness.sessionManager.prepareForkWorktree).toHaveBeenCalledWith(
+      expect.objectContaining({
+        worktreeStartPoint: capturedHead,
+        deferWorktreeMetaPersistence: true,
       })
+    );
+    expect(harness.sessionManager.createSession).not.toHaveBeenCalled();
+    expect(await harness.repo.getDocMeta(getSessionRoomId(targetSessionId))).toMatchObject({
+      status: SessionStatusFactory.idle(),
+      branchName: 'lody/target-session',
+      pendingAcpFork: {
+        sourceAcpSessionId: 'acp-source',
+        forkSessionTurnId: 'turn-worktree-1',
+      },
+    });
+    expect(harness.markers).toEqual([]);
+  });
+
+  it('re-forks an unmaterialized deferred fork clamped to its floor turn boundary', async () => {
+    const harness = createForkHarness(undefined, {
+      sourceMeta: {
+        acpSessionId: undefined,
+        pendingAcpFork: {
+          sourceAcpSessionId: 'acp-grandparent' as never,
+          forkSessionTurnId: 'turn-floor-9',
+        },
+      },
+      supportsActiveTurnFork: true,
+    });
+
+    const result = await harness.service.fork(forkSpec);
+
+    expect(result).toMatchObject({ success: true, disposition: 'completed' });
+    expect(harness.sessionManager.createSession).not.toHaveBeenCalled();
+    expect(await harness.repo.getDocMeta(getSessionRoomId(targetSessionId))).toMatchObject({
+      pendingAcpFork: {
+        sourceAcpSessionId: 'acp-grandparent',
+        forkSessionTurnId: 'turn-floor-9',
+      },
+    });
+  });
+
+  it('overlaps history import with eager ACP session creation and cancels ACP early on import failure', async () => {
+    const createGate = createDeferred<void>();
+    const importStarted = createDeferred<void>();
+    const harness = createForkHarness(undefined, {
+      createSessionGate: createGate.promise,
+    });
+    const originalCopy = harness.targetDoc.sessionData.snapshots.copyFrom;
+    harness.targetDoc.sessionData.snapshots.copyFrom = vi.fn(async (snapshot, history) => {
+      importStarted.resolve();
+      return await originalCopy(snapshot, history);
+    });
+
+    const forkPromise = harness.service.fork(forkSpec);
+    await importStarted.promise;
+    // History import began while createSession is still blocked on createGate.
+    expect(harness.sessionManager.createSession).toHaveBeenCalledTimes(1);
+    createGate.resolve();
+
+    const result = await forkPromise;
+    expect(result).toMatchObject({ success: true, disposition: 'completed' });
+    expect(harness.persistPendingChanges.mock.calls.map(([reason]) => reason)).toEqual([
+      'session-fork-prepare',
+      'session-fork-commit',
+    ]);
+
+    // Early cancellation when local history import rejects while ACP spawn is pending.
+    const stuckCreateGate = createDeferred<void>();
+    const cancelHarness = createForkHarness(undefined, {
+      createSessionGate: stuckCreateGate.promise,
+    });
+    cancelHarness.sessionManager.requestSessionTerminate.mockImplementation(async () => {
+      stuckCreateGate.resolve();
+      return 'terminated';
+    });
+    cancelHarness.targetDoc.sessionData.snapshots.copyFrom = vi.fn(async () => {
+      throw new Error('disk full');
+    });
+
+    const failed = await cancelHarness.service.fork(forkSpec);
+    expect(failed.success).toBe(false);
+    if (!failed.success) expect(failed.error?.code).toBe('TARGET_WRITE_FAILED');
+    expect(cancelHarness.sessionManager.requestSessionTerminate).toHaveBeenCalledWith(
+      targetSessionId,
+      true
     );
   });
 
@@ -1278,6 +1436,37 @@ describe('SessionForkService fork operation recovery', () => {
       expect(harness.persistPendingChanges).toHaveBeenCalledWith('session-fork-commit')
     );
     await vi.waitFor(() => expect(harness.markers).toEqual([]));
+  });
+
+  it('republishes pendingAcpFork from marker when a deferred worktree fork crashes before meta publish', async () => {
+    const deferredMarker: SessionForkOperationMarker = {
+      ...staleMarker,
+      branchName: 'lody/repaired-branch',
+      pendingAcpFork: {
+        sourceAcpSessionId: 'acp-source' as never,
+        forkSessionTurnId: 'turn-deferred-3',
+      },
+    };
+    const harness = createForkHarness(undefined, {
+      forkOperation: preparingOperation,
+      targetHistory: [forkOriginNotice],
+      targetDocMetaRecord: undefined,
+      markers: [deferredMarker],
+      aliveRoomIds: [getSessionRoomId(targetSessionId)],
+    });
+
+    await harness.service.recoverPendingForks();
+
+    expect(harness.sessionManager.cleanupForkWorktree).not.toHaveBeenCalled();
+    expect(harness.targetDoc.setForkOperation).toHaveBeenCalledWith(undefined);
+    expect(await harness.repo.getDocMeta(getSessionRoomId(targetSessionId))).toMatchObject({
+      branchName: 'lody/repaired-branch',
+      pendingAcpFork: {
+        sourceAcpSessionId: 'acp-source',
+        forkSessionTurnId: 'turn-deferred-3',
+      },
+    });
+    expect(harness.markers).toEqual([]);
   });
 });
 

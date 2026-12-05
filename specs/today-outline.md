@@ -22,8 +22,8 @@ converted into a task in one step.
   as 日记), since 今天 reads oddly as a noun and 日志 suggests logs; the current day's heading stays 今天 and the
   return button 回到今天.
 - The "Open Today" shortcut defaults to `⌘⇧D` (`Ctrl+Shift+D` on Windows/Linux; D for Daily, as Roam and Tana
-  bind their daily page), the same on desktop and Web, and can be rebound or unbound in Settings → Keyboard
-  shortcuts. It is listed in the shortcuts list and the command palette by default; when pinned it moves the
+  bind their daily page), the same on desktop and Web, and can be rebound or unbound in Settings → Preferences →
+  Keyboard shortcuts. It is listed in the shortcuts list and the command palette by default; when pinned it moves the
   column like the sidebar entry.
   Hovering the sidebar's "New chat", "Today" and "Search" rows reveals their current binding as a pill at the row's
   end (the style of the ⌘1–9 pills shown while ⌘ is held), and holding the modifier shows them too.

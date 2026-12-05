@@ -9,7 +9,7 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
 ## `agent-client.ts`
 
 - Consume Core extensions via `agentCapabilities._meta.lody`, session `_meta.lody`, and
-  `_lody/...`. Provider compatibility stays in `lody-acp-extension.ts` and `antigravity-*.ts`; consumers stay neutral.
+  `_lody/...`. Provider compatibility stays in `drivers/extensions/lody-extensions.ts` and `antigravity-*.ts`; consumers stay neutral.
 - Grok Always Approve uses `allow_once`, never lasting grants; pending calls drain through
   the durable permission flow on accepted config changes. Questions remain interactive.
 - Builtin Grok must default `clientCapabilities.terminal` to false.
@@ -41,6 +41,8 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   after the turn response; Session execution never classifies provider errors.
 
 ## Launch and runtimes
+
+- Mutate custom Sorbet Provider definitions through the shared service. Close only the requesting connector, never its descendant tree.
 
 - `acp-runner.ts`: spawn + initialize + `newSession`/`loadSession` go through
   `acp-session-start-gate.ts` (default 2, `LODY_MAX_CONCURRENT_ACP_SESSION_STARTS`). Never bypass
@@ -121,6 +123,10 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   Strip internal instructions; keep user titles.
   Isolated titles: accept absent phases; prefer final answers; discard commentary/pre-prompt
   text; sanitize. [Rules](README.md#session-titles).
+- On-demand `session/generate-title` always runs an isolated scratch ACP session over recent
+  history (even for providers with built-in initial titles), forwards `userExplicitEnv`,
+  strips thinking/internal instructions, redacts tokens, never writes `SessionMeta` or
+  touches `SessionManager`, and never falls back to raw history text on failure.
 - NEVER derive a git ref from prompt text: refs reach the remote and no filter proves a
   prompt secret-free. Worktree sessions keep their allocated ref unless the agent renames it.
 

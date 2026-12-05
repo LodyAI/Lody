@@ -1240,9 +1240,8 @@ const STREAMING_HANDOFF_DELAY_MS = 1000;
 // left to the Markdown parser.
 const STREAMING_REMEND_OPTIONS = { htmlTags: false };
 
-// The engine is loaded only for a turn that is streaming. Its bundle carries
-// lookbehind regex literals, a parse error in Safari < 16.4, so a failed load
-// falls back to rendering the stream statically instead of breaking the turn.
+// Lookbehind regex literals in the streaming engine fail to parse in Safari < 16.4.
+// Keep the static renderer available if that chunk cannot load.
 const StreamingMarkdown = lazy<ComponentType<StreamdownProps>>(() =>
   import('@lobehub/streamdown').then(
     ({ Streamdown }) => ({ default: Streamdown }),

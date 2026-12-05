@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import {
   createWorkspaceRepoStorage,
   createWorkspaceIncompleteRecoveryStore,
@@ -16,7 +17,7 @@ import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
  */
 import 'fake-indexeddb/auto';
 import { createPrivateKey, sign } from 'node:crypto';
-import { Result } from 'effect';
+import { Effect, Result } from 'effect';
 import {
   Bytes,
   contentSigningBytes,
@@ -28,8 +29,13 @@ import {
   verifyContentSignature,
   type ContentScope,
 } from '@lody/e2ee-core/protocol';
-import { hashRecordBytes, recordSigningBytes, verifyLedger } from '@lody/e2ee-core/protocol';
-import { encodeCbor } from '@lody/e2ee-core/protocol';
+import {
+  hashRecordBytes,
+  makeDeviceKeySigner,
+  signGenesisRecord,
+  verifyLedger,
+} from '@lody/e2ee-core/protocol';
+import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { encodeStreamsRoomAdditionalData } from 'loro-repo/transport/streams';
 import {
   DS_WS_SUBPROTOCOL_V1_1,
@@ -1914,26 +1920,28 @@ const syntheticEpochKey = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fi
 // P08's public full replay establishes this synthetic *current* author only.
 // It does not expose retired-author mappings; no historical authorization is
 // implemented here and a pinned key alone is never advertised as that check.
-const syntheticGenesisBody = [
-  1,
-  syntheticSignerBytes,
-  new Uint8Array(32).fill(1),
-  new Uint8Array(16).fill(2),
-  new Uint8Array(32).fill(3),
-  new Uint8Array(32).fill(4),
-] as const;
-const syntheticGenesis = Result.getOrThrow(
-  encodeCbor([
-    syntheticGenesisBody,
-    new Uint8Array(
-      sign(
-        null,
-        recordSigningBytes(Result.getOrThrow(encodeCbor(syntheticGenesisBody))),
-        syntheticPrivateKey
+// The v2 genesis names this transport key in its creator's key bundle; content frames
+// still sign with it until phase 4, while the record carries a composite signature.
+const syntheticGenesis = (
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.flatMap(
+        makeDeviceKeySigner({
+          signatureSeed: new Uint8Array(32).fill(6),
+          encryptionPublicKey: deriveXWingPublicKey(new Uint8Array(32).fill(3))!,
+          transportPublicKey: syntheticSignerBytes,
+        }),
+        (signer) =>
+          signGenesisRecord({
+            userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(1))),
+            membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(2))),
+            initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(4))),
+            signer,
+          })
       )
-    ),
-  ])
-);
+    )
+  )
+).record;
 const syntheticHead = hashRecordBytes(syntheticGenesis);
 const syntheticAuthority = Result.getOrThrow(
   verifyLedger({
@@ -2021,7 +2029,9 @@ function cryptoTestProtection(
       if (input.header.length !== 1 || input.header[0] !== (snapshot ? 4 : 3))
         throw new PayloadProtectionError('invalid_envelope');
       const scope = scopeFor(snapshot);
-      expect(syntheticAuthority.inspectState().devices.has(syntheticDevice)).toBe(true);
+      expect(
+        deviceByTransportKey(syntheticAuthority.inspectState(), syntheticDevice) !== undefined
+      ).toBe(true);
       // Scope and signer are supplied independently; frame metadata never
       // selects a trusted Org, purpose, document, epoch or public key.
       const metadata = unwrap(

@@ -1,21 +1,22 @@
 import { useSessionSharing } from '@/hooks/use-session-sharing';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { useCallback, useEffect, useMemo, type ComponentProps } from 'react';
-import { useAtomValue, useStore } from 'jotai';
+import { useCallback, useEffect, useMemo, type ComponentProps, type ReactNode } from 'react';
+import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import { userAtom } from '@/atoms';
 import { useSessionAccess } from '@/hooks/use-session-access';
 import { chatLandingSessionStateAtomFamily } from '@/atoms/local-storage-cache';
 import { buildChatLandingDraftKey } from '@/atoms/chat-landing-draft';
+import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { buildSessionMentionSlug } from '../mentions/mention-session-source';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
-import { isSessionReadShared } from '@/lib/session-visibility';
+import { isContainedSession, isSessionReadShared } from '@/lib/session-visibility';
 import { SessionAccessControl } from '../session-sharing';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import { useRouter } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { ArrowLeft, AtSign, Copy, Ellipsis, Eye } from 'lucide-react';
+import { ArrowLeft, AtSign, Eye, Layers } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Menu } from '@lody/ui/menu';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -25,19 +26,30 @@ import {
   getSessionRoomId,
   resolveProjectGitHubRepo,
   resolveSessionHistoryBackendKind,
+  resolveSessionPullRequests,
+  type MachineId,
   type RoostHistorySyncState,
   type SessionId,
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
+import { buildSessionLink } from '@lody/shared/session-link';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { childSessionsAtomFamily, sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import {
+  archivedChildSessionsAtomFamily,
+  childSessionsAtomFamily,
+  sessionMetaAtomFamily,
+} from '@/atoms/doc-meta';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useConversationVersion } from '@/hooks/use-conversation-view';
 import { usePlaintextCopy } from '@/hooks/use-plaintext-copy';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { readConversationCopySource } from '@/lib/conversation-copy-source';
 import { describeCopiedConversation } from '@/lib/describe-copied-conversation';
+import { buildAppSessionUrl } from '@/lib/session-app-url';
+import { getPullRequestNumber } from '@/lib/session-github-state';
+import { formatExplicitSessionTabSearch, isSessionTabClosed } from '@/lib/session-tab-url';
+import { openExternalUrl } from '@/lib/native-browser';
 import { toast } from '@/lib/toast';
 import SessionChatStream from '../ai-gui';
 import { WorkspaceUserImageBlock, WorkspaceSessionFileGroup } from '../ai-gui/view';
@@ -45,12 +57,25 @@ import { SessionReadonlyContext } from '../ai-gui/session-readonly-context';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
+  useMacTrafficLightRowPadStyle,
   useWindowDragRegionStyle,
   useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { copyTextToClipboard } from '@/lib/clipboard';
-import { RoostHistorySyncIndicator } from './session-syncing-indicator';
+import {
+  composerSurfaceStyles,
+  getSessionChatInputAreaShellClassName,
+} from '@/components/chat/composer-surface';
+import { ConversationColumn } from '@/components/shared/conversation-column';
+import { SidebarHistoryControls } from '../sidebar-history-controls';
+import { SessionHeaderMenu } from './session-chat-interface';
+import { SessionInfoBar } from './session-info-bar';
+import { SessionTabBar } from './session-tab-bar';
+import type { DraftSessionTab } from '@/lib/session-draft-tabs';
+
+const EMPTY_DRAFT_TABS: DraftSessionTab[] = [];
 
 const styles = stylex.create({
   page: {
@@ -60,6 +85,13 @@ const styles = stylex.create({
     minWidth: 0,
     minHeight: 0,
     height: '100%',
+    backgroundColor: colors.background,
+  },
+  topBarHeight: {
+    height: '44px',
+  },
+  topBarMacInset: {
+    paddingInlineStart: '4.5rem',
   },
   header: {
     display: 'flex',
@@ -89,6 +121,12 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
+  headerRight: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1],
+    flexShrink: 0,
+  },
   notice: {
     margin: 0,
     paddingInline: space[3],
@@ -96,32 +134,40 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     fontSize: text.captionSize,
   },
-  footer: {
-    marginTop: 'auto',
+  stream: { flexGrow: 1, minHeight: 0 },
+  readonlyComposer: {
+    gap: space[2],
+    userSelect: 'none',
+    cursor: 'default',
+  },
+  readonlyComposerBody: {
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    flexWrap: 'wrap',
-    flexShrink: 0,
-    paddingInline: space[3],
-    paddingBlock: space[2],
-    paddingBottom: `calc(${space[2]} + env(safe-area-inset-bottom, 0px))`,
-    borderTopWidth: 1,
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
+    minHeight: '32px',
+    paddingInline: space[1],
+    color: colors.secondaryLabel,
+    cursor: 'not-allowed',
   },
-  footerText: {
+  readonlyComposerText: {
     margin: 0,
     flexGrow: 1,
     minWidth: 0,
-    fontSize: text.captionSize,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     color: colors.secondaryLabel,
     overflowWrap: 'anywhere',
   },
-  footerIcon: { width: 14, height: 14, flexShrink: 0, color: colors.secondaryLabel },
+  readonlyComposerFooter: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: space[2],
+  },
+  readonlyComposerIcon: { width: 15, height: 15, flexShrink: 0, color: colors.secondaryLabel },
   buttonGlyph: { width: 14, height: 14, flexShrink: 0 },
-  stream: { flexGrow: 1, minHeight: 0 },
 });
+
 const attachments = {
   renderImage: (entry: ComponentProps<typeof WorkspaceUserImageBlock>['entry']) => (
     <WorkspaceUserImageBlock entry={entry} />
@@ -138,18 +184,26 @@ export function SessionHistoryView({
   workspaceId,
   showSenderIdentity = false,
   title,
+  parentSession,
+  activeSession,
+  childSessions,
+  closedConversations,
   history,
   ready,
   onCopy,
+  onCopyUrl,
+  onCopyDeepLink,
   onBack,
   conversations,
   onSelect,
+  leftSlot,
   nativeApp = false,
   reserveMacTrafficLightInset = false,
   requiresMachine = false,
   historyOpenFailed = false,
   historySync,
   machineName,
+  machineOnlineStatus = 'unknown',
   onReference,
   onTogglePin,
   pinned = false,
@@ -160,18 +214,26 @@ export function SessionHistoryView({
   workspaceId?: WorkspaceId | null;
   showSenderIdentity?: boolean;
   title: string;
+  parentSession?: SessionMeta | null;
+  activeSession?: SessionMeta | null;
+  childSessions?: readonly SessionMeta[];
+  closedConversations?: readonly SessionMeta[];
   history: ComponentProps<typeof SessionChatStream>['view'];
   ready: boolean;
   onCopy?: () => void;
+  onCopyUrl?: () => void;
+  onCopyDeepLink?: () => void;
   onBack?: () => void;
   conversations?: readonly SessionMeta[];
   onSelect?: (id: SessionId) => void;
+  leftSlot?: ReactNode;
   nativeApp?: boolean;
   reserveMacTrafficLightInset?: boolean;
   requiresMachine?: boolean;
   historyOpenFailed?: boolean;
   historySync?: RoostHistorySyncState;
   machineName?: string;
+  machineOnlineStatus?: 'online' | 'offline' | 'unknown';
   onReference?: () => void;
   onTogglePin?: () => void;
   pinned?: boolean;
@@ -181,18 +243,162 @@ export function SessionHistoryView({
   const { t } = useTranslation();
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
+    insideWorkspaceFrame: true,
+    includeDesktopWeb: true,
+  });
+
+  const fallbackSession = useMemo<SessionMeta>(
+    () => ({
+      id: sessionId,
+      userId: '',
+      title,
+      machineId: (sharing?.machineId ?? '') as MachineId,
+      cliType: 'builtin',
+      agentType: 'claude',
+      createdAt: '',
+    }),
+    [sessionId, title, sharing?.machineId]
+  );
+
+  const resolvedParentSession = parentSession ?? conversations?.[0] ?? fallbackSession;
+  const resolvedChildSessions = useMemo(
+    () => (childSessions ? [...childSessions] : conversations ? conversations.slice(1) : []),
+    [childSessions, conversations]
+  );
+  const resolvedClosedConversations = useMemo(
+    () => (closedConversations ? [...closedConversations] : []),
+    [closedConversations]
+  );
+  const headerSession = activeSession ?? resolvedParentSession;
+
+  const workspaceArchived = resolvedParentSession.isArchived === true;
+  const allClosed =
+    isSessionTabClosed(resolvedParentSession, workspaceArchived) &&
+    resolvedChildSessions.every((child) => isSessionTabClosed(child, workspaceArchived));
+  const tabBarParentSession =
+    resolvedParentSession.isTabClosed === true &&
+    (resolvedParentSession.id === sessionId || allClosed)
+      ? { ...resolvedParentSession, isTabClosed: false }
+      : resolvedParentSession;
+
+  const tabBarChildSessions = useMemo(() => {
+    const openChildren = resolvedChildSessions.filter(
+      (child) => !isSessionTabClosed(child, workspaceArchived)
+    );
+    if (
+      sessionId !== resolvedParentSession.id &&
+      !openChildren.some((child) => child.id === sessionId)
+    ) {
+      const activeClosed =
+        resolvedClosedConversations.find((child) => child.id === sessionId) ??
+        resolvedChildSessions.find((child) => child.id === sessionId);
+      if (activeClosed) {
+        return [...openChildren, { ...activeClosed, isTabClosed: false, isArchived: false }];
+      }
+    }
+    return openChildren;
+  }, [
+    resolvedChildSessions,
+    resolvedClosedConversations,
+    resolvedParentSession.id,
+    sessionId,
+    workspaceArchived,
+  ]);
+
+  const closedForPopover = useMemo(() => {
+    const visibleIds = new Set<string>([
+      ...(isSessionTabClosed(tabBarParentSession, workspaceArchived)
+        ? []
+        : [tabBarParentSession.id]),
+      ...tabBarChildSessions.map((child) => child.id),
+    ]);
+    return resolvedClosedConversations.filter((item) => !visibleIds.has(item.id));
+  }, [resolvedClosedConversations, tabBarChildSessions, tabBarParentSession, workspaceArchived]);
+
+  const mobileSwitchableConversations = useMemo(() => {
+    const seen = new Set<string>();
+    const list: SessionMeta[] = [];
+    for (const item of [
+      resolvedParentSession,
+      ...resolvedChildSessions,
+      ...resolvedClosedConversations,
+    ]) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      list.push(item);
+    }
+    return list;
+  }, [resolvedParentSession, resolvedChildSessions, resolvedClosedConversations]);
+
+  const latestPr = useMemo(
+    () => resolveSessionPullRequests(headerSession).at(-1) ?? null,
+    [headerSession]
+  );
+  const infoBarProjectName = useMemo(
+    () =>
+      resolveProjectGitHubRepo(headerSession.project) ??
+      headerSession.repoFullName ??
+      sharing?.projectName ??
+      null,
+    [headerSession.project, headerSession.repoFullName, sharing?.projectName]
+  );
+  const infoBarBranch = headerSession.branchName?.trim() || null;
+  const infoBarMachine = useMemo(() => {
+    const trimmedName = machineName?.trim();
+    if (!trimmedName) return null;
+    return {
+      machineId: (headerSession.machineId || 'readonly-machine') as MachineId,
+      name: trimmedName,
+      onlineStatus: machineOnlineStatus,
+    };
+  }, [headerSession.machineId, machineName, machineOnlineStatus]);
+
+  const headerRight = (
+    <div {...stylex.props(styles.headerRight)}>
+      {sharing && <SessionAccessControl state={sharing} />}
+      <SessionHeaderMenu
+        key={`${workspaceId ?? ''}:${sessionId}`}
+        session={headerSession}
+        machineName={machineName}
+        sharing={sharing}
+        pinned={pinned}
+        onTogglePin={onTogglePin}
+        onMarkUnread={onMarkUnread}
+        onCopyConversationHistory={onCopy && ready ? onCopy : undefined}
+        onCopyUrl={onCopyUrl}
+        onCopyDeepLink={onCopyDeepLink}
+        pullRequest={
+          latestPr?.url
+            ? {
+                number: getPullRequestNumber(latestPr) ?? null,
+                status: latestPr.status,
+                onOpen: () => {
+                  void openExternalUrl(latestPr.url);
+                },
+              }
+            : undefined
+        }
+        readOnly
+        compact={Boolean(onBack)}
+        t={t}
+      />
+    </div>
+  );
+
   return (
     <section {...stylex.props(styles.page)}>
-      <header
-        {...stylex.props(
-          styles.header,
-          nativeApp && styles.nativeHeader,
-          reserveMacTrafficLightInset && styles.trafficLightInset,
-          windowDragStyle,
-          !nativeApp && windowsCaptionPadStyle
-        )}
-      >
-        {onBack && (
+      {onBack ? (
+        <header
+          {...stylex.props(
+            styles.header,
+            nativeApp && styles.nativeHeader,
+            reserveMacTrafficLightInset && styles.trafficLightInset,
+            windowDragStyle,
+            !nativeApp && windowsCaptionPadStyle
+          )}
+        >
           <Button
             variant="ghost"
             icon
@@ -202,55 +408,63 @@ export function SessionHistoryView({
           >
             <ArrowLeft />
           </Button>
-        )}
-        <h1 {...stylex.props(styles.title)}>{title}</h1>
-        {sharing && <SessionAccessControl state={sharing} />}
-        <Menu.Root>
-          <Menu.Trigger
-            render={
-              <Button
-                variant="ghost"
-                icon
-                className={WINDOW_DRAG_EXEMPT_CLASS}
-                aria-label={t('sessions.moreActions')}
-              >
-                <Ellipsis />
-              </Button>
-            }
-          />
-          <Menu.Content align="end">
-            {onTogglePin && (
-              <Menu.Item onClick={onTogglePin}>
-                {t(pinned ? 'sessions.contextMenu.unpin' : 'sessions.contextMenu.pin')}
-              </Menu.Item>
-            )}
-            {onMarkUnread && (
-              <Menu.Item onClick={onMarkUnread}>{t('sessions.contextMenu.markUnread')}</Menu.Item>
-            )}
-            {conversations && conversations.length > 1 && onSelect && (
-              <Menu.Submenu>
-                <Menu.SubmenuTrigger>{t('sessions.historyConversations')}</Menu.SubmenuTrigger>
-                <Menu.Content>
-                  {conversations.map((item) => (
-                    <Menu.Item key={item.id} onClick={() => onSelect(item.id)}>
-                      {item.title || t('sessions.untitled')}
-                    </Menu.Item>
-                  ))}
-                </Menu.Content>
-              </Menu.Submenu>
-            )}
-            <Menu.Submenu>
-              <Menu.SubmenuTrigger icon={Copy}>{t('sessions.copy')}</Menu.SubmenuTrigger>
-              <Menu.Content>
-                <Menu.Item icon={Copy} disabled={!onCopy || !ready} onClick={onCopy}>
-                  {t('sessions.copyAsMarkdown')}
-                </Menu.Item>
+          <h1 {...stylex.props(styles.title)}>{title}</h1>
+          {mobileSwitchableConversations.length > 1 && onSelect ? (
+            <Menu.Root>
+              <Menu.Trigger
+                render={
+                  <Button
+                    variant="ghost"
+                    icon
+                    className={WINDOW_DRAG_EXEMPT_CLASS}
+                    aria-label={t('sessions.historyConversations')}
+                  >
+                    <Layers {...stylex.props(styles.buttonGlyph)} />
+                  </Button>
+                }
+              />
+              <Menu.Content align="end">
+                {mobileSwitchableConversations.map((item) => (
+                  <Menu.Item key={item.id} onClick={() => onSelect(item.id)}>
+                    {item.title || t('sessions.untitled')}
+                  </Menu.Item>
+                ))}
               </Menu.Content>
-            </Menu.Submenu>
-          </Menu.Content>
-        </Menu.Root>
-      </header>
-      {historySync && <RoostHistorySyncIndicator state={historySync} />}
+            </Menu.Root>
+          ) : null}
+          {headerRight}
+        </header>
+      ) : (
+        <SessionTabBar
+          as="header"
+          variant="session"
+          readOnly
+          parentSession={tabBarParentSession}
+          childSessions={tabBarChildSessions}
+          draftTabs={EMPTY_DRAFT_TABS}
+          archivedChildSessions={closedForPopover}
+          activeTabSessionId={sessionId}
+          onTabSelect={(tabId) => {
+            onSelect?.(tabId as SessionId);
+          }}
+          onTabRestore={
+            closedForPopover.length > 0 && onSelect
+              ? (id) => {
+                  onSelect(id);
+                }
+              : undefined
+          }
+          leftSlot={leftSlot}
+          rightSlot={headerRight}
+          xstyle={[
+            styles.topBarHeight,
+            reserveMacTrafficLightInset && styles.topBarMacInset,
+            !nativeApp && macTrafficLightRowPadStyle,
+            !nativeApp && windowsCaptionRowPadStyle,
+            !nativeApp && windowsCaptionPadStyle,
+          ]}
+        />
+      )}
       {ready && (
         <span
           hidden
@@ -281,19 +495,46 @@ export function SessionHistoryView({
           />
         </SessionReadonlyContext.Provider>
       )}
-      <footer {...stylex.props(styles.footer)}>
-        <Eye {...stylex.props(styles.footerIcon)} aria-hidden="true" />
-        <p role="status" {...stylex.props(styles.footerText)}>
-          {machineName
-            ? t('sessions.access.readonlyMachine', { machine: machineName })
-            : t('sessions.access.readonly')}
-        </p>
-        {onReference && (
-          <Button variant="secondary" size="small" onClick={onReference}>
-            <AtSign {...stylex.props(styles.buttonGlyph)} aria-hidden="true" />
-            {t('sessions.access.reference')}
-          </Button>
-        )}
+      <SessionInfoBar
+        status={null}
+        machine={infoBarMachine}
+        compactMachineInfo={nativeApp || Boolean(onBack)}
+        projectName={infoBarProjectName}
+        branch={nativeApp || Boolean(onBack) ? null : infoBarBranch}
+        pr={latestPr}
+        onOpenPr={latestPr?.url ? () => void openExternalUrl(latestPr.url) : undefined}
+        historySync={historySync}
+        protectFromEdgeBackZone={nativeApp}
+      />
+      <footer
+        className={getSessionChatInputAreaShellClassName({
+          protectFromEdgeBackZone: nativeApp,
+        })}
+      >
+        <ConversationColumn>
+          <div
+            {...stylex.props(
+              composerSurfaceStyles.sessionSurface,
+              composerSurfaceStyles.composerElevation,
+              styles.readonlyComposer
+            )}
+          >
+            <div {...stylex.props(styles.readonlyComposerBody)}>
+              <Eye {...stylex.props(styles.readonlyComposerIcon)} aria-hidden="true" />
+              <p role="status" {...stylex.props(styles.readonlyComposerText)}>
+                {t('sessions.access.readonlyComposer', 'This conversation is read-only')}
+              </p>
+            </div>
+            {onReference ? (
+              <div {...stylex.props(styles.readonlyComposerFooter)}>
+                <Button variant="secondary" size="small" onClick={onReference}>
+                  <AtSign {...stylex.props(styles.buttonGlyph)} aria-hidden="true" />
+                  {t('sessions.access.reference')}
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        </ConversationColumn>
       </footer>
     </section>
   );
@@ -330,16 +571,48 @@ export function SessionHistoryReader({
   const router = useRouter();
   const fullscreen = useElectronFullscreen();
   const nativeApp = isNativeAppShell();
+  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
+  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const rootMeta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(rootSessionId)));
   const meta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
-  const children = useAtomValue(childSessionsAtomFamily(rootSessionId));
+  const rawChildren = useAtomValue(childSessionsAtomFamily(rootSessionId));
+  const rawArchivedChildren = useAtomValue(archivedChildSessionsAtomFamily(rootSessionId));
+  const containedChildren = useMemo(
+    () => rawChildren.filter((child) => isContainedSession(child, rootMeta)),
+    [rawChildren, rootMeta]
+  );
+  const containedArchivedChildren = useMemo(
+    () => rawArchivedChildren.filter((child) => isContainedSession(child, rootMeta)),
+    [rawArchivedChildren, rootMeta]
+  );
+  const isWorkspaceArchived = rootMeta?.isArchived === true;
+  const tabChildSessions = useMemo(
+    () =>
+      isWorkspaceArchived
+        ? [...containedChildren, ...containedArchivedChildren].sort((left, right) =>
+            left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
+          )
+        : containedChildren,
+    [isWorkspaceArchived, containedChildren, containedArchivedChildren]
+  );
+  const closedConversations = useMemo(() => {
+    const all = [
+      ...(rootMeta ? [rootMeta] : []),
+      ...containedChildren,
+      ...containedArchivedChildren,
+    ];
+    const closed = all.filter((item) => isSessionTabClosed(item, isWorkspaceArchived));
+    if (isWorkspaceArchived && rootMeta && closed.length === all.length) {
+      return closed.filter((item) => item.id !== rootMeta.id);
+    }
+    return closed;
+  }, [rootMeta, containedChildren, containedArchivedChildren, isWorkspaceArchived]);
+
   const backend = meta ? resolveSessionHistoryBackendKind(meta) : null;
   const onlineStatus = useMachineOnlineStatus(meta?.machineId);
   const canReadThroughStreams =
-    backend === 'roost' &&
-    runtime?.cloudStreamsEnabled &&
-    runtime.contentMode === 'plaintext';
+    backend === 'roost' && runtime?.cloudStreamsEnabled && runtime.contentMode === 'plaintext';
   const machineUnavailable =
     backend === 'roost' && onlineStatus === 'offline' && !canReadThroughStreams;
   const { history, historySync, ready, synced, loadError } = useSessionDoc(sessionId, {
@@ -354,10 +627,7 @@ export function SessionHistoryReader({
   useEffect(() => {
     if (historyReady) onMobilePresented?.(rootSessionId);
   }, [onMobilePresented, historyReady, rootSessionId]);
-  const conversations = useMemo(
-    () => (rootMeta ? [rootMeta, ...children] : children),
-    [rootMeta, children]
-  );
+
   const copy = useCallback(() => {
     if (!runtime || !ownedHistory?.turnCount || !historyReady || !exportAllowed) return;
     void run(async (assertCurrent, admitOutput) => {
@@ -385,6 +655,26 @@ export function SessionHistoryReader({
       toast.success(describeCopiedConversation(stats, t));
     }).catch(() => toast.error(t('sessions.copyConversationHistoryFailed')));
   }, [runtime, ownedHistory, historyReady, exportAllowed, run, sessionId, meta, t]);
+
+  const copyLink = useCallback(
+    async (format: 'https' | 'deeplink') => {
+      try {
+        if (!runtime?.workspaceId || !runtime.workspaceSlug) {
+          throw new Error('Workspace is not ready');
+        }
+        await copyTextToClipboard(
+          format === 'deeplink'
+            ? buildSessionLink({ sessionId, workspaceId: runtime.workspaceId })
+            : buildAppSessionUrl(runtime.workspaceSlug, sessionId)
+        );
+        toast.success(t('sessions.urlCopied', 'Session URL copied to clipboard'));
+      } catch {
+        toast.error(t('sessions.shareFailed', 'Unable to share link'));
+      }
+    },
+    [runtime?.workspaceId, runtime?.workspaceSlug, sessionId, t]
+  );
+
   const preference = async (kind: 'pin' | 'unread') => {
     if (!runtime) return;
     try {
@@ -420,6 +710,7 @@ export function SessionHistoryReader({
       toast.error(t('sessions.access.failed'));
     }
   };
+
   const reference = async () => {
     if (!runtime || !rootMeta) return;
     try {
@@ -472,6 +763,7 @@ export function SessionHistoryReader({
       toast.error(t('sessions.access.failed'));
     }
   };
+
   const sharing: SessionSharingState = rootMeta
     ? sharingResolver.resolve(rootMeta)
     : {
@@ -484,6 +776,11 @@ export function SessionHistoryReader({
         projectName: null,
       };
 
+  const leftSidebarExpandButton =
+    !onMobileBack && isLeftSidebarHidden ? (
+      <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
+    ) : undefined;
+
   return (
     <>
       <SessionHistoryView
@@ -493,6 +790,7 @@ export function SessionHistoryReader({
         sharing={sharing}
         pinned={rootMeta?.isPinned ?? false}
         machineName={sharing.machineName ?? undefined}
+        machineOnlineStatus={onlineStatus}
         onReference={() => {
           void reference();
         }}
@@ -511,22 +809,42 @@ export function SessionHistoryReader({
             : undefined
         }
         title={meta?.title || t('sessions.untitled')}
+        parentSession={rootMeta}
+        activeSession={meta}
+        childSessions={tabChildSessions}
+        closedConversations={closedConversations}
         history={ownedHistory}
         historySync={ownedHistory ? historySync : undefined}
         ready={historyReady}
         onCopy={exportAllowed && historyReady && ownedHistory?.turnCount ? copy : undefined}
+        onCopyUrl={
+          runtime?.workspaceId && runtime.workspaceSlug
+            ? () => {
+                void copyLink('https');
+              }
+            : undefined
+        }
+        onCopyDeepLink={
+          runtime?.workspaceId && runtime.workspaceSlug
+            ? () => {
+                void copyLink('deeplink');
+              }
+            : undefined
+        }
         requiresMachine={machineUnavailable || (!!loadError && !canReadThroughStreams)}
         historyOpenFailed={!!loadError && !!canReadThroughStreams}
         onBack={onMobileBack}
+        leftSlot={leftSidebarExpandButton}
         nativeApp={nativeApp}
-        reserveMacTrafficLightInset={!nativeApp && isMacOSElectronRenderer() && !fullscreen}
-        conversations={conversations}
+        reserveMacTrafficLightInset={
+          !nativeApp && isLeftSidebarHidden && isMacOSElectronRenderer() && !fullscreen
+        }
         onSelect={(id) => {
           if (runtime)
             void router.navigate({
               to: '/$workspaceName/sessions/$sessionId',
               params: { workspaceName: runtime.workspaceSlug, sessionId: rootSessionId },
-              search: id === rootSessionId ? {} : { tab: id },
+              search: { tab: formatExplicitSessionTabSearch(id) },
             });
         }}
       />

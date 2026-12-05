@@ -1,16 +1,17 @@
 import { Effect, Layer, Schema } from 'effect';
 import * as Bytes from '../../internal/foundation/bytes';
 import {
+  checkAdmissionEvidence,
   decodeRecord,
   extendLedger,
   hashRecordBytes,
   requireLedgerContinuation,
   verifyLedgerEffect,
-  type LedgerCheckpoint,
+  type LedgerTip,
   type LedgerView,
 } from '../../internal/ledger';
 import { makeLedgerStreamReader, type LedgerStreamReader } from './ledger-feed-source';
-import { frameLedgerRecord, validLedgerOffset } from '../../internal/ledger/feed-page';
+import { frameLedgerAppend, validLedgerOffset } from '../../internal/ledger/feed-page';
 import { LedgerLogError } from '../../services/errors';
 import { LedgerLog } from '../../services/ledger';
 import { WorkspaceScope } from '../../services/workspace';
@@ -56,7 +57,7 @@ export interface StreamsLedgerLogOptions {
   readonly stream: LedgerSubmissionStream;
   /** The checkpoint the log is expected to reach, chosen independently of the stream (for
    * example from the application's verified feed). A stream that ends elsewhere fails. */
-  readonly checkpoint: () => Effect.Effect<LedgerCheckpoint, unknown>;
+  readonly checkpoint: () => Effect.Effect<LedgerTip, unknown>;
   /** Upper bounds on a full read. */
   readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
 }
@@ -156,8 +157,9 @@ export function makeStreamsLedgerLog(
       }).pipe(Effect.mapError(fail));
     const appendCas = (
       requested: Bytes.GenesisHash,
-      expected: LedgerCheckpoint,
-      source: Uint8Array
+      expected: LedgerTip,
+      source: Uint8Array,
+      evidenceInput: Uint8Array | null
     ) =>
       Effect.gen(function* () {
         yield* boundAnchor(requested);
@@ -176,7 +178,9 @@ export function makeStreamsLedgerLog(
             length: expected.length + 1,
           })
         );
-        const body = yield* Effect.fromResult(frameLedgerRecord(record.recordBytes));
+        const evidence = evidenceInput && new Uint8Array(evidenceInput);
+        yield* Effect.fromResult(checkAdmissionEvidence(record.recordBytes, evidence));
+        const body = yield* Effect.fromResult(frameLedgerAppend(record.recordBytes, evidence));
         yield* guard();
         // SDK0.9 CAS cannot be aborted per call. Interruption and Scope close await
         // this exact raw request; neither a timeout nor a local close proves it stopped.

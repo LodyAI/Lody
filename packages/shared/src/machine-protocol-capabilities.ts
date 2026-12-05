@@ -88,9 +88,12 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   coordinatorSessions: 'coordinatorSessions',
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
+  rpcSecretV2: 'rpcSecretV2',
+  sessionTitleRegeneration: 'sessionTitleRegeneration',
 } as const;
 
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
+export const RPC_SECRET_V2_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `session/fork` from the owner and shared members. */
 export const E2EE_SESSION_FORK_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `session/edit-and-resend` from the machine owner. */
@@ -111,8 +114,9 @@ export const MCP_TOOL_DISCOVERY_PROTOCOL_VERSION = 1;
 export const MCP_LOCAL_AUTHENTICATION_PROTOCOL_VERSION = 1;
 /** v2 adds `complete`: finish a waiting sign-in from a pasted callback URL. */
 export const MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION = 2;
-export const SORBET_CREDENTIALS_PROTOCOL_VERSION = 1;
-export const SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION = 1;
+/** v2 adds machine-wide authentication discovery before Provider publication. */
+export const SORBET_CREDENTIALS_PROTOCOL_VERSION = 2;
+export const SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION = 2;
 /** v2 (the page's minimum): list, create, delete, refresh, models. v3 adds update. */
 export const SORBET_PROVIDERS_PROTOCOL_VERSION = 3;
 export const SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION = 2;
@@ -124,13 +128,19 @@ export const SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION = 3;
 export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCOL_VERSION;
 /** `sorbet/host-settings-get`/`sorbet/host-settings-update` over Local Machine RPC. */
 export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
+export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
 /** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */
 export const SORBET_REMOTE_RPC_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION = 1;
 
-export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 1;
+/**
+ * Encrypted `machine/acp-interaction`. v2: its secret keys and envelopes are
+ * `rpc-secret` v2 (X-Wing) only. Clients require exactly this version, so a
+ * v1 peer on either side refuses instead of falling back to P-256.
+ */
+export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 2;
 export const ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION = 2;
 /** `start` accepts the `methodId` the reader picked from the agent's advertised methods. */
 export const ACP_AUTHENTICATION_METHOD_SELECTION_PROTOCOL_VERSION = 1;
@@ -186,6 +196,8 @@ export const COORDINATOR_SESSIONS_PROTOCOL_VERSION = 3;
 export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 /** `local-project/list-skills` / `list-global-skills` accept `knownFingerprint`. */
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
+/** Daemon answers `session/generate-title` to draft a title from recent session history. */
+export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
 
 type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -347,6 +359,9 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
     LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2]: RPC_SECRET_V2_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
+    SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
 };
 
 /**
@@ -371,6 +386,21 @@ export function machineSupportsCoordinatorThreads(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.coordinatorSessions,
     COORDINATOR_SESSIONS_PROTOCOL_VERSION
+  );
+}
+
+/**
+ * Whether the daemon accepts `rpc-secret` v2. Released daemons drop requests they
+ * cannot parse without replying, so a client may send v2 only after this returns
+ * true, and never retries a business request under the other version.
+ */
+export function machineSupportsRpcSecretV2(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2,
+    RPC_SECRET_V2_PROTOCOL_VERSION
   );
 }
 
@@ -883,5 +913,15 @@ export function machineSupportsAndroidEmulatorShutdown(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.androidEmulatorShutdown,
     1
+  );
+}
+
+export function machineSupportsSessionTitleRegeneration(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration,
+    SESSION_TITLE_REGENERATION_PROTOCOL_VERSION
   );
 }

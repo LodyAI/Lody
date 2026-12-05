@@ -20,7 +20,7 @@ import { E2eeRpcOriginals, makeE2eeRpcNative } from '@lody/loro-streams-rpc/e2ee
 import { makeVerifiedExecutionIntent } from '../src/lib/e2ee/execution-intent-verification';
 import { makeEncryptedAgentExecution } from '../src/lib/e2ee/agent-execution';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { developmentNativePath, loadIrohNative } from '@lody/iroh-native';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -32,20 +32,24 @@ import {
   Bytes,
   commitEpochKey,
   encodeCbor,
+  evidenceKeyBundle,
   extendLedger,
   getCommittedEpochStagingKey,
   hashRecordBytes,
-  prepareDeviceAdmission,
   prepareEpochEnvelope,
-  prepareJoinRequest,
-  prepareLedgerCommand,
   prepareLedgerRecord,
   sealHistoryPacket,
   signExecutionIntent,
-  signGenesisRecord,
-  signLedgerRecord,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
+import {
+  deviceIdIn,
+  prepareDeviceAdmission,
+  prepareJoinRequest,
+  prepareLedgerCommand,
+  signGenesisRecord,
+  signLedgerRecord,
+} from './e2ee-ledger-v2';
 import { makeNodeE2eeCustody, type KekWrapper } from '@lody/e2ee-core/adapters/node-custody';
 import { makeCliE2eeCustody } from '../src/lib/e2ee/custody';
 import { makeCliE2eeRuntime } from '../src/lib/e2ee/runtime';
@@ -113,12 +117,24 @@ const setup = (
       keyring: noKeyring,
     });
     const machine = yield* machineCustody.createDevice(signed.genesis);
-    const view = Result.getOrThrow(
+    const genesisView = Result.getOrThrow(
       verifyLedger({
         anchor: signed.genesis,
         records: [signed.record],
         checkpoint: { length: 1, head: hashRecordBytes(signed.record) },
       })
+    );
+    const declaration = yield* signLedgerRecord(
+      Result.getOrThrow(
+        prepareLedgerCommand(genesisView, owner.publicKey, {
+          _tag: 'DeclareCapabilities',
+          capabilities: [1, 2],
+        })
+      ),
+      owner
+    );
+    const view = Result.getOrThrow(
+      extendLedger(genesisView, [declaration], { length: 2, head: hashRecordBytes(declaration) })
     );
     const admission = yield* prepareDeviceAdmission({
       genesis: signed.genesis,
@@ -132,9 +148,9 @@ const setup = (
       Result.getOrThrow(prepareLedgerCommand(view, owner.publicKey, admission)),
       owner
     );
-    const records = [signed.record, record];
+    const records = [signed.record, declaration, record];
     let current = Result.getOrThrow(
-      extendLedger(view, [record], { length: 2, head: hashRecordBytes(record) })
+      extendLedger(view, [record], { length: 3, head: hashRecordBytes(record) })
     );
     let guestMachine:
       | { device: typeof machine; custody: typeof machineCustody; requester: string }
@@ -233,7 +249,7 @@ const setup = (
     });
     const credential = yield* machineCustody.prepareDeviceCredential(
       signed.genesis,
-      machine.publicKey
+      machine.deviceId
     );
     const rotationSuffix: Uint8Array[] = [];
     let stagedGroup: EpochStagedGroup | undefined;
@@ -290,7 +306,7 @@ const setup = (
               Result.getOrThrow(
                 encodeCbor([
                   rotated.head.toBytes(),
-                  owner.publicKey.toBytes(),
+                  owner.deviceId,
                   [7, 1, commitment.toBytes(), packet],
                 ])
               )
@@ -341,9 +357,24 @@ const setup = (
       records,
       frame,
       sender: hex(owner.publicKey.toBytes()),
+      /** The genesis owner as the approving personal device of a v2 handoff (formats-v1 §16.2). */
+      approverPins: {
+        version: 2 as const,
+        approverDeviceId: hex(owner.deviceId),
+        approverSigningPublicKey: hex(owner.ledgerSigner.keyBundle.signingPublicKey),
+        checkpointPosition: 0,
+        checkpointHash: hex(signed.genesis.toBytes()),
+      },
       credential: credential.credential,
     };
   });
+
+/** A machine material's Ed25519 transport key, read from its own possession evidence. */
+const materialTransport = (material: { possessionEvidenceHex: string }) =>
+  hex(
+    Result.getOrThrow(evidenceKeyBundle(Buffer.from(material.possessionEvidenceHex, 'hex')))
+      .transportPublicKey
+  );
 
 const page = (records: Uint8Array[], start = 0, end = records.length) => ({
   startIndex: start,
@@ -356,7 +387,8 @@ const page = (records: Uint8Array[], start = 0, end = records.length) => ({
 const executionFixture = Effect.fnUntraced(function* (
   directory: string,
   count = 2,
-  accountIds = false
+  accountIds = false,
+  onUpgradeRequired?: () => void
 ) {
   let observedAuthority: Parameters<typeof readDaemonLossAuthority>[0];
   const fixture = yield* setup(
@@ -382,6 +414,7 @@ const executionFixture = Effect.fnUntraced(function* (
     onVerifiedLedger: (view, generation) => {
       observedAuthority = { view, generation };
     },
+    ...(onUpgradeRequired ? { onUpgradeRequired } : {}),
   });
   for (let start = 0; start < fixture.records.length; start += 64)
     yield* runtime.ingest(
@@ -550,7 +583,7 @@ const queuedInputHarness = Effect.fnUntraced(function* (directory: string, share
     signer: Parameters<typeof signLedgerRecord>[1] = fixture.owner
   ) {
     const record = yield* signLedgerRecord(
-      Result.getOrThrow(prepareLedgerCommand(current, signer.publicKey, command)),
+      Result.getOrThrow(prepareLedgerCommand(current, signer, command)),
       signer
     );
     fixture.records.push(record);
@@ -1087,6 +1120,7 @@ const admittedBeforeKey = async (directory: string) => {
         genesis: signed.genesis,
         genesisRecord: signed.record,
         signer,
+        ledgerSigner: signer.ledgerSigner,
         current: () => Effect.succeed(view),
       }).offer({
         accountId: 'remote-account',
@@ -1117,6 +1151,7 @@ const run = (
 
 const threeDays = 3 * 24 * 60 * 60_000;
 export {
+  materialTransport,
   admittedBeforeKey,
   automationOrigin,
   execute,
@@ -1139,4 +1174,14 @@ export {
   threeDays,
   wrapper,
   wrappingKey,
+};
+
+/** The single retained device credential of a genesis; node custody names it by deviceId. */
+export const soleCredentialFile = async (directory: string, genesisHash: string) => {
+  const names = (await readdir(directory)).filter(
+    (name) => name.startsWith(`device-credential-${genesisHash}-`) && name.endsWith('.sealed')
+  );
+  expect(names).toHaveLength(1);
+  expect(names[0]).toMatch(/^device-credential-[0-9a-f]{64}-[0-9a-f]{64}\.sealed$/);
+  return join(directory, names[0]!);
 };

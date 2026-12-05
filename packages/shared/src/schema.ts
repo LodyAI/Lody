@@ -659,12 +659,21 @@ export function isScheduleImportFenced(
   return fence?.workspaceId === workspaceId && fence.activationId === activationId;
 }
 
+export type SessionPendingAcpFork = {
+  sourceAcpSessionId: ACPSessionId;
+  forkSessionTurnId: string;
+};
+
 export type SessionMeta = SessionPullRequestRecordFields & {
+  annotations?: import('./plugins/annotations').PluginAnnotations;
   /** Latest assistant's actual model; null means no assistant history, absent means unknown. */
   lastModel?: { modelId?: string; name?: string } | null;
   id: SessionId;
   machineId: MachineId;
   createdAt: string;
+  /** Creation provenance, not a grant of access. */
+  createdByPluginId?: string;
+  businessKey?: string;
   /** Feedback post id bound at session start, when the session originates from lody-feedback. */
   fromFeedbackPostId?: string;
   /** 36-byte UUID activation index; content lives in the session control doc. */
@@ -716,10 +725,13 @@ export type SessionMeta = SessionPullRequestRecordFields & {
    * these fields: a later Role edit or delete must not change execution.
    */
   agentRoleId?: AgentRoleId;
+  pluginOriginTurn?: { sessionId: string; userTurnId: string };
   agentRoleRevision?: number;
   /** Schedule provenance only, a UUID of at most 50 UTF-8 bytes. */
   scheduleId?: string;
   acpSessionId?: ACPSessionId;
+  /** Deferred ACP fork origin until the target establishes its own `acpSessionId`. */
+  pendingAcpFork?: SessionPendingAcpFork;
   /** Exact Session or child Tab that created/opened this session, when known. */
   openedBySessionId?: SessionId;
   /**
@@ -797,6 +809,12 @@ export type SessionMeta = SessionPullRequestRecordFields & {
    * another write.
    */
   lastFailedUserMsgId?: string;
+  /**
+   * Latest `lastFailedUserMsgId` acknowledged by a viewer in the foreground.
+   * Read through {@link hasUnseenFailedLatestTurn} so viewing a failed tab retires
+   * its list and tab failure mark without mutating `lastFailedUserMsgId`.
+   */
+  lastSeenFailedUserMsgId?: string;
   /** User history entry id currently being processed by the machine. */
   processingUserMsgId?: string;
   /**
@@ -908,6 +926,29 @@ export function hasFailedLatestTurn(
 }
 
 /**
+ * Whether the conversation's latest finished turn ended in failure and has not yet been
+ * closed, archived, or viewed in the foreground. Closed and archived conversations
+ * suppress failure alerts, matching unread suppression.
+ */
+export function hasUnseenFailedLatestTurn(
+  meta: Pick<
+    SessionMeta,
+    | 'lastFailedUserMsgId'
+    | 'lastHandledUserMsgId'
+    | 'lastSeenFailedUserMsgId'
+    | 'isTabClosed'
+    | 'isArchived'
+  >
+): boolean {
+  return (
+    meta.isTabClosed !== true &&
+    meta.isArchived !== true &&
+    hasFailedLatestTurn(meta) &&
+    meta.lastSeenFailedUserMsgId !== meta.lastFailedUserMsgId
+  );
+}
+
+/**
  * Resolve the dispatch activation a machine still owes work for.
  *
  * The pointer pair alone is NOT the answer: the negative-ack ledger and terminal slot retire an
@@ -976,18 +1017,36 @@ export type NeedToDeleteSessionQueueItem =
       keptWorktreePath?: string;
     };
 
-export type MessageQueueItem = Omit<InferType<typeof messageQueueItemSchema>, 'project'> & {
+export type MessageQueueItem = Omit<
+  InferType<typeof messageQueueItemSchema>,
+  'project' | 'derivedFrom'
+> & {
+  derivedFrom?: { sessionId: string; userTurnId: string };
   project: ProjectRef | undefined;
 };
 export type MessageQueueItemInput = Omit<
   InferInputType<typeof messageQueueItemSchema>,
-  'project' | 'acpSessionConfig' | 'paused' | 'userName'
+  'project' | 'acpSessionConfig' | 'paused' | 'userName' | 'author' | 'derivedFrom'
 > & {
+  derivedFrom?: { sessionId: string; userTurnId: string };
   project: ProjectRef | undefined;
   paused?: boolean;
   userName?: string;
+  author?: import('./message-author').MessageAuthor;
   acpSessionConfig?: import('./ai').ACPSessionConfig &
     Pick<import('./ai').SessionTurnInputConfig, '_lodyAutomation'>;
+};
+
+/**
+ * Fields written when saving a composer edit of a queued row. `author` is a
+ * required key so taking ownership explicitly clears any external origin rather
+ * than leaving stale Loro metadata behind.
+ */
+export type QueuedMessageEditPatch = Pick<
+  MessageQueueItem,
+  'task' | 'userId' | 'userName' | 'isEditing' | 'editingStartedAt' | 'acpSessionConfig'
+> & {
+  author: import('./message-author').MessageAuthor | undefined;
 };
 
 /**
@@ -1079,7 +1138,7 @@ export const getMachineHostType = (meta: Pick<MachineMeta, 'hostType'>): Machine
   meta.hostType ?? 'user';
 
 export type SessionDoc = InferInputType<typeof sessionDocSchema>;
-export type SessionDocMeta = Omit<SessionDoc, '$cid' | 'history'> & {
+export type SessionDocMeta = Omit<SessionDoc, '$cid' | 'history' | 'mq'> & {
   session: { id: SessionId };
   history: SessionHistory[];
   mq?: MessageQueueItem[];

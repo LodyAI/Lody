@@ -6,7 +6,11 @@ import { inspectContentFrame } from '../../internal/foundation/content-format';
 import { parseContentFrame } from '../../internal/foundation/content-format';
 import { verifyParsedContentSignature } from '../../internal/foundation/signature';
 import type { DeviceSigner } from '../../internal/foundation/signing';
-import { requireLedgerContinuation, type LedgerView } from '../../internal/ledger';
+import {
+  deviceByTransportKey,
+  requireLedgerContinuation,
+  type LedgerView,
+} from '../../internal/ledger';
 import {
   openRpcRequestContent,
   openRpcResponseContent,
@@ -62,7 +66,7 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
   const permitted = (view: LedgerView, signer: Bytes.SigningPublicKey) =>
     Effect.gen(function* () {
       const state = view.inspectState();
-      const device = state.devices.get(hex(signer.toBytes()));
+      const device = deviceByTransportKey(state, signer.toBytes());
       if (
         !device ||
         device.kind === 'recovery' ||

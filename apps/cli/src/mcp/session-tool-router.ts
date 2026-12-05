@@ -19,7 +19,8 @@ export function createSessionToolRegistrar(
     args: unknown,
     execute: () => Promise<CallToolResult>
   ) => Promise<CallToolResult>,
-  handlers?: SessionToolHandlers
+  handlers?: SessionToolHandlers,
+  afterExecute?: (name: string, result: CallToolResult) => Promise<CallToolResult>
 ) {
   return <T extends z.ZodObject>(
     name: string,
@@ -34,6 +35,10 @@ export function createSessionToolRegistrar(
     callback: (args: z.output<T>, extra?: LodyToolExtra) => Promise<CallToolResult>
   ) => {
     const { executeLocally, ...toolConfig } = config;
+    const invoke = async (parsed: z.output<T>, extra?: LodyToolExtra): Promise<CallToolResult> => {
+      const result = await callback(parsed, extra);
+      return afterExecute ? afterExecute(name, result) : result;
+    };
     handlers?.set(name, async (args) => {
       const parsed = await config.inputSchema.safeParseAsync(args);
       if (!parsed.success) {
@@ -52,14 +57,14 @@ export function createSessionToolRegistrar(
       }
       if (executeLocally?.(parsed.data))
         throw new Error(`Unsupported daemon Session tool call: ${name}`);
-      return callback(parsed.data);
+      return invoke(parsed.data);
     });
     const inputSchema: z.ZodObject = config.inputSchema;
     return server.registerTool(name, { ...toolConfig, inputSchema }, async (args, extra) => {
       // The SDK has already parsed MCP input; only direct daemon calls need parsing here.
       const parsed = args as z.output<T>;
-      if (executeLocally?.(parsed)) return callback(parsed, extra);
-      return route(name, args, () => callback(parsed, extra));
+      if (executeLocally?.(parsed)) return invoke(parsed, extra);
+      return route(name, args, () => invoke(parsed, extra));
     });
   };
 }

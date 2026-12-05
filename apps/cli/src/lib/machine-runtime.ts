@@ -1,3 +1,4 @@
+import { isPluginMachineRequest } from '@lody/shared/plugins/machine-rpc';
 import { daemonLossProbeEnabled } from './e2ee/client-loss-observer';
 import { e2eeFeatureTarget, isE2eeReadQuery } from '@lody/shared/e2ee-rpc';
 import { ENCRYPTED_ORDINARY_HANDLER_WRITES } from '@lody/loro-streams-rpc';
@@ -65,6 +66,60 @@ export class MachineRuntime {
       request.machineId !== config.machineId
     )
       throw new Error('e2ee_feature_scope');
+    if (
+      request.method === 'plugin/control' &&
+      (!context?.pluginMachineOwner ||
+        !context.requester ||
+        (request.params.action !== 'inspect' && !context.requester.personalDevice) ||
+        request.ownerSessionId ||
+        context.signal.aborted ||
+        context.requester.accountId !== config.userId ||
+        !context.authority?.isCurrent() ||
+        context.authority.signal.aborted)
+    )
+      return { ok: false as const, code: 'forbidden', error: 'Verified machine owner required' };
+    if (request.method === 'plugin/control' && request.params.action === 'manage-workflow-grant') {
+      if (
+        !context?.pluginMachineOwner ||
+        !context.grantSignature ||
+        !context.authority?.isCurrent() ||
+        !context.requester ||
+        !config.pluginRpc
+      )
+        throw Error('Verified machine owner required');
+      return {
+        ok: true as const,
+        result: await config.pluginRpc(
+          request,
+          {
+            userId: context.requester.accountId,
+            machineOwner: true,
+            declaredGrantSignature: context.grantSignature,
+          },
+          AbortSignal.any([context.signal, context.authority.signal])
+        ),
+      };
+    }
+    if (isPluginMachineRequest(request)) {
+      if (
+        !context?.requester ||
+        !context.authority?.isCurrent() ||
+        context.authority.signal.aborted
+      )
+        return {
+          ok: false as const,
+          code: 'forbidden',
+          error: 'Verified plugin requester required',
+        };
+      return this.requireHandler().handlePluginMachineRpc(
+        request,
+        context.requester.accountId,
+        context.pluginMachineOwner === true,
+        AbortSignal.any([context.signal, context.authority.signal]),
+        context.pluginScope,
+        context.authority.isCurrent
+      );
+    }
     if (request.method === 'session/fork') {
       // Owners and shared members fork; the request must name its verified signer.
       const requester = context?.requester;
@@ -113,6 +168,11 @@ export class MachineRuntime {
       throw new Error('e2ee_feature_unavailable');
     return this.dispatchLocalMachineRpc(request, context?.signal);
   }
+  async workflowProjectExists(id: string) {
+    return !!(await this.requireSessionManager().resolveLocalProjectRootPath(
+      id as import('@lody/shared').LocalProjectId
+    ));
+  }
   resolveSessionHistoryAccessTarget(sessionId: string) {
     return this.requireHandler().resolveSessionHistoryAccessTarget(sessionId as SessionId);
   }
@@ -145,10 +205,7 @@ export class MachineRuntime {
   private initialized = false;
   private remoteBridgeAttached = false;
   private remoteServicesActivated = false;
-  // Single-writer queue for remote-bridge state transitions (mirrors
-  // `runRemoteTransportOp` in loro/doc.ts): attach/detach/revoke bodies never
-  // interleave. Attach bodies are short (no meta catch-up wait), so a queued
-  // detach/revoke stays prompt without any preemption machinery.
+  // Serialize attach, detach and revoke. Attach must not wait for meta sync and delay revocation.
   private bridgeTransitionQueue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly options: MachineRuntimeOptions) {
@@ -325,6 +382,11 @@ export class MachineRuntime {
     });
   }
 
+  /** Cancel every running turn, keeping pending input (the formats-v1 §4.5 halt). */
+  async cancelActiveTurns(): Promise<void> {
+    await this.handler?.cancelActiveTurnsForRemoteRevocation();
+  }
+
   stopNewIdentityRestoreDispatch(): void {
     this.messageProcessor.stop();
     this.handler?.stopNewIdentityRestoreDispatch();
@@ -450,7 +512,10 @@ export class MachineRuntime {
     message: LocalMachineRpcRequestValidated,
     signal?: AbortSignal
   ): Promise<LocalMachineRpcResponse> {
-    if (this.options.handlerConfig.encryptedWorkspace && message.method === 'session/dispatch-turn')
+    if (
+      this.options.handlerConfig.encryptedWorkspace &&
+      (isPluginMachineRequest(message) || message.method === 'session/dispatch-turn')
+    )
       throw new Error('e2ee_feature_unavailable');
     const handler = this.requireHandler();
     return await handler.handleLocalMachineRpc(message, signal);

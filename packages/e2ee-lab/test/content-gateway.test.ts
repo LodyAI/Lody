@@ -144,7 +144,7 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
 
             const revoked = yield* control.control.execute({
               _tag: 'RevokeDevice',
-              target: f.peer.publicKey,
+              target: f.peer.deviceId,
             });
             expect(revoked.outcome).toBe('Committed');
             yield* control.control.acknowledge(revoked);
@@ -245,7 +245,7 @@ it('uploads the original HTTP batch during required rotation and after tag7/tag8
           expect(originals()).toEqual([]);
           const revoked = yield* owner.control.execute({
             _tag: 'RevokeDevice',
-            target: f.peer.publicKey,
+            target: f.peer.deviceId,
           });
           expect(revoked.outcome).toBe('Committed');
           yield* owner.control.acknowledge(revoked);
@@ -296,10 +296,10 @@ it('uploads the original HTTP batch during required rotation and after tag7/tag8
               ok(
                 prepareLedgerRecord(
                   f.view(),
-                  ok(encodeCbor([f.point().head.toBytes(), f.owner.publicKey.toBytes(), operation]))
+                  ok(encodeCbor([f.point().head.toBytes(), f.owner.deviceId.toBytes(), operation]))
                 )
               ),
-              f.owner
+              f.owner.ledgerSigner
             );
             const committed = yield* owner.control.executeOriginal(record);
             expect(committed.outcome).toBe('Committed');

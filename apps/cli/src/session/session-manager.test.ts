@@ -110,6 +110,22 @@ describe('SessionManager agent archive (#1537)', () => {
     return { manager, meta, provider, cleaned: () => clean };
   }
 
+  it('does not archive the parent native session when archiving an unmaterialized deferred fork', async () => {
+    const sync = vi.fn(async () => 'native' as const);
+    const state = fixture(sync);
+    state.meta.acpSessionId = undefined;
+    state.meta.pendingAcpFork = {
+      sourceAcpSessionId: 'parent-native-thread' as ACPSessionId,
+      forkSessionTurnId: 'turn-1',
+    };
+    state.meta.isArchived = true;
+
+    const warning = await state.manager.syncNativeSessionArchive(sessionId, true);
+
+    expect(warning).toBeUndefined();
+    expect(sync).not.toHaveBeenCalled();
+  });
+
   it('keeps an independently archived native conversation archived on ordinary cold resume', async () => {
     let nativeArchived = true;
     const state = fixture(async ({ archived }) => {

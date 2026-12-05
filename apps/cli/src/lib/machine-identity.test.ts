@@ -339,4 +339,28 @@ describe('machine identity persistence and recovery', () => {
     fs.rmSync(stateDir, { recursive: true, force: true });
     expect(getSystemMachineId()).toBe(deterministicFirst);
   });
+
+  it('uses validated LODY_MACHINE_ID deterministically and keeps machine-id aligned without hardware probes', () => {
+    const dataDir = useIsolatedDataDir();
+    const machineIdPath = path.join(dataDir, 'machine-id');
+    writeCredentials(dataDir, 'cached-machine-id');
+    fs.writeFileSync(machineIdPath, 'stale-machine-id');
+
+    const probeHardware = vi.fn((): HardwareProbeResult => ({ kind: 'unavailable' }));
+    const store = createMachineIdentityStore({
+      platform: 'linux',
+      probeHardware,
+    });
+
+    vi.stubEnv('LODY_MACHINE_ID', '  tonbo-cloud-01  ');
+    expect(readExistingMachineId(dataDir)).toBe('tonbo-cloud-01');
+    expect(store.getSystemMachineId()).toBe('tonbo-cloud-01');
+    expect(store.getOrCreateMachineId()).toBe('tonbo-cloud-01');
+    expect(fs.readFileSync(machineIdPath, 'utf8')).toBe('tonbo-cloud-01');
+    expect(probeHardware).not.toHaveBeenCalled();
+
+    vi.stubEnv('LODY_MACHINE_ID', 'invalid machine id!');
+    expect(() => store.getSystemMachineId()).toThrow(/Invalid machine ID/);
+    expect(() => store.getOrCreateMachineId()).toThrow(/Invalid machine ID/);
+  });
 });

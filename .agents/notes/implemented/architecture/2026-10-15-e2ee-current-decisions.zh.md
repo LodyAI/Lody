@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-尚未上线的 E2EE 栈几乎为每次提取、修复和父同步都增加了一份 Note，大量内容重复模块合同或记录过时的验证计数。本文只合并仍能解释当前实现选择的理由；具体行为归模块 README，来源去向归 manifest。未定协议和产品决定继续保留在[独立提案导航](../../proposed/architecture/2026-10-15-e2ee-open-contracts.zh.md)，不因文档合并获得批准。
+尚未上线的 E2EE 栈几乎为每次提取、修复和父同步都增加了一份 Note，大量内容重复模块合同或记录过时的验证计数。本文只合并仍能解释当前实现选择的理由；具体行为归模块 README，来源去向归 manifest。未定协议和产品决定继续保留在[独立提案导航](../../proposed/architecture/2026-10-15-e2ee-open-contracts.zh.md)，不因文档合并获得批准。[2026-12-03 提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟以各加入路径锚定的账本检查点取代邀请人钉住的快照背书，并以 ECDSA-P384 取代内容帧的 Ed25519 签名。
 
 ## 只保留当前格式
 

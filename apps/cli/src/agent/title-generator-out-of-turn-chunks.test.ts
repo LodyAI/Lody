@@ -17,7 +17,7 @@ vi.mock('./acp-runner', () => ({
   shutdownLocalAcpAgent: mocks.shutdownLocalAcpAgent,
 }));
 
-import { generateTitleIsolated } from './title-generator';
+import { generateTitleFromHistoryIsolated, generateTitleIsolated } from './title-generator';
 
 const SESSION_ID = 'acp-session-1';
 /** Shape of pi-acp 0.0.33's prelude: version banner plus the skills listing. */
@@ -525,5 +525,95 @@ describe('configured Codex title models without message phases', () => {
         titleConfig: { configOptionValues: { model: 'custom-title-model' } },
       })
     ).toBe(expected);
+  });
+
+  it('preserves literal $$/$& history text, handles mid-flight abort, and never falls back to raw history on failure', async () => {
+    let sentPromptText = '';
+    mocks.startLocalAcpAgent.mockImplementationOnce(
+      async (options: { onUpdateMessage: (notification: AcpSessionNotification) => void }) => ({
+        agentProcess: {} as never,
+        acpSessionId: SESSION_ID,
+        sessionResponse: { sessionId: SESSION_ID, configOptions: [] },
+        client: {
+          prompt: async (_id: ACPSessionId, content: Array<{ type: string; text?: string }>) => {
+            sentPromptText = content[0]?.text ?? '';
+            options.onUpdateMessage({
+              sessionId: SESSION_ID,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: 'Fix rename dialog focus' },
+              },
+            });
+            return { stopReason: 'end_turn' };
+          },
+        },
+      })
+    );
+
+    const okResult = await generateTitleFromHistoryIsolated({
+      cliType: 'builtin',
+      agentType: 'claude',
+      historyDigest: '[User]\nHandle $$ and $& in regex replacement.',
+      logger: createSilentLogger(),
+    });
+    expect(okResult).toEqual({ success: true, title: 'Fix rename dialog focus' });
+    expect(sentPromptText).toContain('Handle $$ and $& in regex replacement.');
+
+    // Error payload or startup failure must return GENERATION_FAILED without leaking raw history.
+    mocks.startLocalAcpAgent.mockImplementationOnce(
+      async (options: { onUpdateMessage: (notification: AcpSessionNotification) => void }) => ({
+        agentProcess: {} as never,
+        acpSessionId: SESSION_ID,
+        sessionResponse: { sessionId: SESSION_ID, configOptions: [] },
+        client: {
+          prompt: async () => {
+            options.onUpdateMessage({
+              sessionId: SESSION_ID,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: '{"type":"error","message":"rate limited"}' },
+              },
+            });
+            return { stopReason: 'end_turn' };
+          },
+        },
+      })
+    );
+    const errorPayloadResult = await generateTitleFromHistoryIsolated({
+      cliType: 'builtin',
+      agentType: 'claude',
+      historyDigest: '[User]\nDo not leak this raw history as a title',
+      logger: createSilentLogger(),
+    });
+    expect(errorPayloadResult).toMatchObject({ success: false, code: 'GENERATION_FAILED' });
+
+    // Mid-flight cancellation while prompt is pending returns CANCELLED.
+    const controller = new AbortController();
+    mocks.startLocalAcpAgent.mockImplementationOnce(async () => ({
+      agentProcess: {} as never,
+      acpSessionId: SESSION_ID,
+      sessionResponse: { sessionId: SESSION_ID, configOptions: [] },
+      client: {
+        prompt: async (_id: ACPSessionId, _content: unknown, opts?: { signal?: AbortSignal }) =>
+          await new Promise((_, reject) => {
+            opts?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+              once: true,
+            });
+            controller.abort();
+          }),
+      },
+    }));
+    const cancelledResult = await generateTitleFromHistoryIsolated({
+      cliType: 'builtin',
+      agentType: 'claude',
+      historyDigest: '[User]\nCancelled mid-flight',
+      logger: createSilentLogger(),
+      signal: controller.signal,
+    });
+    expect(cancelledResult).toEqual({
+      success: false,
+      code: 'CANCELLED',
+      message: 'Title generation was cancelled.',
+    });
   });
 });

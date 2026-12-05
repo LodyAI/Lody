@@ -1,6 +1,6 @@
 # Host identity key lifecycle
 
-Status: draft
+Status: approved · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Translation: current
 
 [中文](host-identity-keys.zh.md)
@@ -11,8 +11,8 @@ The trusted host owns account/device binding and exposes only operations with a
 specific purpose. Login alone does not prove possession of a device key.
 
 The first interface creates an identity explicitly or reads an existing identity
-against expected Ed25519/X25519 public keys. Create is insert-only, followed by
-fresh readback of both public keys. Missing reads never generate replacements.
+against its expected public keys. Create is insert-only, followed by fresh
+readback of every public key. Missing reads never generate replacements.
 Uncertain write results require reconciliation, including cancellation after a
 write. Public inspection can discover that existing identity without enrolling or
 authorizing it. Failure must preserve saved material; no silent raw-key file fallback.
@@ -34,5 +34,9 @@ point and does not meet the all-platform Beta requirement.
 
 [Package contract and native fixture](../packages/platform/README.md).
 The macOS fixture tests isolated native storage and software cryptography only.
+The interface's public identity (`HostPublicKeys`) is still an Ed25519/X25519 pair,
+which predates the device key set of [whitepaper 0.21](e2ee/whitepaper.md#2-key-architecture):
+X-Wing encryption, ECDSA-P384 device signing, ML-DSA-65 + ECDSA-P384 control and
+Ed25519 transport keys.
 Shipping macOS integration awaits the crypto contract and signed-host validation.
 Windows/Linux, Web, iOS and Android need their own adapters and real-device evidence.

@@ -21,7 +21,8 @@ import {
 } from '@lody/shared/session-data';
 import type { DepthLimitedIntent } from './inbox/model';
 import { previewOutput, type OutputContinuation } from './output-preview';
-const TARGET_OUTPUT_PREVIEW_MAX_BYTES = 8 * 1024;
+const TARGET_OUTPUT_PREVIEW_MAX_TOKENS = 8_000;
+const TARGET_OUTPUT_PREVIEW_MAX_BYTES = 48 * 1024;
 
 const toOutputImageAttachment = (image: SessionImagePayload): LodyOperationOutputAttachment => ({
   kind: 'image',
@@ -96,7 +97,14 @@ export const assistantOutputPreview = (
   if (text === undefined && attachments.length === 0) return undefined;
   const preview =
     text !== undefined
-      ? previewOutput(text, TARGET_OUTPUT_PREVIEW_MAX_BYTES, continuation)
+      ? previewOutput(
+          text,
+          {
+            maxTokens: TARGET_OUTPUT_PREVIEW_MAX_TOKENS,
+            maxBytes: TARGET_OUTPUT_PREVIEW_MAX_BYTES,
+          },
+          continuation
+        )
       : { text: '' };
   return attachments.length > 0 ? { ...preview, attachments } : preview;
 };

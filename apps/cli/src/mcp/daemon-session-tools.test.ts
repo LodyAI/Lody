@@ -787,6 +787,9 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
   it('lists and reads session status from the daemon replica without starting Streams sync', async () => {
     stubCreateOptionsReaders();
+    vi.spyOn(commandRuntime, 'withMachineRpcClient').mockRejectedValue(
+      new Error('Live status unavailable')
+    );
     const { metaSync, flockSync } = rejectStreamsSync();
 
     const listed = await runWithDaemonWorkspace(daemon, () =>
@@ -1924,10 +1927,13 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         initialCatalogWaitMs: 0,
       };
       const discovery = await runWithDaemonWorkspace(daemon, () => createResourceDiscovery(args));
-      expect(await discovery.list('agent_role')).toMatchObject({
-        sync: { state: 'syncing', retryable: true },
+      const roleList = await discovery.list('agent_role');
+      expect(roleList).toMatchObject({
+        // Detached workspace flock has neither a baseline nor a persisted remote checkpoint yet.
+        sync: { state: 'syncing', reason: 'catalog_syncing', listComplete: false },
         items: [{ availability: { state: 'unknown', reason: 'catalog_syncing' } }],
       });
+      expect(roleList.sync).not.toHaveProperty('retryable');
       await expect(discovery.get('agent_config', 'cold-config')).rejects.toThrow('CATALOG_SYNCING');
       const local = await manager.repo.openFlockDoc(id);
       const received = testSignal();
@@ -3752,6 +3758,140 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     const store = new LodyOperationStore(getLodyOperationStorePath(machineId));
     try {
       expect(() => store.get(sessionId, 'cold-mcp-name')).toThrow('Operation not found');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('surfaces unread completed operations on status/tool replies and auto-acknowledges on full read', async () => {
+    vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
+    vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
+      id: workspaceId,
+      name: 'Synthetic',
+      slug: 'synthetic',
+      role: 'owner',
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+    daemon.readInvocation = (id) => ({
+      type: 'session/active-invocation-context',
+      active: true,
+      sessionId: id,
+      requesterUserId: ownerUserId,
+      sourceTurnId: 'owner-turn',
+      inputConfig: { cliType: 'custom', agentType: 'claude' },
+    });
+    daemon.readAccess = () => ({
+      status: 'authorized',
+      workspace: { id: workspaceId, name: 'Synthetic', slug: 'synthetic', role: 'owner' },
+    });
+
+    const targetId = '11111111-2222-4333-8444-555555555555' as SessionId;
+    const targetDoc = await manager.getOrCreateSessionDoc(targetId);
+    await manager.repo.upsertDocMeta(getSessionRoomId(targetId), {
+      id: targetId,
+      machineId,
+      userId: ownerUserId,
+      title: 'Reviewer',
+      isArchived: false,
+      createdAt: 1,
+      updatedAt: 1,
+    } as SessionMeta);
+    const targetBackend = await createSessionBackend(targetDoc);
+    await targetBackend.appendHistoryTurn({
+      id: 'assistant:t-review-1',
+      role: 'assistant',
+      timestamp: '2026-12-04T05:47:05.000Z',
+      endedAt: Date.parse('2026-12-04T05:52:10.000Z'),
+      items: [{ type: 'text', text: 'All checks passed.' }],
+      fileDiff: [],
+    } as never);
+
+    const store = new LodyOperationStore(getLodyOperationStorePath(machineId));
+    try {
+      const seedFinishedOp = (operationId: string, assistantTurnId: string) => {
+        const items = [
+          {
+            status: 'succeeded' as const,
+            target: { sessionId: targetId, userTurnId: `u-${operationId}` },
+            assistantTurnId,
+            output: { text: 'All checks passed.' },
+          },
+        ];
+        store.accept({
+          operationId,
+          kind: 'session_chat',
+          workspaceId,
+          ownerMachineId: machineId,
+          requesterSessionId: sessionId,
+          requesterUserId: ownerUserId,
+          initiatorChainDepth: 0,
+          canonicalCommand: { operationId, sessionId: targetId },
+          createdAt: '2026-12-04T05:47:00.000Z',
+          deadlineAt: '2026-12-05T00:00:00.000Z',
+          items,
+          frozenContinuationConfig: { sourceTurnId: 'owner-turn', inputConfig: {} },
+        });
+        store.finish(sessionId, operationId, { type: 'result', value: { items } });
+      };
+
+      seedFinishedOp('op-review-1', 'assistant:t-review-1');
+
+      const call = (name: string, args: Record<string, unknown>) =>
+        runWithDaemonWorkspace(daemon, () => executeDaemonSessionTool(context(), name, args));
+
+      const status = await call('lody_session_status_many', { sessionIds: [targetId] });
+      expect(status.isError).not.toBe(true);
+      const statusBody = JSON.parse(status.content[0]?.text ?? '{}');
+      expect(statusBody.items[0]?.value?.unreadCompletedOperations).toEqual([
+        expect.objectContaining({
+          operationId: 'op-review-1',
+          status: 'succeeded',
+          assistantTurnId: 'assistant:t-review-1',
+        }),
+      ]);
+      expect(status.content[1]?.text).toContain(
+        '[Lody Inbox] 1 completed operation unread: op-review-1'
+      );
+
+      // Reading the assistant turn in full auto-acknowledges op-review-1.
+      const history = await call('lody_session_history', { sessionId: targetId });
+      expect(history.isError).not.toBe(true);
+      expect(history.content).toHaveLength(1);
+      const historyBody = JSON.parse(history.content[0]?.text ?? '{}');
+      expect(historyBody.items[0]).toMatchObject({
+        id: 'assistant:t-review-1',
+        completedAt: '2026-12-04T05:52:10.000Z',
+      });
+
+      const statusAfterHistory = await call('lody_session_status_many', {
+        sessionIds: [targetId],
+      });
+      expect(statusAfterHistory.content).toHaveLength(1);
+      expect(
+        JSON.parse(statusAfterHistory.content[0]?.text ?? '{}').items[0]?.value
+          ?.unreadCompletedOperations
+      ).toBeUndefined();
+
+      // Reading a finished Operation via lody_operation(get) also auto-acknowledges it
+      // while keeping the Operation snapshot readable afterwards.
+      seedFinishedOp('op-review-2', 'assistant:t-review-2');
+      const opGet = await call('lody_operation', {
+        action: 'get',
+        arguments: { operationId: 'op-review-2' },
+      });
+      expect(opGet.isError).not.toBe(true);
+      expect(opGet.content).toHaveLength(1);
+      expect(JSON.parse(opGet.content[0]?.text ?? '{}')).toMatchObject({
+        id: 'op-review-2',
+        state: 'finished',
+      });
+      const opGetAgain = await call('lody_operation', {
+        action: 'get',
+        arguments: { operationId: 'op-review-2' },
+      });
+      expect(opGetAgain.content).toHaveLength(1);
+      expect(JSON.parse(opGetAgain.content[0]?.text ?? '{}').state).toBe('finished');
     } finally {
       store.close();
     }

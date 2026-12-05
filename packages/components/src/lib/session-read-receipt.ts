@@ -1,4 +1,4 @@
-import { getServerNow, statusViewUnread } from '@lody/shared';
+import { getServerNow, hasUnseenFailedLatestTurn, statusViewUnread } from '@lody/shared';
 
 /**
  * Decides whether a mounted conversation surface may clear a session's unread
@@ -39,6 +39,41 @@ export function shouldMarkSessionRead({
   if (lastMessageAt === null) return false;
   if (lastReadAt === null) return true;
   return lastMessageAt > lastReadAt;
+}
+
+export type SessionFailureAckInput = {
+  /** False for split-header/toolbar instances that never render the transcript. */
+  rendersConversation: boolean;
+  /** The surface is on screen right now (active tab, panel not collapsed). */
+  isVisible: boolean;
+  /** The host window/tab is active in the foreground (visible, focused, not suspended/locked). */
+  isWindowActive: boolean;
+  /** The user has interacted with the page during the current active window visit. */
+  hasPageInteraction: boolean;
+  isTabClosed?: boolean;
+  isArchived?: boolean;
+  lastFailedUserMsgId?: string;
+  lastHandledUserMsgId?: string;
+  lastSeenFailedUserMsgId?: string;
+};
+
+/**
+ * Decides whether a mounted conversation surface may acknowledge the latest
+ * failed turn (`lastSeenFailedUserMsgId`) using the same foreground visibility
+ * gate as {@link shouldMarkSessionRead}.
+ */
+export function shouldAcknowledgeSessionFailure({
+  rendersConversation,
+  isVisible,
+  isWindowActive,
+  hasPageInteraction,
+  ...meta
+}: SessionFailureAckInput): boolean {
+  if (!rendersConversation) return false;
+  if (!isVisible) return false;
+  if (!isWindowActive) return false;
+  if (!hasPageInteraction) return false;
+  return hasUnseenFailedLatestTurn(meta);
 }
 
 export type ReadReceiptSnapshot = {

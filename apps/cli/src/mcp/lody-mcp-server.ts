@@ -1,3 +1,11 @@
+import { probeWorkdirGitStatus } from '@/lib/git/probe-workdir-git';
+import {
+  acknowledgeFinishedOperation,
+  acknowledgeOnHistoryRead,
+  attachUnreadInboxNotice,
+  readUnreadOperationsByTarget,
+  type McpInboxStoreAccess,
+} from './mcp-inbox-surface';
 import { canReadSessionForCliRequester } from '@/lib/cloud-cli-port';
 import { LODY_AUTH_URL } from '@/utils/const';
 import {
@@ -47,7 +55,6 @@ import { batchPage } from '@/orchestration/inbox/batch-page';
 import { isSessionCollaborationStopped } from '@lody/shared';
 import {
   assertMachineFlockCacheSufficient,
-  MACHINE_CATALOG_RETRY_GUIDANCE,
   type MachineFlockFreshness,
 } from '@/commands/session-catalog-read';
 import { getMachineRoomId } from '@lody/shared';
@@ -70,6 +77,7 @@ import { createCommandAttachmentTransfer } from '@/lib/cloud-cli-port';
 import {
   enrichAgentMessageAuthorModel,
   snapshotAgentRole,
+  formatExternalMessageAuthorName,
   readMessageAuthor,
   type AgentMessageAuthor,
 } from '@lody/shared';
@@ -235,10 +243,15 @@ import {
 import { registerScheduleTool, scheduleCatalogAction } from './schedule-tools';
 import { registerAutomationTools } from './automation-tools';
 import { LODY_SKILL_INSTRUCTIONS, registerLodySkills } from './skills/server';
-import { truncateSessionHistoryText as truncateUtf8HeadTail } from '@/mcp/session-history-page';
+import {
+  truncateSessionHistoryText as truncateUtf8HeadTail,
+  type SessionHistoryPageResponse,
+} from '@/mcp/session-history-page';
 import {
   buildSessionHistoryForReader,
+  formatSessionHistoryCompact,
   readSessionHistoryTurn,
+  type SessionHistoryTurnRead,
 } from '@/mcp/session-history-handler';
 import type { SessionWithdrawInputResponse } from '@lody/shared/local-machine-rpc';
 import { buildChainDepthNotice } from '@/orchestration/coordinator-model';
@@ -651,6 +664,8 @@ const MAX_MCP_SESSION_LIST_LIMIT = 100;
 const DEFAULT_MCP_SESSION_HISTORY_LIMIT = 10;
 const MAX_MCP_SESSION_HISTORY_LIMIT = 50;
 const MAX_MCP_SESSION_HISTORY_BYTES = 128 * 1024;
+const DEFAULT_MCP_SESSION_HISTORY_TOKENS = 8_000;
+const MAX_MCP_SESSION_HISTORY_TOKENS = 32_000;
 const MAX_MCP_SESSION_TITLE_CHARS = 200;
 // File uploads stream up to 100 MB through the CLI to R2 — minutes on a slow
 // uplink. A 30s cap would abort the MCP call while the upload keeps running,
@@ -779,11 +794,11 @@ const SESSION_CREATE_WORK_CONTEXT_DESCRIPTION =
   'Independent directory on target machine; choices/omission rules above. Forbidden for Tabs.';
 
 const SESSION_CREATE_EFFECTS_GUIDANCE = [
-  'Inspect lody_session_create_options.current: workContext local worktree:true = project/session marked as worktree; absent = neither marks it. github = repository worktree; chat = no project. local rootPath = original directory, not session worktree; git.branchName = recorded session branch. Discovery is not auto-injected into prompts.',
+  'Inspect lody_session_create_options.current: workContext local worktree:true = project/session marked as worktree; absent = neither marks it. github = repository worktree; chat = no project. local rootPath = original directory, not session worktree; git reports live branchName, headCommit, remoteBranch, aheadCount, dirty and open pullRequests. Discovery is not auto-injected into prompts.',
   'useCurrentSessionAsParent: explicitly false for sidebar conversations (recommended); true only for user-requested Tabs sharing actual directory/worktree + uncommitted files. Tabs require same machine, forbid workContext and nesting.',
-  'Independent workContext (target machine):\n- chat: separate directory, no project.\n- local + projectId, worktree:false/omitted: original directory, shared files/uncommitted changes if caller already there; does not select caller session worktree. branch omitted keeps checkout; explicit branch can switch it.\n- local + worktree:true: new isolated worktree; base = branch, else original current branch/default fallback.\n- github + repo: separate worktree; branch = preferred base, not new branch name. Omitted prefers main/default fallback; unavailable explicit bases can also fall back.\nNew worktrees do not copy uncommitted files. Same-machine/project non-worktree callers need no Tab to share their original directory.',
-  'workContext omitted: non-Role independent = chat. Role + GitHub caller = caller repo/project base. Role + same-machine Local Project = shared Tab only if parent selector also omitted; false yields chat. Role + remote Local Project = workspace-enabled linked GitHub repo (main/default base), else chat; no local branch/file transfer.',
-  'Non-Role: default caller machine/config if applicable, else unique matching/sole target config; ambiguity needs agentConfigId. Omitted compatible mode/model/options inherit matching-provider caller history, else provider defaults. Role: overrides manual machineId/agentConfigId/all run selectors with frozen target/prompt/config; multiple machines need agentRoleMachineId. workContext/mcpServerIds still apply. Omitted MCPs = target-project/workspace defaults, not caller selection; [] = none. Permissions grant access, not directory/file transfer; stay within user authorization.',
+  'Independent workContext (target machine):\n- chat: separate directory, no project.\n- local + projectId, worktree:false/omitted: original directory, shared files/uncommitted changes if caller already there; does not select caller session worktree. branch omitted keeps checkout; explicit branch can switch it.\n- local + worktree:true: new isolated worktree; base = branch, else original current branch/default fallback.\n- github + repo: separate worktree; branch = base branch (not new branch name), must exist on origin (BRANCH_NOT_FOUND otherwise); omitted uses repo default.\nNew worktrees do not copy uncommitted files. Same-machine/project non-worktree callers need no Tab to share their original directory.',
+  'workContext omitted: non-Role independent = chat. Role + GitHub caller = caller repo/project base. Role + same-machine Local Project = shared Tab only if parent selector also omitted; false yields chat. Role + remote Local Project = workspace-enabled linked GitHub repo (default base), else chat; no local branch/file transfer.',
+  'Non-Role: default caller machine/config if applicable, else unique matching/sole target config; ambiguity needs agentConfigId. Omitted compatible mode/model/options inherit matching-provider caller history, else provider defaults. Role: overrides manual machineId/agentConfigId/all run selectors with frozen target/prompt/config; call directly without probing lody_catalog—single-machine Roles resolve automatically and multi-machine Roles return candidate machines if agentRoleMachineId is needed. workContext/mcpServerIds still apply. Omitted MCPs = target-project/workspace defaults, not caller selection; [] = none. Permissions grant access, not directory/file transfer; stay within user authorization.',
   'History is never copied, even for Tabs; the target sees only prompt and attachments. Agent-origin input names source Session for authorized lody_session_history reads. Single attachments transfer selected caller-workspace files, not mount/sync.',
 ].join('\n\n');
 
@@ -1134,9 +1149,17 @@ const SessionCreateToolInputSchema = z
 const MAX_CHAT_QUOTES = 3;
 const MAX_QUOTE_CHARS = 2_000;
 
+const ChatDeliveryModeInputSchema = z
+  .enum(['queue', 'steer'])
+  .optional()
+  .describe(
+    'queue (default): safely wait behind any active turn without interrupting it. steer: redirect a busy target active turn immediately when supported.'
+  );
+
 const SessionChatToolInputSchema = z
   .object({
     mcpServerIds: McpServerIdsInputSchema,
+    deliveryMode: ChatDeliveryModeInputSchema,
     operationId: LodyOperationIdSchema.optional().describe(
       'Caller-chosen durable Operation id. Required unless using the temporary wait=true compatibility adapter.'
     ),
@@ -1279,6 +1302,7 @@ const SessionCreateBatchItemWithInheritedWorkContextSchema = z
 const SessionChatBatchItemSchema = z
   .object({
     mcpServerIds: McpServerIdsInputSchema,
+    deliveryMode: ChatDeliveryModeInputSchema,
     sessionId: z.string().trim().min(1).optional(),
     prompt: z.string().trim().min(1).optional(),
     label: z.string().trim().min(1).max(128).optional(),
@@ -1716,7 +1740,22 @@ const SessionHistoryToolInputSchema = z
       .max(100_000)
       .optional()
       .describe(
-        'Truncate each entry text to this many characters; cut entries carry truncated and originalChars. With turnId: characters to read (default 8000).'
+        'Truncate each entry text to this many characters; cut entries carry truncated and originalChars. With turnId: exact characters to read.'
+      ),
+    maxTokens: z
+      .number()
+      .int()
+      .positive()
+      .max(MAX_MCP_SESSION_HISTORY_TOKENS)
+      .optional()
+      .describe(
+        `Estimated token budget for the response (default ${DEFAULT_MCP_SESSION_HISTORY_TOKENS}, max ${MAX_MCP_SESSION_HISTORY_TOKENS}) to avoid host tool-output truncation.`
+      ),
+    format: z
+      .enum(['json', 'compact'])
+      .optional()
+      .describe(
+        'json (default): structured JSON. compact: lightweight plain text with headers and unescaped message bodies.'
       ),
     turnId: z
       .string()
@@ -1860,6 +1899,13 @@ const getSharedOperationStore = (): LodyOperationStore => {
 
 const withOperationStore = <T>(fn: (store: LodyOperationStore) => T): Promise<T> =>
   runWithOperationStoreBusyRetry(() => fn(getSharedOperationStore()));
+
+const inboxStoreAccessFor = (ctx: McpSessionContext): McpInboxStoreAccess => ({
+  machineId: ctx.machineId,
+  assertOperationInboxAvailable: ctx.assertOperationInboxAvailable,
+  getOpenStore: getSharedOperationStore,
+  hasOpenStore: (storePath) => sharedOperationStores.has(storePath),
+});
 
 const assertBatchSize = (length: number, maximum: number): void => {
   if (length < 1 || length > maximum) {
@@ -3003,6 +3049,11 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
     const presence = manager.getPresenceStates() ?? {};
     const nowMs = getServerNow();
     const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
+    const unreadByTarget = readUnreadOperationsByTarget(inboxStoreAccessFor(ctx), {
+      workspaceId: getMcpWorkspaceId(ctx),
+      sessionId: ctx.sessionId,
+      userId: requester.userId,
+    });
     const items = await Promise.all(
       targets.map(async ({ sessionId, session, error: resolveError }) => {
         if (resolveError !== undefined) {
@@ -3040,6 +3091,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
           return { sessionId, ok: false as const, error: normalizeMcpError(error) };
         }
         const { lastTurnFailure, ...executionSnapshot } = execution;
+        const unreadCompletedOperations = unreadByTarget.get(sessionId);
         return {
           sessionId,
           ok: true as const,
@@ -3050,6 +3102,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
               executionState: execution.executionState,
             }),
             ...(lastTurnFailure ? { lastTurnFailure } : {}),
+            ...(unreadCompletedOperations?.length ? { unreadCompletedOperations } : {}),
             execution: {
               ...executionSnapshot,
               ...(liveWorking.status ? { liveStatus: liveWorking.status } : {}),
@@ -3090,7 +3143,9 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
   });
 };
 
-const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unknown> => {
+const buildSessionHistory = async (
+  input: SessionHistoryToolInput
+): Promise<SessionHistoryPageResponse | SessionHistoryTurnRead> => {
   const ctx = getSessionContext();
   const auth = getCliAuthContextOrThrow('mcp');
   const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
@@ -3150,7 +3205,7 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
           'Session history is not shared with this requester.',
           false
         );
-      return await readSessionDocForMcp(
+      const result = await readSessionDocForMcp(
         manager,
         session,
         auth.machineId,
@@ -3163,11 +3218,12 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
               turnId: input.turnId,
               offset: input.offset,
               maxChars: input.maxChars,
+              ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
               maxBytes: MAX_MCP_SESSION_HISTORY_BYTES,
               verbose: input.verbose,
             });
           // Bounded business paging: `limit` counts displayable turns, the cursor is a
-          // raw position, and entries removed by the 128 KiB byte cap stay reachable.
+          // raw position, and entries removed by the token/byte cap stay reachable.
           return await buildSessionHistoryForReader({
             sessionId,
             history: backend.history,
@@ -3177,12 +3233,20 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
             role: input.role,
             since: input.since,
             maxChars: input.maxChars,
+            maxTokens: input.maxTokens ?? DEFAULT_MCP_SESSION_HISTORY_TOKENS,
             maxBytes: MAX_MCP_SESSION_HISTORY_BYTES,
             verbose: input.verbose,
           });
         },
         REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
       );
+      acknowledgeOnHistoryRead(
+        inboxStoreAccessFor(ctx),
+        { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId: requester.userId },
+        sessionId,
+        result
+      );
+      return result;
     })
   );
 };
@@ -3879,8 +3943,19 @@ const buildSessionCurrentInfo = async (
   manager: LoroDocumentManager,
   workspaceId: WorkspaceId,
   session: SessionMeta,
-  knownMachineFreshness?: MachineFlockFreshness
+  knownMachineFreshness?: MachineFlockFreshness,
+  workdir?: string
 ): Promise<Record<string, unknown>> => {
+  const liveGit = await probeWorkdirGitStatus(workdir);
+  // Only fall back to recorded `session.branchName` when live git could not be observed;
+  // a live detached HEAD intentionally omits `branchName` rather than echoing a stale branch.
+  const branchName = liveGit ? liveGit.branchName : session.branchName;
+  const openPullRequests = resolveSessionPullRequests(session)
+    .filter((pr) => pr.status === 'open' || pr.status === 'draft')
+    .map((pr) => ({
+      url: pr.url,
+      status: pr.status,
+    }));
   return {
     workspaceId,
     sessionId: session.id,
@@ -3898,8 +3973,13 @@ const buildSessionCurrentInfo = async (
       knownMachineFreshness
     ),
     git: {
-      ...(session.branchName ? { branchName: session.branchName } : {}),
+      ...(branchName ? { branchName } : {}),
       ...(session.baseBranch ? { baseBranch: session.baseBranch } : {}),
+      ...(liveGit?.headCommit ? { headCommit: liveGit.headCommit } : {}),
+      ...(liveGit?.remoteBranch ? { remoteBranch: liveGit.remoteBranch } : {}),
+      ...(liveGit?.aheadCount !== undefined ? { aheadCount: liveGit.aheadCount } : {}),
+      ...(liveGit ? { dirty: liveGit.dirty, dirtyFileCount: liveGit.dirtyFileCount } : {}),
+      ...(openPullRequests.length > 0 ? { pullRequests: openPullRequests } : {}),
     },
     agent: {
       ...(session.agentConfigId ? { agentConfigId: session.agentConfigId } : {}),
@@ -4117,7 +4197,8 @@ const buildSessionCreateOptions = async (
         manager,
         workspaceId,
         currentSession,
-        currentSession.machineId === selectedMachine.id ? flockFreshness : undefined
+        currentSession.machineId === selectedMachine.id ? flockFreshness : undefined,
+        ctx.workdir
       ),
       defaultMachineId: currentSession.machineId,
       ...(defaultAgentConfigId ? { defaultAgentConfigId } : {}),
@@ -4584,7 +4665,9 @@ const appendQuotedMessages = async (
           ? `human user ${author.userId}`
           : author?.kind === 'agent'
             ? `agent in Session ${author.sessionId}`
-            : turn.role;
+            : author?.kind === 'external'
+              ? formatExternalMessageAuthorName(author)
+              : turn.role;
       const title = source?.title ? ` "${source.title}"` : '';
       const body = Array.from(text).slice(0, MAX_QUOTE_CHARS).join('');
       blocks.push(
@@ -4655,6 +4738,7 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       const canonical = {
         sessionId,
         prompt: args.prompt,
+        ...(args.deliveryMode === 'steer' ? { deliveryMode: 'steer' as const } : {}),
         ...(args.mcpServerIds !== undefined ? { mcpServerIds: args.mcpServerIds } : {}),
         ...(args.attachments?.length ? { attachments: args.attachments } : {}),
         ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
@@ -4858,7 +4942,7 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
           {
             userTurnId: pendingItem.target.userTurnId,
             chainDepth: invoking.chainDepth + 1,
-            steerActiveTurn: true,
+            deliveryMode: args.deliveryMode ?? 'queue',
             workspaceMetaPrewriteSatisfied: true,
             prevalidatedTarget: validatedTarget ?? targetSession,
           },
@@ -5902,7 +5986,7 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
               userTurnId: storedItem.target.userTurnId,
               chainDepth: invoking.chainDepth + 1,
               bypassSessionQuota: shouldBypassSessionQuota('session_chat_many'),
-              steerActiveTurn: true,
+              deliveryMode: expandedItem.deliveryMode ?? 'queue',
               workspaceMetaPrewriteSatisfied: true,
               ...(validatedTargets[index] ? { prevalidatedTarget: validatedTargets[index] } : {}),
             },
@@ -6014,7 +6098,7 @@ const SESSION_COLLABORATION_GUIDANCE = [
 
 const SESSION_CHAT_EFFECTS_GUIDANCE = [
   'Environment: continues the target Session in its existing machine/directory, using compatible configuration from its previous turns. It does not copy the sender directory, permissions, worktree or transcript. Omitted mcpServerIds keeps the target selection; [] selects none. Supply enough task context. Single chat supports workspace-contained file attachments and up to three quoted messages; quotes preserve recorded authorship and unreadable quotes are marked unverified. Batch chat has neither attachments nor quotes.',
-  'Busy targets: steering can immediately change the running task, including on another machine. For example, sending "review these changes" to an agent currently editing can redirect that editing turn; it is not guaranteed to start a separate turn afterward. Agents without steering support queue the input. There is no force-queue selector here. delivery=steered means handed to the active turn, queued means waiting for a later turn, dispatched means the target was idle. These delivery states do not mean task completion. Delivery metadata is absent on retries or when uncertain; absence does not prove non-delivery.',
+  'Busy targets: deliveryMode defaults to "queue", which safely waits behind any running turn without interrupting it. Pass deliveryMode="steer" to immediately redirect an active turn when the target agent supports steering (agents without steering support still queue). delivery=steered means handed to the active turn, queued means waiting for a later turn, dispatched means the target was idle. These delivery states do not mean task completion. Delivery metadata is absent on retries or when uncertain; absence does not prove non-delivery.',
   'Lifecycle: the returned Operation snapshot acknowledges durable orchestration, not agent completion. Reuse operationId and identical input on retry. Do not resubmit accepted work under a new id. Results return automatically after a normal turn release or with a later user input; do not poll. Steered work completes with the running turn final reply. STEER_DELIVERY_UNKNOWN means the message may have been applied: inspect the target before deciding whether duplicate work is acceptable, rather than blindly retrying. Use lody_session_queue to inspect or withdraw your own not-yet-started input; withdrawal cannot undo a steer already applied. Use session_cancel for the target active turn or operation_cancel for one of your Operations.',
 ].join('\n\n');
 
@@ -6066,7 +6150,7 @@ export function buildSessionToolServer(
         'Session mentions use [@Title](lody://session/<sessionId>?workspace=<workspaceId>); old transcripts may use session://<sessionId>.',
         'To read or address a conversation, pass its URI, @mention token, bare session ID, or unique ID prefix; explicit workspaces must match this tool context, and child conversations require the child reference directly.',
         'Paginate with nextCursor when you need older turns.',
-        'Agent Role mentions use [Agent Role: <name> (agentRoleId: <id>)], plus agentRoleMachineId for a Role on several machines; lody_session_create accepts the @mention token, unique Role/target name, ID prefix, or exact IDs (a target @mention or alias selects both Role and machine).',
+        'Agent Role mentions use [Agent Role: <name> (agentRoleId: <id>)], plus agentRoleMachineId when a target was chosen; pass the Role id, @mention, unique name, or ID prefix directly to lody_session_create without probing lody_catalog first—single-machine Roles resolve automatically, and multi-machine Roles return candidate machines if agentRoleMachineId is required.',
         LODY_HELP_INSTRUCTIONS,
         SESSION_COLLABORATION_GUIDANCE,
         LODY_SKILL_INSTRUCTIONS,
@@ -6153,7 +6237,17 @@ export function buildSessionToolServer(
         return mcpErrorResult(error);
       }
     },
-    handlers
+    handlers,
+    async (_name, result) => {
+      const ctx = mcpSessionContextStorage.getStore();
+      const userId = ctx?.frozenInvocation?.requesterUserId;
+      if (!ctx || !userId) return result;
+      return attachUnreadInboxNotice(
+        inboxStoreAccessFor(ctx),
+        { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId },
+        result
+      );
+    }
   );
 
   if (options?.coordinator === true) {
@@ -7114,7 +7208,7 @@ export function buildSessionToolServer(
         'Discover this Session/worktree mode and available machine, project and agent configuration choices.',
       title: 'List session create options',
       description:
-        'Discover current Session and sparse create candidates: online machines, current/default agent config with accepted runConfig, current local project; repos require repoQuery. current.workContext: local worktree:true marks project/session worktree mode; absent means neither marks it. github uses a worktree; chat has no project. local rootPath is the original directory; current.git.branchName is the recorded session branch. Searches cap at 20; use lody_catalog actions machines, projects, agent_configs and agent_roles for paging.',
+        'Discover current Session and sparse create candidates: online machines, current/default agent config with accepted runConfig, current local project; repos require repoQuery. current.workContext: local worktree:true marks project/session worktree mode; absent means neither marks it. github uses a worktree; chat has no project. local rootPath is the original directory; current.git reports live branchName, headCommit, remoteBranch, aheadCount, dirty and open pullRequests. Searches cap at 20; use lody_catalog actions machines, projects, agent_configs and agent_roles for paging.',
       inputSchema: SessionCreateOptionsToolInputSchema,
     },
     async (args: SessionCreateOptionsToolInput) => {
@@ -7155,9 +7249,7 @@ export function buildSessionToolServer(
         'Create a durable asynchronous Lody session. Supply operationId; reuse it on retry to avoid duplicates. Recover an accepted create with only operationId + resume:true. Results arrive after turn release or with next user input; do not poll lody_operation.\n\n' +
         SESSION_CREATE_EFFECTS_GUIDANCE +
         '\n\n' +
-        SESSION_COLLABORATION_GUIDANCE +
-        ' For retryable Machine catalog SYNC_UNAVAILABLE errors:' +
-        MACHINE_CATALOG_RETRY_GUIDANCE,
+        SESSION_COLLABORATION_GUIDANCE,
       inputSchema: SessionCreateCombinedToolInputSchema,
       sections: { batch: SESSION_CREATE_BATCH_MODE_GUIDANCE, legacy: SESSION_LEGACY_WAIT_GUIDANCE },
     },
@@ -7276,15 +7368,13 @@ export function buildSessionToolServer(
     SESSION_CHAT_TOOL_NAME,
     {
       summary:
-        'Send work to an existing conversation; may steer its active task or queue a new turn.',
+        'Send work to an existing conversation; queues behind active turns by default, or steers with deliveryMode="steer".',
       title: 'Send a prompt to a Lody session',
       description:
         'Send actionable work to another authorized Lody Session. Supply operationId; returns immediately.\n\n' +
         SESSION_CHAT_EFFECTS_GUIDANCE +
         '\n\n' +
-        SESSION_COLLABORATION_GUIDANCE +
-        ' For retryable Machine catalog SYNC_UNAVAILABLE errors:' +
-        MACHINE_CATALOG_RETRY_GUIDANCE,
+        SESSION_COLLABORATION_GUIDANCE,
       inputSchema: SessionChatCombinedToolInputSchema,
       sections: { batch: SESSION_CHAT_BATCH_MODE_GUIDANCE, legacy: SESSION_LEGACY_WAIT_GUIDANCE },
     },
@@ -7448,7 +7538,14 @@ export function buildSessionToolServer(
       if (input.operationId !== undefined) {
         const args = OperationGetToolInputSchema.parse(input);
         return jsonTextResult(
-          await snapshotOperation(ctx.sessionId as SessionId, args.operationId)
+          await withOperationStore((store) => {
+            const operation = store.get(ctx.sessionId as SessionId, args.operationId);
+            const snapshot = store.snapshot(operation);
+            if (operation) {
+              acknowledgeFinishedOperation(store, operation, ctx.frozenInvocation?.requesterUserId);
+            }
+            return snapshot;
+          })
         );
       }
       if (input.batchId !== undefined) {
@@ -7513,7 +7610,7 @@ export function buildSessionToolServer(
     get: defineToolAction({
       summary: 'One asynchronous request snapshot by operationId; a snapshot, not a wait.',
       description:
-        'Read one durable Operation snapshot owned by the current Session. Use the operationId returned by create/chat, including an adopted existing id. This reads state; it does not resume, resend or wait for work. OPERATION_NOT_FOUND requires checking the id and requester Session, not automatically starting duplicate work.\n\n' +
+        'Read one durable Operation snapshot owned by the current Session. Use the operationId returned by create/chat, including an adopted existing id. This reads state; it does not resume, resend or wait for work. Reading a finished Operation acknowledges its unclaimed Inbox notification so it is not re-delivered on turn release; the Operation snapshot stays readable. OPERATION_NOT_FOUND requires checking the id and requester Session, not automatically starting duplicate work.\n\n' +
         OPERATION_SNAPSHOT_GUIDANCE,
       inputSchema: OperationGetToolInputSchema,
       run: (args) => readOperations(args),
@@ -7799,7 +7896,7 @@ export function buildSessionToolServer(
         'Inspect 1-50 known, unique Session ids. Returns ordered items: {sessionId,ok,value?,error?}. Each item can fail independently; item.ok=true means the snapshot was read, not that the agent task succeeded. Use session_list to discover ids.',
         'value.summary identifies the Session/project/relationships. value.execution carries executionState, phase, activeTurnId when known, queuedTurnCount and live evidence. idle means no observed active/pending work; busy includes queued, initializing, running or waiting for permission. Neither status establishes the requested task outcome. activity can be unknown when busy without a usable daemon activity reply; do not invent progress from it.',
         'value.machine.state is online/offline/unknown. unknown means liveness is unproven, not offline. value.observation supplies quality=fresh/stale/unavailable and observedAt; the timestamp alone does not make an observation fresh. value.actions.chat is a current availability hint (allowed/forbidden/temporarily_blocked), not an authorization grant or delivery guarantee. Archived Sessions forbid chat; definite offline temporarily blocks it; unknown may still be attempted under its own deadline.',
-        'value.lastTurnFailure, when available for the newest failed user turn, includes reason, optional detail/resetAt, at and turn ids. A newer non-failed user turn clears this signal; absence is not proof of success or a complete failure history. Read the relevant target turn with session_history or inspect its Operation completion. After cancellation, an acknowledgement followed by a busy/stale snapshot is not proof the stop failed or succeeded; inspect the actual turn rather than blindly cancelling a newer one.',
+        'value.lastTurnFailure, when available for the newest failed user turn, includes reason, optional detail/resetAt, at and turn ids. A newer non-failed user turn clears this signal; absence is not proof of success or a complete failure history. value.unreadCompletedOperations lists unclaimed finished Operations from the current Session targeting this Session. Read the relevant target turn with session_history or inspect its Operation completion. After cancellation, an acknowledgement followed by a busy/stale snapshot is not proof the stop failed or succeeded; inspect the actual turn rather than blindly cancelling a newer one.',
         'This is a read-only diagnostic snapshot. Invalid, missing or unreadable targets return per-item errors without making successful siblings fail. Do not use repeated status queries as a replacement for automatic delegated-result delivery.',
       ].join('\n\n'),
       inputSchema: SessionStatusManyToolInputSchema,
@@ -7820,10 +7917,10 @@ export function buildSessionToolServer(
       title: 'Read Lody session history',
       description: [
         'Read authorized visible conversation context from an exact Session or Tab, including the source Session named in agent-origin messages. Directory sharing does not copy conversation history. Accepts bare IDs, unique ID prefixes, @mention tokens, full lody://session/<id>?workspace=<id> mentions and legacy session:// URIs; an explicit workspace must match this tool context. Reading a root does not substitute for reading a particular child Tab.',
-        `Reply: {sessionId,items,nextCursor?}. Each page is oldest-to-newest; default limit ${DEFAULT_MCP_SESSION_HISTORY_LIMIT}, maximum ${MAX_MCP_SESSION_HISTORY_LIMIT}, whole response at most 128 KiB. With default backward direction, omitted cursor selects the newest page and nextCursor reads older entries. With direction=forward, omitted cursor starts at the oldest entries. Keep Session, direction and filters consistent when continuing; cursors are opaque and direction/Session-bound.`,
+        `Reply: {sessionId,items,nextCursor?} (or plain text with format="compact"). Each page is oldest-to-newest; default limit ${DEFAULT_MCP_SESSION_HISTORY_LIMIT}, maximum ${MAX_MCP_SESSION_HISTORY_LIMIT}, bounded by maxTokens (default ${DEFAULT_MCP_SESSION_HISTORY_TOKENS}, max ${MAX_MCP_SESSION_HISTORY_TOKENS}) and at most 128 KiB. System operation_completion rows are summarized in paged mode; read raw details via lody_operation or turnId. With default backward direction, omitted cursor selects the newest page and nextCursor reads older entries. With direction=forward, omitted cursor starts at the oldest entries. Keep Session, direction and filters consistent when continuing; cursors are opaque and direction/Session-bound.`,
         'Forward reads return a resume cursor even at the current end. Cursor presence alone does not mean another page has entries; avoid polling an empty, non-advancing cursor. Retain it for a later intentional incremental read. role and since filter visible turns; limit counts displayed entries, not every underlying row.',
         'Text limits: maxChars caps each entry, not the whole transcript. truncated/originalChars or omittedBytes indicate missing text; an oversized single entry may still be truncated by the hard byte cap. Paging retrieves omitted entries, not missing text within a truncated entry; read that text with turnId.',
-        'One entry: turnId reads a single entry instead of a page, from offset (default 0) for maxChars characters (default 8000). Reply: {sessionId,item:{id,role,author?,timestamp,totalChars,offset,nextOffset?,text}}; continue with offset=nextOffset until it is absent. An assistant entry reads all of its visible text, the text an Operation output preview was cut from, so output.continue is exactly the read that returns output.omitted. Offsets and maxChars count Unicode code points. TURN_NOT_FOUND means no visible entry has that id in this Session.',
+        'One entry: turnId reads a single entry instead of a page, from offset (default 0) for maxChars characters (default 8000). Reply: {sessionId,item:{id,role,author?,timestamp,completedAt?,totalChars,offset,nextOffset?,text}}; continue with offset=nextOffset until it is absent. An assistant entry reads all of its visible text, the text an Operation output preview was cut from, so output.continue is exactly the read that returns output.omitted. Completely reading all succeeded assistant turns of an unclaimed delegated Operation acknowledges its Inbox notification. Offsets and maxChars count Unicode code points. TURN_NOT_FOUND means no visible entry has that id in this Session.',
         'Authors are compact by default: kind, name, Role, model, and the source Session/Turn of an agent-origin input. verbose=true returns the complete author record.',
         'Failure interpretation: item.isError/errorReason describes a failed target turn, not necessarily a failed history request. A successful read is not evidence the task succeeded. Missing access, unavailable sync or invalid cursors can fail the tool call; an unavailable read is not an empty transcript. Use the documented retry classification instead of searching provider-local databases or widening filesystem permissions to recover conversation context.',
       ].join('\n\n'),
@@ -7831,7 +7928,10 @@ export function buildSessionToolServer(
     },
     async (args: SessionHistoryToolInput) => {
       try {
-        return jsonTextResult(await buildSessionHistory(args));
+        const result = await buildSessionHistory(args);
+        return args.format === 'compact'
+          ? textResult(formatSessionHistoryCompact(result))
+          : jsonTextResult(result);
       } catch (error) {
         return mcpErrorResult(error);
       }

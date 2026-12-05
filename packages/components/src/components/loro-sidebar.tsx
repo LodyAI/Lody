@@ -1,3 +1,4 @@
+import { PluginSidebar } from '../plugins/shell-surfaces';
 import { duration, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { avatar as avatarTokens } from '@lody/ui/avatar/avatar.tokens.stylex';
@@ -25,7 +26,11 @@ import {
 } from 'react';
 import { useAtomValue, useStore } from 'jotai';
 import { cn } from '@/lib/utils';
-import { BOOT_SHELL_SIDEBAR_WIDTH, isMobileSidebarDevice } from '@/lib/boot-shell-script';
+import {
+  BOOT_SHELL_SIDEBAR_WIDTH,
+  getNavigationSidebarDefaultWidth,
+  isMobileSidebarDevice,
+} from '@/lib/boot-shell-script';
 import { sidebarScrollTopByWorkspaceAtom } from '@/atoms/sidebar-state';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
@@ -94,7 +99,7 @@ import {
   type SidebarPinSectionActions,
   type SidebarPinnedSection,
 } from './sidebar-pinned-sections';
-import { SidebarFilterPopover, type SidebarFilterLabels } from './sidebar-filter-popover';
+import { SidebarFilterMenu, type SidebarFilterLabels } from './sidebar-filter-menu';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -226,20 +231,8 @@ const shellStyles = stylex.create({
     paddingLeft: 'calc(12px + env(safe-area-inset-left, 0px))',
     paddingRight: 'calc(12px + env(safe-area-inset-right, 0px))',
   },
-  /**
-   * The focus state these rows had before the migration. The header's icon
-   * button carried `focus-visible:ring-1 focus-visible:ring-sidebar-ring/40`,
-   * the footer's icon button carried
-   * `focus-visible:ring-1 focus-visible:ring-sidebar-ring/40`, the navigation
-   * row carried `focus-visible:ring-1 focus-visible:ring-sidebar-ring/30`, and
-   * the footer's workspace row carried
-   * `focus-visible:ring-1 focus-visible:ring-sidebar-ring/30`. Each of them
-   * declared a full box-shadow in the utilities layer, which erased the app's
-   * global inset focus ring, and the app forces Tailwind's own ring
-   * transparent — so the focused row painted NO focus indicator of its own.
-   * Keep that: no resting shadow, and no focus shadow.
-   */
-  noFocusRing: { boxShadow: { default: null, ':focus-visible': 'none' } },
+
+  focusRing: { boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' } },
   /** A navigation row's own box. */
   navRow: { position: 'relative', display: 'flex', width: '100%', alignItems: 'center' },
   /** The navigation row's icon slot. */
@@ -974,9 +967,8 @@ const defaultLabels: LoroSidebarLabels = {
   workspaceSyncing: 'Syncing workspace…',
   filter: {
     triggerAriaLabel: 'Filter sidebar',
-    organizeHeading: 'View',
-    showHeading: 'Tasks',
-    detailsHeading: 'Details',
+    groupLabel: 'View',
+    tasksLabel: 'Tasks',
     organizeProject: 'Project',
     organizeUpdated: 'Updated',
     organizeStatus: 'Status',
@@ -985,11 +977,14 @@ const defaultLabels: LoroSidebarLabels = {
     hideEmptyProjects: 'Hide Empty Projects',
     showMyTasks: 'My Tasks',
     showAllTasks: 'All Tasks',
+    memberYou: 'You',
     emptyMyTasks: 'No tasks match this view',
     emptyMyTasksHint: 'Try showing every task in this workspace.',
     emptyAllTasks: 'No tasks yet',
     emptyAllTasksHint: 'Tasks in this workspace will appear here.',
     showAllTasksAction: 'Show all tasks',
+    actionsHeading: 'Actions',
+    markAllRead: 'Mark all as read',
   },
   updated: {
     heading: 'Chats',
@@ -1162,7 +1157,7 @@ const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconB
             active && sidebarSurface.selected,
             shellStyles.unselectable,
             shellStyles.nativeControl,
-            shellStyles.noFocusRing
+            shellStyles.focusRing
           ).className,
           className
         )}
@@ -1209,7 +1204,7 @@ function useCommandBinding(id: ShortcutCommandId): string | null {
   return binding || null;
 }
 
-function NavButton({
+export function NavButton({
   active,
   isMobile,
   label,
@@ -1221,7 +1216,7 @@ function NavButton({
 }: {
   active: boolean;
   isMobile: boolean;
-  label: string;
+  label: ReactNode;
   icon: ReactNode;
   onClick?: () => void;
   /**
@@ -1266,7 +1261,7 @@ function NavButton({
             // truncate under it.
             Boolean(action) && sidebarSurface.navAction
           ).className,
-          stylex.props(shellStyles.noFocusRing).className
+          stylex.props(shellStyles.focusRing).className
         )}
       >
         {/* The slot is the 16px icon box itself, not a padded frame. On desktop,
@@ -1329,7 +1324,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   workspaceSyncing = false,
   isElectron = false,
   isElectronMacOS: _isElectronMacOS = false,
-  defaultWidth = DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+  defaultWidth,
   minWidth,
   maxWidth = MAX_DESKTOP_SIDEBAR_WIDTH,
   activeNav = null,
@@ -1454,8 +1449,10 @@ export const LoroSidebar = memo(function LoroSidebar({
     () => Math.max(resolvedMinWidth + 40, maxWidth),
     [resolvedMinWidth, maxWidth]
   );
+  const resolvedDefaultWidth =
+    defaultWidth ?? getNavigationSidebarDefaultWidth(DEFAULT_DESKTOP_SIDEBAR_WIDTH);
   const [sidebarWidth, setSidebarWidth] = useState(() =>
-    clamp(defaultWidth, resolvedMinWidth, resolvedMaxWidth)
+    clamp(resolvedDefaultWidth, resolvedMinWidth, resolvedMaxWidth)
   );
   const [isResizing, setIsResizing] = useState(false);
   const resizeStateRef = useRef({ pointerId: -1, startX: 0, startWidth: 0 });
@@ -1463,8 +1460,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   const canResize = !isMobile && !overlay;
 
   useEffect(() => {
-    setSidebarWidth(clamp(defaultWidth, resolvedMinWidth, resolvedMaxWidth));
-  }, [defaultWidth, resolvedMinWidth, resolvedMaxWidth]);
+    setSidebarWidth(clamp(resolvedDefaultWidth, resolvedMinWidth, resolvedMaxWidth));
+  }, [resolvedDefaultWidth, resolvedMinWidth, resolvedMaxWidth]);
 
   useEffect(() => {
     if (canResize) return;
@@ -1570,7 +1567,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   // local fallback covers direct uses (e.g. stories) that do not pass one.
   const sectionHeaderFilterAction = !isMobile
     ? (desktopFilterAction ?? (
-        <SidebarFilterPopover
+        <SidebarFilterMenu
           organize={organizeMode}
           scope={chatScope}
           onOrganizeChange={onOrganizeModeChange}
@@ -1753,7 +1750,7 @@ export const LoroSidebar = memo(function LoroSidebar({
         interactive && sidebarSurface.hover
       ).className,
       stylex.props(shellStyles.desktopIdentity).className,
-      interactive && stylex.props(shellStyles.noFocusRing).className
+      interactive && stylex.props(shellStyles.focusRing).className
     );
   const windowDrag = isElectron && !isElectronFullscreen;
   const mobileWorkspaceIdentityClassName = cn(
@@ -2184,6 +2181,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           }
         >
           <div {...stylex.props(shellStyles.relative)}>
+            <PluginSidebar workspaceId={currentWorkspaceId} activeSessionId={updatedSelectedItemId ?? sessionListProps?.selectedSessionId}>
             {hasPinnedItems ? (
               <div
                 className={
@@ -2214,18 +2212,7 @@ export const LoroSidebar = memo(function LoroSidebar({
               </div>
             ) : null}
             {organizeMode !== 'workspace' ? (
-              // Design intent: 'updated' mode is a flat firehose of recent
-              // sessions. It deliberately drops Workspace-mode structure
-              // (per-repo groups with collapse/reorder, per-project headers
-              // with rename/remove, per-group "+" new-session affordance,
-              // GitHub Worktrees / Local Projects section headers). Users who
-              // need that structure switch back via the footer popover; the
-              // sidebar-state.sidebarOrganizeModeAtom persists the choice.
-              // Per-row actions (rename, pin, archive, copy URL, copy branch,
-              // open PR) are wired through the props below so the two modes
-              // are at parity for individual sessions even though section-
-              // level affordances diverge. 'status' mode lists the same rows,
-              // split into status groups.
+              // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
               !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
                 <div
                   className={
@@ -2363,6 +2350,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 </div>
               </div>
             ) : null}
+          </PluginSidebar>
           </div>
         </ScrollArea>
 
@@ -2465,7 +2453,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           </div>
 
           {isMobile ? (
-            <SidebarFilterPopover
+            <SidebarFilterMenu
               organize={organizeMode}
               scope={chatScope}
               onOrganizeChange={onOrganizeModeChange}

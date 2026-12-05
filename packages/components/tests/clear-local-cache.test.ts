@@ -8,7 +8,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import {
   listPendingE2eeWorkspaces,
   readE2eeGenesisPin,
-  readObservedLedgerCheckpoint,
+  readObservedLedgerTip,
   readWorkspaceModeProof,
   retainWorkspaceModeProof,
   saveE2eeGenesisPin,
@@ -133,7 +133,7 @@ describe('maybeClearLodyCacheOnBoot', () => {
     await maybeClearLodyCacheOnBoot();
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([intent]);
     expect(readE2eeGenesisPin(localStorage, 'account', 'encrypted')).toBe(hash);
-    expect(readObservedLedgerCheckpoint(localStorage, 'account', 'encrypted')).toEqual(observed);
+    expect(readObservedLedgerTip(localStorage, 'account', 'encrypted')).toEqual(observed);
     expect(readWorkspaceModeProof(localStorage, 'account', 'encrypted', 'synthetic')).toMatchObject(
       { contentMode: 'e2ee' }
     );

@@ -79,6 +79,6 @@ Combined regression: 82 renderer/composer, 46 CLI and 21 shared boundary tests p
 
 - [Core contract and negotiation](../../../../packages/acp-extension-core/README.md#prompt-suggestions).
 - [Codex event schema](../../../../packages/acp-extension-codex/src/app-server/v2/ThreadPredictionUpdatedNotification.ts), [result schema](../../../../packages/acp-extension-codex/src/app-server/v2/ThreadPredictionResult.ts) and [mapping](../../../../packages/acp-extension-codex/src/CodexEventHandler.ts).
-- [Claude mapping and native options](../../../../packages/acp-extension-claude/src/acp-agent.ts), pinned SDK 0.3.293: suggestions are emitted after result and can be suppressed by settings, plan mode, first turn, errors and quota.
+- [Claude mapping and native options](../../../../packages/acp-extension-claude/src/v1/acp-agent.ts), pinned SDK 0.3.293: suggestions are emitted after result and can be suppressed by settings, plan mode, first turn, errors and quota.
 
 Assistant chunks were rejected because they pollute conversation history; requiring a source turn was rejected because Claude does not provide it. Empty/failure collapsing would lose Codex semantics. The user chose permissive advisory delivery over a separate investigation of Claude cross-turn correlation.

@@ -290,6 +290,9 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
           output: {
             onlyExplicitManualChunks: true,
             manualChunks(id) {
+              if (id.replaceAll('\\', '/').includes('/node_modules/decimal.js-light/')) {
+                return 'decimal'
+              }
               if (isMermaidRuntimeDependency(id)) {
                 return 'mermaid-deps'
               }

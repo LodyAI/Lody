@@ -95,8 +95,6 @@ import * as memberJoining from './e2ee-member-join.mts'
 
 import { KEY_DELIVERY_RETRY_DELAYS } from '@lody/e2ee-client/account-requester'
 
-import { memberOfferSigningBytes } from '@lody/e2ee-client/member'
-
 import { PersonalPairingOfferSchema } from './e2ee-personal-pairing.mts'
 
 import { desktopE2eeFailure, rememberDesktopE2eeFailure } from './e2ee-diagnostics.mts'
@@ -109,8 +107,8 @@ import {
 } from '../../../../../packages/components/src/lib/e2ee-ledger-history.ts'
 
 import {
-  readObservedLedgerCheckpoint,
-  retainObservedLedgerCheckpoint
+  readObservedLedgerTip,
+  retainObservedLedgerTip
 } from '../../../../../packages/components/src/lib/e2ee-workspace-storage.ts'
 
 import * as proxyEnv from '../../../../../packages/shared/src/proxy-env.ts'
@@ -146,6 +144,7 @@ async function load(relative, dependencies, console = globalThis.console, env = 
  * modules split out of `E2eeIpc` share its console, clock and mocked account runtime. */
 function loadSync(relative, dependencies, console = globalThis.console, env = {}, globals = {}) {
   const exports = {}
+  const requireFromSource = createRequire(new URL(relative, import.meta.url))
   getCompiledScript(relative, env).runInNewContext({
     exports,
     Error,
@@ -252,7 +251,7 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                                             env,
                                             globals
                                           )
-                                        : require(id)
+                                        : requireFromSource(id)
   })
   return exports
 }
@@ -568,6 +567,24 @@ async function personalJoinFixture(t) {
             nextCursor: null
           })
         )
+        const prefix = await Effect.runPromise(owner.host.prepareWriterPrefix(id))
+        if (prefix)
+          await Effect.runPromise(
+            owner.host.ingestLedgerRecords(id, {
+              workspaceId: id,
+              genesisHash: prepared.genesisHashHex,
+              checkpoint: {
+                length: 2,
+                headHash: Buffer.from(
+                  hashRecordBytes(Buffer.from(prefix.recordHex, 'hex')).toBytes()
+                ).toString('hex')
+              },
+              startIndex: 1,
+              recordsHex: [prefix.recordHex],
+              position: `p1:${id}:2:source-2:0`,
+              nextCursor: null
+            })
+          )
       }
     }
     owners.add(value)
@@ -603,6 +620,8 @@ async function personalJoinFixture(t) {
   const admit = async (owner, recipient, offer) => {
     const request = await Effect.runPromise(recipient.bootstrap.preparePersonalJoin(offer))
     await Effect.runPromise(owner.host.previewPersonalAdmission(workspaceId, request.requestHex))
+    const prefix = await Effect.runPromise(owner.host.prepareWriterPrefix(workspaceId))
+    if (prefix) await append(owner, offer.genesisHash, prefix.recordHex)
     const admission = await Effect.runPromise(
       owner.host.preparePersonalAdmission(workspaceId, request.requestHex)
     )
@@ -683,7 +702,8 @@ async function createAccountWorkspace(api, workspaceId) {
           directory: owner.directory,
           creation,
           status,
-          signingPublicKey: local.frontendSigningPublicKey
+          signingPublicKey: status.signingPublicKey,
+          deviceId: local.approverDeviceId
         }
       }),
     workspaceId
@@ -916,6 +936,7 @@ async function personalApprovalFixture({
     host: {
       previewPersonalAdmission: () =>
         Effect.succeed({ pairingSessionId: session, signingPublicKey: approvalDevice }),
+      prepareWriterPrefix: () => Effect.succeed(null),
       preparePersonalAdmission: () =>
         Effect.promise(async () => {
           if (prepareGate) {
@@ -987,7 +1008,7 @@ async function memberApprovalFixture(keyRound, ledger = { relayHasAdmission: tru
       '../../services/e2ee-member-join.mjs': {
         MemberOfferSchema: memberJoining.MemberOfferSchema,
         decodeMemberKeyPackage: () => ({
-          request: { signingPublicKey: { toBytes: () => Buffer.from(approvalDevice, 'hex') } }
+          request: { keyBundle: { transportPublicKey: Buffer.from(approvalDevice, 'hex') } }
         })
       }
     },
@@ -1017,6 +1038,7 @@ async function memberApprovalFixture(keyRound, ledger = { relayHasAdmission: tru
         Effect.succeed({ invitations: [], items: [], hasMore: false, seatPreview: null })
     },
     host: {
+      prepareWriterPrefix: () => Effect.succeed(null),
       prepareMemberAdmission: () => Effect.succeed({ workspaceId: 'team', recordHex: 'ab' }),
       ingestLedgerRecords: (_workspace, page) =>
         Effect.sync(() => {
@@ -1252,7 +1274,8 @@ function blockedApproverListing() {
     gates.get(workspaceId)({
       deviceKind: 'personal',
       genesisHash,
-      signingPublicKey: 'cd'.repeat(32)
+      signingPublicKey: 'cd'.repeat(32),
+      deviceId: 'ce'.repeat(32)
     })
   return {
     hints,
@@ -1310,7 +1333,7 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
       })
     )
   // Relay behaviour toward members: removal and an unbounded history chain.
-  const relay = { memberRemoved: false, endlessHistory: false }
+  const relay = { memberRemoved: false, endlessHistory: false, retired: [] }
   const history = (device) =>
     Effect.andThen(
       latency('history', { device }),
@@ -1359,7 +1382,7 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
         (...args) =>
           Effect.andThen(
             latency(`mailbox.${name}`, {
-              device: publicKeyHex === offer.endorser ? 'owner' : 'member',
+              device: publicKeyHex === ownerTransport ? 'owner' : 'member',
               self: publicKeyHex,
               recipient: args[0]?.recipient,
               args
@@ -1392,7 +1415,11 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
     return minted
   }
   const offer = await invite()
-  const ownerPort = await port(offer.endorser)
+  const ownerTransport = Buffer.from(
+    Result.getOrThrow(decodeRecord(Buffer.from(offer.genesisRecordHex, 'hex'))).body.keyBundle
+      .transportPublicKey
+  ).toString('hex')
+  const ownerPort = await port(ownerTransport)
   let memberPort
   const relayed = (device, name, value) =>
     Effect.andThen(latency(name, { device }), Effect.sync(value))
@@ -1456,7 +1483,7 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
             workspaceId: 'team',
             accountId,
             keyPackageHex,
-            signingPublicKey: hexOf(proof.request.signingPublicKey.toBytes()),
+            signingPublicKey: hexOf(proof.request.keyBundle.transportPublicKey),
             requestId,
             source: 'email',
             state: 'pending',
@@ -1468,6 +1495,11 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
         }),
       memberClaim: ({ requestId }) =>
         relayed('member', 'memberClaim', () => ({ ...requests.get(requestId) })),
+      memberRetire: (input) =>
+        relayed('member', 'memberRetire', () => {
+          relay.retired.push(input)
+          return { state: 'cancelled' }
+        }),
       history: () =>
         relay.memberRemoved
           ? Effect.fail(new Error('synthetic unauthorized history'))
@@ -1573,15 +1605,13 @@ const claimCalls = (calls) => {
   return second === -1 ? calls.length : second
 }
 
-/** An invitation the relay signs with a key of its own, as a forging relay would. */
-const relaySignedOffer = (genuine, changes = {}) => {
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
-  const endorser = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex')
-  const unsigned = { ...genuine, ...changes, endorser }
-  delete unsigned.signature
-  const signature = sign(null, memberOfferSigningBytes(unsigned), privateKey).toString('hex')
-  return { ...unsigned, signature }
-}
+/** An invitation a forging relay endorses as a device of its own (formats-v1 §18.1 shape). */
+const relaySignedOffer = (genuine, changes = {}) => ({
+  ...genuine,
+  ...changes,
+  endorser: randomBytes(32).toString('hex'),
+  signature: randomBytes(3405).toString('hex')
+})
 
 const e2eeIpcDependencies = (runtime, sender, recordMethod = () => {}) => ({
   '../ipc-service-deps': { getIpcServiceDeps: () => ({ cliService: {} }) },
@@ -1869,7 +1899,6 @@ export {
   isIpcInvokeChannel,
   memberJoining,
   KEY_DELIVERY_RETRY_DELAYS,
-  memberOfferSigningBytes,
   PersonalPairingOfferSchema,
   desktopE2eeFailure,
   rememberDesktopE2eeFailure,
@@ -1877,8 +1906,8 @@ export {
   drainMainProcessQuitResources,
   appendLedgerHistory,
   hostLedgerHistory,
-  readObservedLedgerCheckpoint,
-  retainObservedLedgerCheckpoint,
+  readObservedLedgerTip,
+  retainObservedLedgerTip,
   proxyEnv,
   require,
   compiledScriptCache,

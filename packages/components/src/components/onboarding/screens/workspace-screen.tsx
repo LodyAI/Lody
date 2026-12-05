@@ -221,13 +221,20 @@ export function WorkspaceScreenView({
   const hasWorkspaces = workspaces.length > 0;
   const repairingWorkspace = repairingWorkspaceName !== null;
 
-  // Validation only matters while the create form is open.
+  const [nameTouched, setNameTouched] = useState(false);
+  const [slugTouched, setSlugTouched] = useState(false);
+  useEffect(() => {
+    setNameTouched(false);
+    setSlugTouched(false);
+  }, [creating, repairingWorkspaceName]);
+
+  // Keep validation separate from when feedback is presented.
   const newNameError =
     creating && !repairingWorkspace && newName.trim().length === 0
       ? t('organization.workspaceNameRequired', 'Workspace name is required')
       : null;
   const slugErrorText = (() => {
-    if (!newSlugError) return null;
+    if (!newSlugError || (!slugTouched && newSlugError === 'required')) return null;
     if (newSlugError === 'required') {
       return t('organization.workspaceSlugError.required', 'Workspace handle is required');
     }
@@ -371,9 +378,12 @@ export function WorkspaceScreenView({
                   placeholder={t('organization.workspaceNamePlaceholder', 'My Workspace')}
                   autoFocus
                   disabled={writePending}
-                  aria-invalid={newNameError ? true : undefined}
+                  onBlur={() => setNameTouched(true)}
+                  aria-invalid={nameTouched && newNameError ? true : undefined}
                 />
-                {newNameError ? <UiField.Error render={<p />}>{newNameError}</UiField.Error> : null}
+                {nameTouched && newNameError ? (
+                  <UiField.Error render={<p />}>{newNameError}</UiField.Error>
+                ) : null}
               </div>
             )}
 
@@ -403,7 +413,8 @@ export function WorkspaceScreenView({
                 onChange={(event) => onNewSlugChange(event.target.value)}
                 placeholder={t('organization.workspaceSlugPlaceholder', 'my-workspace')}
                 disabled={writePending}
-                aria-invalid={newSlugError ? true : undefined}
+                onBlur={() => setSlugTouched(true)}
+                aria-invalid={slugErrorText ? true : undefined}
               />
               {slugErrorText ? (
                 <UiField.Error render={<p />}>{slugErrorText}</UiField.Error>

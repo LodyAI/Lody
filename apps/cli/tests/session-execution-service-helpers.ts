@@ -23,18 +23,20 @@ import {
   hashRecordBytes,
   machineSharingContentScope,
   machineSharingDigest,
-  prepareDeviceAdmission,
   prepareEpochEnvelope,
-  prepareJoinRequest,
-  prepareLedgerCommand,
   scopedDocumentKey,
   sealMachineSharingPolicy,
   signExecutionIntent,
-  signGenesisRecord,
-  signLedgerRecord,
   verifyLedger,
   verifyMachineSharingGeneration,
 } from '@lody/e2ee-core/protocol';
+import {
+  prepareDeviceAdmission,
+  prepareJoinRequest,
+  prepareLedgerCommand,
+  signGenesisRecord,
+  signLedgerRecord,
+} from './e2ee-ledger-v2';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import { createTestCloudPort } from './test-cloud-port';
 import { lazyExecutionJournal, makeEncryptedAgentExecution } from '../src/lib/e2ee/agent-execution';
@@ -782,22 +784,7 @@ const runProductionSignedTurn = async (
             checkpoint: { length: 1, head: hashRecordBytes(genesis.record) },
           })
         );
-        const admission = yield* prepareDeviceAdmission({
-          genesis: genesis.genesis,
-          membershipId,
-          signer: machine,
-          encryptionPublicKey: machine.enc,
-          kind: 'machine',
-          machineId: 'machine-1',
-        });
-        const record = yield* signLedgerRecord(
-          Result.getOrThrow(prepareLedgerCommand(view, owner.publicKey, admission)),
-          owner
-        );
-        view = Result.getOrThrow(
-          extendLedger(view, [record], { length: 2, head: hashRecordBytes(record) })
-        );
-        const records = [genesis.record, record];
+        const records: Uint8Array[] = [genesis.record];
         const append = Effect.fnUntraced(function* (
           command: Parameters<typeof prepareLedgerCommand>[2]
         ) {
@@ -810,6 +797,17 @@ const runProductionSignedTurn = async (
             extendLedger(view, [next], { length: records.length, head: hashRecordBytes(next) })
           );
         });
+        yield* append({ _tag: 'DeclareCapabilities', capabilities: [1, 2] });
+        yield* append(
+          yield* prepareDeviceAdmission({
+            genesis: genesis.genesis,
+            membershipId,
+            signer: machine,
+            encryptionPublicKey: machine.enc,
+            kind: 'machine',
+            machineId: 'machine-1',
+          })
+        );
         let originalSigner:
           | typeof owner
           | Effect.Success<ReturnType<typeof ownerCustody.prepareDevice>> = owner;
@@ -839,7 +837,7 @@ const runProductionSignedTurn = async (
             yield* append({ _tag: 'AdmitMember', membershipId: senderMemberId, request });
           }
         }
-        yield* custody.prepareDeviceCredential(genesis.genesis, machine.publicKey);
+        yield* custody.prepareDeviceCredential(genesis.genesis, machine.deviceId);
         const frame = yield* prepareEpochEnvelope({
           context: {
             genesis: genesis.genesis,
@@ -958,7 +956,7 @@ const runProductionSignedTurn = async (
           genesisHash: hex(genesis.genesis.toBytes()),
           machineId: 'machine-1',
           ownerMembershipId: hex(membershipId.toBytes()),
-          generation: hex(machine.publicKey.toBytes()),
+          generation: hex(machine.deviceId),
         };
         const sharingPolicy = {
           ...sharingScope,

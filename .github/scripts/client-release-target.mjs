@@ -11,7 +11,7 @@ const publisherJobs = {
   cli: ['publish-cli'],
   daemon: ['publish-daemon'],
   electron: ['build-electron', 'upload-electron-to-r2'],
-  android: ['build-mobile-android'],
+  android: ['build-mobile-android', 'publish-mobile-android-google-play'],
   ios: ['upload-mobile-ios-to-app-store-connect'],
 };
 

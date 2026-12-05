@@ -13,7 +13,7 @@ import { ArrowLeft, ArrowRight, Minus, X } from 'lucide-react';
 
 import { useWorkspaceMcpCatalog } from '@/hooks/use-workspace-mcp-catalog';
 
-import { AUTONOMY, PROVIDERS } from './catalog';
+import { AUTONOMY, providerRows } from './catalog';
 import { useDeviceCapabilities } from './device-capabilities';
 import { ModelsPanel, PermissionsPanel, PluginsPanel, ProvidersPanel } from './panels';
 import { Button, DrawnCheck, Kbd, Spinner, soft } from './primitives';
@@ -30,7 +30,7 @@ const STEPS = [
     id: 'providers',
     nav: 'Sign in to a provider',
     title: 'Connect a model provider',
-    lede: 'Sign in with a subscription or paste an API key. Add more than one to unlock fallback.',
+    lede: 'Sign in with a subscription or paste an API key.',
   },
   {
     id: 'models',
@@ -54,24 +54,33 @@ const STEPS = [
     id: 'review',
     nav: 'Review and check',
     title: 'Check the harness',
-    lede: 'A dry run against the paired device before the first real session.',
+    lede: 'Review the paired device’s readiness before the first real session.',
   },
 ] as const;
 
 export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
   const state = useHarness();
-  const step = Math.min(state.setupStep, STEPS.length - 1);
+  const step = Number.isInteger(state.setupStep)
+    ? Math.max(0, Math.min(state.setupStep, STEPS.length - 1))
+    : 0;
   const [dir, setDir] = useState(1);
-  const [checked, setChecked] = useState(false);
+  const checks = useSetupChecks();
+  const [reviewRevealed, setReviewRevealed] = useState(false);
+  const checked = reviewRevealed && checks.every((check) => check.required === false || check.ok);
   const { device } = useActiveDevice();
   const current = STEPS[step];
   const [measure, bodyHeight] = useHeight();
   const foot = useFootShape();
 
+  const publishedTarget = useSorbetTarget();
   const connected = Object.keys(state.credentials).length > 0;
   const answered = state.status === 'ready' || storeMirrored(state);
   const canContinue =
-    current.id === 'providers' ? connected || !answered : current.id === 'review' ? checked : true;
+    current.id === 'providers'
+      ? !!publishedTarget && connected && answered
+      : current.id === 'review'
+        ? checked
+        : true;
 
   const go = (next: number) => {
     setDir(next > step ? 1 : -1);
@@ -96,7 +105,7 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
   });
 
   useEffect(() => {
-    if (current.id !== 'review') setChecked(false);
+    if (current.id !== 'review') setReviewRevealed(false);
   }, [current.id]);
 
   return (
@@ -176,7 +185,7 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
                   {current.id === 'review' ? (
                     <Review
                       onEdit={go}
-                      onChecked={() => setChecked(true)}
+                      onChecked={() => setReviewRevealed(true)}
                       deviceName={device?.name}
                     />
                   ) : null}
@@ -209,7 +218,7 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
                   ? `${Object.keys(state.credentials).length} connected`
                   : storeMirrored(state)
                     ? 'Read-only view · connect on that machine'
-                    : answered
+                    : answered || state.status === 'no-agent'
                       ? 'Connect one to continue'
                       : 'This app cannot read this machine’s connections'}
               </span>
@@ -317,7 +326,7 @@ function footClipPath({ w, h, r }: { w: number; h: number; r: number }) {
  * could not read is `unknown`, never a failure: the machine may be set up
  * behind a store this app cannot reach.
  */
-type SetupCheck = { label: string; ok: boolean; unknown?: boolean };
+type SetupCheck = { label: string; ok: boolean; unknown?: boolean; required?: boolean };
 
 function useSetupChecks(): SetupCheck[] {
   const state = useHarness();
@@ -325,6 +334,11 @@ function useSetupChecks(): SetupCheck[] {
   const target = useSorbetTarget();
   const capabilities = useDeviceCapabilities();
   const { synced } = useWorkspaceMcpCatalog();
+  const defaults = useSessionDefaults('profile');
+  const modelReady =
+    capabilities.models.length > 0 &&
+    (!defaults.values.mainModel ||
+      capabilities.models.some((model) => model.id === defaults.values.mainModel));
   const answered = state.status === 'ready' || storeMirrored(state);
   return [
     { label: 'Device online', ok: device?.status === 'online' },
@@ -337,9 +351,9 @@ function useSetupChecks(): SetupCheck[] {
           unknown: true,
         },
     answered
-      ? { label: 'Models available', ok: capabilities.models.length > 0 }
+      ? { label: 'Models available', ok: modelReady }
       : { label: 'Models readable from this app', ok: false, unknown: true },
-    { label: 'Workspace MCP servers read', ok: synced },
+    { label: 'Workspace MCP servers read', ok: synced, required: false },
   ];
 }
 
@@ -371,7 +385,13 @@ function Review({
   }, [at]);
 
   const providers = [
-    ...PROVIDERS.filter((p) => state.credentials[p.id]).map((p) => p.name),
+    ...providerRows(
+      state.authenticationMethods,
+      Object.keys(state.credentials),
+      state.customs.map((custom) => custom.id)
+    )
+      .filter((p) => state.credentials[p.id])
+      .map((p) => p.name),
     ...state.customs.filter((c) => state.credentials[c.id]).map((c) => c.name),
   ];
   const providersValue = providers.length

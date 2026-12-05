@@ -74,8 +74,8 @@ import {
   repairUnreadableE2eeCaches,
   resetObservedLedgerProgress,
   retainEncryptedWorkspaceMode,
-  readObservedLedgerCheckpoint,
-  retainObservedLedgerCheckpoint,
+  readObservedLedgerTip,
+  retainObservedLedgerTip,
 } from '@/lib/e2ee-workspace-storage';
 import {
   classifyE2eeControlFailure,
@@ -83,6 +83,8 @@ import {
   e2eeControlDiagnostics,
   type E2eeControlFailure,
 } from '@/lib/e2ee-control-failure';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { E2eeWebAssemblyUnavailableError } from '../../providers/cloud-e2ee-workspaces';
 
 // Retain actual incomplete reader owners across control-page unmounts.
 const retiredReaders = createWorkspaceRuntimeRetirements();
@@ -340,6 +342,9 @@ export function E2eeWorkspaceConsole({
     const isCurrent = () => !disposed && scopeRef.current === scope && readOwner.current === owner;
     void (async () => {
       try {
+        if (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) {
+          throw new E2eeWebAssemblyUnavailableError();
+        }
         const retained = readEncryptedLocalIdentity(accountId, workspaceId);
         if (retained) cleanup = { ...retained, windowId: desktopWindowId() };
         if (port.runtime) {
@@ -366,7 +371,7 @@ export function E2eeWorkspaceConsole({
           try {
             nativeAcquisition = (async () => {
               const observedCheckpoint =
-                readObservedLedgerCheckpoint(localStorage, accountId, workspaceId) ?? undefined;
+                readObservedLedgerTip(localStorage, accountId, workspaceId) ?? undefined;
               const openNative = async () => {
                 if (disposed) return undefined;
                 readerOwner =
@@ -455,7 +460,7 @@ export function E2eeWorkspaceConsole({
                 history = hostLedgerHistory(exported, latestHistory);
                 latestHistory = history;
                 if (!history.continuityPending)
-                  retainObservedLedgerCheckpoint(localStorage, accountId, workspaceId, history);
+                  retainObservedLedgerTip(localStorage, accountId, workspaceId, history);
               } catch (error) {
                 // Decode/verification errors are not a failed notification channel.
                 setState((previous) =>
@@ -631,9 +636,9 @@ export function E2eeWorkspaceConsole({
           workspaceId,
           genesisHash: descriptor.genesisHash,
           localPin: readE2eeGenesisPin(localStorage, accountId, workspaceId),
-          observed: readObservedLedgerCheckpoint(localStorage, accountId, workspaceId),
+          observed: readObservedLedgerTip(localStorage, accountId, workspaceId),
         });
-        history.continuityPending = !retainObservedLedgerCheckpoint(
+        history.continuityPending = !retainObservedLedgerTip(
           localStorage,
           accountId,
           workspaceId,
@@ -867,9 +872,9 @@ export function E2eeWorkspaceConsole({
         workspaceId,
         genesisHash: current.descriptor.genesisHash,
         localPin: readE2eeGenesisPin(localStorage, accountId, workspaceId),
-        observed: readObservedLedgerCheckpoint(localStorage, accountId, workspaceId),
+        observed: readObservedLedgerTip(localStorage, accountId, workspaceId),
       });
-      history.continuityPending = !retainObservedLedgerCheckpoint(
+      history.continuityPending = !retainObservedLedgerTip(
         localStorage,
         accountId,
         workspaceId,
@@ -1041,9 +1046,7 @@ export function E2eeWorkspaceConsole({
       localPin = 'unreadable';
     }
     try {
-      observed = accountId
-        ? readObservedLedgerCheckpoint(localStorage, accountId, workspaceId)
-        : null;
+      observed = accountId ? readObservedLedgerTip(localStorage, accountId, workspaceId) : null;
     } catch {
       observed = null;
     }

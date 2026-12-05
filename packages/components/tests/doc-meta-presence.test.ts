@@ -23,7 +23,13 @@ import {
   sessionMetaAtomFamily,
   sessionMetaCacheAtom,
 } from '../src/atoms/doc-meta';
+import type { CloudMachineSummary } from '@lody/cloud-api';
 import {
+  addWakingCloudMachineIdAtom,
+  setWorkspaceCloudMachinesAtom,
+} from '../src/atoms/cloud-machines';
+import {
+  alwaysOnlineCloudMachineIdsAtom,
   clearLodyPresenceStatesAtom,
   lodyPresenceStatesAtom,
   lodyPresenceSyncStateAtom,
@@ -31,9 +37,11 @@ import {
   machineOnlineStatusAtomFamily,
   onlineMachineIdsAtom,
   presumedOnlineMachineIdsAtom,
+  realOnlineMachineIdsAtom,
   sessionLiveStatusAtomFamily,
   setLodyPresenceNowMsAtom,
   setLodyPresenceStatesAtom,
+  wakingCloudMachineIdsAtom,
 } from '../src/atoms/presence';
 
 describe('doc meta presence overlay', () => {
@@ -206,5 +214,87 @@ describe('presumed machine liveness while presence is unknown', () => {
     store.set(setLodyPresenceNowMsAtom, now + LODY_PRESENCE_TTL_MS + 1);
 
     expect(store.get(presumedOnlineMachineIdsAtom).has(machineId)).toBe(false);
+  });
+});
+
+describe('cloud machine always-online union vs real presence separation', () => {
+  const makeCloudMachine = (
+    overrides: Partial<CloudMachineSummary> & { lodyMachineId: string }
+  ): CloudMachineSummary => ({
+    id: `cm-${overrides.lodyMachineId}`,
+    workspaceId: 'ws-1',
+    displayName: 'Lody Cloud Machine',
+    provider: 'tonbo',
+    shape: 'm-4',
+    appliedShape: 'm-4',
+    lifecycleState: 'ready',
+    powerState: 'asleep',
+    tonboRegion: 'iad',
+    lastWokenAt: null,
+    lastError: null,
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  });
+
+  it('includes ready and updating_spec cloud machines in onlineMachineIdsAtom while keeping realOnlineMachineIdsAtom strictly heartbeat-based', () => {
+    const store = createStore();
+    const now = getServerNow();
+    const readyCloudId = 'cloud-ready' as MachineId;
+    const updatingCloudId = 'cloud-updating' as MachineId;
+    const provisioningCloudId = 'cloud-provisioning' as MachineId;
+    const userMachineId = 'user-1' as MachineId;
+    const instanceId = 'inst-1' as LodyPresenceInstanceId;
+
+    store.set(lodyPresenceSyncStateAtom, 'synced');
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-1',
+      machines: [
+        makeCloudMachine({ lodyMachineId: readyCloudId, lifecycleState: 'ready' }),
+        makeCloudMachine({ lodyMachineId: updatingCloudId, lifecycleState: 'updating_spec' }),
+        makeCloudMachine({ lodyMachineId: provisioningCloudId, lifecycleState: 'provisioning' }),
+      ],
+    });
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(userMachineId, instanceId)]: {
+        kind: 'machine',
+        machineId: userMachineId,
+        instanceId,
+        updatedAt: now,
+      },
+    });
+
+    expect(store.get(alwaysOnlineCloudMachineIdsAtom)).toEqual(
+      new Set([readyCloudId, updatingCloudId])
+    );
+    expect(store.get(realOnlineMachineIdsAtom)).toEqual(new Set([userMachineId]));
+    expect(store.get(onlineMachineIdsAtom)).toEqual(
+      new Set([userMachineId, readyCloudId, updatingCloudId])
+    );
+    expect(store.get(machineOnlineStatusAtomFamily(readyCloudId))).toBe('online');
+    expect(store.get(machineOnlineStatusAtomFamily(updatingCloudId))).toBe('online');
+    expect(store.get(machineOnlineStatusAtomFamily(provisioningCloudId))).toBe('offline');
+  });
+
+  it('clears wakingCloudMachineIdsAtom immediately once a real heartbeat arrives', () => {
+    const store = createStore();
+    const now = getServerNow();
+    const cloudId = 'cloud-wake' as MachineId;
+    const instanceId = 'inst-wake' as LodyPresenceInstanceId;
+
+    store.set(addWakingCloudMachineIdAtom, cloudId);
+    expect(store.get(wakingCloudMachineIdsAtom).has(cloudId)).toBe(true);
+
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(cloudId, instanceId)]: {
+        kind: 'machine',
+        machineId: cloudId,
+        instanceId,
+        updatedAt: now,
+      },
+    });
+
+    expect(store.get(realOnlineMachineIdsAtom).has(cloudId)).toBe(true);
+    expect(store.get(wakingCloudMachineIdsAtom).has(cloudId)).toBe(false);
   });
 });

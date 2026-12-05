@@ -42,6 +42,7 @@ const promoCheckoutOfferSchema = z.object({
 const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
   billingAccountId: z.string().nullable(),
   giftStackingSupported: z.boolean().catch(false),
+  billingDetailsPortalSupported: z.boolean().catch(false),
   referralRewardsSupported: z.boolean().catch(false),
   effectivePlanTier: z.enum(['free', 'plus', 'enterprise']),
   entitlementSource: z.enum(['free', 'stripe', 'stripe_gift', 'enterprise']),
@@ -88,6 +89,7 @@ const billingOverviewCache = createLocalStorageCache(
  * values as soon as it resolves.
  */
 export const OPTIMISTIC_BILLING_OVERVIEW: BillingOverviewData = {
+  billingDetailsPortalSupported: false,
   referralRewardsSupported: false,
   billingAccountId: null,
   giftStackingSupported: false,
@@ -150,6 +152,7 @@ export function areBillingOverviewsEqual(
   return (
     left.billingAccountId === right.billingAccountId &&
     left.giftStackingSupported === right.giftStackingSupported &&
+    Boolean(left.billingDetailsPortalSupported) === Boolean(right.billingDetailsPortalSupported) &&
     Boolean(left.referralRewardsSupported) === Boolean(right.referralRewardsSupported) &&
     JSON.stringify(left.seatBilling) === JSON.stringify(right.seatBilling) &&
     left.effectivePlanTier === right.effectivePlanTier &&

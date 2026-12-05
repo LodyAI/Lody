@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { RequestError } from '@agentclientprotocol/sdk';
+import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import {
   getWorkspaceFlockDocId,
   writeWorkspaceMcpServerToFlock,
@@ -31,25 +31,30 @@ const connectionMocks = vi.hoisted(() => ({
   loadSession: vi.fn(),
   resumeSession: vi.fn(),
   setSessionConfigOption: vi.fn(),
-  unstable_forkSession: vi.fn(),
+  forkSession: vi.fn(),
   closeSession: vi.fn(),
   cancel: vi.fn(),
 }));
 
-vi.mock('@agentclientprotocol/sdk', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@agentclientprotocol/sdk')>()),
-  PROTOCOL_VERSION: 1,
-  ClientSideConnection: class {
-    readonly signal = new AbortController().signal;
-    readonly initialize = connectionMocks.initialize;
-    readonly newSession = connectionMocks.newSession;
-    readonly loadSession = connectionMocks.loadSession;
-    readonly resumeSession = connectionMocks.resumeSession;
-    readonly setSessionConfigOption = connectionMocks.setSessionConfigOption;
-    readonly unstable_forkSession = connectionMocks.unstable_forkSession;
-    readonly closeSession = connectionMocks.closeSession;
-    readonly cancel = connectionMocks.cancel;
-  },
+vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./drivers/v1/v1-driver')>()),
+  connectV1WireDriver: () => ({
+    protocolVersion: 1 as const,
+    signal: new AbortController().signal,
+    closed: new Promise<void>(() => {}),
+    close: vi.fn(),
+    rawRequest: vi.fn(),
+    request: vi.fn(),
+    rawNotify: vi.fn(),
+    initialize: (params: unknown) => connectionMocks.initialize(params),
+    newSession: (params: unknown) => connectionMocks.newSession(params),
+    loadSession: (params: unknown) => connectionMocks.loadSession(params),
+    resumeSession: (params: unknown) => connectionMocks.resumeSession(params),
+    setSessionConfigOption: (params: unknown) => connectionMocks.setSessionConfigOption(params),
+    forkSession: (params: unknown) => connectionMocks.forkSession(params),
+    closeSession: (params: unknown) => connectionMocks.closeSession(params),
+    cancel: (params: unknown) => connectionMocks.cancel(params),
+  }),
 }));
 
 import { AgentClient } from './agent-client';
@@ -505,7 +510,7 @@ describe('AgentClient session startup', () => {
       });
       connectionMocks.loadSession.mockResolvedValue({});
       connectionMocks.resumeSession.mockResolvedValue({});
-      connectionMocks.unstable_forkSession.mockResolvedValue({ sessionId: 'forked' });
+      connectionMocks.forkSession.mockResolvedValue({ sessionId: 'forked' });
       const client = new AgentClient({
         logger: createLogger(),
         sessionId: 'session-1' as SessionId,
@@ -531,7 +536,7 @@ describe('AgentClient session startup', () => {
             ? connectionMocks.loadSession
             : operation === 'resume'
               ? connectionMocks.resumeSession
-              : connectionMocks.unstable_forkSession;
+              : connectionMocks.forkSession;
       expect(request).toHaveBeenCalledWith(
         expect.objectContaining({
           cwd: '/worktree',
@@ -993,7 +998,7 @@ describe('AgentClient session startup', () => {
       },
     });
     connectionMocks.resumeSession.mockResolvedValue({});
-    connectionMocks.unstable_forkSession.mockResolvedValue({ sessionId: 'acp-session-2' });
+    connectionMocks.forkSession.mockResolvedValue({ sessionId: 'acp-session-2' });
     const systemPrompt = resolveSessionSystemPrompt('v1');
     expect(systemPrompt).toBe(COORDINATOR_SYSTEM_PROMPT);
     const customizedPrompt = resolveSessionSystemPrompt('v1', {
@@ -1027,7 +1032,7 @@ describe('AgentClient session startup', () => {
       systemPrompt: expected,
     });
     await client.prepareReplacementSession('provider-turn-1');
-    expect(connectionMocks.unstable_forkSession).toHaveBeenCalledWith(
+    expect(connectionMocks.forkSession).toHaveBeenCalledWith(
       expect.objectContaining({ sessionId: 'acp-session-1', systemPrompt: expected })
     );
 
@@ -1208,7 +1213,7 @@ describe('AgentClient session startup', () => {
         _meta: { lody: { forkAtTurn: { version: 1 } } },
       },
     });
-    connectionMocks.unstable_forkSession.mockResolvedValue({ sessionId: 'acp-session-2' });
+    connectionMocks.forkSession.mockResolvedValue({ sessionId: 'acp-session-2' });
     const client = new AgentClient({
       logger: createLogger(),
       sessionId: 'session-fork' as SessionId,
@@ -1222,7 +1227,7 @@ describe('AgentClient session startup', () => {
     const prepared = await client.prepareReplacementSession('provider-turn-1');
 
     expect(prepared).toEqual({ sessionId: 'acp-session-2' });
-    expect(connectionMocks.unstable_forkSession).toHaveBeenCalledWith(
+    expect(connectionMocks.forkSession).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: 'acp-session-1',
         cwd: '/workdir',

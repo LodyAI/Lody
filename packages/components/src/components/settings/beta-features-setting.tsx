@@ -3,13 +3,16 @@ import { useTranslation } from 'react-i18next';
 import { Switch } from '@lody/ui/switch';
 import {
   botModeBetaEnabledAtom,
+  cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
+  internalExtensionsBetaEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
   inboxBetaEnabledAtom,
   lodyAgentBetaEnabledAtom,
   roostHistoryExperimentEnabledAtom,
   semanticShortcutsBetaEnabledAtom,
 } from '@/atoms/settings';
+import { CloudMachinesBetaPanel } from './cloud-machines-beta-panel';
 import { CompactRow, CompactSection } from './compact-layout';
 
 /**
@@ -28,6 +31,7 @@ import { CompactRow, CompactSection } from './compact-layout';
  */
 export function BetaFeaturesSection() {
   const { t } = useTranslation();
+  const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
   const [lodyAgentEnabled, setLodyAgentEnabled] = useAtom(lodyAgentBetaEnabledAtom);
   const [botModeEnabled, setBotModeEnabled] = useAtom(botModeBetaEnabledAtom);
@@ -38,11 +42,21 @@ export function BetaFeaturesSection() {
     semanticShortcutsBetaEnabledAtom
   );
   const [roostHistoryEnabled, setRoostHistoryEnabled] = useAtom(roostHistoryExperimentEnabledAtom);
+  const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
+    cloudMachinesBetaEnabledAtom
+  );
 
   if (!developerModeEnabled) return null;
 
   return (
     <CompactSection title={t('settings.beta.title', 'Beta features')}>
+      <CompactRow label={t('settings.beta.internalExtensions', 'Internal extensions')}>
+        <Switch
+          checked={internalExtensions}
+          onCheckedChange={setInternalExtensions}
+          aria-label={t('settings.beta.internalExtensions', 'Internal extensions')}
+        />
+      </CompactRow>
       <CompactRow label={t('settings.beta.lodyAgent', 'Lody Agent')}>
         <Switch
           checked={lodyAgentEnabled}
@@ -118,6 +132,23 @@ export function BetaFeaturesSection() {
           aria-label={t('settings.experimental.roostHistory', 'Roost history')}
         />
       </CompactRow>
+
+      <div>
+        <CompactRow
+          label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
+          info={t(
+            'settings.beta.cloudMachinesHelper',
+            'Provision and manage cloud sandboxes for this workspace.'
+          )}
+        >
+          <Switch
+            checked={cloudMachinesBetaEnabled}
+            onCheckedChange={setCloudMachinesBetaEnabled}
+            aria-label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
+          />
+        </CompactRow>
+        {cloudMachinesBetaEnabled ? <CloudMachinesBetaPanel /> : null}
+      </div>
     </CompactSection>
   );
 }

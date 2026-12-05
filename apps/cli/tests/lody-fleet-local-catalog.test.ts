@@ -735,8 +735,9 @@ describe('LodyFleet local E2EE pairing during startup', () => {
   const material = {
     pairingSessionId: prepare.pairingSessionId,
     signingPublicKey: '34'.repeat(32),
-    encryptionPublicKey: '56'.repeat(32),
-    possessionSignature: '78'.repeat(64),
+    encryptionPublicKey: '56'.repeat(1216),
+    deviceId: '87'.repeat(32),
+    possessionEvidenceHex: '78'.repeat(7200),
     credentialHash: '9a'.repeat(32),
     bindingSignature: 'bc'.repeat(64),
     protection: 'os-keystore',

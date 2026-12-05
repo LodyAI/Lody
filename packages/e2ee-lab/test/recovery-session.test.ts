@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,11 +15,8 @@ import {
 import { makeLabScenarioFixture } from '../src/platform/scenario-fixture';
 import { expect, it } from 'vitest';
 
+import { parseLedgerAppend } from '@lody/e2ee-core/protocol';
 const ok = Result.getOrThrow;
-const recordDomain = new TextEncoder().encode('lody-e2ee/sig/v1\0');
-const ledgerMessage = (message: Uint8Array) =>
-  message.length >= recordDomain.length &&
-  recordDomain.every((value, index) => message[index] === value);
 
 it('uses an active Recovery device to durably enroll its own new personal device, resumes lost ACK originals and receives the actual content key', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lab-recovery-personal-'));
@@ -38,11 +36,10 @@ it('uses an active Recovery device to durably enroll its own new personal device
           const recoveryProof = yield* prepareDeviceAdmission({
             genesis: f.genesis,
             membershipId,
-            encryptionPublicKey: recovery.enc,
             kind: 'recovery',
-            signer: recovery,
+            signer: recovery.ledgerSigner,
           });
-          const admitted = yield* owner.submit(recoveryProof);
+          const admitted = yield* owner.submit(recoveryProof.command, recoveryProof.evidence);
           expect(admitted.outcome).toBe('Committed');
           yield* owner.acknowledge(admitted);
 
@@ -89,7 +86,10 @@ it('uses an active Recovery device to durably enroll its own new personal device
             if (blockReadback && request.method === 'GET' && url.pathname.endsWith('/control'))
               throw new Error('synthetic loss of committed ACK and immediate readback');
             const cas = request.method === 'POST' && url.pathname.endsWith('/control/append-cas');
-            if (cas) captured.push(new Uint8Array(await request.clone().arrayBuffer()).slice(4));
+            if (cas)
+              captured.push(
+                ok(parseLedgerAppend(new Uint8Array(await request.clone().arrayBuffer()))).record
+              );
             const response = await fetch(request);
             if (url.pathname.includes('/control')) statuses.push(response.status);
             if (dropAck && cas && response.ok) {
@@ -106,11 +106,15 @@ it('uses an active Recovery device to durably enroll its own new personal device
             fetch: transport,
             signer: {
               publicKey: recovery.publicKey,
-              sign: (message) =>
-                Effect.gen(function* () {
-                  if (ledgerMessage(message)) signatures++;
-                  return yield* recovery.sign(message);
-                }),
+              sign: recovery.sign,
+              ledgerSigner: {
+                ...recovery.ledgerSigner,
+                signControl: (ctx, message) =>
+                  Effect.suspend(() => {
+                    signatures++;
+                    return recovery.ledgerSigner.signControl(ctx, message);
+                  }),
+              },
             },
           });
           yield* owner.keyRound();
@@ -143,23 +147,25 @@ it('uses an active Recovery device to durably enroll its own new personal device
           const badMembership = yield* prepareDeviceAdmission({
             genesis: f.genesis,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(211))),
-            encryptionPublicKey: replacement.enc,
             kind: 'personal',
-            signer: replacement,
+            signer: replacement.ledgerSigner,
           });
-          const badProof = yield* Effect.result(session.submit(badMembership));
+          const badProof = yield* Effect.result(
+            session.submit(badMembership.command, badMembership.evidence)
+          );
           expect(Result.isFailure(badProof)).toBe(true);
           if (Result.isFailure(badProof))
             expect(badProof.failure).toMatchObject({ _tag: 'LedgerError', code: 'bad-proof' });
           const badKind = yield* prepareDeviceAdmission({
             genesis: f.genesis,
             membershipId,
-            encryptionPublicKey: machine.enc,
             kind: 'machine',
             machineId: 'synthetic-machine',
-            signer: machine,
+            signer: machine.ledgerSigner,
           });
-          const deniedKind = yield* Effect.result(session.submit(badKind));
+          const deniedKind = yield* Effect.result(
+            session.submit(badKind.command, badKind.evidence)
+          );
           expect(Result.isFailure(deniedKind)).toBe(true);
           if (Result.isFailure(deniedKind))
             expect(deniedKind.failure).toMatchObject({ _tag: 'LedgerError', code: 'unauthorized' });
@@ -168,12 +174,11 @@ it('uses an active Recovery device to durably enroll its own new personal device
           const proof = yield* prepareDeviceAdmission({
             genesis: f.genesis,
             membershipId,
-            encryptionPublicKey: replacement.enc,
             kind: 'personal',
-            signer: replacement,
+            signer: replacement.ledgerSigner,
           });
           dropAck = true;
-          const lost = yield* Effect.result(session.submit(proof));
+          const lost = yield* Effect.result(session.submit(proof.command, proof.evidence));
           expect(Result.isFailure(lost)).toBe(true);
           expect(signatures).toBe(1);
           expect(captured).toHaveLength(1);
@@ -182,14 +187,16 @@ it('uses an active Recovery device to durably enroll its own new personal device
           const registration = ok(decodeRecord(captured[0]!));
           expect(registration.body.type).toBe('ordinary');
           if (registration.body.type !== 'ordinary') throw new Error('ordinary admission required');
-          expect(registration.body.signer.equals(recovery.publicKey)).toBe(true);
+          expect(registration.body.signer.equals(recovery.deviceId)).toBe(true);
           expect(registration.body.operation.type).toBe('admitDevice');
           if (registration.body.operation.type !== 'admitDevice')
             throw new Error('device admission required');
           expect(registration.body.operation.kind).toBe('personal');
-          expect(registration.body.operation.signingPublicKey.equals(replacement.publicKey)).toBe(
-            true
-          );
+          expect(
+            Buffer.from(registration.body.operation.keyBundle.transportPublicKey).equals(
+              Buffer.from(replacement.publicKey.toBytes())
+            )
+          ).toBe(true);
           const local = (yield* session.current()).view;
           const journal = new Database(recoveryInput.journalPath, { readonly: true });
           try {
@@ -215,10 +222,11 @@ it('uses an active Recovery device to durably enroll its own new personal device
             fetch: transport,
             signer: {
               publicKey: recovery.publicKey,
-              sign: (message) =>
-                ledgerMessage(message)
-                  ? Effect.fail(new ContentError({ code: 'new-signing-forbidden' }))
-                  : recovery.sign(message),
+              sign: recovery.sign,
+              ledgerSigner: {
+                ...recovery.ledgerSigner,
+                signControl: () => Effect.fail(new ContentError({ code: 'new-signing-forbidden' })),
+              },
             },
           });
           const resumed = yield* reopened.resume();
@@ -228,9 +236,7 @@ it('uses an active Recovery device to durably enroll its own new personal device
           expect(signatures).toBe(1);
           const restored = (yield* reopened.current()).view;
           expect(restored.head.equals(hashRecordBytes(captured[0]!))).toBe(true);
-          const personal = restored
-            .inspectState()
-            .devices.get(Buffer.from(replacement.publicKey.toBytes()).toString('hex'));
+          const personal = deviceByTransportKey(restored.inspectState(), replacement.publicKey);
           expect(personal?.kind).toBe('personal');
           expect(personal?.membershipId.equals(membershipId)).toBe(true);
           expect(
@@ -264,39 +270,37 @@ it('uses an active Recovery device to durably enroll its own new personal device
             receipt.close();
           }
 
-          const revoked = yield* owner.submit({ _tag: 'RevokeDevice', target: recovery.publicKey });
+          const revoked = yield* owner.submit({ _tag: 'RevokeDevice', target: recovery.deviceId });
           yield* owner.acknowledge(revoked);
           const retained = f.records.map((record) => new Uint8Array(record));
           const another = yield* generateDevice();
           const afterRevocation = yield* prepareDeviceAdmission({
             genesis: f.genesis,
             membershipId,
-            encryptionPublicKey: another.enc,
             kind: 'personal',
-            signer: another,
+            signer: another.ledgerSigner,
           });
           statuses.length = 0;
           const beforeAttempts = captured.length;
-          const refused = yield* Effect.result(reopened.submit(afterRevocation));
+          const refused = yield* Effect.result(
+            reopened.submit(afterRevocation.command, afterRevocation.evidence)
+          );
           expect(Result.isFailure(refused)).toBe(true);
           if (Result.isFailure(refused))
             expect(refused.failure).toMatchObject({ _tag: 'LedgerError', code: 'unauthorized' });
           expect(statuses).toEqual([200]);
           expect(captured).toHaveLength(beforeAttempts);
           expect(
-            (yield* reopened.current()).view
-              .inspectState()
-              .devices.has(Buffer.from(recovery.publicKey.toBytes()).toString('hex'))
+            deviceByTransportKey(
+              (yield* reopened.current()).view.inspectState(),
+              recovery.publicKey
+            ) !== undefined
           ).toBe(false);
           expect(Result.isFailure(yield* Effect.result(reopened.keyRound()))).toBe(true);
           expect(f.records).toEqual(retained);
           const remains = f.view().inspectState();
-          expect(
-            remains.devices.has(Buffer.from(replacement.publicKey.toBytes()).toString('hex'))
-          ).toBe(true);
-          expect(
-            remains.devices.has(Buffer.from(recovery.publicKey.toBytes()).toString('hex'))
-          ).toBe(false);
+          expect(deviceByTransportKey(remains, replacement.publicKey) !== undefined).toBe(true);
+          expect(deviceByTransportKey(remains, recovery.publicKey) !== undefined).toBe(false);
         })
       )
     );
