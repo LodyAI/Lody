@@ -16,7 +16,7 @@ import {
   type MemberAdmission,
 } from '@lody/e2ee-core/protocol';
 import { sha256 } from '@noble/hashes/sha2.js';
-import type { E2eeMemberOffer } from '@lody/cloud-api';
+import type { E2eeMemberKeyPackage, E2eeMemberOffer } from '@lody/cloud-api';
 import { fromHex, toHex } from './bytes';
 import type { PersonalPairingOffer } from './pairing';
 
@@ -313,12 +313,13 @@ export function encodeMemberKeyPackage(input: {
   credentialHash: string;
   bindingSignature: Uint8Array;
 }): string {
-  return JSON.stringify({
+  const payload: E2eeMemberKeyPackage = {
     version: 2,
     evidenceHex: toHex(input.evidence),
     credentialHash: input.credentialHash,
     bindingSignature: toHex(input.bindingSignature),
-  });
+  };
+  return JSON.stringify(payload);
 }
 
 /** The joining device's identity offer for a member invitation on the portable host.
