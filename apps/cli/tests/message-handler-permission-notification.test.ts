@@ -1158,8 +1158,11 @@ describe('MessageHandler permission wait wake-hold lifecycle', () => {
             userTurnId?: string;
           }) => { handle: { advanceTurn: (nextTurnId: string) => unknown } } | undefined;
           releaseTurnRuntime: (runtime: unknown) => void;
-          beginPermissionWait: (sessionId: SessionId, requestId: string) => void;
-          endPermissionWait: (sessionId: SessionId, requestId: string) => void;
+          capturePermissionWaitHandle: (sessionId: SessionId) => {
+            isCurrentTurn: () => boolean;
+            beginPermissionWait: (requestId: string) => void;
+            endPermissionWait: (requestId: string) => void;
+          } | null;
         };
         handleAgentPermissionRequest: (
           sessionId: SessionId,
@@ -1230,15 +1233,171 @@ describe('MessageHandler permission wait wake-hold lifecycle', () => {
         sessionId: otherSessionId,
         turnId: 'turn-2',
       })!;
-      internals.executionService.beginPermissionWait(sessionId, 'req-hold-2');
-      internals.executionService.beginPermissionWait(sessionId, 'req-hold-2');
+      const holdHandle1 = internals.executionService.capturePermissionWaitHandle(sessionId)!;
+      holdHandle1.beginPermissionWait('req-hold-2');
+      holdHandle1.beginPermissionWait('req-hold-2');
       advanceBy(360_000);
       await tonboHold.flush();
       expect(methods.slice(countAtSleep).every((m) => m === 'PUT')).toBe(true);
 
       internals.executionService.releaseTurnRuntime(runtime1);
-      internals.executionService.endPermissionWait(sessionId, 'req-hold-2');
+      const runtime1Successor = internals.executionService.registerTurnRuntime({
+        sessionId,
+        turnId: 'turn-1-successor',
+        userTurnId: 'u1',
+      })!;
+      expect(holdHandle1.isCurrentTurn()).toBe(false);
+      holdHandle1.beginPermissionWait('req-stale');
+      holdHandle1.endPermissionWait('req-hold-2');
+      holdHandle1.endPermissionWait('req-stale');
+
       internals.executionService.releaseTurnRuntime(runtime2);
+      advanceBy(360_000);
+      await tonboHold.flush();
+      expect(methods.slice(countAtSleep).every((m) => m === 'PUT')).toBe(true);
+
+      internals.executionService.releaseTurnRuntime(runtime1Successor);
+      advanceBy(300_000);
+      await tonboHold.flush();
+      expect(methods.at(-1)).toBe('DELETE');
+    } finally {
+      await handler.cleanup();
+      await tonboHold.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('cancels stale permission request without releasing successor turn hold when owner turn changes during history drain', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-perm-race-'));
+    const socketPath = path.join(dir, 'hold.sock');
+    const methods: string[] = [];
+    const server = http.createServer((req, res) => {
+      req.resume();
+      methods.push(req.method ?? '');
+      res.writeHead(200);
+      res.end('ok');
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+    const { timers, advanceBy } = createFakeHoldTimers();
+    const tonboHold = new TonboHoldManager({
+      env: { LODY_TONBO_HOLD_SOCKET: socketPath, LODY_TONBO_HOLD_IDLE_MS: '300000' },
+      timers,
+      logger: createSilentLogger(),
+    });
+
+    const sessionId = 's-race' as SessionId;
+    let releaseHistoryUpdate!: () => void;
+    const historyUpdateGate = new Promise<void>((resolve) => {
+      releaseHistoryUpdate = resolve;
+    });
+    let history: Array<Record<string, unknown>> = [
+      { id: 'u1', role: 'user', items: [{ type: 'text', text: 'run' }], timestamp: 't0' },
+      { id: 'a1', role: 'assistant', userTurnId: 'u1', items: [], timestamp: 't1' },
+    ];
+    const sessionDoc = withHistoryPort({
+      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
+        await historyUpdateGate;
+        history = updater(history);
+      }),
+      waitUntilSynced: vi.fn(async () => true),
+      setLastMessageAt: vi.fn(async () => {}),
+      setStatus: vi.fn(async () => {}),
+      getMetaState: vi.fn(async () => ({
+        title: 'Race Session',
+        userId: 'u-1',
+        cliType: 'claude',
+      })),
+      getHistory: vi.fn(() => history),
+      mirror: {
+        subscribe: vi.fn(() => () => {}),
+        getState: () => ({ history }),
+      },
+    });
+    withSessionData(sessionDoc);
+
+    const handler = new MessageHandler(
+      {
+        on: vi.fn(),
+        setRequestPermissionHandler: vi.fn(),
+        hasSession: vi.fn(() => false),
+        terminateSession: vi.fn(),
+        archiveSession: vi.fn(),
+        cleanUp: vi.fn(),
+        setSessionError: vi.fn(),
+      } as unknown as SessionManager,
+      {
+        sessions: new Map<SessionId, unknown>(),
+        repo: {
+          watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+          getDocMeta: vi.fn(async () => ({ meta: { needToArchiveSessions: {} } })),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        isTransportConnected: vi.fn(() => true),
+        publishSessionPresence: vi.fn(),
+        clearSessionPresence: vi.fn(),
+        getPresenceStates: vi.fn(() => ({})),
+      } as unknown as LoroDocumentManager,
+      createSilentLogger(),
+      {
+        token: 't',
+        workspaceId: 'ws-1' as WorkspaceId,
+        userId: 'u-1',
+        machineId: 'm-1',
+        machineName: 'cloud-box',
+        cliVersion: '0.0.0',
+        tonboHold,
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    try {
+      const internals = handler as unknown as {
+        executionService: {
+          registerTurnRuntime: (options: {
+            sessionId: SessionId;
+            turnId: string;
+            userTurnId?: string;
+          }) => unknown;
+          releaseTurnRuntime: (runtime: unknown) => void;
+        };
+        handleAgentPermissionRequest: (
+          sessionId: SessionId,
+          requestId: string,
+          request: RequestPermissionRequest
+        ) => Promise<unknown>;
+      };
+
+      const turnA = internals.executionService.registerTurnRuntime({
+        sessionId,
+        turnId: 'turn-A',
+        userTurnId: 'u1',
+      });
+      await tonboHold.flush();
+      expect(methods).toEqual(['PUT']);
+
+      const permPromise = internals.handleAgentPermissionRequest(sessionId, 'req-turn-A', {
+        sessionId,
+        options: [{ kind: 'allow_once', name: 'Allow', optionId: 'allow' }],
+        toolCall: { toolCallId: 'tc-1', title: 'Run', status: 'in_progress', kind: 'execute' },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      internals.executionService.releaseTurnRuntime(turnA);
+      const turnB = internals.executionService.registerTurnRuntime({
+        sessionId,
+        turnId: 'turn-B',
+        userTurnId: 'u2',
+      });
+      releaseHistoryUpdate();
+
+      await expect(permPromise).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+      advanceBy(360_000);
+      await tonboHold.flush();
+      expect(methods.every((m) => m === 'PUT')).toBe(true);
+
+      internals.executionService.releaseTurnRuntime(turnB);
       advanceBy(300_000);
       await tonboHold.flush();
       expect(methods.at(-1)).toBe('DELETE');

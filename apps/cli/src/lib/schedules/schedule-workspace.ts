@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import { notificationLabel } from '@lody/shared/notifications';
 import type { RepoRoomSubscription } from 'loro-repo';
@@ -10,6 +10,7 @@ import {
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isScheduleImportFenced,
+  isWorkspaceServicePrincipalForWorkspace,
   ScheduledMessageSchema,
   scheduleDefinitionFingerprint,
   scheduleRegistryKeys,
@@ -30,9 +31,11 @@ import {
 import type { AuthContext } from '../command-runtime';
 import type { WorkspaceSummary } from '../workspace';
 import {
+  canUseMachineForCliToken,
   isMissingPublicFunctionError,
   reconcileMachineScheduleAlarmsForCliToken,
   type CloudMachineScheduleAlarm,
+  type ReconcileMachineScheduleAlarmsInput,
 } from '../workspace';
 import type { TonboHoldHandle } from '../tonbo-hold';
 import type { LoroDocumentManager } from '../loro/doc';
@@ -66,25 +69,31 @@ import { isQuotaReservationCandidate } from './quota-reservation';
 // timeout blocks only this definition until the next tick retries it.
 const DEFINITION_SYNC_TIMEOUT_MS = 8_000;
 export const SCHEDULE_DUE_SOON_WINDOW_MS = 90_000;
+export const MAX_CLOUD_MACHINE_ALARMS_PER_BATCH = 200;
 const DEFAULT_ALARM_RECONCILE_COOLDOWN_MS = 60_000;
+const DEFAULT_ALARM_RECONCILE_MISSING_FN_COOLDOWN_MS = 10 * 60_000;
 const DEFAULT_ALARM_RECONCILE_TIMEOUT_MS = 10_000;
 
 /** Collect minimal wake-alarm metadata for enabled timed schedules owned by this machine. */
 export function collectEnabledTimedScheduleAlarms(
   rows: readonly ScheduleRegistryRow[],
-  userId: string,
-  machineId: string
+  options: {
+    userId: string;
+    machineId: string;
+    managedCloudMachine?: boolean;
+  }
 ): CloudMachineScheduleAlarm[] {
   return rows
     .filter(
       (row) =>
-        row.ownerId === userId &&
-        row.machineId === machineId &&
+        row.machineId === options.machineId &&
         row.enabled &&
-        row.trigger.kind !== 'manual'
+        row.trigger.kind !== 'manual' &&
+        (options.managedCloudMachine ? row.ownerId.length > 0 : row.ownerId === options.userId)
     )
     .map((row) => ({
       scheduleId: row.scheduleId,
+      ownerUserId: row.ownerId,
       enabled: true,
       trigger: row.trigger,
       activeFrom: row.activeFrom,
@@ -99,6 +108,7 @@ export function hashScheduleAlarmSnapshot(alarms: readonly CloudMachineScheduleA
 
 export type ScheduleWorkspaceHandle = {
   evaluate: () => Promise<void>;
+  flushReconcile?: () => Promise<void>;
   dispose: () => Promise<void>;
 };
 
@@ -107,18 +117,19 @@ export async function createScheduleWorkspace(args: {
   workspace: WorkspaceSummary;
   auth: AuthContext;
   localOnly: boolean;
+  isEncryptedWorkspace?: boolean;
   tonboHold?: TonboHoldHandle;
   now?: () => number;
-  reconcileCloudAlarms?: (input: {
-    cliToken: string;
-    workspaceId: string;
-    lodyMachineId: string;
-    alarms: CloudMachineScheduleAlarm[];
-  }) => Promise<void>;
+  reconcileCloudAlarms?: (
+    input: ReconcileMachineScheduleAlarmsInput,
+    options?: { signal?: AbortSignal }
+  ) => Promise<void>;
   reconcileRetryCooldownMs?: number;
+  reconcileMissingFunctionCooldownMs?: number;
   reconcileTimeoutMs?: number;
   storeFilename?: string;
   authorize?: (request: ScheduleAuthorizationRequest) => Promise<boolean>;
+  authorizeMember?: (request: { ownerId: string; localProjectId?: string }) => Promise<boolean>;
   logger: Logger;
   /** Run completion: the chat's own Turns plus delegated Operations it still awaits. */
   hasSessionWork: (sessionId: SessionId) => boolean;
@@ -140,14 +151,27 @@ export async function createScheduleWorkspace(args: {
   const registry = await manager.repo.openFlockDoc(getScheduleRegistryFlockDocId(workspaceId));
   const subscriptions: RepoRoomSubscription[] = [];
   const cleanups: (() => void)[] = [];
+  const isPlaintextWorkspace =
+    (workspace.contentMode === undefined || workspace.contentMode === 'plaintext') &&
+    workspace.genesisHash === undefined &&
+    args.isEncryptedWorkspace !== true;
+  const isManagedCloudMachine =
+    !args.localOnly &&
+    isPlaintextWorkspace &&
+    isWorkspaceServicePrincipalForWorkspace(auth.userId, workspaceId);
+
   let disposed = false;
   let dueSoonInPass = false;
   let lastReconciledAlarmHash: string | undefined;
-  let reconcileUnsupported = false;
+  let pendingReconcileSnapshot: { hash: string; alarms: CloudMachineScheduleAlarm[] } | null = null;
+  let reconcileInFlight: Promise<void> | null = null;
+  let reconcileAbortController: AbortController | null = null;
   let reconcileCooldownUntilMs = 0;
   const clock = args.now ?? getServerNow;
   const reconcileAlarms = args.reconcileCloudAlarms ?? reconcileMachineScheduleAlarmsForCliToken;
   const reconcileCooldownMs = args.reconcileRetryCooldownMs ?? DEFAULT_ALARM_RECONCILE_COOLDOWN_MS;
+  const reconcileMissingFnCooldownMs =
+    args.reconcileMissingFunctionCooldownMs ?? DEFAULT_ALARM_RECONCILE_MISSING_FN_COOLDOWN_MS;
   const reconcileTimeoutMs = args.reconcileTimeoutMs ?? DEFAULT_ALARM_RECONCILE_TIMEOUT_MS;
   let cloudGate: ReturnType<typeof createScheduleSyncGate> | undefined;
   const isReady = () => args.localOnly || cloudGate?.isReady() === true;
@@ -199,7 +223,7 @@ export async function createScheduleWorkspace(args: {
           : isLoroRepoDocDeleted(sessionRecord)
             ? { kind: 'deleted' }
             : { kind: 'present', meta: sessionRecord.meta as SessionMeta },
-        userId: auth.userId,
+        userId: isManagedCloudMachine ? run.definition.ownerId : auth.userId,
         machineId: auth.machineId,
         agentConfigId: agent.agentConfigId,
       });
@@ -225,8 +249,22 @@ export async function createScheduleWorkspace(args: {
     now: clock,
     disabled: () => disabled || disposed,
     ready: isReady,
-    encrypted: workspace.contentMode === 'e2ee',
+    encrypted: !isPlaintextWorkspace,
+    managedCloudMachine: isManagedCloudMachine,
     authorize: args.authorize,
+    authorizeMember: isManagedCloudMachine
+      ? (args.authorizeMember ??
+        (async ({ ownerId, localProjectId }) => {
+          const verdict = await canUseMachineForCliToken({
+            token: auth.token,
+            workspaceId,
+            machineId: auth.machineId,
+            requesterUserId: ownerId,
+            ...(localProjectId ? { localProjectId } : {}),
+          });
+          return verdict.allowed;
+        }))
+      : undefined,
     list: () => repository.list(),
     importFenced: async (row) =>
       isScheduleImportFenced(
@@ -262,6 +300,7 @@ export async function createScheduleWorkspace(args: {
         message: run.message,
         localOnly: args.localOnly,
       });
+      const expectedSessionOwnerId = isManagedCloudMachine ? run.definition.ownerId : auth.userId;
       let prepared: PreparedSessionInput;
       try {
         prepared = await prepareSessionInput(
@@ -277,6 +316,7 @@ export async function createScheduleWorkspace(args: {
               title: run.definition.title,
               project: run.definition.project,
             }),
+            sessionOwnerUserId: expectedSessionOwnerId,
             ...(run.message
               ? {
                   agentRoleId: run.message.agentRoleId ?? undefined,
@@ -297,6 +337,13 @@ export async function createScheduleWorkspace(args: {
       } catch (error) {
         throw mapSchedulePrepareError(error);
       }
+      if (isManagedCloudMachine && expectedSessionOwnerId !== auth.userId) {
+        prepared.userTurn = {
+          ...prepared.userTurn,
+          userId: expectedSessionOwnerId,
+          author: { v: 1, kind: 'human', userId: expectedSessionOwnerId },
+        };
+      }
       if (run.message) {
         const inputBlocks = run.message.inputBlocks;
         if (
@@ -312,7 +359,10 @@ export async function createScheduleWorkspace(args: {
           ScheduledMessageSchema.parse({ ...run.message, inputBlocks })
         );
       }
-      if (prepared.meta.machineId !== run.machineId || prepared.meta.userId !== auth.userId)
+      if (
+        prepared.meta.machineId !== run.machineId ||
+        prepared.meta.userId !== expectedSessionOwnerId
+      )
         throw new Error('Schedule target ownership changed');
       prepared.meta.scheduleId = run.scheduleId;
       prepared.userTurn.scheduleRun = {
@@ -428,58 +478,147 @@ export async function createScheduleWorkspace(args: {
       ),
   });
 
-  const reconcileCloudAlarmsIfNeeded = async (
-    rows: readonly ScheduleRegistryRow[]
+  const canReconcileCloudAlarms = (): boolean =>
+    !args.localOnly &&
+    isPlaintextWorkspace &&
+    isWorkspaceServicePrincipalForWorkspace(auth.userId, workspaceId) &&
+    Boolean(args.tonboHold?.isEnabled) &&
+    !disposed;
+
+  const callReconcileMutationWithTimeout = async (
+    input: ReconcileMachineScheduleAlarmsInput,
+    controller: AbortController
   ): Promise<void> => {
-    if (
-      args.localOnly ||
-      !args.tonboHold?.isEnabled ||
-      disposed ||
-      reconcileUnsupported ||
-      clock() < reconcileCooldownUntilMs
-    ) {
-      return;
-    }
-    const alarms = collectEnabledTimedScheduleAlarms(rows, auth.userId, auth.machineId);
-    const snapshotHash = hashScheduleAlarmSnapshot(alarms);
-    if (snapshotHash === lastReconciledAlarmHash) {
-      return;
-    }
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        reconcileAlarms({
-          cliToken: auth.token,
-          workspaceId,
-          lodyMachineId: auth.machineId,
-          alarms,
-        }),
+        reconcileAlarms(input, { signal: controller.signal }),
         new Promise<never>((_resolve, reject) => {
+          const onAbort = () => reject(new Error('Alarm reconcile aborted'));
+          if (controller.signal.aborted) {
+            onAbort();
+            return;
+          }
+          controller.signal.addEventListener('abort', onAbort, { once: true });
           timeoutHandle = setTimeout(() => {
+            controller.abort();
             reject(new Error(`Alarm reconcile timed out after ${reconcileTimeoutMs}ms`));
           }, reconcileTimeoutMs);
           timeoutHandle.unref?.();
         }),
       ]);
-      if (!disposed) {
-        lastReconciledAlarmHash = snapshotHash;
-        reconcileCooldownUntilMs = 0;
-      }
-    } catch (error) {
-      if (isMissingPublicFunctionError(error)) {
-        reconcileUnsupported = true;
-        args.logger.debug(
-          '[schedules] Cloud machine alarm reconcile mutation unavailable; skipping'
-        );
-      } else {
-        reconcileCooldownUntilMs = clock() + reconcileCooldownMs;
-        args.logger.warn('[schedules] Failed to reconcile cloud machine schedule alarms', error);
-      }
     } finally {
       if (timeoutHandle) {
         clearTimeout(timeoutHandle);
       }
     }
+  };
+
+  const sendReconcileBatches = async (
+    alarms: readonly CloudMachineScheduleAlarm[],
+    controller: AbortController
+  ): Promise<void> => {
+    if (alarms.length <= MAX_CLOUD_MACHINE_ALARMS_PER_BATCH) {
+      await callReconcileMutationWithTimeout(
+        {
+          cliToken: auth.token,
+          workspaceId,
+          lodyMachineId: auth.machineId,
+          alarms: [...alarms],
+        },
+        controller
+      );
+      return;
+    }
+    const generation = randomUUID();
+    const totalChunks = Math.ceil(alarms.length / MAX_CLOUD_MACHINE_ALARMS_PER_BATCH);
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      if (disposed || controller.signal.aborted) {
+        throw new Error('Alarm reconcile aborted');
+      }
+      const start = chunkIndex * MAX_CLOUD_MACHINE_ALARMS_PER_BATCH;
+      const chunk = alarms.slice(start, start + MAX_CLOUD_MACHINE_ALARMS_PER_BATCH);
+      await callReconcileMutationWithTimeout(
+        {
+          cliToken: auth.token,
+          workspaceId,
+          lodyMachineId: auth.machineId,
+          alarms: chunk,
+          batch: {
+            generation,
+            chunkIndex,
+            totalChunks,
+          },
+        },
+        controller
+      );
+    }
+  };
+
+  const runReconcileLoop = async (): Promise<void> => {
+    while (canReconcileCloudAlarms() && pendingReconcileSnapshot) {
+      if (clock() < reconcileCooldownUntilMs) {
+        break;
+      }
+      const next = pendingReconcileSnapshot;
+      pendingReconcileSnapshot = null;
+      if (next.hash === lastReconciledAlarmHash) {
+        continue;
+      }
+      const controller = new AbortController();
+      reconcileAbortController = controller;
+      try {
+        await sendReconcileBatches(next.alarms, controller);
+        if (!disposed) {
+          lastReconciledAlarmHash = next.hash;
+          reconcileCooldownUntilMs = 0;
+        }
+      } catch (error) {
+        if (disposed) {
+          break;
+        }
+        if (!pendingReconcileSnapshot) {
+          pendingReconcileSnapshot = next;
+        }
+        if (isMissingPublicFunctionError(error)) {
+          reconcileCooldownUntilMs = clock() + reconcileMissingFnCooldownMs;
+          args.logger.debug(
+            '[schedules] Cloud machine alarm reconcile mutation unavailable; backing off before retry'
+          );
+        } else {
+          reconcileCooldownUntilMs = clock() + reconcileCooldownMs;
+          args.logger.warn('[schedules] Failed to reconcile cloud machine schedule alarms', error);
+        }
+        break;
+      } finally {
+        if (reconcileAbortController === controller) {
+          reconcileAbortController = null;
+        }
+      }
+    }
+  };
+
+  const scheduleCloudAlarmReconcile = (rows: readonly ScheduleRegistryRow[]): void => {
+    if (!canReconcileCloudAlarms()) {
+      return;
+    }
+    const alarms = collectEnabledTimedScheduleAlarms(rows, {
+      userId: auth.userId,
+      machineId: auth.machineId,
+      managedCloudMachine: isManagedCloudMachine,
+    });
+    const snapshotHash = hashScheduleAlarmSnapshot(alarms);
+    if (snapshotHash === lastReconciledAlarmHash && !reconcileInFlight) {
+      pendingReconcileSnapshot = null;
+      return;
+    }
+    pendingReconcileSnapshot = { hash: snapshotHash, alarms };
+    if (reconcileInFlight || clock() < reconcileCooldownUntilMs) {
+      return;
+    }
+    reconcileInFlight = runReconcileLoop().finally(() => {
+      reconcileInFlight = null;
+    });
   };
 
   const pass = async (): Promise<void> => {
@@ -493,6 +632,7 @@ export async function createScheduleWorkspace(args: {
           now: currentNow,
           ownerId: auth.userId,
           machineId: auth.machineId,
+          includeAllMachineOwners: isManagedCloudMachine,
         });
       } catch {
         args.logger.warn('[schedules] retention sweep failed; will retry');
@@ -512,7 +652,6 @@ export async function createScheduleWorkspace(args: {
           entry.key.length !== 3 ||
           entry.key[1] !== request.scheduleId ||
           entry.key[2] !== request.manualRunId ||
-          request.actorId !== auth.userId ||
           !/^[a-zA-Z0-9_-]{1,50}$/.test(request.manualRunId) ||
           !Number.isFinite(request.requestedAt) ||
           request.requestedAt > currentNow
@@ -521,9 +660,11 @@ export async function createScheduleWorkspace(args: {
         const row = rows.find(
           (r) =>
             r.scheduleId === request.scheduleId &&
-            r.ownerId === auth.userId &&
             r.machineId === auth.machineId &&
-            r.activationId === request.activationId
+            r.activationId === request.activationId &&
+            (isManagedCloudMachine
+              ? r.ownerId.length > 0 && request.actorId === r.ownerId
+              : r.ownerId === auth.userId && request.actorId === auth.userId)
         );
         if (!row || currentNow - request.requestedAt > 24 * 60 * 60 * 1000) continue;
         const document = await repository.read(request.scheduleId);
@@ -542,7 +683,7 @@ export async function createScheduleWorkspace(args: {
       args.tonboHold?.markActivity('schedule-due-soon');
     }
     if (syncedRows && isReady() && !disabled && !disposed) {
-      await reconcileCloudAlarmsIfNeeded(syncedRows);
+      scheduleCloudAlarmReconcile(syncedRows);
     }
   };
   let evaluating: Promise<void> | undefined;
@@ -580,12 +721,20 @@ export async function createScheduleWorkspace(args: {
   wake();
   return {
     evaluate,
+    flushReconcile: async () => {
+      while (reconcileInFlight) {
+        await reconcileInFlight;
+      }
+    },
     dispose: async () => {
       disposed = true;
+      pendingReconcileSnapshot = null;
+      reconcileAbortController?.abort();
       clearInterval(timer);
       for (const cleanup of cleanups) cleanup();
       for (const sub of subscriptions) sub.unsubscribe();
       await evaluating;
+      await reconcileInFlight?.catch(() => undefined);
       await engine.stop();
       store.close();
     },

@@ -398,6 +398,7 @@ export class ScheduleRepository {
     now: number;
     ownerId: string;
     machineId: string;
+    includeAllMachineOwners?: boolean;
     retentionMs?: number;
   }): Promise<string[]> {
     const purgeDoc = this.repo.purgeDoc?.bind(this.repo);
@@ -410,7 +411,11 @@ export class ScheduleRepository {
       throw new Error('Invalid scheduled message retention');
     const purged: string[] = [];
     for (const row of readScheduleRegistryRows(registry.flock.scan())) {
-      if (!row.scheduledMessage || row.ownerId !== args.ownerId || row.machineId !== args.machineId)
+      if (
+        !row.scheduledMessage ||
+        row.machineId !== args.machineId ||
+        (!args.includeAllMachineOwners && row.ownerId !== args.ownerId)
+      )
         continue;
       const runtime = ScheduleRuntimeRowSchema.safeParse(
         registry.flock.get(scheduleRegistryKeys.runtime(row.scheduleId, row.machineId))

@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { Command } from 'commander';
 import { Effect, Exit } from 'effect';
 import {
@@ -51,9 +52,16 @@ export type RunCloudKeepaliveOptions = {
   runChild?: (spec: SpawnSpec, signal: AbortSignal) => Promise<ProcessExit>;
 };
 
+function signalToExitCode(signal: NodeJS.Signals | null | undefined): number {
+  if (!signal) return 1;
+  const signalNumber = os.constants.signals[signal];
+  return typeof signalNumber === 'number' ? 128 + signalNumber : 1;
+}
+
 async function runChildWithEffectProcess(
   spec: SpawnSpec,
-  signal: AbortSignal
+  signal: AbortSignal,
+  getAbortSignalName: () => NodeJS.Signals | null
 ): Promise<ProcessExit> {
   const program = Effect.scoped(
     Effect.gen(function* () {
@@ -67,7 +75,7 @@ async function runChildWithEffectProcess(
     return exit.value;
   }
   if (signal.aborted) {
-    return { code: null, signal: 'SIGTERM' };
+    return { code: null, signal: getAbortSignalName() ?? 'SIGTERM' };
   }
   throw squashProcessFailure(exit.cause);
 }
@@ -92,18 +100,23 @@ export async function runCloudKeepalive(options: RunCloudKeepaliveOptions): Prom
 
   const abortController = new AbortController();
   let durationTimer: ReturnType<typeof setTimeout> | null = null;
-  let holdStopped = false;
-  const stopHoldOnce = async () => {
-    if (holdStopped) return;
-    holdStopped = true;
-    await hold.stop();
+  let stopHoldPromise: Promise<void> | null = null;
+  const stopHoldOnce = (): Promise<void> => {
+    stopHoldPromise ??= hold.stop();
+    return stopHoldPromise;
   };
 
-  const onSignal = () => {
+  let receivedSignal: NodeJS.Signals | null = null;
+  const onSigint = () => {
+    receivedSignal ??= 'SIGINT';
     abortController.abort();
   };
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
+  const onSigterm = () => {
+    receivedSignal ??= 'SIGTERM';
+    abortController.abort();
+  };
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
 
   hold.beginWork('cloud-keepalive');
   durationTimer = setTimeout(() => {
@@ -112,7 +125,9 @@ export async function runCloudKeepalive(options: RunCloudKeepaliveOptions): Prom
   durationTimer.unref?.();
 
   try {
-    const runChild = options.runChild ?? runChildWithEffectProcess;
+    const runChild =
+      options.runChild ??
+      ((spec, signal) => runChildWithEffectProcess(spec, signal, () => receivedSignal));
     const exit = await runChild(
       {
         command: executable,
@@ -128,14 +143,14 @@ export async function runCloudKeepalive(options: RunCloudKeepaliveOptions): Prom
     if (typeof exit.code === 'number') {
       return exit.code;
     }
-    return exit.signal ? 1 : 0;
+    return signalToExitCode(exit.signal ?? receivedSignal);
   } finally {
     if (durationTimer) {
       clearTimeout(durationTimer);
       durationTimer = null;
     }
-    process.off('SIGINT', onSignal);
-    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
     await stopHoldOnce();
   }
 }

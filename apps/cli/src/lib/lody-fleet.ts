@@ -1480,8 +1480,18 @@ export class LodyFleet {
                 machineName: this.machineName,
               },
               localOnly: this.localPlatform,
+              isEncryptedWorkspace: workspace.contentMode === 'e2ee',
               tonboHold: this.tonboHold,
               authorize: (request) => startedLody.authorizeScheduleExecution(request),
+              authorizeMember: async ({ ownerId, localProjectId }) => {
+                const verdict = await this.cloudPort.access.verifyMachineAccess({
+                  workspaceId: workspace.id as WorkspaceId,
+                  machineId: this.machineId,
+                  requesterUserId: ownerId,
+                  ...(localProjectId ? { localProjectId } : {}),
+                });
+                return verdict.allowed;
+              },
               logger: workspaceLogger,
               hasSessionWork: (sessionId) => startedLody.hasAutomationSessionWork(sessionId),
               dispatchQuotaSchedule: async (run, prepared) => {

@@ -98,4 +98,77 @@ describe('cloud-keepalive command', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('preserves standard signal exit codes (130 for SIGINT, 143 for SIGTERM)', async () => {
+    const noopHold = { isEnabled: false, beginWork: () => {}, stop: async () => {} };
+    await expect(
+      runCloudKeepalive({
+        command: ['node', '-e', '0'],
+        durationMs: 60_000,
+        hold: noopHold,
+        runChild: async () => ({ code: null, signal: 'SIGINT' }),
+      })
+    ).resolves.toBe(130);
+
+    await expect(
+      runCloudKeepalive({
+        command: ['node', '-e', '0'],
+        durationMs: 60_000,
+        hold: noopHold,
+        runChild: async () => ({ code: null, signal: 'SIGTERM' }),
+      })
+    ).resolves.toBe(143);
+  });
+
+  it('awaits the shared stopHoldPromise in finally when the duration timer triggers stop before child exit', async () => {
+    let stopCalls = 0;
+    let releaseStop!: () => void;
+    let stopSettled = false;
+    const stopPromise = new Promise<void>((resolve) => {
+      releaseStop = () => {
+        stopSettled = true;
+        resolve();
+      };
+    });
+    const hold = {
+      isEnabled: true,
+      beginWork: () => {},
+      stop: () => {
+        stopCalls += 1;
+        return stopPromise;
+      },
+    };
+
+    let finishChild!: () => void;
+    const childDone = new Promise<void>((resolve) => {
+      finishChild = resolve;
+    });
+
+    const runPromise = runCloudKeepalive({
+      command: ['node', '-e', '0'],
+      durationMs: 10,
+      hold,
+      runChild: async () => {
+        await childDone;
+        return { code: 0, signal: null };
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(stopCalls).toBe(1);
+    expect(stopSettled).toBe(false);
+
+    finishChild();
+    let returned = false;
+    void runPromise.then(() => {
+      returned = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(returned).toBe(false);
+
+    releaseStop();
+    await expect(runPromise).resolves.toBe(0);
+    expect(stopCalls).toBe(1);
+    expect(stopSettled).toBe(true);
+  });
 });

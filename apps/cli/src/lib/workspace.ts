@@ -271,28 +271,53 @@ export function isMissingPublicFunctionError(error: unknown): boolean {
 
 export type CloudMachineScheduleAlarm = {
   scheduleId: string;
+  ownerUserId: string;
   enabled: boolean;
   trigger: ScheduleTrigger;
   activeFrom: number;
 };
 
-const reconcileMachineScheduleAlarmsMutation = makeFunctionReference<
-  'mutation',
-  {
-    cliToken: string;
-    workspaceId: string;
-    lodyMachineId: string;
-    alarms: CloudMachineScheduleAlarm[];
-  },
-  unknown
->('cloudMachines:reconcileMachineScheduleAlarmsForCli');
+export type CloudMachineScheduleAlarmBatch = {
+  generation: string;
+  chunkIndex: number;
+  totalChunks: number;
+};
 
-export async function reconcileMachineScheduleAlarmsForCliToken(input: {
+export type ReconcileMachineScheduleAlarmsInput = {
   cliToken: string;
   workspaceId: string;
   lodyMachineId: string;
   alarms: CloudMachineScheduleAlarm[];
-}): Promise<void> {
+  batch?: CloudMachineScheduleAlarmBatch;
+};
+
+const reconcileMachineScheduleAlarmsMutation = makeFunctionReference<
+  'mutation',
+  ReconcileMachineScheduleAlarmsInput,
+  unknown
+>('cloudMachines:reconcileMachineScheduleAlarmsForCli');
+
+export async function reconcileMachineScheduleAlarmsForCliToken(
+  input: ReconcileMachineScheduleAlarmsInput,
+  options?: { signal?: AbortSignal }
+): Promise<void> {
+  const signal = options?.signal;
+  if (signal) {
+    if (!LODY_AUTH_URL) {
+      throw new Error('LODY_AUTH_URL is not defined.');
+    }
+    const client = new ConvexHttpClient(LODY_AUTH_URL, {
+      fetch: (resource, init) => {
+        const combined =
+          init?.signal && signal
+            ? AbortSignal.any([init.signal, signal])
+            : (signal ?? init?.signal);
+        return fetch(resource, { ...init, signal: combined });
+      },
+    });
+    await client.mutation(reconcileMachineScheduleAlarmsMutation, input);
+    return;
+  }
   const client = createAuthConvexClient();
   await client.mutation(reconcileMachineScheduleAlarmsMutation, input);
 }

@@ -3475,21 +3475,30 @@ export class SessionExecutionService {
     }
   }
 
-  /** Pause the active turn's wake hold while waiting on user approval or elicitation. */
-  beginPermissionWait(sessionId: SessionId, requestId: string): void {
-    const runtime = this.turnControl.get(sessionId)?.data;
-    if (!runtime) return;
-    const waiting = runtime.awaitingPermissionRequestIds;
-    if (waiting.has(requestId)) return;
-    waiting.add(requestId);
-    this.syncTurnWorkHold(runtime);
-  }
-
-  /** Resume the active turn's wake hold once all pending approval waits settle. */
-  endPermissionWait(sessionId: SessionId, requestId: string): void {
-    const runtime = this.turnControl.get(sessionId)?.data;
-    if (!runtime || !runtime.awaitingPermissionRequestIds.delete(requestId)) return;
-    this.syncTurnWorkHold(runtime);
+  /** Capture a handle bound to the currently active Turn so delayed permission settles cannot affect a successor Turn. */
+  capturePermissionWaitHandle(sessionId: SessionId): {
+    isCurrentTurn: () => boolean;
+    beginPermissionWait: (requestId: string) => void;
+    endPermissionWait: (requestId: string) => void;
+  } | null {
+    const captured = this.turnControl.get(sessionId);
+    if (!captured) return null;
+    const isCurrentTurn = () =>
+      !captured.isReleased && this.turnControl.get(sessionId) === captured;
+    return {
+      isCurrentTurn,
+      beginPermissionWait: (requestId: string) => {
+        if (!isCurrentTurn()) return;
+        const waiting = captured.data.awaitingPermissionRequestIds;
+        if (waiting.has(requestId)) return;
+        waiting.add(requestId);
+        this.syncTurnWorkHold(captured.data);
+      },
+      endPermissionWait: (requestId: string) => {
+        if (!captured.data.awaitingPermissionRequestIds.delete(requestId)) return;
+        this.syncTurnWorkHold(captured.data);
+      },
+    };
   }
 
   private registerTurnRuntime(
