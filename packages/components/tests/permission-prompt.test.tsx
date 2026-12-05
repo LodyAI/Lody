@@ -288,4 +288,30 @@ describe('PermissionPrompt', () => {
     expect(document.activeElement).toBe(input);
     input.remove();
   });
+
+  it('invokes onRespond when the user clicks an approval option', async () => {
+    const onRespond = vi.fn();
+    responseBoundary.respond.mockResolvedValue(undefined);
+    const { toolCall } = makeRequest([ALLOW_ONCE, REJECT_ONCE]);
+    const history = [
+      {
+        id: 'turn-1',
+        role: 'assistant',
+        items: [toolCall],
+      },
+    ] as unknown as SessionDoc['history'];
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          onRespond={onRespond}
+          sessionId={'session-test' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+        />
+      )
+    );
+    await act(async () => optionButton('Yes')!.click());
+    expect(onRespond).toHaveBeenCalledTimes(1);
+    expect(responseBoundary.respond).toHaveBeenCalledTimes(1);
+  });
 });

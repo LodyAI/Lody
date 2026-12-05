@@ -578,12 +578,11 @@ describe('MachineDetailPane Cloud Compute section', () => {
     workspaceId: 'ws-1',
     lodyMachineId: machine.id,
     displayName: 'Cloud Box',
-    provider: 'tonbo' as const,
     shape: 'm-4' as const,
     appliedShape: 'm-4' as const,
     lifecycleState: 'ready' as const,
     powerState: 'asleep' as const,
-    tonboRegion: 'iad',
+    region: 'iad',
     lastWokenAt: null,
     lastError: null,
     createdAt: 1,
@@ -686,7 +685,77 @@ describe('MachineDetailPane Cloud Compute section', () => {
     await click(wakeBtnAsleep!);
     expect(onWakeCloudMachine).toHaveBeenCalledWith(machine.id);
     expect(container.textContent).toContain('Could not wake cloud machine.');
+  });
 
+  it('places Cloud Compute before resource monitor, renders segmented spec buttons, auto-sleep note, and 3-point spec change dialog', async () => {
+    const onUpdateCloudMachineSpec = vi.fn(async () => {});
+    const onBack = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn
+            isLocal={false}
+            isOnline
+            isRealOnline
+            onBack={onBack}
+            cloudMachine={{ ...cloudMachineSummary, powerState: 'awake' }}
+            cloudMachineControlsEnabled
+            allowedShapes={['m-4', 'm-8', 'b-16']}
+            monitorSessionMetas={[
+              {
+                id: 's-1' as never,
+                machineId: machine.id,
+                userId: 'u-1',
+                status: { type: 'running' },
+                cliType: 'claude',
+                agentType: 'claude',
+                createdAt: '2026-01-01T00:00:00.000Z',
+              },
+            ]}
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onUpdateCloudMachineSpec={onUpdateCloudMachineSpec}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Stays awake while an agent is running');
+    const computeHeadingIdx = text.indexOf('Cloud Compute');
+    const sessionsResourceIdx = text.indexOf(
+      'Resource monitoring is available while the machine is online.'
+    );
+    expect(computeHeadingIdx).toBeGreaterThanOrEqual(0);
+    expect(sessionsResourceIdx).toBeGreaterThan(computeHeadingIdx);
+
+    const button8c = Array.from(container.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('8 vCPU · 16 GB')
+    );
+    expect(button8c).toBeDefined();
+    await click(button8c!);
+
+    const dialog = document.body.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain('Workspace files stored on disk are preserved.');
+    expect(dialog!.textContent).toContain('10–20 second restart');
+    expect(dialog!.textContent).toContain('1 active session(s)');
+
+    const confirmBtn = Array.from(dialog!.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Change & Restart')
+    );
+    expect(confirmBtn).toBeDefined();
+    await click(confirmBtn!);
+    expect(onUpdateCloudMachineSpec).toHaveBeenCalledWith(machine.id, 'm-8');
+  });
+
+  it('overrides stopping state properly', async () => {
+    const onWakeCloudMachine = vi.fn(async () => {});
     await act(async () => {
       root.render(
         <Tooltip.Provider>
@@ -714,6 +783,72 @@ describe('MachineDetailPane Cloud Compute section', () => {
         (btn) => btn.textContent?.trim() === 'Wake'
       )
     ).toBe(true);
+  });
+
+  it('treats stale powerState awake with isRealOnline false as asleep with Wake button and sanitizes lastError', async () => {
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline
+            isRealOnline={false}
+            cloudMachine={{ ...cloudMachineSummary, powerState: 'awake', lastWokenAt: null }}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={vi.fn(async () => {})}
+            onSleepCloudMachine={vi.fn(async () => {})}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('Sleeping · auto-wakes on use');
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (btn) => btn.textContent?.trim() === 'Wake'
+      )
+    ).toBe(true);
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (btn) => btn.textContent?.trim() === 'Sleep now'
+      )
+    ).toBe(false);
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline={false}
+            isRealOnline={false}
+            cloudMachine={{
+              ...cloudMachineSummary,
+              lifecycleState: 'error',
+              lastError: 'internal provider sandbox failed with 500',
+            }}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={vi.fn(async () => {})}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain(
+      'Cloud machine encountered an error. Try waking it again, or remove and recreate it.'
+    );
+    expect(container.textContent).not.toContain('internal provider sandbox failed');
   });
 });
 
@@ -807,12 +942,11 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       workspaceId: 'ws-intent',
       lodyMachineId: machineId,
       displayName: 'Intent Cloud',
-      provider: 'tonbo' as const,
       shape: 'm-4' as const,
       appliedShape: 'm-4' as const,
       lifecycleState: 'ready' as const,
       powerState: 'asleep' as const,
-      tonboRegion: 'iad',
+      region: 'iad',
       lastWokenAt: null,
       lastError: null,
       createdAt: 1,

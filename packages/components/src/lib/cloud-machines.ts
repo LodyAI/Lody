@@ -1,10 +1,34 @@
 import type { TFunction } from 'i18next';
 import type {
   CloudMachineLifecycleState,
+  CloudMachinePowerState,
   CloudMachineRedemptionErrorCode,
   CloudMachineShape,
+  CloudMachineSummary,
 } from '@lody/cloud-api';
-import { isConvexError, isConvexUnauthenticatedError } from '@lody/shared';
+import {
+  isConvexError,
+  isConvexUnauthenticatedError,
+  machineSupportsScheduledMessagesProtocol,
+  machineSupportsSchedulesProtocol,
+  type MachineId,
+} from '@lody/shared';
+
+type ScheduleCapabilityCarrier = Parameters<typeof machineSupportsSchedulesProtocol>[0];
+
+export type CloudMachineDisplayState =
+  | 'awake'
+  | 'asleep'
+  | 'waking'
+  | 'updating_spec'
+  | 'stopping'
+  | 'error';
+
+export type CloudMachineDisplayInfo = {
+  shape: CloudMachineShape;
+  region: string;
+  displayState: CloudMachineDisplayState;
+};
 
 export type CloudMachineShapeOption = {
   shape: CloudMachineShape;
@@ -29,6 +53,105 @@ export function formatCloudMachineShapeLabel(shape: CloudMachineShape, t: TFunct
   }
 }
 
+export function formatCloudMachineShapeCompactLabel(
+  shape: CloudMachineShape,
+  t: TFunction
+): string {
+  switch (shape) {
+    case 'm-4':
+      return t('cloudMachines.shapesCompact.m4', '4C · 8G');
+    case 'm-8':
+      return t('cloudMachines.shapesCompact.m8', '8C · 16G');
+    case 'b-16':
+      return t('cloudMachines.shapesCompact.b16', '16C · 32G');
+  }
+}
+
+export function resolveCloudMachineDisplayState(args: {
+  cloudMachine: Pick<CloudMachineSummary, 'lifecycleState' | 'powerState'>;
+  isRealOnline: boolean;
+  isWaking: boolean;
+}): CloudMachineDisplayState {
+  const { cloudMachine, isRealOnline, isWaking } = args;
+  if (cloudMachine.lifecycleState === 'error') {
+    return 'error';
+  }
+  if (cloudMachine.lifecycleState === 'updating_spec') {
+    return 'updating_spec';
+  }
+  if (
+    isWaking ||
+    cloudMachine.powerState === 'waking' ||
+    cloudMachine.lifecycleState === 'provisioning'
+  ) {
+    return 'waking';
+  }
+  if (cloudMachine.powerState === 'stopping') {
+    return 'stopping';
+  }
+  if (cloudMachine.powerState === 'asleep') {
+    return 'asleep';
+  }
+  if (isRealOnline) {
+    return 'awake';
+  }
+  return 'asleep';
+}
+
+export function buildCloudMachineDisplayInfo(args: {
+  cloudMachine: Pick<CloudMachineSummary, 'lifecycleState' | 'powerState' | 'shape' | 'region'>;
+  isRealOnline: boolean;
+  isWaking: boolean;
+}): CloudMachineDisplayInfo {
+  return {
+    shape: args.cloudMachine.shape,
+    region: args.cloudMachine.region,
+    displayState: resolveCloudMachineDisplayState(args),
+  };
+}
+
+export function formatCloudMachineDisplayStateLabel(
+  state: CloudMachineDisplayState | CloudMachinePowerState | string,
+  t: TFunction
+): string {
+  switch (state) {
+    case 'awake':
+      return t('cloudMachines.powerState.awake', 'Awake');
+    case 'waking':
+      return t('cloudMachines.powerState.waking', 'Waking…');
+    case 'updating_spec':
+      return t('cloudMachines.powerState.updatingSpec', 'Updating compute size…');
+    case 'stopping':
+      return t('cloudMachines.powerState.stopping', 'Stopping…');
+    case 'asleep':
+      return t('cloudMachines.powerState.asleep', 'Sleeping · auto-wakes on use');
+    case 'error':
+      return t('cloudMachines.powerState.error', 'Error');
+    default:
+      return t('cloudMachines.powerState.unknown', 'Unknown');
+  }
+}
+
+export function formatCloudMachineDisplayStateShortLabel(
+  state: CloudMachineDisplayState,
+  t: TFunction
+): string {
+  switch (state) {
+    case 'awake':
+      return t('cloudMachines.powerStateShort.awake', 'Running');
+    case 'asleep':
+      return t('cloudMachines.powerStateShort.asleep', 'Sleeping · auto-wakes');
+    case 'waking':
+      return t('cloudMachines.powerState.waking', 'Waking…');
+    case 'updating_spec':
+      return t('cloudMachines.powerStateShort.updatingSpec', 'Updating size…');
+    case 'stopping':
+      return t('cloudMachines.powerState.stopping', 'Stopping…');
+    case 'error':
+      return t('cloudMachines.powerState.error', 'Error');
+  }
+}
+
 export function isReadyCloudMachineLifecycle(
   lifecycleState: CloudMachineLifecycleState | string | null | undefined
 ): boolean {
@@ -39,6 +162,118 @@ export function isCloudMachineWakeable(
   machine: { lifecycleState: CloudMachineLifecycleState | string } | null | undefined
 ): boolean {
   return machine?.lifecycleState === 'ready';
+}
+
+export function isWorkspaceServicePrincipalForWorkspace(
+  ownerUserId: string | null | undefined,
+  workspaceId: string | null | undefined
+): boolean {
+  if (!ownerUserId || !workspaceId) return false;
+  return ownerUserId === `svc_ws_${workspaceId}`;
+}
+
+export function isHostedCloudMachineTarget(args: {
+  machine: { id: string; ownerUserId?: string | null } | null | undefined;
+  workspaceId?: string | null;
+  cloudMachinesById?: ReadonlyMap<MachineId, CloudMachineSummary> | null;
+}): boolean {
+  if (!args.machine) return false;
+  if (isWorkspaceServicePrincipalForWorkspace(args.machine.ownerUserId, args.workspaceId)) {
+    return true;
+  }
+  return Boolean(args.cloudMachinesById?.has(args.machine.id as MachineId));
+}
+
+export function machineSupportsManagedCloudSchedules(
+  machine:
+    | {
+        protocolCapabilities?: {
+          managedCloudSchedules?: unknown;
+        } | null;
+      }
+    | null
+    | undefined
+): boolean {
+  const version = machine?.protocolCapabilities?.managedCloudSchedules;
+  return typeof version === 'number' && Number.isFinite(version) && version >= 1;
+}
+
+export function canMachineRunSchedules(args: {
+  machine:
+    | (NonNullable<ScheduleCapabilityCarrier> & { id: string; ownerUserId?: string | null })
+    | null
+    | undefined;
+  workspaceId?: string | null;
+  cloudMachinesById?: ReadonlyMap<MachineId, CloudMachineSummary> | null;
+}): boolean {
+  if (!args.machine || !machineSupportsSchedulesProtocol(args.machine)) {
+    return false;
+  }
+  if (
+    isHostedCloudMachineTarget({
+      machine: args.machine,
+      workspaceId: args.workspaceId,
+      cloudMachinesById: args.cloudMachinesById,
+    })
+  ) {
+    return machineSupportsManagedCloudSchedules(args.machine);
+  }
+  return true;
+}
+
+export function canMachineRunScheduledMessages(args: {
+  machine:
+    | (NonNullable<ScheduleCapabilityCarrier> & { id: string; ownerUserId?: string | null })
+    | null
+    | undefined;
+  workspaceId?: string | null;
+  cloudMachinesById?: ReadonlyMap<MachineId, CloudMachineSummary> | null;
+}): boolean {
+  if (!args.machine || !machineSupportsScheduledMessagesProtocol(args.machine)) {
+    return false;
+  }
+  if (
+    isHostedCloudMachineTarget({
+      machine: args.machine,
+      workspaceId: args.workspaceId,
+      cloudMachinesById: args.cloudMachinesById,
+    })
+  ) {
+    return machineSupportsManagedCloudSchedules(args.machine);
+  }
+  return true;
+}
+
+export function isReadyHostedCloudMachine(
+  machine: Pick<CloudMachineSummary, 'lifecycleState'> | null | undefined
+): boolean {
+  return Boolean(machine && isReadyCloudMachineLifecycle(machine.lifecycleState));
+}
+
+export function canUserRunScheduleOnMachine(args: {
+  machine: { id: string; ownerUserId?: string } | null | undefined;
+  userId: string | null | undefined;
+  cloudMachinesById?: ReadonlyMap<MachineId, CloudMachineSummary> | null;
+  isE2eeWorkspace?: boolean;
+}): boolean {
+  const { machine, userId, cloudMachinesById, isE2eeWorkspace = false } = args;
+  if (!machine || !userId) return false;
+  if (machine.ownerUserId === userId) return true;
+  if (isE2eeWorkspace) return false;
+  return isReadyHostedCloudMachine(cloudMachinesById?.get(machine.id as MachineId));
+}
+
+export function formatCloudMachineLastError(
+  lastError: string | null | undefined,
+  t: TFunction
+): string | undefined {
+  if (!lastError || !lastError.trim()) {
+    return undefined;
+  }
+  return t(
+    'cloudMachines.compute.errorFallback',
+    'Cloud machine encountered an error. Try waking it again, or remove and recreate it.'
+  );
 }
 
 export function getCloudMachineErrorCode(error: unknown): string | null {

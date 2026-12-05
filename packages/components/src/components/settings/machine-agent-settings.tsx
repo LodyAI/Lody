@@ -75,6 +75,15 @@ import {
   useCloudMachineDeveloperAccess,
   useWorkspaceCloudMachines,
 } from '@/hooks/use-workspace-cloud-machines';
+import {
+  CloudMachineSpecBadge,
+  CloudMachineStatusIndicator,
+} from '@/components/shared/cloud-machine-status';
+import {
+  buildCloudMachineDisplayInfo,
+  formatCloudMachineDisplayStateLabel,
+  formatCloudMachineDisplayStateShortLabel,
+} from '@/lib/cloud-machines';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { useMachineMonitor } from '@/hooks/use-machine-monitor';
@@ -671,25 +680,49 @@ export function MachineAgentSettings({
       machines,
       accessByMachineId,
       onlineMachineIds,
+      cloudMachinesById,
+      realOnlineMachineIds,
+      wakingCloudMachineIds,
       isOwnMachine,
       filter: effectiveFilter,
     });
-  }, [machines, accessByMachineId, onlineMachineIds, isOwnMachine, effectiveFilter]);
+  }, [
+    machines,
+    accessByMachineId,
+    onlineMachineIds,
+    cloudMachinesById,
+    realOnlineMachineIds,
+    wakingCloudMachineIds,
+    isOwnMachine,
+    effectiveFilter,
+  ]);
 
   const allItems = useMemo(() => {
     return buildMachineTabItems({
       machines,
       accessByMachineId,
       onlineMachineIds,
+      cloudMachinesById,
+      realOnlineMachineIds,
+      wakingCloudMachineIds,
       isOwnMachine,
       filter: { onlineOnly: false, mineOnly: false },
     }).items;
-  }, [machines, accessByMachineId, onlineMachineIds, isOwnMachine]);
+  }, [
+    machines,
+    accessByMachineId,
+    onlineMachineIds,
+    cloudMachinesById,
+    realOnlineMachineIds,
+    wakingCloudMachineIds,
+    isOwnMachine,
+  ]);
   const machinePills = allItems.map((item) => ({
     id: item.machine.id,
     label: item.machine.name || item.machine.id,
     online: item.isOnline,
     private: !item.sharedWithTeam,
+    cloudDisplay: item.cloudDisplay ?? null,
   }));
   const localMachineItems = useMemo(
     () => (localMachineId ? allItems.filter((item) => item.machine.id === localMachineId) : []),
@@ -731,6 +764,7 @@ export function MachineAgentSettings({
         owner: ownerUserId ? (machineOwnerMap.get(ownerUserId) ?? null) : null,
         directoryCount: directoryCountByMachineId.get(item.machine.id) ?? 0,
         agentCount: agentCountByMachineId.get(item.machine.id) ?? 0,
+        cloudDisplay: item.cloudDisplay ?? null,
       };
     },
     [
@@ -1014,6 +1048,13 @@ export function MachineAgentSettings({
     : null;
   const selectedIsCloudWaking =
     !!resolvedSelectedMachine && wakingCloudMachineIds.has(resolvedSelectedMachine.id);
+  const selectedCloudDisplay = selectedCloudMachine
+    ? buildCloudMachineDisplayInfo({
+        cloudMachine: selectedCloudMachine,
+        isRealOnline: selectedRealIsOnline,
+        isWaking: selectedIsCloudWaking,
+      })
+    : null;
   const selectedCloudMachineControlsEnabled =
     cloudMachinesDeveloperGate && (isOwn || canManageOthers);
   const selectedEffectiveRpcOnline =
@@ -1659,20 +1700,38 @@ export function MachineAgentSettings({
                         <MobileSettingsRow
                           label={
                             <div {...stylex.props(styles.machineLabel)}>
-                              <span
-                                aria-hidden
-                                {...stylex.props(styles.dot, selectedIsOnline && styles.dotOnline)}
-                              />
+                              {selectedCloudDisplay ? (
+                                <CloudMachineStatusIndicator
+                                  displayState={selectedCloudDisplay.displayState}
+                                  size="sm"
+                                />
+                              ) : (
+                                <span
+                                  aria-hidden
+                                  {...stylex.props(
+                                    styles.dot,
+                                    selectedIsOnline && styles.dotOnline
+                                  )}
+                                />
+                              )}
                               <span {...stylex.props(styles.machineName)}>
                                 {resolvedSelectedMachine.name || resolvedSelectedMachine.id}
                               </span>
+                              {selectedCloudDisplay ? (
+                                <CloudMachineSpecBadge shape={selectedCloudDisplay.shape} />
+                              ) : null}
                             </div>
                           }
                           helper={
                             <span>
-                              {selectedIsOnline
-                                ? t('workspace.machines.online', 'Online')
-                                : t('workspace.machines.offline', 'Offline')}
+                              {selectedCloudDisplay
+                                ? formatCloudMachineDisplayStateLabel(
+                                    selectedCloudDisplay.displayState,
+                                    t
+                                  )
+                                : selectedIsOnline
+                                  ? t('workspace.machines.online', 'Online')
+                                  : t('workspace.machines.offline', 'Offline')}
                               {isLocal
                                 ? ` · ${t('workspace.machines.thisDevice', 'This machine')}`
                                 : ''}
@@ -1731,18 +1790,36 @@ export function MachineAgentSettings({
                             setMobileMachinePickerOpen(false);
                           }}
                         >
-                          <span
-                            aria-hidden
-                            {...stylex.props(styles.dot, item.isOnline && styles.dotOnline)}
-                          />
+                          {item.cloudDisplay ? (
+                            <CloudMachineStatusIndicator
+                              displayState={item.cloudDisplay.displayState}
+                              size="sm"
+                            />
+                          ) : (
+                            <span
+                              aria-hidden
+                              {...stylex.props(styles.dot, item.isOnline && styles.dotOnline)}
+                            />
+                          )}
                           <span {...stylex.props(styles.pickerText)}>
                             <span {...stylex.props(styles.pickerName)}>
                               {item.machine.name || item.machine.id}
+                              {item.cloudDisplay ? (
+                                <>
+                                  {' '}
+                                  <CloudMachineSpecBadge shape={item.cloudDisplay.shape} />
+                                </>
+                              ) : null}
                             </span>
                             <span {...stylex.props(styles.pickerMeta)}>
-                              {item.isOnline
-                                ? t('workspace.machines.online', 'Online')
-                                : t('workspace.machines.offline', 'Offline')}
+                              {item.cloudDisplay
+                                ? formatCloudMachineDisplayStateShortLabel(
+                                    item.cloudDisplay.displayState,
+                                    t
+                                  )
+                                : item.isOnline
+                                  ? t('workspace.machines.online', 'Online')
+                                  : t('workspace.machines.offline', 'Offline')}
                               {itemIsLocal
                                 ? ` · ${t('workspace.machines.thisDevice', 'This machine')}`
                                 : ''}
@@ -2264,7 +2341,9 @@ export function MachineAgentSettings({
         tabs={machinePills.map((pill) => ({
           id: pill.id,
           label: pill.label,
-          leading: (
+          leading: pill.cloudDisplay ? (
+            <CloudMachineStatusIndicator displayState={pill.cloudDisplay.displayState} size="sm" />
+          ) : (
             <span
               aria-hidden="true"
               {...stylex.props(styles.machineDot, pill.online && styles.machineDotOnline)}
