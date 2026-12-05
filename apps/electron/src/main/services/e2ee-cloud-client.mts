@@ -401,6 +401,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
   snapshotRoutes?: {
     readonly origin: string
     readonly sessionToken: (signal?: AbortSignal) => Promise<string | null>
+    readonly accountActive?: () => boolean
   }
   /** Wall clock for token reuse; injected by tests. */
   now?: () => number
@@ -1509,21 +1510,40 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
           const digestHex = hex(digest)
           return Effect.gen(function* () {
             if (!snapshotRoutes || !snapshotRoutes.origin) return yield* new LedgerLogError({})
+            const isClosedOrSwitched = () =>
+              owner.signal.aborted ||
+              signal?.aborted === true ||
+              snapshotRoutes.accountActive?.() === false
+            if (isClosedOrSwitched()) return yield* new LedgerLogError({})
             const running = snapshotInFlight.get(digestHex)
             if (running) {
               running.minBudget = Math.min(running.minBudget, budget)
               const bytes = yield* Deferred.await(running.done)
-              if (bytes.byteLength > budget) return yield* new LedgerLogError({})
+              if (isClosedOrSwitched() || bytes.byteLength > budget)
+                return yield* new LedgerLogError({})
               return bytes
             }
             const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, LedgerLogError>()
             const entry = { minBudget: budget, done }
             snapshotInFlight.set(digestHex, entry)
+            const combinedSignal = (inner?: AbortSignal | null) => {
+              const list = [owner.signal, ...(signal ? [signal] : []), ...(inner ? [inner] : [])]
+              return list.length === 1 ? list[0]! : AbortSignal.any(list)
+            }
+            const scopedFetch: typeof globalThis.fetch = (url, init) => {
+              const merged = combinedSignal(init?.signal)
+              if (merged.aborted || snapshotRoutes.accountActive?.() === false) {
+                return Promise.reject(new DOMException('Aborted', 'AbortError'))
+              }
+              return fetch(url, { ...init, signal: merged })
+            }
             const work = Effect.gen(function* () {
+              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
               const sessionToken = yield* Effect.tryPromise({
-                try: () => snapshotRoutes.sessionToken(signal),
+                try: () => snapshotRoutes.sessionToken(combinedSignal()),
                 catch: () => new LedgerLogError({})
               })
+              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
               const routeAccess: SnapshotRouteAccess = {
                 origin: snapshotRoutes.origin,
                 workspaceId,
@@ -1531,7 +1551,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 ...(sessionToken ? { sessionToken } : {}),
                 ...(access?.credential ? { credential: access.credential } : {}),
                 ...(access?.cliToken ? { cliToken: access.cliToken } : {}),
-                fetch
+                fetch: scopedFetch
               }
               let active = snapshotDownloads.get(digestHex)
               if (active?.exhausted) {
@@ -1571,6 +1591,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 }
               }
               while (download.next() < manifest.totalChunks) {
+                if (isClosedOrSwitched()) return yield* new LedgerLogError({})
                 const cap = Math.min(budget, entry.minBudget)
                 const nextIndex = download.next()
                 if (
@@ -1590,6 +1611,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   return yield* Effect.failCause(chunkExit.cause)
                 }
               }
+              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
               const finalCap = Math.min(budget, entry.minBudget)
               if (manifest.totalBytes > finalCap) return yield* new LedgerLogError({})
               const bytes = yield* Effect.fromResult(download.complete()).pipe(

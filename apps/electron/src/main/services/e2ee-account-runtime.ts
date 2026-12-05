@@ -800,17 +800,33 @@ export async function desktopE2eeCloudClient(): Promise<{
           () => import('./e2ee-cloud-client.mjs')
         )
         const siteOrigin = (import.meta.env.VITE_CONVEX_SITE_URL ?? '').trim()
+        const ownerAccountId = owner.accountId
+        const isOwnerAccountActive = () =>
+          getIpcServiceDeps().authService.getCachedSessionIdentity()?.userId === ownerAccountId
         owner.cloud = yield* makeE2eeCloudClient({
           platformKind: 'cloud',
           deploymentUrl: import.meta.env.VITE_CONVEX_DEPLOY_URL ?? '',
           // The request's signal reaches the sign-in request itself: quitting or a host stop
           // must not wait on a slow auth server, and no token request outlives it.
-          convexToken: (signal) => getIpcServiceDeps().authService.convexToken(undefined, signal),
+          convexToken: async (signal) => {
+            if (signal.aborted || !isOwnerAccountActive()) throw new Error('e2ee_account_mismatch')
+            const result = await getIpcServiceDeps().authService.convexToken(undefined, signal)
+            if (signal.aborted || !isOwnerAccountActive()) throw new Error('e2ee_account_mismatch')
+            return result
+          },
           ...(siteOrigin
             ? {
                 snapshotRoutes: {
                   origin: siteOrigin,
-                  sessionToken: () => getIpcServiceDeps().authService.getSessionToken()
+                  accountActive: isOwnerAccountActive,
+                  sessionToken: async (signal) => {
+                    if (signal?.aborted || !isOwnerAccountActive())
+                      throw new Error('e2ee_account_mismatch')
+                    const token = await getIpcServiceDeps().authService.getSessionToken()
+                    if (signal?.aborted || !isOwnerAccountActive())
+                      throw new Error('e2ee_account_mismatch')
+                    return token
+                  }
                 }
               }
             : {}),

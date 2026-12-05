@@ -1905,4 +1905,148 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
       })
     )
   )
+
+  let abortedInChunk = false
+  let chunkEntered
+  const entered = new Promise((resolve) => {
+    chunkEntered = resolve
+  })
+  let fetchAfterClose = 0
+  let activeAccount = true
+  const abortingScope = Effect.runSync(Scope.make())
+  const scopedCloud = await Effect.runPromise(
+    build(
+      async (url, init) => {
+        if (!activeAccount) {
+          fetchAfterClose++
+          return new Response('', { status: 500 })
+        }
+        const targetUrl = String(url)
+        if (targetUrl.endsWith('/manifest')) {
+          return new Response(archive.manifest, {
+            status: 200,
+            headers: { 'content-length': String(archive.manifest.length) }
+          })
+        }
+        chunkEntered()
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              abortedInChunk = true
+              reject(new DOMException('Aborted', 'AbortError'))
+            },
+            { once: true }
+          )
+        })
+      },
+      {
+        snapshotRoutes: {
+          origin: 'https://synthetic.convex.site',
+          accountActive: () => activeAccount,
+          sessionToken: async () => 'desktop-session-token'
+        }
+      }
+    ).pipe(Scope.provide(abortingScope))
+  )
+  const callerAbort = new AbortController()
+  let callerAbortedInChunk = false
+  let callerChunkEntered
+  const callerEntered = new Promise((resolve) => {
+    callerChunkEntered = resolve
+  })
+  const callerCloud = await Effect.runPromise(
+    build(
+      async (url, init) => {
+        const targetUrl = String(url)
+        if (targetUrl.endsWith('/manifest')) {
+          return new Response(archive.manifest, {
+            status: 200,
+            headers: { 'content-length': String(archive.manifest.length) }
+          })
+        }
+        callerChunkEntered()
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              callerAbortedInChunk = true
+              reject(new DOMException('Aborted', 'AbortError'))
+            },
+            { once: true }
+          )
+        })
+      },
+      {
+        snapshotRoutes: {
+          origin: 'https://synthetic.convex.site',
+          accountActive: () => activeAccount,
+          sessionToken: async () => 'desktop-session-token'
+        }
+      }
+    ).pipe(Scope.provide(abortingScope))
+  )
+  const callerJoin = callerCloud.joinSource(
+    'workspace',
+    genesis,
+    { credential: 'synthetic-device-credential' },
+    callerAbort.signal
+  )
+  const callerInFlight = Effect.runPromise(
+    Effect.result(callerJoin.readSnapshot(stateDigest, 4096))
+  )
+  await callerEntered
+  callerAbort.abort()
+  const callerOutcome = await callerInFlight
+  assert.equal(callerAbortedInChunk, true)
+  assert.equal(Result.isFailure(callerOutcome), true)
+
+  const scopedJoin = scopedCloud.joinSource('workspace', genesis, {
+    credential: 'synthetic-device-credential'
+  })
+  const inFlight = Effect.runPromise(Effect.result(scopedJoin.readSnapshot(stateDigest, 4096)))
+  await entered
+  await Effect.runPromise(Scope.close(abortingScope, Exit.void))
+  const abortedOutcome = await inFlight
+  assert.equal(abortedInChunk, true)
+  assert.equal(Result.isFailure(abortedOutcome), true)
+  activeAccount = false
+  const postSwitchOutcome = await Effect.runPromise(
+    Effect.result(scopedJoin.readSnapshot(stateDigest, 4096))
+  )
+  assert.equal(Result.isFailure(postSwitchOutcome), true)
+  assert.equal(fetchAfterClose, 0)
+
+  // Open scope with switched account still refuses snapshot reads without calling fetch or sessionToken.
+  let switchedTokenCalls = 0
+  let switchedFetchCalls = 0
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const switchedCloud = yield* build(
+          async () => {
+            switchedFetchCalls++
+            return new Response('', { status: 500 })
+          },
+          {
+            snapshotRoutes: {
+              origin: 'https://synthetic.convex.site',
+              accountActive: () => false,
+              sessionToken: async () => {
+                switchedTokenCalls++
+                return 'new-account-token'
+              }
+            }
+          }
+        )
+        const switchedJoin = switchedCloud.joinSource('workspace', genesis, {
+          credential: 'old-account-device-credential'
+        })
+        const outcome = yield* Effect.result(switchedJoin.readSnapshot(stateDigest, 4096))
+        assert.equal(Result.isFailure(outcome), true)
+      })
+    )
+  )
+  assert.equal(switchedTokenCalls, 0)
+  assert.equal(switchedFetchCalls, 0)
 })
