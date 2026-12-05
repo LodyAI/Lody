@@ -188,12 +188,16 @@ async function server(path: string, args: Record<string, unknown>) {
   }
   if (path === 'e2eeWorkspaces:history') {
     historyReads++;
-    const at = args.after
-      ? Number(String(args.after).split(':')[2])
-      : args.cursor
-        ? Number(args.cursor)
-        : 0;
-    const end = Math.min(w!.records.length, at + 64);
+    const at =
+      args.fromIndex !== undefined
+        ? Number(args.fromIndex)
+        : args.after
+          ? Number(String(args.after).split(':')[2])
+          : args.cursor
+            ? Number(args.cursor)
+            : 0;
+    const pageLimit = args.limit !== undefined ? Number(args.limit) : 64;
+    const end = Math.min(w!.records.length, at + pageLimit);
     const checkpoint = args.checkpoint ?? {
       headHash: hex(view(w!).head.toBytes()),
       length: w!.records.length,

@@ -775,9 +775,52 @@ void test('management ledger transport reuses the cached position for delta read
           ['01', '02']
         )
         assert.deepEqual(historyCalls, [
-          { workspaceId: access.workspaceId },
-          { workspaceId: access.workspaceId, after: 'p1:w:1:first' }
+          { workspaceId: access.workspaceId, fromIndex: 0, limit: 129 },
+          { workspaceId: access.workspaceId, after: 'p1:w:1:first', limit: 129 }
         ])
+      })
+    )
+  )
+})
+
+void test('5D-1: management ledger transport pages past 256 pages sending cursor only on continuations', async () => {
+  const group = stagedGroup()
+  const historyCalls = []
+  const totalPages = 260
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* build(async (_url, init) => {
+          const {
+            path,
+            args: [args]
+          } = JSON.parse(init.body)
+          assert.equal(path, 'e2eeWorkspaces:history')
+          historyCalls.push(args)
+          const index = args.cursor ? Number(args.cursor) : args.fromIndex
+          const next = index + 1
+          return response({
+            workspaceId: access.workspaceId,
+            genesisHash: group.genesis,
+            checkpoint: { length: totalPages, headHash: '04'.repeat(32) },
+            startIndex: index,
+            recordsHex: ['01'],
+            position: `p1:w:${next}:pos`,
+            nextCursor: next < totalPages ? String(next) : null
+          })
+        })
+        const anchor = Result.getOrThrow(Bytes.genesisHash(Buffer.from(group.genesis, 'hex')))
+        const log = client.ledgerLog(access.workspaceId)
+        const result = yield* log.read(anchor)
+        assert.equal(result.records.length, totalPages)
+        assert.equal(historyCalls.length, totalPages)
+        assert.deepEqual(historyCalls[0], {
+          workspaceId: access.workspaceId,
+          fromIndex: 0,
+          limit: 129
+        })
+        assert.deepEqual(historyCalls[1], { workspaceId: access.workspaceId, cursor: '1' })
+        assert.deepEqual(historyCalls[259], { workspaceId: access.workspaceId, cursor: '259' })
       })
     )
   )

@@ -1835,21 +1835,20 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.gen(function* () {
             const after = (yield* status()).position ?? undefined
             let cursor: string | undefined
-            let checkpoint: E2eeWorkspaceHistoryPage['checkpoint'] | undefined
-            for (let pageNumber = 0; pageNumber < 256; pageNumber++) {
+            while (true) {
               if (closing) return yield* fail('closed')
               const page = yield* readHistory({
                 workspaceId,
-                ...(cursor ? { cursor, checkpoint } : after ? { after } : {})
+                ...(cursor ? { cursor } : { limit: 129, ...(after ? { after } : { fromIndex: 0 }) })
               })
-              checkpoint ??= page.checkpoint
               yield* serial.withPermit(
                 Effect.suspend(() => (closing ? Effect.fail(fail('closed')) : ingest(page)))
               )
               if (!page.nextCursor) return undefined
+              if (!page.recordsHex.length || page.nextCursor === cursor)
+                return yield* fail('invalid-ledger')
               cursor = page.nextCursor
             }
-            return yield* fail('invalid-ledger')
           })
         const manage = Effect.fnUntraced(function* (
           command: DesktopE2eeManagementCommand,

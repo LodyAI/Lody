@@ -122,39 +122,47 @@ export const personalLedgerControl = (input: {
           origin,
           expected,
           // Counts the suffix after the verified origin, not the absolute ledger sequence.
-          budget: { maxRecords: 16384, maxBytes: 32 * 1024 * 1024 },
+          budget: { maxRecords: 1_000_000, maxBytes: 32 * 1024 * 1024 },
         }).pipe(Layer.provide(feedDeps))
       );
       const feed = Context.get(services, LedgerFeed);
-      const advanceFeed = Effect.fnUntraced(function* () {
+      const MAX_PAGE_BYTES = 8 * 1024 * 1024;
+      const advanceFeed = Effect.fnUntraced(function* (collectSuffix = false) {
         const suffix: Uint8Array[] = [];
-        let total = 0,
-          count = 0;
-        for (let pageIndex = 0; pageIndex < 256; pageIndex++) {
+        let suffixBytes = 0;
+        while (true) {
           const state = yield* feed.current(),
             page = yield* readAfter(state.offset);
           if (!Array.isArray(page.records) || page.records.length > 129)
             return yield* new LedgerFeedError({ code: 'read-too-large' });
+          let pageBytes = 0;
           for (const record of page.records) {
             if (!(record instanceof Uint8Array))
               return yield* new LedgerFeedError({ code: 'invalid-frame' });
-            total += record.length;
-            count++;
+            pageBytes += record.length;
           }
-          if (count > 16384 || total > 32 * 1024 * 1024)
+          if (pageBytes > MAX_PAGE_BYTES)
             return yield* new LedgerFeedError({ code: 'read-too-large' });
+          if (!page.upToDate && page.records.length === 0 && page.nextOffset === state.offset)
+            return yield* new LedgerFeedError({ code: 'invalid-frame' });
           const added =
             state.bootstrap && page.records.length ? page.records.slice(1) : page.records;
           const length = state.view.length + added.length;
           const head = page.records.length ? hashRecordBytes(page.records.at(-1)) : state.view.head;
           const next = yield* feed.accept(page, { head, length });
-          for (const record of added) suffix.push(new Uint8Array(record));
+          if (collectSuffix) {
+            for (const record of added) {
+              suffixBytes += record.length;
+              if (suffixBytes > 32 * 1024 * 1024)
+                return yield* new LedgerFeedError({ code: 'read-too-large' });
+              suffix.push(new Uint8Array(record));
+            }
+          }
           if (page.upToDate) return { next, suffix };
         }
-        return yield* new LedgerFeedError({ code: 'read-too-large' });
       });
       const refresh = Effect.fnUntraced(function* () {
-        return (yield* advanceFeed()).next;
+        return (yield* advanceFeed(false)).next;
       });
       const readSuffix = Effect.fnUntraced(function* (anchor: Bytes.GenesisHash, base: LedgerView) {
         if (!anchor.equals(genesis)) return yield* new LedgerLogError({});
@@ -170,7 +178,7 @@ export const personalLedgerControl = (input: {
             checkpoint: full.checkpoint,
           };
         }
-        const { next, suffix } = yield* advanceFeed().pipe(
+        const { next, suffix } = yield* advanceFeed(true).pipe(
           Effect.mapError((cause) => new LedgerLogError({ cause }))
         );
         return {

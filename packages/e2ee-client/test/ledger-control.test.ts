@@ -34,6 +34,7 @@ import { encodeCbor } from '../../e2ee-core/src/internal/foundation/cbor';
 import { disposeEpochKey } from '../../e2ee-core/src/internal/foundation/epoch-key';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { personalLedgerControl } from '../src/ledger';
+import { persistedRecoveryLedger } from '../src/recovery-restore';
 import { captureHistoryPages } from '../src/admission';
 import { capturePage } from '../src/runtime-input';
 import { verifyPersonalApproval, type PersonalPairingOffer } from '../src/pairing';
@@ -356,6 +357,156 @@ describe('personalLedgerControl submission recovery', () => {
       if (Result.isFailure(result)) {
         expect((result.failure as { code?: string })?.code).not.toBe('read-too-large');
       }
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('5D-1: resumes paged catch-up from persisted pin after mid-catch-up interruption without re-reading earlier pages', async () => {
+    const fx = await setupLedgerControlFixture('workspace-resume');
+    try {
+      const { LedgerFeedError } = await import('@lody/e2ee-core');
+      fx.records.push(fx.nextRecord);
+      const seenOffsets: string[] = [];
+      let failOnce = true;
+      const feedSource = Layer.succeed(LedgerFeedSource, {
+        readAfter: (offset) =>
+          Effect.suspend(() => {
+            seenOffsets.push(offset);
+            const start = Number(offset.split('/')[1] ?? '0');
+            if (start === fx.records.length && failOnce) {
+              failOnce = false;
+              return Effect.fail(new LedgerFeedError({ code: 'native-unavailable' }));
+            }
+            const slice = fx.records.slice(start, start + 1);
+            const nextPos = start + slice.length;
+            return Effect.succeed({
+              requestOffset: offset,
+              nextOffset: `opaque/${nextPos}`,
+              records: slice,
+              upToDate: nextPos >= fx.records.length && !failOnce,
+            });
+          }),
+      });
+      const log = Layer.succeed(LedgerLog, {
+        read: () => Effect.fail(new LedgerLogError({})),
+        appendCas: () => Effect.fail(new LedgerLogError({})),
+      });
+      const stores = fx.stores('resume');
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ctx = yield* Layer.build(
+              personalLedgerControl({ approval: fx.approval }).pipe(
+                Layer.provide(Layer.mergeAll(stores, feedSource, log))
+              )
+            );
+            const sync = Context.get(ctx, LedgerSync);
+            // First refresh persists page 1 (nextRecord) then fails on the follow-up page.
+            const first = yield* Effect.result(sync.refresh());
+            expect(Result.isFailure(first)).toBe(true);
+            // Second refresh resumes from the persisted pin offset without re-reading fx.initialOffset.
+            const second = yield* sync.refresh();
+            expect(second.view.length).toBe(fx.records.length);
+            expect(seenOffsets).toEqual([
+              fx.initialOffset,
+              `opaque/${fx.records.length}`,
+              `opaque/${fx.records.length}`,
+            ]);
+          })
+        )
+      );
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('5D-2: persistedRecoveryLedger persists progress across interruptions, sends cursor-only continuations, and verifies pre-anchor head', async () => {
+    const fx = await setupLedgerControlFixture('workspace-rec-5d2');
+    try {
+      const allRecords = [...fx.records, fx.nextRecord];
+      const finalHead = hex(hashRecordBytes(allRecords.at(-1)!).toBytes());
+      const mem = new Map<string, Uint8Array>();
+      const local = {
+        read: (key: string) => Effect.sync(() => mem.get(key)?.slice() ?? null),
+        compareAndSwap: (key: string, expected: Uint8Array | null, next: Uint8Array) =>
+          Effect.sync(() => {
+            const cur = mem.get(key) ?? null;
+            const same =
+              cur === null
+                ? expected === null
+                : expected !== null &&
+                  cur.length === expected.length &&
+                  cur.every((b, i) => b === expected[i]);
+            if (!same) return 'Conflict' as const;
+            mem.set(key, next.slice());
+            return 'Committed' as const;
+          }),
+        list: (prefix: string) =>
+          Effect.sync(() =>
+            [...mem.entries()]
+              .filter(([k]) => k.startsWith(prefix))
+              .map(([key, value]) => ({ key, value: value.slice() }))
+          ),
+      };
+      const queries: Array<{ fromIndex?: number; limit?: number; cursor?: string }> = [];
+      let failAtIndex = 1;
+      const readPage = (
+        query: { readonly fromIndex: number; readonly limit: number } | { readonly cursor: string }
+      ) =>
+        Effect.suspend(() => {
+          queries.push(query);
+          const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
+          if (start === failAtIndex) {
+            failAtIndex = -1;
+            return Effect.fail(new Error('network_interrupted'));
+          }
+          const slice = allRecords.slice(start, start + 1);
+          const end = start + slice.length;
+          return Effect.succeed({
+            startIndex: start,
+            recordsHex: slice.map(hex),
+            nextCursor: end < allRecords.length ? String(end) : null,
+            checkpoint: { headHash: finalHead, length: allRecords.length },
+          });
+        });
+
+      const expectedTip = { head: hashRecordBytes(allRecords[0]!), length: 1 };
+      const runOnce = (tip = expectedTip) =>
+        Effect.runPromise(
+          Effect.result(
+            persistedRecoveryLedger({
+              workspaceId: 'workspace-rec-5d2',
+              genesis: fx.f.context.genesis,
+              local,
+              expectedTip: tip,
+              readPage,
+            })()
+          )
+        );
+
+      // First attempt persists index 0 then fails at index 1.
+      const first = await runOnce();
+      expect(Result.isFailure(first)).toBe(true);
+      expect(mem.has('restore-ledger/workspace-rec-5d2/meta')).toBe(true);
+
+      // Second attempt resumes from fromIndex: 1 (never re-reads index 0) and sends cursor-only continuations.
+      const second = await runOnce();
+      expect(Result.isSuccess(second)).toBe(true);
+      if (Result.isSuccess(second)) {
+        expect(second.success.length).toBe(allRecords.length);
+      }
+      expect(queries[0]).toEqual({ fromIndex: 0, limit: 129 });
+      expect(queries[1]).toEqual({ cursor: '1' });
+      expect(queries[2]).toEqual({ fromIndex: 1, limit: 129 });
+      for (const q of queries.slice(3)) {
+        expect('cursor' in q && !('checkpoint' in q)).toBe(true);
+      }
+
+      // Mismatched pre-anchor expectedTip must fail closed with authentication.
+      const badTip = { head: hashRecordBytes(allRecords[1]!), length: 1 };
+      const rejected = await runOnce(badTip);
+      expect(Result.isFailure(rejected)).toBe(true);
     } finally {
       await fx.cleanup();
     }

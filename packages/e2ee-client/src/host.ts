@@ -30,6 +30,7 @@ import {
 import {
   Bytes,
   deviceIdHex,
+  hasVerifiedTip,
   requireLedgerContinuation,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
@@ -436,7 +437,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           let origin: { invitationHex: string; endorser: string } | undefined;
           if (response.history && p.replacing) {
             let cursor: string | null = null;
-            for (let page = 0; page < 256; page++) {
+            while (true) {
               const entries: Effect.Success<
                 ReturnType<ClientPairingOriginalStore['Service']['list']>
               > = yield* pairings.list(p.replacing, cursor, 64);
@@ -459,7 +460,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
                 origin = oldOrigin;
               }
               if (entries.next === null) break;
-              if (page === 255 || entries.next === cursor) return yield* fail('corrupt');
+              if (entries.next === cursor) return yield* fail('corrupt');
               cursor = entries.next;
             }
           }
@@ -579,7 +580,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       let own: PersonalPairingOffer | null = null,
         candidate: PersonalPairingOffer | null = null;
       let cursor: string | null = null;
-      for (let page = 0; page < 256; page++) {
+      while (true) {
         const listed: Effect.Success<ReturnType<ClientPairingOriginalStore['Service']['list']>> =
           yield* pairings.list(current.binding, cursor, 64);
         for (const entry of listed.entries) {
@@ -596,7 +597,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           else if (saved.offer.pairingSessionId === successor) candidate = saved.offer;
         }
         if (listed.next === null) break;
-        if (page === 255 || listed.next === cursor) return yield* fail('corrupt');
+        if (listed.next === cursor) return yield* fail('corrupt');
         cursor = listed.next;
       }
       return { own, candidate, self };
@@ -607,7 +608,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
    * Without that evidence the current or pending identity is reused as before. */
   const accountIdentity = (
     pin: { genesisRecordHex: string; membershipId: string },
-    history?: unknown
+    history?: unknown,
+    verifiedView?: LedgerView
   ) =>
     Effect.gen(function* () {
       const base = accountPairingOffer(platform.scope, pin);
@@ -615,8 +617,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       if (!current) return yield* prepare(base);
       const { own, candidate, self } = yield* accountOriginals(current);
       if (candidate) return yield* prepare(candidate, true, true);
-      if (history !== undefined) {
-        const view = yield* verifyPersonalHistory(base, history);
+      if (verifiedView !== undefined || history !== undefined) {
+        const view = verifiedView ?? (yield* verifyPersonalHistory(base, history));
         if (verifiedAccessLoss(view, deviceIdHex(current.binding.deviceId)))
           return yield* prepare(accountPairingOffer(platform.scope, pin, self), true, false, true);
       }
@@ -705,6 +707,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
               genesisHash: bundle.genesis,
               genesisRecordHex: toHex(bundle.trust.genesisRecord),
               membershipId: bundle.membershipId,
+              trustHead: bundle.trust.head,
+              trustLength: bundle.trust.length,
             }),
           (bundle) => Effect.sync(() => wipeRecoveryPackage(bundle))
         );
@@ -718,25 +722,42 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           offer.membershipId !== pin.membershipId
         )
           return yield* fail('scope-mismatch');
-        const history = yield* input.pages();
-        const initial = yield* verifyPersonalHistory(offer, history);
-        let snapshot = { pages: history, view: initial };
+        const trustTip = {
+          head: Result.getOrThrow(Bytes.recordHash(fromHex(pin.trustHead))),
+          length: pin.trustLength,
+        };
+        const readInitial = () =>
+          input.ledger
+            ? Effect.map(input.ledger(), (view) => ({
+                pages: undefined as import('./admission').PersonalHistoryPages | undefined,
+                view,
+              }))
+            : Effect.flatMap(input.pages(), (pages) =>
+                Effect.map(verifyPersonalHistory(offer, pages), (view) => ({ pages, view }))
+              );
+        let snapshot = yield* readInitial();
+        if (!Result.getOrElse(hasVerifiedTip(snapshot.view, trustTip), () => false))
+          return yield* fail('history-conflict');
+        const initial = snapshot.view;
         let dirty = false;
         const current = () =>
           Effect.gen(function* () {
             if (!dirty) return snapshot.view;
-            const nextPages = yield* input.pages();
-            const nextView = yield* verifyPersonalHistory(offer, nextPages);
-            yield* Effect.fromResult(requireLedgerContinuation(snapshot.view, nextView));
-            snapshot = { pages: nextPages, view: nextView };
+            const next = yield* readInitial();
+            yield* Effect.fromResult(requireLedgerContinuation(snapshot.view, next.view));
+            if (!Result.getOrElse(hasVerifiedTip(next.view, trustTip), () => false))
+              return yield* fail('history-conflict');
+            snapshot = next;
             dirty = false;
-            return nextView;
+            return next.view;
           });
         const user = yield* Effect.fromResult(accountUserId(platform.scope.accountId));
         const member = initial.inspectState().members.get(pin.membershipId);
         if (!member || !member.userId.equals(user)) return yield* fail('scope-mismatch');
         const account = offer.endorser === ACCOUNT_PAIRING_ENDORSER;
-        const p = account ? yield* accountIdentity(pin, history) : yield* prepare(offer);
+        const p = account
+          ? yield* accountIdentity(pin, snapshot.pages, initial)
+          : yield* prepare(offer);
         const lost = account ? null : verifiedAccessLoss(initial, deviceIdHex(p.binding.deviceId));
         if (lost) return yield* Effect.fail(lost);
         const progress = recoveryRestoreProgress(input.local, platform.scope.workspaceId);
@@ -794,7 +815,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         );
         if (result.outcome !== 'Committed') return { outcome: result.outcome, offer };
         if (dirty) yield* current();
-        const approval = yield* acceptHistoryFor(p, snapshot.pages);
+        const approvalPages = snapshot.pages ?? (yield* input.pages());
+        const approval = yield* acceptHistoryFor(p, approvalPages);
         yield* activateReplacement(p, approval);
         // Only the admitted session installs recovered opaque keys, through the same
         // InstalledEpochKeys commitment/protection/readback boundary as normal reception.
@@ -835,7 +857,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       const current = yield* installations.read();
       if (!current) return undefined;
       let cursor: string | null = null;
-      for (let page = 0; page < 256; page++) {
+      while (true) {
         const listed: Effect.Success<ReturnType<ClientPairingOriginalStore['Service']['list']>> =
           yield* pairings.list(current.binding, cursor, 64);
         for (const entry of listed.entries) {
@@ -880,7 +902,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           });
         }
         if (listed.next === null) break;
-        if (page === 255 || listed.next === cursor) return yield* fail('corrupt');
+        if (listed.next === cursor) return yield* fail('corrupt');
         cursor = listed.next;
       }
       return undefined;

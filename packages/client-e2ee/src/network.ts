@@ -419,7 +419,7 @@ export function makePersonalCloudNetwork(
     let fixed: z.infer<typeof checkpoint> | undefined;
     let count = 0,
       size = 0;
-    for (let i = 0; i < 256; i++) {
+    while (true) {
       const page = yield* history({
         ...(credential ? { credential } : {}),
         ...(cursor ? { cursor } : { fromIndex: 0 }),
@@ -442,7 +442,6 @@ export function makePersonalCloudNetwork(
       if (!page.recordsHex.length || page.nextCursor === cursor) return yield* failure();
       cursor = page.nextCursor;
     }
-    return yield* failure();
   });
   const remote: PersonalHostRemote['Service'] = {
     accountId: scope.accountId,
@@ -717,8 +716,10 @@ export function makePersonalCloudNetwork(
             let cursor: string | undefined;
             let fixed: z.infer<typeof checkpoint> | undefined;
             let size = 0;
-            for (let i = 0; i < 256; i++) {
-              const hint = i === 0 && inline?.startIndex === base.length ? inline : undefined;
+            let pageIndex = 0;
+            while (true) {
+              const hint =
+                pageIndex === 0 && inline?.startIndex === base.length ? inline : undefined;
               const page =
                 hint ??
                 (yield* history({
@@ -736,7 +737,7 @@ export function makePersonalCloudNetwork(
               if (base.length + records.length > fixed.length) return yield* failure();
               if (page.nextCursor === null) {
                 // The session's normal feed refresh consumes and verifies this page too.
-                if (i === 0) inline = page;
+                if (pageIndex === 0) inline = page;
                 return {
                   records,
                   checkpoint: {
@@ -745,9 +746,10 @@ export function makePersonalCloudNetwork(
                   },
                 };
               }
+              if (!page.recordsHex.length || page.nextCursor === cursor) return yield* failure();
               cursor = page.nextCursor;
+              pageIndex++;
             }
-            return yield* failure();
           }).pipe(Effect.mapError(() => new LedgerLogError({}))),
         read: (anchor) => {
           if (!anchor.equals(scope.genesis)) return Effect.fail(new LedgerLogError({}));
