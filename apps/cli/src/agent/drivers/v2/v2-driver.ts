@@ -493,6 +493,11 @@ export const assembleV2SessionPorts = (args: {
               configOptionValues: params.initialConfigValues,
               includeSessionConfigInMeta: !capabilities.session.optionsProbe,
             });
+            const systemPrompt = encodeSystemPromptForV2(
+              params.systemPrompt,
+              capabilities,
+              supportsSystemPrompt
+            );
             const res = await connection.forkSession(
               {
                 sessionId: params.sourceSessionId,
@@ -503,6 +508,7 @@ export const assembleV2SessionPorts = (args: {
                   : {}),
                 ...(params.cursorId ? { cursorId: params.cursorId } : {}),
                 ...(initialConfigOptions ? { configOptions: initialConfigOptions } : {}),
+                ...(systemPrompt ? { systemPrompt } : {}),
                 ...(meta ? { _meta: meta } : {}),
               },
               toSendOptions(params.signal)

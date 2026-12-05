@@ -9,6 +9,7 @@ import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import { prependGhShimBinDirToPath } from '@/lib/gh-shim-script';
 import { applyRyugiHostsConfigEnv } from '@/lib/ryugi-host';
 import { ACPSessionId, getServerNow, MachineId, SessionId } from '@lody/shared';
+import { resolveSessionSystemPrompt } from './coordinator-system-prompt';
 import type { CreateAgentConfig, ISession, SessionMonitorRuntimeInfo } from './session-manager';
 import {
   SessionConfig,
@@ -829,6 +830,11 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           },
           modelId: this.config.modelId,
           configOptionValues: this.config.configOptionValues,
+          systemPrompt: resolveSessionSystemPrompt(
+            this.config.coordinator,
+            this.config.coordinatorProfile
+          ),
+          coordinator: this.config.coordinator === 'v1',
           launcher,
           workspaceId: this.config.workspaceId,
           machineId: this.config.machineId as MachineId,
@@ -876,6 +882,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         acpCapabilities = normalizeAcpSessionCapabilities(started.sessionResponse, {
           sessionFork: started.client.supportsSessionFork(),
           sessionTitle: started.client.supportsSessionTitleGeneration(),
+          systemPrompt: started.client.supportsSystemPrompt(),
           rateLimits: started.client.getRateLimitsCapability(),
           acknowledgedSteer: started.client.supportsAcknowledgedSteer(),
           goalActions: started.client.getGoalCapability()?.actions.slice(),

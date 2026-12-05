@@ -1,5 +1,10 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
-import { isMissingHistoryUserTurn } from '@lody/shared';
+import {
+  isMissingHistoryUserTurn,
+  mergeThreadRootsScalar,
+  readSessionBotProfile,
+  readSessionCoordinatorKind,
+} from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import { classifyCapacityFailure } from './acp-error-classification';
 import {
@@ -883,6 +888,7 @@ export type SessionExecutionServiceDeps = {
     sessionFork: boolean;
     acknowledgedSteer: boolean;
     sessionTitle?: boolean;
+    systemPrompt?: boolean;
     rateLimits?: LodyRateLimitsCapability;
     goalActions?: SessionGoalAction[];
     modelReasoningEfforts?: Record<string, string[]>;
@@ -5778,6 +5784,10 @@ export class SessionExecutionService {
                       return;
                     }
                   }
+                  const batchThreadRoots = mergeThreadRootsScalar(
+                    undefined,
+                    members.map((member) => member.originThreadId)
+                  );
                   await backend.applyHistoryAction({
                     kind: 'upsert-turn',
                     beforeTurnId: batchBeforeTurnId,
@@ -5787,6 +5797,7 @@ export class SessionExecutionService {
                       author: { v: 1, kind: 'system' },
                       userId: batch.userId,
                       timestamp: batchTimestamp,
+                      ...(batchThreadRoots ? { threadRoots: batchThreadRoots } : {}),
                       finished: true,
                       fileDiff: [],
                       items: [
@@ -7686,6 +7697,8 @@ export class SessionExecutionService {
       const restoreBranch = project?.branch?.trim() || meta?.baseBranch?.trim() || undefined;
       const restoreConfig: SessionConfig = {
         projectRun: meta?.projectRun,
+        coordinator: readSessionCoordinatorKind(meta),
+        coordinatorProfile: readSessionBotProfile(meta) ?? undefined,
         sessionId,
         agentConfigId: meta?.agentConfigId,
         codexAuth: storedLaunchConfig.config?.codexAuth,
@@ -8636,6 +8649,8 @@ export class SessionExecutionService {
     const sessionConfig: SessionConfig = {
       sessionId,
       workspaceId,
+      coordinator: readSessionCoordinatorKind(existingMeta),
+      coordinatorProfile: readSessionBotProfile(existingMeta) ?? undefined,
       agentCliType: acpSessionConfig.cliType,
       agentType: acpSessionConfig.agentType,
       modelId: acpSessionConfig.modelId,
@@ -9640,6 +9655,7 @@ export class SessionExecutionService {
         capabilities.goalActions,
         {
           sessionTitle: capabilities.sessionTitle,
+          systemPrompt: capabilities.systemPrompt,
           rateLimits: capabilities.rateLimits,
           modelCapabilities: capabilities.modelCapabilities,
         }
@@ -10162,6 +10178,7 @@ export class SessionExecutionService {
         sessionFork,
         acknowledgedSteer,
         sessionTitle,
+        systemPrompt,
         rateLimits,
         goalActions,
         modelReasoningEfforts,
@@ -10248,6 +10265,7 @@ export class SessionExecutionService {
         {
           signal: options.signal,
           sessionTitle,
+          systemPrompt,
           rateLimits,
           modelCapabilities,
           authMethods: advertisedAuthMethods,

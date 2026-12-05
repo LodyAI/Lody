@@ -1,4 +1,9 @@
-import { resolveSessionConversationConfig, type MemoryBinding } from '@lody/shared';
+import {
+  readSessionBotProfile,
+  readSessionCoordinatorKind,
+  resolveSessionConversationConfig,
+  type MemoryBinding,
+} from '@lody/shared';
 import {
   buildPendingUserHistoryEntry,
   getServerNow,
@@ -598,6 +603,8 @@ export class SessionEditAndResendService {
         agentConfigId: meta.agentConfigId,
         agentCliType: meta.cliType,
         agentType: meta.agentType,
+        coordinator: readSessionCoordinatorKind(meta),
+        coordinatorProfile: readSessionBotProfile(meta) ?? undefined,
         memory,
         mcpServerIds,
         customAcp: agentConfig.customAcp,

@@ -155,6 +155,8 @@ export function useSessionDoc(
       preview: undefined,
       externalHistoryCursor: undefined,
       acpRuntimeConfig: undefined,
+      workItems: {},
+      triggers: {},
     }),
     [sessionId]
   );

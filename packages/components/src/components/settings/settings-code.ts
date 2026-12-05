@@ -40,6 +40,9 @@ export const loadHarness = settingsCodeLoader(() =>
     default: module.WorkspaceHarness,
   }))
 );
+export const loadBotSetting = settingsCodeLoader(() =>
+  import('./bot-setting').then((module) => ({ default: module.BotSetting }))
+);
 export const loadIntegrationsSettingsComponent = settingsCodeLoader(() =>
   import('./integrations-setting').then((module) => ({
     default: module.IntegrationsSettingsComponent,
@@ -89,6 +92,7 @@ const panels = {
   agents: loadMachineAgentSettings,
   machines: loadMachineAgentSettings,
   'lody-agent': loadHarness,
+  bot: loadBotSetting,
   memory: loadMemorySetting,
   'agent-roles': loadAgentRolesSetting,
   'prompt-shortcuts': loadPromptShortcutsSetting,

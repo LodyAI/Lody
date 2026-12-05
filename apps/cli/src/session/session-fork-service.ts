@@ -1,6 +1,8 @@
 import { toShared } from '@/platform/process-options';
 import {
   getServerNow,
+  readSessionBotProfile,
+  readSessionCoordinatorKind,
   resolveForkableAcpOrigin,
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
@@ -753,6 +755,8 @@ export class SessionForkService {
       agentConfigId: source.agentConfigId,
       agentCliType: source.cliType,
       agentType: source.agentType,
+      coordinator: readSessionCoordinatorKind(source),
+      coordinatorProfile: readSessionBotProfile(source) ?? undefined,
       memory: resolveSessionConversationConfig(history).memory,
       mcpServerIds: resolveSessionMcpSelection(history),
       customAcp: agentConfig.customAcp,
@@ -942,6 +946,7 @@ export class SessionForkService {
       repoFullName: targetRepoFullName,
       baseBranch: branch,
       isWorktree: true,
+      ...(source.coordinator ? { coordinator: source.coordinator } : {}),
     };
     const marker: SessionForkOperationMarker = {
       version: 1,
@@ -1072,6 +1077,7 @@ export class SessionForkService {
         historyBackend: source.historyBackend,
         agentConfigId: source.agentConfigId!,
       }),
+      ...(source.coordinator ? { coordinator: source.coordinator } : {}),
       project: source.project,
       repoFullName: source.repoFullName,
       baseBranch: source.baseBranch,
@@ -1082,6 +1088,7 @@ export class SessionForkService {
         ? { agentRoleId: source.agentRoleId, agentRoleRevision: source.agentRoleRevision }
         : {}),
       ...(spec.targetPlacement ? { childSessionPlacement: spec.targetPlacement } : {}),
+      ...(source.coordinator ? { coordinator: source.coordinator } : {}),
     };
 
     if (spec.authorizeWorkflow) await spec.authorizeWorkflow();
