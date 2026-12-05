@@ -183,7 +183,7 @@ const BUILTIN_BUB_CAPABILITY_SOURCE_VERSION = 'builtin-bub:acp';
 const BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION = 'builtin-dimcode:local-acp';
 // This identifies the delivered connector; ACP initialize identifies the running service.
 const SORBET_ACP_PACKAGE_NAME = '@sorbetai/acp';
-const SORBET_ACP_VERSION = '0.1.0-alpha.34';
+const SORBET_ACP_VERSION = '0.1.0-alpha.41';
 
 // Serve npx launches from the local cache when the package is already
 // installed; go to the registry only on a cache miss. Registry agent specs are
@@ -328,7 +328,7 @@ function resolveSorbetStdioEntry(): string {
     // Report the installation failure below; never download a substitute runtime.
   }
   throw new Error(
-    'Bundled Sorbet runtime is missing. Reinstall this Lody version to restore @sorbetai/acp@0.1.0-alpha.34.'
+    'Bundled Sorbet runtime is missing. Reinstall this Lody version to restore @sorbetai/acp@0.1.0-alpha.41.'
   );
 }
 
