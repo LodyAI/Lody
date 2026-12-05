@@ -734,11 +734,108 @@ async function openWorkspace(
   }
 }
 
+export function makeSegmentedBeforeAnchorBackfill(options: {
+  readonly workspaceId: string;
+  readonly genesisHex: string;
+  readonly credential: string;
+  readonly getHistory: CloudE2eePort['getHistory'];
+  readonly ledger: () => Effect.Effect<import('@lody/e2ee-core/protocol').LedgerView, unknown>;
+  readonly forkJournal: () => import('./realtime-journal').RealtimeJournal;
+  readonly pageLimit?: number;
+  readonly signal?: AbortSignal;
+}) {
+  const limit = options.pageLimit ?? 256;
+  return (position: number) =>
+    Effect.gen(function* () {
+      const view = yield* options.ledger();
+      const progressScope = {
+        workspaceId: options.workspaceId,
+        genesis: options.genesisHex,
+        targetPosition: position,
+      };
+      const saved = options.forkJournal().readBackfillProgress(progressScope);
+      let nextIndex = saved ? saved.nextIndex : position;
+      let cursor: string | null = saved ? saved.cursor : null;
+      const hashByPosition = new Map<number, string>(
+        saved ? Object.entries(saved.verifiedHashes).map(([k, v]) => [Number(k), v]) : []
+      );
+      const { Bytes, decodeRecord, hashRecordBytes } = yield* Effect.promise(
+        () => import('@lody/e2ee-core/protocol')
+      );
+      for (let pageCount = 0; pageCount < 256 && nextIndex < view.length; pageCount++) {
+        const historyPage = yield* Effect.tryPromise({
+          try: () =>
+            options.getHistory(
+              cursor
+                ? { workspaceId: options.workspaceId, credential: options.credential, cursor }
+                : {
+                    workspaceId: options.workspaceId,
+                    credential: options.credential,
+                    fromIndex: nextIndex,
+                    limit,
+                  },
+              options.signal
+            ),
+          catch: () => null,
+        });
+        if (!historyPage || historyPage.recordsHex.length === 0) return null;
+        for (let idx = 0; idx < historyPage.recordsHex.length; idx++) {
+          const pos = historyPage.startIndex + idx;
+          if (pos < position || pos >= view.length) continue;
+          const raw = bytes(historyPage.recordsHex[idx]!);
+          const actual = hex(hashRecordBytes(raw).toBytes());
+          if (pos > position) {
+            const decoded = decodeRecord(raw);
+            const priorHash = hashByPosition.get(pos - 1);
+            if (
+              Result.isFailure(decoded) ||
+              decoded.success.body.type !== 'ordinary' ||
+              !priorHash ||
+              hex(decoded.success.body.previousHash.toBytes()) !== priorHash
+            ) {
+              return null;
+            }
+          }
+          hashByPosition.set(pos, actual);
+        }
+        nextIndex = historyPage.startIndex + historyPage.recordsHex.length;
+        cursor = historyPage.nextCursor;
+        options.forkJournal().saveBackfillProgress({
+          ...progressScope,
+          nextIndex,
+          cursor,
+          verifiedHashes: Object.fromEntries(
+            [...hashByPosition.entries()].map(([k, v]) => [String(k), v])
+          ),
+        });
+        if (!cursor) break;
+      }
+      if (nextIndex < view.length) return null;
+      const headAtTip = hashByPosition.get(view.length - 1);
+      const targetHash = hashByPosition.get(position);
+      if (!headAtTip || !targetHash || headAtTip !== hex(view.head.toBytes())) return null;
+      options.forkJournal().clearBackfillProgress(progressScope);
+      return Result.getOrThrow(Bytes.recordHash(bytes(targetHash)));
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
+}
+
 export function makeForkClaimFeatureHandler(
   applyForkClaimResolution: (
     envelopeBytes: Uint8Array
   ) => Promise<import('./execution-authorization').ForkClaimResolutionOutcome>,
-  handleFeature?: EncryptedFeatureHandler
+  handleFeature?: EncryptedFeatureHandler,
+  listPendingOwnerConflicts?: () => Promise<{
+    readonly workspaceId: string;
+    readonly genesis: string;
+    readonly targetMachineDeviceId: string;
+    readonly conflicts: ReadonlyArray<{
+      readonly conflictSignerDeviceId: string;
+      readonly conflictPosition: number;
+      readonly localHead: string;
+      readonly claimedHead: string;
+      readonly recordedAt: number;
+    }>;
+  }>
 ): EncryptedFeatureHandler {
   return async (request, context) => {
     if (request.method === 'machine/resolve-fork-claim') {
@@ -754,6 +851,19 @@ export function makeForkClaimFeatureHandler(
             },
           }
         : { ok: false, error: outcome.reason, code: outcome.reason };
+    }
+    if (request.method === 'machine/list-fork-conflicts' && listPendingOwnerConflicts) {
+      const listing = await listPendingOwnerConflicts();
+      return {
+        ok: true,
+        result: {
+          type: 'machine/list-fork-conflicts',
+          workspaceId: listing.workspaceId,
+          genesis: listing.genesis,
+          targetMachineDeviceId: listing.targetMachineDeviceId,
+          conflicts: [...listing.conflicts],
+        },
+      };
     }
     if (!handleFeature) return { ok: false, error: 'not_supported', code: 'not_supported' };
     return handleFeature(request, context);
@@ -939,52 +1049,15 @@ async function openWorkspaceOwned(
         cloud: options.cloud,
         forkJournal,
         onUnknownLedgerClaim: () => onUnknownClaimHook?.(),
-        backfillBeforeAnchor: (position) =>
-          Effect.gen(function* () {
-            const view = yield* runtime.executionLedger();
-            const collected = new Map<number, Uint8Array>();
-            let cursor: string | null = null;
-            for (let pageCount = 0; pageCount < 256; pageCount++) {
-              const historyPage = yield* Effect.tryPromise({
-                try: () =>
-                  options.cloud.getHistory(
-                    {
-                      workspaceId: options.workspaceId,
-                      credential,
-                      ...(cursor ? { cursor } : {}),
-                    },
-                    options.signal
-                  ),
-                catch: () => null,
-              });
-              if (!historyPage) return null;
-              for (let idx = 0; idx < historyPage.recordsHex.length; idx++) {
-                const pos = historyPage.startIndex + idx;
-                if (pos >= position && pos < view.length) {
-                  collected.set(pos, bytes(historyPage.recordsHex[idx]!));
-                }
-              }
-              if (historyPage.startIndex + historyPage.recordsHex.length >= view.length) break;
-              if (!historyPage.nextCursor) break;
-              cursor = historyPage.nextCursor;
-            }
-            const { decodeRecord, hashRecordBytes } = yield* Effect.promise(
-              () => import('@lody/e2ee-core/protocol')
-            );
-            let cursorHash = view.head;
-            for (let pos = view.length - 1; pos >= position; pos--) {
-              const raw = collected.get(pos);
-              if (!raw) return null;
-              const actual = hashRecordBytes(raw);
-              if (!actual.equals(cursorHash)) return null;
-              if (pos === position) return actual;
-              const decoded = decodeRecord(raw);
-              if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary')
-                return null;
-              cursorHash = decoded.success.body.previousHash;
-            }
-            return null;
-          }).pipe(Effect.catch(() => Effect.succeed(null))),
+        backfillBeforeAnchor: makeSegmentedBeforeAnchorBackfill({
+          workspaceId: options.workspaceId,
+          genesisHex: binding.genesisHash,
+          credential,
+          getHistory: (input, signal) => options.cloud.getHistory(input, signal),
+          ledger: () => runtime.executionLedger(),
+          forkJournal,
+          signal: options.signal,
+        }),
         sessionSharing: (requester, sessionId, sessionOwnerUserId) =>
           Effect.gen(function* () {
             const state = (yield* runtime.executionLedger()).inspectState();
@@ -1626,6 +1699,7 @@ async function openWorkspaceOwned(
             confirmRead();
             authorityConfirmedAt = startedAt;
             hooks.onAuthorityConfirmed?.(startedAt);
+            onVerifiedLedgerRetryHook?.();
           }
         }
         let waitingForKey = false;
@@ -2103,7 +2177,8 @@ async function openWorkspaceOwned(
           const resolveForkClaimFeature = makeForkClaimFeatureHandler(
             (envelopeBytes) =>
               run(opened.executionAuthorization.applyForkClaimResolution(envelopeBytes)),
-            handleFeature
+            handleFeature,
+            () => run(opened.executionAuthorization.listPendingOwnerConflicts())
           );
           let attempts = 0;
           rpcFiber = yield* Effect.forkIn(

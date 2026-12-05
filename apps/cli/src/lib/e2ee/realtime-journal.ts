@@ -281,7 +281,7 @@ export class RealtimeJournal {
           CREATE TABLE pending_reset (id INTEGER PRIMARY KEY CHECK(id = 1),
             archive_path TEXT NOT NULL, replacement_id TEXT NOT NULL, reason TEXT NOT NULL);
           PRAGMA user_version = 1;`);
-      } else if (version !== 1 && version !== 2 && version !== 3 && version !== 4)
+      } else if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5)
         throw new Error('Unsupported realtime journal control store');
       if (version === 0 || version === 1) {
         database.exec(`CREATE TABLE IF NOT EXISTS derived_claims (
@@ -323,6 +323,18 @@ export class RealtimeJournal {
           recorded_at INTEGER NOT NULL,
           PRIMARY KEY (workspace_id, genesis, signer_device_id, ledger_position, claimed_head)
         ) WITHOUT ROWID; PRAGMA user_version = 4;`);
+      }
+      if (version === 0 || version === 1 || version === 2 || version === 3 || version === 4) {
+        database.exec(`CREATE TABLE IF NOT EXISTS fork_backfill_progress (
+          workspace_id TEXT NOT NULL,
+          genesis TEXT NOT NULL,
+          target_position INTEGER NOT NULL CHECK(typeof(target_position) = 'integer' AND target_position >= 0),
+          next_index INTEGER NOT NULL CHECK(typeof(next_index) = 'integer' AND next_index >= 0),
+          cursor TEXT,
+          verified_hashes_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (workspace_id, genesis, target_position)
+        ) WITHOUT ROWID; PRAGMA user_version = 5;`);
       }
       const result = body(database);
       // A confirmed main commit stays successful even if its handle cannot close.
@@ -928,6 +940,107 @@ export class RealtimeJournal {
         parsed.ledgerPosition,
         parsed.claimedHead
       );
+    });
+  }
+
+  readBackfillProgress(scope: {
+    readonly workspaceId: string;
+    readonly genesis: string;
+    readonly targetPosition: number;
+  }): {
+    readonly nextIndex: number;
+    readonly cursor: string | null;
+    readonly verifiedHashes: Record<string, string>;
+  } | null {
+    const parsed = z
+      .object({
+        workspaceId: z.string().min(1),
+        genesis: hex64,
+        targetPosition: z.number().int().nonnegative().safe(),
+      })
+      .parse(scope);
+    return this.withControl((db) => {
+      const raw = db
+        .prepare(
+          `SELECT next_index, cursor, verified_hashes_json FROM fork_backfill_progress
+           WHERE workspace_id = ? AND genesis = ? AND target_position = ?`
+        )
+        .get(parsed.workspaceId, parsed.genesis, parsed.targetPosition);
+      if (raw === undefined) return null;
+      const row = z
+        .object({
+          next_index: z.number().int().nonnegative().safe(),
+          cursor: z.string().nullable(),
+          verified_hashes_json: z.string(),
+        })
+        .parse(raw);
+      return {
+        nextIndex: row.next_index,
+        cursor: row.cursor,
+        verifiedHashes: z
+          .record(z.string(), z.string())
+          .parse(JSON.parse(row.verified_hashes_json)),
+      };
+    });
+  }
+
+  saveBackfillProgress(input: {
+    readonly workspaceId: string;
+    readonly genesis: string;
+    readonly targetPosition: number;
+    readonly nextIndex: number;
+    readonly cursor: string | null;
+    readonly verifiedHashes: Record<string, string>;
+  }): void {
+    const parsed = z
+      .object({
+        workspaceId: z.string().min(1),
+        genesis: hex64,
+        targetPosition: z.number().int().nonnegative().safe(),
+        nextIndex: z.number().int().nonnegative().safe(),
+        cursor: z.string().nullable(),
+        verifiedHashes: z.record(z.string(), z.string()),
+      })
+      .parse(input);
+    this.withControl((db) => {
+      db.prepare(
+        `INSERT INTO fork_backfill_progress (
+          workspace_id, genesis, target_position, next_index, cursor, verified_hashes_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace_id, genesis, target_position)
+        DO UPDATE SET next_index = excluded.next_index,
+          cursor = excluded.cursor,
+          verified_hashes_json = excluded.verified_hashes_json,
+          updated_at = excluded.updated_at`
+      ).run(
+        parsed.workspaceId,
+        parsed.genesis,
+        parsed.targetPosition,
+        parsed.nextIndex,
+        parsed.cursor,
+        JSON.stringify(parsed.verifiedHashes),
+        timestamp.parse(this.now())
+      );
+    });
+  }
+
+  clearBackfillProgress(scope: {
+    readonly workspaceId: string;
+    readonly genesis: string;
+    readonly targetPosition: number;
+  }): void {
+    const parsed = z
+      .object({
+        workspaceId: z.string().min(1),
+        genesis: hex64,
+        targetPosition: z.number().int().nonnegative().safe(),
+      })
+      .parse(scope);
+    this.withControl((db) => {
+      db.prepare(
+        `DELETE FROM fork_backfill_progress
+         WHERE workspace_id = ? AND genesis = ? AND target_position = ?`
+      ).run(parsed.workspaceId, parsed.genesis, parsed.targetPosition);
     });
   }
 

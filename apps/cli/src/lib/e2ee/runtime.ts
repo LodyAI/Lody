@@ -669,7 +669,12 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               return yield* failure('local-evidence-conflict');
           }
           // A concurrent refresh may have already accepted exactly these bytes.
-          if (!state.bootstrap && length <= start) return yield* status();
+          if (!state.bootstrap && length <= start) {
+            if (page.nextCursor === null) {
+              options.onVerifiedLedger?.(yield* verified.current(), executionGeneration);
+            }
+            return yield* status();
+          }
           yield* feed
             .accept(
               {

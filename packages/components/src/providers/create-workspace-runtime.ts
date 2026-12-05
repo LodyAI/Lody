@@ -7036,6 +7036,27 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   } finally {
     deps.signal?.removeEventListener('abort', abortInitialization);
   }
+  const getForkClaimRpc = async () => {
+    const { createMachineForkClaimRpc } = await import('./encrypted-dispatch-legacy');
+    return createMachineForkClaimRpc({
+      workspaceId,
+      ensureEncryptedRpc,
+      ...(deps.e2ee?.signForkClaimResolution
+        ? { signForkClaimResolution: deps.e2ee.signForkClaimResolution }
+        : {}),
+    });
+  };
+  const requestMachineListForkConflicts: NonNullable<
+    WorkspaceRuntime['requestMachineListForkConflicts']
+  > = async (targetMachineId, options) =>
+    (await getForkClaimRpc()).requestMachineListForkConflicts(targetMachineId, options);
+  const requestMachineResolveForkClaim: NonNullable<
+    WorkspaceRuntime['requestMachineResolveForkClaim']
+  > = async (input) => (await getForkClaimRpc()).requestMachineResolveForkClaim(input);
+  const resolveMachinePendingForkConflicts: NonNullable<
+    WorkspaceRuntime['resolveMachinePendingForkConflicts']
+  > = async (targetMachineId, options) =>
+    (await getForkClaimRpc()).resolveMachinePendingForkConflicts(targetMachineId, options);
   return {
     workspaceSlug: deps.workspaceSlug,
     workspaceId,
@@ -7227,43 +7248,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetHostSettings,
     requestMemoryProvider,
     requestMachinePiExtensions,
-    requestMachineResolveForkClaim: async (input: {
-      readonly targetMachineId: string;
-      readonly targetMachineDeviceIdHex: string;
-      readonly conflictSignerDeviceIdHex: string;
-      readonly conflictPosition: number;
-      readonly localHeadHex: string;
-      readonly claimedHeadHex: string;
-      readonly requestIdHex?: string;
-      readonly timeoutMs?: number;
-      readonly signal?: AbortSignal;
-    }) => {
-      if (!deps.e2ee?.signForkClaimResolution) throw new Error('e2ee_rpc_unavailable');
-      const requestIdHex = input.requestIdHex ?? globalThis.crypto.randomUUID().replaceAll('-', '');
-      const { envelopeHex } = await deps.e2ee.signForkClaimResolution({
-        targetMachineDeviceIdHex: input.targetMachineDeviceIdHex,
-        conflictSignerDeviceIdHex: input.conflictSignerDeviceIdHex,
-        conflictPosition: input.conflictPosition,
-        localHeadHex: input.localHeadHex,
-        claimedHeadHex: input.claimedHeadHex,
-        requestIdHex,
-      });
-      const dispatch = await ensureEncryptedRpc();
-      if (!dispatch) throw new Error('e2ee_rpc_unavailable');
-      return dispatch.requestFeature(
-        {
-          workspaceId,
-          machineId: input.targetMachineId,
-          method: 'machine/resolve-fork-claim',
-          params: { envelopeHex },
-          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        },
-        {
-          requestId: requestIdHex,
-          ...(input.signal ? { signal: input.signal } : {}),
-        }
-      );
-    },
+    requestMachineListForkConflicts,
+    requestMachineResolveForkClaim,
+    resolveMachinePendingForkConflicts,
     requestPlugin,
     dispose,
   };

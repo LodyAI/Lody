@@ -474,3 +474,121 @@ export function createEncryptedDispatchLegacy(options: {
     },
   };
 }
+
+export function createMachineForkClaimRpc(options: {
+  readonly workspaceId: string;
+  readonly ensureEncryptedRpc: () => Promise<
+    Pick<ReturnType<typeof createEncryptedDispatchLegacy>, 'requestFeature'> | undefined
+  >;
+  readonly signForkClaimResolution?: (input: {
+    readonly targetMachineDeviceIdHex: string;
+    readonly conflictSignerDeviceIdHex: string;
+    readonly conflictPosition: number;
+    readonly localHeadHex: string;
+    readonly claimedHeadHex: string;
+    readonly requestIdHex?: string;
+  }) => Promise<{ readonly envelopeHex: string }>;
+}) {
+  const requestMachineListForkConflicts = async (
+    targetMachineId: string,
+    callOptions?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ): Promise<LocalMachineRpcResponse> => {
+    const dispatch = await options.ensureEncryptedRpc();
+    if (!dispatch) throw new Error('e2ee_rpc_unavailable');
+    return dispatch.requestFeature(
+      {
+        workspaceId: options.workspaceId,
+        machineId: targetMachineId,
+        method: 'machine/list-fork-conflicts',
+        params: {},
+        ...(callOptions?.timeoutMs !== undefined ? { timeoutMs: callOptions.timeoutMs } : {}),
+      },
+      {
+        requestId: globalThis.crypto.randomUUID().replaceAll('-', ''),
+        ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
+      }
+    );
+  };
+  const requestMachineResolveForkClaim = async (input: {
+    readonly targetMachineId: string;
+    readonly targetMachineDeviceIdHex: string;
+    readonly conflictSignerDeviceIdHex: string;
+    readonly conflictPosition: number;
+    readonly localHeadHex: string;
+    readonly claimedHeadHex: string;
+    readonly requestIdHex?: string;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<LocalMachineRpcResponse> => {
+    if (!options.signForkClaimResolution) throw new Error('e2ee_rpc_unavailable');
+    const requestIdHex = input.requestIdHex ?? globalThis.crypto.randomUUID().replaceAll('-', '');
+    const { envelopeHex } = await options.signForkClaimResolution({
+      targetMachineDeviceIdHex: input.targetMachineDeviceIdHex,
+      conflictSignerDeviceIdHex: input.conflictSignerDeviceIdHex,
+      conflictPosition: input.conflictPosition,
+      localHeadHex: input.localHeadHex,
+      claimedHeadHex: input.claimedHeadHex,
+      requestIdHex,
+    });
+    const dispatch = await options.ensureEncryptedRpc();
+    if (!dispatch) throw new Error('e2ee_rpc_unavailable');
+    return dispatch.requestFeature(
+      {
+        workspaceId: options.workspaceId,
+        machineId: input.targetMachineId,
+        method: 'machine/resolve-fork-claim',
+        params: { envelopeHex },
+        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      },
+      {
+        requestId: requestIdHex,
+        ...(input.signal ? { signal: input.signal } : {}),
+      }
+    );
+  };
+  const resolveMachinePendingForkConflicts = async (
+    targetMachineId: string,
+    callOptions?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ): Promise<{
+    readonly resolved: number;
+    readonly pendingOwnerConflicts: number;
+    readonly resumed: boolean;
+  }> => {
+    const listResponse = await requestMachineListForkConflicts(targetMachineId, callOptions);
+    if (
+      !listResponse.ok ||
+      !('type' in listResponse.result) ||
+      listResponse.result.type !== 'machine/list-fork-conflicts' ||
+      !listResponse.result.targetMachineDeviceId
+    ) {
+      throw new Error('e2ee_fork_conflicts_unavailable');
+    }
+    let resolved = 0;
+    let pendingOwnerConflicts = listResponse.result.conflicts.length;
+    let resumed = false;
+    for (const conflict of listResponse.result.conflicts) {
+      const res = await requestMachineResolveForkClaim({
+        targetMachineId,
+        targetMachineDeviceIdHex: listResponse.result.targetMachineDeviceId,
+        conflictSignerDeviceIdHex: conflict.conflictSignerDeviceId,
+        conflictPosition: conflict.conflictPosition,
+        localHeadHex: conflict.localHead,
+        claimedHeadHex: conflict.claimedHead,
+        ...(callOptions?.timeoutMs !== undefined ? { timeoutMs: callOptions.timeoutMs } : {}),
+        ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
+      });
+      if (!res.ok || !('type' in res.result) || res.result.type !== 'machine/resolve-fork-claim') {
+        throw new Error(res.ok ? 'e2ee_fork_resolution_invalid' : res.error);
+      }
+      if (res.result.outcome === 'resolved') resolved += 1;
+      pendingOwnerConflicts = res.result.pendingOwnerConflicts;
+      resumed = resumed || res.result.resumed;
+    }
+    return { resolved, pendingOwnerConflicts, resumed };
+  };
+  return {
+    requestMachineListForkConflicts,
+    requestMachineResolveForkClaim,
+    resolveMachinePendingForkConflicts,
+  };
+}

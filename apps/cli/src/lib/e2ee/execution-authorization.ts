@@ -474,7 +474,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       const state = view.inspectState();
       const ownMachine = deviceByTransportKey(state, self);
       if (!ownMachine || !state.members.has(hex(ownMachine.membershipId.toBytes()))) {
-        return { authorized: false as const, ownerMembership: false as const };
+        return { status: 'denied' as const };
       }
       const activeSigner = state.devices.get(deviceIdHex(signerDeviceId));
       if (
@@ -482,27 +482,33 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         activeSigner.kind === 'recovery' ||
         !state.members.has(hex(activeSigner.membershipId.toBytes()))
       ) {
-        return { authorized: false as const, ownerMembership: false as const };
+        return { status: 'denied' as const };
       }
       const signerKey = Bytes.signingPublicKey(activeSigner.keyBundle.transportPublicKey);
       if (Result.isFailure(signerKey)) {
-        return { authorized: false as const, ownerMembership: false as const };
+        return { status: 'denied' as const };
       }
       const perms = contentPermissions(view, signerKey.success);
       if (Result.isFailure(perms) || !perms.success.mayWriteDocument) {
-        return { authorized: false as const, ownerMembership: false as const };
+        return { status: 'denied' as const };
       }
       if (activeSigner.membershipId.equals(ownMachine.membershipId)) {
-        return { authorized: true as const, ownerMembership: true as const };
+        return { status: 'authorized' as const, ownerMembership: true as const };
       }
       if (!options.sharing) {
-        return { authorized: false as const, ownerMembership: false as const };
+        return { status: 'denied' as const };
       }
-      const shared = yield* options
-        .sharing(hex(activeSigner.keyBundle.transportPublicKey), localProjectId)
-        .pipe(Effect.orElseSucceed(() => ({ allowed: false })));
+      const sharedResult = yield* Effect.result(
+        options.sharing(hex(activeSigner.keyBundle.transportPublicKey), localProjectId)
+      );
+      if (Result.isFailure(sharedResult)) {
+        return { status: 'unavailable' as const };
+      }
+      if (!sharedResult.success.allowed) {
+        return { status: 'denied' as const };
+      }
       return {
-        authorized: shared.allowed,
+        status: 'authorized' as const,
         ownerMembership: false as const,
       };
     });
@@ -523,8 +529,21 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         input.signerDeviceId,
         input.localProjectId
       );
-      if (!authority.authorized) {
-        return { status: 'conflict' as const, ownerMembership: false, halted: false };
+      if (authority.status === 'unavailable') {
+        return {
+          status: 'conflict' as const,
+          ownerMembership: false,
+          halted: false,
+          settled: false,
+        };
+      }
+      if (authority.status === 'denied') {
+        return {
+          status: 'conflict' as const,
+          ownerMembership: false,
+          halted: false,
+          settled: true,
+        };
       }
       const signerIdHex = deviceIdHex(input.signerDeviceId);
       let halted = false;
@@ -549,7 +568,12 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         grants.clear();
         options.onForkHalt?.();
       }
-      return { status: 'conflict' as const, ownerMembership: authority.ownerMembership, halted };
+      return {
+        status: 'conflict' as const,
+        ownerMembership: authority.ownerMembership,
+        halted,
+        settled: true,
+      };
     });
 
     const scheduleBackgroundVerification = (
@@ -601,14 +625,16 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           const refreshed = yield* refreshOnce;
           if (closed || !refreshed) return;
           const view = yield* options.runtime.executionLedger();
-          yield* recordVerifiedConflict(view, input, backfilledHash);
-          options.forkJournal?.().deletePendingLedgerClaim({
-            workspaceId: options.workspaceId,
-            genesis: genesisHex,
-            signerDeviceId: deviceIdHex(input.signerDeviceId),
-            ledgerPosition: input.ledgerPosition,
-            claimedHead: hex(input.ledgerHead.toBytes()),
-          });
+          const recorded = yield* recordVerifiedConflict(view, input, backfilledHash);
+          if (recorded.settled) {
+            options.forkJournal?.().deletePendingLedgerClaim({
+              workspaceId: options.workspaceId,
+              genesis: genesisHex,
+              signerDeviceId: deviceIdHex(input.signerDeviceId),
+              ledgerPosition: input.ledgerPosition,
+              claimedHead: hex(input.ledgerHead.toBytes()),
+            });
+          }
         }).pipe(Effect.ignore)
       );
     };
@@ -680,9 +706,28 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       }
       const refreshed = yield* refreshOnce;
       if (!refreshed) {
-        const reason = classified.status === 'unknown' ? classified.reason : 'pending-verification';
-        scheduleBackgroundVerification(genesisHex, input, reason);
-        return { status: 'unknown', reason };
+        if (classified.status === 'conflict') {
+          if (
+            input.ledgerPosition < view.length - 1 &&
+            options.runtime.resolveVerifiedHistoricalHash
+          ) {
+            const resolved = yield* options.runtime.resolveVerifiedHistoricalHash(
+              input.ledgerPosition
+            );
+            if (resolved.status !== 'verified') {
+              scheduleBackgroundVerification(genesisHex, input, 'pending-verification');
+              return { status: 'unknown', reason: 'pending-verification' };
+            }
+            if (resolved.hash.equals(input.ledgerHead)) {
+              clearPending();
+              return { status: 'match' };
+            }
+          }
+          scheduleBackgroundVerification(genesisHex, input, 'pending-verification');
+          return { status: 'conflict', ownerMembership: false, halted: false };
+        }
+        scheduleBackgroundVerification(genesisHex, input, classified.reason);
+        return { status: 'unknown', reason: classified.reason };
       }
       view = yield* options.runtime.executionLedger();
       classified = yield* Effect.fromResult(
@@ -709,8 +754,16 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         return { status: 'match' };
       }
       const conflictResult = yield* recordVerifiedConflict(view, input, localHead);
-      clearPending();
-      return conflictResult;
+      if (conflictResult.settled) {
+        clearPending();
+      } else {
+        scheduleBackgroundVerification(genesisHex, input, 'pending-verification');
+      }
+      return {
+        status: 'conflict',
+        ownerMembership: conflictResult.ownerMembership,
+        halted: conflictResult.halted,
+      };
     });
 
     const retryPendingLedgerClaims = Effect.fnUntraced(function* () {
@@ -750,13 +803,29 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           const refreshed = yield* refreshOnce;
           if (!refreshed) continue;
           const freshView = yield* options.runtime.executionLedger();
-          yield* recordVerifiedConflict(freshView, claimInput, backfilledHash);
-          options.forkJournal().deletePendingLedgerClaim(item);
-          settled += 1;
+          const recorded = yield* recordVerifiedConflict(freshView, claimInput, backfilledHash);
+          if (recorded.settled) {
+            options.forkJournal().deletePendingLedgerClaim(item);
+            settled += 1;
+          }
           continue;
         }
         const result = yield* checkLedgerClaim(claimInput);
-        if (result.status !== 'unknown') settled += 1;
+        if (
+          result.status === 'match' ||
+          (result.status === 'conflict' &&
+            !options
+              .forkJournal()
+              .listPendingLedgerClaims({ workspaceId: options.workspaceId, genesis: genesisHex })
+              .some(
+                (row) =>
+                  row.signerDeviceId === item.signerDeviceId &&
+                  row.ledgerPosition === item.ledgerPosition &&
+                  row.claimedHead === item.claimedHead
+              ))
+        ) {
+          settled += 1;
+        }
       }
       return settled;
     });
@@ -828,11 +897,40 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         );
     });
 
+    const listPendingOwnerConflicts = Effect.fnUntraced(function* () {
+      const view = yield* options.runtime.executionLedger();
+      const genesisHex = hex(view.genesis.toBytes());
+      const ownMachine = deviceByTransportKey(view.inspectState(), self);
+      const targetMachineDeviceId = ownMachine ? hex(ownMachine.deviceId.toBytes()) : '';
+      const conflicts = options.forkJournal
+        ? options
+            .forkJournal()
+            .listForkConflicts(
+              { workspaceId: options.workspaceId, genesis: genesisHex },
+              { status: 'pending', ownerOnly: true }
+            )
+            .map((row) => ({
+              conflictSignerDeviceId: row.conflictSignerDeviceId,
+              conflictPosition: row.conflictPosition,
+              localHead: row.localHead,
+              claimedHead: row.claimedHead,
+              recordedAt: row.recordedAt,
+            }))
+        : [];
+      return {
+        workspaceId: options.workspaceId,
+        genesis: genesisHex,
+        targetMachineDeviceId,
+        conflicts,
+      };
+    });
+
     return {
       checkLedgerClaim,
       retryPendingLedgerClaims,
       applyForkClaimResolution,
       listForkConflicts,
+      listPendingOwnerConflicts,
       authorizeExecution: (
         workspaceId: string,
         requesterDevice: string,

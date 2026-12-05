@@ -9803,8 +9803,9 @@ export class MessageHandler {
           inputConfig,
         });
       }
-      case 'machine/resolve-fork-claim': {
-        throw new Error('machine/resolve-fork-claim requires an encrypted workspace RPC channel');
+      case 'machine/resolve-fork-claim':
+      case 'machine/list-fork-conflicts': {
+        throw new Error(`${request.method} requires an encrypted workspace RPC channel`);
       }
       default: {
         const exhaustive: never = request;

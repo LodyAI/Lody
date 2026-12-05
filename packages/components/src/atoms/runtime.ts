@@ -769,6 +769,10 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     options?: { configId?: AgentConfigId }
   ) => Promise<MachinePiExtensionsResponse>;
+  requestMachineListForkConflicts?: (
+    targetMachineId: string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
   requestMachineResolveForkClaim?: (input: {
     readonly targetMachineId: string;
     readonly targetMachineDeviceIdHex: string;
@@ -780,6 +784,14 @@ export type WorkspaceRuntime = {
     readonly timeoutMs?: number;
     readonly signal?: AbortSignal;
   }) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
+  resolveMachinePendingForkConflicts?: (
+    targetMachineId: string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ) => Promise<{
+    readonly resolved: number;
+    readonly pendingOwnerConflicts: number;
+    readonly resumed: boolean;
+  }>;
   /**
    * The one `ios-simulator/control` Machine RPC. Local machines are reached
    * directly; remote ones with a preview-control proof for the exact command.

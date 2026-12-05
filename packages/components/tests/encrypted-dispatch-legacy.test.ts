@@ -548,3 +548,64 @@ it('does not wait for a slow iroh readiness answer before sending on Streams', a
     vi.useRealTimers();
   }
 });
+
+it('lists pending fork conflicts and resolves each through requestMachineResolveForkClaim', async () => {
+  const { createMachineForkClaimRpc } = await import('../src/providers/encrypted-dispatch-legacy');
+  const seenMethods: string[] = [];
+  const signedPayloads: Array<Record<string, unknown>> = [];
+  const rpc = createMachineForkClaimRpc({
+    workspaceId: 'ws-fork',
+    ensureEncryptedRpc: async () => ({
+      requestFeature: async (request) => {
+        seenMethods.push(request.method);
+        if (request.method === 'machine/list-fork-conflicts') {
+          return {
+            ok: true,
+            result: {
+              type: 'machine/list-fork-conflicts',
+              workspaceId: 'ws-fork',
+              genesis: '11'.repeat(32),
+              targetMachineDeviceId: '22'.repeat(32),
+              conflicts: [
+                {
+                  conflictSignerDeviceId: '33'.repeat(32),
+                  conflictPosition: 4,
+                  localHead: '44'.repeat(32),
+                  claimedHead: '55'.repeat(32),
+                  recordedAt: 1000,
+                },
+              ],
+            },
+          };
+        }
+        return {
+          ok: true,
+          result: {
+            type: 'machine/resolve-fork-claim',
+            outcome: 'resolved',
+            pendingOwnerConflicts: 0,
+            resumed: true,
+          },
+        };
+      },
+    }),
+    signForkClaimResolution: async (input) => {
+      signedPayloads.push(input);
+      return { envelopeHex: 'aa'.repeat(64) };
+    },
+  });
+
+  const outcome = await rpc.resolveMachinePendingForkConflicts('machine-halted');
+  expect(outcome).toEqual({ resolved: 1, pendingOwnerConflicts: 0, resumed: true });
+  expect(seenMethods).toEqual(['machine/list-fork-conflicts', 'machine/resolve-fork-claim']);
+  expect(signedPayloads).toEqual([
+    {
+      targetMachineDeviceIdHex: '22'.repeat(32),
+      conflictSignerDeviceIdHex: '33'.repeat(32),
+      conflictPosition: 4,
+      localHeadHex: '44'.repeat(32),
+      claimedHeadHex: '55'.repeat(32),
+      requestIdHex: expect.any(String),
+    },
+  ]);
+});
