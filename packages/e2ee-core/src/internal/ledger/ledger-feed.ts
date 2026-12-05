@@ -180,10 +180,13 @@ const verifyOrigin = (
               length: baseView.length + copied.length,
             })
           );
-          const exported = Result.getOrThrow(exportVerifiedState(view));
-          if (exported.bytes.length > maxBytes) throw fail('read-too-large');
+          const exported = exportVerifiedState(view, maxBytes);
+          if (Result.isFailure(exported)) {
+            throw exported.failure.code === 'oversize' ? fail('read-too-large') : exported.failure;
+          }
+          if (exported.success.bytes.length > maxBytes) throw fail('read-too-large');
           return {
-            bytes: new Uint8Array(exported.bytes),
+            bytes: new Uint8Array(exported.success.bytes),
             view,
             offset: origin.suffix.offset,
             bootstrap: false,
@@ -213,10 +216,13 @@ const verifyOrigin = (
               length: baseView.length + copied.length,
             })
           );
-          const exported = Result.getOrThrow(exportVerifiedState(view));
-          if (exported.bytes.length > maxBytes) throw fail('read-too-large');
+          const exported = exportVerifiedState(view, maxBytes);
+          if (Result.isFailure(exported)) {
+            throw exported.failure.code === 'oversize' ? fail('read-too-large') : exported.failure;
+          }
+          if (exported.success.bytes.length > maxBytes) throw fail('read-too-large');
           return {
-            bytes: new Uint8Array(exported.bytes),
+            bytes: new Uint8Array(exported.success.bytes),
             view,
             offset: source.suffix.offset,
             bootstrap: false,

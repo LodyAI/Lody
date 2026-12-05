@@ -576,7 +576,31 @@ export interface DecodedSnapshotV7 {
   readonly stateDigest: Uint8Array<ArrayBuffer>;
 }
 
-function snapshotValue(tables: AuthorizationTables): Res<CborValue[]> {
+function snapshotLowerBoundBytes(tables: AuthorizationTables): number {
+  let total = 64 + tables.memberships.length * 65 + tables.closedJoins.length * 64;
+  for (const d of tables.devices) {
+    total += 168 + d.signingPublicKey.length;
+    if (d.machine) total += 6 + d.machine.generationId.length + d.machine.machineId.length;
+    if (d.controlPublicKey) total += d.controlPublicKey.length;
+    if (d.encryptionPublicKey) total += d.encryptionPublicKey.length;
+    if (d.transportPublicKey) total += d.transportPublicKey.length;
+  }
+  for (const e of tables.epochs) {
+    total += 32;
+    if (e.packet) total += e.packet.length;
+  }
+  for (const c of tables.cloudMachines ?? []) {
+    total +=
+      96 +
+      c.signingPublicKey.length +
+      (c.controlPublicKey?.length ?? 0) +
+      (c.encryptionPublicKey?.length ?? 0) +
+      (c.transportPublicKey?.length ?? 0);
+  }
+  return total;
+}
+
+function snapshotValue(tables: AuthorizationTables, maxBytes?: number): Res<CborValue[]> {
   return Result.gen(function* () {
     const capabilities = yield* checkCapabilities(tables.capabilities);
     if (
@@ -586,6 +610,14 @@ function snapshotValue(tables: AuthorizationTables): Res<CborValue[]> {
       typeof tables.rotationRequired !== 'boolean'
     )
       return yield* fail('canonical');
+    if (maxBytes !== undefined) {
+      if (
+        !Number.isSafeInteger(maxBytes) ||
+        maxBytes < 0 ||
+        snapshotLowerBoundBytes(tables) > maxBytes
+      )
+        return yield* fail('oversize');
+    }
     const memberships = yield* sortedUnique(tables.memberships, (m) => m.membershipId);
     const devices = yield* sortedUnique(tables.devices, (d) => d.deviceId);
     const joins = yield* sortedUnique(tables.closedJoins, (j) =>
@@ -706,7 +738,9 @@ export function encodeSnapshotV7(
   budget?: number
 ): Res<Uint8Array<ArrayBuffer>> {
   return guarded(() =>
-    Result.flatMap(snapshotValue(tables), (value) => liftCbor(encodeSnapshotCbor(value, budget)))
+    Result.flatMap(snapshotValue(tables, budget), (value) =>
+      liftCbor(encodeSnapshotCbor(value, budget))
+    )
   );
 }
 
@@ -1390,7 +1424,25 @@ export function encodeRetainedStateV7(
 ): Res<Uint8Array<ArrayBuffer>> {
   return guarded(() =>
     Result.gen(function* () {
-      const snapshot = yield* snapshotValue(state.tables);
+      let pubBytes = 0;
+      for (const p of state.epochPublications) {
+        if (!(p.record instanceof Uint8Array)) return yield* fail('canonical');
+        pubBytes += 6 + p.record.length;
+      }
+      const hashesBytes = state.hashes.length * 32;
+      const retainedLimit =
+        budget ??
+        Math.max(
+          MAX_RETAINED_STATE_BYTES,
+          (state.tables.position + 2) * 4096 + hashesBytes + pubBytes + 4096
+        );
+      if (
+        !Number.isSafeInteger(retainedLimit) ||
+        retainedLimit < 0 ||
+        hashesBytes + pubBytes > retainedLimit
+      )
+        return yield* fail('oversize');
+      const snapshot = yield* snapshotValue(state.tables, retainedLimit - hashesBytes - pubBytes);
       yield* checkRetainedLocal(
         state.tables,
         state.hashesOffset,
@@ -1415,23 +1467,9 @@ export function encodeRetainedStateV7(
         anchor = [anchorPosition, anchorHead, anchorStateDigest];
       }
       const publications: Uint8Array[] = [];
-      let pubBytes = 0;
       for (const p of state.epochPublications) {
         publications.push(u32be(p.epoch), u16be(p.record.length), p.record);
-        pubBytes += 6 + p.record.length;
       }
-      const retainedLimit =
-        budget ??
-        Math.max(
-          MAX_RETAINED_STATE_BYTES,
-          (state.tables.position + 2) * 4096 + state.hashes.length * 32 + pubBytes + 4096
-        );
-      if (
-        !Number.isSafeInteger(retainedLimit) ||
-        retainedLimit < 0 ||
-        state.hashes.length * 32 + pubBytes > retainedLimit
-      )
-        return yield* fail('oversize');
       return yield* liftCbor(
         encodeRetainedCbor(
           [

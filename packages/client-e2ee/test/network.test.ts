@@ -2032,3 +2032,103 @@ it('cleans up in-flight snapshot state and wakes waiters when a download is inte
     })
   );
 });
+
+it('preserves verified snapshot chunks across a tighter concurrent budget and rejects over-limit feed pages without advancing cursor', async () => {
+  const fromHex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
+  const manifestBytes = fromHex(snapshotVector.manifestHex);
+  const chunkBytes = fromHex(snapshotVector.snapshotHex);
+  let manifestCalls = 0;
+  let chunkCalls = 0;
+  let releaseChunk!: () => void;
+  const chunkGate = new Promise<void>((resolve) => {
+    releaseChunk = resolve;
+  });
+  let chunkEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    chunkEntered = resolve;
+  });
+  const routes = {
+    origin: 'https://deployment.example',
+    sessionToken: () => Effect.succeed('session'),
+    fetch: (async (input: URL | RequestInfo) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/manifest')) {
+        manifestCalls++;
+        return new Response(manifestBytes, {
+          status: 200,
+          headers: { 'content-length': String(manifestBytes.length) },
+        });
+      }
+      chunkCalls++;
+      chunkEntered();
+      await chunkGate;
+      return new Response(chunkBytes, {
+        status: 200,
+        headers: { 'content-length': String(chunkBytes.length) },
+      });
+    }) as typeof globalThis.fetch,
+  };
+  const calls: unknown[] = [];
+  let overLimitOnce = true;
+  const cp = { length: 3, headHash: '22'.repeat(32) };
+  const { network } = fixture(
+    async (_name, args) => {
+      calls.push(args);
+      if (calls.length === 1)
+        return {
+          ...page(['aa']),
+          checkpoint: cp,
+          startIndex: 0,
+          position: 'pos-1',
+          nextCursor: 'cur-1',
+        };
+      if (overLimitOnce) {
+        overLimitOnce = false;
+        return {
+          ...page(['bb', 'cc']),
+          checkpoint: cp,
+          startIndex: 1,
+          position: 'pos-3',
+          nextCursor: 'cur-2',
+        };
+      }
+      return {
+        ...page(['bb']),
+        checkpoint: cp,
+        startIndex: 1,
+        position: 'pos-2',
+        nextCursor: null,
+      };
+    },
+    scope,
+    { snapshotRoutes: routes }
+  );
+  const ledger = network.ledger('ab'.repeat(32));
+  const digest = digestOf(snapshotVector.stateDigest);
+
+  const p1 = Effect.runPromiseExit(ledger.join.readSnapshot(digest, snapshotBudget));
+  await entered;
+  const p2 = Effect.runPromiseExit(ledger.join.readSnapshot(digest, 1));
+  releaseChunk();
+  const [e1, e2] = await Promise.all([p1, p2]);
+  expect(Exit.isFailure(e1)).toBe(true);
+  expect(Exit.isFailure(e2)).toBe(true);
+  const resumed = await Effect.runPromise(ledger.join.readSnapshot(digest, snapshotBudget));
+  expect(Buffer.from(resumed).toString('hex')).toBe(snapshotVector.snapshotHex);
+  expect(manifestCalls).toBe(1);
+  expect(chunkCalls).toBe(1);
+
+  const first = await Effect.runPromise(ledger.source.readAfter('-1', { maxRecords: 1 }));
+  expect(first.nextOffset).toBe('pos-1');
+  const overLimit = await Effect.runPromiseExit(
+    ledger.source.readAfter('pos-1', { maxRecords: 1 })
+  );
+  expect(Exit.isFailure(overLimit)).toBe(true);
+  const retry = await Effect.runPromise(ledger.source.readAfter('pos-1', { maxRecords: 1 }));
+  expect(retry.nextOffset).toBe('pos-2');
+  expect(calls).toEqual([
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), fromIndex: 0, limit: 1 },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'cur-1', limit: 1 },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'cur-1', limit: 1 },
+  ]);
+});

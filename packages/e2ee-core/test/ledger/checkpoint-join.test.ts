@@ -26,6 +26,7 @@ import {
   type RetainedStateV7,
 } from '../../src/internal/ledger/state-v7';
 import { exportVerifiedState } from '../../src/internal/ledger/replay';
+import { hashRecordBytes } from '../../src/internal/ledger/records';
 import Database from 'better-sqlite3';
 import {
   authenticateBackwardChain,
@@ -519,6 +520,37 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
         );
         expect(code(tooBig)).toBe('read-too-large');
         expect(code(exportVerifiedState(atCheckpoint.view, 100))).toBe('oversize');
+        expect(
+          code(encodeSnapshotV7(Result.getOrThrow(decodeSnapshotV7(snapshot)).tables, 100))
+        ).toBe('oversize');
+        const tightGenesisSuffix = await Effect.runPromise(
+          Effect.result(
+            Effect.scoped(
+              Layer.build(
+                LedgerFeed.layer({
+                  origin: {
+                    kind: 'genesis',
+                    record: records[0]!,
+                    suffix: { records: [records[1]!], offset: 'after-1' },
+                  },
+                  expected: { head: hashRecordBytes(records[1]!), length: 2 },
+                  budget: {
+                    maxRecords: 100,
+                    maxBytes: records[0]!.length + records[1]!.length - 1,
+                  },
+                }).pipe(
+                  Layer.provide(stores('open')),
+                  Layer.provide(
+                    Layer.succeed(LedgerFeedSource, {
+                      readAfter: () => Effect.die('unexpected read'),
+                    })
+                  )
+                )
+              )
+            )
+          )
+        );
+        expect(code(tightGenesisSuffix)).toBe('read-too-large');
 
         await Effect.runPromise(
           Effect.scoped(
@@ -672,7 +704,11 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
                     Layer.provide(scopeLayer)
                   )
                 );
-                return yield* Context.get(ctx, LedgerFeedStore).load(1000, 1024);
+                const store = Context.get(ctx, LedgerFeedStore);
+                const tail = yield* store.tail();
+                expect(tail?.count).toBe(largeLength);
+                expect(tail?.bytes).toBe(largeBytes.byteLength);
+                return yield* store.load(1000, 1024);
               })
             )
           )

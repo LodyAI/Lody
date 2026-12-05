@@ -84,10 +84,17 @@ async function mutate(
             const row = read.result;
             if (change === 'delete') store.delete(0);
             else if (change === 'revision') store.put({ ...row, revision: 0 }, 0);
-            else {
+            else if (row.origin) {
               const origin = new Uint8Array(row.origin);
               origin[origin.length - 2] ^= 1;
               store.put({ ...row, origin }, 0);
+            } else {
+              const originRead = store.get(1);
+              originRead.onsuccess = () => {
+                const origin = new Uint8Array(originRead.result);
+                origin[origin.length - 2] ^= 1;
+                store.put(origin, 1);
+              };
             }
           };
         };
@@ -115,11 +122,18 @@ async function rawFeed(page: Page, databaseName: string) {
           const metadata = tx.objectStore('feed').get(0);
           metadata.onsuccess = () => {
             const r = metadata.result;
-            feed = {
-              ...r,
-              origin: Array.from(r.origin),
-              tail: { ...r.tail, head: Array.from(r.tail.head) },
+            const attachOrigin = (rawOrigin: Uint8Array) => {
+              feed = {
+                ...r,
+                origin: Array.from(rawOrigin),
+                tail: { ...r.tail, head: Array.from(r.tail.head) },
+              };
             };
+            if (r.origin) attachOrigin(r.origin);
+            else {
+              const originReq = tx.objectStore('feed').get(1);
+              originReq.onsuccess = () => attachOrigin(originReq.result);
+            }
           };
           const rows = tx.objectStore('records').openCursor();
           rows.onsuccess = () => {

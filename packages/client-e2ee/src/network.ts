@@ -630,20 +630,23 @@ export function makePersonalCloudNetwork(
                           }),
                   })
             ).pipe(
-              Effect.map((value) => {
+              Effect.flatMap((value) => {
+                if (requestLimit !== undefined && value.recordsHex.length > requestLimit) {
+                  return Effect.fail(new LedgerFeedError({ code: 'read-too-large' }));
+                }
                 lastRead = value;
                 pendingCursor =
                   value.nextCursor !== null
                     ? { position: value.position, cursor: value.nextCursor }
                     : undefined;
-                return {
+                return Effect.succeed({
                   requestOffset: offset,
                   nextOffset: value.position,
                   records: bootstrap
                     ? [verifiedGenesisRecord!.slice(), ...value.recordsHex.map(raw)]
                     : value.recordsHex.map(raw),
                   upToDate: value.nextCursor === null,
-                };
+                });
               })
             );
           }).pipe(
@@ -897,38 +900,30 @@ export function makePersonalCloudNetwork(
                 );
                 active = { ...started, exhausted: false, budget: cap };
                 snapshotDownloads.set(digestHex, active);
-              } else {
-                active.budget = Math.min(active.budget, budget, entry.minBudget);
               }
               const current = active;
               const { manifest, download } = current;
-              const releaseIfExhausted = (cap: number) => {
+              const releaseIfOwnBudgetExhausted = () => {
                 const nextIndex = download.next();
                 if (
                   nextIndex < manifest.totalChunks &&
-                  (download.remaining() < download.chunkLength(nextIndex) ||
-                    download.consumed() + download.chunkLength(nextIndex) > cap)
+                  download.remaining() < download.chunkLength(nextIndex)
                 ) {
                   snapshotDownloads.set(digestHex, {
                     exhausted: true,
                     consumed: download.consumed(),
-                    budget: cap,
+                    budget: current.budget,
                   });
                 }
               };
               while (download.next() < manifest.totalChunks) {
-                const cap = Math.min(current.budget, entry.minBudget);
-                current.budget = cap;
+                const cap = Math.min(budget, entry.minBudget);
                 const nextIndex = download.next();
                 if (
                   manifest.totalBytes > cap ||
                   download.consumed() + download.chunkLength(nextIndex) > cap
                 ) {
-                  snapshotDownloads.set(digestHex, {
-                    exhausted: true,
-                    consumed: download.consumed(),
-                    budget: cap,
-                  });
+                  releaseIfOwnBudgetExhausted();
                   return yield* new LedgerLogError({});
                 }
                 const chunkExit = yield* Effect.exit(
@@ -937,11 +932,11 @@ export function makePersonalCloudNetwork(
                   )
                 );
                 if (Exit.isFailure(chunkExit)) {
-                  releaseIfExhausted(Math.min(current.budget, entry.minBudget));
+                  releaseIfOwnBudgetExhausted();
                   return yield* Effect.failCause(chunkExit.cause);
                 }
               }
-              const finalCap = Math.min(current.budget, entry.minBudget);
+              const finalCap = Math.min(budget, entry.minBudget);
               if (manifest.totalBytes > finalCap) return yield* new LedgerLogError({});
               yield* guard().pipe(Effect.mapError(() => new LedgerLogError({})));
               const bytes = yield* Effect.fromResult(download.complete()).pipe(
