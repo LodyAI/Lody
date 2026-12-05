@@ -319,14 +319,27 @@ describe('cloud machines v1 independent vector', () => {
         const evidence = fromHex(v.evidenceHex!);
         expect(toHex(possessionDigestOf(evidence).toBytes())).not.toBe(v.expectedPossessionDigest);
         const check = checkAdmissionEvidence(records[v.atPosition]!, evidence);
-        expect(Result.isFailure(check) && check.failure.code).toBe('bad-proof');
+        expect(Result.isFailure(check) && check.failure.code, v.name).toBe(v.expectedError);
+        const rec = decoded(v.atPosition);
+        if (rec.body.type !== 'ordinary' || rec.body.operation.type !== 'admitCloudMachine') {
+          throw new Error('admitCloudMachine expected');
+        }
+        const verified = verifyCloudMachineEvidence(evidence, {
+          genesis,
+          keyBundle: rec.body.operation.keyBundle,
+          machineId: rec.body.operation.machineId,
+          possessionDigest: rec.body.operation.possessionDigest,
+        });
+        expect(Result.isFailure(verified) && verified.failure.code, v.name).toBe(v.expectedError);
         continue;
       }
 
       if (v.name === 'cloud-machine-signs-tag-13') {
         const recBytes = fromHex(v.recordHex!);
         const rec = ok(decodeRecord(recBytes));
-        if (rec.body.type !== 'ordinary') throw new Error('ordinary expected');
+        if (rec.body.type !== 'ordinary' || rec.body.operation.type !== 'checkpoint') {
+          throw new Error('checkpoint expected');
+        }
         const baseTables = ok(tablesOf(internalViewState(view10)! as never));
         const syntheticTables: AuthorizationTables = {
           ...baseTables,
@@ -335,6 +348,9 @@ describe('cloud machines v1 independent vector', () => {
         };
         const snapBytes = ok(encodeSnapshotV7(syntheticTables));
         const decodedSnap = ok(decodeSnapshotV7(snapBytes));
+        expect(toHex(rec.body.operation.stateDigest.toBytes()), v.name).toBe(
+          toHex(decodedSnap.stateDigest)
+        );
         const retainedBytes = ok(
           encodeRetainedStateV7({
             tables: decodedSnap.tables,

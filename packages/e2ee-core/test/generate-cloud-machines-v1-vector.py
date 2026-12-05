@@ -583,8 +583,8 @@ def seed_for(tag: str) -> bytes:
     return sha256(tag.encode("ascii"))
 
 
-def make_retired_synthetic_cloud_row(idx: int) -> CloudMachineState:
-    """Create a schema-valid retired CloudMachineState with a real P-384 signing key for 512-cap snapshots."""
+def make_retired_rekey_cloud_row(idx: int, generation_id: bytes, machine_id: bytes) -> CloudMachineState:
+    """Create a schema-valid retired CloudMachineState along a legal in-place rekey chain."""
     sig_seed = seed_for(f"retired-cm-sig/{idx}")
     dev_d = (int.from_bytes(hkdf_sha512(sig_seed, INFO_DEVICE_P384, 56), "big") % (P384_N - 1)) + 1
     signing_pk = (
@@ -592,12 +592,12 @@ def make_retired_synthetic_cloud_row(idx: int) -> CloudMachineState:
         .public_key()
         .public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
     )
-    cm_id = seed_for(f"retired-cm-id/{idx}")
+    cm_id = generation_id if idx == 0 else seed_for(f"retired-cm-id/{idx}")
     return CloudMachineState(
         cloud_device_id=cm_id,
         active=False,
-        generation_id=cm_id,
-        machine_id=f"cloud/retired-{idx:03d}".encode("ascii"),
+        generation_id=generation_id,
+        machine_id=machine_id,
         signing_pk=signing_pk,
         mldsa_digest=seed_for(f"retired-cm-mldsa/{idx}"),
         ctrl_p384_digest=seed_for(f"retired-cm-ctrl/{idx}"),
@@ -766,7 +766,8 @@ def main() -> None:
         owner,
     )
 
-    # Scenario B: 512 lifetime cloud machines (1 active, 511 retired) -> both initial AND rekey fail
+    # Scenario B: 512 lifetime cloud machines (1 active + 511 retired via legal in-place rekey chain)
+    # Position 517 = 1 genesis + 1 tag 9 + 4 checkpoints (129, 258, 387, 516) + 512 tag 14s (1 initial + 511 rekeys)
     st_512 = LedgerState()
     st_512.genesis = state.genesis
     st_512.position = 517
@@ -775,11 +776,27 @@ def main() -> None:
     st_512.memberships[mem_owner] = MembershipState(mem_owner, user_owner, 1)
     st_512.add_device(owner, mem_owner, 0)
     st_512.epochs.append(EpochState(0, k0_commit))
-    cm512_active = Identity("q512-active", seed_for("q512-act-sig"), seed_for("q512-act-enc"), seed_for("q512-act-tr"))
-    st_512.admit_cloud_machine(cm512_active, b"cloud/q512-active", replaces=None)
+    q512_machine_id = b"cloud/q512-active"
+    q512_generation_id = seed_for("retired-cm-id/0")
     for i in range(511):
-        row = make_retired_synthetic_cloud_row(i)
+        row = make_retired_rekey_cloud_row(i, q512_generation_id, q512_machine_id)
         st_512.cloud_machines[row.cloud_device_id] = row
+    cm512_active = Identity("q512-active", seed_for("q512-act-sig"), seed_for("q512-act-enc"), seed_for("q512-act-tr"))
+    st_512.cloud_machines[cm512_active.device_id] = CloudMachineState(
+        cloud_device_id=cm512_active.device_id,
+        active=True,
+        generation_id=q512_generation_id,
+        machine_id=q512_machine_id,
+        signing_pk=cm512_active.signing_pk,
+        mldsa_digest=sha256(cm512_active.mldsa_pk),
+        ctrl_p384_digest=sha256(cm512_active.ctrl_p384_pk),
+        signing_p384_digest=sha256(cm512_active.signing_pk),
+        encryption_digest=sha256(cm512_active.encryption_pk),
+        transport_digest=sha256(cm512_active.transport_pk),
+        control_pk=cm512_active.control_pk,
+        encryption_pk=cm512_active.encryption_pk,
+        transport_pk=cm512_active.transport_pk,
+    )
     snap_512 = st_512.build_snapshot_v7()
 
     cm513_init = Identity("q512-over-init", seed_for("q512-oi-sig"), seed_for("q512-oi-enc"), seed_for("q512-oi-tr"))
@@ -893,8 +910,21 @@ def main() -> None:
     )
 
     # 3. Cloud machine signs tag 13 checkpoint (unauthorized)
+    # Compute the true stateDigest at position 128 so the record fails ONLY because cm2 is unauthorized.
+    st_128 = LedgerState()
+    st_128.genesis = state.genesis
+    st_128.position = 128
+    st_128.head = seed_for("pos-128-head")
+    st_128.rotation_required = state.rotation_required
+    st_128.capabilities = list(state.capabilities)
+    st_128.memberships = dict(state.memberships)
+    st_128.devices = dict(state.devices)
+    st_128.closed_joins = list(state.closed_joins)
+    st_128.epochs = list(state.epochs)
+    st_128.cloud_machines = dict(state.cloud_machines)
+    digest_pos128 = st_128.compute_state_digest(include_leaves=False)
     rec_cm_tag13, _, _ = sign_record(
-        [seed_for("pos-128-head"), cm2.device_id, [13, 128, bytes.fromhex(digest_pos10["stateDigest"])]],
+        [st_128.head, cm2.device_id, [13, 128, bytes.fromhex(digest_pos128["stateDigest"])]],
         cm2,
     )
     invalid_cases.append(
@@ -989,7 +1019,7 @@ def main() -> None:
             {
                 "name": "possess-cloud-digest-mismatch",
                 "atPosition": 5,
-                "expectedError": "invalid-evidence",
+                "expectedError": "bad-proof",
                 "reason": "1-bit flip in possess-cloud/v1 evidence bytes fails possessionDigest check (§5.4)",
                 "expectedPossessionDigest": ev_cm1["possessionDigest"],
                 "evidenceHex": flip_bit(bytes.fromhex(ev_cm1["evidenceHex"]), len(bytes.fromhex(ev_cm1["evidenceHex"])) - 1).hex(),
