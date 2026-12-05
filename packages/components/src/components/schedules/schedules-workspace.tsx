@@ -347,18 +347,17 @@ function SupportedSchedulesWorkspace({
       await withPendingScheduleWrite(
         `${runtime!.workspaceId}:${row.scheduleId}:toggle`,
         () =>
-          runtime!.withScheduleStore(row.scheduleId, async () => {
-            const current = await repository.read(row.scheduleId);
-            await repository.setEnabled({
+          runtime!.withScheduleStore(row.scheduleId, () =>
+            repository.setEnabled({
               scheduleId: row.scheduleId,
               enabled: !row.enabled,
               actorId: user.id,
               now: getServerNow(),
               activationId,
               requestId,
-              expectedActivationId: current?.definition.activationId ?? row.activationId,
-            });
-          })
+              expectedActivationId: row.activationId,
+            })
+          )
       );
     };
     // Resuming does not re-ask about the permission mode. The mode is chosen and
@@ -613,18 +612,17 @@ function SupportedSchedulesWorkspace({
     await withPendingScheduleWrite(
       `${runtime!.workspaceId}:${row.scheduleId}:cancel`,
       () =>
-        runtime!.withScheduleStore(row.scheduleId, async () => {
-          const current = await repository.read(row.scheduleId);
-          await repository.setEnabled({
+        runtime!.withScheduleStore(row.scheduleId, () =>
+          repository.setEnabled({
             scheduleId: row.scheduleId,
             actorId: user.id,
             enabled: false,
             now: getServerNow(),
             activationId,
             requestId,
-            expectedActivationId: current?.definition.activationId ?? row.activationId,
-          });
-        })
+            expectedActivationId: row.activationId,
+          })
+        )
     );
   };
   // From the list, idle or new-chat schedules start at once with a toast;

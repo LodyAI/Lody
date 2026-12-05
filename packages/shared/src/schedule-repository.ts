@@ -231,25 +231,40 @@ export class ScheduleRepository {
         documentVersion === expectedActivationId &&
         published?.activationId !== undefined &&
         published.activationId === lastEntry?.baseActivationId;
+      const resumingSameDirectionToggle =
+        (activityKind === 'paused' || activityKind === 'resumed') &&
+        lastEntry?.kind === activityKind &&
+        published?.activationId !== undefined &&
+        published.activationId === expectedActivationId &&
+        published.activationId === lastEntry?.baseActivationId;
       const documentMoved =
         documentVersion !== expectedActivationId &&
-        !(replayActivationId !== undefined && documentVersion === replayActivationId);
+        !(replayActivationId !== undefined && documentVersion === replayActivationId) &&
+        !resumingSameDirectionToggle;
       const rowMoved =
         published?.activationId !== expectedActivationId &&
         !(replayActivationId !== undefined && published?.activationId === replayActivationId) &&
         !completingInterruptedPublish;
-      return { completingInterruptedPublish, documentMoved, rowMoved, lastEntry };
+      return { completingInterruptedPublish, resumingSameDirectionToggle, documentMoved, rowMoved, lastEntry };
     };
     let publishBaseline: string | undefined;
+    let rowVersionAtGuard: string | undefined;
     if (expectedActivationId !== undefined && guardRegistry !== undefined) {
       const published = publishedRow();
-      const { completingInterruptedPublish, documentMoved, rowMoved, lastEntry } = evaluate(
-        await this.read(row.scheduleId),
-        published
-      );
+      const {
+        completingInterruptedPublish,
+        resumingSameDirectionToggle,
+        documentMoved,
+        rowMoved,
+        lastEntry,
+      } = evaluate(await this.read(row.scheduleId), published);
       if (documentMoved || rowMoved)
         throw new ScheduleChangedError('Schedule changed since this edit was started');
-      if (completingInterruptedPublish && published?.activationId !== undefined) {
+      rowVersionAtGuard = published?.activationId;
+      if (
+        published?.activationId !== undefined &&
+        (completingInterruptedPublish || resumingSameDirectionToggle)
+      ) {
         publishBaseline = published.activationId;
         const entry = document.timeline.at(-1);
         if (entry !== undefined) entry.baseActivationId = publishBaseline;
@@ -273,15 +288,11 @@ export class ScheduleRepository {
       assertCurrent?.();
       if (expectedActivationId !== undefined && guardRegistry !== undefined) {
         const published = publishedRow();
-        const { completingInterruptedPublish, documentMoved, rowMoved } = evaluate(
+        const { documentMoved, rowMoved } = evaluate(
           scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId),
           published
         );
-        if (
-          documentMoved ||
-          rowMoved ||
-          (completingInterruptedPublish && published?.activationId !== publishBaseline)
-        )
+        if (documentMoved || rowMoved || published?.activationId !== rowVersionAtGuard)
           throw new ScheduleChangedError('Schedule changed while this write was signed');
       }
       mirror.setState({
