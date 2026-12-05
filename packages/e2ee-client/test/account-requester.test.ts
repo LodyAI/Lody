@@ -2,6 +2,11 @@ import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
 import { accountUserId, hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
+import {
+  admitDeviceOperation,
+  deviceEvidence,
+  testDevice,
+} from '../../e2ee-core/test/ledger-devices';
 import { pairingEvidence } from './pairing-evidence';
 import {
   makeAccountE2eeRuntime,
@@ -13,6 +18,18 @@ import {
 } from '../src/account-requester';
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+/** The `possess/v3` evidence the fixture's admitted phone signed for its admission. */
+const phoneEvidence = (f: ReturnType<typeof envelopeFixture>) =>
+  deviceEvidence(f.phone, {
+    genesis: f.context.genesis.toBytes(),
+    membershipId: new Uint8Array(16).fill(10),
+    kind: 'personal',
+  }).evidence;
+/** The request row the new device sent: the phone's admission evidence. */
+const asked = (f: ReturnType<typeof envelopeFixture>, possessionEvidence = phoneEvidence(f)) => ({
+  possessionEvidence,
+  credentialHash: new Uint8Array(32).fill(4),
+});
 
 /** A real signed ledger: the owner's genesis, then the owner admitting a personal phone. */
 function fixture() {
@@ -30,6 +47,7 @@ function fixture() {
   const [[membershipId]] = [...f.view().inspectState().members.entries()];
   const calls: { kind: string; value?: unknown }[] = [];
   let pending: { pairingSessionId: string } | null = null;
+  let identity: Uint8Array = phoneEvidence(f);
   const host: AccountPairingIdentityHost = {
     workspaceId: 'w1',
     genesisHash,
@@ -37,13 +55,12 @@ function fixture() {
       Effect.sync(() => {
         calls.push({ kind: 'prepare', value: pin });
         return {
-          possessionEvidence: pairingEvidence(1),
+          possessionEvidence: identity,
           credentialHash: new Uint8Array(32).fill(4),
         };
       }),
     pendingPersonalJoin: () => Effect.succeed(pending),
-    acceptAccountInvitation: (value) =>
-      Effect.sync(() => void calls.push({ kind: 'accept', value })),
+    acceptAccountHistory: (value) => Effect.sync(() => void calls.push({ kind: 'accept', value })),
     activate: () => Effect.sync(() => void calls.push({ kind: 'activate' })),
   };
   const requester = (
@@ -63,52 +80,11 @@ function fixture() {
     requester,
     membershipId: membershipId!,
     setPending: (value: typeof pending) => (pending = value),
+    setIdentity: (value: Uint8Array) => (identity = value),
   };
 }
 
 describe('portable account pairing requester', () => {
-  it('uses only a hash-authenticated admission original with a verified cached prefix when history is unavailable', async () => {
-    const { f, calls, requester, membershipId } = fixture();
-    const genesis = f.genesisRecord;
-    const original = f.records().at(-1)!;
-    let unavailable = false;
-    const [workspace] = await Effect.runPromise(
-      requester('acc1', {
-        history: () =>
-          unavailable
-            ? Effect.fail(new Error('history unavailable'))
-            : Effect.succeed({
-                workspaceId: 'w1',
-                genesisHash: hex(f.context.genesis.toBytes()),
-                startIndex: 0,
-                recordsHex: [hex(genesis)],
-                checkpoint: { headHash: hex(hashRecordBytes(genesis).toBytes()), length: 1 },
-                position: 'prefix',
-                nextCursor: null,
-              }),
-      })()
-    );
-    await Effect.runPromise(workspace!.identity());
-    unavailable = true;
-    await Effect.runPromise(
-      workspace!.accept(new Uint8Array([9]), hashRecordBytes(original).toBytes(), {
-        admissionRecordHex: hex(original),
-      })
-    );
-    expect(calls.find((call) => call.kind === 'accept')?.value).toMatchObject({
-      endorser: hex(f.owner.raw),
-      membershipId,
-      genesisRecordHex: hex(genesis),
-    });
-    const rejected = await Effect.runPromiseExit(
-      workspace!.accept(new Uint8Array([9]), new Uint8Array(32).fill(7), {
-        admissionRecordHex: hex(original),
-      })
-    );
-    expect(Exit.isFailure(rejected)).toBe(true);
-    expect(calls.filter((call) => call.kind === 'accept')).toHaveLength(1);
-  });
-
   it('proves possession for the membership the verified history gives this account', async () => {
     const { f, calls, requester, membershipId } = fixture();
     const [workspace] = await Effect.runPromise(requester()());
@@ -136,16 +112,16 @@ describe('portable account pairing requester', () => {
     const [workspace] = await Effect.runPromise(requester()());
     const admission = f.records().at(-1)!;
     const recordHash = hashRecordBytes(admission).toBytes();
-    await Effect.runPromise(workspace!.accept(new Uint8Array([9, 9]), recordHash));
-    expect(calls).toEqual([
+    await Effect.runPromise(workspace!.acceptHistory(recordHash, asked(f)));
+    expect(calls.filter((call) => call.kind !== 'prepare')).toEqual([
       {
         kind: 'accept',
         value: {
-          invitationHex: '0909',
           endorser: hex(f.owner.raw),
           genesisRecordHex: hex(f.genesisRecord),
           membershipId,
           pairingSessionId: hex(recordHash).slice(0, 32),
+          pages: [expect.objectContaining({ startIndex: 0, nextCursor: null })],
         },
       },
       { kind: 'activate' },
@@ -156,18 +132,156 @@ describe('portable account pairing requester', () => {
     const { f, calls, requester, setPending } = fixture();
     const [workspace] = await Effect.runPromise(requester()());
     const missing = await Effect.runPromiseExit(
-      workspace!.accept(new Uint8Array([1]), new Uint8Array(32).fill(7))
+      workspace!.acceptHistory(new Uint8Array(32).fill(7), asked(f))
     );
     expect(Exit.isFailure(missing)).toBe(true);
     setPending({ pairingSessionId: 'aa'.repeat(16) });
     const blocked = await Effect.runPromiseExit(
-      workspace!.accept(new Uint8Array([1]), hashRecordBytes(f.records().at(-1)!).toBytes())
+      workspace!.acceptHistory(hashRecordBytes(f.records().at(-1)!).toBytes(), asked(f))
     );
     expect(JSON.stringify(blocked)).toContain('pairing-journal-busy');
-    expect(calls).toEqual([]);
+    expect(calls.filter((call) => call.kind !== 'prepare')).toEqual([]);
   });
 
-  it('reuses verified history from identity() and queries only incremental records on accept()', async () => {
+  it('refuses an admission record that does not admit this device as a personal device of its membership', async () => {
+    const { f, calls, requester, setIdentity } = fixture();
+    const [workspace] = await Effect.runPromise(requester()());
+    const admission = hashRecordBytes(f.records().at(-1)!).toBytes();
+    const genesis = await Effect.runPromiseExit(
+      workspace!.acceptHistory(hashRecordBytes(f.genesisRecord).toBytes(), asked(f))
+    );
+    expect(JSON.stringify(genesis)).toContain('invalid-ledger');
+    setIdentity(pairingEvidence(1));
+    const otherDevice = await Effect.runPromiseExit(workspace!.acceptHistory(admission, asked(f)));
+    expect(JSON.stringify(otherDevice)).toContain('invalid-ledger');
+    setIdentity(phoneEvidence(f));
+    const otherPossession = await Effect.runPromiseExit(
+      workspace!.acceptHistory(
+        admission,
+        asked(
+          f,
+          deviceEvidence(f.phone, {
+            genesis: f.context.genesis.toBytes(),
+            membershipId: new Uint8Array(16).fill(11),
+            kind: 'personal',
+          }).evidence
+        )
+      )
+    );
+    expect(JSON.stringify(otherPossession)).toContain('invalid-ledger');
+    expect(calls.filter((call) => call.kind !== 'prepare')).toEqual([]);
+    await Effect.runPromise(workspace!.acceptHistory(admission, asked(f)));
+    expect(calls.filter((call) => call.kind === 'accept')).toHaveLength(1);
+  });
+
+  it('refuses a non-personal admission of this device', async () => {
+    const f = envelopeFixture(2, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
+    const genesisHash = hex(f.context.genesis.toBytes());
+    const accepted: unknown[] = [];
+    const recovery = asked(
+      f,
+      deviceEvidence(f.phone, {
+        genesis: f.context.genesis.toBytes(),
+        membershipId: new Uint8Array(16).fill(10),
+        kind: 'recovery',
+      }).evidence
+    );
+    const req = makePortableAccountPairingRequester({
+      workspaces: () => [{ workspaceId: 'w1', name: 'Alpha', genesisHash }],
+      host: () =>
+        Effect.succeed({
+          workspaceId: 'w1',
+          genesisHash,
+          prepareAccountIdentity: () => Effect.succeed(recovery),
+          pendingPersonalJoin: () => Effect.succeed(null),
+          acceptAccountHistory: (value) => Effect.sync(() => void accepted.push(value)),
+        }),
+      history: () =>
+        Effect.succeed({
+          workspaceId: 'w1',
+          genesisHash,
+          checkpoint: { length: f.records().length, headHash: hex(f.view().head.toBytes()) },
+          startIndex: 0,
+          recordsHex: f.records().map(hex),
+          position: 'opaque/final',
+          nextCursor: null,
+        }),
+      accountId: 'acc1',
+    });
+    const [workspace] = await Effect.runPromise(req());
+    const refused = await Effect.runPromiseExit(
+      workspace!.acceptHistory(hashRecordBytes(f.records().at(-1)!).toBytes(), recovery)
+    );
+    expect(JSON.stringify(refused)).toContain('invalid-ledger');
+    expect(accepted).toEqual([]);
+  });
+
+  it('installs an admission still in force that is delivered again for a newer request of the same keys', async () => {
+    const f = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
+    const laptop = testDevice(12);
+    const fields = {
+      genesis: f.context.genesis.toBytes(),
+      membershipId: new Uint8Array(16).fill(10),
+      kind: 'personal' as const,
+    };
+    const operation = admitDeviceOperation(laptop, fields) as unknown[];
+    operation[3] = new Uint8Array(32).fill(0x5e);
+    f.append(operation as never);
+    const genesisHash = hex(f.context.genesis.toBytes());
+    const newer = asked(f, deviceEvidence(laptop, fields).evidence);
+    const accepted: unknown[] = [];
+    const req = makePortableAccountPairingRequester({
+      workspaces: () => [{ workspaceId: 'w1', name: 'Alpha', genesisHash }],
+      host: () =>
+        Effect.succeed({
+          workspaceId: 'w1',
+          genesisHash,
+          prepareAccountIdentity: () => Effect.succeed(newer),
+          pendingPersonalJoin: () => Effect.succeed(null),
+          acceptAccountHistory: (value) => Effect.sync(() => void accepted.push(value)),
+        }),
+      history: () =>
+        Effect.succeed({
+          workspaceId: 'w1',
+          genesisHash,
+          checkpoint: { length: f.records().length, headHash: hex(f.view().head.toBytes()) },
+          startIndex: 0,
+          recordsHex: f.records().map(hex),
+          position: 'opaque/final',
+          nextCursor: null,
+        }),
+      accountId: 'acc1',
+    });
+    const [workspace] = await Effect.runPromise(req());
+    const original = hashRecordBytes(f.records().at(-1)!).toBytes();
+    const forged = await Effect.runPromiseExit(
+      workspace!.acceptHistory(
+        original,
+        asked(
+          f,
+          deviceEvidence(laptop, { ...fields, membershipId: new Uint8Array(16).fill(11) }).evidence
+        )
+      )
+    );
+    expect(JSON.stringify(forged)).toContain('invalid-ledger');
+    await Effect.runPromise(workspace!.acceptHistory(original, newer));
+    expect(accepted).toHaveLength(1);
+  });
+
+  it('names the signer of the admission record a hash finds in verified history', async () => {
+    const { f, requester } = fixture();
+    const [workspace] = await Effect.runPromise(requester()());
+    const signer = await Effect.runPromise(
+      workspace!.admissionSigner(hashRecordBytes(f.records().at(-1)!).toBytes())
+    );
+    expect(hex(signer)).toBe(hex(f.owner.deviceId.toBytes()));
+    const missing = await Effect.runPromiseExit(
+      workspace!.admissionSigner(new Uint8Array(32).fill(7))
+    );
+    expect(Exit.isFailure(missing)).toBe(true);
+  });
+
+  it('reuses verified history from identity() and queries only incremental records on acceptHistory()', async () => {
     const f = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
     const genesisHash = hex(f.context.genesis.toBytes());
     const allRecords = f.records();
@@ -182,11 +296,11 @@ describe('portable account pairing requester', () => {
           genesisHash,
           prepareAccountIdentity: () =>
             Effect.succeed({
-              possessionEvidence: pairingEvidence(1),
+              possessionEvidence: phoneEvidence(f),
               credentialHash: new Uint8Array(32).fill(4),
             }),
           pendingPersonalJoin: () => Effect.succeed(null),
-          acceptAccountInvitation: () => Effect.void,
+          acceptAccountHistory: () => Effect.void,
           activate: () => Effect.void,
         }),
       history: (input) =>
@@ -221,9 +335,7 @@ describe('portable account pairing requester', () => {
     const [first] = await Effect.runPromise(req());
     await Effect.runPromise(first!.identity());
     const [second] = await Effect.runPromise(req());
-    await Effect.runPromise(
-      second!.accept(new Uint8Array([9, 9]), hashRecordBytes(admission).toBytes())
-    );
+    await Effect.runPromise(second!.acceptHistory(hashRecordBytes(admission).toBytes(), asked(f)));
     expect(queries).toEqual([{ workspaceId: 'w1' }, { workspaceId: 'w1', after: 'pos-1' }]);
   });
 
@@ -243,7 +355,7 @@ describe('portable account pairing requester', () => {
                   credentialHash: new Uint8Array(32).fill(4),
                 }),
               pendingPersonalJoin: () => Effect.succeed(null),
-              acceptAccountInvitation: () => Effect.void,
+              acceptAccountHistory: () => Effect.void,
             })
           : Effect.succeed(null),
       history: () =>
@@ -335,7 +447,6 @@ describe('portable account pairing approver key delivery', () => {
     accountApproval: {
       sign: () => Effect.die('unused'),
       settle: () => Effect.succeed('committed' as const),
-      invitation: () => Effect.succeed(null),
       access: () => Effect.succeed({ workspaceId: 'w1', credential: 'synthetic' }),
     },
     refresh: () => Effect.void,

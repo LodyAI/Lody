@@ -102,7 +102,6 @@ export class ManagedRuntimeUpdateCoordinator {
               runtime_name: name,
               runtime_version: diagnostics.version,
               platform_arch: diagnostics.platformArch,
-              runtime_base_host: diagnostics.runtimeBaseHost,
               proxy_env_present: diagnostics.proxyEnvPresent,
               proxy_configured_for_runtime_url: diagnostics.proxyConfiguredForRuntimeUrl,
               source: 'background_update',

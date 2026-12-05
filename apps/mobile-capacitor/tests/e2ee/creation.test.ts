@@ -12,13 +12,28 @@ import {
   decodeRecord,
   hashRecordBytes,
   prepareDeviceAdmission,
-  signDeviceCredentialBinding,
 } from '@lody/e2ee-core/protocol';
 import { makeAccountPairing } from '@lody/e2ee-client/account-pairing';
 import { makeIndexedDbAccountPairingStore } from '@lody/e2ee-client/account-pairing/browser';
 import { makePersonalCloudAccountPairingRelay, personalEntryPins } from '@lody/client-e2ee';
 import { mobilePersonalHost } from '../../src/e2ee/mobile-host';
 import { NativeFixture, raw } from './native-fixture';
+
+/** The signer of the ordinary record with `hash` among the service's ledger records. */
+const signerIn = (records: () => readonly string[]) => (hash: Uint8Array) =>
+  Effect.suspend(() => {
+    const record = records()
+      .map(raw)
+      .find((bytes) =>
+        hashRecordBytes(bytes)
+          .toBytes()
+          .every((byte, i) => byte === hash[i])
+      );
+    const decoded = record ? decodeRecord(record) : undefined;
+    return decoded && Result.isSuccess(decoded) && decoded.success.body.type === 'ordinary'
+      ? Effect.succeed(decoded.success.body.signer.toBytes())
+      : Effect.fail(new Error('synthetic missing admission'));
+  });
 
 const session = createStore<PlatformSessionState>({
   status: 'authenticated',
@@ -638,16 +653,6 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
     )
   );
   const credentialHash = new Uint8Array(32).fill(0x66);
-  const binding = await Effect.runPromise(
-    signDeviceCredentialBinding({
-      genesis,
-      pairingSessionId: new Uint8Array(16).fill(7),
-      signingPublicKey: desktop.publicKey,
-      credentialHash,
-      signer: desktop,
-    })
-  );
-  void binding;
   const desktopPairing = makeAccountPairing({
     store: makeIndexedDbAccountPairingStore({ accountId: 'desktop-pairing' }),
     account: agent.accountId,
@@ -670,6 +675,7 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
             }),
           accept: () => Effect.void,
           acceptHistory: () => Effect.void,
+          admissionSigner: signerIn(() => app.state.records),
         },
       ]),
   });
@@ -795,6 +801,10 @@ async function desktopRequest(
           }),
         accept: () => Effect.void,
         acceptHistory: () => Effect.void,
+        admissionSigner: signerIn(() => [
+          ...app.state.records,
+          ...[...app.state.workspaces.values()].flatMap((item) => item.records),
+        ]),
       };
     })
   );

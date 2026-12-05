@@ -285,6 +285,7 @@ export async function prepareMagpieRuntime(
         env_key: 'OPENAI_API_KEY',
         wire_api: 'responses',
         requires_openai_auth: false,
+        supports_websockets: true,
       },
     },
   });

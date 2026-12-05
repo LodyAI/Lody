@@ -50,7 +50,7 @@ const requestSchema = PersonalPairingOfferSchema.extend({
   encryptionPublicKey: encryptionKeyHex,
   credentialHash: hash,
   possessionEvidence: evidenceHex,
-  bindingSignature: signature,
+  bindingSignature: z.string().regex(/^[0-9a-f]{192}$/),
   protection: z.enum(['os-keystore', 'web-crypto']),
 }).strict();
 export type PersonalPairingRequest = z.infer<typeof requestSchema>;
@@ -218,7 +218,7 @@ export function verifyPersonalRequest(offer: PersonalPairingOffer, original: str
       return yield* Result.fail(fail('conflict'));
     const genesis = yield* Bytes.genesisHash(raw(offer.genesisHash));
     const signingPublicKey = yield* Bytes.signingPublicKey(raw(request.signingPublicKey));
-    yield* verifyDevicePossession({
+    const possession = yield* verifyDevicePossession({
       genesis,
       membershipId: yield* Bytes.membershipId(raw(offer.membershipId)),
       kind: 'personal',
@@ -231,9 +231,10 @@ export function verifyPersonalRequest(offer: PersonalPairingOffer, original: str
       {
         genesis,
         pairingSessionId: raw(offer.pairingSessionId),
-        signingPublicKey,
+        deviceId: yield* Bytes.deviceId(raw(request.deviceId)),
         credentialHash: raw(request.credentialHash),
       },
+      possession.keyBundle.signingPublicKey,
       raw(request.bindingSignature)
     );
     return request;

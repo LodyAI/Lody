@@ -148,9 +148,6 @@ interface PersonalPairing {
   signAccount(row: {
     possessionEvidence: Uint8Array
   }): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>
-  /** The snapshot invitation for an admission this device signed, once it is in the
-   * verified ledger; `null` for a Member signer, which cannot endorse a snapshot. */
-  accountInvitation(record: Uint8Array): Effect.Effect<Uint8Array | null, unknown>
   retire(session: string): Effect.Effect<void, unknown>
   /** Only after the main process reconciles the service's terminal non-reservation response. */
   cancel(session: string): Effect.Effect<void, unknown>
@@ -287,9 +284,8 @@ export function makeDesktopPersonalJoins(input: {
       const bound = yield* signDeviceCredentialBinding({
         genesis,
         pairingSessionId: raw(pin.pairingSessionId),
-        signingPublicKey: device.publicKey,
         credentialHash: raw(credential.credentialHash),
-        signer: device
+        signer: device.ledgerSigner
       })
       const request: PersonalPairingRequest = {
         ...pin,
@@ -298,7 +294,7 @@ export function makeDesktopPersonalJoins(input: {
         encryptionPublicKey: hex(device.enc.toBytes()),
         credentialHash: credential.credentialHash,
         possessionEvidence: hex(admission.evidence),
-        bindingSignature: hex(bound.toBytes()),
+        bindingSignature: hex(bound),
         protection: 'os-keystore'
       }
       const requestHex = hex(new TextEncoder().encode(JSON.stringify(request)))
@@ -324,9 +320,10 @@ export function makeDesktopPersonalJoins(input: {
         {
           genesis,
           pairingSessionId: raw(pin.pairingSessionId),
-          signingPublicKey: device.publicKey,
+          deviceId: Result.getOrThrow(Bytes.deviceId(device.deviceId)),
           credentialHash: raw(request.credentialHash)
         },
+        device.ledgerSigner.keyBundle.signingPublicKey,
         raw(request.bindingSignature)
       )
     )
@@ -614,6 +611,24 @@ export function makeDesktopPersonalPairing(input: {
       }),
       () => fail('invalid-input')
     )
+  /** The request's v2 credential binding under the device key its verified evidence carries. */
+  const verifyRequestBinding = (
+    genesis: Bytes.GenesisHash,
+    request: PersonalPairingRequest,
+    keyBundle: { readonly signingPublicKey: Uint8Array }
+  ) =>
+    Effect.fromResult(
+      verifyDeviceCredentialBinding(
+        {
+          genesis,
+          pairingSessionId: raw(request.pairingSessionId),
+          deviceId: Result.getOrThrow(Bytes.deviceId(raw(request.deviceId))),
+          credentialHash: raw(request.credentialHash)
+        },
+        keyBundle.signingPublicKey,
+        raw(request.bindingSignature)
+      )
+    )
   db.exec(
     'CREATE TABLE IF NOT EXISTS personal_pairing(session TEXT PRIMARY KEY,pin TEXT NOT NULL,request_hex TEXT,request_id TEXT,record BLOB,invitation_hex TEXT,retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN(0,1)),completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN(0,1)))'
   )
@@ -742,23 +757,10 @@ export function makeDesktopPersonalPairing(input: {
       )
         throw fail('conflict')
     })
-    const signingPublicKey = Result.getOrThrow(
-      Bytes.signingPublicKey(raw(request.signingPublicKey))
-    )
-    yield* Effect.fromResult(
-      verifyDeviceCredentialBinding(
-        {
-          genesis: input.genesis,
-          pairingSessionId: raw(request.pairingSessionId),
-          signingPublicKey,
-          credentialHash: raw(request.credentialHash)
-        },
-        raw(request.bindingSignature)
-      )
-    )
     const possession = yield* Effect.fromResult(
       requestPossession(request, yield* sql(() => manager(view)))
     )
+    yield* verifyRequestBinding(input.genesis, request, possession.keyBundle)
     const admitted = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
     if (admitted) {
       if (
@@ -814,24 +816,11 @@ export function makeDesktopPersonalPairing(input: {
         throw fail('conflict')
       return stored
     })
-    const signingPublicKey = Result.getOrThrow(
-      Bytes.signingPublicKey(raw(request.signingPublicKey))
+    const possession = yield* Effect.fromResult(
+      requestPossession(request, yield* sql(() => manager(view)))
     )
-    yield* Effect.fromResult(
-      verifyDeviceCredentialBinding(
-        {
-          genesis: input.genesis,
-          pairingSessionId: raw(request.pairingSessionId),
-          signingPublicKey,
-          credentialHash: raw(request.credentialHash)
-        },
-        raw(request.bindingSignature)
-      )
-    )
+    yield* verifyRequestBinding(input.genesis, request, possession.keyBundle)
     if (!row.record) {
-      const possession = yield* Effect.fromResult(
-        requestPossession(request, yield* sql(() => manager(view)))
-      )
       const proposal = yield* Effect.fromResult(
         prepareLedgerCommand(view, selfDeviceId, {
           _tag: 'AdmitDevice',
@@ -938,62 +927,12 @@ export function makeDesktopPersonalPairing(input: {
     const record = yield* signLedgerRecord(proposal, input.ledgerSigner)
     return { requestId: `account-device-${randomUUID()}`, record, evidence }
   })
-  const accountInvitation = Effect.fnUntraced(function* (record: Uint8Array) {
-    const view = yield* input.current()
-    const signed = yield* Effect.fromResult(decodeRecord(record))
-    if (
-      signed.body.type !== 'ordinary' ||
-      signed.body.operation.type !== 'admitDevice' ||
-      signed.body.operation.kind !== 'personal' ||
-      !signed.body.signer.equals(selfDeviceId)
-    )
-      return yield* Effect.fail(fail('invalid-input'))
-    const target = hex(signed.body.operation.keyBundle.transportPublicKey)
-    yield* sql(() => {
-      const membershipId = manager(view)
-      const admitted = deviceByTransportKey(view.inspectState(), target)
-      const originals = db.prepare('SELECT record FROM records WHERE position < ?').all(view.length)
-      if (
-        !admitted ||
-        admitted.kind !== 'personal' ||
-        !admitted.membershipId.equals(membershipId) ||
-        !originals.some(
-          (r) => r.record instanceof Uint8Array && Buffer.from(r.record).equals(Buffer.from(record))
-        )
-      )
-        throw fail('local-evidence-conflict')
-    })
-    // Same rule as the per-workspace flow: a Member admits its own device but cannot
-    // endorse a manager snapshot, so that workspace stays awaiting delivery.
-    if (!canEndorseSnapshot(view)) return null
-    const snapshot = yield* signLedgerSnapshot({ signer: input.signer, ledger: input.current })
-    const receipt = {
-      workspaceId: input.workspaceId,
-      snapshot: snapshot.snapshot,
-      head: snapshot.head,
-      length: snapshot.length,
-      headSignature: snapshot.headSignature,
-      offset: yield* input.offset()
-    }
-    yield* Effect.fromResult(
-      verifyWorkspaceInvitationSnapshot(
-        {
-          workspaceId: input.workspaceId,
-          genesis: input.genesis,
-          endorser: input.signer.publicKey
-        },
-        receipt
-      )
-    )
-    return raw(encodePersonalInvitation(receipt))
-  })
   return {
     offer,
     preview,
     approve,
     invitation,
     signAccount,
-    accountInvitation,
     retire: Effect.fnUntraced(function* (pairingSessionId: string) {
       const view = yield* input.current()
       yield* sql(() => {

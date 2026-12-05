@@ -393,6 +393,7 @@ import {
 import { FlockSyncUnavailableError } from './flock-sync-errors';
 import { ConcurrentQueue } from '../concurrent-queue';
 import type { CliSqliteRepoStore } from './sqlite-repo-store';
+import { systemBackupExcluder, type BackupExcluder } from '@lody/shared/node/backup-exclusion';
 import { mentionsSqliteBusy, sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
 import type { CloudBillingPort, CloudStreamsTokenPort } from '@lody/platform';
 
@@ -1287,6 +1288,8 @@ export class LoroDocumentManager {
       sessionHistoryFactory?: SessionBackendFactory;
       ownerHistoryRouter?: SessionBackendFactory;
       onStorageWriteFailure?: (error: Error) => void;
+      /** Keeps an encrypted workspace's plaintext store out of system backups. */
+      backupExcluder?: BackupExcluder;
     } = {}
   ): Promise<LoroDocumentManager> {
     // Configure the CLI's global HTTP dispatcher once (proxy/H2/diagnostics). This
@@ -1309,6 +1312,8 @@ export class LoroDocumentManager {
           options.encryptedWorkspace?.repositoryDirectory
         )
     );
+    if (options.encryptedWorkspace)
+      void (options.backupExcluder ?? systemBackupExcluder()).exclude(cliSqliteRepoStore.baseDir);
     const createRepoTimeoutMs = readTimeoutEnv('LODY_LORO_CREATE_REPO_TIMEOUT_MS', 30_000);
     const joinMetaTimeoutMs = readTimeoutEnv('LODY_LORO_JOIN_META_TIMEOUT_MS', 30_000);
     const getFlockDocRetentionMs = (flockDocId: string): number | undefined =>

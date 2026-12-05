@@ -640,7 +640,7 @@ void test('begin, status and the approver read accept a v2 pairing request at it
     encryptionPublicKey: '55'.repeat(1216),
     credentialHash: 'bb'.repeat(32),
     possessionEvidence: 'cd'.repeat(16384),
-    bindingSignature: '66'.repeat(64),
+    bindingSignature: '66'.repeat(96),
     protection: 'os-keystore'
   }
   const requestHex = Buffer.from(JSON.stringify(request)).toString('hex')

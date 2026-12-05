@@ -837,10 +837,10 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             deviceId: toHex(lease.session.binding.deviceId.toBytes()),
             sign: (row: { possessionEvidence: Uint8Array }) => run(approval.sign(row)),
             settle: (record: Uint8Array, refresh = true) => run(approval.settle(record, refresh)),
+            original: (row: { possessionEvidence: Uint8Array }) => run(approval.original(row)),
             checkpoint: () => run(approval.checkpoint()),
             ingest: (page: Parameters<typeof approval.ingest>[0]) => run(approval.ingest(page)),
             prepareDelivery: (recipient: string) => run(approval.prepareDelivery(recipient)),
-            invitation: (record: Uint8Array) => run(approval.invitation(record)),
             access: () => run(approval.access()),
             // Bounded inside the session: this Promise cannot be cancelled by its caller,
             // and a hung read would hold the session's serial permit from the next round.
@@ -1398,8 +1398,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     genesisHash,
     prepareAccountIdentity: (pin) => checked(requester.prepareAccountIdentity(pin)),
     pendingPersonalJoin: () => checked(requester.pendingPersonalJoin()),
-    acceptAccountInvitation: (input) => checked(requester.acceptAccountInvitation(input)),
-    acceptAccountHistory: (input) => checked(requester.acceptAccountHistory!(input)),
+    acceptAccountHistory: (input) => checked(requester.acceptAccountHistory(input)),
   };
   const exposed = Object.assign(runtime, { accountRequester });
   requesters.set(exposed, accountRequester);

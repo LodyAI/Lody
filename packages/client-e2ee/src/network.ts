@@ -303,6 +303,14 @@ export function makePersonalCloudNetwork(
     readonly requestTimeoutMs?: number;
     readonly retryBackoffMs?: readonly number[];
     readonly genesisRecordHex?: string;
+    /** Checkpoint snapshot HTTP routes for {@link LedgerJoinSource}; without them `readSnapshot` fails. */
+    readonly snapshotRoutes?: {
+      /** The deployment's HTTP origin. */
+      readonly origin: string;
+      /** Current account session token, sent with this device's credential. */
+      readonly sessionToken: () => Effect.Effect<string | null, unknown>;
+      readonly fetch?: typeof fetch;
+    };
   }
 ) {
   const { client, currentAccount } = input;

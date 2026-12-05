@@ -186,7 +186,7 @@ it('begins and reads back a v2 pairing request at its schema maximum', async () 
     encryptionPublicKey: '55'.repeat(1216),
     credentialHash: hash,
     possessionEvidence: 'cd'.repeat(16384),
-    bindingSignature: '66'.repeat(64),
+    bindingSignature: '66'.repeat(96),
     protection: 'web-crypto',
   };
   const requestHex = Buffer.from(JSON.stringify(pairing)).toString('hex');
@@ -648,9 +648,8 @@ it('binds an approved member to the credential of the package the session listed
         const binding = yield* signDeviceCredentialBinding({
           genesis: genesis.genesis,
           pairingSessionId: join.requestId.toBytes(),
-          signingPublicKey: applicant.publicKey,
           credentialHash: Buffer.from(credentialHash, 'hex'),
-          signer: applicant,
+          signer: yield* ledgerSignerFor(applicant),
         });
         const ownerId = Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId));
         const declaration = yield* signLedgerRecord(
@@ -690,7 +689,7 @@ it('binds an approved member to the credential of the package the session listed
           keyPackageHex: encodeMemberKeyPackage({
             evidence: joined.evidence,
             credentialHash,
-            bindingSignature: binding.toBytes(),
+            bindingSignature: binding,
           }),
           credentialHash,
           evidence: joined.evidence,

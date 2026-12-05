@@ -143,8 +143,8 @@ mailbox 分发随后在现有 session 下执行，记录失败，不重新打开
 deviceId，包装 AAD 绑定 deviceId。打开身份时把种子解包成作用域内的 `ledgerSigner`
 （`openLedgerSigner`），用于签账本记录和持有证据，会话 Scope 关闭时擦除。
 
-账本记录按 deviceId 指代设备。第 4 阶段之前，内容、信封、安装报告、凭证绑定和机器共享
-仍使用传输公钥，两者只通过已验证视图换算（`deviceTransportKey` 或当前设备条目的
+账本记录按 deviceId 指代设备。凭证绑定已是 v2（formats-v1 §15）：设备用 P-384 设备密钥签名，
+并写明 deviceId。第 4 阶段之前，内容、信封、安装报告和机器共享仍使用传输公钥，两者只通过已验证视图换算（`deviceTransportKey` 或当前设备条目的
 `deviceId`）。
 
 成员邀请已是 `version: 2`（formats-v1 §18.1）：`endorser` 为邀请设备的 deviceId，复合控制签名
@@ -160,7 +160,15 @@ deviceId，包装 AAD 绑定 deviceId。打开身份时把种子解包成作用�
   加密公钥与所声明的一致。
 - 账号配对请求行为 `[genesis, possessionEvidence, credentialHash]`（formats-v1 §17.1）。
   批准方会话先按自己的成员身份校验每行证据再签名；批准消息写明 `approverDeviceId`，
-  并绑定每行的 v2 准入记录哈希。`invitationDigest` 保留到第 5 阶段停用快照邀请为止。
+  并以 `[genesis, admissionRecordHash]` 绑定每行的 v2 准入记录哈希（formats-v1 §17.2）。
+  不再携带快照邀请：新设备从已验证历史安装每个获批工作区。批准方只在这条原件确实位于
+  已验证链上、且其设备仍是签名者所属成员的有效个人设备时，才把它写入批准行。如果该行的设备
+  已经被准入（同一组密钥的旧请求过期或被替换），批准方先验证该行证据，再把仍然有效的原准入
+  （`originalAccountAdmission`）重新交付，而不是再签一次；批准行随之写明该记录及其签名者。
+  新设备在安装任何工作区之前，先要求首行准入记录的签名者就是 `approverDeviceId`，并在请求
+  存续期间记住这份批准已核验，因此其余行的后续重试不再需要首个工作区。每次安装前，还要求该
+  记录是仍然有效的个人设备 tag 4，准入的正是本次申请行的公钥组（必须是本设备保留的密钥），
+  并属于本账号的成员身份；该行自己的持有证明也必须针对这个成员身份验证通过。
 - 成员 key package 为 `version: 2`，是一个不带外层 hex 的 JSON 对象，携带
   `join-evidence/v1` 证据（formats-v1 §18.1）。
 

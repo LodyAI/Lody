@@ -748,7 +748,29 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
             this.status !== 'terminated' &&
             this.agentClient?.handleUnexpectedProcessExit
           ) {
-            this.agentClient.handleUnexpectedProcessExit(code, signal);
+            const client = this.agentClient;
+            const notifyExit = () => {
+              if (this.status === 'stopping' || this.status === 'terminated') return;
+              client.handleUnexpectedProcessExit(code, signal);
+            };
+            const stdout = agentProcess.stdout;
+            if (stdout && !stdout.readableEnded && !stdout.destroyed) {
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(fallbackTimer);
+                stdout.off('end', finish);
+                stdout.off('close', finish);
+                setImmediate(notifyExit);
+              };
+              const fallbackTimer = setTimeout(finish, 100);
+              fallbackTimer.unref?.();
+              stdout.once('end', finish);
+              stdout.once('close', finish);
+            } else {
+              setImmediate(notifyExit);
+            }
           }
           void this.cleanupExternalMcpServers(releaseMcp).catch(() => {
             this.logger.error(`[${this.sessionId}] MCP connection cleanup failed.`);

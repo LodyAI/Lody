@@ -7794,7 +7794,7 @@ export const SessionChatInterface = memo(
           if (!result.launched) {
             captureSessionEvent('session/open_in_ide_failed', {
               ...analyticsProperties,
-              reason: result.error,
+              error_message: result.error,
             });
             toast.error(t('sessions.pathLaunchFailed', 'Failed to open path'));
           }
@@ -7803,7 +7803,7 @@ export const SessionChatInterface = memo(
             ide_id: launcher.kind === 'custom' ? 'custom' : launcherId,
             launcher_kind: launcher.kind,
             path_source: openInIdePathSource,
-            reason: getErrorMessage(error),
+            error_message: getErrorMessage(error),
           });
           toast.error(t('sessions.pathLaunchFailed', 'Failed to open path'));
         }
@@ -7858,14 +7858,14 @@ export const SessionChatInterface = memo(
         if (!result.opened) {
           captureSessionEvent('session/open_in_file_manager_failed', {
             ...analyticsProperties,
-            reason: result.error,
+            error_message: result.error,
           });
           toast.error(t('sessions.openFolder.failed', 'Could not open that folder'));
         }
       } catch (error) {
         captureSessionEvent('session/open_in_file_manager_failed', {
           ...analyticsProperties,
-          reason: getErrorMessage(error),
+          error_message: getErrorMessage(error),
         });
         toast.error(t('sessions.openFolder.failed', 'Could not open that folder'));
       }

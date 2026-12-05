@@ -643,6 +643,57 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     }
   });
 
+  it("keeps an encrypted workspace's store out of system backups, never a local one's", async () => {
+    const excluded: string[] = [];
+    const backupExcluder = {
+      exclude: async (directory: string) => {
+        excluded.push(directory);
+        return 'excluded' as const;
+      },
+    };
+    const open = async (workspaceId: string, encrypted: boolean) => {
+      mocks.repoCreate.mockResolvedValueOnce({
+        joinMetaRoom: async () => createMetaSubscription(),
+        destroy: async () => {},
+        addTransport: mocks.repoAddTransport,
+        removeTransport: mocks.repoRemoveTransport,
+        transportRooms: mocks.repoTransportRooms,
+      });
+      const manager = await LoroDocumentManager.create(
+        workspaceId as WorkspaceId,
+        'user-1',
+        createSilentLogger(),
+        {
+          streamsTokens: testStreamsTokens,
+          backupExcluder,
+          ...(encrypted
+            ? {
+                encryptedWorkspace: {
+                  repositoryDirectory: path.join(tempHomeDir!, 'encrypted-repo'),
+                  content: {
+                    mode: 'protected' as const,
+                    namespace: 'synthetic',
+                    resolve: () => {
+                      throw new Error('unused');
+                    },
+                    snapshotUpload: { canUpload: () => false },
+                  },
+                  bucketId: () => 'protected-bucket',
+                  refresh: async () => {},
+                  close: async () => {},
+                },
+              }
+            : {}),
+        }
+      );
+      await manager.cleanUp({ fast: true });
+    };
+    await open('workspace-local-backup', false);
+    expect(excluded).toEqual([]);
+    await open('workspace-encrypted-backup', true);
+    expect(excluded).toEqual([path.join(tempHomeDir!, 'encrypted-repo')]);
+  });
+
   it('creates minimal encrypted presence locally and joins its remote room without other side channels', async () => {
     const repo = {
       joinMetaRoom: async () => createMetaSubscription(),

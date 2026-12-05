@@ -421,7 +421,7 @@ test('staged Sorbet Node entry reports the selected release outside the workspac
       timeout: 20000
     })
     assert.equal(result.status, 0, result.stderr)
-    assert.equal(result.stdout.trim(), '0.1.0-alpha.34')
+    assert.equal(result.stdout.trim(), '0.1.0-alpha.41')
     const stagedEntries = fs.readdirSync(path.join(root, 'node_modules'), {
       recursive: true,
       encoding: 'utf8'
