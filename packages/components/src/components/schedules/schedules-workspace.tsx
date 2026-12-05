@@ -357,7 +357,8 @@ function SupportedSchedulesWorkspace({
               requestId,
               expectedActivationId: row.activationId,
             })
-          )
+          ),
+        runtime!
       );
     };
     // Resuming does not re-ask about the permission mode. The mode is chosen and
@@ -622,8 +623,9 @@ function SupportedSchedulesWorkspace({
             requestId,
             expectedActivationId: row.activationId,
           })
-        )
-    );
+        ),
+        runtime!
+      );
   };
   // From the list, idle or new-chat schedules start at once with a toast;
   // bound chats that are running (or whose live status is unknown) confirm first.
@@ -1291,7 +1293,8 @@ function ScheduleEditor({
                 },
               }),
             { create: !document }
-          )
+          ),
+        runtime
       );
       onSaved(identity.scheduleId);
     } catch (e) {

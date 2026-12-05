@@ -6606,7 +6606,8 @@ export const SessionChatInterface = memo(
                   ...(document.message ? { message: document.message } : {}),
                   trigger: { kind: 'once', at },
                 },
-              })
+              }),
+            runtime
           );
         } catch (error) {
           toast.error(

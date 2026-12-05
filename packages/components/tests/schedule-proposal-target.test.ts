@@ -941,6 +941,78 @@ describe('pending schedule write retry', () => {
     expect(rowFor()?.activationId).toBe('activation-3');
     expect((await open().read('expired'))?.definition.title).toBe('New time');
   });
+
+  it('drops a pending write from a previous instance so a fresh instance saves directly', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    let interruptPublication = false;
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => {
+            if (interruptPublication) throw new Error('interrupted publication');
+            rows.set(JSON.stringify(key), value);
+          },
+        },
+      }),
+      flush: async () => {},
+    };
+    const open = () => new ScheduleRepository(port, 'workspace' as never);
+    await open().save({
+      scheduleId: 'switched',
+      draft,
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    interruptPublication = true;
+    let disposed = false;
+    const disposedRun = async () => {
+      if (disposed) throw new Error('runtime disposed');
+      disposed = true;
+      return open().save({
+        scheduleId: 'switched',
+        draft: { ...draft, title: 'Retitled' },
+        actorId: 'owner',
+        now: 2,
+        activationId: 'activation-2',
+        activityId: 'edit',
+        expectedActivationId: 'activation-1',
+      });
+    };
+    const key = 'workspace:switched:editor';
+    await expect(
+      withPendingScheduleWrite(key, disposedRun, {})
+    ).rejects.toThrow('interrupted publication');
+    interruptPublication = false;
+    await withPendingScheduleWrite(
+      key,
+      () =>
+        open().save({
+          scheduleId: 'switched',
+          draft: { ...draft, title: 'Fresh save' },
+          actorId: 'owner',
+          now: 3,
+          activationId: 'activation-3',
+          activityId: 'edit-2',
+          expectedActivationId: 'activation-2',
+        }),
+      {}
+    );
+    expect(
+      (rows.get(JSON.stringify(scheduleRegistryKeys.schedule('switched'))) as { activationId: string })
+        .activationId
+    ).toBe('activation-3');
+    expect((await open().read('switched'))?.definition.title).toBe('Fresh save');
+  });
 });
 
 describe('the prompt diff on an edit proposal card', () => {

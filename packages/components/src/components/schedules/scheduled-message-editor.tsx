@@ -184,7 +184,8 @@ export function ScheduledMessageEditor({
                 message,
                 trigger: { kind: 'once', at },
               },
-            })
+            }),
+          runtime
         );
       });
       onSaved();
