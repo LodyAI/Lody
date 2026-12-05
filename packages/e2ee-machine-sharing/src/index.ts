@@ -15,6 +15,7 @@ import {
   updateMachineSharingState,
   deviceByTransportKey,
   deviceIdHex,
+  deviceKeyBundle,
   transportKeyHex,
   verifyMachineSharingGeneration,
   type DeviceKeySigner,
@@ -158,11 +159,22 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
     typeof options.credential === 'string'
       ? Effect.succeed(options.credential)
       : options.credential();
-  const self = hex(options.signer.keyBundle.transportPublicKey);
-  const selfDeviceId = hex(options.signer.deviceId);
-  const selfKey = Result.getOrThrow(
-    Bytes.signingPublicKey(options.signer.keyBundle.transportPublicKey)
-  );
+  const signer: DeviceKeySigner = Object.freeze({
+    deviceId: new Uint8Array(options.signer.deviceId),
+    keyBundle: yield* Effect.fromResult(
+      deviceKeyBundle({
+        controlPublicKey: options.signer.keyBundle.controlPublicKey,
+        signingPublicKey: options.signer.keyBundle.signingPublicKey,
+        encryptionPublicKey: options.signer.keyBundle.encryptionPublicKey,
+        transportPublicKey: options.signer.keyBundle.transportPublicKey,
+      })
+    ),
+    signControl: options.signer.signControl.bind(options.signer),
+    signDevice: options.signer.signDevice.bind(options.signer),
+  });
+  const self = hex(signer.keyBundle.transportPublicKey);
+  const selfDeviceId = hex(signer.deviceId);
+  const selfKey = Result.getOrThrow(Bytes.signingPublicKey(signer.keyBundle.transportPublicKey));
   const cache = new Map<string, { policy: VerifiedMachineSharingPolicy; stamp: Stamp }>();
   // A late read may not refill a cache retired by a newer verified ledger view.
   let invalidationToken = {};
@@ -826,7 +838,7 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
                 },
                 epoch,
                 documentKey,
-                signer: options.signer,
+                signer,
                 ledger: () =>
                   options
                     .ledger()

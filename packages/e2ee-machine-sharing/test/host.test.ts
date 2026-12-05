@@ -1766,3 +1766,31 @@ it('overlaps refreshLedger and readHead concurrently during read', () =>
       expect(result.head).toBeNull();
     })
   ));
+
+it('rejects a stale signer bundle before saving a pending request or committing an unreadable policy', () =>
+  test((f) =>
+    Effect.gen(function* () {
+      const staleEnc = new Uint8Array(f.f.owner.ledgerSigner.keyBundle.encryptionPublicKey);
+      staleEnc[0]! ^= 1;
+      const staleHost = yield* f.make('stale-owner', {
+        ...f.f.owner.ledgerSigner,
+        keyBundle: {
+          ...f.f.owner.ledgerSigner.keyBundle,
+          encryptionPublicKey: staleEnc,
+        },
+      });
+      const writeOutcome = yield* Effect.result(
+        f.run(staleHost.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote))
+      );
+      expect(Result.isFailure(writeOutcome)).toBe(true);
+      expect(f.head()).toBeNull();
+      expect(
+        (yield* f.run(staleHost.read('fixture-machine', f.remote))).pendingRequest
+      ).toBeUndefined();
+      expect(
+        yield* f.run(
+          f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(2), change, f.remote)
+        )
+      ).toMatchObject({ status: 'saved' });
+    })
+  ));

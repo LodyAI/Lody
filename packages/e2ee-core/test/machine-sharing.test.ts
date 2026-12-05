@@ -1154,6 +1154,49 @@ describe('owner-signed complete machine sharing policies', () => {
     );
     expect(ok(P.decodeMachineSharingPolicy(encoded)).projects).toEqual(['\uE000', '\u{10000}']);
   });
+
+  it('refuses to seal when the signer bundle disagrees with its deviceId or produces an invalid composite signature', async () => {
+    const f = await fixture();
+    const staleBundleSigner: P.DeviceKeySigner = {
+      ...f.owner.ledgerSigner,
+      keyBundle: {
+        ...f.owner.ledgerSigner.keyBundle,
+        encryptionPublicKey: xwingPk(250),
+      },
+    };
+    const staleOutcome = await resultOf(
+      P.sealMachineSharingPolicy({
+        machineGeneration: f.generation,
+        policy: f.policy,
+        epoch: 0,
+        documentKey: f.key,
+        signer: staleBundleSigner,
+        ledger: () => Effect.succeed(f.current()),
+      })
+    );
+    expect(failure(staleOutcome)).toBe('policy-signer-ineligible');
+
+    const badSigSigner: P.DeviceKeySigner = {
+      ...f.owner.ledgerSigner,
+      signControl: (domain, payload) =>
+        Effect.map(f.owner.ledgerSigner.signControl(domain, payload), (sig) => {
+          const corrupted = new Uint8Array(sig);
+          corrupted[0]! ^= 1;
+          return corrupted;
+        }),
+    };
+    const badSigOutcome = await resultOf(
+      P.sealMachineSharingPolicy({
+        machineGeneration: f.generation,
+        policy: f.policy,
+        epoch: 0,
+        documentKey: f.key,
+        signer: badSigSigner,
+        ledger: () => Effect.succeed(f.current()),
+      })
+    );
+    expect(failure(badSigOutcome)).toBe('bad-content-signature');
+  });
 });
 
 describe('formats-v1 §18.2 policy-offer-v2-vector.json', () => {

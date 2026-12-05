@@ -477,7 +477,17 @@ export const sealMachineSharingPolicy = Effect.fnUntraced(function* (input: {
       Effect.gen(function* () {
         const policy = yield* Effect.fromResult(decodeMachineSharingPolicy(policyBytes));
         const scope = yield* Effect.fromResult(machineSharingContentScope(policy, input.epoch));
-        if (keyId(signer.deviceId) !== policy.signer)
+        const bundle = yield* Effect.fromResult(
+          mapped(
+            parseKeyBundle([
+              signer.keyBundle.controlPublicKey,
+              signer.keyBundle.signingPublicKey,
+              signer.keyBundle.encryptionPublicKey,
+              signer.keyBundle.transportPublicKey,
+            ])
+          )
+        );
+        if (keyId(signer.deviceId) !== policy.signer || keyId(deviceIdOf(bundle)) !== policy.signer)
           return yield* new ContentError({ code: 'policy-signer-ineligible' });
         const lookup = input.ledger;
         const machineGeneration = input.machineGeneration;
@@ -485,6 +495,17 @@ export const sealMachineSharingPolicy = Effect.fnUntraced(function* (input: {
         const before = yield* lookup();
         yield* Effect.fromResult(policyAuthority(before, policy, machineGeneration));
         const compositeSignature = yield* signer.signControl(domain(), policyBytes);
+        if (
+          !(compositeSignature instanceof Uint8Array) ||
+          compositeSignature.length !== COMPOSITE_SIGNATURE_BYTES
+        )
+          return yield* new ContentError({ code: 'bad-content-signature' });
+        yield* Effect.fromResult(
+          mapped(
+            verifyCompositeSync(bundle.controlPublicKey, domain(), policyBytes, compositeSignature),
+            'bad-content-signature'
+          )
+        );
         const frame = yield* Effect.acquireUseRelease(
           Effect.suspend(() =>
             Effect.fromResult(
@@ -492,10 +513,10 @@ export const sealMachineSharingPolicy = Effect.fnUntraced(function* (input: {
                 encodeMachineSharingOuterCbor([
                   policyBytes,
                   [
-                    signer.keyBundle.controlPublicKey,
-                    signer.keyBundle.signingPublicKey,
-                    signer.keyBundle.encryptionPublicKey,
-                    signer.keyBundle.transportPublicKey,
+                    bundle.controlPublicKey,
+                    bundle.signingPublicKey,
+                    bundle.encryptionPublicKey,
+                    bundle.transportPublicKey,
                   ],
                   compositeSignature,
                 ])
