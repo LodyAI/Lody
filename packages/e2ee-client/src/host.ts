@@ -31,6 +31,7 @@ import {
   Bytes,
   deviceIdHex,
   exportVerifiedState,
+  hasVerifiedRecordHash,
   hasVerifiedTip,
   ledgerStateDigest,
   requireLedgerContinuation,
@@ -749,6 +750,10 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       if (current.phase !== 'ready') return yield* prepare(base);
       return yield* prepare(own ?? base);
     });
+  const sameChain = (a: LedgerView, b: LedgerView) =>
+    a.length >= b.length
+      ? Result.getOrElse(hasVerifiedTip(a, { head: b.head, length: b.length }), () => false)
+      : Result.getOrElse(hasVerifiedTip(b, { head: a.head, length: a.length }), () => false);
   const recoverPriorApproval = (
     p: PreparedPersonalIdentity,
     priorChunks: readonly Uint8Array[],
@@ -797,13 +802,17 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       const descriptor = { kind: 'history' as const };
       return yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
+          const approval = yield* verifyApproval(p, descriptor, pages);
+          if (holds && !holds(approval.view)) return yield* fail('conflict');
           const store = yield* evidence(p, identity);
           const priorChunks = yield* store.load(p.offer.pairingSessionId);
           if (priorChunks && priorChunks.length > 0) {
-            return yield* recoverPriorApproval(p, priorChunks, holds);
+            return yield* recoverPriorApproval(
+              p,
+              priorChunks,
+              (priorView) => sameChain(priorView, approval.view) && (!holds || holds(priorView))
+            );
           }
-          const approval = yield* verifyApproval(p, descriptor, pages);
-          if (holds && !holds(approval.view)) return yield* fail('conflict');
           yield* store.retain(
             p.offer.pairingSessionId,
             pages.map((page) => encode(page))
@@ -840,7 +849,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           const store = yield* evidence(p, identity);
           const priorChunks = yield* store.load(p.offer.pairingSessionId);
           if (priorChunks && priorChunks.length > 0) {
-            return yield* recoverPriorApproval(p, priorChunks, holds);
+            return yield* recoverPriorApproval(
+              p,
+              priorChunks,
+              (priorView) => sameChain(priorView, view) && (!holds || holds(priorView))
+            );
           }
           const exported = yield* Effect.fromResult(
             exportVerifiedState(view, RETAINED_STATE_MAX_BYTES)
@@ -879,10 +892,21 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     membershipId: string;
     pages: unknown;
     offer?: PersonalPairingOffer;
+    admissionRecordHash?: Uint8Array;
   }) =>
-    Effect.flatMap(input.offer ? prepare(input.offer) : accountIdentity(input), (p) =>
-      acceptHistoryFor(p, input.pages)
-    );
+    Effect.gen(function* () {
+      const admissionHash = input.admissionRecordHash
+        ? yield* Effect.fromResult(Bytes.recordHash(input.admissionRecordHash)).pipe(
+            Effect.mapError((cause) => fail('corrupt', cause))
+          )
+        : undefined;
+      const holds = admissionHash
+        ? (view: LedgerView) =>
+            Result.getOrElse(hasVerifiedRecordHash(view, admissionHash), () => false)
+        : undefined;
+      const p = yield* input.offer ? prepare(input.offer) : accountIdentity(input);
+      return yield* acceptHistoryFor(p, input.pages, holds);
+    });
   const prepareRetainedScoped = (offer: PersonalPairingOffer) =>
     prepareScoped(offer, false, true).pipe(
       Effect.catchIf(

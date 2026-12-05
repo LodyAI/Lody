@@ -2629,4 +2629,30 @@ void test('5D P1-1 (round 4): adoptRecoveredWorkspace aborts without writing if 
     assert.equal(installCalls, 0, `expected ${drift} drift not to install keys`)
     assert.equal(localLength, 1)
   }
+
+  const { scopedRecoveryOwner } = await import('./e2ee-recovery-vault.mts')
+  let activeSession = { userId: 'acct-a', generation: 1 }
+  let accountBKeystoreEntries = 0
+  const guarded = scopedRecoveryOwner({
+    expectedAccountId: 'acct-a',
+    expectedGeneration: 1,
+    currentIdentity: () => activeSession,
+    withAccount: (use) =>
+      use({
+        accountId: activeSession.userId,
+        bootstrap: {
+          recoveryIdentity: () =>
+            Effect.sync(() => {
+              if (activeSession.userId === 'acct-b') accountBKeystoreEntries++
+              return { device: {}, credentialHash: '' }
+            })
+        }
+      })
+  })
+  activeSession = { userId: 'acct-b', generation: 2 }
+  const switchedBeforeIdentity = await Effect.runPromise(
+    Effect.result(guarded((owner) => owner.bootstrap.recoveryIdentity({})))
+  )
+  assert.equal(Result.isFailure(switchedBeforeIdentity), true)
+  assert.equal(accountBKeystoreEntries, 0)
 })

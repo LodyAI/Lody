@@ -85,6 +85,7 @@ import {
   recoveryVaultLocator,
   replaceAccountRecoveryVault,
   restoreAccountWorkspaces,
+  scopedRecoveryOwner,
   saveAccountRecoveryFile,
   saveRecoveryFile,
   setRecoveryPassword,
@@ -3864,8 +3865,16 @@ export class E2eeIpc extends ProductWindowIpcService {
                 journalPath,
                 onResult,
                 unlock: this.bindRecoveryUnlock(unlock, replacement),
-                workspaces: rows.map((row) =>
-                  recoveryRestoreTarget<E2eeWorkspaceHistoryPage>({
+                workspaces: rows.map((row) => {
+                  const withRecoveryOwner = scopedRecoveryOwner({
+                    expectedAccountId: accountId,
+                    expectedGeneration: identity.generation,
+                    currentIdentity: () =>
+                      getIpcServiceDeps().authService.getCachedSessionIdentity(),
+                    withAccount: (use) =>
+                      Effect.tryPromise(() => withDesktopE2eeAccount(use, row.id))
+                  })
+                  return recoveryRestoreTarget<E2eeWorkspaceHistoryPage>({
                     ...row,
                     hasIdentity: () => row.has,
                     append: (request) => client.appendRecord(request),
@@ -3874,12 +3883,7 @@ export class E2eeIpc extends ProductWindowIpcService {
                     stagedGroup: (credential, key) =>
                       client.staging({ workspaceId: row.id, credential }).readGroup(key),
                     identity: (pin) =>
-                      Effect.tryPromise(() =>
-                        withDesktopE2eeAccount(
-                          (owner) => owner.bootstrap.recoveryIdentity(pin),
-                          row.id
-                        )
-                      ),
+                      withRecoveryOwner((owner) => owner.bootstrap.recoveryIdentity(pin)),
                     adopt: (join) =>
                       adoptRecoveredWorkspace({
                         workspaceId: row.id,
@@ -3888,28 +3892,17 @@ export class E2eeIpc extends ProductWindowIpcService {
                         expectedGeneration: identity.generation,
                         join,
                         withOwner: (use) =>
-                          Effect.tryPromise(() =>
-                            withDesktopE2eeAccount((owner) => {
-                              const latest =
-                                getIpcServiceDeps().authService.getCachedSessionIdentity()
-                              if (
-                                owner.accountId !== accountId ||
-                                latest.userId !== accountId ||
-                                latest.userId !== identity.userId ||
-                                latest.generation !== identity.generation
-                              )
-                                return Effect.fail({ code: 'conflict' })
-                              return use({
-                                accountId: owner.accountId,
-                                generation: latest.generation,
-                                bootstrap: owner.bootstrap,
-                                host: owner.host
-                              })
-                            }, row.id)
+                          withRecoveryOwner((owner) =>
+                            use({
+                              accountId: owner.accountId,
+                              generation: owner.generation,
+                              bootstrap: owner.bootstrap,
+                              host: owner.host
+                            })
                           )
                       })
                   })
-                )
+                })
               })
           )
       )

@@ -1237,6 +1237,90 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
         })
       );
       expect(switchedToPaged.outcome).toBe('Committed');
+
+      for (const [k, entry] of [...pairingOriginals.entries()]) {
+        if (entry.key.purpose === 'approval') pairingOriginals.delete(k);
+      }
+      evidencePages.clear();
+      failApprovalCasOnce = true;
+      const halfRetainedForReverse = await Effect.runPromise(
+        Effect.result(
+          host.restoreRecovery({
+            vault,
+            local,
+            reference,
+            pages: () => Effect.die('unused'),
+            ledger: () =>
+              Effect.sync(() => ({
+                view: view(),
+                offset: `p1:${workspaceId}:${records.length}:tail:0`,
+              })),
+            fetchCurrentEnvelope: () =>
+              Effect.succeed({ sender: f.owner.deviceId, frame: rEnvelope }),
+            submitOriginalAsRecovery: (record) =>
+              Effect.succeed({ outcome: 'Committed' as const, record: new Uint8Array(record) }),
+          })
+        )
+      );
+      expect(Result.isFailure(halfRetainedForReverse)).toBe(true);
+      expect(evidencePages.size).toBe(1);
+      expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
+        false
+      );
+
+      const forkParentRecords = records.slice(0, records.length - 1);
+      const forkParentView = Result.getOrThrow(
+        verifyLedger({
+          anchor: f.context.genesis,
+          records: forkParentRecords,
+          checkpoint: {
+            head: hashRecordBytes(forkParentRecords.at(-1)!),
+            length: forkParentRecords.length,
+          },
+        })
+      );
+      const forkAltRecord = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(forkParentView, f.owner.deviceId, {
+              _tag: 'DeclareCapabilities',
+              capabilities: [1, 2],
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      const forkedAccountRecords = [...forkParentRecords, forkAltRecord];
+      const rejectedReverse = await Effect.runPromise(
+        Effect.result(
+          host.acceptAccountHistory({
+            genesisRecordHex: hex(f.genesisRecord),
+            membershipId,
+            admissionRecordHash: hashRecordBytes(forkAltRecord).toBytes(),
+            pages: [
+              {
+                workspaceId,
+                genesisHash: hex(f.context.genesis.toBytes()),
+                startIndex: 0,
+                recordsHex: forkedAccountRecords.map(hex),
+                nextCursor: null,
+                checkpoint: {
+                  headHash: hex(hashRecordBytes(forkAltRecord).toBytes()),
+                  length: forkedAccountRecords.length,
+                },
+                position: `p1:${workspaceId}:${forkedAccountRecords.length}:fork:0`,
+              },
+            ],
+          })
+        )
+      );
+      expect(Result.isFailure(rejectedReverse)).toBe(true);
+      if (Result.isFailure(rejectedReverse)) {
+        expect((rejectedReverse.failure as { code?: string }).code).toBe('conflict');
+      }
+      expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
+        false
+      );
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
       disposeEpochKey(f.secret);
