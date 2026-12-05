@@ -185,6 +185,8 @@ async function fixture() {
     offline = false,
     // The backend's verdict on this phone's own device credential, once revoked or removed.
     credentialRefusal: string | null = null,
+    accountHistoryAfterRefusal = 0,
+    revokedOnLedger = false,
     // Refusals the backend gives to one operation name regardless of credential.
     refusals = new Map<string, string>(),
     // A team join on this phone: the key package it submitted last to the relay.
@@ -277,7 +279,13 @@ async function fixture() {
       hold.entered.resolve();
       await hold.release.promise;
     }
-    const refused = refusals.get(name) ?? (input.credential ? credentialRefusal : null);
+    if (name === 'e2eeWorkspaces:history' && credentialRefusal && !input.credential)
+      accountHistoryAfterRefusal++;
+    const refused =
+      refusals.get(name) ??
+      (input.credential && !(name === 'e2eeWorkspaces:history' && revokedOnLedger)
+        ? credentialRefusal
+        : null);
     if (refused) throw new Refusal(refused);
     if (name.startsWith('e2eeMachinePairing:')) {
       if (name === 'e2eeMachinePairing:begin') {
@@ -562,6 +570,7 @@ async function fixture() {
     );
     records.push(await run(signLedgerRecord(proposal, desktopLedger)));
     credentialRefusal = 'e2ee_device_revoked';
+    revokedOnLedger = true;
   };
   /** Admits a synthetic machine device; returns its ledger key (the iroh EndpointId). */
   const addMachine = async (machineId: string) => {
@@ -640,6 +649,7 @@ async function fixture() {
       user: { id: pairedAccount, name: 'A', email: 'a@example.test' },
     }),
     revokePhone,
+    accountHistoryAfterRefusal: () => accountHistoryAfterRefusal,
     /** The backend refuses this phone's credential without a ledger record (yet). */
     refuseCredential: (code: string | null) => {
       credentialRefusal = code;
@@ -1575,13 +1585,14 @@ async function pairedPhone() {
 it('a revoked phone reads the signed revocation despite its refused credential, stops routing its pairing and refuses with the exact code', async () => {
   const { f, first, id } = await pairedPhone();
   await f.revokePhone();
-  // The credential-bound history is refused; the same history under the account login still
-  // delivers the desktop-signed record, verified against the pinned genesis.
+  // The revoked credential still reads history up to its revocation record; the client never
+  // re-reads it under the account login.
   const refreshed = await first.runtime.refresh(id).then(
     () => null,
     (error: unknown) => error
   );
   expect(refreshed).toSatisfy(exactLoss('e2ee_device_revoked'));
+  expect(f.accountHistoryAfterRefusal()).toBe(0);
   // Same offer and genesis, no longer routed as ready: never deleted, never swapped.
   expect(await pinOf(id)).toEqual({
     version: 1,

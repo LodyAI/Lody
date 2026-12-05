@@ -197,7 +197,6 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
               baseUrl: host.baseUrl,
               genesis: f.anchor,
             });
-            // Bound credentials are issued while each device is active.
             const recoveryAuth = yield* identity.authenticate(recovery);
             const earlyAuth = yield* identity.authenticate(early);
             const lateAuth = yield* identity.authenticate(late);
@@ -205,7 +204,6 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             yield* seed({ _tag: 'RevokeDevice', target: early.deviceId });
             while (view.length < 129) yield* seed(flipRole());
 
-            // A failed archive store refuses the checkpoint before its CAS.
             const genuine = ok(buildSnapshotArchive(view));
             const conflicting = yield* makeLabCheckpointSnapshots({
               path: snapshotPath,
@@ -232,7 +230,6 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             raw.exec('DELETE FROM checkpoint_snapshot_chunks; DELETE FROM checkpoint_snapshots;');
             raw.close();
 
-            // The owner's writer appends the due checkpoint at 129 before its own record.
             const owner = yield* openLabExistingWorkspace({
               baseUrl: host.baseUrl,
               genesis: f.anchor,
@@ -326,11 +323,9 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             );
             expect(pastChunk.status).toBe(404);
 
-            // Recovery device R never joins from a snapshot.
             expect(refusalOf(yield* joinWith(recoveryAuth.fetch))).toEqual(
               expect.objectContaining({ status: 403, code: 'e2ee_recovery_device' })
             );
-            // A revoked device reads only checkpoints strictly before its invalidating record.
             const revokedBefore = yield* get(
               earlyAuth.fetch,
               e2eeSnapshotManifestPath(workspace, stateDigest)
@@ -346,7 +341,6 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             expect(revokedAfter.status).toBe(200);
             expect(Buffer.from(revokedAfter.body).equals(Buffer.from(manifest.body))).toBe(true);
 
-            // A tampered chunk is refused by the joining client, not trusted from the host.
             const tampering: typeof globalThis.fetch = async (input, init) => {
               const response = await joinerAuth.fetch(input, init);
               if (!new Request(input, init).url.includes('/chunks/')) return response;
