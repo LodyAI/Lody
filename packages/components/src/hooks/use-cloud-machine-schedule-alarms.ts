@@ -7,7 +7,7 @@ import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { isHostedCloudMachineTarget } from '@/lib/cloud-machines';
-import { cloudPlatformApi, useHasConvexClient } from '@/providers/cloud-platform-api';
+import { cloudPlatformApi, useHasConvexClient } from '../providers/cloud-platform-api';
 
 export const CLOUD_MACHINE_SHORT_SCHEDULE_INTERVAL_MINUTES = 10;
 export const CLOUD_MACHINE_SHORT_SCHEDULE_INTERVAL_MS =
