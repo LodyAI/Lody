@@ -51,6 +51,7 @@ import {
   INITIAL_CAPABILITIES,
   hashRecordBody,
   CHECKPOINT_INTERVAL,
+  isEpochPublication,
 } from './records';
 
 /** A ledger tip (head at a length), independently obtained as an expected endpoint. Not a tag 13 checkpoint, nor proof of global freshness. */
@@ -203,12 +204,7 @@ function replay(
             return yield* fail('state-digest-mismatch');
         }
         yield* applyAuthorizedOrdinary(state, body);
-        if (
-          body.operation.type === 'abandonEpoch' ||
-          body.operation.type === 'publishEpoch' ||
-          body.operation.type === 'removeMemberAndPublishEpoch' ||
-          body.operation.type === 'revokeDeviceAndPublishEpoch'
-        )
+        if (isEpochPublication(body.operation))
           state.epochPublications = HashMap.set(
             state.epochPublications ?? HashMap.empty(),
             body.operation.epoch,

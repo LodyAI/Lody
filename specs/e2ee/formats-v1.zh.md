@@ -7,7 +7,7 @@ Translation: current
 
 本规范将 Lody E2EE v1 冻结前后量子修订用到的全部格式精确到字节级，写明每个字段的类型、长度、顺序、规范编码、域分隔字符串与结构校验规则。后续实现与独立测试向量生成器均以本文为准。本文不改变[白皮书 0.21](whitepaper.zh.md)或[基础边界](../e2ee-foundations.zh.md)的安全属性与威胁模型。
 
-**范围。** A 部分（第 1–10 节）覆盖通用约定、签名与密钥派生、密钥组、账本记录 v2、检查点、规范授权状态摘要、快照 v7、本地保留状态、恢复包 v2 与托管格式。B 部分（第 11–19 节）覆盖内容帧 v1、RPC 帧、纪元信封 v3、执行意图 v2、其他设备签名对象、远程机器配对命令与同机交接、账号配对、成员邀请 offer、机器共享策略帧，以及 X-Wing sealed box 格式（`rpc-secret` v2 与会话分享投递 v2）。
+**范围。** A 部分（第 1–10 节）覆盖通用约定、签名与密钥派生、密钥组、账本记录 v2（含云机器登记表）、检查点、规范授权状态摘要、快照 v7、本地保留状态、恢复包 v2 与托管格式。B 部分（第 11–19 节）覆盖内容帧 v1、RPC 帧、纪元信封 v3、执行意图 v2、其他设备签名对象、远程机器配对命令与同机交接、账号配对、成员邀请 offer、机器共享策略帧，以及 X-Wing sealed box 格式（`rpc-secret` v2 与会话分享投递 v2）。
 
 ---
 
@@ -32,7 +32,7 @@ Translation: current
 - **域字符串**为以单个 NUL 字节（`0x00`）结尾的 ASCII 字节序列：`lody-e2ee/<名称>/v<n>\0`。内容层域使用 `lody-content-<名称>/v1\0` 与 `lody-document-key/v1\0`（见 B 部分）。
 - **CBOR 之外的定宽整数**采用无符号大端序：`u8`（1 B）、`u16be`（2 B）、`u32be`（4 B）、`u64be`（8 B，限定于 `0..2^53-1`）。
 - **标准字节串标识符**：
-  - `genesis`、`recordHash`、`stateDigest`、`possessionDigest`、`epochCommitment`、`userId`、`deviceId`：`bstr(32)`。
+  - `genesis`、`recordHash`、`stateDigest`、`possessionDigest`、`epochCommitment`、`userId`、`deviceId`、`cloudDeviceId`：`bstr(32)`。
   - `membershipId`、`requestId`、`deliveryId`：`bstr(16)`。
   - `epoch`：`0..0xffff_ffff` 范围内的 `uint`（`u32`）。
   - `machineId`：`bstr(1..256)`，严格 UTF-8 字节，不做 Unicode 规范化，保留前导 BOM，拒绝非法 UTF-8 或孤立 UTF-16 代理项。
@@ -172,7 +172,7 @@ deviceId = SHA-256(
 
 ### 3.3 分量公钥摘要与唯一性
 
-对每个准入设备，用裸 SHA-256 计算五个 32 字节分量摘要（沿用现有 `encryptionKeyDigest` 约定）：
+对每个准入设备和每台准入云机器（§4.8），用裸 SHA-256 计算五个 32 字节分量摘要（沿用现有 `encryptionKeyDigest` 约定）：
 
 | 分量 | 摘要公式 |
 | --- | --- |
@@ -182,11 +182,14 @@ deviceId = SHA-256(
 | X-Wing 加密 | `encryptionKeyDigest = SHA-256(encryptionPublicKey)` |
 | Ed25519 传输 | `transportKeyDigest = SHA-256(transportPublicKey)` |
 
-**准入唯一性规则（创世、tag 1、tag 4）：**
-- `deviceId` 不得已存在于 `deviceHistory` 中。
-- 五个分量摘要均不得与历史上任何已准入设备的对应分量摘要重复。
-- 此外，`controlP384KeyDigest` 与 `signingP384KeyDigest` 彼此不得相等，且不得与历史上任何已准入设备的任一 P-384 密钥（控制或设备）重复。
-- 在活跃设备中，每个 `transportKeyDigest` 至多属于一个设备（由历史唯一性自动保证）。
+云机器生成标准 `KeyBundle`（§3.1），其 `cloudDeviceId` 与 `deviceId` 一样按 §3.2 从该密钥组派生。下列唯一性规则把 **`devices ∪ cloudMachines`**（含活跃与已退役）视为同一个身份与密钥空间。
+
+**准入唯一性规则（创世、tag 1、tag 4、tag 14）：**
+- 新的 `deviceId` 或 `cloudDeviceId` 不得已存在于 `deviceHistory` 或 `cloudMachines`（含活跃与已退役）中。
+- 五个分量摘要均不得与历史上任何已准入设备或云机器的对应分量摘要重复。
+- 此外，`controlP384KeyDigest` 与 `signingP384KeyDigest` 彼此不得相等，且不得与历史上任何已准入设备或云机器的任一 P-384 密钥（控制或设备）重复。
+- 在活跃设备与活跃云机器中，每个 `transportKeyDigest` 至多属于其中一个（由历史唯一性自动保证）。
+- 违反以上任一规则以 `replay` 失败。
 
 ---
 
@@ -241,6 +244,8 @@ OrdinaryBody = [
 
 创世正文与普通正文通过数组长度（`6` vs `3`）及首元素类型（`uint` vs `bstr(32)`）无歧义区分。
 
+`signerDeviceId` 只在活跃 `devices` 中查找。云机器（§4.8）不是设备，永远不能签署任何账本记录（包括 tag 13）；`signerDeviceId` 不是活跃设备的记录以 `unauthorized` 失败。
+
 ### 4.4 操作表（v1 基础集与能力门控 tag）
 
 | Tag | 名称 | 精确 CBOR 数组布局 | 门控 |
@@ -259,6 +264,11 @@ OrdinaryBody = [
 | `11` | `abandonEpoch` | `[11, nextEpoch(u32 >= 1), commitment(32), baseEpoch(u32 < currentEpoch), baseKeyPacket(72)]` | 能力 2 |
 | `12` | `revokeDeviceAndPublishEpoch` | `[12, targetDeviceId(32), epoch(u32 >= 1), commitment(32), historyPacket(72)]` | 基础 |
 | `13` | `checkpoint` | `[13, parentPosition(uint), stateDigest(32)]` | 基础 |
+| `14` | `admitCloudMachine` | `[14, keyBundle, possessionDigest(32), machineId(bstr 1..256), replaces(cloudDeviceId(32) \| null)]` | 基础 |
+| `15` | `revokeCloudMachine` | `[15, targetCloudDeviceId(32)]` | 基础 |
+| `16` | `revokeCloudMachineAndPublishEpoch` | `[16, targetCloudDeviceId(32), epoch(u32 >= 1), commitment(32), historyPacket(72)]` | 基础 |
+
+tag 14 的 `machineId` 与 tag 4 一样遵循严格 UTF-8 `bstr(1..256)` 规则（§1.2）。tag 14–16 的规则见 §4.8。`kind = 1` 且 `replaces == null` 的 tag 4 另需检查：若 `machineId` 当前在 `cloudMachines` 中处于活跃状态，以 `invalid-operation` 失败。这样，活跃 `machineId` 在活跃的 `kind = 1` 设备与活跃云机器之间双向唯一。
 
 ### 4.5 能力声明与设备上限
 
@@ -271,7 +281,9 @@ OrdinaryBody = [
   - 单成员实例上限：最多 **32 台活跃设备**、累计最多 **128 次设备准入**（含创世/加入设备及全部设备类型）。原子机器密钥替换（`tag 4`，`kind = 1`，`replaces != null`）消耗 1 个累计名额、不增加活跃名额。超限准入以 `device-quota-exceeded` 失败。
   - **Guest 修订**：在能力 2 下，`guest` 成员可准入个人设备（`0`）与自己的恢复设备 R（`2`），但绝不可准入机器（`1`）。
 - **工作区级活跃设备上限（v1 基础规则）**：任意操作应用后，工作区总活跃设备数必须 `<= 4,096`。原子机器替换不改变活跃数，因此在上限处仍可成功；其他准入在达到 4,096 时以 `device-quota-exceeded` 失败。
-- **组织密钥收件集合**：纪元密钥暂存与补发的收件人为**所有持钥的活跃设备**；在 v1（基础集及能力 `1`、`2`）下，所有已定义设备种类（`0 = personal`、`1 = machine`、`2 = recovery`）均持钥，语义不变。
+- **工作区级云机器上限（v1 基础规则）**：任意操作应用后，`cloudMachines` 的活跃行数必须 `<= 64`，总行数（含活跃与已退役，即累计准入次数）必须 `<= 512`。原地换钥（tag 14，`replaces != null`）消耗 `0` 个活跃名额和 `1` 个累计名额，因此在 64 台活跃时仍可成功。超限的 tag 14 准入以 `device-quota-exceeded` 失败。这两个上限独立于 4,096 台活跃设备上限，也独立于能力 2 的单成员 `32` / `128` 上限：云机器不属于任何成员实例，不计入上述任何一项。
+- **组织密钥收件集合**：纪元密钥暂存与补发的收件人为**所有持钥的活跃设备**；在 v1（基础集及能力 `1`、`2`）下，所有已定义设备种类（`0 = personal`、`1 = machine`、`2 = recovery`）均持钥，语义不变。云机器不是设备：它们永远拿不到组织密钥 `K_e` 或任何 `historyPacket`，也不进入任何暂存收件集合（§15）或补发队列。
+- **云机器登记表的 GA 前切换**：tag 14–16、`cloudMachines`、`cloudMachinesRoot`（§6.3）与 23 元素 `SnapshotV7`（§7.1）直接并入 v1 基础集，版本号不变（`recordVersion = 2`、`stateDigestVersion = 1`、`snapshotVersion = 7`，不新增能力码）。切换前的构建（已发布的 v5 构建，含 `v0.119.0` 与 `nightly.3`；以及截至 `8fe41cf1a`、使用 18 元素 `SnapshotV7` 的开发构建）在相同版本号下会算出不同的摘要与快照，而切换不依赖这些旧版本在本地持久保存停止状态。切换的做法是：(1) 重建所有切换前的 E2EE 工作区并赋予新的 `genesis`，旧客户端缓存的只是永不再推进的已退役工作区；(2) 托管后端启用最低客户端版本门槛，拒绝切换前构建的所有在线请求。
 - **冻结后扩展与失败即停规则**：
   - **失败即停**：未知的设备 `kind`（`>= 3`）、未知操作 tag 和未知能力码一律立即失败并停止处理。遇到未知能力码必须返回 `upgrade-required`，且在计算声明位置及其后任何位置的派生状态、授权状态摘要或密钥收件集合**之前**即停下。验证器不得跳过未知记录，也不得把未知设备 `kind` 当成任意已知 `kind` 处理。
   - **`upgrade-required` 后停止授权与外发**：个人设备或机器上的宿主一旦对某个工作区遇到 `upgrade-required`，必须跨重启持久保存这一状态，直到升级后的客户端重新验证账本。处于该状态时，宿主必须做到：
@@ -307,18 +319,31 @@ OrdinaryBody = [
 - **固定位置**：仅在从零计的位置 `pos = 129 * k`（整数 `k >= 1`，即 `129, 258, 387, ...`）有效。所有验证器必须在其他位置拒绝 tag 13，并在 `129 * k`（`k >= 1`）位置拒绝除 tag 13 外的任何操作（报错 `invalid-operation`）。
 - `parentPosition` 必须等于 `pos - 1`。
 - `stateDigest` 必须等于 `parentPosition` 记录应用完毕后的规范授权状态摘要（§6）。
-- **权限**：任意当前活跃设备（含 `guest`、机器与恢复设备 R）均可签名 tag 13。
+- **权限**：任意当前活跃设备（含 `guest`、机器与恢复设备 R）均可签名 tag 13。云机器不是设备，永远不能签署 tag 13（§4.3）。
 - **状态迁移**：不修改任何授权状态，仅将检查点记录的 `recordHash` 追加至哈希链。
+
+### 4.8 Tag 14–16（云机器登记表）
+
+平台托管的云机器记录在独立于 `devices` 的 `cloudMachines` 表中。每台历史上准入过的云机器保留一行，包含 `cloudDeviceId`、`active`、`generationId`、`machineId` 及该机器的 `KeyBundle`（§6.2 `CloudMachineLeaf`、§7.1 `[18..22]`），行永不删除。云机器没有角色，不属于任何成员实例；它们永远不签署账本记录（§4.3），永远拿不到 `K_e`（§4.5），也不计入设备上限。
+
+- **权限（tag 14、15、16）**：签名者必须是 `owner` 或 `admin` 成员实例的活跃 `personal`（`kind = 0`）设备，否则记录以 `unauthorized` 失败。
+- **Tag 14（`admitCloudMachine`）** `[14, keyBundle, possessionDigest(32), machineId(bstr 1..256), replaces(cloudDeviceId(32) | null)]`：
+  - `keyBundle` 按 §3.1 校验，并按 §3.2 由其派生 `cloudDeviceId`。身份与密钥唯一性按 §3.3 在 `devices ∪ cloudMachines` 范围内检查（重复以 `replay` 失败）。`possessionDigest` 绑定 §5.4 的证据。
+  - **首次准入（`replaces == null`）**：`machineId` 不得在活跃的 `kind = 1` 设备中，也不得在活跃云机器中（否则 `invalid-operation`）；准入必须满足 `activeCloudMachines + 1 <= 64` 且 `lifetimeCloudMachines + 1 <= 512`（否则 `device-quota-exceeded`）。插入一条活跃行，`generationId = cloudDeviceId`。
+  - **原地换钥（`replaces == oldCloudDeviceId`）**：`oldCloudDeviceId` 必须是 `cloudMachines` 中已存在的活跃行，且其 `machineId` 等于本记录的 `machineId`（否则 `invalid-operation`）；并且必须满足 `lifetimeCloudMachines + 1 <= 512`（否则 `device-quota-exceeded`）。记录原子地把 `oldCloudDeviceId` 标为非活跃，并以 `generationId = old.generationId` 插入活跃的 `cloudDeviceId`；消耗 `0` 个活跃名额和 `1` 个累计名额。tag 14 不改变 `epoch` 与 `rotationRequired`。
+  - `lifetimeCloudMachines` 是 `cloudMachines` 的总行数（含活跃与已退役）；`activeCloudMachines` 是其中的活跃行数。
+- **Tag 15（`revokeCloudMachine`）** `[15, targetCloudDeviceId(32)]`：`targetCloudDeviceId` 必须是 `cloudMachines` 中已存在的活跃行；目标不存在或已非活跃时以 `invalid-operation` 失败。记录把该行标为非活跃，并置 `rotationRequired = true`（与 tag 5 一致）。
+- **Tag 16（`revokeCloudMachineAndPublishEpoch`）** `[16, targetCloudDeviceId(32), epoch(u32 >= 1), commitment(32), historyPacket(72)]`：当且仅当 tag 15（`[15, targetCloudDeviceId]`）与随后的 tag 7（`[7, epoch, commitment, historyPacket]`）在此位置按序均有效时有效。因此目标不存在或已非活跃时以 `invalid-operation` 失败，其余情况按 tag 7 的规则失败（`epoch == currentEpoch + 1` 且不溢出 `u32`，`commitment` 未曾使用，`historyPacket` 精确 72 字节）。状态迁移：原子地把 `targetCloudDeviceId` 标为非活跃，纪元推进至 `epoch`，记录 `(commitment, historyPacket)`，并将 `rotationRequired` 置为 `false`。新纪元的暂存收件人为持钥的活跃设备，云机器永远不是收件人。
 
 ---
 
 ## 5. 链下持有证据
 
-准入记录（tag 1 与 tag 4）仅携带 `possessionDigest(32)`。批准设备与托管后端在准入前各自验证完整持有证据字节，后端在工作区整个生命周期内不可变地保留原始证据字节。
+准入记录（tag 1、tag 4 与 tag 14）仅携带 `possessionDigest(32)`。批准设备与托管后端在准入前各自验证完整持有证据字节，后端在工作区整个生命周期内不可变地保留原始证据字节。
 
 ### 5.1 证据信封与摘要
 
-两种持有证据共用同一个 3 元素规范 CBOR 信封（≤ `16,384 B`，账本 CBOR 子集）：
+三种持有证据共用同一个 3 元素规范 CBOR 信封（≤ `16,384 B`，账本 CBOR 子集）：
 
 ```text
 Evidence = [evidenceBody, deviceSignature(96), controlSignature(3405)]
@@ -327,7 +352,7 @@ Evidence = [evidenceBody, deviceSignature(96), controlSignature(3405)]
 令 `bodyBytes = encodeCbor(evidenceBody)`，`domain` 为对应证据类型的域字符串：
 - `deviceSignature`（`bstr(96)`）：对 `domain || bodyBytes` 的 ECDSA-P384 设备签名（§2.4），以 `keyBundle[1]`（`signingPublicKey`）验签。
 - `controlSignature`（`bstr(3405)`）：复合控制签名（§2.3），`ctx = domain`，`M = bodyBytes`，以 `keyBundle[0]`（`controlPublicKey`）验签。
-- **证据摘要（`32 B`）**（存入 tag 1 与 tag 4）：
+- **证据摘要（`32 B`）**（存入 tag 1、tag 4 与 tag 14）：
   ```text
   possessionDigest = SHA-256("lody-e2ee/possess-evidence/v1\0" || encodeCbor(Evidence))
   ```
@@ -371,6 +396,20 @@ Evidence = [evidenceBody, deviceSignature(96), controlSignature(3405)]
     ]
     ```
 - 验证器逐字段比对证据与 tag 4 记录中的 `genesis`、签名者所属 `membershipId == targetMembershipId`、`kind`、`keyBundle`、`kind == 1` 时的 `machineId` 及 `possessionDigest`。
+
+### 5.4 云机器准入证据（用于 Tag 14）
+
+- 域：`lody-e2ee/possess-cloud/v1\0`
+- `evidenceBody`（3 元素）：
+  ```text
+  [
+    genesis,    // bstr(32)
+    keyBundle,  // 云机器的 KeyBundle（§3.1）
+    machineId,  // bstr(1..256)，严格 UTF-8
+  ]
+  ```
+- 云机器用自己的密钥生成 §5.1 信封中的两个签名（`deviceSignature` 以 `keyBundle[1]` 验签，`controlSignature` 以 `keyBundle[0]` 验签），`possessionDigest` 按 §5.1 计算。
+- 批准方 `owner` / `admin` 的个人设备与托管后端都要验证两个签名，并逐字节比对：`genesis` 等于工作区创世哈希，`keyBundle` 与 `machineId` 等于 tag 14 记录中的值，计算出的 `possessionDigest` 等于 tag 14 的 `possessionDigest`。托管后端在工作区整个生命周期内不可变地保留原始证据字节。
 
 ---
 
@@ -432,8 +471,25 @@ Evidence = [evidenceBody, deviceSignature(96), controlSignature(3405)]
 
 4. **`epochsRoot`** — 每个纪元 `0..currentEpoch` 一条，按 `epoch` 升序排列（`0, 1, ..., currentEpoch`）：
    - 纪元 `0`（`36 B`）：`u32be(0) || commitment(32)`
-   - 普通纪元 `e >= 1`（tag 7、8、12，`108 B`）：`u32be(e) || commitment(32) || historyPacket(72)`
+   - 普通纪元 `e >= 1`（tag 7、8、12、16，`108 B`）：`u32be(e) || commitment(32) || historyPacket(72)`
    - 放弃链接纪元 `e >= 1`（tag 11，`112 B`）：`u32be(e) || commitment(32) || baseKeyPacket(72) || u32be(baseEpoch)`
+
+5. **`cloudMachinesRoot`** — 历史上每台已准入云机器（tag 14，含活跃与已退役）一条，按 `cloudDeviceId`（`32 B`）无符号字节序严格升序排列：
+   ```text
+   CloudMachineLeaf (227 + len B) =
+     cloudDeviceId(32)
+     || active(1)                  // 0 = retired/revoked, 1 = active
+     || generationId(32)           // 当前原地换钥链最初准入时的 cloudDeviceId
+     || u16be(len(machineId))      // 1..256
+     || machineId(1..256)          // 精确 UTF-8 字节
+     || mlDsaKeyDigest(32)
+     || controlP384KeyDigest(32)
+     || signingP384KeyDigest(32)
+     || encryptionKeyDigest(32)
+     || transportKeyDigest(32)
+   ```
+   - `generationId` 规则：首次准入（`replaces == null`）时 `generationId = cloudDeviceId`；原地换钥（`replaces == oldCloudDeviceId`）时 `generationId = old.generationId`；撤销后重新准入（`replaces == null`）时开启新的 `generationId`。
+   - 空表的 `MTH = SHA-256("")`（§6.1）。
 
 ### 6.3 顶层摘要
 
@@ -450,10 +506,13 @@ stateDigestInput = encodeCbor([
   devicesRoot,       // bstr(32): DeviceLeaf 的 MTH
   closedJoinsRoot,   // bstr(32): ClosedJoinLeaf 的 MTH
   epochsRoot,        // bstr(32): EpochLeaf 的 MTH
+  cloudMachinesRoot, // bstr(32): CloudMachineLeaf 的 MTH
 ])
 
 stateDigest = SHA-256("lody-e2ee/state-digest/v1\0" || stateDigestInput)
 ```
+
+`stateDigestInput` 为 12 元素数组，`cloudMachinesRoot` 位于下标 `[11]`，`stateDigestVersion` 仍为 `1`（见 §4.5 的 GA 前切换）。
 
 ---
 
@@ -463,7 +522,7 @@ stateDigest = SHA-256("lody-e2ee/state-digest/v1\0" || stateDigestInput)
 
 ### 7.1 逻辑快照编码（`SnapshotV7`）
 
-18 元素规范 CBOR 数组（账本 CBOR 子集，表字节串仅受快照/下载总预算限制）：
+23 元素规范 CBOR 数组（账本 CBOR 子集，表字节串仅受快照/下载总预算限制）：
 
 ```text
 SnapshotV7 = [
@@ -491,21 +550,33 @@ SnapshotV7 = [
   epochHistoryPackets,  // [16] bstr: E * 72 B（按纪元 1..E 占第 e - 1 个槽位；tag 11 的 baseKeyPacket
                         //      同样占第 e - 1 个槽位，并与 [17] 一起还原 §6.2 的 EpochLeaf）
   abandonmentLinks,     // [17] bstr: N_ab * 8 B（u32be epoch || u32be baseEpoch，按 epoch 严格升序）
+  cloudMachinesTable,   // [18] bstr: 拼接全部历史云机器（含活跃与已退役）的 CloudMachineLeaf 行（§6.2，每行 227 + len B），
+                        //      按 cloudDeviceId 严格升序
+  cloudMachineSigningKeys,   // [19] bstr: N_c * 97 B（[18] 每一行的 P-384 signingPublicKey，
+                             //      按 cloudMachinesTable 位置对齐）
+  activeCloudControlKeys,    // [20] bstr: N_ca * 2049 B（仅活跃云机器的 controlPublicKey，
+                             //      按 cloudMachinesTable 活跃行位置对齐）
+  activeCloudEncryptionKeys, // [21] bstr: N_ca * 1216 B（仅活跃云机器的 encryptionPublicKey，
+                             //      按 cloudMachinesTable 活跃行位置对齐）
+  activeCloudTransportKeys,  // [22] bstr: N_ca * 32 B（仅活跃云机器的 transportPublicKey，
+                             //      按 cloudMachinesTable 活跃行位置对齐）
 ]
 ```
 
 **解码校验规则：**
 1. **版本与能力检查（与全量重放一致）**：若 `snapshotVersion > 7`，必须立即返回 `upgrade-required`（不得报 `unknown-version`）并进入 §4.5 的停止状态；`snapshotVersion < 7` 仍报 `unknown-version`。对于 `snapshotVersion == 7`，校验 `capabilities` 为严格递增非零 `u32`（至多 16 项）；遇到本客户端不支持的任何能力码，必须立即返回 `upgrade-required` 并进入 §4.5 的停止状态。
 2. **表排序与位置对齐**：
-   - 按键排序的表（`[7] membershipsTable` 按 `membershipId`、`[8] devicesTable` 按 `deviceId`、`[9] machineBindingsTable` 按 `deviceIndex`、`[14] closedJoinsTable` 按 `deviceId || requestId`、`[17] abandonmentLinks` 按 `epoch`）必须严格升序且无重复。
-   - 按位置对齐的列（`[10]`–`[13]`、`[15]`、`[16]`）**绝不**要求值本身递增，仅核对精确行数（`N_d`、`N_a`、`E + 1`、`E`）、对应关系与下文摘要。*（需包含此类测试向量：两台设备的 `deviceId` 升序，但原始公钥字节降序。）*
+   - 按键排序的表（`[7] membershipsTable` 按 `membershipId`、`[8] devicesTable` 按 `deviceId`、`[9] machineBindingsTable` 按 `deviceIndex`、`[14] closedJoinsTable` 按 `deviceId || requestId`、`[17] abandonmentLinks` 按 `epoch`、`[18] cloudMachinesTable` 按 `cloudDeviceId`）必须严格升序且无重复。
+   - 按位置对齐的列（`[10]`–`[13]`、`[15]`、`[16]`、`[19]`–`[22]`）**绝不**要求值本身递增，仅核对精确行数（`N_d`、`N_a`、`E + 1`、`E`、`N_c`、`N_ca`，其中 `N_c` 为 `[18]` 的行数，`N_ca` 为其中活跃行数）、对应关系与下文摘要。`N_c == 0` 时 `[18]`–`[22]` 均为空 `bstr`。*（需包含此类测试向量：两台设备的 `deviceId` 升序，但原始公钥字节降序。）*
    - `[9] machineBindingsTable` 必须对 `devicesTable` 中每一行 `kind == 1` 的设备（含已撤销）恰好有一条记录，对其余设备零条记录。
-   - `[16] epochHistoryPackets` 第 `e - 1` 个槽位存放纪元 `e` 的 72 字节历史包（无论来自 tag 7、8、11 或 12）；当 `[17] abandonmentLinks` 存在 `(e, baseEpoch)` 时，纪元 `e` 的 §6.2 `EpochLeaf` 还原为 112 字节形式 `u32be(e) || commitment || packet || u32be(baseEpoch)`。
-3. **结构不变量**：`N_a <= 4,096`、`N_m >= 1`、唯一 `owner` 且至少有一台活跃个人或恢复设备、活跃 `userId` 唯一、活跃 `machineId` 唯一、`epochCommitments` 唯一、`abandonmentLinks` 合法（非空时须已声明能力 2），且 `N_j == N_m - 1`。*（`N_j == N_m - 1` 的前提：创世记录创建恰好一个无 tag 1 加入记录的成员实例，此后每个新成员实例均由 tag 1 创建并记录恰好一条已关闭加入，且成员实例与已关闭加入记录均永不删除。）*
-4. 对全部 `N_d` 台设备：按 §2.2 严格校验 `deviceSigningKeys[i]`，并验证 `SHA-256(deviceSigningKeys[i]) == signingP384KeyDigest`。
-5. 对全部 `N_a` 台活跃设备：按 §3.1 校验 `activeControlKeys[a]` 与 `activeEncryptionKeys[a]`（含 `controlP384 != signingP384`），验证其余四个分量摘要匹配 `devicesTable`，并验证按 §3.2 重算的 `deviceId` 匹配 `devicesTable`。
-6. 验证全部 `N_d` 行满足全局分量密钥唯一性（§3.3）。
-7. 从解码后的表重算 `stateDigest`（§6），验证其等于目标检查点的 `stateDigest`。
+   - `[16] epochHistoryPackets` 第 `e - 1` 个槽位存放纪元 `e` 的 72 字节历史包（无论来自 tag 7、8、11、12 或 16）；当 `[17] abandonmentLinks` 存在 `(e, baseEpoch)` 时，纪元 `e` 的 §6.2 `EpochLeaf` 还原为 112 字节形式 `u32be(e) || commitment || packet || u32be(baseEpoch)`。
+3. **结构不变量**：`N_a <= 4,096`、`N_ca <= 64`、`N_c <= 512`、`N_m >= 1`、唯一 `owner` 且至少有一台活跃个人或恢复设备、活跃 `userId` 唯一、活跃 `machineId` 在活跃 `kind = 1` 设备与 `[18]` 活跃行合并范围内唯一、`epochCommitments` 唯一、`abandonmentLinks` 合法（非空时须已声明能力 2），且 `N_j == N_m - 1`。*（`N_j == N_m - 1` 的前提：创世记录创建恰好一个无 tag 1 加入记录的成员实例，此后每个新成员实例均由 tag 1 创建并记录恰好一条已关闭加入，且成员实例与已关闭加入记录均永不删除。）*
+4. 对全部 `N_d` 台设备：按 §2.2 严格校验 `deviceSigningKeys[i]`，并验证 `SHA-256(deviceSigningKeys[i]) == signingP384KeyDigest`。对全部 `N_c` 台云机器同样处理：按 §2.2 严格校验 `cloudMachineSigningKeys[i]`，并验证 `SHA-256(cloudMachineSigningKeys[i])` 等于 `[18]` 第 `i` 行的 `signingP384KeyDigest`。
+5. 对全部 `N_a` 台活跃设备：按 §3.1 校验 `activeControlKeys[a]` 与 `activeEncryptionKeys[a]`（含 `controlP384 != signingP384`），验证其余四个分量摘要匹配 `devicesTable`，并验证按 §3.2 重算的 `deviceId` 匹配 `devicesTable`。对全部 `N_ca` 台活跃云机器同样处理：按 §3.1 校验由 `[19]`–`[22]` 组成的完整 `KeyBundle`，验证其余四个分量摘要匹配其 `[18]` 行，并验证按 §3.2 重算的 `cloudDeviceId` 匹配该行。
+6. 验证 `devicesTable` 全部 `N_d` 行与 `cloudMachinesTable` 全部 `N_c` 行合在一起满足全局身份与分量密钥唯一性（§3.3）。
+7. 从解码后的表（含 `cloudMachinesRoot`）重算 `stateDigest`（§6），验证其等于目标检查点的 `stateDigest`。
+
+失败码：规则 2–3 为 `canonical`，规则 4–5 为 `invalid-key`，规则 6 为 `replay`，规则 7 为 `state-digest-mismatch`。`SnapshotManifestV7`（§7.2）与 `RetainedStateV7`（§8.1，内嵌 23 元素 `SnapshotV7`）的结构不变。
 
 ### 7.2 分块（`<= 2 MiB`）
 
@@ -649,7 +720,7 @@ ClientCustodyAad = encodeDagCbor([
     || parentCount(u32be)
     || epoch(u32be)
     || recordLen(u32be)
-    || record(recordLen B，tag 7、8、11 或 12)
+    || record(recordLen B，tag 7、8、11、12 或 16)
     || epochKey(32)
   ```
   其中 `envelopesCbor` 是将按原始收件人 `recipientDeviceId` 严格升序排列的 `[[recipientDeviceId(32), frameBytes], ...]` 编成的规范 CBOR（与 `packages/e2ee-core/src/internal/keys/publisher.ts` 的 `encodeCandidateEnvelopesCbor` 一致，`MAX_BYTES = 8 MiB`、`MAX_ARRAY_LENGTH = 4,096`；元素均为原始 32 字节 `bstr` 与原始信封 `bstr`，而非 §15 暂存请求里的十六进制字符串）。解包时，core 核对精确长度以及整个 `239 + recordLen` B 头部与记录前缀与持久化候选行逐字节一致，并必须用末尾的 `epochKey` 重新计算承诺 `commitEpochKey(genesis, epoch, epochKey)`，要求与 `commitment` 逐字节相等后方返回/使用 `epochKey`。
@@ -833,7 +904,7 @@ ExecutionIntentRecordV2 (170 B) =
 
 | 对象 | 域（`ASCII + \0`） | 域之后精确签名编码 | 说明 |
 | --- | --- | --- | --- |
-| **纪元暂存请求** | `lody-e2ee/epoch-staging-request/v2\0` | UTF-8 `JSON.stringify(tuple)`：`["stage", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, recordHex, [[recipientDeviceIdHex, frameHex], ...]]`（1..4,096 行，按 `recipientDeviceIdHex` 升序；`recordHex` 接受 tag 7、8、11 或 **12**），或 `["delete", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, occupiedEpoch, occupiedCommitmentHex]` | 替代 `v1` |
+| **纪元暂存请求** | `lody-e2ee/epoch-staging-request/v2\0` | UTF-8 `JSON.stringify(tuple)`：`["stage", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, recordHex, [[recipientDeviceIdHex, frameHex], ...]]`（1..4,096 行，按 `recipientDeviceIdHex` 升序；`recordHex` 接受 tag 7、8、11、12 或 **16**；收件行只能是活跃 `devices`，永远不含云机器），或 `["delete", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, occupiedEpoch, occupiedCommitmentHex]` | 替代 `v1` |
 | **安装回执** | `lody-e2ee/key-installed/v2\0` | `bodyBytes = encodeCbor([2, genesis(32), epoch(u32), recipientDeviceId(32), commitment(32), source, revision(uint)])`，其中 `source` 为 `[0, senderDeviceId(32), frameDigest(32)]` 或 `[1, recordHash(32)]`。信封为 `encodeCbor([bodyBytes, deviceSignature(96)])` | 替代 `v1`；正文版本 `1 -> 2`；外层信封把 `bodyBytes` 作为 CBOR `bstr` 封装（不同于 §4.1 账本记录中内联的 `body` CBOR 数组） |
 | **设备凭据绑定** | `lody-e2ee/device-credential-binding/v2\0` | `genesis(32) || pairingSessionId(16) || deviceId(32) || credentialHash(32)`（固定 `112 B`） | 替代 `v1`；成员加入密钥包（§18.1）中 `pairingSessionId` 取 `join-evidence/v1` 的 `requestId` |
 | **机器 offer** | `lody-e2ee/machine-offer/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, membershipId, approverDeviceId, approverSigningPublicKey, checkpointPosition, checkpointHash, pairingSessionId, deploymentUrl, ingressUrl, expiresAt, token])` | 见 §16.1；在 `JSON.stringify(...)` 前拼接以原始 `0x00` 字节结尾的域串 |
@@ -1125,6 +1196,7 @@ PairingApprovalRowV2 = [
 | `lody-e2ee/rec/v2\0` | A | 账本记录哈希（仅正文）的 SHA-256 前缀 |
 | `lody-e2ee/join-evidence/v1\0` | A | tag 1 成员准入证据双签名域 |
 | `lody-e2ee/possess/v3\0` | A | tag 4 设备准入证据双签名域 |
+| `lody-e2ee/possess-cloud/v1\0` | A | tag 14 云机器准入证据双签名域 |
 | `lody-e2ee/possess-evidence/v1\0` | A | `possessionDigest` 的 SHA-256 前缀 |
 | `lody-e2ee/state-digest/v1\0` | A | 规范授权状态摘要的 SHA-256 前缀 |
 | `lody-e2ee/snapshot-chunk/v1\0` | A | 快照 v7 分块摘要的 SHA-256 前缀 |
@@ -1172,7 +1244,7 @@ PairingApprovalRowV2 = [
 2. **`KeyBundle` 中 `transportPublicKey` 校验（§3.1）**：严格的 Ed25519 校验（恰好 32 字节、规范且可解码的曲线点、非小阶、无挠），与信封和 iroh 使用同一校验，因此被准入的传输公钥在这些路径上不会不可用。
 3. **分量公钥摘要（§3.3）**：五个分量均采用裸 `SHA-256(componentBytes)`（与现有 `encryptionKeyDigest` 一致），`controlP384` 与 `signingP384` 共用同一个 P-384 唯一性集合。
 4. **创世 6 元组省略冗余 `deviceId`（§4.2）**：`[2, 1, creatorKeyBundle, userId, membershipId, epochCommitment]`，`deviceId` 由 `creatorKeyBundle` 确定性派生。
-5. **持有证据字段顺序（§5.2、§5.3）**：`join-evidence/v1` 为 `[genesis, requestId, userId, keyBundle, expiresAt]`；`possess/v3` 为 `[genesis, targetMembershipId, kind, keyBundle]`（机器在下标 4 追加 `machineId`）。
+5. **持有证据字段顺序（§5.2、§5.3、§5.4）**：`join-evidence/v1` 为 `[genesis, requestId, userId, keyBundle, expiresAt]`；`possess/v3` 为 `[genesis, targetMembershipId, kind, keyBundle]`（机器在下标 4 追加 `machineId`）；`possess-cloud/v1` 为 `[genesis, keyBundle, machineId]`。
 6. **快照 v7 分块清单（§7.2）**：采用 `SnapshotManifestV7` 及 `lody-e2ee/snapshot-chunk/v1\0` 逐块摘要。
 7. **本地保留状态 v7 完整性校验（§8.2）**：沿用规范 `stateDigest`（§6）。
 8. **恢复包 `formatVersion: 2` 字段名（§9）**：将原 `signingPublic`/`signingPrivate` 改名为 `transportPublic`（32 B）/`transportPrivate`（48 B RFC 8410 PKCS#8），与客户端托管 `transport-private-key` 保持一致，并保留 `signatureSeed`（32 B）与导入交叉校验用的 `deviceId`（64 位 hex）。
@@ -1188,6 +1260,7 @@ PairingApprovalRowV2 = [
 ## 证据
 
 - 提案：[E2EE 后量子签名与检查点账本](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)
+- 云机器登记表（§4.8，PR #3807 中受限云机器提案的 Track 1）：`.agents/notes/proposed/architecture/2026-12-04-e2ee-scoped-cloud-machines.zh.md`
 - 白皮书与配套 Spec：[白皮书 0.21](whitepaper.zh.md)、[基础边界](../e2ee-foundations.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端托管](client-custody.zh.md)、[检查点加入](snapshot-join.zh.md)、[机器共享](machine-sharing.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)
 - 已检查的 v0 / 0.21 前实现：`packages/e2ee-core/src/internal/foundation/{cbor,bytes,content-format,execution-intent,device-credential-binding}.ts`、`packages/e2ee-core/src/internal/ledger/{records,policy,replay,snapshot-codec,machine-id}.ts`、`packages/e2ee-core/src/internal/keys/{envelope,staging,reports}.ts`、`packages/e2ee-core/src/internal/crypto/hpke.ts`、`packages/e2ee-core/src/internal/pairing/index.ts`、`packages/e2ee-core/src/internal/machine-sharing.ts`、`packages/e2ee-core/src/internal/recovery/{identity,vault,crypto}.ts`、`packages/e2ee-core/src/host/staging.ts`、`packages/e2ee-core/src/services/client-custody.ts`、`packages/e2ee-core/src/adapters/node-custody/index.ts`、`packages/e2ee-client/src/member.ts`、`packages/loro-streams-rpc/src/e2ee-wire.ts`、`packages/shared/src/{e2ee-execution-intent,e2ee-remote-pairing,e2ee-local-pairing}.ts`、`apps/cli/src/lib/e2ee/workspace-legacy.ts`
 - 验证状态：草案规范，尚未实现，尚未对照独立测试向量验证。

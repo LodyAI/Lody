@@ -1333,6 +1333,97 @@ describe('durable local epoch rotation', () => {
       )
     );
   });
+  it('revokes a cloud machine and publishes the next epoch in one tag 16 record that a reopened process commits', async () => {
+    const f = fixture(),
+      cloud = memberDevice(61);
+    const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+    let initial: string[] = [];
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          f.append(
+            yield* signLedgerRecord(
+              ok(
+                prepareLedgerCommand(f.view(), f.owner.deviceId, {
+                  _tag: 'AdmitCloudMachine',
+                  keyBundle: cloud.bundle,
+                  possessionDigest: ok(Bytes.possessionDigest(new Uint8Array(32).fill(61))),
+                  machineId: 'cloud-runner-1',
+                  replaces: null,
+                })
+              ),
+              f.owner.ledgerSigner
+            )
+          );
+          expect(f.view().inspectState().cloudMachines.size).toBe(1);
+          let independentlyObserved: LedgerView | undefined;
+          const { rotation } = yield* f.open('create', {
+            lookup: () => Effect.succeed(independentlyObserved ?? f.view()),
+          });
+          failureCode(
+            yield* Effect.exit(rotation.publishRevokingCloudMachine(f.phone.deviceId)),
+            'unauthorized'
+          );
+          expect(f.signed()).toBe(0);
+          f.mode('unavailable');
+          failureCode(
+            yield* Effect.exit(rotation.publishRevokingCloudMachine(cloud.deviceId)),
+            'unconfirmed'
+          );
+          const original = f.row()!,
+            parsed = ok(decodeRecord(original.record));
+          expect(parsed.body.type === 'ordinary' && parsed.body.operation).toMatchObject({
+            type: 'revokeCloudMachineAndPublishEpoch',
+            epoch: 1,
+          });
+          expect(f.view().inspectState().devices.size).toBe(2);
+          expect(f.signed()).toBe(1);
+          failureCode(yield* Effect.exit(rotation.publish()), 'busy');
+          initial = f.records().map(hex);
+          independentlyObserved = f.view();
+          f.mode('lost-readback');
+          failureCode(
+            yield* Effect.exit(rotation.publishRevokingCloudMachine(cloud.deviceId)),
+            'LedgerLogError'
+          );
+          expect(f.row()!.record).toEqual(original.record);
+          expect(f.row()!.outcome).toBeNull();
+          expect(f.view().inspectState().cloudMachines.size).toBe(0);
+          expect(f.signed()).toBe(1);
+        })
+      )
+    );
+    const original = f.row()!,
+      config = path.join(path.dirname(f.files.candidate), 'cloud-child.json');
+    writeFileSync(
+      config,
+      JSON.stringify({
+        genesis: hex(f.context.genesis.toBytes()),
+        publisher: hex(f.owner.publicKey.toBytes()),
+        publisherSeed: f.owner.seed,
+        publisherEncryptionSeed: 100,
+        files: f.files,
+        initial,
+        candidate: original.record.toString('hex'),
+      }),
+      { mode: 0o600 }
+    );
+    const child = await runNativeChild(
+      process.execPath,
+      ['--import', 'tsx', fileURLToPath(new URL('./rotation-reopen.mts', import.meta.url)), config],
+      { cwd: fileURLToPath(new URL('../..', import.meta.url)) }
+    );
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim())).toMatchObject({
+      outcome: 'Committed',
+      epoch: 1,
+      signed: 0,
+      consumed: 1,
+      revokedCloudDeviceId: hex(cloud.deviceId.toBytes()),
+    });
+    expect(f.row()!.record).toEqual(original.record);
+    expect(f.row()!.consumed).toBe(1);
+  });
   it('appends and acknowledges the due checkpoint at 129 before signing the publication', async () => {
     const f = fixture();
     while (f.view().length < 127) f.requestRotation();

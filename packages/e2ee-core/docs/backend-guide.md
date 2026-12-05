@@ -51,7 +51,7 @@ and u32be-framed records.
 
 An application ledger host handles one append in this order. (1) Parse the body with
 `parseLedgerAppend`: a `u32be` length and the exact record, then, only for an admission
-(tag 1 or tag 4), a `u32be` length and the exact possession evidence (at most 16 KiB).
+(tag 1, 4 or 14), a `u32be` length and the exact possession evidence (at most 16 KiB).
 (2) Validate signature, authority and parent against the verified history, and run
 `verifyAppendEvidence`: the evidence digest must equal the record's `possessionDigest`
 and its signatures must verify over the record's fields; any other record carries no

@@ -152,6 +152,18 @@ await Effect.runPromise(
         )
           throw Error('removed member retained current eligibility');
       }
+      const revokedCloud =
+        parsed.body.type === 'ordinary' &&
+        parsed.body.operation.type === 'revokeCloudMachineAndPublishEpoch'
+          ? parsed.body.operation.target
+          : null;
+      if (
+        revokedCloud &&
+        load()
+          .view.inspectState()
+          .cloudMachines.has(Buffer.from(revokedCloud.toBytes()).toString('hex') as never)
+      )
+        throw Error('revoked cloud machine remained active');
       const db = new Database(config.files.candidate);
       let consumed: unknown;
       try {
@@ -171,6 +183,9 @@ await Effect.runPromise(
           signed,
           consumed,
           removedMembershipId: removed ? Buffer.from(removed.toBytes()).toString('hex') : null,
+          revokedCloudDeviceId: revokedCloud
+            ? Buffer.from(revokedCloud.toBytes()).toString('hex')
+            : null,
         })
       );
     })

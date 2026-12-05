@@ -29,6 +29,7 @@ import {
   hasVerifiedTip,
   hasVerifiedRecordHash,
   type LedgerView,
+  type Operation,
 } from '../ledger';
 import { internalViewState } from '../ledger/replay';
 import { prepareLedgerRecord, signLedgerRecord } from '../ledger/signing';
@@ -179,6 +180,13 @@ export class EpochPublisher extends Context.Service<
     ): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
     /** Owner-only recovery from a held, non-abandoned base key; requires declared capability 2. */
     publishAbandoning(baseEpoch: number): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
+    /**
+     * Retire the active cloud machine `cloudDeviceId` and publish the next epoch in one tag 16
+     * record (owner or admin), so a revoked machine never sees the new key.
+     */
+    publishRevokingCloudMachine(
+      cloudDeviceId: Bytes.DeviceId
+    ): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
     /** Finish the unfinished rotation, if any. */
     resume(): Effect.Effect<EpochPublishResult | null, EpochPublishFailure>;
     /** The local result of the unconsumed rotation, without contacting the backend. */
@@ -224,7 +232,11 @@ export class EpochPublisher extends Context.Service<
         yield* gate.guard;
         return view;
       });
-      const manager = (view: LedgerView, removing?: Bytes.MembershipId) => {
+      const manager = (
+        view: LedgerView,
+        removing?: Bytes.MembershipId,
+        revokingCloud?: Bytes.DeviceId
+      ) => {
         const state = internalViewState(view);
         if (!state) return Effect.fail(fail('unauthorized'));
         const device = Option.getOrUndefined(HashMap.get(state.devices, publisher)),
@@ -242,6 +254,12 @@ export class EpochPublisher extends Context.Service<
           (member.role !== 'owner' ||
             removing.equals(state.owner) ||
             !HashMap.has(state.members, keyId(removing.toBytes())))
+        )
+          return Effect.fail(fail('unauthorized'));
+        if (
+          revokingCloud &&
+          !Option.getOrUndefined(HashMap.get(state.cloudMachines, keyId(revokingCloud.toBytes())))
+            ?.active
         )
           return Effect.fail(fail('unauthorized'));
         return Effect.void;
@@ -606,7 +624,8 @@ export class EpochPublisher extends Context.Service<
         target: Bytes.MembershipId | undefined,
         previous: Bytes.EpochKey,
         key: Bytes.EpochKey,
-        baseEpoch?: number
+        baseEpoch?: number,
+        revokingCloud?: Bytes.DeviceId
       ) {
         const state = internalViewState(view);
         if (!state) return yield* fail('corrupt');
@@ -647,9 +666,11 @@ export class EpochPublisher extends Context.Service<
             deviceId.toBytes(),
             baseEpoch !== undefined
               ? [11, epoch, commitment.toBytes(), baseEpoch, packet]
-              : target
-                ? [8, target.toBytes(), epoch, commitment.toBytes(), packet]
-                : [7, epoch, commitment.toBytes(), packet],
+              : revokingCloud
+                ? [16, revokingCloud.toBytes(), epoch, commitment.toBytes(), packet]
+                : target
+                  ? [8, target.toBytes(), epoch, commitment.toBytes(), packet]
+                  : [7, epoch, commitment.toBytes(), packet],
           ])
         );
         const proposal = yield* Effect.fromResult(prepareLedgerRecord(view, body));
@@ -740,24 +761,31 @@ export class EpochPublisher extends Context.Service<
 
       const publish = Effect.fnUntraced(function* (
         removing?: Bytes.MembershipId,
-        baseEpoch?: number
+        baseEpoch?: number,
+        revoking?: Bytes.DeviceId
       ) {
         const target = removing
           ? yield* Effect.fromResult(Bytes.membershipId(removing.toBytes()))
           : undefined;
+        const revokingCloud = revoking
+          ? yield* Effect.fromResult(Bytes.deviceId(revoking.toBytes()))
+          : undefined;
+        /** Whether a signed publication is this request's exact rotation. */
+        const sameRequest = (operation: Operation) =>
+          baseEpoch !== undefined
+            ? operation.type === 'abandonEpoch' && operation.baseEpoch === baseEpoch
+            : revokingCloud
+              ? operation.type === 'revokeCloudMachineAndPublishEpoch' &&
+                operation.target.equals(revokingCloud)
+              : target
+                ? operation.type === 'removeMemberAndPublishEpoch' &&
+                  operation.membershipId.equals(target)
+                : operation.type === 'publishEpoch';
         let view = yield* current();
         const existing = yield* loadActive();
         if (existing) {
           const decoded = yield* Effect.fromResult(decodeRecord(existing.record));
-          const matches =
-            decoded.body.type === 'ordinary' &&
-            (baseEpoch !== undefined
-              ? decoded.body.operation.type === 'abandonEpoch' &&
-                decoded.body.operation.baseEpoch === baseEpoch
-              : target
-                ? decoded.body.operation.type === 'removeMemberAndPublishEpoch' &&
-                  decoded.body.operation.membershipId.equals(target)
-                : decoded.body.operation.type === 'publishEpoch');
+          const matches = decoded.body.type === 'ordinary' && sameRequest(decoded.body.operation);
           if (!matches) {
             if (!(yield* discardUnsubmittedDraft(existing))) return yield* fail('busy');
           } else {
@@ -781,16 +809,7 @@ export class EpochPublisher extends Context.Service<
           const decoded = yield* Effect.fromResult(decodeRecord(pending.record));
           if (decoded.body.type !== 'ordinary' || !publication(decoded.body.operation))
             return yield* fail('busy');
-          const operation = decoded.body.operation;
-          if (
-            baseEpoch !== undefined
-              ? operation.type !== 'abandonEpoch' || operation.baseEpoch !== baseEpoch
-              : target
-                ? operation.type !== 'removeMemberAndPublishEpoch' ||
-                  !operation.membershipId.equals(target)
-                : operation.type !== 'publishEpoch'
-          )
-            return yield* fail('busy');
+          if (!sameRequest(decoded.body.operation)) return yield* fail('busy');
           const recovered = yield* recoverMissing();
           return recovered ?? (yield* fail('candidate-missing'));
         }
@@ -800,7 +819,7 @@ export class EpochPublisher extends Context.Service<
           (record) => settleCheckpoint(submission.submit(record)),
           () => fail('context-changed')
         );
-        yield* manager(view, target);
+        yield* manager(view, target, revokingCloud);
         const viewState = internalViewState(view);
         if (!viewState) return yield* fail('unauthorized');
         if (baseEpoch !== undefined) {
@@ -816,7 +835,12 @@ export class EpochPublisher extends Context.Service<
           const prior = yield* Effect.fromResult(epochHistoryPacket(view, baseEpoch));
           if (prior.abandoned) return yield* fail('unauthorized');
         }
-        if (baseEpoch === undefined && !target && !viewState.epoch.rotationRequired)
+        if (
+          baseEpoch === undefined &&
+          !target &&
+          !revokingCloud &&
+          !viewState.epoch.rotationRequired
+        )
           return yield* fail('rotation-not-required');
         const row = yield* Effect.acquireUseRelease(
           installed.read(baseEpoch ?? viewState.epoch.number),
@@ -833,13 +857,13 @@ export class EpochPublisher extends Context.Service<
                 },
                 catch: () => fail('storage'),
               }),
-              (key) => generate(view, target, previous, key, baseEpoch),
+              (key) => generate(view, target, previous, key, baseEpoch, revokingCloud),
               (key) => Effect.sync(() => disposeEpochKey(key))
             ),
           (previous) => Effect.sync(() => disposeEpochKey(previous))
         );
         const now = yield* current();
-        yield* manager(now, target);
+        yield* manager(now, target, revokingCloud);
         if (!now.head.equals(view.head) || now.length !== view.length)
           return yield* fail('context-changed');
         yield* store(candidates.insert(row));
@@ -941,6 +965,11 @@ export class EpochPublisher extends Context.Service<
             return yield* lease(publish(undefined, baseEpoch));
           }
         ),
+        publishRevokingCloudMachine: Effect.fn(
+          '@lody/e2ee-core/EpochPublisher.publishRevokingCloudMachine'
+        )(function* (cloudDeviceId) {
+          return yield* lease(publish(undefined, undefined, cloudDeviceId));
+        }),
         resume: Effect.fn('@lody/e2ee-core/EpochPublisher.resume')(function* () {
           return yield* lease(resume());
         }),

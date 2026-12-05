@@ -105,6 +105,9 @@ it never clears pins or workflow journals. Verification provenance is never upgr
   hosts that sign directly via `WorkspaceControl.appendDuePrefix` or their own append).
   A genuine unsupported declaration sets the durable authorization halt in
   `LedgerPinStore` (see the [invariant](../../../INVARIANTS.md)).
+- Cloud machines (tags 14–16, formats-v1 §4.8) live in their own `cloudMachines` table,
+  never in `devices`: they receive no epoch key, sign no record and belong to no membership.
+  Tag 16 goes through `EpochPublisher.publishRevokingCloudMachine`.
 - The cooperative async replay only warms the composite cache: it ignores warm-up
   failures, including `native-unavailable`, because the synchronous kernel re-verifies
   every signature and alone decides acceptance and the failure position.

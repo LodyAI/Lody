@@ -14,6 +14,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { useState, type ComponentProps } from 'react';
 import { Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core/protocol';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 import {
   appendUnsupportedRecord,
   appendVectorRecord,
@@ -303,6 +304,50 @@ describe('encrypted workspace control page reading', () => {
     );
     expect(container!.textContent).toContain('e2ee.summary.removeMember');
     expect(verified.view.inspectState().epoch).toMatchObject({ number: 2, rotationRequired: true });
+  });
+
+  it('reads cloud-machine admission, rekey and revocation in the verified history', async () => {
+    const owner = await vectorSigner('owner');
+    const [first, rekeyed] = [testDevice(3070), testDevice(3071)];
+    const records = [...vector.records];
+    const admit = (device: typeof first, replaces: typeof first | null) =>
+      ({
+        _tag: 'AdmitCloudMachine',
+        keyBundle: device.bundle,
+        possessionDigest: Result.getOrThrow(Bytes.possessionDigest(new Uint8Array(32).fill(70))),
+        machineId: 'cloud-runner',
+        replaces: replaces ? replaces.deviceId : null,
+      }) as const;
+    records.push(await appendVectorRecord(records, owner, admit(first, null)));
+    records.push(await appendVectorRecord(records, owner, admit(rekeyed, first)));
+    const epoch = appendLedgerHistory(
+      null,
+      page(records),
+      expected(vector.anchor)
+    ).view.inspectState().epoch.number;
+    records.push(
+      await appendUnsupportedRecord(records, owner, [
+        16,
+        rekeyed.deviceId.toBytes(),
+        epoch + 1,
+        new Uint8Array(32).fill(0x71),
+        new Uint8Array(72).fill(0x72),
+      ])
+    );
+    const verified = appendLedgerHistory(null, page(records), expected(vector.anchor));
+    expect(verified.view.inspectState().cloudMachines.size).toBe(0);
+    expect(
+      ledgerOverview(verified)
+        .events.slice(-3)
+        .map((event) => event.type)
+    ).toEqual(['admitCloudMachine', 'admitCloudMachine', 'revokeCloudMachineAndPublishEpoch']);
+    render({ history: verified, initialTab: 'security' });
+    for (const key of [
+      'e2ee.summary.admitCloudMachine',
+      'e2ee.summary.rekeyCloudMachine',
+      'e2ee.summary.revokeCloudMachineAndPublishEpoch',
+    ])
+      expect(container!.textContent).toContain(key);
   });
 
   it('keeps a key update that failed after a removal on the console, with a retry that replaces the key', async () => {

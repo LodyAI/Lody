@@ -185,7 +185,10 @@ _Requires `WorkspaceScope`, `DeviceIdentity`, `VerifiedLedger`,
 `LedgerSubmission`, `EpochCandidateStore`._
 
 Rotates the epoch key (`publish`), or removes a member and rotates in one
-signed record (`publishRemoving`, owner only).
+signed record (`publishRemoving`, owner only), or retires an active cloud machine
+and rotates in one tag 16 record (`publishRevokingCloudMachine`, owner or admin), so
+the revoked machine never sees the new key. Every mode shares the durable candidate,
+staging readback, exact CAS retry and `resume` path.
 
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
 envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep

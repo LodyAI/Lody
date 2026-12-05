@@ -1,6 +1,6 @@
 import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { parseLedgerAppend } from '@lody/e2ee-core/protocol';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -8,7 +8,15 @@ import { StreamsClient } from '@loro-dev/streams-client';
 import { Effect, Result } from 'effect';
 import { expect, it } from 'vitest';
 
-import { Bytes } from '@lody/e2ee-core';
+import { Bytes, LedgerFeedError, type LedgerTip, type LedgerView } from '@lody/e2ee-core';
+import { makeLedgerStreamReader } from '@lody/e2ee-core/adapters/loro-streams';
+import {
+  RECORD_SIGNATURE_CONTEXT,
+  decodeRecord,
+  getCommittedEpochStagingKey,
+  signCloudMachineEvidence,
+  transportKeyHex,
+} from '@lody/e2ee-core/protocol';
 import {
   signGenesisRecord,
   prepareDeviceAdmission,
@@ -20,7 +28,10 @@ import { signLedgerRecord } from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
 import { withInitialDeclaration } from './ledger-fixture';
-import { generateDevice } from '../src/platform/device';
+import { exportDevice, generateDevice } from '../src/platform/device';
+import { makeLabEpochStagingRemote } from '../src/platform/epoch-staging-http';
+import { openLabExistingWorkspace } from '../src/platform/workspace-session';
+import { runOwnedChild } from './native-child';
 import { makeLabHostSession } from '../src/platform/host-session';
 import { makeLabHttpIdentity } from '../src/platform/http-identity';
 import {
@@ -649,6 +660,344 @@ it('rereads native control before authorizing a new content stream and refuses m
           );
           expect(untouched.status).toBe(404);
           yield* Effect.promise(() => untouched.body?.cancel() ?? Promise.resolve());
+          yield* host.close();
+        })
+      )
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it('admits, rekeys and revokes cloud machines through the real host, then commits a lost tag 16 reply in a restarted process', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lab-host-cloud-machines-'));
+  const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
+  try {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const owner = yield* generateDevice(),
+            peer = yield* generateDevice(),
+            first = yield* generateDevice(),
+            rekeyed = yield* generateDevice(),
+            retired = yield* generateDevice();
+          const membership = ok(Bytes.membershipId(new Uint8Array(16).fill(211)));
+          const initialKey = new Uint8Array(32).fill(212);
+          const genesis = yield* signGenesisRecord({
+            signer: owner.ledgerSigner,
+            initialKey: ok(Bytes.epochKey(initialKey)),
+            membershipId: membership,
+            userId: ok(Bytes.userId(new Uint8Array(32).fill(213))),
+          });
+          const anchor = genesis.genesis,
+            org = hex(anchor.toBytes());
+          const hostDirectory = join(directory, 'host');
+          const hostInput = {
+            directory: hostDirectory,
+            genesisRecord: genesis.record,
+            now: () => 0,
+            resources: { loro: 'cloud-loro', flock: 'cloud-flock' },
+            budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
+          };
+          let host = yield* makeLabHostSession({ ...hostInput, mode: 'create' });
+          const baseUrl = host.baseUrl;
+          // Independent pin: the signed originals actually stored by native Riverrun,
+          // verified from genesis; never a host receipt or SQLite-selected head.
+          const witness = () =>
+            Effect.scoped(
+              Effect.gen(function* () {
+                const reader = yield* makeLedgerStreamReader(
+                  new StreamsClient({
+                    url: `${host.nativeBaseUrl}/ds/${org}/control`,
+                    retry: { maxAttempts: 1 },
+                  })
+                );
+                const { records } = yield* reader.readAfter('-1');
+                const point = { head: hashRecordBytes(records.at(-1)!), length: records.length };
+                return {
+                  records,
+                  point,
+                  view: ok(verifyLedger({ anchor, records, checkpoint: point })),
+                };
+              })
+            );
+          const pin = () =>
+            witness().pipe(
+              Effect.map((observed) => observed.point),
+              Effect.mapError(() => new LedgerFeedError({ code: 'transport' }))
+            );
+          const identity = yield* makeLabHttpIdentity({ baseUrl, genesis: anchor });
+          yield* (yield* identity.authenticate(owner, 'unbound')).createWorkspace(genesis.record);
+          // The owner's transport loses the append reply after the native CAS lands
+          // and then stays offline until its process closes.
+          let lose: 'append-reply' | 'offline' | undefined;
+          const ownerFetch: typeof fetch = async (value, init) => {
+            const request = new Request(value, init);
+            if (lose === 'offline') throw new TypeError('synthetic network loss');
+            const response = await fetch(request);
+            if (
+              lose === 'append-reply' &&
+              request.method === 'POST' &&
+              new URL(request.url).pathname.endsWith('/control/append-cas')
+            ) {
+              await response.body?.cancel();
+              lose = 'offline';
+              throw new TypeError('synthetic lost reply');
+            }
+            return response;
+          };
+          let recordSignatures = 0;
+          const ownerSigner = Object.freeze({
+            publicKey: owner.publicKey,
+            sign: owner.sign.bind(owner),
+            ledgerSigner: {
+              ...owner.ledgerSigner,
+              signControl: (context: Uint8Array, message: Uint8Array) =>
+                Effect.suspend(() => {
+                  if (Buffer.from(context).equals(Buffer.from(RECORD_SIGNATURE_CONTEXT)))
+                    recordSignatures++;
+                  return owner.ledgerSigner.signControl(context, message);
+                }),
+            },
+          });
+          const files = {
+            path: join(directory, 'owner-feed.sqlite'),
+            journalPath: join(directory, 'owner-journal.sqlite'),
+            keysPath: join(directory, 'owner-keys.sqlite'),
+            candidatePath: join(directory, 'owner-rotation.sqlite'),
+          };
+          const ownerSession = (mode: 'create' | 'open', expected?: LedgerTip) =>
+            openLabExistingWorkspace({
+              baseUrl,
+              genesis: anchor,
+              signer: ownerSigner,
+              path: files.path,
+              journalPath: files.journalPath,
+              mode,
+              expected,
+              checkpoint: pin,
+              budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
+              fetch: ownerFetch,
+            });
+          const admitCloud = (
+            machine: typeof first,
+            machineId: string,
+            replaces: Bytes.DeviceId | null
+          ) =>
+            Effect.map(
+              signCloudMachineEvidence(machine.ledgerSigner, { genesis: anchor, machineId }),
+              (signed) => ({
+                command: {
+                  _tag: 'AdmitCloudMachine' as const,
+                  keyBundle: machine.ledgerSigner.keyBundle,
+                  possessionDigest: signed.possessionDigest,
+                  machineId,
+                  replaces,
+                },
+                evidence: signed.evidence,
+              })
+            );
+          const machines = (view: LedgerView) =>
+            [...view.inspectState().cloudMachines.values()].map((machine) => ({
+              cloudDeviceId: hex(machine.cloudDeviceId.toBytes()),
+              machineId: machine.machineId,
+              generationId: hex(machine.generationId.toBytes()),
+            }));
+          const devices = (view: LedgerView) =>
+            [...view.inspectState().devices.values()].map(transportKeyHex).sort();
+
+          const ownerFirst = yield* ownerSession('create');
+          const peerProof = yield* prepareDeviceAdmission({
+            genesis: anchor,
+            membershipId: membership,
+            signer: peer.ledgerSigner,
+            kind: 'personal',
+          });
+          const peerAdmitted = yield* ownerFirst.control.execute(
+            peerProof.command,
+            peerProof.evidence
+          );
+          yield* ownerFirst.control.acknowledge(peerAdmitted);
+          const expectedDevices = [hex(owner.publicKey.toBytes()), hex(peer.publicKey.toBytes())];
+          expect(devices((yield* ownerFirst.control.current()).view)).toEqual(
+            expectedDevices.slice().sort()
+          );
+          const initial = yield* admitCloud(first, 'cloud-runner-1', null);
+          // Evidence signed for another machineId never binds this admission.
+          const misbound = yield* admitCloud(first, 'cloud-runner-9', null);
+          expect(
+            Result.isFailure(
+              yield* Effect.result(ownerFirst.control.execute(initial.command, misbound.evidence))
+            )
+          ).toBe(true);
+          const admitted = yield* ownerFirst.control.execute(initial.command, initial.evidence);
+          expect(admitted.outcome).toBe('Committed');
+          yield* ownerFirst.control.acknowledge(admitted);
+          const rekey = yield* admitCloud(rekeyed, 'cloud-runner-1', first.deviceId);
+          const rekeyResult = yield* ownerFirst.control.execute(rekey.command, rekey.evidence);
+          expect(rekeyResult.outcome).toBe('Committed');
+          yield* ownerFirst.control.acknowledge(rekeyResult);
+          const doomed = yield* admitCloud(retired, 'cloud-runner-2', null);
+          const doomedResult = yield* ownerFirst.control.execute(doomed.command, doomed.evidence);
+          yield* ownerFirst.control.acknowledge(doomedResult);
+          const revoked = yield* ownerFirst.control.execute({
+            _tag: 'RevokeCloudMachine',
+            target: retired.deviceId,
+          });
+          expect(revoked.outcome).toBe('Committed');
+          yield* ownerFirst.control.acknowledge(revoked);
+          // The host kept exactly the three admissions' possess-cloud/v1 evidence.
+          const quota = new Database(join(hostDirectory, 'ledger-quota.sqlite'), {
+            readonly: true,
+          });
+          try {
+            const stored = (
+              quota.prepare('SELECT evidence FROM admission_evidence').all() as {
+                evidence: Buffer;
+              }[]
+            ).map((row) => hex(row.evidence));
+            expect(stored.sort()).toEqual(
+              [peerProof.evidence, initial.evidence, rekey.evidence, doomed.evidence]
+                .map(hex)
+                .sort()
+            );
+          } finally {
+            quota.close();
+          }
+          const beforeRestart = yield* witness();
+          const expectedMachines = [
+            {
+              cloudDeviceId: hex(rekeyed.deviceId.toBytes()),
+              machineId: 'cloud-runner-1',
+              generationId: hex(first.deviceId.toBytes()),
+            },
+          ];
+          expect(machines(beforeRestart.view)).toEqual(expectedMachines);
+          expect(beforeRestart.view.inspectState().epoch).toMatchObject({
+            number: 0,
+            rotationRequired: true,
+          });
+          yield* ownerFirst.close();
+          yield* host.close();
+
+          host = yield* makeLabHostSession({
+            ...hostInput,
+            mode: 'open',
+            minimum: beforeRestart.point,
+            port: Number(new URL(baseUrl).port),
+          });
+          expect(host.baseUrl).toBe(baseUrl);
+          const peerSession = yield* openLabExistingWorkspace({
+            baseUrl,
+            genesis: anchor,
+            signer: peer,
+            path: join(directory, 'peer-feed.sqlite'),
+            journalPath: join(directory, 'peer-journal.sqlite'),
+            mode: 'create',
+            checkpoint: pin,
+            budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
+          });
+          const peerView = (yield* peerSession.control.refresh()).view;
+          expect(peerView.head.equals(beforeRestart.point.head)).toBe(true);
+          expect(machines(peerView)).toEqual(expectedMachines);
+          expect(devices(peerView)).toEqual(expectedDevices.slice().sort());
+          expect(peerView.inspectState().epoch.rotationRequired).toBe(true);
+
+          const localTip = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const ownerAgain = yield* ownerSession('open', beforeRestart.point);
+              const ledger = () =>
+                ownerAgain.control.refresh().pipe(Effect.map((current) => current.view));
+              const installed = yield* makeSqliteProtectedEpochKeys({
+                path: files.keysPath,
+                mode: 'create',
+                genesis: anchor,
+                recipient: owner.publicKey,
+                ledger,
+                protector: labSyntheticProtector,
+              });
+              yield* installed.saveAndReload(0, ok(Bytes.epochKey(initialKey)));
+              const staging = yield* makeLabEpochStagingRemote({
+                url: ownerAgain.identity.url.replace(/key-mailbox$/, 'epoch-staging'),
+                fetch: ownerAgain.identity.fetch,
+              });
+              const rotation = yield* ownerAgain.control.makeEpochRotation({
+                path: files.candidatePath,
+                mode: 'create',
+                installed,
+                protector: labSyntheticProtector,
+                staging,
+              });
+              const local = (yield* ownerAgain.control.current()).view;
+              const signedBefore = recordSignatures;
+              lose = 'append-reply';
+              expect(
+                Result.isFailure(
+                  yield* Effect.result(rotation.publishRevokingCloudMachine(rekeyed.deviceId))
+                )
+              ).toBe(true);
+              expect(lose).toBe('offline');
+              expect(recordSignatures - signedBefore).toBe(1);
+              return { head: local.head, length: local.length };
+            })
+          );
+          lose = undefined;
+          const landed = yield* witness();
+          expect(landed.point.length).toBe(beforeRestart.point.length + 1);
+          const tag16 = landed.records.at(-1)!;
+          const decoded = ok(decodeRecord(tag16)).body;
+          expect(decoded.type === 'ordinary' && decoded.operation).toMatchObject({
+            type: 'revokeCloudMachineAndPublishEpoch',
+            epoch: 1,
+          });
+          // The host staged the new key for exactly the devices, never the cloud machine.
+          const group = yield* host.staging.readGroup(
+            ok(getCommittedEpochStagingKey(landed.view, 1))
+          );
+          expect(group?.record).toEqual(tag16);
+          const recipients = group!.envelopes.map((envelope) => envelope.recipient).sort();
+          expect(recipients).toEqual(expectedDevices.slice().sort());
+          for (const machine of [first, rekeyed, retired])
+            expect(recipients).not.toContain(hex(machine.publicKey.toBytes()));
+
+          const manifest = join(directory, 'cloud-rotation-child.json');
+          writeFileSync(
+            manifest,
+            JSON.stringify({
+              baseUrl,
+              anchor: org,
+              device: yield* exportDevice(owner),
+              ...files,
+              expected: { head: hex(localTip.head.toBytes()), length: localTip.length },
+              endpoint: { head: hex(landed.point.head.toBytes()), length: landed.point.length },
+            }),
+            { mode: 0o600 }
+          );
+          const child = JSON.parse(
+            yield* runOwnedChild(['--import', 'tsx', 'test/cloud-rotation-reopen.mts', manifest])
+          );
+          expect(child).toEqual({
+            outcome: 'Committed',
+            epoch: 1,
+            record: hex(tag16),
+            recordSignatures: 0,
+            length: landed.point.length,
+            ledgerEpoch: 1,
+            rotationRequired: false,
+            cloudMachines: [],
+            installedMatchesCommitment: true,
+            empty: true,
+          });
+          expect((yield* witness()).records).toEqual(landed.records);
+          const peerAfter = (yield* peerSession.control.refresh()).view;
+          expect(peerAfter.head.equals(landed.point.head)).toBe(true);
+          expect(machines(peerAfter)).toEqual([]);
+          expect(devices(peerAfter)).toEqual(expectedDevices.slice().sort());
+          expect(peerAfter.inspectState().epoch).toMatchObject({
+            number: 1,
+            rotationRequired: false,
+          });
+          yield* peerSession.close();
           yield* host.close();
         })
       )
