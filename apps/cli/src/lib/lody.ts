@@ -371,7 +371,7 @@ export class Lody {
       throw error;
     });
     const lody = new Lody(options, manager, encryptedExecution);
-    if (!e2ee && options.cloudPort.streamsTokens) {
+    if (e2ee?.tokens ?? options.cloudPort.streamsTokens) {
       manager.enableRoostCloudHistory(options.machineId);
     }
     lody.encryptedWorkspace = e2ee;

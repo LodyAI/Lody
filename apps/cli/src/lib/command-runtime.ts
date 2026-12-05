@@ -775,7 +775,8 @@ export async function withWorkspaceManager<T>(
   auth: AuthContext,
   workspace: WorkspaceSummary,
   loggerName: string,
-  fn: (manager: LoroDocumentManager) => Promise<T>
+  fn: (manager: LoroDocumentManager) => Promise<T>,
+  options?: { offline?: boolean }
 ): Promise<T> {
   if (
     workspace.contentMode !== undefined &&
@@ -878,10 +879,11 @@ export async function withWorkspaceManager<T>(
       });
       resolveRemovalOwner(manager);
       // E2EE local acceptance never waits for a token or network connection.
-      if (e2ee)
+      if (e2ee && options?.offline !== true) {
         void manager
           .attachRemoteStreamsTransport()
           .catch(() => logger.debug('e2ee_background_unavailable'));
+      }
       return manager;
     },
     (manager) =>

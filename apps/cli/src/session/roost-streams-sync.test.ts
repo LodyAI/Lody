@@ -1,10 +1,10 @@
 import { createPrivateKey, createPublicKey, sign as cryptoSign } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Cause, Duration, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   Bytes,
   commitEpochKey,
@@ -30,6 +30,7 @@ import { getDefaultLogger } from '@/utils/logger';
 import { encodeRoostContent } from './roost-history-port';
 import { RoostHistoryGeneration } from './roost-history-generation';
 import { RoostRemoteReadSyncLegacy, roostRemoteLocalStreamId } from './roost-remote-read-sync';
+import { createEncryptedRoostDirectWriteFactory } from './roost-remote-session';
 import {
   ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
   ROOST_STREAMS_EXPLICIT_SYNCED_TABLE,
@@ -2581,6 +2582,112 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
         id: 'e2ee-turn-peer-2',
         items: [{ type: 'text', text: peerCanary }],
       });
+
+      // Direct encrypted CLI remote write factory: refuses pre-Streams owner, writes via ephemeral DB over lody-ec, and deletes ephemeral files on dispose.
+      const directWriteDir = join(dir, 'direct-write-repo');
+      let ownerCaps: Record<string, number> = { sessionHistory: 5 };
+      const trackedAuxSyncs = new Map<RoostStreamsSyncLegacy, (() => void) | undefined>();
+      let transportIncarnation = 1;
+      const fakeManager = {
+        repo: {
+          getDocMeta: async () => ({ meta: { protocolCapabilities: ownerCaps } }),
+        },
+        resolveEncryptedRoostDirectWriteConfig: async () => {
+          const boundIncarnation = transportIncarnation;
+          return {
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            bucketId: 'lody-ec',
+            repositoryDirectory: directWriteDir,
+            auth: () =>
+              boundIncarnation === transportIncarnation
+                ? Effect.succeed(`tok-e2ee-${boundIncarnation}`)
+                : Effect.fail(new Error('Token provider closed')),
+            payloadProtection: { resolveProvider: () => peerProvider },
+            logger: getDefaultLogger(),
+            fetch: server.fetch,
+            trackSync: (sync: RoostStreamsSyncLegacy, onDetach?: () => void) => {
+              trackedAuxSyncs.set(sync, onDetach);
+              return () => {
+                trackedAuxSyncs.delete(sync);
+              };
+            },
+          };
+        },
+      };
+      const fakeDoc = {
+        sessionId,
+        workspaceId,
+        encryptedRepositoryDirectory: directWriteDir,
+        getMetaState: async () => ({
+          id: sessionId,
+          machineId: 'owner-machine',
+          historyBackend: 'roost' as const,
+        }),
+      } as never;
+      const directWriteFactory = createEncryptedRoostDirectWriteFactory(() => fakeManager as never);
+      await expect(directWriteFactory(fakeDoc)).rejects.toThrow(/Update Lody/i);
+
+      ownerCaps = { sessionHistory: 5, e2eeRoostStreams: 1 };
+      const directBackend = await directWriteFactory(fakeDoc);
+      const directCanary = 'CANARY-ENCRYPTED-CLI-DIRECT-WRITE';
+      const reconnectCanary = 'CANARY-ENCRYPTED-CLI-DIRECT-RECONNECT';
+      try {
+        expect(trackedAuxSyncs.size).toBe(1);
+        await directBackend.appendHistoryTurn({
+          id: 'e2ee-turn-direct-3',
+          role: 'user',
+          userId: 'member-1',
+          timestamp: '2026-12-03T00:00:02.000Z',
+          status: 'pending',
+          read: false,
+          items: [{ type: 'text', text: directCanary }],
+          fileDiff: [],
+        } as never);
+        expect(trackedAuxSyncs.size).toBe(1);
+
+        // Simulate detachRemoteStreamsTransport -> reconnect (closes tracked auxiliary sync and invalidates old token provider).
+        transportIncarnation += 1;
+        const detached = [...trackedAuxSyncs.entries()];
+        trackedAuxSyncs.clear();
+        for (const [sync, onDetach] of detached) {
+          onDetach?.();
+          await sync.close();
+        }
+        await directBackend.appendHistoryTurn({
+          id: 'e2ee-turn-direct-4',
+          role: 'user',
+          userId: 'member-1',
+          timestamp: '2026-12-03T00:00:03.000Z',
+          status: 'pending',
+          read: false,
+          items: [{ type: 'text', text: reconnectCanary }],
+          fileDiff: [],
+        } as never);
+        expect(trackedAuxSyncs.size).toBe(1);
+      } finally {
+        await directBackend.dispose?.();
+      }
+      expect(trackedAuxSyncs.size).toBe(0);
+      expect(readdirSync(join(directWriteDir, 'roost'))).toEqual([]);
+      for (const body of server.streams.get(ecPath)?.bodies ?? []) {
+        expect(Buffer.from(body).includes(Buffer.from(directCanary))).toBe(false);
+        expect(Buffer.from(body).includes(Buffer.from(reconnectCanary))).toBe(false);
+      }
+      await expect(ownerSync.syncSession(sessionId)).resolves.toBe(true);
+      await ownerHistory.catchUpIndex();
+      const ownerSeenDirect = await ownerHistory.readVisibleByBusinessId('e2ee-turn-direct-3');
+      expect(ownerSeenDirect).toHaveLength(1);
+      expect(toApplicationJson(ownerSeenDirect[0]!.primary.content)).toMatchObject({
+        id: 'e2ee-turn-direct-3',
+        items: [{ type: 'text', text: directCanary }],
+      });
+      const ownerSeenReconnect = await ownerHistory.readVisibleByBusinessId('e2ee-turn-direct-4');
+      expect(ownerSeenReconnect).toHaveLength(1);
+      expect(toApplicationJson(ownerSeenReconnect[0]!.primary.content)).toMatchObject({
+        id: 'e2ee-turn-direct-4',
+        items: [{ type: 'text', text: reconnectCanary }],
+      });
     } finally {
       await ownerSync.close();
       await peerSync.close();
@@ -2770,6 +2877,373 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
         releasePull.resolve();
         await owner.release();
       }
+    });
+  });
+
+  it('awaits detached direct-write drains before replacement/delete and reports unconfirmed dispose failures', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const wsId = 'ws-e2ee-direct-drain' as WorkspaceId;
+      const sessId = 'sess-e2ee-direct-drain' as SessionId;
+      const ok = <A, E>(r: Result.Result<A, E>): A => Result.getOrThrow(r);
+      const privateKey = createPrivateKey({
+        key: Buffer.concat([
+          Buffer.from('302e020100300506032b657004220420', 'hex'),
+          Buffer.alloc(32, 71),
+        ]),
+        format: 'der',
+        type: 'pkcs8',
+      });
+      const raw = new Uint8Array(
+        createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
+      );
+      const publicKey = ok(Bytes.signingPublicKey(raw));
+      const signBytes = (msg: Uint8Array) => new Uint8Array(cryptoSign(null, msg, privateKey));
+      const signer: DeviceSigner = {
+        publicKey,
+        sign: (msg) => Effect.sync(() => ok(Bytes.signature(signBytes(msg)))),
+      };
+      const tag = (name: string, body: Uint8Array) =>
+        new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), body]));
+      const epochKeyBytes = new Uint8Array(32).fill(0x77);
+      const member = new Uint8Array(16).fill(71);
+      const commitment = ok(
+        commitEpochKey(
+          ok(Bytes.genesisHash(new Uint8Array(32))),
+          0,
+          ok(Bytes.epochKey(epochKeyBytes))
+        )
+      );
+      const recordBody = [
+        1,
+        raw,
+        new Uint8Array(32).fill(71),
+        member,
+        new Uint8Array(32).fill(100),
+        commitment.toBytes(),
+      ];
+      const genesisRecord = ok(
+        encodeCbor([
+          recordBody as never,
+          signBytes(tag('sig/v1', ok(encodeCbor(recordBody as never)))),
+        ])
+      );
+      const genesis = ok(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()));
+      const ledger = () =>
+        Effect.sync(() =>
+          ok(
+            verifyLedger({
+              anchor: genesis,
+              records: [genesisRecord],
+              checkpoint: { head: hashRecordBytes(genesisRecord), length: 1 },
+            })
+          )
+        );
+      const scope = Effect.runSync(Scope.make());
+      const descriptor = encryptedRoostHistoryRoom(wsId, sessId);
+      const binding = Effect.runSync(
+        makeStreamsUpdateBinding({
+          genesis,
+          resource: descriptor.resource,
+          model: descriptor.model,
+          writeEpoch: 0,
+          signer,
+          ledger,
+          readEpochKey: () =>
+            Effect.succeed(Result.getOrThrow(Bytes.epochKey(epochKeyBytes.slice()))),
+        }).pipe(Scope.provide(scope))
+      );
+      const provider: PayloadProtectionProvider = {
+        maxSealOverheadBytes: 4096,
+        seal: (request) => Effect.runPromise(binding.seal(request)),
+        open: (request) => Effect.runPromise(binding.open(request)),
+      };
+
+      const repoDirA = join(dir, 'direct-a');
+      let resolveCountA = 0;
+      const trackedA = new Map<
+        RoostStreamsSyncLegacy,
+        ((drainPromise?: Promise<void>) => void) | undefined
+      >();
+      const reportedA: unknown[] = [];
+      const managerA = {
+        repo: {
+          getDocMeta: async () => ({
+            meta: { protocolCapabilities: { sessionHistory: 5, e2eeRoostStreams: 1 } },
+          }),
+        },
+        resolveEncryptedRoostDirectWriteConfig: async () => {
+          resolveCountA += 1;
+          return {
+            workspaceId: wsId,
+            streamsBaseUrl: server.baseUrl,
+            bucketId: 'lody-ec',
+            repositoryDirectory: repoDirA,
+            auth: () => Effect.succeed('tok-direct-a'),
+            payloadProtection: { resolveProvider: () => provider },
+            logger: getDefaultLogger(),
+            fetch: server.fetch,
+            trackSync: (
+              sync: RoostStreamsSyncLegacy,
+              onDetach?: (drainPromise?: Promise<void>) => void
+            ) => {
+              trackedA.set(sync, onDetach);
+              return () => {
+                trackedA.delete(sync);
+              };
+            },
+            reportDrainFailure: (error: unknown) => {
+              reportedA.push(error);
+            },
+          };
+        },
+      };
+      const docA = {
+        sessionId: sessId,
+        workspaceId: wsId,
+        encryptedRepositoryDirectory: repoDirA,
+        getMetaState: async () => ({
+          id: sessId,
+          machineId: 'owner-machine',
+          historyBackend: 'roost' as const,
+        }),
+      } as never;
+
+      const backendA = await createEncryptedRoostDirectWriteFactory(() => managerA as never)(docA);
+      try {
+        expect(resolveCountA).toBe(1);
+        const [[firstSync, firstOnDetach]] = [...trackedA.entries()];
+        trackedA.clear();
+        const drainGate = Promise.withResolvers<void>();
+        firstOnDetach?.(drainGate.promise);
+
+        const nextWrite = backendA.appendHistoryTurn({
+          id: 'e2ee-direct-wait-drain',
+          role: 'user',
+          userId: 'member-1',
+          timestamp: '2026-12-03T00:00:05.000Z',
+          status: 'pending',
+          read: false,
+          items: [{ type: 'text', text: 'waits-for-detach-drain' }],
+          fileDiff: [],
+        } as never);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(resolveCountA).toBe(1);
+
+        await firstSync!.close();
+        drainGate.resolve();
+        await nextWrite;
+        expect(resolveCountA).toBe(2);
+      } finally {
+        await backendA.dispose?.();
+      }
+      expect(reportedA).toEqual([]);
+      expect(readdirSync(join(repoDirA, 'roost'))).toEqual([]);
+
+      const repoDirB = join(dir, 'direct-b');
+      const trackedB = new Map<
+        RoostStreamsSyncLegacy,
+        ((drainPromise?: Promise<void>) => void) | undefined
+      >();
+      const reportedB: unknown[] = [];
+      const managerB = {
+        repo: {
+          getDocMeta: async () => ({
+            meta: { protocolCapabilities: { sessionHistory: 5, e2eeRoostStreams: 1 } },
+          }),
+        },
+        resolveEncryptedRoostDirectWriteConfig: async () => ({
+          workspaceId: wsId,
+          streamsBaseUrl: server.baseUrl,
+          bucketId: 'lody-ec',
+          repositoryDirectory: repoDirB,
+          auth: () => Effect.succeed('tok-direct-b'),
+          payloadProtection: { resolveProvider: () => provider },
+          logger: getDefaultLogger(),
+          fetch: server.fetch,
+          trackSync: (
+            sync: RoostStreamsSyncLegacy,
+            onDetach?: (drainPromise?: Promise<void>) => void
+          ) => {
+            trackedB.set(sync, onDetach);
+            return () => {
+              trackedB.delete(sync);
+            };
+          },
+          reportDrainFailure: (error: unknown) => {
+            reportedB.push(error);
+          },
+        }),
+      };
+      const docB = {
+        sessionId: sessId,
+        workspaceId: wsId,
+        encryptedRepositoryDirectory: repoDirB,
+        getMetaState: async () => ({
+          id: sessId,
+          machineId: 'owner-machine',
+          historyBackend: 'roost' as const,
+        }),
+      } as never;
+
+      const backendB = await createEncryptedRoostDirectWriteFactory(() => managerB as never)(docB);
+      const [[syncB]] = [...trackedB.entries()];
+      const originalClose = syncB!.close.bind(syncB!);
+      const closeGate = Promise.withResolvers<void>();
+      const drainFailure = new RoostSyncDrainIncompleteError(['lease-release']);
+      syncB!.close = async () => {
+        await closeGate.promise;
+        await originalClose();
+        throw drainFailure;
+      };
+      let secondResolvedEarly = false;
+      const dispose1 = backendB.dispose!();
+      const dispose2 = backendB.dispose!().then(
+        () => {
+          secondResolvedEarly = true;
+        },
+        () => {}
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(secondResolvedEarly).toBe(false);
+
+      closeGate.resolve();
+      await expect(dispose1).rejects.toBe(drainFailure);
+      await dispose2;
+      expect(secondResolvedEarly).toBe(false);
+      expect(reportedB).toEqual([drainFailure]);
+      expect(readdirSync(join(repoDirB, 'roost')).length).toBeGreaterThan(0);
+
+      const repoDirC = join(dir, 'direct-c');
+      let resolveCountC = 0;
+      const trackedC = new Map<
+        RoostStreamsSyncLegacy,
+        ((drainPromise?: Promise<void>) => void) | undefined
+      >();
+      const reportedC: unknown[] = [];
+      const managerC = {
+        repo: {
+          getDocMeta: async () => ({
+            meta: { protocolCapabilities: { sessionHistory: 5, e2eeRoostStreams: 1 } },
+          }),
+        },
+        resolveEncryptedRoostDirectWriteConfig: async () => {
+          resolveCountC += 1;
+          return {
+            workspaceId: wsId,
+            streamsBaseUrl: server.baseUrl,
+            bucketId: 'lody-ec',
+            repositoryDirectory: repoDirC,
+            auth: () => Effect.succeed('tok-direct-c'),
+            payloadProtection: { resolveProvider: () => provider },
+            logger: getDefaultLogger(),
+            fetch: server.fetch,
+            trackSync: (
+              sync: RoostStreamsSyncLegacy,
+              onDetach?: (drainPromise?: Promise<void>) => void
+            ) => {
+              trackedC.set(sync, onDetach);
+              return () => {
+                trackedC.delete(sync);
+              };
+            },
+            reportDrainFailure: (error: unknown) => {
+              reportedC.push(error);
+            },
+          };
+        },
+      };
+      const docC = {
+        sessionId: sessId,
+        workspaceId: wsId,
+        encryptedRepositoryDirectory: repoDirC,
+        getMetaState: async () => ({
+          id: sessId,
+          machineId: 'owner-machine',
+          historyBackend: 'roost' as const,
+        }),
+      } as never;
+
+      const backendC = await createEncryptedRoostDirectWriteFactory(() => managerC as never)(docC);
+      const [[syncC1, onDetachC1]] = [...trackedC.entries()];
+      trackedC.clear();
+      const origCloseC1 = syncC1!.close.bind(syncC1!);
+      const transientRoomsErr = new RoostSyncDrainIncompleteError(['rooms']);
+      syncC1!.close = async () => {
+        await origCloseC1();
+        throw transientRoomsErr;
+      };
+      const transientDrainC1 = syncC1!.close();
+      void transientDrainC1.catch(() => {});
+      onDetachC1?.(transientDrainC1);
+
+      await backendC.appendHistoryTurn({
+        id: 'e2ee-direct-recover-after-rooms',
+        role: 'user',
+        userId: 'member-1',
+        timestamp: '2026-12-03T00:00:06.000Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'recovers-after-transient-rooms' }],
+        fileDiff: [],
+      } as never);
+      expect(resolveCountC).toBe(2);
+      expect(reportedC).toEqual([]);
+
+      const [[syncC2]] = [...trackedC.entries()];
+      const origCloseC2 = syncC2!.close.bind(syncC2!);
+      syncC2!.close = async () => {
+        await origCloseC2();
+        throw new RoostSyncDrainIncompleteError(['rooms']);
+      };
+      await backendC.dispose?.();
+      expect(reportedC).toEqual([]);
+      expect(readdirSync(join(repoDirC, 'roost'))).toEqual([]);
+
+      const closeSpy = vi.spyOn(RoostStreamsSyncLegacy.prototype, 'close');
+      try {
+        const managerClosing = {
+          repo: {
+            getDocMeta: async () => ({
+              meta: { protocolCapabilities: { sessionHistory: 5, e2eeRoostStreams: 1 } },
+            }),
+          },
+          resolveEncryptedRoostDirectWriteConfig: async () => ({
+            workspaceId: wsId,
+            streamsBaseUrl: server.baseUrl,
+            bucketId: 'lody-ec',
+            repositoryDirectory: join(dir, 'direct-closing'),
+            auth: () => Effect.succeed('tok-direct-closing'),
+            payloadProtection: { resolveProvider: () => provider },
+            logger: getDefaultLogger(),
+            fetch: server.fetch,
+            trackSync: () => {
+              throw new Error('Workspace document manager is closing');
+            },
+          }),
+        };
+        const docClosing = {
+          sessionId: sessId,
+          workspaceId: wsId,
+          encryptedRepositoryDirectory: join(dir, 'direct-closing'),
+          getMetaState: async () => ({
+            id: sessId,
+            machineId: 'owner-machine',
+            historyBackend: 'roost' as const,
+          }),
+        } as never;
+        const callsBefore = closeSpy.mock.calls.length;
+        await expect(
+          createEncryptedRoostDirectWriteFactory(() => managerClosing as never)(docClosing)
+        ).rejects.toThrow('Workspace document manager is closing');
+        expect(closeSpy.mock.calls.length).toBeGreaterThan(callsBefore);
+      } finally {
+        closeSpy.mockRestore();
+      }
+
+      await Effect.runPromise(Scope.close(scope, Exit.void));
     });
   });
 
