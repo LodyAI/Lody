@@ -1369,7 +1369,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             ),
           workspaceId,
           genesisHash: hex(genesis.toBytes()),
-          signer: device,
+          signer: device.ledgerSigner,
           ledger: () => verified.current(),
           readEpochKey: (epoch) => history.read(epoch),
           credential: () => options.bootstrap.deviceCredential(workspaceId),
@@ -1392,7 +1392,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             makeRealtimeContentBinding({
               genesis,
               resource,
-              signer: device,
+              signer: device.ledgerSigner,
               ledger: () => verified.current(),
               readEpochKey: (epoch) => history.read(epoch)
             })
@@ -1426,7 +1426,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               // Renderer epochs are stale hints, never encryption authority.
               // Core captures the verified current epoch when each seal starts.
               writeEpoch: 'current',
-              signer: device,
+              signer: device.ledgerSigner,
               ledger: () => verified.current(),
               readEpochKey: (epoch) => history.read(epoch)
             }).pipe(Effect.provideService(VerifiedLedger, verified), Scope.provide(scope))

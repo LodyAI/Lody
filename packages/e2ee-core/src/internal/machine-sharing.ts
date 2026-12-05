@@ -5,12 +5,17 @@ import * as Bytes from './foundation/bytes';
 import { ContentError } from './foundation/errors';
 import { keyId } from './foundation/identifiers';
 import { bytesEqual, decodeMachineSharingCbor, encodeMachineSharingCbor } from './foundation/cbor';
-import { encodeContentContext, type ContentScope } from './foundation/content-format';
-import type { DeviceSigner } from './foundation/signing';
+import {
+  CONTENT_OVERHEAD_BYTES,
+  encodeContentContext,
+  type ContentScope,
+} from './foundation/content-format';
+import type { DeviceKeySigner } from './crypto/device-signer';
 import { decodeMachineId, encodeMachineId } from './ledger/machine-id';
 import {
   contentPermissions,
   deviceByTransportKey,
+  deviceIdOfTransportKey,
   requireLedgerContinuation,
   type LedgerView,
 } from './ledger';
@@ -50,7 +55,7 @@ export type MachineSharingChange =
       readonly audience?: 'team' | { readonly userId: string };
       readonly level: 'read' | null;
     };
-/** Complete policy body, inside content-v0 encryption/signature. issuedAt is descriptive, never freshness or admission proof. */
+/** Complete policy body, inside content-v1 encryption/signature. issuedAt is descriptive, never freshness or admission proof. */
 export interface MachineSharingPolicy extends MachineSharingBinding, MachineSharingState {
   readonly revision: number;
   readonly previousDigest: string | null;
@@ -351,7 +356,9 @@ export function machineSharingContentScope(
 }
 /** Digest exact original frame bytes for server CAS and local high-water pins; hashing alone proves no authority. */
 export function machineSharingDigest(frame: Uint8Array): Result.Result<string, ContentError> {
-  return frame instanceof Uint8Array && frame.length >= 143 && frame.length <= 256 * 1024 + 143
+  return frame instanceof Uint8Array &&
+    frame.length >= CONTENT_OVERHEAD_BYTES &&
+    frame.length <= 256 * 1024 + CONTENT_OVERHEAD_BYTES
     ? Result.succeed(keyId(sha256(frame)))
     : fail('invalid-policy-frame');
 }
@@ -415,30 +422,33 @@ export function admitMachineSharingFrame(input: {
   readonly frame: Uint8Array;
   readonly authenticatedDevice: Bytes.SigningPublicKey;
   readonly machineGeneration: VerifiedMachineSharingGeneration;
-}) {
-  return Result.gen(function* () {
-    const scope = yield* machineSharingContentScope(input.binding, input.epoch);
-    yield* policyAuthority(
-      input.ledger,
-      {
-        ...input.binding,
-        signer: keyId(input.authenticatedDevice.toBytes()),
-      },
-      input.machineGeneration
+}): Effect.Effect<Readonly<{ digest: string }>, ContentError> {
+  return Effect.gen(function* () {
+    const scope = yield* Effect.fromResult(machineSharingContentScope(input.binding, input.epoch));
+    yield* Effect.fromResult(
+      policyAuthority(
+        input.ledger,
+        {
+          ...input.binding,
+          signer: keyId(input.authenticatedDevice.toBytes()),
+        },
+        input.machineGeneration
+      )
     );
-    const digest = yield* machineSharingDigest(input.frame);
+    const digest = yield* Effect.fromResult(machineSharingDigest(input.frame));
     yield* admitDocument(input.ledger, scope, input.frame, input.authenticatedDevice, domain());
     return Object.freeze({ digest });
   });
 }
-/** Seal a complete owner policy using existing content-v0 document crypto and a fixed additional signature/AAD domain.
+/** Seal a complete owner policy using content-v1 document crypto and a fixed additional signature/AAD domain.
  * Captures before async work; checks current owner-personal authority before/after signing. Borrows the document key.
  * Retain the returned original frame for exact retries; this helper performs no publication or CAS. */
 export const sealMachineSharingPolicy = Effect.fnUntraced(function* (input: {
   readonly policy: MachineSharingPolicy;
   readonly epoch: number;
   readonly documentKey: DocumentKey;
-  readonly signer: DeviceSigner;
+  /** The owner's personal device signer; its transport key must be the policy's `signer`. */
+  readonly signer: DeviceKeySigner;
   readonly ledger: () => Effect.Effect<LedgerView, ContentError>;
   readonly machineGeneration: VerifiedMachineSharingGeneration;
 }) {
@@ -448,14 +458,8 @@ export const sealMachineSharingPolicy = Effect.fnUntraced(function* (input: {
       Effect.gen(function* () {
         const policy = yield* Effect.fromResult(decodeMachineSharingPolicy(plaintext));
         const scope = yield* Effect.fromResult(machineSharingContentScope(policy, input.epoch));
-        const borrowed = input.signer;
-        const signer = Object.freeze({
-          publicKey: yield* Effect.fromResult(
-            mapped(Bytes.signingPublicKey(borrowed.publicKey.toBytes()))
-          ),
-          sign: borrowed.sign.bind(borrowed),
-        });
-        if (keyId(signer.publicKey.toBytes()) !== policy.signer)
+        const signer = input.signer;
+        if (keyId(signer.keyBundle.transportPublicKey) !== policy.signer)
           return yield* new ContentError({ code: 'policy-signer-ineligible' });
         const lookup = input.ledger;
         const machineGeneration = input.machineGeneration;
@@ -493,11 +497,14 @@ interface OpenPolicyInput {
   readonly previous: MachineSharingHead | null;
 }
 function readPolicyFrame(input: OpenPolicyInput) {
-  return Result.gen(function* () {
-    yield* requireMachineSharingGeneration(input.ledger, input.binding, input.machineGeneration);
-    const digest = yield* machineSharingDigest(input.frame);
-    if (digest !== input.expectedHead.digest) return yield* fail('policy-version-conflict');
-    const scope = yield* machineSharingContentScope(input.binding, input.epoch);
+  return Effect.gen(function* () {
+    yield* Effect.fromResult(
+      requireMachineSharingGeneration(input.ledger, input.binding, input.machineGeneration)
+    );
+    const digest = yield* Effect.fromResult(machineSharingDigest(input.frame));
+    if (digest !== input.expectedHead.digest)
+      return yield* new ContentError({ code: 'policy-version-conflict' });
+    const scope = yield* Effect.fromResult(machineSharingContentScope(input.binding, input.epoch));
     const opened = yield* openDocument(
       input.ledger,
       scope,
@@ -512,13 +519,17 @@ function readPolicyFrame(input: OpenPolicyInput) {
         opened.plaintext.fill(0);
       }
     })();
-    const policy = yield* decoded;
+    const policy = yield* Effect.fromResult(decoded);
+    const signerKey = Bytes.signingPublicKey(
+      Uint8Array.from(policy.signer.match(/../g) ?? [], (byte) => parseInt(byte, 16))
+    );
     if (
       !sameBinding(policy, input.binding) ||
-      policy.signer !== opened.header.device ||
+      Result.isFailure(signerKey) ||
+      deviceIdOfTransportKey(input.ledger, signerKey.success) !== opened.header.signerDeviceId ||
       keyId(opened.author.memberInstance.toBytes()) !== policy.ownerMembershipId
     )
-      return yield* fail('policy-binding-mismatch');
+      return yield* new ContentError({ code: 'policy-binding-mismatch' });
     const head = Object.freeze({ revision: policy.revision, digest });
     const previous = input.previous;
     if (
@@ -530,8 +541,8 @@ function readPolicyFrame(input: OpenPolicyInput) {
           head.revision < previous.revision ||
           (head.revision === previous.revision && head.digest !== previous.digest)))
     )
-      return yield* fail('policy-version-conflict');
-    return { policy, head, signer: opened.author.device };
+      return yield* new ContentError({ code: 'policy-version-conflict' });
+    return { policy, head, signer: signerKey.success };
   });
 }
 /** Verify/decrypt the latest v3 state against a caller-owned high-water pin, then require
@@ -539,10 +550,10 @@ function readPolicyFrame(input: OpenPolicyInput) {
  * same revision must have the same digest. The host proves latest-read freshness. */
 export function openMachineSharingPolicy(
   input: OpenPolicyInput
-): Result.Result<VerifiedMachineSharingPolicy, ContentError> {
-  return Result.gen(function* () {
+): Effect.Effect<VerifiedMachineSharingPolicy, ContentError> {
+  return Effect.gen(function* () {
     const { policy, head } = yield* readPolicyFrame(input);
-    yield* policyAuthority(input.ledger, policy, input.machineGeneration, true);
+    yield* Effect.fromResult(policyAuthority(input.ledger, policy, input.machineGeneration, true));
     const evidence: VerifiedMachineSharingPolicy = Object.freeze({
       [verified]: true as const,
       head,

@@ -280,3 +280,59 @@ export function verifyDeviceSignature(
 ): Result.Result<void, ValidationError> {
   return verifyP384Sync(publicKey, deviceSigningInput(domain, encoding), signature);
 }
+
+const DEVICE_VERIFY_KEY_CACHE_LIMIT = 256;
+const deviceVerifyKeys = new Map<string, Promise<CryptoKey>>();
+const hexOf = (bytes: Uint8Array) =>
+  Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+/** One validated, imported WebCrypto verify key per device P-384 key, most recent last. */
+function deviceVerifyKey(publicKey: Uint8Array): Promise<CryptoKey> {
+  const id = hexOf(publicKey);
+  const cached = deviceVerifyKeys.get(id);
+  if (cached) {
+    deviceVerifyKeys.delete(id);
+    deviceVerifyKeys.set(id, cached);
+    return cached;
+  }
+  const imported = subtle().importKey('raw', new Uint8Array(publicKey), ECDSA_P384, false, [
+    'verify',
+  ]);
+  if (deviceVerifyKeys.size === DEVICE_VERIFY_KEY_CACHE_LIMIT)
+    deviceVerifyKeys.delete(deviceVerifyKeys.keys().next().value!);
+  deviceVerifyKeys.set(id, imported);
+  imported.catch(() => deviceVerifyKeys.delete(id));
+  return imported;
+}
+
+/**
+ * The hot-path device signature verifier: the same strict key and `r`/`s` checks
+ * as {@link verifyDeviceSignature}, then WebCrypto ECDSA-P384/SHA-384 over
+ * `domain || encoding` with a cached imported key per device. A missing or failing
+ * WebCrypto is `native-unavailable`, never a verdict on the signature.
+ */
+export function verifyDeviceSignatureEffect(
+  publicKey: unknown,
+  domain: Uint8Array,
+  encoding: Uint8Array,
+  signature: unknown
+): Effect.Effect<void, ValidationError | NativeSignatureError> {
+  return Effect.suspend(() => {
+    if (!(publicKey instanceof Uint8Array) || !p384SignatureValid(signature))
+      return Effect.fail(new ValidationError({ code: 'bad-signature' }));
+    const id = hexOf(publicKey);
+    if (!deviceVerifyKeys.has(id) && !p384PublicKeyValid(publicKey))
+      return Effect.fail(new ValidationError({ code: 'invalid-key' }));
+    const sig = new Uint8Array(signature as Uint8Array);
+    const data = deviceSigningInput(domain, encoding);
+    return Effect.uninterruptible(
+      Effect.tryPromise({
+        try: async () => {
+          const key = await deviceVerifyKey(publicKey);
+          if ((await subtle().verify(ECDSA_SHA384, key, sig, data)) !== true)
+            throw new ValidationError({ code: 'bad-signature' });
+        },
+        catch: nativeFailure,
+      })
+    );
+  });
+}

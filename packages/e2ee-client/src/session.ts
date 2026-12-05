@@ -955,7 +955,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
               resource,
               model,
               writeEpoch: 'current',
-              signer: device,
+              signer: ledgerSigner,
               ledger: () =>
                 admitted().pipe(
                   Effect.flatMap((view) =>
@@ -1041,7 +1041,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
               makeRealtimeContentBinding({
                 genesis: prepared.binding.genesis,
                 resource,
-                signer: device,
+                signer: ledgerSigner,
                 ledger: admitted,
                 readEpochKey: readKey,
               }),

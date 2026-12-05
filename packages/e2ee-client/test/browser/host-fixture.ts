@@ -2576,7 +2576,7 @@ export async function runtimeInvoke(action: string) {
               resource: descriptor.resource,
               model: descriptor.model,
               writeEpoch: 1,
-              signer: owner,
+              signer: ownerLedger,
               ledger: () => Effect.succeed(view()),
               readEpochKey: (epoch) =>
                 epoch === 1

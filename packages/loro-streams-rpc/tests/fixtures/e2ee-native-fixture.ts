@@ -79,7 +79,7 @@ export function encryptedRpcFixture(options: { guest?: boolean; teammate?: boole
         makeRealtimeContentBinding({
           genesis: ledger.context.genesis,
           resource,
-          signer: (who === 'teammate' ? teammate : ledger[who]).signer,
+          signer: (who === 'teammate' ? teammate : ledger[who]).ledgerSigner,
           ledger: ledger.ledger,
           readEpochKey: () =>
             Effect.sync(() => Result.getOrThrow(Bytes.epochKey(copyEpochKeyBytes(ledger.secret)))),

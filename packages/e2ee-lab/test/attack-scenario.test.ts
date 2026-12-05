@@ -469,9 +469,13 @@ it('measures three actual members, tag8 exclusion, independent comparison and re
                 expect(before).toBeDefined();
                 expect(after).toBeDefined();
                 const leaf = yield* scopedDocumentKey(before.scope, oldKey),
-                  plain = ok(
-                    openDocument(f.view(), before.scope, leaf, before.frame, before.additionalData)
-                  ).plaintext;
+                  plain = (yield* openDocument(
+                    f.view(),
+                    before.scope,
+                    leaf,
+                    before.frame,
+                    before.additionalData
+                  )).plaintext;
                 yield* privateTrace.recordContentWrite({
                   genesisHex: org,
                   stream: 'loro',
@@ -532,7 +536,7 @@ it('measures three actual members, tag8 exclusion, independent comparison and re
                   pack,
                   genesis: f.genesis,
                   checkpoint: f.point(),
-                  signer: f.owner,
+                  signer: f.owner.ledgerSigner,
                   readEpochKey: () =>
                     Effect.sync(() => ok(Bytes.epochKey(new Uint8Array(32).fill(117)))),
                 });

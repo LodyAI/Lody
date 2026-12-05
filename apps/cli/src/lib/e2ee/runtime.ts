@@ -780,7 +780,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         model,
         // A cached provider selection cannot authorize new writes at an old epoch.
         writeEpoch: 'current',
-        signer: options.device,
+        signer: options.device.ledgerSigner,
         ledger: () =>
           verified
             .current()
@@ -808,7 +808,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       makeRealtimeContentBinding({
         genesis,
         resource,
-        signer: options.device,
+        signer: options.device.ledgerSigner,
         ledger: () => guard().pipe(Effect.andThen(verified.current())),
         readEpochKey: (epoch) => history.read(epoch),
       }),

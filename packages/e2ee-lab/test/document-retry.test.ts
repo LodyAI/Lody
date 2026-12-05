@@ -42,10 +42,10 @@ it('retries failed uploads with their original ciphertext without stopping or re
             streamUrl: `${f.server.baseUrl}/ds/synthetic/retry-upload`,
             writeEpoch: 'current',
             signer: {
-              publicKey: f.owner.publicKey,
-              sign: (bytes) => {
+              ...f.owner.ledgerSigner,
+              signDevice: (domain, encoding) => {
                 signCalls++;
-                return f.owner.sign(bytes);
+                return f.owner.ledgerSigner.signDevice(domain, encoding);
               },
             },
             ledger: () => Effect.succeed(view),
@@ -88,7 +88,7 @@ it('retries failed uploads with their original ciphertext without stopping or re
               model: 'loro',
               streamUrl: `${f.server.baseUrl}/ds/synthetic/handoff`,
               writeEpoch: 'current',
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.succeed(view),
               readEpochKey: () => Effect.sync(() => ok(Bytes.epochKey(key))),
               fetch,
@@ -160,7 +160,7 @@ it('rejected uploads retain exact ciphertext across owner restart', async () => 
       resource: 'restart',
       streamUrl: `${f.server.baseUrl}/ds/synthetic/restart`,
       writeEpoch: 'current' as const,
-      signer: f.owner,
+      signer: f.owner.ledgerSigner,
       ledger: () => Effect.succeed(view),
       readEpochKey: () => Effect.sync(() => ok(Bytes.epochKey(key))),
       fetch: async (url: string, init?: RequestInit) => {

@@ -15,7 +15,7 @@ import {
   updateMachineSharingState,
   deviceByTransportKey,
   transportKeyHex,
-  type DeviceSigner,
+  type DeviceKeySigner,
   type LedgerView,
   type MachineSharingBinding,
   type MachineSharingChange,
@@ -139,7 +139,8 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
   store: OpenMachineSharingStore;
   workspaceId: string;
   genesisHash: string;
-  signer: DeviceSigner;
+  /** This personal device's post-quantum signer; policies name its Ed25519 transport key. */
+  signer: DeviceKeySigner;
   ledger: () => Effect.Effect<LedgerView, unknown>;
   admissionHistory: (
     ledger: LedgerView
@@ -156,7 +157,10 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
     typeof options.credential === 'string'
       ? Effect.succeed(options.credential)
       : options.credential();
-  const self = hex(options.signer.publicKey.toBytes());
+  const self = hex(options.signer.keyBundle.transportPublicKey);
+  const selfKey = Result.getOrThrow(
+    Bytes.signingPublicKey(options.signer.keyBundle.transportPublicKey)
+  );
   const cache = new Map<string, { policy: VerifiedMachineSharingPolicy; stamp: Stamp }>();
   // A late read may not refill a cache retired by a newer verified ledger view.
   let invalidationToken = {};
@@ -315,8 +319,7 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
           expectedHead: version,
           previous,
         };
-        const active = openMachineSharingPolicy(input);
-        const policy = yield* Effect.fromResult(active);
+        const policy = yield* openMachineSharingPolicy(input);
         const body = policy.inspect();
         if (body.requestId !== version.requestId || body.previousDigest !== version.previousDigest)
           return yield* fail('sharing_invalid');
@@ -540,7 +543,7 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
         const current = yield* target(machineId);
         if (!matches(binding, current.binding)) return yield* fail('sharing_conflict');
         const selfDevice = deviceByTransportKey(current.ledger.inspectState(), self);
-        const permissions = contentPermissions(current.ledger, options.signer.publicKey);
+        const permissions = contentPermissions(current.ledger, selfKey);
         const canManage =
           selfDevice?.kind === 'personal' &&
           hex(selfDevice.membershipId.toBytes()) === binding.ownerMembershipId &&
@@ -549,7 +552,7 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
         const decision = authorizeMachineExecution({
           ledger: current.ledger,
           policy,
-          signer: options.signer.publicKey,
+          signer: selfKey,
           machineGeneration: current.machineGeneration,
           target: {
             ...binding,

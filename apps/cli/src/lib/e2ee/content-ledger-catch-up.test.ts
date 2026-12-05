@@ -15,22 +15,22 @@ const updateContext = {
   kind: 'update_batch',
 } as const;
 
-const validEd25519Pubkey = new Uint8Array(
+const signerDeviceId = new Uint8Array(
   generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)
 );
 
 function makeWireFrame(epoch: number) {
-  // v0 content wire layout:
-  // [0]: version=0, [1..4]: uint32 BE epoch, [5..6]: docEpoch=0,
-  // [7..38]: 32-byte canonical Ed25519 pubkey, [39..62]: 24-byte nonce,
-  // [63..78]: 16-byte AEAD tag/ciphertext, [79..142]: 64-byte signature.
-  const buf = new Uint8Array(143);
-  buf[0] = 0;
+  // v1 content wire layout:
+  // [0]: version=1, [1..4]: uint32 BE epoch, [5..6]: docEpoch=0,
+  // [7..38]: 32-byte signer deviceId, [39..62]: 24-byte nonce,
+  // [63..78]: 16-byte AEAD tag/ciphertext, [79..174]: 96-byte P-384 signature.
+  const buf = new Uint8Array(175);
+  buf[0] = 1;
   new DataView(buf.buffer).setUint32(1, epoch, false);
-  buf.set(validEd25519Pubkey, 7);
+  buf.set(signerDeviceId, 7);
   buf.fill(0x22, 39, 63);
   buf.fill(0x33, 63, 79);
-  buf.fill(0x44, 79, 143);
+  buf.fill(0x44, 79, 175);
   return {
     context: updateContext,
     sealed: buf,

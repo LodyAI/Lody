@@ -27,7 +27,7 @@ import { fixture, history } from './ledger-fixture';
 import { generateDevice } from '../src/platform/device';
 
 const ok = Result.getOrThrow;
-describe('current content-v0 protected snapshots with the released SDK', () => {
+describe('current content-v1 protected snapshots with the released SDK', () => {
   it.each(['loro', 'flock'] as const)(
     'uploads and bootstraps %s, authenticates the host position and preserves failed durable reads',
     async (model) => {
@@ -71,7 +71,7 @@ describe('current content-v0 protected snapshots with the released SDK', () => {
                 genesis: genesis.genesis,
                 resource: 'snapshot-document',
                 writeEpoch: 'current' as const,
-                signer: f.owner,
+                signer: f.owner.ledgerSigner,
                 ledger,
                 readEpochKey: keys.read,
                 fetch,
@@ -344,7 +344,7 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
                 resource: 'document',
                 model: 'loro',
                 writeEpoch: 'current',
-                signer: owner,
+                signer: owner.ledgerSigner,
                 ledger: () => Effect.succeed(view),
                 readEpochKey: () =>
                   Effect.sync(() => ok(Bytes.epochKey(new Uint8Array(32).fill(61)))),
@@ -556,7 +556,7 @@ it('reopens an uncertain snapshot and confirms only its original bytes; older re
             resource: 'durable-snapshot',
             model: 'loro',
             writeEpoch: 'current',
-            signer: f.owner,
+            signer: f.owner.ledgerSigner,
             ledger,
             readEpochKey: () => Effect.sync(() => ok(Bytes.epochKey(secret))),
           });

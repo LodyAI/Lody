@@ -96,7 +96,7 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
               resource: 'document-A',
               model: 'loro',
               writeEpoch: 0,
-              signer: f.peer,
+              signer: f.peer.ledgerSigner,
               ledger: f.ledger,
               readEpochKey: () =>
                 Effect.sync(() => ok(Bytes.epochKey(new Uint8Array(32).fill(117)))),
@@ -212,7 +212,7 @@ it('uploads the original HTTP batch during required rotation and after tag7/tag8
             resource: 'document-A',
             model: 'loro',
             writeEpoch: 0,
-            signer: f.owner,
+            signer: f.owner.ledgerSigner,
             ledger: f.ledger,
             readEpochKey: () => Effect.sync(() => ok(Bytes.epochKey(new Uint8Array(32).fill(117)))),
           });

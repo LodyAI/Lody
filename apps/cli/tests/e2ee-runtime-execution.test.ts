@@ -566,8 +566,7 @@ describe('machine execution authorization freshness', () => {
             makeGate,
             device,
           } = yield* executionFixture(directory);
-          let sourceSigner: Parameters<typeof makeStreamsUpdateBinding>[0]['signer'] =
-            fixture.owner;
+          let sourceSigner: typeof fixture.owner = fixture.owner;
           const sharedSource = ['project-shared', 'project-unshared', 'source-withdrawn'].includes(
             mode
           );
@@ -940,7 +939,7 @@ describe('machine execution authorization freshness', () => {
           const transfer = Effect.fnUntraced(function* (
             source: LoroDoc,
             registry: typeof sourceRegistry.flock,
-            signer: Parameters<typeof makeStreamsUpdateBinding>[0]['signer'],
+            signer: typeof fixture.owner,
             from?: ReturnType<LoroDoc['version']>
           ) {
             for (const item of [
@@ -962,7 +961,7 @@ describe('machine execution authorization freshness', () => {
                 resource: item.resource,
                 model: item.model,
                 writeEpoch: 'current',
-                signer,
+                signer: signer.ledgerSigner,
                 ledger: () => Effect.succeed(fixture.current),
                 readEpochKey: () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20))),
               });
@@ -3124,7 +3123,7 @@ it('revokes a real encrypted ACP owner when the verified runtime ledger changes'
           makeRealtimeContentBinding({
             genesis: fixture.genesis,
             resource,
-            signer,
+            signer: signer.ledgerSigner,
             ledger: runtime.executionLedger,
             readEpochKey: () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20))),
           });

@@ -66,8 +66,8 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 存储文档帧的同步服务器应只接纳当前写入者封装的帧。它不解密这些帧（读取方仍会校验 AEAD）。
 
 - 存储已封装帧之前执行 `admitDocument`：已认证的设备具有当前写权限，且帧的纪元已发布、不晚于当前纪元（活跃写入者在换代前封装的帧仍然有效）。
-- `@loro-dev/streams-crdt` 更新批次（`loro`、`flock` 或 `roost` / `roost-update` 用途码 10）使用 `admitStreamsUpdateBatch`：检查分帧、头部 3 以及每一帧的签名与权限。整批接受或整批拒绝，并原样转发原始字节。
-- `loro` / `flock` 快照（头部 4，拒绝 `roost`）使用 `admitStreamsSnapshot`：此外还需由 `StreamsRecordBoundaryPort` 证明签名中的续读 offset 是不晚于 head 的记录边界（字符串顺序不能作为证明）。
+- `@loro-dev/streams-crdt` 更新批次（`loro`、`flock` 或 `roost` / `roost-update` 用途码 10）使用 `admitStreamsUpdateBatchEffect`：检查分帧、头部 3 以及每一帧的签名与权限。整批接受或整批拒绝，并原样转发原始字节。
+- `loro` / `flock` 快照（头部 4，拒绝 `roost`）使用 `admitStreamsSnapshotEffect`：此外还需由 `StreamsRecordBoundaryPort` 证明签名中的续读 offset 是不晚于 head 的记录边界（字符串顺序不能作为证明）。
 
 “恰好一次”快照发布日志的单主机参考实现是 `@lody/e2ee-core/adapters/node-sqlite` 中的 `makeSqliteSnapshotPublication`。
 
@@ -102,7 +102,7 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 `admitMachineSharingFrame`。在同一个 internal mutation 中复查当前代次／资格，
 比较完整 scope／status／版本／摘要，去重意图并插入原文／head；仅 Action 验证无法
 阻止验签到提交之间发生移除。每个新代次从 1/null 父项开始，同代后续加一并引用完整
-原始密文帧的 SHA-256 摘要，帧上限仍为 262287 字节。
+原始密文帧的 SHA-256 摘要，帧上限为 262319 字节。
 
 移除永久关闭旧代次并保存清理 cutoff；即使成员／machineId 相同，重新准入也有新初始
 公钥和资源，需要新所有者意图、私有默认值及新的首版链，不读取旧策略正文或 pin。旧

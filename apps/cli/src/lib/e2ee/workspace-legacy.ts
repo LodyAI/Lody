@@ -957,7 +957,7 @@ async function openWorkspaceOwned(
         ),
         workspaceId: options.workspaceId,
         genesisHash: binding.genesisHash,
-        signer: device,
+        signer: device.ledgerSigner,
         ledger: () => runtime.executionLedger(),
         admissionHistory: runtime.sharingAdmissionHistory,
         readEpochKey: runtime.readSharingEpochKey,
