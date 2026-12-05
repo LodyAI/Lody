@@ -44,6 +44,7 @@ import {
   desktopE2eeHasWorkspaceIdentity,
   desktopE2eeRecoveryJournalPath,
   detachWorkspaceIfEmpty,
+  onDesktopE2eeReadersDropped,
   openWithDrain
 } from '../../services/e2ee-account-runtime'
 import { subscribePowerLifecycle } from '../../power-state-broadcast'
@@ -185,6 +186,48 @@ const readerWindows = new Map<number, Electron.WebContents>()
 const readerLifetimes = new WeakMap<Electron.WebContents, object>()
 /** Monotonic reload/crash epoch per WebContents so stale cleanup never drops a new page's reader. */
 const senderEpochs = new WeakMap<Electron.WebContents, number>()
+/** Readers dropped with their owner, keyed by sender and workspace, awaiting their account. */
+const droppedReaders = new Map<
+  string,
+  { accountId: string; workspaceId: string; senderId: number; epoch?: number }
+>()
+let observingDroppedReaders = false
+function hintDroppedReaders() {
+  const { userId } = getIpcServiceDeps().authService.getCachedSessionIdentity()
+  for (const [key, dropped] of droppedReaders) {
+    const window = readerWindows.get(dropped.senderId)
+    if (
+      !window ||
+      window.isDestroyed() ||
+      (dropped.epoch !== undefined && (senderEpochs.get(window) ?? 1) !== dropped.epoch)
+    ) {
+      droppedReaders.delete(key)
+      continue
+    }
+    if (userId !== dropped.accountId) continue
+    droppedReaders.delete(key)
+    try {
+      window.send(IPC_PUSH_CHANNELS.e2eeAccessLost, {
+        workspaceId: dropped.workspaceId,
+        reason: 'reader-dropped'
+      })
+    } catch {
+      console.warn('[E2EE] Reader reopen hint failed')
+    }
+  }
+}
+if (typeof onDesktopE2eeReadersDropped === 'function')
+  onDesktopE2eeReadersDropped(({ accountId, readers }) => {
+    for (const reader of readers)
+      if (reader.senderId > 0)
+        droppedReaders.set(`${reader.senderId}\0${reader.workspaceId}`, { accountId, ...reader })
+    const auth = getIpcServiceDeps().authService
+    if (!observingDroppedReaders && typeof auth.subscribeCachedSessionIdentity === 'function') {
+      observingDroppedReaders = true
+      auth.subscribeCachedSessionIdentity(hintDroppedReaders)
+    }
+    hintDroppedReaders()
+  })
 function pairingSession(value: string) {
   if (typeof value !== 'string' || !/^[0-9a-f]{32}$/.test(value))
     throw new Error('e2ee_invalid-input')

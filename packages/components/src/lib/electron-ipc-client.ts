@@ -80,7 +80,9 @@ const IPC_PUSH_SCHEMAS: Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPushMap[
   'app.windowTarget': ElectronWindowTargetSchema,
   'app.prepareWindowTarget': PreparedWindowTargetSchema,
   'app.activatePreparedWindow': PreparedWindowTargetSchema,
-  'e2ee.accessLost': z.object({ workspaceId: z.string().min(1) }).passthrough(),
+  'e2ee.accessLost': z
+    .object({ workspaceId: z.string().min(1), reason: z.literal('reader-dropped').optional() })
+    .passthrough(),
 };
 
 function decodeIpcPushPayload<K extends keyof IpcPushMap>(
