@@ -27,6 +27,7 @@ import { Flock } from '@loro-dev/flock-wasm';
 import { LocalControlHandler } from '../src/lib/local-control-handler';
 import { LOCAL_MACHINE_RPC_PATH } from '@lody/shared/local-machine-rpc';
 import { MessageHandler } from '../src/lib/message-handler';
+import { getCodeCollabV2DiffStoreDbPath } from '../src/lib/code-collab/code-collab-v2-diff-store';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import type { ISession, SessionManager } from '../src/session/session-manager';
 import { Session, getDefaultSessionWorkdir } from '../src/session/session';
@@ -214,6 +215,60 @@ describe('MessageHandler file preview workspace lifecycle', () => {
       processRun.mockRestore();
       f.close();
     }
+  });
+
+  it('refuses a local file handoff in an encrypted workspace and copies nothing in plaintext', async () => {
+    const source = path.join(dataDir, 'notes.txt');
+    fs.writeFileSync(source, 'plaintext notes');
+    const send = async () => {
+      const replies: { success: boolean; error?: string; files?: unknown[] }[] = [];
+      await (
+        handler as unknown as {
+          handleSessionFileSendLocal(
+            message: { type: 'session/file-send-local'; machineId: string; sessionId: string; paths: string[] },
+            context: { send(reply: unknown): void }
+          ): Promise<void>;
+        }
+      ).handleSessionFileSendLocal(
+        { type: 'session/file-send-local', machineId, sessionId, paths: [source] },
+        { send: (reply) => replies.push(reply as (typeof replies)[number]) }
+      );
+      return replies[0]!;
+    };
+    const blobs = path.join(dataDir, 'session-files');
+    await encryptedHandler();
+    expect(await send()).toMatchObject({ success: false, error: 'encrypted_transfer_required' });
+    expect(fs.existsSync(blobs)).toBe(false);
+  });
+
+  it("keeps an encrypted workspace's turn diffs out of system backups, never a local one's", async () => {
+    const excluded: string[] = [];
+    const backupExcluder = {
+      exclude: async (directory: string) => {
+        excluded.push(directory);
+        return 'excluded' as const;
+      },
+    };
+    for (const encryptedWorkspace of [false, true]) {
+      restoreCodeCollab();
+      await handler.cleanup();
+      handler = new MessageHandler(manager, document, logger, {
+        token: 'synthetic-token',
+        workspaceId,
+        userId: 'user-1',
+        machineId,
+        machineName: 'synthetic-machine',
+        cliVersion: '0.0.0',
+        encryptedWorkspace,
+        backupExcluder,
+        cloudPort: createTestCloudPort(),
+      });
+      restoreCodeCollab = () => {};
+      if (!encryptedWorkspace) expect(excluded).toEqual([]);
+    }
+    expect(excluded).toEqual([
+      path.dirname(getCodeCollabV2DiffStoreDbPath(workspaceId)),
+    ]);
   });
 
   it('refuses Guest Pi discovery without installing its real synthetic archive or launching its scanner', async () => {
