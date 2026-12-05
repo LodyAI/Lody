@@ -7,6 +7,7 @@ import {
   engineSatisfies,
   readEngineEndpoint,
 } from '@loro-dev/loro-repo-client/node';
+import { RepoRpcError } from '@loro-dev/loro-repo-client';
 import type {
   FlockChangesUpdate,
   FlockKey,
@@ -15,14 +16,44 @@ import type {
   LoroPathChange,
   LoroPathChanges,
   LoroUpdates,
+  EncryptionPolicy,
   RepoClient,
   RoomKey,
 } from '@loro-dev/loro-repo-client';
-import { startProcessLegacy } from './process';
+import { startDetachedProcessLegacy } from './process';
 import { getLodyDataDir } from './installation-profile';
+import type { PlatformKind } from '../platform-kind';
 
-/** One engine directory per installation; namespaces are workspace ids. */
-export const nativeRepoDataDir = () => join(getLodyDataDir('local'), 'native-repo', 'v1');
+/**
+ * One engine directory per installation and platform; namespaces are workspace
+ * ids. The local (OSS) and cloud installations keep separate data directories,
+ * so each has its own engine.
+ */
+export const nativeRepoDataDir = (platform: PlatformKind = 'local') =>
+  join(getLodyDataDir(platform), 'native-repo', 'v1');
+
+/**
+ * Room encryption of each native namespace this process opened. An encrypted
+ * workspace's namespace is registered before any of its rooms is created;
+ * encryption is fixed when a room is created, and an encrypted remote refuses a
+ * plaintext room, so a missing registration fails closed instead of uploading.
+ */
+const namespaceEncryption = new WeakMap<RepoClient, Map<string, EncryptionPolicy>>();
+export function setNativeNamespaceEncryption(
+  client: RepoClient,
+  namespace: string,
+  encryption: EncryptionPolicy
+) {
+  let byNamespace = namespaceEncryption.get(client);
+  if (!byNamespace) namespaceEncryption.set(client, (byNamespace = new Map()));
+  const known = byNamespace.get(namespace);
+  if (known && known !== encryption)
+    throw new Error(`native_namespace_encryption_conflict: ${namespace}`);
+  byNamespace.set(namespace, encryption);
+}
+/** The encryption new rooms of `namespace` are created with (plaintext unless registered). */
+export const nativeRoomEncryption = (client: RepoClient, namespace: string): EncryptionPolicy =>
+  namespaceEncryption.get(client)?.get(namespace) ?? 'plaintext';
 
 export const nativeMetaWriteBackMarker = (repoDir: string) =>
   join(repoDir, 'native-meta-published');
@@ -35,6 +66,174 @@ export async function readNativeMetaWriteBackMarker(repoDir: string): Promise<st
     throw error;
   }
 }
+
+/**
+ * This process's keyring writer for each encrypted namespace (K1: the engine seals
+ * a writer's rows only for the connection that installed its seed). Daemon and
+ * desktop share a namespace with distinct writers, so every local write names it.
+ */
+const namespaceWriter = new WeakMap<RepoClient, Map<string, string>>();
+export function setNativeNamespaceWriter(client: RepoClient, namespace: string, writer: string) {
+  let byNamespace = namespaceWriter.get(client);
+  if (!byNamespace) namespaceWriter.set(client, (byNamespace = new Map()));
+  byNamespace.set(namespace, writer);
+}
+/**
+ * Whether this process's writer is bound on the current connection. The engine
+ * refuses a local write to an encrypted room that names a writer whose seed this
+ * connection has not installed (`WRITER_NOT_BOUND`). That is the case after a
+ * reconnect or a host restart, until the attachment's install reinstalls the seed.
+ * `read-only` (Guest, recovery, no sealable epoch) and `retired` (revoked) have no
+ * seed to wait for.
+ */
+type WriterState = 'pending' | 'bound' | 'read-only' | 'retired';
+const writerStates = new WeakMap<
+  RepoClient,
+  Map<string, { state: WriterState; changed: Promise<void>; wake: () => void }>
+>();
+const writerEntry = (client: RepoClient, namespace: string) => {
+  let byNamespace = writerStates.get(client);
+  if (!byNamespace) writerStates.set(client, (byNamespace = new Map()));
+  let entry = byNamespace.get(namespace);
+  if (!entry) {
+    let wake!: () => void;
+    const changed = new Promise<void>((resolve) => (wake = resolve));
+    entry = { state: 'pending', changed, wake };
+    byNamespace.set(namespace, entry);
+  }
+  return entry;
+};
+export function setNativeWriterState(client: RepoClient, namespace: string, state: WriterState) {
+  const entry = writerEntry(client, namespace);
+  if (entry.state === state) return;
+  entry.state = state;
+  const wake = entry.wake;
+  entry.changed = new Promise<void>((resolve) => (entry.wake = resolve));
+  wake();
+}
+
+/** A write waits this long for its writer's reinstall; the host restart and install fit easily. */
+export const NATIVE_WRITER_WAIT_MS = 30_000;
+const isWriterNotBound = (error: unknown) =>
+  error instanceof RepoRpcError && /WRITER_NOT_BOUND/.test(`${error.message} ${error.detail}`);
+
+/**
+ * Runs a local write that names this process's writer once that writer is bound,
+ * and runs it again if the engine still refuses it as unbound (the connection
+ * dropped in between). Bounded: past the wait, the last refusal is thrown. A
+ * namespace without a writer (plaintext) writes at once.
+ */
+export async function withNativeWriter<A>(
+  client: RepoClient,
+  namespace: string,
+  write: () => Promise<A>,
+  waitMs = NATIVE_WRITER_WAIT_MS
+): Promise<A> {
+  if (!namespaceWriter.get(client)?.get(namespace)) return write();
+  const deadline = Date.now() + waitMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const untilChanged = async (entry: ReturnType<typeof writerEntry>) => {
+    const left = deadline - Date.now();
+    if (left <= 0) return false;
+    return Promise.race([
+      entry.changed.then(() => true),
+      new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), left))),
+    ]).finally(() => clearTimeout(timer));
+  };
+  for (;;) {
+    const entry = writerEntry(client, namespace);
+    if (entry.state === 'pending') {
+      if (await untilChanged(entry)) continue;
+      return write();
+    }
+    try {
+      return await write();
+    } catch (error) {
+      if (!isWriterNotBound(error) || entry.state !== 'bound') throw error;
+      if (writerEntry(client, namespace).state === 'bound')
+        setNativeWriterState(client, namespace, 'pending');
+      if (!(await untilChanged(writerEntry(client, namespace)))) throw error;
+    }
+  }
+}
+
+/** Write options for a local edit: this process's writer, when the namespace has one. */
+export const nativeWriteOptions = (client: RepoClient, namespace: string) => {
+  const writer = namespaceWriter.get(client)?.get(namespace);
+  return writer ? { writer } : {};
+};
+/**
+ * Import options for a replica's local edits. With a writer (encrypted), they are
+ * queued for upload under it; a plaintext namespace has no remote, so they import
+ * as synced state as before.
+ */
+export const nativeLocalImportOptions = (client: RepoClient, namespace: string) => {
+  const writer = namespaceWriter.get(client)?.get(namespace);
+  return writer ? { enqueueOutbox: true, writer } : {};
+};
+
+/**
+ * The remote each namespace replicates from in this process, once configured (the
+ * encrypted content remote). A plaintext namespace has none, and its reads are local.
+ */
+const namespaceRemote = new WeakMap<RepoClient, Map<string, string>>();
+const coldSynced = new WeakMap<RepoClient, Set<string>>();
+export function setNativeNamespaceRemote(
+  client: RepoClient,
+  namespace: string,
+  remoteId: string | undefined
+) {
+  let byNamespace = namespaceRemote.get(client);
+  if (!byNamespace) namespaceRemote.set(client, (byNamespace = new Map()));
+  if (remoteId) byNamespace.set(namespace, remoteId);
+  else byNamespace.delete(namespace);
+  const prefix = `${namespace}\0`;
+  const synced = coldSynced.get(client);
+  if (synced) for (const key of synced) if (key.startsWith(prefix)) synced.delete(key);
+}
+
+/** A cold read waits this long for its pull; an offline or slow remote then reads local state. */
+export const NATIVE_COLD_SYNC_MS = 5_000;
+
+/**
+ * Pulls `rooms` from the namespace's remote before a read of state this process has
+ * not observed: the engine otherwise answers from its local copy, empty for a room
+ * another device wrote. Bounded; a failure or timeout leaves the local read.
+ * `once` skips rooms this process already pulled (a live observation keeps them
+ * current afterwards); a failed pull is retried by the next read.
+ */
+export async function syncNativeColdRooms(
+  client: RepoClient,
+  namespace: string,
+  rooms: readonly RoomKey[],
+  options: { once?: boolean; timeoutMs?: number } = {}
+): Promise<void> {
+  const remoteId = namespaceRemote.get(client)?.get(namespace);
+  if (!remoteId) return;
+  let synced = coldSynced.get(client);
+  if (!synced) coldSynced.set(client, (synced = new Set()));
+  const key = (room: RoomKey) => `${namespace}\0${room.kind}\0${room.id}`;
+  const pending = options.once ? rooms.filter((room) => !synced.has(key(room))) : rooms;
+  if (!pending.length) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const pulled = await Promise.race([
+    client.syncRooms(namespace, pending, remoteId).then(
+      () => true,
+      () => false
+    ),
+    new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), options.timeoutMs ?? NATIVE_COLD_SYNC_MS);
+    }),
+  ]).finally(() => clearTimeout(timer));
+  if (pulled && namespaceRemote.get(client)?.get(namespace) === remoteId)
+    for (const room of pending) synced.add(key(room));
+}
+
+/** Explicit opt-in. Both daemon and desktop read the same variable. */
+export const isNativeWorkspaceMetaEnabled = (env: NodeJS.ProcessEnv = process.env) =>
+  env.LODY_NATIVE_WORKSPACE_META === '1';
+
+export { isNativeEncryptedWorkspaceEnabled } from './installation-profile';
 
 /** How this process starts the separate host when none is running. */
 export interface NativeRepoHostLauncher {
@@ -63,18 +262,20 @@ async function openTransport(dataDir: string) {
   return connectSocketTransport(endpoint.socket);
 }
 
-/** The host owns its own lifetime (files.lock + idle exit); this process never stops it. */
+/**
+ * The host outlives whoever launched it, so it must not keep that process's
+ * descriptors or handles: a pipe it held would keep the launcher's own parent
+ * waiting for end-of-file (a test runner waiting for Electron to close).
+ * `startDetachedProcessLegacy` gives it none, on every platform. The host owns
+ * its own lifetime (files.lock + idle exit); this process never stops it.
+ */
 function launchHost(dataDir: string, resolveLauncher: () => NativeRepoHostLauncher) {
   const launcher = resolveLauncher();
-  const handle = startProcessLegacy({
+  startDetachedProcessLegacy({
     command: launcher.command,
     args: [...launcher.args, dataDir],
-    options: { stdio: 'ignore', env: launcher.env ?? process.env },
-    processGroup: true,
-    windowsDetached: true,
+    env: launcher.env ?? process.env,
   });
-  handle.child.unref();
-  handle.child.once('error', () => {});
 }
 
 async function connectOrLaunch(dataDir: string, launcher: () => NativeRepoHostLauncher) {
@@ -558,7 +759,7 @@ export async function importLegacyRoom(
   const marker = [room.kind, room.id, source];
   await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
   if ((await client.flockGet(namespace, MIGRATIONS_ROOM, marker)).found) return 'already-published';
-  await client.createRoom(namespace, room, 'plaintext');
+  await client.createRoom(namespace, room, nativeRoomEncryption(client, namespace));
   const bundle = await load();
   const entries = bundle ? Object.keys(bundle.entries).length : 0;
   if (bundle && entries > 0) {
@@ -574,6 +775,46 @@ export async function importLegacyRoom(
     { op: 'put', key: marker, value: { publishedAt: Date.now(), entries } },
   ]);
   return 'imported';
+}
+
+/** Whether a source's replica of a room was already migrated. */
+export async function isLegacyRoomPublished(
+  client: RepoClient,
+  namespace: string,
+  room: RoomKey,
+  source: string
+) {
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  return (await client.flockGet(namespace, MIGRATIONS_ROOM, [room.kind, room.id, source])).found;
+}
+
+/**
+ * Returns every source of every room and document to legacy ownership after a
+ * write-back: enabling the native mode again re-imports each replica, CLI and
+ * renderers alike, including edits made while the mode was off.
+ */
+export async function clearMigrationMarkers(client: RepoClient, namespace: string) {
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  let start: (string | number)[] | undefined;
+  for (;;) {
+    const page = await client.flockScanPage(
+      namespace,
+      MIGRATIONS_ROOM,
+      start ? { start: { bound: 'exclusive', key: start } } : {},
+      PAGE_BUDGET
+    );
+    const live = page.entries.filter((entry) => !entry.deleted);
+    if (live.length > 0)
+      await client.flockBatch(
+        namespace,
+        MIGRATIONS_ROOM,
+        live.map((entry) => ({ op: 'delete' as const, key: entry.key as (string | number)[] }))
+      );
+    if (page.eof) return;
+    const last = page.entries.at(-1);
+    if (!last) throw new Error('native_repo_page_without_progress');
+    start = last.key as (string | number)[];
+  }
 }
 
 /**

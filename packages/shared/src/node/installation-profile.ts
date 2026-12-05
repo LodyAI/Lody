@@ -46,6 +46,13 @@ export function getInstallationProfile(
 export const isNativeWorkspaceMetaEnabled = (env: NodeJS.ProcessEnv = process.env) =>
   env.LODY_NATIVE_WORKSPACE_META === '1';
 
+/**
+ * Phase 1 of specs/native-engine-cloud-e2ee.md: encrypted workspaces on the
+ * native engine. Read together with {@link isNativeWorkspaceMetaEnabled}.
+ */
+export const isNativeEncryptedWorkspaceEnabled = (env: NodeJS.ProcessEnv = process.env) =>
+  env.LODY_NATIVE_E2EE === '1';
+
 /** Root for process-owned durable state. Callers may inject a home in tests. */
 export function getLodyDataDir(platform?: PlatformKind, homeDir: string = os.homedir()): string {
   const override = process.env.LODY_DATA_DIR?.trim();

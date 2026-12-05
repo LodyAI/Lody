@@ -676,11 +676,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       resolveRoomTransportsImpl?.(room) ?? { transportIds: ['cloud' as const] },
   };
   const nativeMeta =
-    !protectedContent && deps.syncMode === 'local'
+    protectedContent || deps.syncMode === 'local'
       ? await openRendererNativeWorkspaceMeta(
           deps.workspaceId,
           repoStorage,
-          cacheIdentity.repoDbName
+          cacheIdentity.repoDbName,
+          protectedContent
         )
       : null;
   const repo = nativeMeta
@@ -5564,8 +5565,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         sessionId,
         roomId,
         workspaceId: deps.workspaceId,
-        legacyStorage: repoStorage,
-        replicaName: cacheIdentity.repoDbName,
       });
     // Backend selection is part of the persisted session identity, so resolve it
     // before composing the reader even when this runtime has no injected factory.

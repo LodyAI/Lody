@@ -104,6 +104,10 @@ import { desktopPasskeyPort } from '../../services/e2ee-passkey-macos.mjs'
 import { assertProductWindowSender } from '../assert-sender'
 import { observeClientLossOperation } from '../../services/e2ee-client-loss-probe'
 import { getIpcServiceDeps } from '../ipc-service-deps'
+import { nativeLocalIdentityCandidates, removeNativeWorkspace } from './native-workspace-meta-ipc'
+import { setNativeCatchUp } from '../../services/native-encrypted-workspaces'
+/** Same spacing as the JS content catch-up (RECEIVE_KEY_COOLDOWN_MS). */
+const NATIVE_CATCH_UP_SPACING_MS = 3_000
 import { PersonalPairingOfferSchema } from '../../services/e2ee-personal-pairing.mjs'
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
 import type {
@@ -579,6 +583,54 @@ export class E2eeIpc extends ProductWindowIpcService {
         loss = accessLoss(checked)
       }
     if (loss) await this.removeLocalWorkspace(access, loss)
+  }
+  /** Per workspace: the native engine catch-up in flight and when the last one ended. */
+  private readonly nativeCatchUps = new Map<string, { flight?: Promise<void>; last?: number }>()
+  /** Registered once per IPC service; main has exactly one. */
+  protected readonly nativeCatchUpRegistered = setNativeCatchUp((workspaceId) =>
+    this.nativeCatchUp(workspaceId)
+  )
+  /**
+   * The native engine holds a room it cannot open yet (a rotation or admission the
+   * Streams data reached first): main ingests the ledger and receives this device's
+   * key, spaced and single-flight like the JS content catch-up. The host's
+   * verified-change hook then reinstalls the engine keyring.
+   */
+  private nativeCatchUp(workspaceId: string) {
+    let slot = this.nativeCatchUps.get(workspaceId)
+    if (!slot) this.nativeCatchUps.set(workspaceId, (slot = {}))
+    if (slot.flight) return
+    const current = slot
+    const wait =
+      current.last === undefined
+        ? 0
+        : Math.min(
+            NATIVE_CATCH_UP_SPACING_MS,
+            current.last + NATIVE_CATCH_UP_SPACING_MS - Date.now()
+          )
+    current.flight = (async () => {
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+      const cloud = await desktopE2eeCloudClient()
+      const scope = this.memberScope(workspaceId)
+      await this.keyDelivery.ingest(cloud.accountId, workspaceId, scope, cloud)
+      const work = await scope((owner) =>
+        owner.readers.get(workspaceId)?.size
+          ? Effect.map(owner.bootstrap.deviceCredential(workspaceId), (credential) =>
+              owner.host.receiveKeys(
+                workspaceId,
+                (signal) => cloud.client.mailbox({ workspaceId, credential }, signal),
+                (signal) => cloud.client.staging({ workspaceId, credential }, signal)
+              )
+            )
+          : Effect.fail(new Error('e2ee_not_open'))
+      )
+      await runDesktopE2eeOperation(cloud.accountId, work)
+    })()
+      .catch(() => {})
+      .finally(() => {
+        current.flight = undefined
+        current.last = Date.now()
+      })
   }
   private readonly settling = new Map<string, Promise<void>>()
   /** Synchronization point for the owning tests; claims never await settlement. */
@@ -2110,6 +2162,10 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (!signingPublicKey) throw new Error('e2ee_local_cleanup_pending')
     let cleanup: Effect.Effect<void, unknown> = Effect.void
     const hinted = new Set<number>()
+    const writer = `personal:${signingPublicKey}`
+    /** The other local identities this device's verified ledger judged, and those still current. */
+    const judged = new Set<string>()
+    const stillCurrent = new Set<string>()
     try {
       await withDesktopE2eeAccount(
         (owner) =>
@@ -2134,6 +2190,14 @@ export class E2eeIpc extends ProductWindowIpcService {
               }))
             )
               return yield* Effect.fail(new Error('e2ee_account_mismatch'))
+            if (reason === 'device_revoked')
+              for (const other of yield* Effect.promise(() =>
+                nativeLocalIdentityCandidates(workspaceId, writer)
+              )) {
+                judged.add(other.writer)
+                if (yield* owner.host.keyDeliveryTarget(workspaceId, other.signingPublicKey))
+                  stillCurrent.add(other.writer)
+              }
             for (const reader of owner.readers.get(workspaceId)?.keys() ?? [])
               if (reader > 0) hinted.add(reader)
             return undefined
@@ -2150,6 +2214,11 @@ export class E2eeIpc extends ProductWindowIpcService {
         false,
         retiring
       )
+      await removeNativeWorkspace(workspaceId, reason, {
+        writer,
+        stillCurrent: async (others) =>
+          others.some((other) => !judged.has(other) || stillCurrent.has(other))
+      }).catch(() => this.cleanupDiagnostic('e2ee_cleanup_pending'))
       // Receipt is durable. Notify now; terminal erase may be indefinitely slow.
       for (const reader of hinted) {
         const window = readerWindows.get(reader)
