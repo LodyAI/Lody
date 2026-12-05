@@ -6,7 +6,7 @@ import {
   SessionCreateReceipts,
   type CreateScope,
 } from '../../plugins/session-create-receipts';
-import { isLegacyConfirmationUnavailable } from '@lody/shared/native-legacy-backlog';
+import { isNativeMigrationDeferred } from '@lody/shared/native-legacy-backlog';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
 import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
@@ -1391,9 +1391,9 @@ export class LoroDocumentManager {
               ),
             }
           ).catch((error: unknown) => {
-            if (!isLegacyConfirmationUnavailable(error)) throw error;
+            if (!isNativeMigrationDeferred(error)) throw error;
             logger.warn(
-              `[${workspaceId}] Native engine deferred: the legacy replica's content bucket is not known yet; ` +
+              `[${workspaceId}] Native engine deferred (${(error as Error).message}): ` +
                 'this start stays on the legacy path and the next start migrates'
             );
             return undefined;

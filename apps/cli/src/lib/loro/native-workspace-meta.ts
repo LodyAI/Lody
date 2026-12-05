@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { META_ROOM, RepoRpcError, type RepoClient } from '@loro-dev/loro-repo-client';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
-  isLegacyConfirmationUnavailable,
+  isNativeMigrationDeferred,
   LegacyConfirmationUnavailableError,
+  NativeMigrationDeferredError,
   unconfirmedDoc,
   unconfirmedFlock,
   type ConfirmedVersion,
@@ -31,8 +32,11 @@ import {
   clearMigrationMarkers,
   existingNativeRepoConnection,
   importLegacyRoom,
+  isLegacyRoomPublished,
   isNativeEncryptedWorkspaceEnabled,
   nativeMetaWriteBackMarker,
+  nativeWriterState,
+  isNativeWorkspaceMetaEnabled,
   nativeRepoDataDir,
   readNativeMetaWriteBackMarker,
   type LegacyFlockBundle,
@@ -216,7 +220,7 @@ export async function openNativeWorkspaceMeta(
     if (!args[4]) recordNativeNamespace(args[0], 'none');
     return opened;
   } catch (error) {
-    if (!isLegacyConfirmationUnavailable(error)) recordNativeEvent('migrationFailure');
+    if (!isNativeMigrationDeferred(error)) recordNativeEvent('migrationFailure');
     throw error;
   }
 }
@@ -247,6 +251,12 @@ async function openNativeWorkspaceMetaOnce(
   if (encrypted && !encrypted.confirmed.known()) throw new LegacyConfirmationUnavailableError();
   const { client, dataDir } = await connectCliNativeRepo();
   if (encrypted) await encrypted.attachNativeEngine(client, dataDir);
+  if (
+    encrypted &&
+    nativeWriterState(client, workspaceId) === 'pending' &&
+    !(await isLegacyRoomPublished(client, workspaceId, META_ROOM, CLI_SOURCE))
+  )
+    throw new NativeMigrationDeferredError('keys_not_installed');
   const inventory = await legacyStorage.inventory?.();
   const stored = inventory?.flockDocIds ?? [];
   const loadLegacyDoc = async (docId: string) => {
