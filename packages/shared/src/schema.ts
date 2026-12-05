@@ -655,6 +655,15 @@ export type SessionPendingAcpFork = {
   forkSessionTurnId: string;
 };
 
+export type SessionPendingAgentSwitchHandover = {
+  /** User turn id that triggered this in-place agent switch. */
+  readonly triggerUserTurnId: string;
+  /** Native ACP session id created on the target agent for this handover. */
+  readonly acpSessionId: ACPSessionId;
+  /** Whether prior replayable history existed when the handover notice was written. */
+  readonly expectedPriorHistory?: boolean;
+};
+
 export type SessionMeta = SessionPullRequestRecordFields & {
   annotations?: import('./plugins/annotations').PluginAnnotations;
   /** Latest assistant's actual model; null means no assistant history, absent means unknown. */
@@ -723,6 +732,8 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   acpSessionId?: ACPSessionId;
   /** Deferred ACP fork origin until the target establishes its own `acpSessionId`. */
   pendingAcpFork?: SessionPendingAcpFork;
+  /** Crash-recovery marker written immediately before submitting the switched turn prompt. */
+  pendingAgentSwitchHandover?: SessionPendingAgentSwitchHandover;
   /** Exact Session or child Tab that created/opened this session, when known. */
   openedBySessionId?: SessionId;
   /**

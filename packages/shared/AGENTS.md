@@ -76,6 +76,7 @@ Cloud auth callbacks reject credential failures; undefined permits anonymous tra
   exists and no storage schema or write validation depends on it.
 - Subagent events must preserve run identity and root ownership.
 - External host inputs carry `kind: "external"` `author` metadata on queue and history rows.
+- `src/session-agent-switch.ts` is the sole authority for agent identity comparison and switch boundaries (hydrated `agent_switched` notices and unhydrated `agent-switched:<turnId>` rows), `replay-prompt-builder.ts` routes all cross-provider prose, tool, diff, and path output through branded redaction, and `sessionAgentSwitch` in `MachineMeta.protocolCapabilities` gates per-turn `agentConfigId`.
 
 Missing-history acknowledgements are exact-ID receipts; only the serialized host watcher adds them. `isMissingHistoryUserTurn`
 reads the retained map and legacy scalar; new activation must not clear old acknowledgements.

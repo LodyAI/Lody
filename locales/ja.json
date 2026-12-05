@@ -7800,5 +7800,12 @@
   "cloudMachines.compute.errorFallback": "クラウドマシンでエラーが発生しました。再起動（復帰）を試すか、削除して作成し直してください。",
   "cloudMachines.schedules.upgrade": "スケジュールを使用するには、このクラウドマシンを更新してください。",
   "cloudMachines.schedules.offlineRequired": "クラウドマシンのスケジュールを保存または更新する前にインターネットに接続してください。",
-  "cloudMachines.schedules.syncFailed": "クラウドマシンのスケジュールアラームを同期できませんでした。接続を確認して再試行してください。"
+  "cloudMachines.schedules.syncFailed": "クラウドマシンのスケジュールアラームを同期できませんでした。接続を確認して再試行してください。",
+  "sessions.agentSwitch.bannerTitle": "次のメッセージで {{to}} に切り替えます",
+  "sessions.agentSwitch.revert": "元に戻す",
+  "sessions.agentSwitch.bannerDescription": "次のターンで新しいセッションを開始します：プロンプトキャッシュがリセットされ（応答速度や品質が低下する場合があります）、長い履歴は制限付きテキストとして引き継がれ、権限は対象の既定値にリセットされます。",
+  "sessions.systemNotices.agentSwitched.message": "エージェントを切り替えました：{{from}} → {{to}}",
+  "sessions.systemNotices.agentSwitched.messageToOnly": "エージェントを {{to}} に切り替えました",
+  "sessions.systemNotices.agentSwitched.messageFallback": "エージェントを切り替えました",
+  "sessions.systemNotices.agentSwitched.truncatedSuffix": "（長さの都合により以前の履歴は一部省略されました）"
 }

@@ -1125,3 +1125,34 @@ The [submodule preparation decision](../../../../.agents/notes/implemented/bug-f
 records the source-layout and incomplete-startup recovery boundaries.
 
 Failed release detaches the old Agent and returns its slot; see the [Inbox availability decision](../../../../.agents/notes/implemented/bug-fix/2026-10-29-inbox-no-durable-block.md).
+
+## Mid-session agent switch handover
+
+In-place mid-session agent switching runs through the Effect v4 handover workflow in
+`session-agent-switch.ts` (`prepareTurnHandover`, `commitTurnHandover`, `completeTurnHandover`),
+invoked uniformly by both `startSession` and `continueSession`:
+
+- **Target validation (`validateSwitchTargetConfig`)**: Fail-closed before retiring or creating
+  any ACP runtime. Missing target configs, missing `machineId`, cross-machine configs, missing
+  `cliType`/`agentType`, or identity mismatches against the turn request reject with
+  `AgentSwitchValidationError`. `applySwitchLaunchOverlay` applies validated launch overrides onto
+  the runtime `SessionConfig` without corrupting fallback defaults.
+- **Sync guard & recovery (`prepareTurnHandover`, `classifyPendingHandoverRecovery`)**: Before
+  switching when prior history is expected (`hasPriorSwitchHistoryExpectation`), execution waits
+  for pre-boundary history and rejects context-free switches with `AgentSwitchHistorySyncError`
+  (`CONTEXT_FREE_RESTORE_MESSAGE`) if no prior replayable user/assistant turns are available. On
+  recovery of an interrupted `pendingAgentSwitchHandover`, `readTurn` loads the full notice turn
+  (even when directory index rows omit `items`) and combines `pendingHandover.expectedPriorHistory`
+  with `fullNoticeTurn`'s `messagesIncluded` so prior history expectations survive index-only syncs.
+  Already consumed or `delivery_unknown` handover turns yield
+  `{ kind: 'none', clearStaleHandoverMarker: true }` without suppressing fallback notices.
+- **Atomic commit & bounded compensation (`commitTurnHandover`)**: Wrapped in
+  `Effect.uninterruptibleMask` + `Effect.onExit`. Failure or fiber interruption after writing a
+  new `agent-switched:<triggerUserTurnId>` notice and before `commitSwitchedAgentMeta` succeeds
+  triggers a bounded 5-second `removeNotice` rollback that logs warnings rather than throwing past
+  `AgentSwitchCommitError`; once `commitSwitchedAgentMeta` commits, notice rollback is suppressed
+  so recovery can resume from `pendingAgentSwitchHandover`.
+- **Symmetric runtime retirement (`shouldRetireMountedSessionForAgentIdentity`)**: Retires any
+  mounted ACP session whenever `pendingAgentSwitchHandover` is active, when mounted identity
+  differs symmetrically from committed `SessionMeta` (preventing uncommitted switched processes
+  from serving legacy sessions), or when incoming turn identity differs.

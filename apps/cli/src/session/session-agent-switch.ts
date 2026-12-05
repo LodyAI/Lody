@@ -1,0 +1,711 @@
+import {
+  areConcreteAgentIdentitiesEqual,
+  findAgentSwitchedNoticeMeta,
+  formatAgentSwitchedTurnId,
+  isAgentIdentityDifferent,
+  isReplayEntryExcluded,
+  resolvePendingAgentSwitchHandover,
+  type ACPSessionId,
+  type ACPTurnConfig,
+  type AgentConfigCliType,
+  type AgentConfigId,
+  type AgentSwitchedMeta,
+  type AgentType,
+  type MachineId,
+  type PartialSessionAgentIdentity,
+  type ReplayPromptResult,
+  type SessionAgentIdentity,
+  type SessionHistoryInput,
+  type SessionId,
+  type SessionMeta,
+  type SessionPendingAgentSwitchHandover,
+} from '@lody/shared';
+import type { HistoryQueryRow, SessionTurnRead } from '@lody/shared/session-data';
+import { Data, Effect, Exit, Option } from 'effect';
+import { formatErrorMessage } from '@/utils/format-error';
+import {
+  resolveSessionLaunchSnapshot,
+  type AgentConfigLaunchFields,
+  type MachineSessionLaunchSnapshot,
+} from './session-launch-config-resolver';
+import { isTurnSwitchingSessionAgent } from './session-dispatch-logic';
+import type { SessionConfig } from './types';
+
+export const CONTEXT_FREE_RESTORE_MESSAGE =
+  'The agent session could not be resumed, and this machine has not synced the earlier ' +
+  'conversation yet, so there was nothing to restore the context from. The turn was not ' +
+  'started — retry once the session finishes syncing so the agent keeps its history.';
+
+const HANDOVER_NOTICE_ROLLBACK_TIMEOUT = '5 seconds' as const;
+
+export class AgentSwitchValidationError extends Data.TaggedError('AgentSwitchValidationError')<{
+  readonly sessionId: SessionId;
+  readonly message: string;
+}> {}
+
+export class AgentSwitchHistorySyncError extends Data.TaggedError('AgentSwitchHistorySyncError')<{
+  readonly sessionId: SessionId;
+  readonly message: string;
+}> {}
+
+export class AgentSwitchCommitError extends Data.TaggedError('AgentSwitchCommitError')<{
+  readonly sessionId: SessionId;
+  readonly message: string;
+  readonly cause?: unknown;
+}> {}
+
+export type SwitchLaunchOverlay = {
+  readonly agentConfigId?: AgentConfigId;
+  readonly codexAuth?: SessionConfig['codexAuth'];
+  readonly env?: Record<string, string>;
+  readonly customAcp?: SessionConfig['customAcp'];
+  readonly runtimeOverrides?: SessionConfig['runtimeOverrides'];
+  readonly magpieGatewayUrl?: SessionConfig['magpieGatewayUrl'];
+};
+
+export type ValidatedSwitchTarget = {
+  readonly targetAgentConfigId: AgentConfigId;
+  readonly snapshot: MachineSessionLaunchSnapshot;
+  readonly fromAgentName?: string;
+  readonly toAgentName?: string;
+  readonly launchOverlay: SwitchLaunchOverlay;
+};
+
+export type TurnHandoverPlan =
+  | {
+      readonly kind: 'none';
+      readonly clearStaleHandoverMarker?: boolean;
+    }
+  | {
+      readonly kind: 'switch';
+      readonly triggerUserTurnId: string;
+      readonly targetAgentConfigId: AgentConfigId;
+      readonly cliType: AgentConfigCliType;
+      readonly agentType: AgentType;
+      readonly fromMeta: SessionMeta | undefined;
+      readonly fromAgentName?: string;
+      readonly toAgentName?: string;
+      readonly launchOverlay: SwitchLaunchOverlay;
+      readonly replay: ReplayPromptResult | null;
+      readonly expectedPriorHistory: boolean;
+    }
+  | {
+      readonly kind: 'recover';
+      readonly triggerUserTurnId: string;
+      readonly targetAgentConfigId?: AgentConfigId;
+      readonly cliType: AgentConfigCliType;
+      readonly agentType: AgentType;
+      readonly needsNotice: boolean;
+      readonly replay: ReplayPromptResult | null;
+      readonly expectedPriorHistory: boolean;
+    };
+
+export type TurnHandoverPreparePorts = {
+  readonly sessionId: SessionId;
+  readonly machineId: MachineId;
+  readonly workspaceId: SessionConfig['workspaceId'];
+  readonly workspaceDocument: Parameters<
+    typeof resolveSessionLaunchSnapshot
+  >[0]['workspaceDocument'] & {
+    getAgentConfigById(
+      agentConfigId: AgentConfigId,
+      machineId?: MachineId
+    ): Promise<AgentConfigLaunchFields | null>;
+  };
+  readonly logger: Parameters<typeof resolveSessionLaunchSnapshot>[0]['logger'];
+  readonly getSessionHistoryQuery: () => Promise<readonly HistoryQueryRow[]>;
+  readonly readTurn: (turnId: string) => Promise<SessionTurnRead>;
+  readonly waitForReplayableHistory: (
+    excludeTurnId?: string
+  ) => Promise<readonly HistoryQueryRow[]>;
+  readonly buildAgentSwitchReplay: (excludeTurnId?: string) => Promise<ReplayPromptResult>;
+};
+
+export type TurnHandoverCommitPorts = {
+  readonly sessionId: SessionId;
+  readonly now: () => number;
+  readonly writeNotice: (entry: SessionHistoryInput, beforeTurnId: string) => Promise<void>;
+  readonly removeNotice: (turnId: string) => Promise<void>;
+  readonly commitSwitchedAgentMeta: (args: {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: AgentType;
+    acpSessionId: ACPSessionId;
+    pendingAgentSwitchHandover: SessionPendingAgentSwitchHandover;
+  }) => Promise<void>;
+  readonly persistPendingChanges: () => Promise<void>;
+  readonly logWarn: (message: string) => void;
+};
+
+/**
+ * Determine whether a mounted ACP session must be retired before handling a turn.
+ * Mounted-vs-committed meta comparison is symmetric so a legacy session never
+ * reuses an uncommitted switched agent process.
+ */
+export function shouldRetireMountedSessionForAgentIdentity(
+  mountedIdentity: SessionAgentIdentity | null | undefined,
+  currentMeta:
+    | Pick<
+        SessionMeta,
+        'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId' | 'pendingAgentSwitchHandover'
+      >
+    | undefined,
+  incomingConfig: PartialSessionAgentIdentity
+): boolean {
+  if (currentMeta !== undefined) {
+    if (resolvePendingAgentSwitchHandover(currentMeta)) {
+      return true;
+    }
+    if (mountedIdentity && !areConcreteAgentIdentitiesEqual(mountedIdentity, currentMeta)) {
+      return true;
+    }
+  }
+  if (!mountedIdentity) return false;
+  return isAgentIdentityDifferent(mountedIdentity, incomingConfig);
+}
+
+/** Merge validated target agent launch fields onto a SessionConfig without mutating fallback defaults. */
+export function applySwitchLaunchOverlay(
+  target: Pick<
+    SessionConfig,
+    'agentConfigId' | 'codexAuth' | 'env' | 'customAcp' | 'runtimeOverrides' | 'magpieGatewayUrl'
+  >,
+  overlay: SwitchLaunchOverlay,
+  fallback?: Pick<
+    ACPTurnConfig & {
+      customAcp?: SessionConfig['customAcp'];
+      runtimeOverrides?: SessionConfig['runtimeOverrides'];
+      magpieGatewayUrl?: SessionConfig['magpieGatewayUrl'];
+    },
+    'customAcp' | 'runtimeOverrides' | 'magpieGatewayUrl'
+  >
+): void {
+  if (overlay.agentConfigId !== undefined) {
+    target.agentConfigId = overlay.agentConfigId;
+  }
+  target.codexAuth = overlay.codexAuth;
+  target.env = overlay.env;
+  target.customAcp = overlay.customAcp ?? fallback?.customAcp ?? undefined;
+  target.runtimeOverrides = overlay.runtimeOverrides ?? fallback?.runtimeOverrides ?? undefined;
+  target.magpieGatewayUrl = overlay.magpieGatewayUrl ?? fallback?.magpieGatewayUrl ?? undefined;
+}
+
+export function hasPriorReplayableEntryBefore(
+  history: readonly { readonly id?: unknown; readonly role?: unknown }[],
+  excludeTurnId?: string,
+  stopAtExcludeTurnId = false
+): boolean {
+  for (const entry of history) {
+    if (isReplayEntryExcluded(entry, excludeTurnId)) {
+      if (stopAtExcludeTurnId) break;
+      continue;
+    }
+    if (entry.role === 'user' || entry.role === 'assistant') {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasPriorSwitchHistoryExpectation(
+  meta:
+    | Pick<
+        SessionMeta,
+        | 'acpSessionId'
+        | 'externalHistory'
+        | 'lastHandledUserMsgId'
+        | 'processingUserMsgId'
+        | 'latestUserMsgId'
+      >
+    | undefined,
+  userTurnId: string | undefined
+): boolean {
+  if (!meta) return false;
+  if (meta.acpSessionId?.trim()) return true;
+  if ((meta.externalHistory?.importedTurnCount ?? 0) > 0) return true;
+  return [meta.lastHandledUserMsgId, meta.processingUserMsgId, meta.latestUserMsgId].some(
+    (turnId) => !!turnId && turnId !== userTurnId
+  );
+}
+
+/**
+ * Validate resolved target agent config identity fail-closed. Missing machineId,
+ * cliType, or agentType is rejected rather than silently accepted.
+ */
+export function validateSwitchTargetConfig(args: {
+  sessionId: SessionId;
+  machineId: MachineId;
+  meta: SessionMeta | undefined;
+  acpSessionConfig: Pick<ACPTurnConfig, 'agentConfigId' | 'cliType' | 'agentType'>;
+  snapshot: MachineSessionLaunchSnapshot;
+  fromAgentName?: string;
+}): Effect.Effect<ValidatedSwitchTarget, AgentSwitchValidationError> {
+  const { sessionId, machineId, meta, acpSessionConfig, snapshot, fromAgentName } = args;
+  const targetAgentConfigId = acpSessionConfig.agentConfigId ?? meta?.agentConfigId;
+  if (!targetAgentConfigId) {
+    return Effect.fail(
+      new AgentSwitchValidationError({
+        sessionId,
+        message: `Session was created with ${meta?.cliType ?? 'unknown'}/${meta?.agentType ?? 'unknown'} and cannot switch to ${acpSessionConfig.cliType}/${acpSessionConfig.agentType} without a target agent configuration`,
+      })
+    );
+  }
+  const targetConfig = snapshot.agentConfig;
+  if (!targetConfig) {
+    return Effect.fail(
+      new AgentSwitchValidationError({
+        sessionId,
+        message: `Target agent configuration ${targetAgentConfigId} was not found on this machine`,
+      })
+    );
+  }
+  if (!targetConfig.machineId) {
+    return Effect.fail(
+      new AgentSwitchValidationError({
+        sessionId,
+        message: `Target agent configuration ${targetAgentConfigId} is missing a machine binding`,
+      })
+    );
+  }
+  if (targetConfig.machineId !== machineId) {
+    return Effect.fail(
+      new AgentSwitchValidationError({
+        sessionId,
+        message: `Target agent configuration ${targetAgentConfigId} belongs to another machine`,
+      })
+    );
+  }
+  if (!targetConfig.cliType || !targetConfig.agentType) {
+    return Effect.fail(
+      new AgentSwitchValidationError({
+        sessionId,
+        message: `Target agent configuration ${targetAgentConfigId} has incomplete provider identity`,
+      })
+    );
+  }
+  if (
+    targetConfig.cliType !== acpSessionConfig.cliType ||
+    targetConfig.agentType !== acpSessionConfig.agentType
+  ) {
+    return Effect.fail(
+      new AgentSwitchValidationError({
+        sessionId,
+        message: `Target agent configuration ${targetAgentConfigId} (${targetConfig.cliType}/${targetConfig.agentType}) does not match requested ${acpSessionConfig.cliType}/${acpSessionConfig.agentType}`,
+      })
+    );
+  }
+
+  const resolvedLaunch = snapshot.resolution.config;
+  const toAgentName = typeof targetConfig.name === 'string' ? targetConfig.name : undefined;
+  return Effect.succeed({
+    targetAgentConfigId,
+    snapshot,
+    ...(fromAgentName ? { fromAgentName } : {}),
+    ...(toAgentName ? { toAgentName } : {}),
+    launchOverlay: {
+      agentConfigId: targetAgentConfigId,
+      codexAuth: resolvedLaunch?.codexAuth,
+      env: resolvedLaunch?.env,
+      customAcp: resolvedLaunch?.customAcp,
+      runtimeOverrides: resolvedLaunch?.runtimeOverrides,
+      magpieGatewayUrl: resolvedLaunch?.magpieGatewayUrl,
+    },
+  });
+}
+
+export function classifyPendingHandoverRecovery(args: {
+  pendingHandover: SessionPendingAgentSwitchHandover;
+  history: readonly Pick<HistoryQueryRow, 'id' | 'role' | 'status' | 'finished' | 'items'>[];
+  fullNoticeTurn?: SessionTurnRead;
+}):
+  | { readonly status: 'consumed_or_unknown' }
+  | {
+      readonly status: 'needs_replay';
+      readonly needsNotice: boolean;
+      readonly expectedPriorHistory: boolean;
+    } {
+  const handoverTurnId = args.pendingHandover.triggerUserTurnId;
+  const userRow = args.history.find(
+    (entry) => entry.id === handoverTurnId && entry.role === 'user'
+  );
+  const assistantRow = args.history.find(
+    (entry) => entry.id === `assistant:${handoverTurnId}` && entry.role === 'assistant'
+  );
+  const consumedOrUnknown =
+    userRow?.status === 'delivery_unknown' ||
+    userRow?.status === 'handled' ||
+    assistantRow?.finished === true ||
+    (assistantRow?.items.length ?? 0) > 0;
+  if (consumedOrUnknown) {
+    return { status: 'consumed_or_unknown' };
+  }
+
+  const noticeTurnId = formatAgentSwitchedTurnId(handoverTurnId);
+  const noticeRow = args.history.find((entry) => entry.id === noticeTurnId);
+  const fullNoticeMeta =
+    args.fullNoticeTurn?.state === 'ready'
+      ? findAgentSwitchedNoticeMeta(args.fullNoticeTurn.turn)
+      : noticeRow
+        ? findAgentSwitchedNoticeMeta(noticeRow)
+        : undefined;
+  const expectedPriorHistory =
+    args.pendingHandover.expectedPriorHistory === true ||
+    (fullNoticeMeta?.messagesIncluded ?? 0) > 0;
+
+  return {
+    status: 'needs_replay',
+    needsNotice: !noticeRow,
+    expectedPriorHistory,
+  };
+}
+
+export function buildAgentSwitchedNoticeMeta(args: {
+  fromMeta: SessionMeta | undefined;
+  fromAgentName?: string;
+  toAgentConfigId?: AgentConfigId;
+  toCliType: AgentConfigCliType;
+  toAgentType: AgentType;
+  toAgentName?: string;
+  replay?: ReplayPromptResult | null;
+}): AgentSwitchedMeta {
+  return {
+    ...(args.fromMeta?.agentConfigId ? { fromAgentConfigId: args.fromMeta.agentConfigId } : {}),
+    ...(args.fromMeta?.cliType ? { fromCliType: args.fromMeta.cliType } : {}),
+    ...(args.fromMeta?.agentType ? { fromAgentType: args.fromMeta.agentType } : {}),
+    ...(args.fromAgentName ? { fromAgentName: args.fromAgentName } : {}),
+    ...(args.toAgentConfigId ? { toAgentConfigId: args.toAgentConfigId } : {}),
+    toCliType: args.toCliType,
+    toAgentType: args.toAgentType,
+    ...(args.toAgentName ? { toAgentName: args.toAgentName } : {}),
+    ...(args.replay?.stats.truncated ? { truncated: true } : {}),
+    ...(args.replay ? { messagesIncluded: args.replay.stats.messagesIncluded } : {}),
+    ...(args.replay?.stats.messagesOmitted !== undefined
+      ? { messagesOmitted: args.replay.stats.messagesOmitted }
+      : {}),
+  };
+}
+
+export function buildAgentSwitchedHistoryEntry(
+  meta: AgentSwitchedMeta,
+  nowMs: number,
+  beforeTurnId: string
+): SessionHistoryInput {
+  return {
+    id: formatAgentSwitchedTurnId(beforeTurnId),
+    role: 'system',
+    timestamp: new Date(nowMs).toISOString(),
+    read: undefined,
+    userId: undefined,
+    fileDiff: [],
+    items: [
+      {
+        type: 'system_notice',
+        text: undefined,
+        name: 'agent_switched',
+        meta,
+      },
+    ],
+  };
+}
+
+/**
+ * Plan explicit cross-agent handover or crash recovery for the current turn.
+ * Validates target configs fail-closed and blocks context-free handovers when
+ * prior history is expected but not yet synced on this machine.
+ */
+export const prepareTurnHandover = (args: {
+  meta: SessionMeta | undefined;
+  acpSessionConfig: Pick<ACPTurnConfig, 'agentConfigId' | 'cliType' | 'agentType'>;
+  executionUserTurnId?: string;
+  messageUserTurnId?: string;
+  ports: TurnHandoverPreparePorts;
+}): Effect.Effect<
+  TurnHandoverPlan,
+  AgentSwitchValidationError | AgentSwitchHistorySyncError | unknown
+> =>
+  Effect.gen(function* () {
+    const { meta, acpSessionConfig, ports } = args;
+    if (isTurnSwitchingSessionAgent(meta, acpSessionConfig)) {
+      const triggerUserTurnId = args.executionUserTurnId ?? args.messageUserTurnId;
+      if (!triggerUserTurnId) {
+        return yield* Effect.fail(
+          new AgentSwitchValidationError({
+            sessionId: ports.sessionId,
+            message: 'Cannot switch agent without a concrete user turn id',
+          })
+        );
+      }
+
+      const targetAgentConfigId = acpSessionConfig.agentConfigId ?? meta?.agentConfigId;
+      const [snapshot, fromConfig] = yield* Effect.tryPromise({
+        try: () =>
+          Promise.all([
+            resolveSessionLaunchSnapshot({
+              workspaceDocument: ports.workspaceDocument,
+              workspaceId: ports.workspaceId,
+              machineId: ports.machineId,
+              sessionId: ports.sessionId,
+              sessionMeta: meta,
+              agentConfigIdOverride: targetAgentConfigId,
+              logger: ports.logger,
+            }),
+            meta?.agentConfigId && targetAgentConfigId && meta.agentConfigId !== targetAgentConfigId
+              ? ports.workspaceDocument
+                  .getAgentConfigById(meta.agentConfigId, ports.machineId)
+                  .catch(() => null)
+              : Promise.resolve(null),
+          ]),
+        catch: (error) => error,
+      });
+
+      const fromAgentName =
+        fromConfig && 'name' in fromConfig && typeof fromConfig.name === 'string'
+          ? fromConfig.name
+          : undefined;
+
+      const validated = yield* validateSwitchTargetConfig({
+        sessionId: ports.sessionId,
+        machineId: ports.machineId,
+        meta,
+        acpSessionConfig,
+        snapshot,
+        fromAgentName,
+      });
+
+      const preBoundaryHistory = yield* Effect.tryPromise({
+        try: () => ports.waitForReplayableHistory(triggerUserTurnId),
+        catch: (error) => error,
+      });
+      const hasPriorHistory = hasPriorReplayableEntryBefore(
+        preBoundaryHistory,
+        triggerUserTurnId,
+        true
+      );
+      if (hasPriorSwitchHistoryExpectation(meta, triggerUserTurnId) && !hasPriorHistory) {
+        return yield* Effect.fail(
+          new AgentSwitchHistorySyncError({
+            sessionId: ports.sessionId,
+            message: CONTEXT_FREE_RESTORE_MESSAGE,
+          })
+        );
+      }
+
+      const replay = hasPriorHistory
+        ? yield* Effect.tryPromise({
+            try: () => ports.buildAgentSwitchReplay(triggerUserTurnId),
+            catch: (error) => error,
+          })
+        : null;
+      const includedReplay = replay && replay.stats.messagesIncluded > 0 ? replay : null;
+
+      return {
+        kind: 'switch',
+        triggerUserTurnId,
+        targetAgentConfigId: validated.targetAgentConfigId,
+        cliType: acpSessionConfig.cliType,
+        agentType: acpSessionConfig.agentType,
+        fromMeta: meta,
+        ...(validated.fromAgentName ? { fromAgentName: validated.fromAgentName } : {}),
+        ...(validated.toAgentName ? { toAgentName: validated.toAgentName } : {}),
+        launchOverlay: validated.launchOverlay,
+        replay: includedReplay,
+        expectedPriorHistory: hasPriorHistory || includedReplay !== null,
+      } satisfies TurnHandoverPlan;
+    }
+
+    const pendingHandover = resolvePendingAgentSwitchHandover(meta);
+    if (!pendingHandover) {
+      return { kind: 'none' } satisfies TurnHandoverPlan;
+    }
+
+    const handoverHistory = yield* Effect.tryPromise({
+      try: () => ports.getSessionHistoryQuery(),
+      catch: (error) => error,
+    });
+    const noticeTurnId = formatAgentSwitchedTurnId(pendingHandover.triggerUserTurnId);
+    const hasNoticeRow = handoverHistory.some((entry) => entry.id === noticeTurnId);
+    const fullNoticeTurn = hasNoticeRow
+      ? yield* Effect.tryPromise({
+          try: () => ports.readTurn(noticeTurnId),
+          catch: (error) => error,
+        })
+      : undefined;
+
+    const classification = classifyPendingHandoverRecovery({
+      pendingHandover,
+      history: handoverHistory,
+      fullNoticeTurn,
+    });
+    if (classification.status === 'consumed_or_unknown') {
+      return {
+        kind: 'none',
+        clearStaleHandoverMarker: true,
+      } satisfies TurnHandoverPlan;
+    }
+
+    const recoveryBoundaryTurnId = args.executionUserTurnId ?? pendingHandover.triggerUserTurnId;
+    const recoveryPreBoundary = yield* Effect.tryPromise({
+      try: () => ports.waitForReplayableHistory(recoveryBoundaryTurnId),
+      catch: (error) => error,
+    });
+    const hasPriorHistory = hasPriorReplayableEntryBefore(
+      recoveryPreBoundary,
+      recoveryBoundaryTurnId,
+      true
+    );
+    if (classification.expectedPriorHistory && !hasPriorHistory) {
+      return yield* Effect.fail(
+        new AgentSwitchHistorySyncError({
+          sessionId: ports.sessionId,
+          message: CONTEXT_FREE_RESTORE_MESSAGE,
+        })
+      );
+    }
+
+    const replay = hasPriorHistory
+      ? yield* Effect.tryPromise({
+          try: () => ports.buildAgentSwitchReplay(recoveryBoundaryTurnId),
+          catch: (error) => error,
+        })
+      : null;
+    const includedReplay = replay && replay.stats.messagesIncluded > 0 ? replay : null;
+
+    return {
+      kind: 'recover',
+      triggerUserTurnId: pendingHandover.triggerUserTurnId,
+      ...(meta?.agentConfigId ? { targetAgentConfigId: meta.agentConfigId } : {}),
+      cliType: acpSessionConfig.cliType,
+      agentType: acpSessionConfig.agentType,
+      needsNotice: classification.needsNotice,
+      replay: includedReplay,
+      expectedPriorHistory: classification.expectedPriorHistory || includedReplay !== null,
+    } satisfies TurnHandoverPlan;
+  });
+
+/**
+ * Commit handover notice and target agent metadata with interruption-safe
+ * compensation: any failure or fiber interruption before `commitSwitchedAgentMeta`
+ * succeeds rolls back only a newly written notice within a bounded timeout.
+ */
+export const commitTurnHandover = (args: {
+  plan: Extract<TurnHandoverPlan, { readonly kind: 'switch' | 'recover' }>;
+  acpSessionId: ACPSessionId;
+  ports: TurnHandoverCommitPorts;
+}): Effect.Effect<void, AgentSwitchCommitError> => {
+  const { plan, acpSessionId, ports } = args;
+  const shouldWriteNotice = plan.kind === 'switch' || plan.needsNotice;
+  const noticeTurnId = formatAgentSwitchedTurnId(plan.triggerUserTurnId);
+
+  return Effect.uninterruptibleMask((restore) => {
+    let noticeWriteStarted = false;
+    let metaCommitted = false;
+
+    return Effect.gen(function* () {
+      if (shouldWriteNotice) {
+        const noticeMeta = buildAgentSwitchedNoticeMeta({
+          fromMeta: plan.kind === 'switch' ? plan.fromMeta : undefined,
+          fromAgentName: plan.kind === 'switch' ? plan.fromAgentName : undefined,
+          toAgentConfigId: plan.targetAgentConfigId,
+          toCliType: plan.cliType,
+          toAgentType: plan.agentType,
+          toAgentName: plan.kind === 'switch' ? plan.toAgentName : undefined,
+          replay: plan.replay,
+        });
+        const entry = buildAgentSwitchedHistoryEntry(
+          noticeMeta,
+          ports.now(),
+          plan.triggerUserTurnId
+        );
+        noticeWriteStarted = true;
+        yield* restore(
+          Effect.tryPromise({
+            try: () => ports.writeNotice(entry, plan.triggerUserTurnId),
+            catch: (cause) =>
+              new AgentSwitchCommitError({
+                sessionId: ports.sessionId,
+                message: `Failed to write agent-switched notice: ${formatErrorMessage(cause)}`,
+                cause,
+              }),
+          })
+        );
+      }
+
+      yield* restore(
+        Effect.tryPromise({
+          try: () =>
+            ports.commitSwitchedAgentMeta({
+              ...(plan.targetAgentConfigId !== undefined
+                ? { agentConfigId: plan.targetAgentConfigId }
+                : {}),
+              cliType: plan.cliType,
+              agentType: plan.agentType,
+              acpSessionId,
+              pendingAgentSwitchHandover: {
+                triggerUserTurnId: plan.triggerUserTurnId,
+                acpSessionId,
+                ...(plan.expectedPriorHistory ? { expectedPriorHistory: true } : {}),
+              },
+            }),
+          catch: (cause) =>
+            new AgentSwitchCommitError({
+              sessionId: ports.sessionId,
+              message: `Failed to commit switched agent metadata: ${formatErrorMessage(cause)}`,
+              cause,
+            }),
+        })
+      );
+      metaCommitted = true;
+
+      yield* restore(
+        Effect.tryPromise({
+          try: () => ports.persistPendingChanges(),
+          catch: (cause) =>
+            new AgentSwitchCommitError({
+              sessionId: ports.sessionId,
+              message: `Failed to persist pending agent switch changes: ${formatErrorMessage(cause)}`,
+              cause,
+            }),
+        })
+      );
+    }).pipe(
+      Effect.onExit((exit) => {
+        if (!Exit.isFailure(exit) || !noticeWriteStarted || metaCommitted) {
+          return Effect.void;
+        }
+        return Effect.tryPromise({
+          try: () => ports.removeNotice(noticeTurnId),
+          catch: (error) => error,
+        }).pipe(
+          Effect.timeoutOption(HANDOVER_NOTICE_ROLLBACK_TIMEOUT),
+          Effect.flatMap((result) =>
+            Option.isNone(result)
+              ? Effect.sync(() => {
+                  ports.logWarn(
+                    `[${ports.sessionId}] Timed out rolling back agent-switched notice ${noticeTurnId}`
+                  );
+                })
+              : Effect.void
+          ),
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              ports.logWarn(
+                `[${ports.sessionId}] Failed to roll back agent-switched notice ${noticeTurnId}: ${formatErrorMessage(error)}`
+              );
+            })
+          )
+        );
+      })
+    );
+  });
+};
+
+export const completeTurnHandover = (args: {
+  shouldClear: boolean;
+  clearPendingHandover: () => Promise<void>;
+}): Effect.Effect<void, unknown> => {
+  if (!args.shouldClear) return Effect.void;
+  return Effect.tryPromise({
+    try: () => args.clearPendingHandover(),
+    catch: (error) => error,
+  });
+};

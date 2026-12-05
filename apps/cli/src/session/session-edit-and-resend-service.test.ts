@@ -933,4 +933,38 @@ describe('SessionEditAndResendService non-resident first-message recovery', () =
     });
     expect(harness.getHistory().map((row) => row.id)).toEqual(['user-3']);
   });
+
+  it('blocks editing the first user turn immediately after an agent_switched notice', async () => {
+    const postSwitchHistory: SessionHistoryInput[] = [
+      historyFixture()[0]!,
+      historyFixture()[1]!,
+      {
+        id: 'notice-switch',
+        timestamp: '2026-08-03T00:00:01.500Z',
+        role: 'system',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'agent_switched',
+            meta: { toCliType: 'builtin', toAgentType: 'claude' },
+          },
+        ],
+        fileDiff: [],
+      },
+      historyFixture()[2]!,
+      historyFixture()[3]!,
+    ];
+    const harness = createHarness({
+      resident: true,
+      acpSessionId: 'acp-switched',
+      history: postSwitchHistory,
+    });
+
+    const result = await harness.service.editAndResend(spec);
+    expect(result).toMatchObject({
+      success: false,
+      error: { code: 'USER_TURN_NOT_EDITABLE' },
+    });
+    expect(harness.agentClient.prepareReplacementSession).not.toHaveBeenCalled();
+  });
 });

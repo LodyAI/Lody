@@ -5,6 +5,7 @@ import { saveBytesAsFile } from '@/lib/download-file';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
+  isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
   readMessageAuthor,
   type SessionLocalAttachment,
@@ -2548,9 +2549,7 @@ export const buildChatVirtualRows = ({
       continue;
     if (item.message.role !== 'assistant') {
       const groupedItems = [item];
-      const progressGroup = groupCreatedSessions
-        ? getOperationProgressGroup(item.message)
-        : null;
+      const progressGroup = groupCreatedSessions ? getOperationProgressGroup(item.message) : null;
       if (progressGroup) {
         while (position + 1 < items.length) {
           const next = items[position + 1];
@@ -3288,6 +3287,17 @@ export const SessionChatStreamView = forwardRef<
       lastAssistantMessageId,
       messageFileDiffEntriesByTurn,
     ]);
+    const lastAgentSwitchedTurnIndex = useMemo(() => {
+      let latest = -1;
+      for (const item of items) {
+        if (item?.type === 'message' && isAgentSwitchedEntry(item.message)) {
+          latest = Math.max(latest, item.turnIndex);
+        } else if (item?.type === 'placeholder' && isAgentSwitchedEntry(item.row)) {
+          latest = Math.max(latest, item.turnIndex);
+        }
+      }
+      return latest;
+    }, [items]);
     const queuedBehindActiveTurnKey = useMemo(() => {
       const ids = collectQueuedBehindActiveAssistantIds(items);
       return ids.size === 0 ? '' : [...ids].join('\n');
@@ -4149,6 +4159,7 @@ export const SessionChatStreamView = forwardRef<
 
         const canForkAssistantMessage =
           row.item.message.finished === true &&
+          row.messageIndex > lastAgentSwitchedTurnIndex &&
           (row.item.message.id === lastCompletedAssistantMessageId ||
             Boolean(row.item.message.acpTurnId));
         const fileDiffOverride =
@@ -4945,6 +4956,27 @@ export const AgentNoticeBanner = ({
   );
 };
 
+function InlineNoticeDividerRow({
+  message,
+  isAgentSwitched = false,
+}: {
+  message: string;
+  isAgentSwitched?: boolean;
+}) {
+  return (
+    <div
+      {...stylex.props(viewStyles.noticeInlineRow)}
+      {...(isAgentSwitched ? { 'data-agent-switched-notice': '' } : {})}
+    >
+      <div {...stylex.props(viewStyles.noticeDivider)} />
+      <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
+        {message}
+      </span>
+      <div {...stylex.props(viewStyles.noticeDivider)} />
+    </div>
+  );
+}
+
 const SystemNoticeView = ({
   notice,
   entryId,
@@ -4980,6 +5012,37 @@ const SystemNoticeView = ({
       );
     case 'agent_warning':
       return <AgentWarningNoticeView notice={notice} inTurn={inTurn} />;
+    case 'agent_switched': {
+      const switchMeta = notice.meta as
+        | {
+            fromAgentName?: string;
+            fromAgentType?: string;
+            toAgentName?: string;
+            toAgentType?: string;
+            truncated?: boolean;
+          }
+        | undefined;
+      const fromLabel = switchMeta?.fromAgentName || switchMeta?.fromAgentType;
+      const toLabel = switchMeta?.toAgentName || switchMeta?.toAgentType;
+      let switchMessage =
+        fromLabel && toLabel
+          ? t('sessions.systemNotices.agentSwitched.message', 'Switched agent: {{from}} → {{to}}', {
+              from: fromLabel,
+              to: toLabel,
+            })
+          : toLabel
+            ? t('sessions.systemNotices.agentSwitched.messageToOnly', 'Switched agent to {{to}}', {
+                to: toLabel,
+              })
+            : t('sessions.systemNotices.agentSwitched.messageFallback', 'Switched agent');
+      if (switchMeta?.truncated) {
+        switchMessage += ` ${t(
+          'sessions.systemNotices.agentSwitched.truncatedSuffix',
+          '(Earlier history summarized/truncated due to length)'
+        )}`;
+      }
+      return <InlineNoticeDividerRow message={switchMessage} isAgentSwitched />;
+    }
     case 'resume_from_external_chat_history':
       break;
     case 'session_fork_origin': {
@@ -5038,19 +5101,7 @@ const SystemNoticeView = ({
     )}`;
   }
 
-  return (
-    <div {...stylex.props(viewStyles.noticeInlineRow)}>
-      {/* Left divider line */}
-      <div {...stylex.props(viewStyles.noticeDivider)} />
-
-      <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
-        {mainMessage}
-      </span>
-
-      {/* Right divider line */}
-      <div {...stylex.props(viewStyles.noticeDivider)} />
-    </div>
-  );
+  return <InlineNoticeDividerRow message={mainMessage} />;
 };
 
 /**
@@ -5777,10 +5828,7 @@ export function UserMessageMetadataAuthor({
   if (parsedAuthor?.kind === 'external') {
     const { originLabel, originWithArtifact } = formatExternalAuthorOrigin(t, parsedAuthor);
     return (
-      <span
-        {...stylex.props(conversationSurface.metadataSenderName)}
-        title={originWithArtifact}
-      >
+      <span {...stylex.props(conversationSurface.metadataSenderName)} title={originWithArtifact}>
         {originLabel}
       </span>
     );

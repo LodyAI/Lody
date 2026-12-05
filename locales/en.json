@@ -7797,5 +7797,12 @@
   "cloudMachines.compute.errorFallback": "Cloud machine encountered an error. Try waking it again, or remove and recreate it.",
   "cloudMachines.schedules.upgrade": "Update this Cloud Machine to use schedules.",
   "cloudMachines.schedules.offlineRequired": "Connect to the internet before saving or updating a Cloud Machine schedule.",
-  "cloudMachines.schedules.syncFailed": "Could not sync the Cloud Machine schedule alarm. Check your connection and try again."
+  "cloudMachines.schedules.syncFailed": "Could not sync the Cloud Machine schedule alarm. Check your connection and try again.",
+  "sessions.agentSwitch.bannerTitle": "Switching to {{to}} on next message",
+  "sessions.agentSwitch.revert": "Revert",
+  "sessions.agentSwitch.bannerDescription": "Starts a fresh session for the next turn: prompt cache resets (responses may be slower or lower quality), long history is passed as bounded text, and permissions reset to target defaults.",
+  "sessions.systemNotices.agentSwitched.message": "Switched agent: {{from}} → {{to}}",
+  "sessions.systemNotices.agentSwitched.messageToOnly": "Switched agent to {{to}}",
+  "sessions.systemNotices.agentSwitched.messageFallback": "Switched agent",
+  "sessions.systemNotices.agentSwitched.truncatedSuffix": "(Earlier history summarized/truncated due to length)"
 }

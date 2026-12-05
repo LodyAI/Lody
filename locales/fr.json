@@ -7800,5 +7800,12 @@
   "cloudMachines.compute.errorFallback": "La machine cloud a rencontré une erreur. Essayez de la réveiller ou supprimez-la puis recréez-la.",
   "cloudMachines.schedules.upgrade": "Mettez à jour cette machine cloud pour utiliser les tâches planifiées.",
   "cloudMachines.schedules.offlineRequired": "Connectez-vous à Internet avant d’enregistrer ou de mettre à jour une tâche planifiée sur une machine cloud.",
-  "cloudMachines.schedules.syncFailed": "Impossible de synchroniser l’alarme de la tâche planifiée sur la machine cloud. Vérifiez votre connexion et réessayez."
+  "cloudMachines.schedules.syncFailed": "Impossible de synchroniser l’alarme de la tâche planifiée sur la machine cloud. Vérifiez votre connexion et réessayez.",
+  "sessions.agentSwitch.bannerTitle": "Passage à {{to}} au prochain message",
+  "sessions.agentSwitch.revert": "Rétablir",
+  "sessions.agentSwitch.bannerDescription": "Démarre une nouvelle session au prochain tour : le cache de prompt est réinitialisé (les réponses peuvent être plus lentes ou de moindre qualité), l'historique long est transmis en texte borné et les permissions sont réinitialisées par défaut.",
+  "sessions.systemNotices.agentSwitched.message": "Agent changé : {{from}} → {{to}}",
+  "sessions.systemNotices.agentSwitched.messageToOnly": "Agent changé vers {{to}}",
+  "sessions.systemNotices.agentSwitched.messageFallback": "Agent changé",
+  "sessions.systemNotices.agentSwitched.truncatedSuffix": "(Historique précédent tronqué en raison de la longueur)"
 }

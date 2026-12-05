@@ -28,6 +28,7 @@
 | `pages/session-relation-lifecycle-page.ts`           | Archive cascade, containment deletion, provenance, and hydration isolation        |
 | `pages/session-read-state-page.ts`                   | Unread state, sidebar navigation, and two-Session cleanup                         |
 | `pages/session-fork-page.ts`                         | Native ACP fork, origin, worktree, and source isolation                           |
+| `pages/session-agent-switch-page.ts`                 | Two-Provider setup, switch Revert, sanitized handover, Fork/Edit boundary gates   |
 | `pages/session-goal-page.ts`                         | Goal state machine, Session isolation, revisit, Archive, and wire evidence        |
 | `pages/settings-appearance-page.ts`                  | Theme commit, live preview, cancellation, and persisted state                     |
 | `pages/shortcut-page.ts`                             | Default shortcuts, cross-window rebinding, renderer reload, and digit tabs        |
@@ -54,6 +55,8 @@
 | `fixtures/turn-lifecycle-scripted-acp.mjs`           | Deterministic permission request, mid-prompt process exit, and marked replies     |
 | `fixtures/session-fork-fixture.ts`                   | Synthetic Git repository and retained per-scenario fork ACP events                |
 | `fixtures/session-fork-acp.mjs`                      | Fork-capable deterministic ACP provider                                           |
+| `fixtures/session-agent-switch-fixture.ts`           | Two-variant scripted ACP driver and sanitization assertions for mid-session switch |
+| `fixtures/session-agent-switch-scripted-acp.mjs`     | Deterministic Provider A (thought/tool) and held Provider B ACP runtime           |
 | `fixtures/session-goal-fixture.ts`                   | Two-Session goal capability, controls, prompt metadata, and snapshots             |
 | `fixtures/session-goal-scripted-acp.mjs`             | Deterministic goal state machine and Session-isolated ACP evidence                |
 | `fixtures/sidebar-search-fixture.ts`                 | Three named UI-created Session identities and scripted ACP command                |

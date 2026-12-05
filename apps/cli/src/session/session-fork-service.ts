@@ -646,6 +646,27 @@ export class SessionForkService {
         'This assistant message has no ACP turn boundary.'
       );
     }
+    const sourceTurnIndex = sourceSnapshot.history.findIndex(
+      (entry) => entry.id === spec.sourceTurnId
+    );
+    const hasAgentSwitchAfterTurn =
+      sourceTurnIndex >= 0 &&
+      sourceSnapshot.history
+        .slice(sourceTurnIndex + 1)
+        .some(
+          (entry) =>
+            entry.role === 'system' &&
+            entry.items?.some(
+              (item) => item.type === 'system_notice' && item.name === 'agent_switched'
+            )
+        );
+    if (hasAgentSwitchAfterTurn) {
+      return sessionForkFailure(
+        spec,
+        'SOURCE_TURN_NOT_FORKABLE',
+        'Cannot fork from a turn before an agent switch.'
+      );
+    }
 
     if (!agentConfig) {
       return sessionForkFailure(

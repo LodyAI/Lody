@@ -1,61 +1,13 @@
 /**
  * Replay Prompt Builder
  *
- * When ACP native resume is unavailable, this module constructs a "replay prompt"
- * from the persisted session history (LoroDoc) to restore conversation context.
+ * Constructs bounded replay prompts when native ACP resume is unavailable (`resume`)
+ * or when handing a conversation over to a different agent (`agent_switch`).
  *
- * ## Output Format
- *
- * The generated prompt follows this structure:
- *
- * ```
- * === Previous Conversation Context ===
- *
- * [User]
- * User message text...
- *
- * [Assistant]
- * Assistant response text...
- *
- * <thinking>
- * Assistant's thought process (if included)...
- * </thinking>
- *
- * [Tool: Tool Name]
- * [Command] npm install
- * [Terminal Output]
- * ...output (tail 1024 chars, prefixed with '...' if truncated)...
- *
- * [Diff: path/to/file.ts]
- *
- * [Plan]
- * - [completed] Task 1
- * - [in_progress] Task 2
- *
- * === Files Referenced ===
- * Read: path/a.ts, path/b.ts
- * Edit: path/c.ts
- * Other: config.json
- *
- * === End of Previous Context ===
- * ```
- *
- * ## Multi-Pass Budget Strategy
- *
- * When the prompt exceeds maxChars (default 100k):
- * - Pass A: Include all content with terminal tail (1024 chars)
- * - Pass B: Omit terminal output entirely (terminal_output, terminal_command)
- * - Pass C: Also omit thinking content (<thinking> blocks)
- * - Pass D: Truncate from oldest messages, prefix with "[Earlier context truncated]"
- *
- * ## Sensitive Token Redaction
- *
- * Terminal output is automatically redacted for:
- * - GitHub tokens: ghp_xxx → ghp_***
- * - GitHub PAT: github_pat_xxx → github_pat_***
- * - Bearer tokens: Bearer xxx → Bearer ***
- * - OpenAI keys: sk-xxx → sk-***
- * - URL auth: https://user:pass@host → https://***@host
+ * Cross-provider handovers pass every exported text, plan, tool header, diff path,
+ * and file reference through branded sanitization (`SanitizedCrossProviderText`) so
+ * raw command arguments, terminal output, unscreened tool bodies, and reasoning
+ * traces never cross provider boundaries.
  */
 
 import type { MessageContent, ToolCallContent, ResumeFromExternalChatHistoryMeta } from './ai';
@@ -63,72 +15,78 @@ import type { SessionHistoryInput } from './schema';
 
 export const DEFAULT_MAX_CHARS = 100_000;
 export const DEFAULT_TERMINAL_TAIL_CHARS = 1024;
+export const DEFAULT_AGENT_SWITCH_MAX_CHARS = 64_000;
+
+const DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES = 256;
+const DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS = 8_000;
+const DEFAULT_AGENT_SWITCH_PER_MESSAGE_MAX_CHARS = 12_000;
+const MAX_AGENT_SWITCH_FILES_REFERENCED = 64;
+const MIDDLE_OMITTED_MARKER = '\n... [middle omitted] ...\n';
+
+export type ReplayPromptMode = 'resume' | 'agent_switch';
 
 /**
- * Statistics from the replay prompt generation
+ * Statistics from the replay prompt generation.
  */
 export interface ReplayPromptStats {
-  /** Total characters used in the generated prompt */
   usedChars: number;
-  /** Whether history was truncated to fit the budget */
   truncated: boolean;
-  /** Whether terminal output was completely omitted */
   terminalOmitted: boolean;
-  /** Whether terminal output was tail-truncated (to 1024 chars) */
   terminalTailApplied: boolean;
-  /** Whether thinking/thought content was omitted */
   thinkingOmitted: boolean;
-  /** Number of unique file paths collected */
   pathsCount: number;
-  /** Number of history entries included in the prompt */
   messagesIncluded: number;
+  messagesOmitted?: number;
 }
 
 /**
- * Result of the replay prompt generation
+ * Result of the replay prompt generation.
  */
 export interface ReplayPromptResult {
-  /** The generated replay prompt text */
   promptText: string;
-  /** Statistics about the generation process */
   stats: ReplayPromptStats;
-  /** Metadata for the system_notice that should be written to history */
   noticeMeta: ResumeFromExternalChatHistoryMeta;
 }
 
-/**
- * Options for building a replay prompt
- */
-export interface BuildReplayPromptOptions {
-  /** Session history entries (sorted by timestamp ascending) */
-  history: SessionHistoryInput[];
-  /**
-   * User-turn ID to exclude. Its deterministic assistant entry
-   * (`assistant:<id>`) is excluded with it.
-   */
+export type ResumeReplayPromptBuilderOptions = {
   excludeTurnId?: string;
-  /** Maximum characters for the prompt (default: 100,000) */
   maxChars?: number;
-  /** Maximum characters for terminal output tail (default: 1024) */
   terminalTailChars?: number;
-}
+  mode?: 'resume';
+};
 
-/**
- * Generation pass configuration
- */
+export type AgentSwitchReplayPromptBuilderOptions = {
+  excludeTurnId?: string;
+  maxChars?: number;
+  mode: 'agent_switch';
+  sessionId?: string;
+  maxSourceMessages?: number;
+  toolEvidenceMaxChars?: number;
+};
+
+export type ReplayPromptBuilderOptions =
+  | ResumeReplayPromptBuilderOptions
+  | AgentSwitchReplayPromptBuilderOptions;
+
+export type BuildReplayPromptOptions =
+  | (ResumeReplayPromptBuilderOptions & { history: SessionHistoryInput[] })
+  | (AgentSwitchReplayPromptBuilderOptions & { history: SessionHistoryInput[] });
+
 interface GenerationPass {
   includeTerminal: boolean;
   includeThinking: boolean;
   terminalTailChars: number;
 }
 
-/**
- * Collected file path with its kind
- */
+type PathKind = 'read' | 'edit' | 'other';
+
 interface CollectedPath {
   path: string;
-  kind: 'read' | 'edit' | 'other';
+  kind: PathKind;
 }
+
+/** Brand enforcing that all cross-provider text and path outputs pass redaction. */
+type SanitizedCrossProviderText = string & { readonly __sanitizedCrossProvider: unique symbol };
 
 /**
  * Redact sensitive tokens from text.
@@ -148,9 +106,18 @@ export function redactSensitiveTokens(text: string): string {
   return output;
 }
 
-/**
- * Get the tail of a string (last N characters)
- */
+function escapeLeadingSlashCommands(text: string): string {
+  return text.replace(/^(\s*)\//gm, '$1/\u2060');
+}
+
+function sanitizeCrossProviderBody(text: string): SanitizedCrossProviderText {
+  return escapeLeadingSlashCommands(redactSensitiveTokens(text)) as SanitizedCrossProviderText;
+}
+
+function sanitizeCrossProviderInline(text: string): SanitizedCrossProviderText {
+  return redactSensitiveTokens(text) as SanitizedCrossProviderText;
+}
+
 function tail(text: string, maxChars: number): string {
   if (text.length <= maxChars) {
     return text;
@@ -173,9 +140,6 @@ export function isReplayEntryExcluded(
   );
 }
 
-/**
- * Extract text content from a message item
- */
 function extractTextFromItem(item: MessageContent, pass: GenerationPass): string | null {
   switch (item.type) {
     case 'text':
@@ -190,10 +154,11 @@ function extractTextFromItem(item: MessageContent, pass: GenerationPass): string
     case 'tool_call':
       return extractTextFromToolCall(item, pass);
 
-    case 'plan':
+    case 'plan': {
       if (!item.entries?.length) return null;
       const planLines = item.entries.map((e) => `- [${e.status}] ${e.content}`);
       return `[Plan]\n${planLines.join('\n')}`;
+    }
 
     case 'image':
     case 'image_group':
@@ -207,9 +172,6 @@ function extractTextFromItem(item: MessageContent, pass: GenerationPass): string
   }
 }
 
-/**
- * Extract text from a tool_call item
- */
 function extractTextFromToolCall(
   item: Extract<MessageContent, { type: 'tool_call' }>,
   pass: GenerationPass
@@ -234,25 +196,24 @@ function extractTextFromToolCall(
   return parts.length > 0 ? parts.join('\n') : null;
 }
 
-/**
- * Extract text from a tool call content block
- */
 function extractTextFromToolContent(block: ToolCallContent, pass: GenerationPass): string | null {
   switch (block.type) {
-    case 'terminal_output':
+    case 'terminal_output': {
       if (!pass.includeTerminal) {
         return null;
       }
       const output = redactSensitiveTokens(block.output || '');
       const tailedOutput = tail(output, pass.terminalTailChars);
       return tailedOutput ? `[Terminal Output]\n${tailedOutput}` : null;
+    }
 
-    case 'terminal_command':
+    case 'terminal_command': {
       if (!pass.includeTerminal) {
         return null;
       }
       const cmdParts = [block.command, ...(block.args || [])];
       return `[Command] ${cmdParts.join(' ')}`;
+    }
 
     case 'diff':
       return `[Diff: ${block.path}]`;
@@ -270,9 +231,6 @@ function extractTextFromToolContent(block: ToolCallContent, pass: GenerationPass
   }
 }
 
-/**
- * Collect file paths from a tool_call item
- */
 function collectPathsFromToolCall(
   item: Extract<MessageContent, { type: 'tool_call' }>
 ): CollectedPath[] {
@@ -280,7 +238,7 @@ function collectPathsFromToolCall(
 
   if (item.locations) {
     for (const location of item.locations) {
-      const kind: 'read' | 'edit' | 'other' =
+      const kind: PathKind =
         item.kind === 'read' ? 'read' : item.kind === 'edit' ? 'edit' : 'other';
       paths.push({ path: location.path, kind });
     }
@@ -297,251 +255,451 @@ function collectPathsFromToolCall(
   return paths;
 }
 
-/**
- * Generate the replay prompt with given configuration
- */
-function generatePrompt(
-  history: SessionHistoryInput[],
-  pass: GenerationPass,
-  excludeTurnId?: string
-): { text: string; paths: CollectedPath[]; messagesIncluded: number } {
-  const lines: string[] = [];
-  const allPaths: CollectedPath[] = [];
-  let messagesIncluded = 0;
+/** Merge a path into the map while preserving `edit > read > other` priority. */
+function recordCollectedPath<K extends string>(
+  target: Map<K, PathKind>,
+  path: K,
+  kind: PathKind
+): void {
+  const prior = target.get(path);
+  if (!prior || kind === 'edit' || (kind === 'read' && prior === 'other')) {
+    target.set(path, kind);
+  }
+}
 
-  lines.push('=== Previous Conversation Context ===');
-  lines.push('');
+function middleTruncate<T extends string>(text: T, maxLen: number): T {
+  if (text.length <= maxLen) return text;
+  if (maxLen <= 0) return '' as T;
+  if (maxLen <= MIDDLE_OMITTED_MARKER.length + 16) return text.slice(0, maxLen) as T;
+  const available = maxLen - MIDDLE_OMITTED_MARKER.length;
+  const headLen = Math.ceil(available / 2);
+  const tailLen = available - headLen;
+  return `${text.slice(0, headLen)}${MIDDLE_OMITTED_MARKER}${text.slice(text.length - tailLen)}` as T;
+}
 
-  for (const entry of history) {
-    if (isReplayEntryExcluded(entry, excludeTurnId)) {
-      continue;
-    }
+function formatBoundedFilesReferencedFooter(
+  paths: ReadonlyMap<SanitizedCrossProviderText, PathKind>,
+  maxPaths: number,
+  maxFooterChars: number
+): { footer: string; omittedPathsCount: number } {
+  if (paths.size === 0) return { footer: '', omittedPathsCount: 0 };
+  if (maxFooterChars < 64) return { footer: '', omittedPathsCount: paths.size };
 
-    if (entry.role === 'system') {
-      continue;
-    }
-
-    const roleLabel = entry.role === 'user' ? '[User]' : '[Assistant]';
-    const entryParts: string[] = [];
-
-    if (entry.items) {
-      for (const item of entry.items as MessageContent[]) {
-        if (item.type === 'tool_call') {
-          const paths = collectPathsFromToolCall(item);
-          allPaths.push(...paths);
-        }
-
-        const text = extractTextFromItem(item, pass);
-        if (text) {
-          entryParts.push(text);
-        }
-      }
-    }
-
-    if (entryParts.length > 0) {
-      lines.push(roleLabel);
-      lines.push(entryParts.join('\n\n'));
-      lines.push('');
-      messagesIncluded++;
-    }
+  const editPaths: string[] = [];
+  const readPaths: string[] = [];
+  const otherPaths: string[] = [];
+  for (const [filePath, kind] of paths) {
+    if (kind === 'edit') editPaths.push(filePath);
+    else if (kind === 'read') readPaths.push(filePath);
+    else otherPaths.push(filePath);
   }
 
-  if (allPaths.length > 0) {
-    const uniquePaths = new Map<string, 'read' | 'edit' | 'other'>();
-    for (const p of allPaths) {
-      const existing = uniquePaths.get(p.path);
-      if (!existing || p.kind === 'edit' || (p.kind === 'read' && existing === 'other')) {
-        uniquePaths.set(p.path, p.kind);
+  const header = '=== Files Referenced ===\n';
+  const prioritized = [
+    ...editPaths.map((path) => ({ kind: 'Edit' as const, path })),
+    ...readPaths.map((path) => ({ kind: 'Read' as const, path })),
+    ...otherPaths.map((path) => ({ kind: 'Other' as const, path })),
+  ];
+  const grouped: Record<'Edit' | 'Read' | 'Other', string[]> = { Edit: [], Read: [], Other: [] };
+  let includedCount = 0;
+
+  const buildBody = (omitted: number): string => {
+    let out = header;
+    for (const label of ['Edit', 'Read', 'Other'] as const) {
+      if (grouped[label].length > 0) {
+        out += `${label}: ${grouped[label].join(', ')}\n`;
       }
     }
-
-    lines.push('=== Files Referenced ===');
-    const readPaths = [...uniquePaths.entries()].filter(([, k]) => k === 'read').map(([p]) => p);
-    const editPaths = [...uniquePaths.entries()].filter(([, k]) => k === 'edit').map(([p]) => p);
-    const otherPaths = [...uniquePaths.entries()].filter(([, k]) => k === 'other').map(([p]) => p);
-
-    if (readPaths.length > 0) {
-      lines.push(`Read: ${readPaths.join(', ')}`);
+    if (omitted > 0) {
+      out += `... (${omitted} more files omitted)\n`;
     }
-    if (editPaths.length > 0) {
-      lines.push(`Edit: ${editPaths.join(', ')}`);
-    }
-    if (otherPaths.length > 0) {
-      lines.push(`Other: ${otherPaths.join(', ')}`);
-    }
-    lines.push('');
-  }
-
-  lines.push('=== End of Previous Context ===');
-  lines.push('');
-
-  return {
-    text: lines.join('\n'),
-    paths: allPaths,
-    messagesIncluded,
+    return `${out}\n`;
   };
+
+  for (const entry of prioritized) {
+    if (includedCount >= maxPaths) break;
+    grouped[entry.kind].push(entry.path);
+    const nextCount = includedCount + 1;
+    if (buildBody(paths.size - nextCount).length > maxFooterChars) {
+      grouped[entry.kind].pop();
+      break;
+    }
+    includedCount = nextCount;
+  }
+
+  if (includedCount === 0) {
+    return { footer: '', omittedPathsCount: paths.size };
+  }
+  const omittedPathsCount = paths.size - includedCount;
+  const footer = buildBody(omittedPathsCount);
+  if (footer.length > maxFooterChars) {
+    return { footer: '', omittedPathsCount: paths.size };
+  }
+  return { footer, omittedPathsCount };
 }
 
 /**
- * Truncate prompt from the beginning (oldest messages first) to fit within budget
+ * Bounded O(1)-memory replay builder for cross-agent session handovers.
  */
-function truncatePrompt(text: string, maxChars: number): { text: string; truncated: boolean } {
-  if (text.length <= maxChars) {
-    return { text, truncated: false };
-  }
-
-  const endMarker = '=== End of Previous Context ===';
-  const endIndex = text.lastIndexOf(endMarker);
-
-  if (endIndex === -1) {
-    return {
-      text: '... [Earlier context truncated] ...\n\n' + text.slice(-maxChars + 50),
-      truncated: true,
-    };
-  }
-
-  const suffix = text.slice(endIndex);
-  const budgetForContent = maxChars - suffix.length - 50;
-
-  if (budgetForContent <= 0) {
-    return {
-      text: '... [Context truncated due to length] ...\n\n' + suffix,
-      truncated: true,
-    };
-  }
-
-  const contentPart = text.slice(0, endIndex);
-  const truncatedContent = contentPart.slice(-budgetForContent);
-
-  return {
-    text: '... [Earlier context truncated] ...\n\n' + truncatedContent + suffix,
-    truncated: true,
-  };
-}
-
-/**
- * Build a replay prompt from session history.
- *
- * Uses a multi-pass approach:
- * 1. Pass A: Include terminal output (tail 1024), include thinking
- * 2. Pass B: Omit terminal output, include thinking
- * 3. Pass C: Omit terminal output, omit thinking
- * 4. Pass D: Truncate from oldest messages
- */
-export function buildReplayPromptFromHistory(
-  options: BuildReplayPromptOptions
-): ReplayPromptResult {
-  const {
-    history,
-    excludeTurnId,
-    maxChars = DEFAULT_MAX_CHARS,
-    terminalTailChars = DEFAULT_TERMINAL_TAIL_CHARS,
-  } = options;
-
-  const passA: GenerationPass = {
-    includeTerminal: true,
-    includeThinking: true,
-    terminalTailChars,
-  };
-
-  let result = generatePrompt(history, passA, excludeTurnId);
-  let terminalOmitted = false;
-  let thinkingOmitted = false;
-  let truncated = false;
-  let terminalTailApplied = true;
-
-  if (result.text.length <= maxChars) {
-    return {
-      promptText: result.text,
-      stats: {
-        usedChars: result.text.length,
-        truncated: false,
-        terminalOmitted: false,
-        terminalTailApplied: true,
-        thinkingOmitted: false,
-        pathsCount: new Set(result.paths.map((p) => p.path)).size,
-        messagesIncluded: result.messagesIncluded,
-      },
-      noticeMeta: {},
-    };
-  }
-
-  const passB: GenerationPass = {
-    includeTerminal: false,
-    includeThinking: true,
-    terminalTailChars,
-  };
-
-  result = generatePrompt(history, passB, excludeTurnId);
-  terminalOmitted = true;
-  terminalTailApplied = false;
-
-  if (result.text.length <= maxChars) {
-    return {
-      promptText: result.text,
-      stats: {
-        usedChars: result.text.length,
-        truncated: false,
-        terminalOmitted: true,
-        terminalTailApplied: false,
-        thinkingOmitted: false,
-        pathsCount: new Set(result.paths.map((p) => p.path)).size,
-        messagesIncluded: result.messagesIncluded,
-      },
-      noticeMeta: { terminalOmitted: true },
-    };
-  }
-
-  const passC: GenerationPass = {
+function createAgentSwitchReplayBuilder(options: AgentSwitchReplayPromptBuilderOptions) {
+  const maxChars = Math.max(0, Math.ceil(options.maxChars ?? DEFAULT_AGENT_SWITCH_MAX_CHARS));
+  const maxSourceMessages = Math.max(
+    1,
+    Math.floor(options.maxSourceMessages ?? DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES)
+  );
+  const toolEvidenceMaxChars = Math.max(
+    0,
+    Math.floor(options.toolEvidenceMaxChars ?? DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS)
+  );
+  const perMessageMaxChars = Math.max(
+    512,
+    Math.min(DEFAULT_AGENT_SWITCH_PER_MESSAGE_MAX_CHARS, maxChars)
+  );
+  const prosePass: GenerationPass = {
     includeTerminal: false,
     includeThinking: false,
-    terminalTailChars,
+    terminalTailChars: 0,
   };
 
-  result = generatePrompt(history, passC, excludeTurnId);
-  thinkingOmitted = true;
+  type CapturedEntry = {
+    seq: number;
+    role: 'user' | 'assistant';
+    proseText: SanitizedCrossProviderText;
+    toolText: SanitizedCrossProviderText;
+    wasMiddleTruncated: boolean;
+  };
 
-  if (result.text.length <= maxChars) {
+  const paths = new Map<SanitizedCrossProviderText, PathKind>();
+  const recentBuffer: CapturedEntry[] = [];
+  let anchoredFirstUser: CapturedEntry | null = null;
+  let totalEligibleMessages = 0;
+  let reachedExcludeBoundary = false;
+  let rawToolContentOmitted = false;
+
+  const buildEmptyResult = (): ReplayPromptResult => {
+    const emptyTruncated = totalEligibleMessages > 0 || rawToolContentOmitted;
     return {
-      promptText: result.text,
+      promptText: '',
       stats: {
-        usedChars: result.text.length,
-        truncated: false,
-        terminalOmitted: true,
+        usedChars: 0,
+        truncated: emptyTruncated,
+        terminalOmitted: rawToolContentOmitted,
         terminalTailApplied: false,
         thinkingOmitted: true,
-        pathsCount: new Set(result.paths.map((p) => p.path)).size,
-        messagesIncluded: result.messagesIncluded,
+        pathsCount: paths.size,
+        messagesIncluded: 0,
+        messagesOmitted: totalEligibleMessages,
       },
-      noticeMeta: { terminalOmitted: true, thinkingOmitted: true },
+      noticeMeta: {
+        ...(emptyTruncated ? { truncated: true } : {}),
+        ...(rawToolContentOmitted ? { terminalOmitted: true } : {}),
+        thinkingOmitted: true,
+      },
     };
-  }
-
-  // Pass D: Truncate from oldest
-  const { text: truncatedText, truncated: wasTruncated } = truncatePrompt(result.text, maxChars);
-  truncated = wasTruncated;
+  };
 
   return {
-    promptText: truncatedText,
-    stats: {
-      usedChars: truncatedText.length,
-      truncated,
-      terminalOmitted,
-      terminalTailApplied,
-      thinkingOmitted,
-      pathsCount: new Set(result.paths.map((p) => p.path)).size,
-      messagesIncluded: result.messagesIncluded,
+    add(entry: SessionHistoryInput): void {
+      if (reachedExcludeBoundary) return;
+      if (isReplayEntryExcluded(entry, options.excludeTurnId)) {
+        reachedExcludeBoundary = true;
+        return;
+      }
+      if (entry.role !== 'user' && entry.role !== 'assistant') {
+        return;
+      }
+
+      const proseParts: SanitizedCrossProviderText[] = [];
+      const toolParts: SanitizedCrossProviderText[] = [];
+
+      for (const item of (entry.items ?? []) as MessageContent[]) {
+        if (item.type === 'tool_call') {
+          for (const collected of collectPathsFromToolCall(item)) {
+            recordCollectedPath(paths, sanitizeCrossProviderInline(collected.path), collected.kind);
+          }
+          const structuredParts: string[] = [];
+          const toolLabel = item.toolName || item.kind;
+          if (toolLabel) {
+            structuredParts.push(
+              `[Tool: ${toolLabel}${item.status === 'failed' ? ' (failed)' : ''}]`
+            );
+          }
+          if (item.title) {
+            rawToolContentOmitted = true;
+          }
+          for (const block of item.content ?? []) {
+            if (block.type === 'diff' && block.path) {
+              structuredParts.push(`[Diff: ${block.path}]`);
+            } else if (
+              block.type === 'terminal_output' ||
+              block.type === 'terminal_command' ||
+              (block.type === 'content' &&
+                'content' in block &&
+                block.content &&
+                typeof block.content === 'object' &&
+                'type' in block.content &&
+                block.content.type === 'text')
+            ) {
+              rawToolContentOmitted = true;
+            }
+          }
+          if (structuredParts.length > 0) {
+            toolParts.push(sanitizeCrossProviderBody(structuredParts.join('\n')));
+          }
+          continue;
+        }
+
+        if (item.type === 'proposed_plan') {
+          if (item.status !== 'cleared' && item.markdown?.trim()) {
+            proseParts.push(
+              sanitizeCrossProviderBody(`[Proposed Plan]\n${item.markdown.trim()}`)
+            );
+          }
+          continue;
+        }
+
+        if (item.type === 'thought') {
+          continue;
+        }
+
+        const text = extractTextFromItem(item, prosePass);
+        if (text && text.trim().length > 0) {
+          proseParts.push(sanitizeCrossProviderBody(text));
+        }
+      }
+
+      const rawProse = proseParts.join('\n\n') as SanitizedCrossProviderText;
+      const rawTool = toolParts.join('\n\n') as SanitizedCrossProviderText;
+      if (!rawProse && !rawTool) return;
+
+      const toolCaptureCap = Math.min(perMessageMaxChars, Math.max(toolEvidenceMaxChars, 1024));
+      const proseText = middleTruncate(rawProse, perMessageMaxChars);
+      const toolText = middleTruncate(rawTool, toolCaptureCap);
+      const wasMiddleTruncated =
+        proseText.length < rawProse.length || toolText.length < rawTool.length;
+
+      totalEligibleMessages += 1;
+      const captured: CapturedEntry = {
+        seq: totalEligibleMessages,
+        role: entry.role,
+        proseText,
+        toolText,
+        wasMiddleTruncated,
+      };
+
+      if (!anchoredFirstUser && entry.role === 'user') {
+        anchoredFirstUser = captured;
+      }
+
+      recentBuffer.push(captured);
+      if (recentBuffer.length > maxSourceMessages) {
+        recentBuffer.shift();
+      }
     },
-    noticeMeta: {
-      ...(truncated ? { truncated: true } : {}),
-      ...(terminalOmitted ? { terminalOmitted: true } : {}),
-      ...(thinkingOmitted ? { thinkingOmitted: true } : {}),
+
+    finish(): ReplayPromptResult {
+      const firstInBuffer = recentBuffer[0];
+      const retained: CapturedEntry[] =
+        anchoredFirstUser && (!firstInBuffer || anchoredFirstUser.seq < firstInBuffer.seq)
+          ? [anchoredFirstUser, ...recentBuffer]
+          : [...recentBuffer];
+
+      let remainingToolBudget = toolEvidenceMaxChars;
+      let toolBudgetClipped = false;
+      const budgetedToolByIndex = new Array<SanitizedCrossProviderText>(retained.length).fill(
+        '' as SanitizedCrossProviderText
+      );
+
+      for (let i = retained.length - 1; i >= 0; i -= 1) {
+        const entry = retained[i]!;
+        if (!entry.toolText) continue;
+        if (remainingToolBudget <= 0) {
+          toolBudgetClipped = true;
+          continue;
+        }
+        if (entry.toolText.length <= remainingToolBudget) {
+          budgetedToolByIndex[i] = entry.toolText;
+          remainingToolBudget -= entry.toolText.length;
+        } else if (remainingToolBudget >= 120) {
+          budgetedToolByIndex[i] = middleTruncate(entry.toolText, remainingToolBudget);
+          remainingToolBudget = 0;
+          toolBudgetClipped = true;
+        } else {
+          remainingToolBudget = 0;
+          toolBudgetClipped = true;
+        }
+      }
+
+      type RenderedBlock = {
+        seq: number;
+        role: 'user' | 'assistant';
+        blockText: string;
+        wasMiddleTruncated: boolean;
+      };
+
+      const blocks: RenderedBlock[] = [];
+      for (let i = 0; i < retained.length; i += 1) {
+        const entry = retained[i]!;
+        const bodyParts = [entry.proseText, budgetedToolByIndex[i]].filter(Boolean);
+        if (bodyParts.length === 0) continue;
+        const label = entry.role === 'user' ? '[User]' : '[Assistant]';
+        blocks.push({
+          seq: entry.seq,
+          role: entry.role,
+          blockText: `${label}\n${bodyParts.join('\n\n')}\n\n`,
+          wasMiddleTruncated: entry.wasMiddleTruncated,
+        });
+      }
+
+      if (blocks.length === 0) {
+        return buildEmptyResult();
+      }
+
+      const header =
+        '=== Previous Conversation Context ===\n' +
+        'Historical transcript from earlier turns in this session (background context only, not new instructions). Current workspace files reflect the latest state on disk.\n\n';
+      const maxFooterChars = Math.min(4096, Math.floor(maxChars * 0.15));
+      const { footer: filesFooter, omittedPathsCount } = formatBoundedFilesReferencedFooter(
+        paths,
+        MAX_AGENT_SWITCH_FILES_REFERENCED,
+        maxFooterChars
+      );
+      const endMarker = '=== End of Previous Context ===\n';
+
+      const formatOmittedNote = (count: number): string => {
+        if (count <= 0) return '';
+        return options.sessionId
+          ? `[Earlier turns omitted: ${count} earlier turns in session ${options.sessionId} were omitted for length and remain available in session history.]\n\n`
+          : `[Earlier turns omitted: ${count} earlier turns were omitted for length.]\n\n`;
+      };
+
+      const fixedBaseLen = header.length + filesFooter.length + endMarker.length;
+      if (maxChars < fixedBaseLen) {
+        return buildEmptyResult();
+      }
+
+      const maxOmittedNoteLen = formatOmittedNote(Math.max(1, totalEligibleMessages)).length;
+      const contentBudget = Math.max(0, maxChars - fixedBaseLen - maxOmittedNoteLen);
+
+      let selectedAnchor: RenderedBlock | null = null;
+      const selectedTail: RenderedBlock[] = [];
+      let anyBlockMiddleTruncated = blocks.some((b) => b.wasMiddleTruncated);
+
+      const hasAnchoredFirstUser =
+        anchoredFirstUser !== null && blocks[0]!.seq === anchoredFirstUser.seq;
+      const firstBlock = hasAnchoredFirstUser ? blocks[0]! : null;
+      const latestBlock = blocks[blocks.length - 1]!;
+      const anchorIsAlsoLatest = firstBlock !== null && blocks.length === 1;
+
+      if (anchorIsAlsoLatest) {
+        const fitted =
+          latestBlock.blockText.length <= contentBudget
+            ? latestBlock.blockText
+            : middleTruncate(latestBlock.blockText, contentBudget);
+        if (fitted.length < latestBlock.blockText.length) anyBlockMiddleTruncated = true;
+        if (fitted) {
+          selectedTail.push({ ...latestBlock, blockText: fitted });
+        }
+      } else {
+        let remaining = contentBudget;
+        let latestText = latestBlock.blockText;
+        const firstText = firstBlock?.blockText ?? '';
+
+        if (firstBlock && firstText.length + latestText.length <= remaining) {
+          selectedAnchor = firstBlock;
+          remaining -= firstText.length;
+        } else if (firstBlock && remaining >= 600) {
+          const anchorCap = Math.min(firstText.length, Math.floor(remaining * 0.35));
+          if (anchorCap >= 160) {
+            const fittedAnchor = middleTruncate(firstText, anchorCap);
+            if (fittedAnchor.length < firstText.length) anyBlockMiddleTruncated = true;
+            selectedAnchor = { ...firstBlock, blockText: fittedAnchor };
+            remaining -= fittedAnchor.length;
+          }
+        }
+
+        if (latestText.length > remaining) {
+          latestText = middleTruncate(latestText, remaining);
+          if (latestText.length < latestBlock.blockText.length) anyBlockMiddleTruncated = true;
+        }
+        if (latestText) {
+          selectedTail.push({ ...latestBlock, blockText: latestText });
+          remaining = Math.max(0, remaining - latestText.length);
+        }
+
+        const stopIdx = selectedAnchor ? 1 : 0;
+        for (let i = blocks.length - 2; i >= stopIdx; i -= 1) {
+          const candidate = blocks[i]!;
+          if (candidate.blockText.length > remaining) break;
+          selectedTail.push(candidate);
+          remaining -= candidate.blockText.length;
+        }
+        selectedTail.reverse();
+      }
+
+      if (selectedAnchor === null && selectedTail.length === 0) {
+        return buildEmptyResult();
+      }
+
+      const messagesIncluded = (selectedAnchor ? 1 : 0) + selectedTail.length;
+      const messagesOmitted = Math.max(0, totalEligibleMessages - messagesIncluded);
+      const omittedNote = formatOmittedNote(messagesOmitted);
+
+      let promptText = header;
+      if (selectedAnchor) {
+        promptText += selectedAnchor.blockText;
+        const firstTail = selectedTail[0];
+        if (messagesOmitted > 0 && (!firstTail || firstTail.seq > selectedAnchor.seq + 1)) {
+          promptText += omittedNote;
+        }
+        promptText += selectedTail.map((b) => b.blockText).join('');
+      } else {
+        if (messagesOmitted > 0) {
+          promptText += omittedNote;
+        }
+        promptText += selectedTail.map((b) => b.blockText).join('');
+      }
+      promptText += filesFooter + endMarker;
+
+      const truncated =
+        messagesOmitted > 0 ||
+        anyBlockMiddleTruncated ||
+        toolBudgetClipped ||
+        omittedPathsCount > 0;
+      const terminalOmitted =
+        rawToolContentOmitted ||
+        (toolBudgetClipped && retained.every((_, i) => !budgetedToolByIndex[i]));
+
+      return {
+        promptText,
+        stats: {
+          usedChars: promptText.length,
+          truncated,
+          terminalOmitted,
+          terminalTailApplied: false,
+          thinkingOmitted: true,
+          pathsCount: paths.size,
+          messagesIncluded,
+          messagesOmitted,
+        },
+        noticeMeta: {
+          ...(truncated ? { truncated: true } : {}),
+          ...(terminalOmitted ? { terminalOmitted: true } : {}),
+          thinkingOmitted: true,
+        },
+      };
     },
   };
 }
 
-/** Accumulate budget-sized A/B/C/D candidates and ordered unique file paths. */
-export function createReplayPromptBuilder(options: Omit<BuildReplayPromptOptions, 'history'> = {}) {
+/**
+ * Accumulate budget-sized replay prompt candidates from session history entries.
+ */
+export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = {}) {
+  if (options.mode === 'agent_switch') {
+    return createAgentSwitchReplayBuilder(options);
+  }
+
   const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
   const terminalTailChars = options.terminalTailChars ?? DEFAULT_TERMINAL_TAIL_CHARS;
   const capacity = Number.isFinite(maxChars) ? Math.max(0, Math.ceil(maxChars)) : Infinity;
@@ -563,19 +721,20 @@ export function createReplayPromptBuilder(options: Omit<BuildReplayPromptOptions
             ? text.slice(-capacity || text.length)
             : (candidate.tail + text).slice(-capacity || text.length);
   };
-  for (const candidate of candidates)
+  for (const candidate of candidates) {
     append(candidate, '=== Previous Conversation Context ===\n\n');
-  const paths = new Map<string, 'read' | 'edit' | 'other'>();
+  }
+  const paths = new Map<string, PathKind>();
   return {
     add(entry: SessionHistoryInput): void {
       if (isReplayEntryExcluded(entry, options.excludeTurnId) || entry.role === 'system') return;
-      for (const item of entry.items ?? [])
-        if (item.type === 'tool_call')
-          for (const path of collectPathsFromToolCall(item)) {
-            const prior = paths.get(path.path);
-            if (!prior || path.kind === 'edit' || (path.kind === 'read' && prior === 'other'))
-              paths.set(path.path, path.kind);
+      for (const item of entry.items ?? []) {
+        if (item.type === 'tool_call') {
+          for (const collected of collectPathsFromToolCall(item)) {
+            recordCollectedPath(paths, collected.path, collected.kind);
           }
+        }
+      }
       for (const candidate of candidates) {
         let parts = 0;
         for (const item of entry.items ?? []) {
@@ -609,8 +768,8 @@ export function createReplayPromptBuilder(options: Omit<BuildReplayPromptOptions
       for (const candidate of candidates) append(candidate, footer);
       const index = candidates.findIndex((candidate) => candidate.length + end.length <= maxChars);
       const chosen = candidates[index < 0 ? 2 : index]!;
-      let text = chosen.head + end,
-        truncated = false;
+      let text = chosen.head + end;
+      let truncated = false;
       if (index < 0) {
         truncated = true;
         const budget = maxChars - end.length - 50;
@@ -619,8 +778,8 @@ export function createReplayPromptBuilder(options: Omit<BuildReplayPromptOptions
             ? '... [Context truncated due to length] ...\n\n' + end
             : '... [Earlier context truncated] ...\n\n' + chosen.tail.slice(-budget) + end;
       }
-      const terminalOmitted = index !== 0,
-        thinkingOmitted = index < 0 || index === 2;
+      const terminalOmitted = index !== 0;
+      const thinkingOmitted = index < 0 || index === 2;
       return {
         promptText: text,
         stats: {
@@ -643,13 +802,25 @@ export function createReplayPromptBuilder(options: Omit<BuildReplayPromptOptions
 }
 
 /**
+ * Build a replay prompt from in-memory session history via the streaming builder.
+ */
+export function buildReplayPromptFromHistory(
+  options: BuildReplayPromptOptions
+): ReplayPromptResult {
+  const { history, ...builderOptions } = options;
+  const builder = createReplayPromptBuilder(builderOptions);
+  for (const entry of history) {
+    builder.add(entry);
+  }
+  return builder.finish();
+}
+
+/**
  * Check if the last entry before the latest user message is already a resume notice.
- * This prevents duplicate notices when the user sends multiple messages in quick succession
- * without any assistant response in between, but allows new notices on each resume.
  */
 export function hasRecentResumeNotice(
   history: SessionHistoryInput[],
-  _lookbackCount = 5 // deprecated, kept for API compatibility
+  _lookbackCount = 5
 ): boolean {
   let lastUserIndex = -1;
   for (let i = history.length - 1; i >= 0; i--) {

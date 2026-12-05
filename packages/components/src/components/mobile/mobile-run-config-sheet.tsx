@@ -21,6 +21,7 @@ import {
 } from '@/components/shared/acp-selector-options';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import type { AgentSelection } from '@/components/shared/agent-selector';
+import type { AgentLockMode } from '@/lib/session-agent-switch';
 import { orderAcpConfigOptionSelectors } from '@/lib/acp-selector-order';
 import { permissionModeControlLabel, resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import {
@@ -134,8 +135,8 @@ const styles = stylex.create({
  * `orderAcpConfigOptionSelectors` buckets + mode/model fallbacks the button
  * face uses, so values stay in lock-step with the collapsed control.
  *
- * - Agent: read-only when `agentLocked` (mid-session); a picker while empty
- *   or on new-chat. Options are scoped by `allowedMachineIds` when set.
+ * - Agent: read-only when `agentLockMode` is `'locked'`; a picker while `'unlocked'`
+ *   or `'switch-only'`. Options are scoped by `allowedMachineIds` when set.
  * - Model / Interaction / Reasoning / Permission: inline pickers (full names
  *   live here — the button face only shows an icon / short label).
  * - Plan / Fast: labelled switch rows.
@@ -149,8 +150,7 @@ export type MobileRunConfigSheetProps = {
    * Omit to list every cached agent config (rare).
    */
   allowedMachineIds?: MachineId[];
-  /** When true the agent row is display-only (conversation already has turns). */
-  agentLocked?: boolean;
+  agentLockMode?: AgentLockMode;
   onAgentConfigChange?: (selection: AgentSelection) => void;
   modelOptions: ReadonlyArray<AcpSessionSelectOption>;
   selectedModelId: string | null;
@@ -248,7 +248,7 @@ type MobileRunConfigSheetRowsProps = Omit<MobileRunConfigSheetProps, 'open' | 'o
 function MobileRunConfigSheetRows({
   agentSelection,
   allowedMachineIds,
-  agentLocked = false,
+  agentLockMode = 'unlocked',
   onAgentConfigChange,
   modelOptions,
   selectedModelId,
@@ -372,7 +372,7 @@ function MobileRunConfigSheetRows({
         : null,
     [agentSelection, executorConfigs]
   );
-  const agentRowLocked = agentLocked || onAgentConfigChange == null;
+  const agentRowLocked = agentLockMode === 'locked' || onAgentConfigChange == null;
   const showAgent = agentOptions.length > 0 || selectedAgentConfig != null;
 
   /* ── Model (free-text modelOptions first, else the model selector) ── */
@@ -626,7 +626,7 @@ function MobileRunConfigSheetRows({
         );
         const selectedLabel =
           pickerOptions.find((option) => option.value === selectedValue)?.label ?? selectedValue;
-        const locked = selector.configId === 'agent_preset' && agentLocked;
+        const locked = selector.configId === 'agent_preset' && agentLockMode !== 'unlocked';
         return (
           <RunConfigRow key={selector.configId} label={selector.label}>
             <MobileInlinePicker<string>

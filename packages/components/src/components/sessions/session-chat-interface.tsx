@@ -151,6 +151,9 @@ import {
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import type {
+  ACPSessionId,
+  AgentConfigCliType,
+  AgentConfigId,
   LocalProjectId,
   LineChange,
   MessageContent,
@@ -190,6 +193,7 @@ import {
   getSessionRoomId,
   historyItemsToInputBlocks,
   hasReportedPreviewTarget,
+  isAgentSwitchedEntry,
   isSessionGoalCleared,
   isSessionGoalActive,
   machineSupportsScheduledMessagesProtocol,
@@ -214,6 +218,11 @@ import {
   resolveSessionPullRequestLinkList,
 } from '@lody/shared';
 import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
+import {
+  doConversationPreferencesMatchAgent,
+  resolveTurnInputAgentSwitchFields,
+} from '../../lib/session-agent-switch';
+import { useSessionAgentSwitch } from '@/hooks/use-session-agent-switch';
 import { useIsMobile } from '../../hooks/use-mobile';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { useAppCapability } from '@/lib/app-platform';
@@ -266,7 +275,6 @@ import { useCloudQuery, usePlatformCapability } from '@lody/platform/react';
 import { openExternalUrl } from '@/lib/native-browser';
 import { ReadyForReviewStillDraftError, useGitHubPrDetails } from '@/hooks/use-github-pr-details';
 import { useAwaitedPrStatus } from '@/hooks/use-awaited-pr-status';
-import type { AgentSelection } from '@/components/shared/agent-selector';
 import SessionChatStream, {
   type AssistantMessageAction,
   type GoalCommand,
@@ -502,6 +510,7 @@ import {
 import {
   collectConversationConfigSources,
   countUserTurns,
+  isLatestAssistantForkBlockedByAgentSwitch,
   resolveLastAssistantTurnIds,
 } from '@/lib/conversation-view';
 import {
@@ -2704,6 +2713,11 @@ export type DispatchInputBlocksOptions = {
 };
 
 const EMPTY_CONFIG_OPTION_VALUES: Record<string, AcpConfigOptionValue> = {};
+const EMPTY_SWITCH_CONFIG_PREFERENCES = {
+  modeId: undefined,
+  modelId: undefined,
+  configOptionValues: undefined,
+} as const;
 
 /**
  * Session chat interface component
@@ -3015,12 +3029,52 @@ export const SessionChatInterface = memo(
         ),
       [sessionDoc?.acpRuntimeConfig, conversationConfigSources, sessionDoc?.mq]
     );
+    const agentConfigs = useAtomValue(getAllAgentConfigAtom);
+    const sessionHistoryLength = conversationView?.turnCount ?? 0;
+    const isEmptyConversation = useMemo(() => {
+      if (!effectiveDocReady) return false;
+      return sessionHistoryLength === 0;
+    }, [effectiveDocReady, sessionHistoryLength]);
+    const isChildSession = isChildTab || !!session.parentSessionId;
+    const agentSwitch = useSessionAgentSwitch({
+      session,
+      agentConfigs,
+      mq: sessionDoc?.mq,
+      isEmptyConversation,
+      isChildSession,
+      hasRuntime: Boolean(runtime),
+      onUpdateEmptyChildAgent: (config) => {
+        void updateSessionMetadata(session.id, {
+          agentConfigId: config.id,
+          cliType: config.cliType,
+          agentType: config.agentType,
+        } as Partial<SessionMeta>).catch((error: unknown) =>
+          toast.error(error instanceof Error ? error.message : String(error))
+        );
+      },
+    });
+    const {
+      committedAgentConfig: committedSessionAgentConfig,
+      canSwitchAgent,
+      isSwitchingAgent,
+      active: {
+        agentConfigId: effectiveAgentConfigId,
+        agentConfig: effectiveAgentConfig,
+        cliType: effectiveCliType,
+        agentType: effectiveAgentType,
+      },
+    } = agentSwitch;
+
     // A local send and its history/queue row share one fence, so landing the
     // send cannot consume edits made for the next draft during its upload.
     const sessionConversationConfigRevision = `${session.id}:${
       sessionConversationSourceFence.currentTurnKey ?? ''
     }`;
-    const sessionRunConfigTargetKey = getSessionRunConfigDraftTargetKey(session);
+    const sessionRunConfigTargetKey = getSessionRunConfigDraftTargetKey({
+      agentConfigId: effectiveAgentConfigId,
+      cliType: effectiveCliType,
+      agentType: effectiveAgentType,
+    });
     const sessionConfigPreferences = useMemo(
       () => ({
         modeId: sessionConversationConfig.modeId,
@@ -3038,6 +3092,13 @@ export const SessionChatInterface = memo(
        capability lookup so the catalog can depend on the selection (Codex
        reasoning tiers, provisional menu enrichment) without feeding back into
        the values it validates — the #185 reconcile loop is unrepresentable. */
+    const preferencesMatchEffectiveAgent = doConversationPreferencesMatchAgent({
+      isSwitchingAgent,
+      conversationConfig: sessionConversationConfig,
+      effectiveAgentConfigId,
+      effectiveCliType,
+      effectiveAgentType,
+    });
     const {
       selection: sessionConfigSelection,
       candidates: sessionConfigCandidates,
@@ -3050,8 +3111,10 @@ export const SessionChatInterface = memo(
       enabled: !hideMessageArea && (effectiveDocReady || hasPendingConfig),
       targetKey: sessionRunConfigTargetKey,
       preferenceRevision: sessionConversationConfigRevision,
-      preferences: sessionConfigPreferences,
-      runtimePreferences: hasPendingConfig ? null : sessionRuntimeConfig,
+      preferences: preferencesMatchEffectiveAgent
+        ? sessionConfigPreferences
+        : EMPTY_SWITCH_CONFIG_PREFERENCES,
+      runtimePreferences: hasPendingConfig || isSwitchingAgent ? null : sessionRuntimeConfig,
       preserveUnsentUserEdits: true,
       draftScope:
         runtime?.accountId && runtime.workspaceId
@@ -3075,29 +3138,50 @@ export const SessionChatInterface = memo(
       sessionMachine,
     } = useSessionAcpSelectorContext({
       machineId: session.machineId,
-      configId: session.agentConfigId,
-      cliType: session.cliType,
-      agentType: session.agentType,
+      configId: effectiveAgentConfigId,
+      cliType: effectiveCliType,
+      agentType: effectiveAgentType,
       selectedModeId: sessionConfigCandidates.modeId,
       selectedModelId: sessionConfigCandidates.modelId,
       configOptionValues: sessionConfigCandidates.configOptionValues,
-      sessionCommands: sessionDoc?.acpRuntimeConfig?.availableCommands,
+      sessionCommands: isSwitchingAgent
+        ? undefined
+        : sessionDoc?.acpRuntimeConfig?.availableCommands,
     });
-    const steerCapability = session.agentConfigId
-      ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(session.agentConfigId)]
+    const steerCapability = effectiveAgentConfigId
+      ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(effectiveAgentConfigId)]
       : undefined;
+    const turnAgentSwitchPreview = resolveTurnInputAgentSwitchFields({
+      session,
+      isSwitchingAgent,
+      effectiveAgentConfigId,
+      effectiveCliType,
+      effectiveAgentType,
+      machine: sessionMachine,
+    });
     const nativeSteerAvailable =
-      !rpcReason && shouldRequestNativeQueueSteer(capabilityAuthority, steerCapability);
+      !turnAgentSwitchPreview.isTurnSwitchingMeta &&
+      !rpcReason &&
+      shouldRequestNativeQueueSteer(capabilityAuthority, steerCapability);
     const { selectedModeId, selectedModelId, configOptionValues } =
       useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
-        cliType: session.cliType,
-        agentType: session.agentType,
+        cliType: effectiveCliType,
+        agentType: effectiveAgentType,
       });
     /* A queued-message edit selects its own run config, seeded from the row's
        frozen values and keyed by the row, so the Session's unsent choices stay
        untouched. The same pure derivation as the Session's selection. */
     const queuedEdit = useAtomValue(queuedMessageEditAtomFamily(session.id));
-    const queuedEditTargetKey = `${sessionRunConfigTargetKey}#queue-edit:${queuedEdit?.cid ?? ''}`;
+    const queuedEditAgentConfigId =
+      queuedEdit?.original.acpSessionConfig?.agentConfigId ?? session.agentConfigId;
+    const queuedEditCliType = queuedEdit?.original.acpSessionConfig?.cliType ?? session.cliType;
+    const queuedEditAgentType =
+      queuedEdit?.original.acpSessionConfig?.agentType ?? session.agentType;
+    const queuedEditTargetKey = `${getSessionRunConfigDraftTargetKey({
+      agentConfigId: queuedEditAgentConfigId,
+      cliType: queuedEditCliType,
+      agentType: queuedEditAgentType,
+    })}#queue-edit:${queuedEdit?.cid ?? ''}`;
     const queuedEditPreferences = useMemo(() => {
       const frozen = queuedEdit ? queuedRunConfigOf(queuedEdit.original) : null;
       return {
@@ -3136,18 +3220,21 @@ export const SessionChatInterface = memo(
     });
     const queuedEditSelector = useSessionAcpSelectorContext({
       machineId: queuedEdit ? session.machineId : null,
-      configId: session.agentConfigId,
-      cliType: session.cliType,
-      agentType: session.agentType,
+      configId: queuedEditAgentConfigId,
+      cliType: queuedEditCliType,
+      agentType: queuedEditAgentType,
       selectedModeId: queuedEditCandidates.modeId,
       selectedModelId: queuedEditCandidates.modelId,
       configOptionValues: queuedEditCandidates.configOptionValues,
-      sessionCommands: sessionDoc?.acpRuntimeConfig?.availableCommands,
+      sessionCommands:
+        queuedEditAgentConfigId === session.agentConfigId
+          ? sessionDoc?.acpRuntimeConfig?.availableCommands
+          : undefined,
     });
     const queuedEditResolved = useResolvedAcpSessionConfigSelection(
       queuedEditSelection,
       queuedEditSelector.selectorOptions,
-      { cliType: session.cliType, agentType: session.agentType }
+      { cliType: queuedEditCliType, agentType: queuedEditAgentType }
     );
     const machineDotlodyPath = useMemo(
       () => resolveMachineDotlodyPath(machineFlockRows, isLocalSession ? localHomeDir : null),
@@ -3227,29 +3314,25 @@ export const SessionChatInterface = memo(
       session.repoFullName,
       sessionMachine,
     ]);
-    const agentConfigs = useAtomValue(getAllAgentConfigAtom);
-    const sessionAgentConfig = useMemo(
-      () => agentConfigs.find((config) => config.id === session.agentConfigId),
-      [agentConfigs, session.agentConfigId]
-    );
+    const sessionAgentConfig = effectiveAgentConfig;
     // Same guard as the rate limits below: wait for the config to resolve, then
     // judge on the full provider identity. `cliType`/`agentType` alone would let
     // a Codex-compatible provider behind a custom key show OpenAI's forecast.
     const showCodexResetForecast =
-      (!session.agentConfigId || !!sessionAgentConfig) &&
+      (!effectiveAgentConfigId || !!sessionAgentConfig) &&
       canShowCodexResetForecast({
-        cliType: session.cliType,
-        agentType: session.agentType,
+        cliType: effectiveCliType,
+        agentType: effectiveAgentType,
         config: sessionAgentConfig,
       });
     const sessionRateLimits =
-      (!session.agentConfigId || sessionAgentConfig) &&
+      (!effectiveAgentConfigId || sessionAgentConfig) &&
       canShowSubscriptionRateLimits({
-        cliType: session.cliType,
-        agentType: session.agentType,
+        cliType: effectiveCliType,
+        agentType: effectiveAgentType,
         config: sessionAgentConfig,
-        capability: session.agentConfigId
-          ? sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits
+        capability: effectiveAgentConfigId
+          ? sessionMachine?.acpCapabilities?.[effectiveAgentConfigId]?.rateLimits
           : undefined,
       })
         ? sessionMachine?.raceLimits
@@ -3456,14 +3539,14 @@ export const SessionChatInterface = memo(
       () =>
         !isArchivedSession && session.cliType && session.agentType
           ? {
-              magpieGatewayUrl: sessionAgentConfig?.magpieGatewayUrl,
+              magpieGatewayUrl: committedSessionAgentConfig?.magpieGatewayUrl,
               cliType: session.cliType,
               agentType: session.agentType,
               machineId: session.machineId,
             }
           : undefined,
       [
-        sessionAgentConfig?.magpieGatewayUrl,
+        committedSessionAgentConfig?.magpieGatewayUrl,
         isArchivedSession,
         session.agentType,
         session.cliType,
@@ -3680,12 +3763,6 @@ export const SessionChatInterface = memo(
       },
       [waitUntilSynced]
     );
-
-    const sessionHistoryLength = conversationView?.turnCount ?? 0;
-    const isEmptyConversation = useMemo(() => {
-      if (!effectiveDocReady) return false;
-      return sessionHistoryLength === 0;
-    }, [effectiveDocReady, sessionHistoryLength]);
 
     const shouldShowTitleLoading = isEmptyConversation && !sessionDocSynced;
     // The header spinner only means "actively catching up". Degraded states
@@ -3923,20 +4000,36 @@ export const SessionChatInterface = memo(
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [conversationView, conversationVersion]
     );
+    const hasAgentSwitchedAfterLastCompletedAssistant = useMemo(
+      () =>
+        conversationView ? isLatestAssistantForkBlockedByAgentSwitch(conversationView) : false,
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [conversationView, conversationVersion]
+    );
+    const forkableLastAssistantMessageId = hasAgentSwitchedAfterLastCompletedAssistant
+      ? null
+      : lastCompletedAssistantMessageId;
     const handleForkFromMenu = useCallback(
       (destination?: SessionForkDestination) => {
+        if (hasAgentSwitchedAfterLastCompletedAssistant) return;
         if (onForkSessionExternal) {
           void onForkSessionExternal(destination);
           return;
         }
-        if (lastCompletedAssistantMessageId && onForkLastAssistant) {
-          onForkLastAssistant(lastCompletedAssistantMessageId, destination);
+        if (forkableLastAssistantMessageId && onForkLastAssistant) {
+          onForkLastAssistant(forkableLastAssistantMessageId, destination);
         }
       },
-      [lastCompletedAssistantMessageId, onForkLastAssistant, onForkSessionExternal]
+      [
+        forkableLastAssistantMessageId,
+        hasAgentSwitchedAfterLastCompletedAssistant,
+        onForkLastAssistant,
+        onForkSessionExternal,
+      ]
     );
     const canForkFromMenu = Boolean(
-      onForkSessionExternal || (lastCompletedAssistantMessageId && onForkLastAssistant)
+      !hasAgentSwitchedAfterLastCompletedAssistant &&
+      (onForkSessionExternal || (forkableLastAssistantMessageId && onForkLastAssistant))
     );
     const isContextCompacting = useMemo(
       () => isSessionContextCompacting(sessionHistory),
@@ -4173,8 +4266,12 @@ export const SessionChatInterface = memo(
               ]
                 .filter(Boolean)
                 .join(' · ') || null;
+        const itemAgentConfigId = item.acpSessionConfig?.agentConfigId ?? session.agentConfigId;
+        const itemAgentConfig = itemAgentConfigId
+          ? (agentConfigs.find((cfg) => cfg.id === itemAgentConfigId) ?? null)
+          : null;
         return {
-          agentLabel: sessionAgentConfig?.name ?? null,
+          agentLabel: (itemAgentConfig ?? committedSessionAgentConfig)?.name ?? null,
           roleName,
           modelLabel: face.modelLabel,
           reasoningLabel: face.reasoningLabel,
@@ -4185,6 +4282,8 @@ export const SessionChatInterface = memo(
         };
       },
       [
+        agentConfigs,
+        committedSessionAgentConfig,
         configOptionSelectors,
         configOptionValues,
         modeOptions,
@@ -4192,7 +4291,7 @@ export const SessionChatInterface = memo(
         queueAgentRoles,
         selectedModeId,
         selectedModelId,
-        sessionAgentConfig?.name,
+        session.agentConfigId,
         sessionConversationConfig.agentRoleId,
         t,
       ]
@@ -4369,6 +4468,7 @@ export const SessionChatInterface = memo(
         const entry = sessionHistory[index];
         if (!entry) continue;
         if (entry.role === 'user') return null;
+        if (isAgentSwitchedEntry(entry)) return null;
         if (entry.role !== 'assistant') continue;
         if (entry.finished !== true || !entry.acpTurnId || !session.agentConfigId) return null;
         const capability =
@@ -5287,6 +5387,7 @@ export const SessionChatInterface = memo(
         }
       ): Promise<boolean> => {
         try {
+          const stagedSwitchRevision = agentSwitch.captureStagedRevision();
           const turnModeId =
             options?.modeIdOverride !== undefined ? options.modeIdOverride : selectedModeId;
           const turnModelId =
@@ -5300,10 +5401,24 @@ export const SessionChatInterface = memo(
           const issuePRMentions = prompt
             ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
             : undefined;
+          const {
+            agentConfigId: turnAgentConfigId,
+            cliType: turnCliType,
+            agentType: turnAgentType,
+            resume: turnResume,
+          } = resolveTurnInputAgentSwitchFields({
+            session,
+            isSwitchingAgent,
+            effectiveAgentConfigId,
+            effectiveCliType,
+            effectiveAgentType,
+            machine: sessionMachine,
+          });
           const inputConfig = buildSessionTurnInputConfig({
             inputBlocks,
-            cliType: session.cliType,
-            agentType: session.agentType,
+            ...(turnAgentConfigId ? { agentConfigId: turnAgentConfigId } : {}),
+            cliType: turnCliType,
+            agentType: turnAgentType,
             modeId: turnModeId,
             modelId: turnModelId,
             configOptionValues: turnConfigOptionValues,
@@ -5317,7 +5432,7 @@ export const SessionChatInterface = memo(
                 ? sessionConversationConfig.memory
                 : options.agentRole?.memory,
             agentRoleSnapshot: options?.agentRole?.agentRoleSnapshot,
-            resume: session.acpSessionId ?? undefined,
+            resume: turnResume,
           });
 
           const onAccepted = captureRunConfigForSend(inputConfig);
@@ -5395,6 +5510,7 @@ export const SessionChatInterface = memo(
           }
 
           if (userTurnId && !options?.guideExpectedTurnId) anchorChatToMessage(userTurnId);
+          agentSwitch.reconcileOnSendSettled(stagedSwitchRevision);
           return true;
         } catch (err) {
           console.error('Failed to queue session message', err);
@@ -5415,9 +5531,15 @@ export const SessionChatInterface = memo(
         captureSessionEvent,
         configOptionValues,
         currentUser?.id,
+        effectiveAgentConfigId,
+        effectiveAgentType,
+        effectiveCliType,
         guardNewBillableTurn,
         guideHistoryEntry,
+        isSwitchingAgent,
         knownIssuePrItems,
+        agentSwitch.captureStagedRevision,
+        agentSwitch.reconcileOnSendSettled,
         sessionConversationConfig.memory,
         mcpSelection.selectedIds,
         repoFullName,
@@ -5425,12 +5547,8 @@ export const SessionChatInterface = memo(
         anchorChatToMessage,
         selectedModeId,
         selectedModelId,
-        session.acpSessionId,
-        session.agentType,
-        session.cliType,
-        session.id,
-        session.machineId,
-        session.userId,
+        session,
+        sessionMachine,
         trackMessageSend,
         touchSessionActivity,
         updateHistoryEntry,
@@ -5449,21 +5567,46 @@ export const SessionChatInterface = memo(
           | 'configOptionValuesOverride'
           | 'agentRole'
           | 'mcpServerIds'
-        >
+        > & {
+          agentConfigOverride?: {
+            agentConfigId?: AgentConfigId;
+            cliType: AgentConfigCliType;
+            agentType: string;
+            resume?: ACPSessionId;
+          };
+        }
       ) => {
         const turnModeId =
           options?.modeIdOverride !== undefined ? options.modeIdOverride : selectedModeId;
         const turnModelId =
           options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
         const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
+        const {
+          agentConfigId: resolvedAgentConfigId,
+          cliType: turnCliType,
+          agentType: turnAgentType,
+          resume: turnResume,
+          includeAgentConfigId,
+        } = resolveTurnInputAgentSwitchFields({
+          session,
+          isSwitchingAgent,
+          effectiveAgentConfigId,
+          effectiveCliType,
+          effectiveAgentType,
+          machine: sessionMachine,
+          agentConfigOverride: options?.agentConfigOverride,
+        });
         const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
         const issuePRMentions = prompt
           ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
           : undefined;
         const inputConfig = buildSessionTurnInputConfig({
           inputBlocks,
-          cliType: session.cliType,
-          agentType: session.agentType,
+          ...(includeAgentConfigId && resolvedAgentConfigId
+            ? { agentConfigId: resolvedAgentConfigId }
+            : {}),
+          cliType: turnCliType,
+          agentType: turnAgentType,
           modeId: turnModeId,
           modelId: turnModelId,
           configOptionValues: turnConfigOptionValues,
@@ -5477,11 +5620,12 @@ export const SessionChatInterface = memo(
               ? sessionConversationConfig.memory
               : options.agentRole?.memory,
           agentRoleSnapshot: options?.agentRole?.agentRoleSnapshot,
-          resume: session.acpSessionId ?? undefined,
+          resume: turnResume,
         });
         const queuedInputConfig: MessageQueueItemInput['acpSessionConfig'] = {
           prompt: inputConfig.prompt,
           inputBlocks,
+          ...(inputConfig.agentConfigId ? { agentConfigId: inputConfig.agentConfigId } : {}),
           cliType: inputConfig.cliType,
           agentType: inputConfig.agentType,
           modeId: inputConfig.modeId ?? undefined,
@@ -5501,15 +5645,18 @@ export const SessionChatInterface = memo(
       },
       [
         configOptionValues,
+        effectiveAgentConfigId,
+        effectiveAgentType,
+        effectiveCliType,
+        isSwitchingAgent,
         knownIssuePrItems,
         sessionConversationConfig.memory,
         mcpSelection.selectedIds,
         repoFullName,
         selectedModeId,
         selectedModelId,
-        session.acpSessionId,
-        session.agentType,
-        session.cliType,
+        session,
+        sessionMachine,
       ]
     );
 
@@ -5527,6 +5674,7 @@ export const SessionChatInterface = memo(
         >
       ): Promise<boolean> => {
         try {
+          const stagedSwitchRevision = agentSwitch.captureStagedRevision();
           const { inputConfig, queuedInputConfig } = buildQueuedTurnConfig(inputBlocks, options);
           const derivedUserId =
             (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ??
@@ -5550,6 +5698,7 @@ export const SessionChatInterface = memo(
             },
             { onAccepted }
           );
+          agentSwitch.reconcileOnSendSettled(stagedSwitchRevision);
           return true;
         } catch (err) {
           console.error('Failed to queue session message', err);
@@ -5572,7 +5721,10 @@ export const SessionChatInterface = memo(
         captureSessionEvent,
         currentUser,
         guardNewBillableTurn,
+        agentSwitch.captureStagedRevision,
+        agentSwitch.reconcileOnSendSettled,
         pushMessageQueue,
+        session.id,
         session.userId,
         sessionProject,
         t,
@@ -5884,6 +6036,12 @@ export const SessionChatInterface = memo(
                 agentRole,
                 // MCP selection is not part of the edit: the row keeps its own.
                 mcpServerIds: (frozen?.mcpServerIds as McpServerId[] | undefined) ?? [],
+                agentConfigOverride: {
+                  agentConfigId: frozen?.agentConfigId,
+                  cliType: frozen?.cliType ?? session.cliType,
+                  agentType: frozen?.agentType ?? session.agentType,
+                  resume: frozen?.resume as ACPSessionId | undefined,
+                },
               });
               return {
                 ...queuedInputConfig,
@@ -5905,6 +6063,8 @@ export const SessionChatInterface = memo(
         queuedEditResolved.selectedModeId,
         queuedEditResolved.selectedModelId,
         saveQueuedMessageEdit,
+        session.agentType,
+        session.cliType,
         session.machineId,
       ]
     );
@@ -6153,8 +6313,6 @@ export const SessionChatInterface = memo(
       ]
     );
 
-    // Allow child sessions to change agent config before first message
-    const isChildSession = isChildTab || !!session.parentSessionId;
     const handleChildEmptyStateSuggest = useCallback((text: string) => {
       inputAreaRef.current?.setInputText(text);
     }, []);
@@ -6187,22 +6345,6 @@ export const SessionChatInterface = memo(
         unsentFirstMessage,
       ]
     );
-    const handleAgentConfigChange = useCallback(
-      (selection: AgentSelection) => {
-        if (!runtime) return;
-        const config = agentConfigs.find((c) => c.id === selection.agentId);
-        if (!config) return;
-        void updateSessionMetadata(session.id, {
-          agentConfigId: config.id,
-          cliType: config.cliType,
-          agentType: config.agentType,
-        } as Partial<SessionMeta>).catch((error: unknown) =>
-          toast.error(error instanceof Error ? error.message : String(error))
-        );
-      },
-      [runtime, agentConfigs, session.id, updateSessionMetadata]
-    );
-
     const handlePinMessage = useCallback(
       (historyId: string | null) => {
         if (!runtime) {
@@ -7195,13 +7337,13 @@ export const SessionChatInterface = memo(
               await readConversationCopySource(runtime, session.id, conversationView)
             ),
             sourceRuntime: runtime,
-            agentName: session.cliType === 'custom' ? sessionAgentConfig?.name : undefined,
+            agentName: session.cliType === 'custom' ? committedSessionAgentConfig?.name : undefined,
           };
         },
         startShareImageSelection: shareSelection.start,
         cancelShareImageSelection: shareSelection.cancel,
         openSearch,
-        getLastAssistantTurnId: () => lastCompletedAssistantMessageId,
+        getLastAssistantTurnId: () => forkableLastAssistantMessageId,
         insertSessionMention: (sessionId, options) => {
           return inputAreaRef.current?.insertSessionMention(sessionId, options) ?? false;
         },
@@ -7210,11 +7352,11 @@ export const SessionChatInterface = memo(
         handleCopyConversationHistory,
         shareSelection.start,
         shareSelection.cancel,
-        lastCompletedAssistantMessageId,
+        forkableLastAssistantMessageId,
         openSearch,
         session.cliType,
         session.id,
-        sessionAgentConfig?.name,
+        committedSessionAgentConfig?.name,
         conversationView,
         runtime,
       ]
@@ -8038,13 +8180,13 @@ export const SessionChatInterface = memo(
                     session.agentType === 'codex' ||
                     Boolean(
                       session.agentConfigId &&
-                      sessionAgentConfig &&
+                      committedSessionAgentConfig &&
                       sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits
                         ?.query === true &&
                       canShowSubscriptionRateLimits({
                         cliType: session.cliType,
                         agentType: session.agentType,
-                        config: sessionAgentConfig,
+                        config: committedSessionAgentConfig,
                         capability:
                           sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits,
                       })
@@ -8087,7 +8229,9 @@ export const SessionChatInterface = memo(
         }
         onFork={
           toolbarActions
-            ? toolbarActions.onForkSession
+            ? hasAgentSwitchedAfterLastCompletedAssistant
+              ? undefined
+              : toolbarActions.onForkSession
             : canForkFromMenu
               ? handleForkFromMenu
               : undefined
@@ -8949,8 +9093,28 @@ export const SessionChatInterface = memo(
                             }}
                             onRemoveQueueItem={handleRemoveQueueItem}
                             onAgentConfigChange={
-                              isChildSession ? handleAgentConfigChange : undefined
+                              !queuedEdit && ((isEmptyConversation && isChildSession) || canSwitchAgent)
+                                ? agentSwitch.selectAgentConfig
+                                : undefined
                             }
+                            agentLockMode={
+                              queuedEdit
+                                ? 'locked'
+                                : isEmptyConversation
+                                  ? 'unlocked'
+                                  : canSwitchAgent
+                                    ? 'switch-only'
+                                    : 'locked'
+                            }
+                            effectiveAgentConfigId={
+                              queuedEdit ? queuedEditAgentConfigId : effectiveAgentConfigId
+                            }
+                            effectiveAgent={
+                              queuedEdit
+                                ? { cliType: queuedEditCliType, agentType: queuedEditAgentType }
+                                : { cliType: effectiveCliType, agentType: effectiveAgentType }
+                            }
+                            pendingAgentSwitch={queuedEdit ? null : agentSwitch.pendingSwitchNotice}
                             onNavigateToComment={onNavigateToComment}
                             onCommentReferencesChange={onCommentReferencesChange}
                             onVisualAnnotationReferencesChange={onVisualAnnotationReferencesChange}

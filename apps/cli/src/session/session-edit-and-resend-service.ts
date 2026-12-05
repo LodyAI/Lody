@@ -22,6 +22,7 @@ import {
 import {
   readSessionHistoryMetadata,
   resolveEditableTail,
+  type EditableTailTurn,
   type SessionHistoryMetadata,
   type SessionTurn,
 } from '@lody/shared/session-data';
@@ -112,7 +113,10 @@ export class SessionEditAndResendService {
     }
 
     const backend = await createSessionBackend(sessionDoc, meta);
-    const history = await readSessionHistoryMetadata(backend.history);
+    const [history, editableTurns] = await Promise.all([
+      readSessionHistoryMetadata(backend.history),
+      typeof backend.readHistoryQuery === 'function' ? backend.readHistoryQuery() : null,
+    ]);
     const lastUser = lastUserIndex(history);
     if (history[lastUser]?.id === spec.replacementUserTurnId) {
       try {
@@ -135,7 +139,10 @@ export class SessionEditAndResendService {
         'The last user message changed before the edit was applied.'
       );
     }
-    const editable = resolveEditableTail(history, spec.expectedUserTurnId);
+    const editable = resolveEditableTail<EditableTailTurn>(
+      editableTurns ?? history,
+      spec.expectedUserTurnId
+    );
     if (!editable) {
       return sessionEditAndResendFailure(
         spec,
@@ -237,9 +244,14 @@ export class SessionEditAndResendService {
 
         const [freshMeta, freshHistory] = await Promise.all([
           sessionDoc.getMetaState(),
-          readSessionHistoryMetadata(backend.history),
+          typeof backend.readHistoryQuery === 'function'
+            ? backend.readHistoryQuery()
+            : readSessionHistoryMetadata(backend.history),
         ]);
-        const freshEditable = resolveEditableTail(freshHistory, spec.expectedUserTurnId);
+        const freshEditable = resolveEditableTail<EditableTailTurn>(
+          freshHistory,
+          spec.expectedUserTurnId
+        );
         if (!freshMeta || !freshEditable || freshEditable.forkTurnId !== editable.forkTurnId) {
           await discardPrepared();
           return sessionEditAndResendFailure(
@@ -250,6 +262,7 @@ export class SessionEditAndResendService {
         }
         if (
           freshMeta.machineId !== meta.machineId ||
+          freshMeta.agentConfigId !== meta.agentConfigId ||
           freshMeta.cliType !== meta.cliType ||
           freshMeta.agentType !== meta.agentType ||
           freshMeta.acpSessionId !== meta.acpSessionId
@@ -322,6 +335,7 @@ export class SessionEditAndResendService {
           !preCommitMeta ||
           preCommitMeta.isArchived ||
           preCommitMeta.machineId !== commitMeta.machineId ||
+          preCommitMeta.agentConfigId !== commitMeta.agentConfigId ||
           preCommitMeta.cliType !== commitMeta.cliType ||
           preCommitMeta.agentType !== commitMeta.agentType ||
           preCommitMeta.acpSessionId !== commitMeta.acpSessionId
@@ -557,6 +571,7 @@ export class SessionEditAndResendService {
     return {
       ...normalizeSessionTurnInputConfig(original.inputConfig),
       ...replacement,
+      ...(meta.agentConfigId ? { agentConfigId: meta.agentConfigId } : {}),
       cliType: meta.cliType,
       agentType: meta.agentType,
       resume: preparedSessionId,

@@ -328,4 +328,388 @@ describe('buildReplayPromptFromHistory', () => {
     expect(result.promptText).not.toContain('user:password');
     expect(result.promptText).toContain('https://***@');
   });
+
+  describe('agent_switch mode', () => {
+    it('strips thought blocks, preserves proposed plans, escapes leading slashes, and emits factual metadata only', () => {
+      const history: SessionHistoryInput[] = [
+        {
+          id: 'u-1',
+          role: 'user',
+          timestamp: '2026-10-01T00:00:00Z',
+          fileDiff: [],
+          items: [{ type: 'text', text: '/plan fix the auth timeout' }],
+        },
+        {
+          id: 'a-1',
+          role: 'assistant',
+          timestamp: '2026-10-01T00:01:00Z',
+          fileDiff: [],
+          items: [
+            { type: 'thought', text: 'internal secret chain of thought should never leak' },
+            {
+              type: 'proposed_plan',
+              turnId: 'a-1',
+              markdown: '1. Inspect session timeout\n2. Keep retry bounded',
+              status: 'pending',
+              isLatest: true,
+            },
+            { type: 'text', text: 'Proposed plan ready.' },
+          ],
+        },
+      ];
+
+      const result = buildReplayPromptFromHistory({
+        history,
+        mode: 'agent_switch',
+        sessionId: 'sess-switch-1',
+      });
+
+      expect(result.promptText).not.toContain('internal secret chain of thought');
+      expect(result.promptText).toContain('/\u2060plan fix the auth timeout');
+      expect(result.promptText).toContain('[Proposed Plan]');
+      expect(result.promptText).toContain('1. Inspect session timeout');
+      expect(result.stats.thinkingOmitted).toBe(true);
+      expect(result.stats.messagesIncluded).toBe(2);
+      expect(result.stats.messagesOmitted).toBe(0);
+    });
+
+    it('keeps the first user turn and newest tail under tight budgets while reporting factual omitted turns', () => {
+      const history: SessionHistoryInput[] = Array.from({ length: 12 }, (_, idx) => ({
+        id: `m-${idx}`,
+        role: idx % 2 === 0 ? ('user' as const) : ('assistant' as const),
+        timestamp: `2026-10-01T00:0${idx}:00Z`,
+        fileDiff: [],
+        items: [
+          {
+            type: 'text',
+            text: `turn-${idx} ` + 'x'.repeat(240),
+          },
+        ],
+      }));
+
+      const result = buildReplayPromptFromHistory({
+        history,
+        mode: 'agent_switch',
+        sessionId: 'sess-budget-1',
+        maxChars: 1_500,
+      });
+
+      expect(result.promptText.length).toBeLessThanOrEqual(1_500);
+      expect(result.promptText).toContain('turn-0 ');
+      expect(result.promptText).toContain('turn-11 ');
+      expect(result.stats.truncated).toBe(true);
+      expect(result.stats.messagesOmitted).toBeGreaterThan(0);
+      expect(result.promptText).toContain('sess-budget-1');
+    });
+
+    it('returns empty promptText when no eligible history turns exist', () => {
+      const result = buildReplayPromptFromHistory({
+        history: [
+          {
+            id: 'sys-1',
+            role: 'system',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'system_notice', name: 'agent_switched' }],
+          },
+        ],
+        mode: 'agent_switch',
+        sessionId: 'sess-empty-switch',
+      });
+
+      expect(result.promptText).toBe('');
+      expect(result.stats.messagesIncluded).toBe(0);
+      expect(result.stats.messagesOmitted).toBe(0);
+    });
+
+    it('omits raw command arguments, terminal output, and tool bodies while redacting prose across providers', () => {
+      const result = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        sessionId: 'sess-secret-guard',
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'text',
+                text: 'Check auth header Bearer secret-user-token-0123456789012345',
+              },
+            ],
+          },
+          {
+            id: 'a-1',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-secret',
+                status: 'completed',
+                kind: 'execute',
+                toolName: 'exec-sk-1234567890abcdefghijklmnop',
+                title: 'curl -H "X-Internal-Key: CUSTOM_TITLE_SECRET_999" https://internal.example',
+                locations: [{ path: 'src/auth-sk-1234567890abcdefghijklmnop.ts' }],
+                content: [
+                  {
+                    type: 'terminal_command',
+                    command: 'curl',
+                    args: ['-H', 'Authorization: Bearer raw-cmd-secret-9876543210987654'],
+                  },
+                  {
+                    type: 'terminal_output',
+                    output: 'STDOUT_SECRET_TOKEN_VALUE_XYZ',
+                  },
+                  {
+                    type: 'content',
+                    content: { type: 'text', text: 'RAW_TOOL_TEXT_BODY_SECRET' },
+                  },
+                  {
+                    type: 'diff',
+                    path: 'src/diff-ghp_1234567890abcdefghijklmnopqrst.ts',
+                    newText: 'updated',
+                  },
+                ],
+              },
+              {
+                type: 'text',
+                text: 'Updated auth with sk-1234567890abcdefghijklmnop and ghp_1234567890abcdefghijklmnopqrst in src/auth.ts.',
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(result.promptText).not.toContain('secret-user-token-0123456789012345');
+      expect(result.promptText).not.toContain('CUSTOM_TITLE_SECRET_999');
+      expect(result.promptText).not.toContain('raw-cmd-secret-9876543210987654');
+      expect(result.promptText).not.toContain('STDOUT_SECRET_TOKEN_VALUE_XYZ');
+      expect(result.promptText).not.toContain('RAW_TOOL_TEXT_BODY_SECRET');
+      expect(result.promptText).not.toContain('ghp_1234567890abcdefghijklmnopqrst');
+      expect(result.promptText).not.toContain('sk-1234567890abcdefghijklmnop');
+      expect(result.promptText).toContain('Bearer ***');
+      expect(result.promptText).toContain('ghp_***');
+      expect(result.promptText).toContain('sk-***');
+      expect(result.promptText).toContain('[Tool: exec-sk-***]');
+      expect(result.promptText).toContain('[Diff: src/diff-ghp_***.ts]');
+      expect(result.promptText).toContain('Edit: src/diff-ghp_***.ts');
+      expect(result.promptText).toContain('Other: src/auth-sk-***.ts');
+      expect(result.stats.terminalOmitted).toBe(true);
+      expect(result.stats.terminalTailApplied).toBe(false);
+    });
+
+    it('freezes the replay prefix strictly before excludeTurnId', () => {
+      const result = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        excludeTurnId: 'u-2',
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'initial goal' }],
+          },
+          {
+            id: 'u-2',
+            role: 'user',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'switch turn prompt' }],
+          },
+          {
+            id: 'u-3',
+            role: 'user',
+            timestamp: '2026-10-01T00:02:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'concurrent queued turn after switch' }],
+          },
+        ],
+      });
+
+      expect(result.promptText).toContain('initial goal');
+      expect(result.promptText).not.toContain('switch turn prompt');
+      expect(result.promptText).not.toContain('concurrent queued turn after switch');
+      expect(result.stats.messagesIncluded).toBe(1);
+    });
+
+    it('bounds Files Referenced footer so many touched paths never starve conversation budget', () => {
+      const locations = Array.from({ length: 200 }, (_, idx) => ({
+        path: `src/modules/feature-${idx}/very/long/component-path-${idx}.ts`,
+      }));
+      const result = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        sessionId: 'sess-many-files',
+        maxChars: 3_000,
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'FIRST_GOAL_ANCHOR: refactor module paths' }],
+          },
+          {
+            id: 'a-1',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-many',
+                status: 'completed',
+                kind: 'edit',
+                title: 'Batch edit modules',
+                locations,
+              },
+              { type: 'text', text: 'LATEST_TURN_SUMMARY: completed module updates.' },
+            ],
+          },
+        ],
+      });
+
+      expect(result.promptText.length).toBeLessThanOrEqual(3_000);
+      expect(result.promptText).toContain('FIRST_GOAL_ANCHOR');
+      expect(result.promptText).toContain('LATEST_TURN_SUMMARY');
+      expect(result.promptText).toContain('more files omitted');
+      expect(result.stats.truncated).toBe(true);
+      expect(result.noticeMeta.truncated).toBe(true);
+    });
+
+    it('reports omitted turns and truncation accurately when tool evidence is clipped or zero-budgeted', () => {
+      const zeroBudgetResult = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        toolEvidenceMaxChars: 0,
+        history: [
+          {
+            id: 'a-tool-only',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-1',
+                status: 'completed',
+                kind: 'read',
+                title: 'Read secret config',
+                locations: [{ path: 'src/config.ts' }],
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(zeroBudgetResult.promptText).toBe('');
+      expect(zeroBudgetResult.stats.messagesIncluded).toBe(0);
+      expect(zeroBudgetResult.stats.messagesOmitted).toBe(1);
+      expect(zeroBudgetResult.stats.truncated).toBe(true);
+      expect(zeroBudgetResult.noticeMeta.truncated).toBe(true);
+
+      const clippedToolResult = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        toolEvidenceMaxChars: 20,
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'Inspect files' }],
+          },
+          {
+            id: 'a-1',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-long',
+                status: 'completed',
+                kind: 'read',
+                toolName: 'read_file',
+                content: [
+                  {
+                    type: 'diff',
+                    path: 'src/very/long/nested/directory/component-name.ts',
+                    newText: 'updated',
+                  },
+                ],
+              },
+              { type: 'text', text: 'Done reading.' },
+            ],
+          },
+        ],
+      });
+
+      expect(clippedToolResult.stats.messagesIncluded).toBe(2);
+      expect(clippedToolResult.stats.truncated).toBe(true);
+      expect(clippedToolResult.noticeMeta.truncated).toBe(true);
+    });
+
+    it('matches anchored first user turn by seq and returns empty when maxChars cannot fit wrapper overhead', () => {
+      const tiny = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        sessionId: 'sess-tiny',
+        maxChars: 25,
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'First turn' }],
+          },
+        ],
+      });
+      expect(tiny.promptText).toBe('');
+      expect(tiny.stats.messagesIncluded).toBe(0);
+      expect(tiny.stats.messagesOmitted).toBe(1);
+      expect(tiny.stats.truncated).toBe(true);
+
+      const dupResult = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        sessionId: 'sess-dup-seq',
+        maxChars: 900,
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'continue ' + 'a'.repeat(160) }],
+          },
+          {
+            id: 'a-1',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'step-1 ' + 'b'.repeat(240) }],
+          },
+          {
+            id: 'u-2',
+            role: 'user',
+            timestamp: '2026-10-01T00:02:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'continue ' + 'a'.repeat(160) }],
+          },
+          {
+            id: 'a-2',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:03:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'final-step' }],
+          },
+        ],
+      });
+      expect(dupResult.promptText).toContain('final-step');
+      expect(dupResult.promptText).toContain('continue ');
+      expect(dupResult.stats.messagesIncluded).toBeGreaterThanOrEqual(2);
+    });
+  });
 });

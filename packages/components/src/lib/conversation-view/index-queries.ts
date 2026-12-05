@@ -1,4 +1,8 @@
-import { resolveActiveAssistantTurnId, type SessionHistory } from '@lody/shared';
+import {
+  isAgentSwitchedEntry,
+  resolveActiveAssistantTurnId,
+  type SessionHistory,
+} from '@lody/shared';
 import { isEmptyAssistantIndexRow } from './index-row';
 import {
   conversationTailStart,
@@ -180,4 +184,23 @@ export function collectConversationConfigSources(
   }
   previousConfigSources.set(view, sources);
   return sources;
+}
+
+/**
+ * Whether an `agent_switched` notice follows the latest completed assistant turn
+ * in the indexed conversation view, without forcing body hydration.
+ */
+export function isLatestAssistantForkBlockedByAgentSwitch(
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'turn' | 'indexOf' | 'loadedFrom'>
+): boolean {
+  const { lastCompletedAssistantMessageId } = resolveLastAssistantTurnIds(view);
+  if (!lastCompletedAssistantMessageId) return false;
+  const idx = view.indexOf(lastCompletedAssistantMessageId);
+  const start = idx < 0 ? loadedStart(view) : idx + 1;
+  for (let i = start; i < view.turnCount; i += 1) {
+    const row = view.index(i);
+    if (!row || isUnloadedTurnId(row.id)) continue;
+    if (isAgentSwitchedEntry(view.turn(i) ?? row)) return true;
+  }
+  return false;
 }

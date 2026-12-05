@@ -37,7 +37,8 @@ import type { ConversationView } from '@/lib/conversation-view/types';
 import { useComposerMessageRecall } from './composer-message-recall';
 import { ScheduledMessageTimeDialog } from '../schedules/scheduled-message-time';
 import { formatUpcoming } from '../schedules/schedule-format';
-import type { AgentConfigMeta } from '@lody/shared';
+import type { AgentConfigCliType, AgentConfigId, AgentConfigMeta } from '@lody/shared';
+import type { AgentLockMode } from '@/lib/session-agent-switch';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
@@ -68,7 +69,15 @@ import {
   useImperativeHandle,
 } from 'react';
 import { useAtomValue } from 'jotai';
-import { ArrowUp, Check, File as FileIcon, MessageSquareQuote, Pencil, X } from 'lucide-react';
+import {
+  ArrowUp,
+  Check,
+  File as FileIcon,
+  MessageSquareQuote,
+  Pencil,
+  TriangleAlert,
+  X,
+} from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
@@ -378,7 +387,111 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     cursor: 'pointer',
   },
+  agentSwitchBanner: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 'calc(var(--spacing) * 1)',
+    paddingBlock: 'calc(var(--spacing) * 1.5)',
+    paddingInline: 'calc(var(--spacing) * 2)',
+    marginBottom: 'calc(var(--spacing) * 1.5)',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor:
+      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 32%, transparent)',
+    borderRadius: 'var(--radius-md)',
+    backgroundColor:
+      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 10%, transparent)',
+    color: {
+      default: 'var(--color-amber-950, oklch(27.9% 0.077 45.635))',
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        'var(--color-amber-100, oklch(96.2% 0.059 95.617))',
+    },
+    fontSize: '12px',
+    lineHeight: '16px',
+  },
+  agentSwitchHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+  },
+  agentSwitchGlyph: {
+    flexShrink: 0,
+    color: {
+      default: 'var(--color-amber-600, oklch(66.6% 0.179 58.318))',
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        'var(--color-amber-300, oklch(87.9% 0.169 91.605))',
+    },
+  },
+  agentSwitchTitle: {
+    fontWeight: 600,
+    marginInlineEnd: 'auto',
+  },
+  agentSwitchRevert: {
+    borderWidth: 0,
+    padding: 0,
+    backgroundColor: 'transparent',
+    color: {
+      default: 'var(--color-amber-700, oklch(55.5% 0.163 48.998))',
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        'var(--color-amber-200, oklch(92.4% 0.12 95.746))',
+      '@media (hover: hover)': {
+        ':hover': 'var(--color-amber-800, oklch(47.3% 0.137 46.201))',
+        ':hover:where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+          'var(--color-amber-100, oklch(96.2% 0.059 95.617))',
+      },
+    },
+    fontSize: '12px',
+    fontWeight: 500,
+    lineHeight: '16px',
+    textDecorationLine: 'underline',
+    textUnderlineOffset: '2px',
+    cursor: 'pointer',
+  },
+  agentSwitchBody: {
+    opacity: 0.9,
+  },
 });
+
+type PendingAgentSwitchBannerInfo = {
+  fromName: string;
+  toName: string;
+  onRevert: () => void;
+};
+
+function AgentSwitchBanner({ switchInfo }: { switchInfo: PendingAgentSwitchBannerInfo }) {
+  const { t } = useTranslation();
+  return (
+    <div {...stylex.props(styles.agentSwitchBanner)} role="status" data-agent-switch-banner="">
+      <div {...stylex.props(styles.agentSwitchHeader)}>
+        <TriangleAlert
+          size={13}
+          strokeWidth={2}
+          aria-hidden="true"
+          {...stylex.props(styles.agentSwitchGlyph)}
+        />
+        <span {...stylex.props(styles.agentSwitchTitle)}>
+          {t('sessions.agentSwitch.bannerTitle', 'Switching to {{to}} on next message', {
+            to: switchInfo.toName,
+          })}
+        </span>
+        <button
+          type="button"
+          data-agent-switch-revert=""
+          {...stylex.props(styles.agentSwitchRevert)}
+          onClick={switchInfo.onRevert}
+        >
+          {t('sessions.agentSwitch.revert', 'Revert')}
+        </button>
+      </div>
+      <div {...stylex.props(styles.agentSwitchBody)}>
+        {t(
+          'sessions.agentSwitch.bannerDescription',
+          'Starts a fresh session for the next turn: prompt cache resets (responses may be slower or lower quality), long history is passed as bounded text, and permissions reset to target defaults.'
+        )}
+      </div>
+    </div>
+  );
+}
 
 /** Above the composer while it edits a queued message: what is edited, and what it still carries. */
 function QueueEditBanner({
@@ -725,8 +838,15 @@ export interface SessionChatInputAreaProps {
   /** Restore the archived workspace using the host's existing lifecycle action. */
   onRestoreSession?: () => void | Promise<void>;
   onRemoveQueueItem: (itemId: string) => Promise<void>;
-  /** When provided and conversation is empty, the agent config badge becomes a selector. */
+  /** When provided and allowed, the agent config badge becomes a selector. */
   onAgentConfigChange?: (selection: AgentSelection) => void;
+  agentLockMode?: AgentLockMode;
+  effectiveAgentConfigId?: AgentConfigId;
+  effectiveAgent?: {
+    cliType: AgentConfigCliType;
+    agentType: string;
+  };
+  pendingAgentSwitch?: PendingAgentSwitchBannerInfo | null;
   /**
    * New-Session surfaces may provide complete Role semantics. Existing
    * Sessions omit this and keep the same-agent-type run-config-only behavior.
@@ -850,6 +970,10 @@ export const SessionChatInputArea = memo(
       onRestoreSession,
       onRemoveQueueItem: _onRemoveQueueItem,
       onAgentConfigChange,
+      agentLockMode,
+      effectiveAgentConfigId,
+      effectiveAgent,
+      pendingAgentSwitch = null,
       agentRoleControl,
       onAgentRoleSaved,
       initialInputText,
@@ -947,7 +1071,12 @@ export const SessionChatInputArea = memo(
         cancelNavigationDismissal.current = dismissComposerKeyboardAfterPaint(textareaRef.current);
       }
     }, [claimNavigationFocus, usesMobileKeyboardAction]);
-    const permissionDefault = useAgentPermissionDefault(session.agentConfigId);
+    const activeAgentConfigId = effectiveAgentConfigId ?? session.agentConfigId;
+    const activeCliType = effectiveAgent?.cliType ?? session.cliType;
+    const activeAgentType = effectiveAgent?.agentType ?? session.agentType;
+    const resolvedAgentLockMode: AgentLockMode =
+      agentLockMode ?? (isEmptyConversation ? 'unlocked' : 'locked');
+    const permissionDefault = useAgentPermissionDefault(activeAgentConfigId);
     const agentRoleTurnSelectionRef = useRef<SessionTurnAgentRoleSelection>(undefined);
     const selectedAgentRoleRef = useRef<AgentRole | undefined>(undefined);
     /** Readable Roles, for attributing accepted `@Role` mentions in analytics. */
@@ -1165,16 +1294,16 @@ export const SessionChatInputArea = memo(
     const scheduledSaveRef = useLatestRef(scheduled.save);
     const refreshQuota = useProviderQuotaRefresh(
       session.machineId,
-      session.agentConfigId,
+      activeAgentConfigId,
       isVisible &&
         !!quotaConfig &&
-        !!session.agentConfigId &&
-        quotaMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits?.query === true &&
+        !!activeAgentConfigId &&
+        quotaMachine?.acpCapabilities?.[activeAgentConfigId]?.rateLimits?.query === true &&
         canShowSubscriptionRateLimits({
           cliType: quotaConfig.cliType,
           agentType: quotaConfig.agentType,
           config: quotaConfig,
-          capability: quotaMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits,
+          capability: quotaMachine?.acpCapabilities?.[activeAgentConfigId]?.rateLimits,
         })
     );
     // Handle into the composer's mention machinery, for mentions that originate
@@ -2404,7 +2533,7 @@ export const SessionChatInputArea = memo(
                 inputBlocks,
                 attachments,
                 agent: {
-                  agentConfigId: session.agentConfigId ?? '',
+                  agentConfigId: activeAgentConfigId ?? '',
                   ...(selectedModeId ? { modeId: selectedModeId } : {}),
                   ...(selectedModelId ? { modelId: selectedModelId } : {}),
                   ...(configOptionValues ? { configOptionValues } : {}),
@@ -2436,9 +2565,9 @@ export const SessionChatInputArea = memo(
               promptSuggestionRef.current.markPromptSuggestionAnswered(shownPromptSuggestion);
             // A configuration picked inside a conversation is what the person
             // wants next time too. A Role's values are the Role's, not theirs.
-            if (!scheduledAt && !editing && !role && session.agentConfigId) {
+            if (!scheduledAt && !editing && !role && activeAgentConfigId) {
               const sent = agentRoleRunConfigRef.current;
-              learnAgentStartDefaults(session.agentConfigId, {
+              learnAgentStartDefaults(activeAgentConfigId, {
                 modeId: sent.modeId,
                 modelId: modelOptions.length > 0 ? sent.modelId : null,
                 configOptionValues: sent.configOptionValues,
@@ -2452,7 +2581,7 @@ export const SessionChatInputArea = memo(
               recordRecentRunConfig(
                 workspaceId,
                 {
-                  agentId: session.agentConfigId,
+                  agentId: activeAgentConfigId,
                   machineId: session.machineId,
                   modelId: face.modelId,
                   modelLabel: face.modelLabel,
@@ -2540,7 +2669,7 @@ export const SessionChatInputArea = memo(
         publishVisualAnnotationReferences,
         postHog,
         session.id,
-        session.agentConfigId,
+        activeAgentConfigId,
         session.machineId,
         sessionProjectKind,
         updatePastedTextDraftsForSession,
@@ -2629,21 +2758,15 @@ export const SessionChatInputArea = memo(
     });
     const skillAgent = useMemo(
       () =>
-        !isArchived && session.cliType && session.agentType
+        !isArchived && activeCliType && activeAgentType
           ? {
               magpieGatewayUrl: quotaConfig?.magpieGatewayUrl,
-              cliType: session.cliType,
-              agentType: session.agentType,
+              cliType: activeCliType,
+              agentType: activeAgentType,
               machineId: session.machineId,
             }
           : undefined,
-      [
-        quotaConfig?.magpieGatewayUrl,
-        isArchived,
-        session.agentType,
-        session.cliType,
-        session.machineId,
-      ]
+      [activeAgentType, activeCliType, quotaConfig?.magpieGatewayUrl, isArchived, session.machineId]
     );
     const { expand: expandPromptMentions } = useMentionPromptExpansion({
       source: isArchived ? undefined : mentionSource,
@@ -2686,8 +2809,8 @@ export const SessionChatInputArea = memo(
        run-config sheet — the footer just holds that button next to the +
        menu. Same control is used by the mobile new-chat sheet. */
     const mobileAgentSelection =
-      session.agentConfigId && session.machineId
-        ? { agentId: session.agentConfigId, machineId: session.machineId }
+      activeAgentConfigId && session.machineId
+        ? { agentId: activeAgentConfigId, machineId: session.machineId }
         : null;
     /* Existing Sessions use their exact machine/provider, run-config-only Role control.
        A not-yet-created child-tab draft supplies its own complete new-Session
@@ -2707,7 +2830,7 @@ export const SessionChatInputArea = memo(
       durableKnownSourceTurnKeys: durableAgentRoleKnownTurnKeys,
       durableRoleReady: durableAgentRoleReady,
       machineId: session.machineId,
-      agentConfigId: session.agentConfigId,
+      agentConfigId: activeAgentConfigId,
       modelOptions,
       selectedModelId,
       onModelChange,
@@ -2728,7 +2851,7 @@ export const SessionChatInputArea = memo(
     const agentConfigs = useAtomValue(getAllAgentConfigAtom);
     const compactPlaceholderName =
       selectedAgentRoleItem?.role.name ??
-      agentConfigs.find((config) => config.id === session.agentConfigId)?.name ??
+      agentConfigs.find((config) => config.id === activeAgentConfigId)?.name ??
       null;
     const selectedAgentRoleItemId = selectedAgentRoleItem?.role.id;
     const selectedAgentRoleItemRevision = selectedAgentRoleItem?.role.revision;
@@ -2779,7 +2902,7 @@ export const SessionChatInputArea = memo(
             openAgentRoleEditorForCreate(
               buildAgentRoleFormValueFromRunConfig({
                 machineId: session.machineId,
-                agentConfigId: session.agentConfigId,
+                agentConfigId: activeAgentConfigId,
                 modeId: selectedModeId,
                 modelId: modelOptions.length > 0 ? selectedModelId : null,
                 configOptionValues,
@@ -2792,7 +2915,7 @@ export const SessionChatInputArea = memo(
         modelOptions.length,
         selectedModelId,
         selectedModeId,
-        session.agentConfigId,
+        activeAgentConfigId,
         session.machineId,
         effectiveAgentRoleControl,
       ]
@@ -2823,7 +2946,7 @@ export const SessionChatInputArea = memo(
         disabled={submissionPending}
         agentSelection={mobileAgentSelection}
         allowedMachineIds={session.machineId ? [session.machineId] : []}
-        agentLocked={!isEmptyConversation}
+        agentLockMode={resolvedAgentLockMode}
         onAgentConfigChange={onAgentConfigChange}
         modelOptions={modelOptions}
         selectedModelId={selectedModelId}
@@ -2834,7 +2957,7 @@ export const SessionChatInputArea = memo(
         configOptionSelectors={configOptionSelectors}
         configOptionValues={configOptionValues}
         onConfigOptionChange={onConfigOptionChange}
-        fallbackAgent={{ cliType: session.cliType, agentType: session.agentType }}
+        fallbackAgent={{ cliType: activeCliType, agentType: activeAgentType }}
         agentRoles={agentRolesProp}
       />
     ) : null;
@@ -2857,13 +2980,13 @@ export const SessionChatInputArea = memo(
               : undefined
           }
           agentSelection={
-            session.agentConfigId && session.machineId
-              ? { agentId: session.agentConfigId, machineId: session.machineId }
+            activeAgentConfigId && session.machineId
+              ? { agentId: activeAgentConfigId, machineId: session.machineId }
               : null
           }
           allowedMachineIds={desktopAgentMachineIds}
-          agentLocked={!isEmptyConversation}
-          fallbackAgent={{ cliType: session.cliType, agentType: session.agentType }}
+          agentLockMode={resolvedAgentLockMode}
+          fallbackAgent={{ cliType: activeCliType, agentType: activeAgentType }}
           onAgentConfigChange={onAgentConfigChange}
           modelOptions={modelOptions}
           selectedModelId={selectedModelId}
@@ -2911,8 +3034,8 @@ export const SessionChatInputArea = memo(
           onRefreshQuota={refreshQuota}
           contextWindowUsage={session.contextWindowUsage}
           rateLimits={rateLimits}
-          agentType={session.agentType}
-          agentConfigId={session.agentConfigId}
+          agentType={activeAgentType}
+          agentConfigId={activeAgentConfigId}
           modelId={selectedModelId}
           modelLabel={selectedModelLabel}
           isContextCompacting={isContextCompacting}
@@ -3163,6 +3286,8 @@ export const SessionChatInputArea = memo(
         headerStrip={
           queueEdit ? (
             <QueueEditBanner sessionId={session.id} edit={queueEdit} onCancel={cancelQueueEdit} />
+          ) : pendingAgentSwitch ? (
+            <AgentSwitchBanner switchInfo={pendingAgentSwitch} />
           ) : undefined
         }
       />

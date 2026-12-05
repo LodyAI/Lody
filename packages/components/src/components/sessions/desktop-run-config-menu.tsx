@@ -33,6 +33,7 @@ import { getModeIcon as getPermissionModeIcon } from '@/components/chat/chat-lan
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { StackedZapIcon } from '@/components/icons/stacked-zap-icon';
 import { ComposerAgentRolePanel } from '@/components/sessions/composer-agent-role-panel';
+import type { AgentLockMode } from '@/lib/session-agent-switch';
 import {
   RecentRunConfigMenuGroup,
   type RecentRunConfigItem,
@@ -538,7 +539,7 @@ export type DesktopRunConfigMenuProps = {
   emptyAgentLabel?: string;
   /** Keep the whole run-config menu inert and explain why on hover/focus. */
   disabledReason?: string;
-  agentLocked?: boolean;
+  agentLockMode?: AgentLockMode;
   fallbackAgent?: {
     cliType?: AgentConfigCliType | null;
     agentType?: string | null;
@@ -598,7 +599,7 @@ export function DesktopRunConfigMenu({
   showAgentNameInTrigger = false,
   emptyAgentLabel,
   disabledReason,
-  agentLocked = false,
+  agentLockMode = 'unlocked',
   fallbackAgent,
   onAgentConfigChange,
   modelOptions,
@@ -670,7 +671,8 @@ export function DesktopRunConfigMenu({
         : null,
     [agentSelection, selectableAgentConfigs]
   );
-  const isAgentLocked = agentLocked || onAgentConfigChange == null || agentOptions.length === 0;
+  const isAgentLocked =
+    agentLockMode === 'locked' || onAgentConfigChange == null || agentOptions.length === 0;
 
   /* Model (free-standing modelOptions first, else the model config selector). */
   const modelConfigSelector: AcpSelectConfigOptionSelector | undefined = modelSelectors[0];
@@ -1072,7 +1074,7 @@ export function DesktopRunConfigMenu({
             const selectedLabel =
               selector.options.find((option) => option.value === selectedValue)?.label ??
               selectedValue;
-            const locked = selector.configId === 'agent_preset' && agentLocked;
+            const locked = selector.configId === 'agent_preset' && agentLockMode !== 'unlocked';
             return (
               <Menu.Submenu key={selector.configId}>
                 <ValueSubTrigger label={selector.label} value={selectedLabel} disabled={locked} />

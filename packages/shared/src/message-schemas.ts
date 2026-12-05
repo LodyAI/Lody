@@ -33,7 +33,7 @@ import {
   type SessionTurnInputConfig,
 } from './ai';
 import { SESSION_GOAL_ACTIONS } from './goal';
-import type { AgentRoleId, SessionId } from './ids';
+import type { AgentConfigId, AgentRoleId, SessionId } from './ids';
 import type { ProjectRef } from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
 import { AnyRpcSecretPublicKeySchema } from './rpc-secret';
@@ -52,6 +52,9 @@ import {
 const SharedStringSchema = z.string();
 const SharedOptionalStringSchema = SharedStringSchema.optional();
 const SharedTrimmedNonEmptyStringSchema = SharedStringSchema.trim().min(1);
+const TrimmedAgentConfigIdSchema = SharedTrimmedNonEmptyStringSchema.transform(
+  (value) => value as AgentConfigId
+);
 
 export const SessionIdSchema = z.string().transform((value) => value as SessionId);
 export const MachineIdSchema = z.string();
@@ -66,6 +69,14 @@ export const SessionPendingAcpForkSchema = z
       (value) => value as ACPSessionId
     ),
     forkSessionTurnId: SharedTrimmedNonEmptyStringSchema,
+  })
+  .strict();
+
+export const SessionPendingAgentSwitchHandoverSchema = z
+  .object({
+    triggerUserTurnId: SharedTrimmedNonEmptyStringSchema,
+    acpSessionId: SharedTrimmedNonEmptyStringSchema.transform((value) => value as ACPSessionId),
+    expectedPriorHistory: z.boolean().optional(),
   })
   .strict();
 
@@ -433,6 +444,7 @@ export const ACPTurnConfigSchema = z
   .object({
     prompt: SharedStringSchema,
     inputBlocks: SessionInputBlocksSchema.optional(),
+    agentConfigId: TrimmedAgentConfigIdSchema.optional(),
     cliType: AgentConfigCliTypeSchema,
     agentType: SharedTrimmedNonEmptyStringSchema,
     modeId: SharedOptionalStringSchema,
@@ -522,6 +534,11 @@ export const normalizeSessionTurnInputConfig = (
     throw new Error('Invalid local attachment input');
   if (inputBlocks) {
     normalized.inputBlocks = inputBlocks;
+  }
+
+  const agentConfigId = trimOptionalString(record.agentConfigId);
+  if (agentConfigId) {
+    normalized.agentConfigId = agentConfigId as AgentConfigId;
   }
 
   const cliType = maybeParseField(AgentConfigCliTypeSchema, record.cliType);
@@ -4127,6 +4144,24 @@ export const SessionForkOriginMetaSchema = z.object({
   sourceTitle: SharedStringSchema,
 });
 
+export const AgentSwitchedMetaSchema = z.object({
+  fromAgentConfigId: TrimmedAgentConfigIdSchema.optional(),
+  fromCliType: AgentConfigCliTypeSchema.optional(),
+  fromAgentType: SharedTrimmedNonEmptyStringSchema.optional(),
+  fromAgentName: SharedStringSchema.trim()
+    .transform((value) => value || undefined)
+    .optional(),
+  toAgentConfigId: TrimmedAgentConfigIdSchema.optional(),
+  toCliType: AgentConfigCliTypeSchema,
+  toAgentType: SharedTrimmedNonEmptyStringSchema,
+  toAgentName: SharedStringSchema.trim()
+    .transform((value) => value || undefined)
+    .optional(),
+  truncated: z.boolean().optional(),
+  messagesIncluded: z.number().int().nonnegative().optional(),
+  messagesOmitted: z.number().int().nonnegative().optional(),
+});
+
 export const SystemNoticeSchema = z.discriminatedUnion('name', [
   z.object({
     type: z.literal('system_notice'),
@@ -4172,6 +4207,11 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     type: z.literal('system_notice'),
     name: z.literal('session_fork_origin'),
     meta: SessionForkOriginMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('agent_switched'),
+    meta: AgentSwitchedMetaSchema.optional(),
   }),
 ]);
 

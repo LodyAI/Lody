@@ -1,0 +1,442 @@
+import { describe, expect, it } from '@effect/vitest';
+import type {
+  ACPSessionId,
+  AgentConfigId,
+  AgentSwitchedMeta,
+  MachineId,
+  ReplayPromptResult,
+  SessionId,
+  SessionMeta,
+  WorkspaceId,
+} from '@lody/shared';
+import type { HistoryQueryRow, SessionTurnRead } from '@lody/shared/session-data';
+import { Cause, Effect, Exit, Fiber } from 'effect';
+import { TestClock } from 'effect/testing';
+import {
+  AgentSwitchCommitError,
+  AgentSwitchHistorySyncError,
+  AgentSwitchValidationError,
+  CONTEXT_FREE_RESTORE_MESSAGE,
+  applySwitchLaunchOverlay,
+  buildAgentSwitchedHistoryEntry,
+  commitTurnHandover,
+  prepareTurnHandover,
+  shouldRetireMountedSessionForAgentIdentity,
+  type TurnHandoverCommitPorts,
+  type TurnHandoverPlan,
+  type TurnHandoverPreparePorts,
+} from './session-agent-switch';
+import type { AgentConfigLaunchFields } from './session-launch-config-resolver';
+import type { SessionConfig } from './types';
+
+const sessionId = 'session-switch-unit' as SessionId;
+const machineId = 'machine-1' as MachineId;
+const workspaceId = 'ws-1' as WorkspaceId;
+const codexConfigId = 'cfg-codex' as AgentConfigId;
+const claudeConfigId = 'cfg-claude' as AgentConfigId;
+
+const baseMeta: SessionMeta = {
+  id: sessionId,
+  machineId,
+  userId: 'user-1',
+  createdAt: '2026-10-01T00:00:00.000Z',
+  agentConfigId: codexConfigId,
+  cliType: 'builtin',
+  agentType: 'codex',
+  acpSessionId: 'acp-codex-1' as ACPSessionId,
+};
+
+const sampleReplay: ReplayPromptResult = {
+  promptText: 'Prior summary',
+  noticeMeta: {
+    toCliType: 'builtin',
+    toAgentType: 'claude',
+    messagesIncluded: 2,
+    messagesOmitted: 0,
+  },
+  stats: {
+    messagesIncluded: 2,
+    messagesOmitted: 0,
+    totalChars: 13,
+    truncated: false,
+    filesReferenced: [],
+    terminalOmitted: false,
+    terminalTailApplied: false,
+  },
+};
+
+const makeTargetConfig = (
+  overrides: Partial<AgentConfigLaunchFields> = {}
+): AgentConfigLaunchFields => ({
+  id: claudeConfigId,
+  machineId,
+  name: 'Claude Code',
+  cliType: 'builtin',
+  agentType: 'claude',
+  env: { TARGET_ENV: '1' },
+  customAcp: undefined,
+  runtimeOverrides: undefined,
+  magpieGatewayUrl: undefined,
+  codexAuth: undefined,
+  ...overrides,
+});
+
+const makePreparePorts = (options: {
+  configs?: Record<string, AgentConfigLaunchFields | null>;
+  history?: HistoryQueryRow[];
+  preBoundaryHistory?: HistoryQueryRow[];
+  readTurn?: (turnId: string) => Promise<SessionTurnRead>;
+  replay?: ReplayPromptResult;
+}): TurnHandoverPreparePorts => {
+  const configs = options.configs ?? {
+    [codexConfigId]: {
+      id: codexConfigId,
+      machineId,
+      name: 'Codex',
+      cliType: 'builtin',
+      agentType: 'codex',
+      env: undefined,
+      customAcp: undefined,
+      runtimeOverrides: undefined,
+      magpieGatewayUrl: undefined,
+      codexAuth: undefined,
+    },
+    [claudeConfigId]: makeTargetConfig(),
+  };
+
+  return {
+    sessionId,
+    machineId,
+    workspaceId,
+    workspaceDocument: {
+      repo: {
+        async openFlockDoc() {
+          throw new Error('unexpected flock open');
+        },
+      },
+      async getAgentConfigById(id) {
+        return configs[id] ?? null;
+      },
+    },
+    logger: { debug: () => undefined },
+    async getSessionHistoryQuery() {
+      return options.history ?? [];
+    },
+    async readTurn(turnId) {
+      if (options.readTurn) return options.readTurn(turnId);
+      return { state: 'missing' } as SessionTurnRead;
+    },
+    async waitForReplayableHistory() {
+      return options.preBoundaryHistory ?? options.history ?? [];
+    },
+    async buildAgentSwitchReplay() {
+      return options.replay ?? sampleReplay;
+    },
+  };
+};
+
+describe('session-agent-switch', () => {
+  it.each([
+    ['missing target config', null],
+    ['missing machine binding', makeTargetConfig({ machineId: undefined })],
+    ['foreign machine binding', makeTargetConfig({ machineId: 'machine-2' as MachineId })],
+    ['incomplete provider identity', makeTargetConfig({ agentType: undefined })],
+    ['provider identity mismatch', makeTargetConfig({ agentType: 'gemini' })],
+  ])('rejects invalid switch target fail-closed (%s)', async (_label, targetConfig) => {
+    const exit = await Effect.runPromiseExit(
+      prepareTurnHandover({
+        meta: baseMeta,
+        acpSessionConfig: {
+          agentConfigId: claudeConfigId,
+          cliType: 'builtin',
+          agentType: 'claude',
+        },
+        executionUserTurnId: 'u-2',
+        ports: makePreparePorts({
+          configs: { [claudeConfigId]: targetConfig },
+        }),
+      })
+    );
+
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const failure = Cause.squash(exit.cause);
+      expect(failure).toBeInstanceOf(AgentSwitchValidationError);
+    }
+  });
+
+  it('rejects a context-free switch when prior history is expected but unsynced', async () => {
+    const exit = await Effect.runPromiseExit(
+      prepareTurnHandover({
+        meta: baseMeta,
+        acpSessionConfig: {
+          agentConfigId: claudeConfigId,
+          cliType: 'builtin',
+          agentType: 'claude',
+        },
+        executionUserTurnId: 'u-2',
+        ports: makePreparePorts({
+          preBoundaryHistory: [{ id: 'u-2', role: 'user', items: [] }],
+        }),
+      })
+    );
+
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const failure = Cause.squash(exit.cause);
+      expect(failure).toBeInstanceOf(AgentSwitchHistorySyncError);
+      expect((failure as AgentSwitchHistorySyncError).message).toBe(CONTEXT_FREE_RESTORE_MESSAGE);
+    }
+  });
+
+  it('reads full notice turn on recovery so empty index rows preserve expectedPriorHistory', async () => {
+    const noticeMeta: AgentSwitchedMeta = {
+      toCliType: 'builtin',
+      toAgentType: 'claude',
+      toAgentConfigId: claudeConfigId,
+      messagesIncluded: 2,
+    };
+    const pendingMeta: SessionMeta = {
+      ...baseMeta,
+      agentConfigId: claudeConfigId,
+      cliType: 'builtin',
+      agentType: 'claude',
+      acpSessionId: 'acp-claude-1' as ACPSessionId,
+      pendingAgentSwitchHandover: {
+        triggerUserTurnId: 'u-2',
+        acpSessionId: 'acp-claude-1' as ACPSessionId,
+      },
+    };
+
+    const ports = makePreparePorts({
+      history: [{ id: 'agent-switched:u-2', role: 'system', items: [] }],
+      preBoundaryHistory: [{ id: 'u-2', role: 'user', items: [] }],
+      readTurn: async (turnId) =>
+        ({
+          state: 'ready',
+          turn: buildAgentSwitchedHistoryEntry(noticeMeta, 1_000, 'u-2') as never,
+          turnId,
+        }) as SessionTurnRead,
+    });
+
+    const syncBlockedExit = await Effect.runPromiseExit(
+      prepareTurnHandover({
+        meta: pendingMeta,
+        acpSessionConfig: {
+          agentConfigId: claudeConfigId,
+          cliType: 'builtin',
+          agentType: 'claude',
+        },
+        executionUserTurnId: 'u-2',
+        ports,
+      })
+    );
+
+    expect(Exit.isFailure(syncBlockedExit)).toBe(true);
+    if (Exit.isFailure(syncBlockedExit)) {
+      const failure = Cause.squash(syncBlockedExit.cause);
+      expect(failure).toBeInstanceOf(AgentSwitchHistorySyncError);
+    }
+  });
+
+  it('requests clearing stale handover markers once the trigger turn is consumed or unknown', async () => {
+    const pendingMeta: SessionMeta = {
+      ...baseMeta,
+      agentConfigId: claudeConfigId,
+      cliType: 'builtin',
+      agentType: 'claude',
+      acpSessionId: 'acp-claude-1' as ACPSessionId,
+      pendingAgentSwitchHandover: {
+        triggerUserTurnId: 'u-2',
+        acpSessionId: 'acp-claude-1' as ACPSessionId,
+      },
+    };
+
+    const plan = await Effect.runPromise(
+      prepareTurnHandover({
+        meta: pendingMeta,
+        acpSessionConfig: {
+          agentConfigId: claudeConfigId,
+          cliType: 'builtin',
+          agentType: 'claude',
+        },
+        executionUserTurnId: 'u-3',
+        ports: makePreparePorts({
+          history: [{ id: 'u-2', role: 'user', status: 'delivery_unknown', items: [] }],
+        }),
+      })
+    );
+
+    expect(plan).toEqual({
+      kind: 'none',
+      clearStaleHandoverMarker: true,
+    });
+  });
+
+  it.effect(
+    'rolls back a newly written notice on interruption or pre-meta failure, but keeps it after meta commits',
+    () =>
+      Effect.gen(function* () {
+        const switchPlan: Extract<TurnHandoverPlan, { readonly kind: 'switch' }> = {
+          kind: 'switch',
+          triggerUserTurnId: 'u-2',
+          targetAgentConfigId: claudeConfigId,
+          cliType: 'builtin',
+          agentType: 'claude',
+          fromMeta: baseMeta,
+          toAgentName: 'Claude Code',
+          launchOverlay: { agentConfigId: claudeConfigId },
+          replay: sampleReplay,
+          expectedPriorHistory: true,
+        };
+
+        let notifyEnteredMeta!: () => void;
+        const enteredMeta = new Promise<void>((resolve) => {
+          notifyEnteredMeta = resolve;
+        });
+        const rolledBack: string[] = [];
+        const warnings: string[] = [];
+        const interruptPorts: TurnHandoverCommitPorts = {
+          sessionId,
+          now: () => 1_000,
+          async writeNotice() {},
+          async removeNotice(turnId) {
+            rolledBack.push(turnId);
+          },
+          commitSwitchedAgentMeta() {
+            notifyEnteredMeta();
+            return new Promise<void>(() => undefined);
+          },
+          async persistPendingChanges() {},
+          logWarn: (msg) => warnings.push(msg),
+        };
+
+        const interruptedFiber = yield* Effect.forkChild(
+          Effect.exit(
+            commitTurnHandover({
+              plan: switchPlan,
+              acpSessionId: 'acp-claude-1' as ACPSessionId,
+              ports: interruptPorts,
+            })
+          )
+        );
+        yield* Effect.promise(() => enteredMeta);
+        yield* Fiber.interrupt(interruptedFiber);
+        const interruptedExit = yield* Fiber.await(interruptedFiber);
+        expect(Exit.isSuccess(interruptedExit)).toBe(false);
+        expect(rolledBack).toEqual(['agent-switched:u-2']);
+        expect(warnings).toEqual([]);
+
+        let committedPayload:
+          | Parameters<TurnHandoverCommitPorts['commitSwitchedAgentMeta']>[0]
+          | null = null;
+        const postCommitRolledBack: string[] = [];
+        const postCommitExit = yield* Effect.promise(() =>
+          Effect.runPromiseExit(
+            commitTurnHandover({
+              plan: switchPlan,
+              acpSessionId: 'acp-claude-2' as ACPSessionId,
+              ports: {
+                sessionId,
+                now: () => 2_000,
+                async writeNotice() {},
+                async removeNotice(turnId) {
+                  postCommitRolledBack.push(turnId);
+                },
+                async commitSwitchedAgentMeta(args) {
+                  committedPayload = args;
+                },
+                async persistPendingChanges() {
+                  throw new Error('flush failed after meta commit');
+                },
+                logWarn: (msg) => warnings.push(msg),
+              },
+            })
+          )
+        );
+        expect(Exit.isFailure(postCommitExit)).toBe(true);
+        expect(committedPayload?.pendingAgentSwitchHandover).toEqual({
+          triggerUserTurnId: 'u-2',
+          acpSessionId: 'acp-claude-2',
+          expectedPriorHistory: true,
+        });
+        expect(postCommitRolledBack).toEqual([]);
+
+        const timeoutWarnings: string[] = [];
+        const timedOutFiber = yield* Effect.forkChild(
+          Effect.exit(
+            commitTurnHandover({
+              plan: switchPlan,
+              acpSessionId: 'acp-claude-3' as ACPSessionId,
+              ports: {
+                sessionId,
+                now: () => 3_000,
+                async writeNotice() {},
+                removeNotice() {
+                  return new Promise<void>(() => undefined);
+                },
+                async commitSwitchedAgentMeta() {
+                  throw new Error('meta failed');
+                },
+                async persistPendingChanges() {},
+                logWarn: (msg) => timeoutWarnings.push(msg),
+              },
+            })
+          )
+        );
+        yield* TestClock.adjust('6 seconds');
+        const timedOutExit = yield* Fiber.join(timedOutFiber);
+        expect(Exit.isFailure(timedOutExit)).toBe(true);
+        if (Exit.isFailure(timedOutExit)) {
+          expect(Cause.squash(timedOutExit.cause)).toBeInstanceOf(AgentSwitchCommitError);
+        }
+        expect(timeoutWarnings).toHaveLength(1);
+        expect(timeoutWarnings[0]).toContain('Timed out rolling back agent-switched notice');
+      })
+  );
+
+  it('retires mounted sessions symmetrically and applies switch launch overlays cleanly', () => {
+    expect(
+      shouldRetireMountedSessionForAgentIdentity(
+        { agentConfigId: claudeConfigId, cliType: 'builtin', agentType: 'codex' },
+        { agentConfigId: undefined, cliType: 'builtin', agentType: 'codex' },
+        { cliType: 'builtin', agentType: 'codex' }
+      )
+    ).toBe(true);
+
+    expect(
+      shouldRetireMountedSessionForAgentIdentity(
+        { agentConfigId: codexConfigId, cliType: 'builtin', agentType: 'codex' },
+        {
+          ...baseMeta,
+          pendingAgentSwitchHandover: {
+            triggerUserTurnId: 'u-2',
+            acpSessionId: 'acp-claude-1' as ACPSessionId,
+          },
+        },
+        { agentConfigId: codexConfigId, cliType: 'builtin', agentType: 'codex' }
+      )
+    ).toBe(true);
+
+    const sessionConfig: Pick<
+      SessionConfig,
+      'agentConfigId' | 'codexAuth' | 'env' | 'customAcp' | 'runtimeOverrides' | 'magpieGatewayUrl'
+    > = {
+      agentConfigId: codexConfigId,
+      env: { OLD: '1' },
+    };
+    applySwitchLaunchOverlay(
+      sessionConfig,
+      { agentConfigId: claudeConfigId, env: { NEW: '2' } },
+      { customAcp: { command: 'fallback-acp', args: [] } }
+    );
+    expect(sessionConfig).toEqual({
+      agentConfigId: claudeConfigId,
+      codexAuth: undefined,
+      env: { NEW: '2' },
+      customAcp: { command: 'fallback-acp', args: [] },
+      runtimeOverrides: undefined,
+      magpieGatewayUrl: undefined,
+    });
+  });
+});

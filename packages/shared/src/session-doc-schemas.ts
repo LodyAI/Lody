@@ -16,6 +16,7 @@ import { schema } from 'loro-mirror';
 import type {
   ACPSessionId,
   AgentConfigCliType,
+  AgentConfigId,
   AgentRoleId,
   IssuePRMention,
   MessageContent,
@@ -284,6 +285,7 @@ const acpSessionConfigSchema = schema
     {
       prompt: schema.String(),
       inputBlocks: schema.Any({ required: false }),
+      agentConfigId: schema.String<AgentConfigId>({ required: false }),
       cliType: schema.String<AgentConfigCliType>(),
       agentType: schema.String(),
       modeId: schema.String({ required: false }),
@@ -413,7 +415,10 @@ export const messageQueueItemSchema = schema.LoroMap({
   acpSessionConfig: acpSessionConfigSchema,
   /** Optional origin metadata preserved when the queued item promotes to history. */
   author: schema.Any({ required: false }),
-  derivedFrom: schema.LoroMap({sessionId:schema.String(),userTurnId:schema.String()},{required:false}),
+  derivedFrom: schema.LoroMap(
+    { sessionId: schema.String(), userTurnId: schema.String() },
+    { required: false }
+  ),
   /** Encrypted only: the author's signed execution intent; promotion copies it. */
   e2eeIntent: schema.String({ required: false }),
 });

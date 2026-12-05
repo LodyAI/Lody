@@ -90,6 +90,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
   sessionTitleRegeneration: 'sessionTitleRegeneration',
+  sessionAgentSwitch: 'sessionAgentSwitch',
 } as const;
 
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
@@ -193,6 +194,8 @@ export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
 /** Daemon answers `session/generate-title` to draft a title from recent session history. */
 export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
+/** Daemon supports switching to another Agent Config on the same machine for the next turn. */
+export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 
 type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -357,6 +360,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2]: RPC_SECRET_V2_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch]: SESSION_AGENT_SWITCH_PROTOCOL_VERSION,
 };
 
 /**
@@ -904,5 +908,15 @@ export function machineSupportsSessionTitleRegeneration(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration,
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionAgentSwitch(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
+    SESSION_AGENT_SWITCH_PROTOCOL_VERSION
   );
 }

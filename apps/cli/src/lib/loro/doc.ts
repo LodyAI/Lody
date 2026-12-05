@@ -473,7 +473,8 @@ export type LoroRepoPersistReason =
   | 'session-fork-commit'
   | 'session-fork-rollback'
   | 'session-edit-and-resend-commit'
-  | 'session-edit-and-resend-rollback';
+  | 'session-edit-and-resend-rollback'
+  | 'agent-switch-handover';
 
 /**
  * Upper bound for keeping a transient read's room joined while its first sync
@@ -4555,6 +4556,62 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       await this.markHistoryAsSeen(read.turn.id);
       return;
     }
+  }
+
+  async clearAcpRuntimeConfig(preserveAcpSessionId?: ACPSessionId): Promise<void> {
+    const next = this.acpRuntimeConfigPatchSerial.then(async () => {
+      if (!this.mirror) return;
+      const state = this.mirror.getState();
+      if (!state || state.acpRuntimeConfig === undefined) return;
+      if (preserveAcpSessionId && state.acpRuntimeConfig.acpSessionId === preserveAcpSessionId) {
+        return;
+      }
+      this.mirror.setState((prev) => {
+        prev.acpRuntimeConfig = undefined;
+        return prev;
+      });
+    });
+    this.acpRuntimeConfigPatchSerial = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  async commitAgentSwitch(args: {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: AgentType;
+    acpSessionId: ACPSessionId;
+    pendingAgentSwitchHandover?: SessionMeta['pendingAgentSwitchHandover'];
+  }): Promise<void> {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const current = await withSlowOperationWarning(
+      this.repo.getDocMeta(this.roomId),
+      this.logger,
+      'repo.getDocMeta',
+      this.sessionId
+    );
+    if (isLoroRepoDocDeleted(current)) {
+      this.logger.debug(`[${this.sessionId}] commitAgentSwitch: doc deleted, skipping`);
+      return;
+    }
+    await withSlowOperationWarning(
+      this.repo.upsertDocMeta(this.roomId, {
+        ...(args.agentConfigId !== undefined ? { agentConfigId: args.agentConfigId } : {}),
+        cliType: args.cliType,
+        agentType: args.agentType,
+        acpSessionId: args.acpSessionId,
+        pendingAcpFork: undefined,
+        pendingAgentSwitchHandover: args.pendingAgentSwitchHandover,
+      }),
+      this.logger,
+      'repo.upsertDocMeta(commitAgentSwitch)',
+      this.sessionId
+    );
+    await this.clearAcpRuntimeConfig(args.acpSessionId);
   }
 
   async setACPSessionId(acpSessionId: ACPSessionId) {

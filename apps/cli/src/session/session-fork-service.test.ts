@@ -1502,3 +1502,31 @@ it('preserves direct local file payloads in a same-machine fork', async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('rejects forking an earlier turn followed by an agent_switched notice', async () => {
+  const switchedHistory: SessionHistoryInput[] = [
+    ...sourceHistory,
+    {
+      id: 'switch-notice-1',
+      timestamp: '2026-07-27T00:00:02.000Z',
+      role: 'system',
+      items: [
+        {
+          type: 'system_notice',
+          name: 'agent_switched',
+          meta: { toCliType: 'builtin', toAgentType: 'claude' },
+        },
+      ],
+      fileDiff: [],
+      read: true,
+    },
+  ];
+  const harness = createForkHarness(undefined, {
+    sourceHistory: switchedHistory,
+  });
+  const result = await harness.service.fork(forkSpec);
+  expect(result).toMatchObject({
+    success: false,
+    error: { code: 'SOURCE_TURN_NOT_FORKABLE' },
+  });
+});

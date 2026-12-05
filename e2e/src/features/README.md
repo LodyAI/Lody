@@ -1,6 +1,6 @@
 # Feature index
 
-The active suite contains 30 scenarios: 6 `@P0` smoke journeys and 24 `@P1` deeper journeys.
+The active suite contains 31 scenarios: 6 `@P0` smoke journeys and 25 `@P1` deeper journeys.
 
 | Feature                             | Scope                                                                                          |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -14,6 +14,7 @@ The active suite contains 30 scenarios: 6 `@P0` smoke journeys and 24 `@P1` deep
 | `mcp-catalog.feature`               | Workspace MCP creation, explicit Turn selection, live edit reconfiguration, and deletion       |
 | `project-lifecycle.feature`         | Local project add, selection, removal, and original-directory safety                           |
 | `project-reopen.feature`            | Cross-surface project switching and duplicate-folder identity preservation                     |
+| `session-agent-switch.feature`      | In-place mid-session Agent switch, Revert, sanitized replay, divider, and Fork/Edit gates      |
 | `session-follow-up.feature`         | Consecutive follow-ups to an idle Session dispatch once each, in order                         |
 | `session-queue.feature`             | Queued follow-up removal and ordered dispatch through a scripted ACP                           |
 | `turn-lifecycle.feature`            | Permission approval, Agent crash release, and follow-up admission after a desktop cold restart |

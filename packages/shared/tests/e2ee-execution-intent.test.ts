@@ -222,4 +222,42 @@ describe('encrypted execution intent', () => {
     expect(scheduleDeclarationMessageId()).toBe('definition');
     expect(scheduleDeclarationMessageId('ab'.repeat(32))).toBe(`manual:${'ab'.repeat(32)}`);
   });
+
+  it('commits agentConfigId into the execution digest when provided', () => {
+    const legacyPayload = {
+      inputBlocks: [{ type: 'text', text: 'Synthetic signed input' }] as const,
+      cliType: 'builtin' as const,
+      agentType: 'claude',
+    };
+    const withoutAgentConfig = buildSessionTurnInputConfig(legacyPayload);
+    expect('agentConfigId' in withoutAgentConfig).toBe(false);
+    expect(turnExecutionDigest({ inputConfig: withoutAgentConfig })).toBe(
+      turnExecutionDigest({
+        inputConfig: {
+          prompt: 'Synthetic signed input',
+          inputBlocks: [{ type: 'text', text: 'Synthetic signed input' }],
+          cliType: 'builtin',
+          agentType: 'claude',
+        },
+      })
+    );
+
+    const configWithAgent = buildSessionTurnInputConfig({
+      ...legacyPayload,
+      agentConfigId: 'cfg-claude-1' as never,
+    });
+    const configOtherAgent = buildSessionTurnInputConfig({
+      ...legacyPayload,
+      agentConfigId: 'cfg-claude-2' as never,
+    });
+    expect(turnExecutionDigest({ inputConfig: configWithAgent })).not.toBe(
+      turnExecutionDigest({ inputConfig: withoutAgentConfig })
+    );
+    expect(turnExecutionDigest({ inputConfig: configWithAgent })).not.toBe(
+      turnExecutionDigest({ inputConfig: configOtherAgent })
+    );
+    expect(turnExecutionContent({ inputConfig: configWithAgent })).toContain(
+      '"agentConfigId":"cfg-claude-1"'
+    );
+  });
 });

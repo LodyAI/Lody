@@ -4,15 +4,18 @@ import { Loro, LoroDoc, LoroList, LoroMap, LoroText } from 'loro-crdt';
 import { Mirror, schema } from 'loro-mirror';
 
 import {
+  CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   getLoroStreamIdForDocId,
   getSessionIdFromRoomId,
   isSessionDocRoomId,
+  machineSupportsSessionAgentSwitch,
   type WorkspaceId,
 } from '../src';
 import { sessionDocSchema } from '../src/session-doc-schemas';
 import type { MessageQueueItem } from '../src/schema';
 import { createSessionControlPlaneMirror } from '../src/session-control-plane';
 import { createSessionMirror as createProductionSessionMirror } from '../src/session-mirror';
+import { resolveEditableTail } from '../src/session-data';
 
 import type { SessionId } from '../src/ids';
 
@@ -251,5 +254,52 @@ describe('createSessionControlPlaneMirror', () => {
     expect(remaining).toHaveLength(1);
     expect(remaining[0]?.task).toBe('second');
     mirror.dispose();
+  });
+
+  it('bounds editable tails at agent_switched notices and advertises sessionAgentSwitch capability', () => {
+    expect(
+      machineSupportsSessionAgentSwitch({
+        protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      })
+    ).toBe(true);
+    expect(machineSupportsSessionAgentSwitch({ protocolCapabilities: {} })).toBe(false);
+
+    const switchBoundary = [
+      { id: 'u-1', role: 'user' as const },
+      { id: 'a-1', role: 'assistant' as const, finished: true, acpTurnId: 'acp-turn-1' },
+      {
+        id: 'notice-1',
+        role: 'system' as const,
+        items: [
+          {
+            type: 'system_notice',
+            name: 'agent_switched',
+            meta: { toCliType: 'builtin', toAgentType: 'claude' },
+          },
+        ],
+      },
+      { id: 'u-2', role: 'user' as const },
+    ];
+    expect(resolveEditableTail(switchBoundary, 'u-2')).toBeNull();
+    expect(
+      resolveEditableTail(
+        [
+          { id: 'u-1', role: 'user' as const },
+          { id: 'a-1', role: 'assistant' as const, finished: true, acpTurnId: 'acp-turn-1' },
+          { id: 'agent-switched:u-2', role: 'system' as const },
+          { id: 'u-2', role: 'user' as const },
+        ],
+        'u-2'
+      )
+    ).toBeNull();
+
+    const postSwitchEditable = [
+      ...switchBoundary,
+      { id: 'a-2', role: 'assistant' as const, finished: true, acpTurnId: 'acp-turn-2' },
+      { id: 'u-3', role: 'user' as const },
+    ];
+    expect(resolveEditableTail(postSwitchEditable, 'u-3')).toMatchObject({
+      forkTurnId: 'acp-turn-2',
+    });
   });
 });

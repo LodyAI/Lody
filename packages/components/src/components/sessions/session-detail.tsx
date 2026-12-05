@@ -1801,12 +1801,12 @@ const SessionDetail = ({
   // Active session doc sync state for the visible top headers. The header
   // spinner only covers active catch-up (degraded states surface in the
   // composer status strip), with a short delay against session-switch flicker.
-  const { syncState: activeSessionDocSyncState } = useSessionDocSyncState(
-    activeSessionTabId ?? sessionId,
-    {
-      enabled: activeSessionTabId !== null,
-    }
-  );
+  const {
+    syncState: activeSessionDocSyncState,
+    forkBlockedByAgentSwitch: activeTabDocForkBlockedByAgentSwitch,
+  } = useSessionDocSyncState(activeSessionTabId ?? sessionId, {
+    enabled: activeSessionTabId !== null,
+  });
   const activeSessionDocIsSyncing = useDelayedFlag(
     activeSessionTabId !== null && isSyncingRoomSyncState(activeSessionDocSyncState),
     400
@@ -1818,6 +1818,9 @@ const SessionDetail = ({
   const { canForkSession, canForkSessionToWorktree } = useSessionForkCapabilities(
     activeSessionMachineId,
     sessionMachine?.acpCapabilities
+  );
+  const isActiveTabForkBlockedByAgentSwitch = Boolean(
+    activeTabSession && activeTabDocForkBlockedByAgentSwitch
   );
   // `useResolvedMachineMeta` already merged the Machine Flock local-project rows
   // (honouring deletions) into `sessionMachine`; do not re-scan the raw rows.
@@ -4547,6 +4550,7 @@ const SessionDetail = ({
       if (
         !sourceSession ||
         !canForkSession(sourceSession) ||
+        isActiveTabForkBlockedByAgentSwitch ||
         forkController.getForkingTurnId(sourceSession.id)
       ) {
         return;
@@ -4567,6 +4571,7 @@ const SessionDetail = ({
       activeTabSession,
       activeTabSessionId,
       canForkSession,
+      isActiveTabForkBlockedByAgentSwitch,
       forkController.getForkingTurnId,
       forkController.startFork,
       t,
@@ -4770,7 +4775,10 @@ const SessionDetail = ({
   const sideChatOption = useMemo<SessionSidePanelOption | null>(() => {
     const launcherState = getSideChatLauncherState({
       providerSupportsFork: Boolean(
-        !activeDraftTab && activeTabSession && canForkSession(activeTabSession)
+        !activeDraftTab &&
+        activeTabSession &&
+        canForkSession(activeTabSession) &&
+        !isActiveTabForkBlockedByAgentSwitch
       ),
       machineOffline: activeTabSessionMachineOnlineStatus === 'offline',
     });
@@ -4787,6 +4795,7 @@ const SessionDetail = ({
     activeTabSession,
     activeTabSessionMachineOnlineStatus,
     canForkSession,
+    isActiveTabForkBlockedByAgentSwitch,
     isCreatingSideSession,
     t,
   ]);
@@ -5962,7 +5971,10 @@ const SessionDetail = ({
         onCopyUrl: (linkFormat) => handleCopyUrl(undefined, undefined, linkFormat),
         onRequestRename: canRenameCurrentSession ? handleRenameCurrentSession : undefined,
         onForkSession:
-          !activeDraftTab && activeTabSession && canForkSession(activeTabSession)
+          !activeDraftTab &&
+          activeTabSession &&
+          canForkSession(activeTabSession) &&
+          !isActiveTabForkBlockedByAgentSwitch
             ? handleForkCurrentSession
             : undefined,
         forkWorktreeAvailability: activeTabSession
@@ -6007,6 +6019,7 @@ const SessionDetail = ({
     handleRenameCurrentSession,
     activeTabSession,
     canForkSession,
+    isActiveTabForkBlockedByAgentSwitch,
     handleForkCurrentSession,
     getForkWorktreeAvailability,
     resolveForkWorktreeAvailability,
@@ -6408,7 +6421,12 @@ const SessionDetail = ({
       });
     }
     if (!activeSession?.isArchived) {
-      if (!activeDraftTab && activeTabSession && canForkSession(activeTabSession)) {
+      if (
+        !activeDraftTab &&
+        activeTabSession &&
+        canForkSession(activeTabSession) &&
+        !isActiveTabForkBlockedByAgentSwitch
+      ) {
         const pendingForkTurnId = forkController.getForkingTurnId(activeTabSession.id);
         const worktreeAvailability = getForkWorktreeAvailability(activeTabSession);
         if (worktreeAvailability === 'hidden') {
@@ -6613,7 +6631,20 @@ const SessionDetail = ({
           )}
         >
           <AdaptiveMobileSessionHeader
-            pluginActions={<>{currentWorkspaceId && <PluginSessionActions session={eventRefs(currentWorkspaceId,activeSession).session} />}{pluginPanel && <MobilePluginContainer close={closePanel} title={panelId}>{pluginPanel}</MobilePluginContainer>}</>}
+            pluginActions={
+              <>
+                {currentWorkspaceId && (
+                  <PluginSessionActions
+                    session={eventRefs(currentWorkspaceId, activeSession).session}
+                  />
+                )}
+                {pluginPanel && (
+                  <MobilePluginContainer close={closePanel} title={panelId}>
+                    {pluginPanel}
+                  </MobilePluginContainer>
+                )}
+              </>
+            }
             inset={mobileHeaderInset}
             onBack={handleMobileSessionBack}
             onTabs={() => setMobileTabSheetOpen(true)}
@@ -7755,7 +7786,16 @@ const SessionDetail = ({
           topBar={tabBar}
           chatSurfaces={desktopChatSurfaces}
           terminalDock={<TerminalDockHost />}
-          secondaryPanel={pluginPanel ? <><button onClick={closePanel}>{t('common.close')}</button>{pluginPanel}</> : desktopSecondaryPanel}
+          secondaryPanel={
+            pluginPanel ? (
+              <>
+                <button onClick={closePanel}>{t('common.close')}</button>
+                {pluginPanel}
+              </>
+            ) : (
+              desktopSecondaryPanel
+            )
+          }
           sidebarOpen={!!pluginPanel || isSidebarVisible}
           onSidebarCollapse={handleToggleSidebar}
           deleteConfirmDialog={deleteConfirmDialog}

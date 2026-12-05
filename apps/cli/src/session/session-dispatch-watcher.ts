@@ -16,6 +16,7 @@ import {
   isLoroRepoDocDeleted,
   isSessionDocRoomId,
   type AcpConfigOptionValue,
+  type AgentConfigId,
   type MachineId,
   SESSION_DOC_PREFIX,
   SessionCreateRequestValidated,
@@ -55,6 +56,7 @@ import {
   resolveResumableAcpSessionId,
   resolveSessionCancelAction,
   isImportFencedQueueItem,
+  isTurnSwitchingSessionAgent,
   resolveSessionDispatchAction,
   shouldWatchSession,
   type SessionDispatchSnapshot,
@@ -1612,7 +1614,11 @@ export class SessionDispatchWatcher {
           this.deps.logger,
           'dispatch.resolve_launch_config',
           { sessionId, userTurnId: turn.nextUserTurn.id },
-          async () => await this.resolveSessionLaunchConfig(turn.freshMeta)
+          async () =>
+            await this.resolveSessionLaunchConfig(
+              turn.freshMeta,
+              turn.nextUserTurn.inputConfig?.agentConfigId
+            )
         )
       );
       void launchConfigPromise.catch(() => undefined);
@@ -2269,6 +2275,8 @@ export class SessionDispatchWatcher {
   ): Promise<SessionChatRequestValidated> {
     const project: ProjectRef | undefined = meta.project;
     const { inputBlocks, prompt } = this.resolveDispatchInput(entry);
+    const agentConfigId = entry.inputConfig?.agentConfigId ?? meta.agentConfigId;
+    const switchingAgent = isTurnSwitchingSessionAgent(meta, entry.inputConfig);
 
     return {
       type: 'session/chat',
@@ -2279,6 +2287,7 @@ export class SessionDispatchWatcher {
       acpSessionConfig: {
         prompt,
         inputBlocks: inputBlocks.length > 0 ? inputBlocks : undefined,
+        ...(agentConfigId ? { agentConfigId } : {}),
         cliType: entry.inputConfig?.cliType ?? meta.cliType,
         agentType: entry.inputConfig?.agentType ?? meta.agentType,
         customAcp: launchConfig?.customAcp,
@@ -2293,11 +2302,13 @@ export class SessionDispatchWatcher {
         agentRoleRevision: entry.inputConfig?.agentRoleRevision,
         agentRoleSnapshot: entry.inputConfig?.agentRoleSnapshot,
         issuePRMentions: entry.inputConfig?.issuePRMentions,
-        // Encrypted inputs never choose their resume target: the signature leaves out the
-        // `resume` that promotion supplies, so it comes from this Session's metadata.
-        resume: this.deps.encryptedWorkspace
-          ? resolveDispatchAcpSessionId(meta)
-          : (entry.inputConfig?.resume ?? resolveDispatchAcpSessionId(meta)),
+        // Encrypted inputs omit `resume` from signatures (resolved from Session metadata);
+        // cross-agent turns never reuse the previous agent's ACP session id.
+        resume: switchingAgent
+          ? undefined
+          : this.deps.encryptedWorkspace
+            ? resolveDispatchAcpSessionId(meta)
+            : (entry.inputConfig?.resume ?? resolveDispatchAcpSessionId(meta)),
       },
       userTurnId: entry.id,
       userId: requesterUserId ?? entry.userId ?? meta.userId,
@@ -2315,6 +2326,8 @@ export class SessionDispatchWatcher {
   ): Promise<SessionCreateRequestValidated> {
     const project: ProjectRef | undefined = meta.project;
     const { inputBlocks, prompt } = this.resolveDispatchInput(entry);
+    const agentConfigId = entry.inputConfig?.agentConfigId ?? meta.agentConfigId;
+    const switchingAgent = isTurnSwitchingSessionAgent(meta, entry.inputConfig);
 
     return {
       type: 'session/create',
@@ -2330,6 +2343,7 @@ export class SessionDispatchWatcher {
       acpSessionConfig: {
         prompt,
         inputBlocks: inputBlocks.length > 0 ? inputBlocks : undefined,
+        ...(agentConfigId ? { agentConfigId } : {}),
         cliType: entry.inputConfig?.cliType ?? meta.cliType,
         agentType: entry.inputConfig?.agentType ?? meta.agentType,
         customAcp: launchConfig?.customAcp,
@@ -2345,7 +2359,8 @@ export class SessionDispatchWatcher {
         agentRoleSnapshot: entry.inputConfig?.agentRoleSnapshot,
         issuePRMentions: entry.inputConfig?.issuePRMentions,
         // As above: an encrypted row's unsigned `resume` is never a requested target.
-        resume: this.deps.encryptedWorkspace ? undefined : entry.inputConfig?.resume,
+        resume:
+          switchingAgent || this.deps.encryptedWorkspace ? undefined : entry.inputConfig?.resume,
       },
       worktreeSetup: launchConfig?.worktreeSetup,
       worktreeCleanup: launchConfig?.worktreeCleanup,
@@ -2359,7 +2374,8 @@ export class SessionDispatchWatcher {
   }
 
   private async resolveSessionLaunchConfig(
-    meta: SessionMeta
+    meta: SessionMeta,
+    agentConfigIdOverride?: AgentConfigId
   ): Promise<SessionLaunchConfig | undefined> {
     return (
       await resolveSessionLaunchConfig({
@@ -2368,6 +2384,7 @@ export class SessionDispatchWatcher {
         machineId: this.deps.machineId,
         sessionId: meta.id,
         sessionMeta: meta,
+        agentConfigIdOverride,
         logger: this.deps.logger,
       })
     ).config;
@@ -2390,10 +2407,14 @@ export class SessionDispatchWatcher {
       queuedItem.acpSessionConfig?.inputBlocks,
       queuedItem.acpSessionConfig?.prompt ?? queuedItem.task
     );
+    const switchingAgent = isTurnSwitchingSessionAgent(meta, queuedItem.acpSessionConfig);
     const inputConfig = buildSessionTurnInputConfig({
       inputBlocks,
       prompt:
         queuedItem.acpSessionConfig?.prompt ?? extractPromptPreviewFromInputBlocks(inputBlocks),
+      ...(queuedItem.acpSessionConfig?.agentConfigId
+        ? { agentConfigId: queuedItem.acpSessionConfig.agentConfigId }
+        : {}),
       cliType: queuedItem.acpSessionConfig?.cliType ?? meta.cliType,
       agentType: queuedItem.acpSessionConfig?.agentType ?? meta.agentType,
       modeId: queuedItem.acpSessionConfig?.modeId,
@@ -2411,7 +2432,7 @@ export class SessionDispatchWatcher {
       agentRoleSnapshot: normalizeSessionTurnInputConfig(queuedItem.acpSessionConfig)
         ?.agentRoleSnapshot,
       issuePRMentions: queuedItem.acpSessionConfig?.issuePRMentions,
-      resume: resolveResumableAcpSessionId(meta),
+      resume: switchingAgent ? undefined : resolveResumableAcpSessionId(meta),
     });
     const automation = normalizeSessionTurnInputConfig(
       queuedItem.acpSessionConfig
