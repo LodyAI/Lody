@@ -1,6 +1,6 @@
 # Conversation content search
 
-Status: draft
+Status: approved · owner Zixuan Chen (zxch3n) approved [revision `53ce15be1`](https://github.com/LodyAI/Lody/blob/53ce15be1af4f22b315d268b61ed8b6cc1d4e426/specs/conversation-search.md) on 2026-12-05 in the native engine coordination session (relayed by the coordinator; reply "都按推荐", "all as recommended")
 Translation: current
 
 [中文](conversation-search.zh.md)

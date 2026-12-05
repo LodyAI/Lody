@@ -1,6 +1,6 @@
 # 对话内容搜索
 
-Status: draft
+Status: approved · owner Zixuan Chen（zxch3n）于 2026-12-05 在原生引擎协调会话中批准了[修订 `53ce15be1`](https://github.com/LodyAI/Lody/blob/53ce15be1af4f22b315d268b61ed8b6cc1d4e426/specs/conversation-search.zh.md)（由协调会话转达；原话"都按推荐"）
 Translation: current
 
 [English](conversation-search.md)
