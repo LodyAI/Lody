@@ -7,7 +7,6 @@ import { checkpointStateDigest, tablesOf } from './snapshot-codec';
 import {
   decodeSnapshotManifestV7,
   encodeSnapshotV7,
-  maxSnapshotManifestBytes,
   snapshotChunkLength,
   snapshotManifestV7,
   verifySnapshotChunkV7,
@@ -68,88 +67,82 @@ export function buildSnapshotArchive(view: LedgerView): Res<SnapshotArchive> {
 }
 
 /**
- * Decodes a `manifestHex` reply field under download budget `B`: the encoded length is
- * capped at `2 * (64 + ceil(B / 2 MiB) * 32)` characters before any decoding (`oversize`),
- * then strict lowercase hex and every manifest rule of formats-v1 §7.2 step 2 apply.
+ * Decodes a raw manifest body under download budget `B` (formats-v1 §7.2 steps 1–2): more
+ * than `64 + ceil(B / 2 MiB) * 32` bytes is `oversize` before decoding, then every manifest
+ * rule applies (`upgrade-required` above version 7). Readers cap the HTTP body at
+ * {@link maxSnapshotManifestBytes} while receiving it.
  */
-export function decodeSnapshotManifestHex(
-  manifestHex: unknown,
-  budget: number
-): Res<SnapshotManifestV7> {
+export function decodeSnapshotManifest(bytes: Uint8Array, budget: number): Res<SnapshotManifestV7> {
   if (!Number.isSafeInteger(budget) || budget < 1) return fail('canonical');
-  if (typeof manifestHex !== 'string') return fail('canonical');
-  if (manifestHex.length > 2 * maxSnapshotManifestBytes(budget)) return fail('oversize');
-  if (!/^(?:[0-9a-f]{2})+$/.test(manifestHex)) return fail('canonical');
-  return decodeSnapshotManifestV7(
-    Uint8Array.from(manifestHex.match(/../g)!, (byte) => parseInt(byte, 16)),
-    budget
-  );
-}
-
-/** Largest RFC 4648 base64 encoding of a chunk of `bytes` raw bytes. */
-export const maxSnapshotChunkBase64Chars = (bytes: number) => 4 * Math.ceil(bytes / 3);
-
-function decodeBase64(text: string): Uint8Array<ArrayBuffer> | undefined {
-  if (text.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(text)) return undefined;
-  try {
-    const binary = atob(text);
-    return Uint8Array.from(binary, (char) => char.charCodeAt(0));
-  } catch {
-    return undefined;
-  }
+  return decodeSnapshotManifestV7(bytes, budget);
 }
 
 /** In-order, resumable chunk intake for one manifest; see {@link makeSnapshotDownload}. */
 export interface SnapshotDownload {
   /** Index of the next chunk to fetch; equals the manifest's chunk count when complete. */
   readonly next: () => number;
-  /** Raw bytes accepted so far, never above the manifest's `totalBytes`. */
-  readonly received: () => number;
+  /** Exact raw length of chunk `index`, the most a reader may receive for it. */
+  readonly chunkLength: (index: number) => number;
+  /** Network bytes charged so far, including chunks that were rejected or aborted. */
+  readonly consumed: () => number;
+  /** Bytes of accepted chunks, never above the manifest's `totalBytes`. */
+  readonly retained: () => number;
   /**
-   * Accepts the `chunkBase64` field for chunk `index` (formats-v1 §7.2 step 3): the encoded
-   * length is capped before decoding (`oversize`), then strict base64, the exact length for
-   * that index and its manifest digest (`checkpoint-mismatch`). Only `next()` is accepted;
-   * a rejected chunk leaves the download unchanged so it can be fetched again.
+   * Charges `bytes` received from the network against the download budget as they arrive;
+   * `oversize` once the total would exceed it, after which the reader must abort. Charges
+   * are never refunded, so rejected and retried chunks keep counting.
    */
-  readonly accept: (index: number, chunkBase64: unknown) => Res<void>;
+  readonly charge: (bytes: number) => Res<void>;
+  /**
+   * Accepts the raw body of chunk `index` (formats-v1 §7.2 step 3): only `next()`, its exact
+   * length and its manifest digest (`checkpoint-mismatch`). A rejected chunk leaves the
+   * retained chunks unchanged so it can be fetched again, within the remaining budget.
+   */
+  readonly accept: (index: number, chunk: Uint8Array) => Res<void>;
   /** The reassembled snapshot bytes once every chunk is accepted; decode and digest-check them before storing. */
   readonly complete: () => Res<Uint8Array<ArrayBuffer>>;
 }
 
 /**
- * Starts a bounded snapshot download for a manifest already decoded under the client's
- * budget, after requiring its `stateDigest` to be the one the verified checkpoint carries.
+ * Starts a bounded snapshot download for a manifest decoded under budget `B`, after requiring
+ * its `stateDigest` to be the one the verified checkpoint carries. Every network byte of every
+ * chunk attempt is charged against `B`, independently of what is retained.
  */
 export function makeSnapshotDownload(
   manifest: SnapshotManifestV7,
-  expectedStateDigest: Uint8Array
+  expectedStateDigest: Uint8Array,
+  budget: number
 ): Res<SnapshotDownload> {
+  if (!Number.isSafeInteger(budget) || budget < manifest.totalBytes) return fail('oversize');
   if (!bytesEqual(manifest.stateDigest, expectedStateDigest)) return fail('checkpoint-mismatch');
   const chunks: Uint8Array<ArrayBuffer>[] = [];
-  let received = 0;
+  let consumed = 0,
+    retained = 0;
   return Result.succeed(
     Object.freeze({
       next: () => chunks.length,
-      received: () => received,
-      accept: (index: number, chunkBase64: unknown) =>
+      chunkLength: (index: number) => snapshotChunkLength(manifest, index),
+      consumed: () => consumed,
+      retained: () => retained,
+      charge: (bytes: number) => {
+        if (!Number.isSafeInteger(bytes) || bytes < 0) return fail('canonical');
+        consumed = Math.min(consumed + bytes, budget + 1);
+        return consumed > budget ? fail('oversize') : Result.void;
+      },
+      accept: (index: number, chunk: Uint8Array) =>
         Result.gen(function* () {
           if (index !== chunks.length || index >= manifest.totalChunks)
             return yield* fail('canonical');
-          if (typeof chunkBase64 !== 'string') return yield* fail('canonical');
-          const length = snapshotChunkLength(manifest, index);
-          if (chunkBase64.length > maxSnapshotChunkBase64Chars(length))
-            return yield* fail('oversize');
-          const chunk = decodeBase64(chunkBase64);
-          if (!chunk) return yield* fail('canonical');
-          if (received + chunk.length > manifest.totalBytes) return yield* fail('oversize');
+          if (!(chunk instanceof Uint8Array)) return yield* fail('canonical');
+          if (retained + chunk.length > manifest.totalBytes) return yield* fail('oversize');
           yield* verifySnapshotChunkV7(manifest, index, chunk);
-          chunks.push(chunk);
-          received += chunk.length;
+          chunks.push(new Uint8Array(chunk));
+          retained += chunk.length;
         }),
       complete: () => {
-        if (chunks.length !== manifest.totalChunks || received !== manifest.totalBytes)
+        if (chunks.length !== manifest.totalChunks || retained !== manifest.totalBytes)
           return fail('canonical');
-        const out = new Uint8Array(received);
+        const out = new Uint8Array(retained);
         let at = 0;
         for (const chunk of chunks) {
           out.set(chunk, at);
@@ -160,3 +153,5 @@ export function makeSnapshotDownload(
     })
   );
 }
+
+export { maxSnapshotManifestBytes } from './state-v7';

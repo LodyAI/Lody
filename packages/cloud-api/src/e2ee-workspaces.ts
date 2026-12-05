@@ -62,7 +62,9 @@ export const E2EE_HISTORY_MAX_PAGE_BYTES = 8_388_608;
  * `limit` opts into position paging; the server encodes that mode into `nextCursor`, so a
  * continuation sending only `cursor` keeps the first page's mode (new readers still send
  * `limit` on every continuation). Only a request with neither field and no new-mode cursor
- * gets legacy pages of at most {@link E2EE_HISTORY_LEGACY_PAGE_RECORDS} records.
+ * gets legacy pages of at most {@link E2EE_HISTORY_LEGACY_PAGE_RECORDS} records. A request in
+ * the new paging mode from a revoked device credential is cut off at its first invalidating
+ * record by default, with no opt-in field; the cutoff ends paging with a terminal `nextCursor`.
  */
 export type E2eeWorkspaceHistoryRequest = {
   workspaceId: string;
@@ -97,48 +99,39 @@ export type E2eeWorkspaceHistoryPage = {
 /** Largest raw snapshot chunk (formats-v1 §7.2). */
 export const E2EE_SNAPSHOT_CHUNK_MAX_BYTES = 2_097_152;
 
-/** A checkpoint snapshot manifest, content-addressed by `(workspaceId, stateDigest)`. */
-export type E2eeSnapshotManifestRequest = {
-  workspaceId: string;
-  /** 64 lowercase hex characters: the `stateDigest` of a tag 13 checkpoint record. */
-  stateDigest: string;
-  cliToken?: string;
-  credential?: string;
-};
-
-/** Untrusted until the client checks `manifestHex` against the checkpoint it verified; null when absent. */
-export type E2eeSnapshotManifestReply = {
-  workspaceId: string;
-  genesisHash: string;
-  /** Untrusted echo; compare with `SnapshotManifestV7[1]`. */
-  stateDigest: string;
-  /** Untrusted locator hint (`129 * k`, `k >= 1`). */
-  checkpointPosition: number;
-  /** Canonical CBOR `SnapshotManifestV7`, lowercase hex. */
-  manifestHex: string;
-} | null;
-
-/** One chunk of a checkpoint snapshot, content-addressed by `(workspaceId, stateDigest, chunkIndex)`. */
-export type E2eeSnapshotChunkRequest = {
-  workspaceId: string;
-  /** 64 lowercase hex characters. */
-  stateDigest: string;
-  /** Zero-based, below the manifest's chunk count. */
-  chunkIndex: number;
-  cliToken?: string;
-  credential?: string;
-};
-
-/** Untrusted until the chunk matches its manifest digest; null when absent. */
-export type E2eeSnapshotChunkReply = {
-  workspaceId: string;
-  stateDigest: string;
-  chunkIndex: number;
-  /** Untrusted hint; the manifest decides. */
-  totalChunks: number;
-  /** RFC 4648 base64 of at most {@link E2EE_SNAPSHOT_CHUNK_MAX_BYTES} raw bytes. */
-  chunkBase64: string;
-} | null;
+/**
+ * Checkpoint snapshot reads are streamed HTTP routes on the deployment's HTTP origin, not
+ * RPC actions, so a client can bound the body while receiving it (specs/e2ee/snapshot-join.md).
+ *
+ * - `GET {origin}` + {@link e2eeSnapshotManifestPath}: the raw canonical CBOR `SnapshotManifestV7`.
+ * - `GET {origin}` + {@link e2eeSnapshotChunkPath}: the raw bytes of chunk `chunkIndex`, at most
+ *   {@link E2EE_SNAPSHOT_CHUNK_MAX_BYTES}.
+ *
+ * Both are addressed by `(workspaceId, stateDigest)` (64 lowercase hex characters) and are
+ * immutable. Authentication: `Authorization: Bearer <account session token>`, plus
+ * {@link E2EE_SNAPSHOT_CREDENTIAL_HEADER} for a bound device credential and
+ * {@link E2EE_SNAPSHOT_CLI_TOKEN_HEADER} for a CLI token, as the RPC `credential` and `cliToken`
+ * fields; the read rules are the Spec's (recovery devices and unjoined invitees are refused).
+ * A `200` reply is `Content-Type: application/octet-stream` with an exact `Content-Length` and no
+ * `Content-Encoding`; clients refuse a missing or over-budget length before reading the body and
+ * abort as soon as received bytes exceed it. `404` means the snapshot is not stored; other
+ * refusals return `application/json` `{ "code": string }` (for example `e2ee_device_revoked`).
+ * Browsers need CORS that allows these request headers and `GET`. The body is untrusted until it
+ * matches the manifest and the checkpoint the client verified.
+ */
+export const e2eeSnapshotManifestPath = (workspaceId: string, stateDigest: string) =>
+  `/e2ee/workspaces/${encodeURIComponent(workspaceId)}/snapshots/${encodeURIComponent(stateDigest)}/manifest`;
+/** Path of one snapshot chunk; see {@link e2eeSnapshotManifestPath} for the route contract. */
+export const e2eeSnapshotChunkPath = (
+  workspaceId: string,
+  stateDigest: string,
+  chunkIndex: number
+) =>
+  `/e2ee/workspaces/${encodeURIComponent(workspaceId)}/snapshots/${encodeURIComponent(stateDigest)}/chunks/${chunkIndex}`;
+/** Request header carrying a bound device credential on snapshot routes. */
+export const E2EE_SNAPSHOT_CREDENTIAL_HEADER = 'x-lody-e2ee-credential';
+/** Request header carrying a CLI token on snapshot routes. */
+export const E2EE_SNAPSHOT_CLI_TOKEN_HEADER = 'x-lody-cli-token';
 
 /** Minimal self-reported display data. Never identity or authorization evidence. */
 export type E2eeDeviceProfile = {

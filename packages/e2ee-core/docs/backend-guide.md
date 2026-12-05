@@ -71,9 +71,9 @@ separate verification. See [control-plane availability](../../../specs/e2ee/cont
 Before accepting the tag 13 checkpoint at position `p = 129 * k`, build its
 snapshot with `buildSnapshotArchive(view)` on the verified view of length `p`, and
 store the manifest and chunks under `(workspaceId, stateDigest)`; the archive's
-`stateDigest` is the one the checkpoint must carry. Serve them through
-`snapshotManifest` (`manifestHex`) and `snapshotChunk` (`chunkBase64`, at most
-2 MiB raw) from `@lody/cloud-api`, with the read rules of the
+`stateDigest` is the one the checkpoint must carry. Serve them as raw bytes through the
+streamed HTTP routes `e2eeSnapshotManifestPath` and `e2eeSnapshotChunkPath` from
+`@lody/cloud-api` (exact `Content-Length`, no `Content-Encoding`), with the read rules of the
 [checkpoint join Spec](../../../specs/e2ee/snapshot-join.md#read-authorization).
 Clients check every field against their own budget and the verified checkpoint.
 

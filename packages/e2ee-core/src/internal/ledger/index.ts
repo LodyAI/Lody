@@ -69,8 +69,8 @@ export {
 export {
   EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES,
   snapshotDownloadBudget,
-  decodeSnapshotManifestHex,
-  maxSnapshotChunkBase64Chars,
+  decodeSnapshotManifest,
+  maxSnapshotManifestBytes,
   makeSnapshotDownload,
   type SnapshotDownload,
 } from './snapshot-archive';

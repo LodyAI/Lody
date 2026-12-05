@@ -6,16 +6,15 @@ import { snapshotManifestV7 } from '../../src/internal/ledger/state-v7';
 import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 import {
   EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES,
-  decodeSnapshotManifestHex,
+  decodeSnapshotManifest,
   makeSnapshotDownload,
-  maxSnapshotChunkBase64Chars,
+  maxSnapshotManifestBytes,
   snapshotDownloadBudget,
 } from '@lody/e2ee-core/protocol';
 import vector from '../ledger-v2-vector.json';
 
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
 const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
-const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
 const code = (result: Result.Result<unknown, { readonly code: string }>) =>
   Result.isFailure(result) ? result.failure.code : 'ok';
 const records = vector.records.map(fromHex);
@@ -52,50 +51,74 @@ describe('checkpoint snapshot archive (formats-v1 §7.2)', () => {
       expect(code(snapshotDownloadBudget(position)), String(position)).toBe('canonical');
   });
 
-  it('downloads the independent snapshot through the manifest and chunk reply fields', () => {
-    const manifest = Result.getOrThrow(decodeSnapshotManifestHex(snapshot.manifestHex, budget));
-    const download = Result.getOrThrow(
-      makeSnapshotDownload(manifest, fromHex(snapshot.stateDigest))
+  it('downloads the independent snapshot from raw manifest and chunk bodies', () => {
+    const manifest = Result.getOrThrow(
+      decodeSnapshotManifest(fromHex(snapshot.manifestHex), budget)
     );
-    Result.getOrThrow(download.accept(0, base64(fromHex(snapshot.snapshotHex))));
-    expect(download.received()).toBe(snapshot.totalBytes);
+    const download = Result.getOrThrow(
+      makeSnapshotDownload(manifest, fromHex(snapshot.stateDigest), budget)
+    );
+    expect(download.chunkLength(0)).toBe(snapshot.totalBytes);
+    Result.getOrThrow(download.charge(snapshot.totalBytes));
+    Result.getOrThrow(download.accept(0, fromHex(snapshot.snapshotHex)));
+    expect(download.retained()).toBe(snapshot.totalBytes);
     expect(toHex(Result.getOrThrow(download.complete()))).toBe(snapshot.snapshotHex);
   });
 
-  it('caps manifest hex before decoding and enforces the budget and digest', () => {
-    const cap = 2 * (64 + Math.ceil(budget / 2_097_152) * 32);
-    expect(code(decodeSnapshotManifestHex('z'.repeat(cap + 2), budget))).toBe('oversize');
-    expect(code(decodeSnapshotManifestHex(snapshot.manifestHex.toUpperCase(), budget))).toBe(
-      'canonical'
+  it('caps the manifest before decoding and enforces the budget and digest', () => {
+    expect(maxSnapshotManifestBytes(budget)).toBe(64 + 32);
+    expect(code(decodeSnapshotManifest(new Uint8Array(64 + 32 + 1), budget))).toBe('oversize');
+    expect(
+      code(decodeSnapshotManifest(fromHex(snapshot.manifestHex), snapshot.totalBytes - 1))
+    ).toBe('oversize');
+    const manifest = Result.getOrThrow(
+      decodeSnapshotManifest(fromHex(snapshot.manifestHex), budget)
     );
-    expect(code(decodeSnapshotManifestHex(snapshot.manifestHex, snapshot.totalBytes - 1))).toBe(
-      'oversize'
+    expect(code(makeSnapshotDownload(manifest, new Uint8Array(32), budget))).toBe(
+      'checkpoint-mismatch'
     );
-    const manifest = Result.getOrThrow(decodeSnapshotManifestHex(snapshot.manifestHex, budget));
-    expect(code(makeSnapshotDownload(manifest, new Uint8Array(32)))).toBe('checkpoint-mismatch');
+    expect(
+      code(makeSnapshotDownload(manifest, fromHex(snapshot.stateDigest), snapshot.totalBytes - 1))
+    ).toBe('oversize');
   });
 
-  it('caps chunk base64 before decoding, keeps order and verifies each chunk digest', () => {
+  it('keeps order, verifies each chunk digest and charges rejected chunks against the budget', () => {
     const bytes = Uint8Array.from({ length: 5 * 1024 * 1024 + 17 }, (_, i) => (i * 31) & 0xff);
     const digest = new Uint8Array(32).fill(9);
     const built = Result.getOrThrow(snapshotManifestV7(bytes, digest));
-    const download = Result.getOrThrow(makeSnapshotDownload(built.manifest, digest));
-    const [first, second, last] = built.chunks.map(base64);
-    expect(code(download.accept(1, second))).toBe('canonical');
-    expect(code(download.accept(0, '!'.repeat(maxSnapshotChunkBase64Chars(2_097_152) + 1)))).toBe(
-      'oversize'
-    );
-    expect(code(download.accept(0, '!!!!'))).toBe('canonical');
-    expect(code(download.accept(0, last))).toBe('canonical');
-    const tampered = new Uint8Array(built.chunks[0]!);
+    const budget = 2 * bytes.length;
+    const download = Result.getOrThrow(makeSnapshotDownload(built.manifest, digest, budget));
+    const [first, second, last] = built.chunks;
+    expect(code(download.accept(1, second!))).toBe('canonical');
+    expect(code(download.accept(0, last!))).toBe('canonical');
+    const tampered = new Uint8Array(first!);
     tampered[7]! ^= 1;
-    expect(code(download.accept(0, base64(tampered)))).toBe('checkpoint-mismatch');
+    Result.getOrThrow(download.charge(tampered.length));
+    expect(code(download.accept(0, tampered))).toBe('checkpoint-mismatch');
     expect(download.next()).toBe(0);
+    expect(download.retained()).toBe(0);
+    expect(download.consumed()).toBe(tampered.length);
     expect(code(download.complete())).toBe('canonical');
-    for (const [index, chunk] of [first, second, last].entries())
+    for (const [index, chunk] of [first!, second!, last!].entries()) {
+      Result.getOrThrow(download.charge(chunk.length));
       Result.getOrThrow(download.accept(index, chunk));
-    expect(download.received()).toBe(bytes.length);
+    }
+    expect(download.retained()).toBe(bytes.length);
+    expect(download.consumed()).toBe(bytes.length + first!.length);
     expect(Result.getOrThrow(download.complete())).toEqual(bytes);
-    expect(code(download.accept(3, last))).toBe('canonical');
+    expect(code(download.accept(3, last!))).toBe('canonical');
+  });
+
+  it('refuses further bytes once rejected retries exhaust the budget', () => {
+    const bytes = new Uint8Array(3 * 1024 * 1024).fill(5);
+    const digest = new Uint8Array(32).fill(3);
+    const built = Result.getOrThrow(snapshotManifestV7(bytes, digest));
+    const download = Result.getOrThrow(makeSnapshotDownload(built.manifest, digest, bytes.length));
+    const tampered = new Uint8Array(built.chunks[0]!);
+    tampered[0]! ^= 1;
+    Result.getOrThrow(download.charge(tampered.length));
+    expect(code(download.accept(0, tampered))).toBe('checkpoint-mismatch');
+    expect(code(download.charge(built.chunks[0]!.length))).toBe('oversize');
+    expect(code(download.charge(0))).toBe('oversize');
   });
 });

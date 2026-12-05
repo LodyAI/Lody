@@ -30,7 +30,7 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 
 ### 检查点快照
 
-接受位置 `p = 129 * k` 的 tag 13 检查点之前，先在长度为 `p` 的已验证视图上用 `buildSnapshotArchive(view)` 生成快照，并按 `(workspaceId, stateDigest)` 存下清单和分块；存档中的 `stateDigest` 就是该检查点必须携带的值。通过 `@lody/cloud-api` 的 `snapshotManifest`（`manifestHex`）与 `snapshotChunk`（`chunkBase64`，原始字节不超过 2 MiB）提供，读取权限见[检查点加入 Spec](../../../specs/e2ee/snapshot-join.md#read-authorization)。客户端会按自己的预算与已验证的检查点检查每个字段。
+接受位置 `p = 129 * k` 的 tag 13 检查点之前，先在长度为 `p` 的已验证视图上用 `buildSnapshotArchive(view)` 生成快照，并按 `(workspaceId, stateDigest)` 存下清单和分块；存档中的 `stateDigest` 就是该检查点必须携带的值。通过 `@lody/cloud-api` 定义的流式 HTTP 路由 `e2eeSnapshotManifestPath` 与 `e2eeSnapshotChunkPath` 以原始字节提供（准确的 `Content-Length`，不压缩），读取权限见[检查点加入 Spec](../../../specs/e2ee/snapshot-join.md#read-authorization)。客户端会按自己的预算与已验证的检查点检查每个字段。
 
 ## 2. 密钥邮箱
 
