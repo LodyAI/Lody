@@ -156,7 +156,8 @@ merges idempotently.
 
 The workspace catalog (`<ws>:wf:workspace`), every machine Flock
 (`<ws>:mf:<machine>`) and the schedule registry (`<ws>:sr`) are owned natively by
-the same switch (`isNativeFlockDocId`). Its consumers keep using `repo.openFlockDoc` and the in-memory wasm
+the same switch (`isNativeFlockDocId`), which also covers the
+[Prompt Shortcut](#prompt-shortcuts) rooms. Its consumers keep using `repo.openFlockDoc` and the in-memory wasm
 Flock: the repo is given loro-repo's external Flock owner
 ([`native-flock-docs.ts`](../../packages/shared/src/node/native-flock-docs.ts)), so the
 replica is loaded from the native room's raw export, receives changes with clocks,
@@ -369,6 +370,66 @@ native Workspace Meta already holds, and current agent configurations live in th
 natively owned Machine Flock. Nothing opens their bodies, so they need no document
 owner. Legacy `session-comment-*` documents are not Sessions and stay on the
 legacy store.
+
+## Prompt Shortcuts
+
+The owner moved Prompt Shortcuts to the engine on 2026-12-05
+([Spec section 9](../../specs/native-engine-cloud-e2ee.md)). Their rooms keep
+their legacy ids and streams:
+
+| Room | Kind | Remote |
+| --- | --- | --- |
+| `<ws>:shortcut-index` | Flock | its stream, encrypted in an encrypted workspace |
+| `<ws>:shortcut:<body>` | Loro document | its stream |
+| `shortcut-local:<ws>:<user>` (outbox ledger) | Flock | never: a skip route |
+| `shortcut-working:<id>` (working copy) | Loro document | never: a skip route |
+
+`isNativeShortcutFlockDocId` and `isNativeShortcutDocId` add them to the owned
+ids. With the switch on, `PromptShortcutProvider` runs the same
+`LocalShortcutStore` and `PromptShortcutRuntime` over a repo whose every room is
+an engine replica through main (`lib/prompt-shortcut-native.ts`); it opens no
+IndexedDB and no Streams connection. The runtime's remote is the engine: an open
+room is live, `sync` is a bounded pull (`syncShortcutRoom`) so a save builds on
+the revisions the remote holds, and a save counts as published once the engine
+has committed it, because the engine owns the upload. Local workspaces keep no
+remote, as before.
+
+Main checks every request (`authorizeNativeShortcutRoom`): a ledger is only its
+own member's, and in an encrypted workspace the index and bodies are written
+only with the write role, so a Guest's commit is refused even if the renderer
+allowed it. Every room a window opens or writes is recorded in the migrations
+room, because the engine has no room listing and write-back needs the list.
+
+**Migration.** The member's legacy IndexedDB store, when it exists, is replayed
+through main as ordinary writes (`replayLegacyShortcutStore`, the
+`native-legacy-backlog` replay with Shortcut ports). The store keeps no
+confirmed version the engine could trust, so everything is replayed; an
+operation the engine already holds merges as a no-op. Progress is the engine's
+and a write-back resets it, and a window on the legacy path marks the store
+used, so edits made while the switch was off are replayed again. An encrypted
+workspace's unpublished edits arrive this way too: they are in the replayed
+ledger, and the runtime publishes them from the engine.
+
+**Write-back.** The legacy store is a renderer's, so the daemon cannot write it.
+On write-back the daemon writes one handoff per member that has a ledger,
+`<data dir>/native-repo/shortcut-handoff/<sha256(workspace \0 user)[0..40]>.json`:
+
+```json
+{ "v": 1, "workspaceId": "…", "userId": "…",
+  "flocks": [{ "id": "…", "file": "<base64 Flock file>" }],
+  "docs": [{ "id": "…", "snapshot": "<base64 Loro snapshot>" }] }
+```
+
+It holds the shared index and bodies, every working copy and that member's
+ledger. Only the daemon writes it, atomically (temporary file and rename) with
+owner-only permissions. With the switch off, `PromptShortcutProvider` asks main
+for its member's file (`readShortcutHandoff`, a file read that starts no
+engine), merges it into the store before the ledger opens, then asks main to
+remove it (`ackShortcutHandoff`), which happens only if the file's SHA-256 still
+matches what was read. Flock and Loro imports are idempotent, so a crash before
+the removal merges the same file again and creates no Shortcut twice. An
+encrypted workspace writes back when Shortcut rooms are recorded even with
+nothing pending upload, because the ledger never uploads.
 
 ## Workspace Meta
 

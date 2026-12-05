@@ -1,4 +1,9 @@
-import { RepoRpcError, type RepoClient, type RoomKey } from '@loro-dev/loro-repo-client';
+import {
+  RepoRpcError,
+  type DocSchema,
+  type RepoClient,
+  type RoomKey,
+} from '@loro-dev/loro-repo-client';
 import type { ExternalDocFeed, ExternalDocsAdapter } from 'loro-repo';
 import {
   RemoteWriteConflictError,
@@ -8,7 +13,11 @@ import {
 import { engineDocSchemaFromMirror } from '../session-data/engine-doc-schema';
 import { sessionDocSchema } from '../session-doc-schemas';
 import { scheduleDocSchema } from '../schedule-schema';
-import { isNativePreviewCommentDocId, isNativeScheduleDocId } from '../native-workspace-meta-ipc';
+import {
+  isNativePreviewCommentDocId,
+  isNativeScheduleDocId,
+  isNativeShortcutDocId,
+} from '../native-workspace-meta-ipc';
 import { previewVisualCommentDocSchema } from '../preview-comment-schema';
 import {
   MIGRATIONS_ROOM,
@@ -62,13 +71,24 @@ export function forgetDeclaredDocRooms(client: RepoClient, namespace: string) {
 export const SESSION_ENGINE_DOC_SCHEMA = engineDocSchemaFromMirror(sessionDocSchema);
 const SCHEDULE_ENGINE_DOC_SCHEMA = engineDocSchemaFromMirror(scheduleDocSchema);
 const PREVIEW_COMMENT_ENGINE_DOC_SCHEMA = engineDocSchemaFromMirror(previewVisualCommentDocSchema);
+/** A Prompt Shortcut body (`PromptShortcutDocument`): two maps of plain values. */
+const SHORTCUT_ENGINE_DOC_SCHEMA: DocSchema = {
+  roots: { revisions: 'map', contents: 'map' },
+  rules: [],
+  defaultObject: 'map',
+  defaultArray: 'list',
+  defaultString: 'value',
+  cidPatterns: [],
+};
 /** Each owned document type declares the roots and containers of its Mirror. */
 const engineDocSchemaFor = (docId: string) =>
   isNativeScheduleDocId(docId)
     ? SCHEDULE_ENGINE_DOC_SCHEMA
     : isNativePreviewCommentDocId(docId)
       ? PREVIEW_COMMENT_ENGINE_DOC_SCHEMA
-      : SESSION_ENGINE_DOC_SCHEMA;
+      : isNativeShortcutDocId(docId)
+        ? SHORTCUT_ENGINE_DOC_SCHEMA
+        : SESSION_ENGINE_DOC_SCHEMA;
 /** Migration and native-write markers share one prefix per document. */
 const marker = (docId: string, source: string) => ['loro_doc', docId, source];
 export const NATIVE_WRITE_SOURCE = 'native';

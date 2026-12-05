@@ -9,13 +9,17 @@ import {
   NativeDocLegacySchema,
   NativeDocOpenSchema
 } from '@lody/shared/native-workspace-meta-ipc'
-import { legacyConfirmedVersions, replayLegacyBacklog } from '@lody/shared/native-legacy-backlog'
+import {
+  isPermanentReplayRefusal,
+  legacyConfirmedVersions,
+  replayLegacyBacklog
+} from '@lody/shared/native-legacy-backlog'
 import { createHistoryWriter } from '@lody/shared/history-writer'
 import { createRequire } from 'node:module'
 const { LoroDoc, LoroMap } = createRequire(
   new URL('../../../../../packages/shared/package.json', import.meta.url)
 )('loro-crdt')
-import { authorizeNativeSessionAccess } from './native-session-read.ts'
+import { authorizeNativeSessionAccess, authorizeNativeShortcutRoom } from './native-session-read.ts'
 import { createNativeViews } from './native-views.ts'
 
 /**
@@ -357,4 +361,48 @@ void test('a replay failure it does not recognize as a refusal is retried later,
     assert.deepEqual(result.deferred, ['turn:session-mine:offline-turn'])
     assert.deepEqual(engine.history, [])
   }
+})
+
+void test('Prompt Shortcuts: every member reads, a Guest never writes shared rooms, a ledger is its member’s', () => {
+  const ws = 'ws-e2ee'
+  const index = { kind: 'flock', id: `${ws}:shortcut-index` }
+  const body = { kind: 'loro_doc', id: `${ws}:shortcut:body-1` }
+  const working = { kind: 'loro_doc', id: 'shortcut-working:s-1' }
+  const ledger = (user) => ({
+    kind: 'flock',
+    id: `shortcut-local:${ws}:${encodeURIComponent(user)}`
+  })
+  const member = { accountId: 'me', membershipId: 'mine', mayWrite: true }
+  const guest = { accountId: 'me', membershipId: 'mine', mayWrite: false }
+  for (const room of [index, body, working, ledger('me')])
+    for (const access of [member, guest])
+      authorizeNativeShortcutRoom(access, 'me', ws, room, 'read')
+  for (const room of [index, body, working, ledger('me')])
+    authorizeNativeShortcutRoom(member, 'me', ws, room, 'write')
+  authorizeNativeShortcutRoom(guest, 'me', ws, working, 'write')
+  authorizeNativeShortcutRoom(guest, 'me', ws, ledger('me'), 'write')
+  for (const room of [index, body]) {
+    let refusal
+    try {
+      authorizeNativeShortcutRoom(guest, 'me', ws, room, 'write')
+    } catch (error) {
+      refusal = error
+    }
+    assert.match(String(refusal), /native_doc_write_denied/)
+    assert.ok(isPermanentReplayRefusal(refusal), 'a replayed Guest write is refused for good')
+  }
+  for (const mode of ['read', 'write'])
+    assert.throws(
+      () => authorizeNativeShortcutRoom(member, 'me', ws, ledger('other'), mode),
+      /native_meta_scope_denied/
+    )
+  authorizeNativeShortcutRoom(undefined, 'local:u', ws, ledger('local:u'), 'write')
+  authorizeNativeShortcutRoom(undefined, 'local:u', ws, index, 'write')
+  assert.throws(
+    () => authorizeNativeShortcutRoom(undefined, 'local:u', ws, ledger('local:v'), 'read'),
+    /native_meta_scope_denied/
+  )
+  assert.ok(isNativeFlockDocId(ws, index.id) && isNativeFlockDocId(ws, ledger('me').id))
+  assert.ok(!isNativeFlockDocId(ws, `shortcut-local:other-ws:me`))
+  assert.ok(isNativeReplicaDocId(body.id) && isNativeReplicaDocId(working.id))
 })

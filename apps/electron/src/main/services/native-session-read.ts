@@ -8,7 +8,9 @@ import {
 } from '@lody/shared'
 import {
   isNativePreviewCommentDocId,
-  isNativeSessionDocId
+  isNativeSessionDocId,
+  isNativeSharedShortcutRoom,
+  shortcutLedgerUserId
 } from '@lody/shared/native-workspace-meta-ipc'
 import { getSessionIdFromPreviewCommentRoomId } from '@lody/shared/preview-comment-types'
 import type { NativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta'
@@ -110,4 +112,23 @@ export async function authorizeNativeSessionAccess(
     workspaceId
   })
   if (state !== 'visible') throw denied()
+}
+
+/**
+ * Prompt Shortcut rooms (specs/native-engine-cloud-e2ee.md, section 9). Every
+ * member reads the shared index and bodies; writing them needs the write role
+ * in an encrypted workspace. A member's outbox ledger is only that member's.
+ * `userId` is the window's member: the signed-in account, or the local user.
+ */
+export function authorizeNativeShortcutRoom(
+  access: NativeEncryptedAccess | undefined,
+  userId: string | undefined,
+  workspaceId: string,
+  room: { kind: 'flock' | 'loro_doc'; id: string },
+  mode: 'read' | 'write'
+) {
+  const ledgerUser = room.kind === 'flock' ? shortcutLedgerUserId(workspaceId, room.id) : undefined
+  if (ledgerUser !== undefined && ledgerUser !== userId) throw new Error('native_meta_scope_denied')
+  if (mode === 'write' && access && !access.mayWrite && isNativeSharedShortcutRoom(room))
+    throw new Error('native_doc_write_denied')
 }

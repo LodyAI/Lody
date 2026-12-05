@@ -34,6 +34,23 @@ export type { NativeEncryptedAccess }
  * only while that window holds the workspace's E2EE reader lease for the signed-in
  * account; the first admitted request attaches the namespace once.
  */
+/**
+ * The signed-in account, while `senderId` holds the workspace's E2EE reader lease.
+ * Touches no engine: it gates local files the engine left behind.
+ */
+export async function encryptedReaderAccount(senderId: number, workspaceId: string) {
+  const cloud = await desktopE2eeCloudClient()
+  await withDesktopE2eeAccount(
+    (owner) =>
+      owner.accountId === cloud.accountId && owner.readers.get(workspaceId)?.has(senderId)
+        ? Effect.void
+        : Effect.fail(denied()),
+    workspaceId,
+    false
+  )
+  return cloud.accountId
+}
+
 export async function admitNativeEncryptedReader(
   senderId: number,
   workspaceId: string,
