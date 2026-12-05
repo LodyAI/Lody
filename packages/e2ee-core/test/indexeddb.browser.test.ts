@@ -412,23 +412,45 @@ it.each(['chromium', 'webkit'] as const)(
       );
       await page.evaluate(() => {
         const get = IDBObjectStore.prototype.get;
+        const clear = IDBObjectStore.prototype.clear;
         const w = globalThis as any;
-        w.legacyFeedReads = 0;
-        w.restoreGet = () => {
+        w.clearedFeed = false;
+        w.readsBeforeClear = 0;
+        w.legacyOriginReads = 0;
+        w.restoreIdb = () => {
           IDBObjectStore.prototype.get = get;
+          IDBObjectStore.prototype.clear = clear;
+        };
+        IDBObjectStore.prototype.clear = function () {
+          if (this.name === 'feed') w.clearedFeed = true;
+          return Reflect.apply(clear, this, []);
         };
         IDBObjectStore.prototype.get = function (key: IDBValidKey | IDBKeyRange) {
-          if (this.name === 'feed' && key === 0) w.legacyFeedReads++;
-          return Reflect.apply(get, this, [key]);
+          if (this.name === 'feed' && key === 0 && !w.clearedFeed) w.readsBeforeClear++;
+          const req = Reflect.apply(get, this, [key]) as IDBRequest;
+          if (this.name === 'feed' && key === 0) {
+            req.addEventListener('success', () => {
+              if (req.result && req.result.origin instanceof Uint8Array) w.legacyOriginReads++;
+            });
+          }
+          return req;
         };
       });
       await boot(page, 'legacy-feed', undefined, 'open-existing');
-      const legacyReads = await page.evaluate(() => {
+      const legacyCheck = await page.evaluate(() => {
         const w = globalThis as any;
-        w.restoreGet();
-        return w.legacyFeedReads as number;
+        w.restoreIdb();
+        return {
+          clearedFeed: w.clearedFeed as boolean,
+          readsBeforeClear: w.readsBeforeClear as number,
+          legacyOriginReads: w.legacyOriginReads as number,
+        };
       });
-      expect(legacyReads).toBe(0);
+      expect(legacyCheck).toEqual({
+        clearedFeed: true,
+        readsBeforeClear: 0,
+        legacyOriginReads: 0,
+      });
       expect((await api(page, 'snapshot')).value.feed).toBeNull();
       await stop(page);
 
