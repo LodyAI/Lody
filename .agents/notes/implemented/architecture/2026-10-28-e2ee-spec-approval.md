@@ -240,3 +240,15 @@ The approved scope covers:
 2. **Companion Spec revisions**: [foundations](../../../../specs/e2ee-foundations.md), [checkpoint joins](../../../../specs/e2ee/snapshot-join.md), [invitation trust](../../../../specs/e2ee/invitation-trust.md) (still deferred post-GA), [recovery vault](../../../../specs/e2ee/recovery-vault.md), [client custody](../../../../specs/e2ee/client-custody.md), [desktop custody](../../../../specs/e2ee/desktop-custody.md), [machine sharing](../../../../specs/e2ee/machine-sharing.md), [atomic removal](../../../../specs/e2ee/atomic-removal.md), [control-plane availability](../../../../specs/e2ee/control-plane-availability.md), the [permission ledger](../../../../specs/e2ee/permission-ledger.zh.md), the [native engine](../../../../specs/native-engine-cloud-e2ee.md), the [Roost stream format](../../../../specs/roost-streams-format.md) and [host identity keys](../../../../specs/host-identity-keys.md).
 
 The same message asked that later steps of this program proceed without further approval requests unless a new, undecided major decision arises. The exact byte layouts of phase 1 are a separate draft. Approval records intent only, not implementation, deployment, the external audit or real-device acceptance.
+
+## Encrypted workspaces out of system backups
+
+On 2026-12-05, owner Zixuan Chen (zxch3n) approved the native engine Spec's §6 revision in [PR #3885](https://github.com/LodyAI/Lody/pull/3885), in the [coordinating session](lody://session/b7a0d88b-afb5-4367-b00a-b44d020ef809?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm). Lody history verified human message `00d6f423-6c07-4882-9840-148538ac90dd` at `2026-12-05T10:34:35.554Z`, “都按推荐” (all as recommended). It answered assistant message `assistant:47c16774-6336-4704-8e14-2787b7771f31`, whose decision 3 recommended approving #3885. That decision included its stated cost.
+
+The approved scope covers:
+
+1. **§6 of the [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md).** "Local plaintext" includes SQLite write-ahead logs and system backups. An encrypted workspace's local stores are kept out of system backups on macOS. Local workspaces are never excluded. Stores that share a directory with other data are listed as not yet covered.
+2. **The accepted cost.** An encrypted workspace's edits that have not reached the server are no longer in any system backup, so a disk failure before they upload loses them.
+
+Ordinary cloud workspaces stay backed up as recommended. The layout changes for the stores not yet covered are follow-ups, listed in the [backup exclusion explanation](../../../docs/e2ee-backup-exclusion.md#to-do). Approval records intent only, not implementation or real-device acceptance.
+

@@ -1,6 +1,6 @@
 # native 引擎上的云同步与加密工作区
 
-Status: draft · 第 6 节的备份排除（owner 2026-12-05 决定）待在所在 PR 上批准；上一修订已批准 · 白皮书 0.21 后量子内容帧与签名密钥修订（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
+Status: approved · 第 6 节系统备份排除，owner 2026-12-05 在协调会话中批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#加密工作区不进系统备份)） · 白皮书 0.21 后量子内容帧与签名密钥修订（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
 Translation: current
 
@@ -190,7 +190,7 @@ main 和 daemon 里的 core 保留所有授权决定：账本验证、密钥接�
 
 **本地存储：** 引擎的本地存储是明文，和旧存储一样。[白皮书 §1.2](e2ee/whitepaper.zh.md) 规定本地内容沿用现有存储，所以这不是新的落盘泄露。
 
-"本地明文"不只是数据库文件本身，还包括 SQLite 的预写日志（`-wal`、`-shm`），以及把它们复制走的系统备份。备份会在设备上删除内容之后、或设备失去访问权之后继续保留这些内容。因此加密工作区的本地存储要排除出系统备份（owner 2026-12-05 决定）：
+"本地明文"不只是数据库文件本身，还包括 SQLite 的预写日志（`-wal`、`-shm`），以及把它们复制走的系统备份。备份会在设备上删除内容之后、或设备失去访问权之后继续保留这些内容。因此加密工作区的本地存储要排除出系统备份（owner 2026-12-05 决定并批准）：
 
 - **macOS**：Lody 给每个存储目录设置随目录走的 Time Machine 排除标记，之后在目录里新建的文件同样被排除。
 - **Windows 和 Linux**：没有系统级机制，备份工具各自维护排除列表。

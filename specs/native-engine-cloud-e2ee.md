@@ -1,6 +1,6 @@
 # Cloud sync and encrypted workspaces on the native engine
 
-Status: draft · §6 backup exclusion (owner decision 2026-12-05) awaits approval on its PR; previous revision approved · whitepaper 0.21 post-quantum content frame and signing-key revision ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Status: approved · §6 system backup exclusion, approved by the owner on 2026-12-05 in the coordinating session ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#encrypted-workspaces-out-of-system-backups)) · whitepaper 0.21 post-quantum content frame and signing-key revision ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
 Translation: current
 
@@ -265,7 +265,7 @@ content in existing storage, so this is not a new at-rest exposure.
 write-ahead logs (`-wal`, `-shm`) and any system backup that copies them. A
 backup keeps content after it is deleted on the device, or after the device
 loses access. So an encrypted workspace's local stores are kept out of system
-backups (owner decision, 2026-12-05):
+backups (owner decision, approved on 2026-12-05):
 
 - **macOS.** Lody sets the sticky Time Machine exclusion on each store's
   directory, so files created in it later are covered too.
