@@ -43,6 +43,11 @@ Where an encrypted workspace's plaintext lands on a desktop (`<lody>` is
 | Turn diffs | `<lody>/code-collab-v2/<ws segment>/` | File snapshots and turn diffs (`diff-store.sqlite3`) | `MessageHandler` |
 | Decrypted attachments | `<session workspace>/.lody/attachments/` | Attachments materialized for the agent; the worktree itself stays backed up | `MessageHandler.ensureSessionAttachmentsDir` |
 
+**Not written for encrypted workspaces:** `<lody>/session-files/<ws>/`. Local
+image and attachment preparation and the local file handoff
+(`session/file-send-local`, `encrypted_transfer_required`) all refuse an
+encrypted workspace, whose sends use encrypted transfer.
+
 **Not plaintext content, not excluded:** the rest of
 `<lody>/e2ee/<sha256(account)>/<ws>/` (custody, ledger, installed keys,
 pairing journals) and Electron's `<userData>/e2ee-bootstrap/<sha256(account)>/`
@@ -56,7 +61,6 @@ OS keychain; whether they belong in backups is a separate decision.
 | Renderer replicas | `<userData>/IndexedDB/file__0.indexeddb.*`, `Local Storage/` | One Chromium store for every database of the app origin: encrypted replicas (`lody-loro-repo-db-<ns>`), Roost history pages, pending inputs, Prompt Shortcuts, plugin storage | See below |
 | Schedules | `<lody>/schedules.sqlite` | One ledger for every workspace; payloads hold prompts and messages | One ledger per workspace under that workspace's directory (for encrypted ones, inside the CLI repository directory) |
 | Automations | `<lody>/automations/<id>.sqlite` and `automations/runs/<id>/` | Per-workspace file and run folder in a shared parent; the SQLite `-wal`/`-shm` sit beside it | Move both into a per-workspace directory; the automation owner then needs the workspace's content mode |
-| Session file blobs | `<lody>/session-files/<ws>/` | Per-workspace folder; encrypted paths do not write it except `file-send-local`, which has no encrypted guard (see Limits) | Exclude the folder once that path is guarded or closed |
 | Agent transcripts | `<lody>/dsh/providers/<id>`, `<lody>/magpie`, `~/.claude`, `~/.codex`, … | Written by the agent processes for every workspace | Out of Lody's layout; would need per-workspace agent homes |
 | Logs | `<lody>/logs/` | Every process and workspace | Logs should not carry content; no change proposed |
 
@@ -87,6 +91,24 @@ them edits that have not reached the server; so it stays backed up. Two ways to 
    one-time move. This is larger than option 1 and only covers the legacy path,
    which phase 3 removes.
 
+## To do
+
+These layout changes are planned follow-ups, not part of this change:
+
+1. **Native engine: one directory per namespace.** Move `namespaces/ns_<hex>.sqlite3`
+   (with `-wal`/`-shm`) to `namespaces/ns_<hex>/`. Lody then excludes an
+   encrypted namespace's directory when it attaches it, which also covers the
+   renderer replicas once the native engine is the default. This is an SDK
+   storage layout change, recorded as a follow-up in the loro-repo roadmap.
+2. **Schedules.** Replace the shared `schedules.sqlite` with one ledger per
+   workspace; an encrypted workspace's ledger lives in its repository directory.
+3. **Automations.** Move each workspace's ledger and run folder into a
+   per-workspace directory, and give the automation owner the workspace's
+   content mode.
+4. **Agent homes.** Per-workspace agent home directories, so an encrypted
+   workspace's agent transcripts can be excluded. This changes how agents are
+   launched and needs its own design.
+
 ## Ordinary cloud workspaces
 
 Recommendation: keep them backed up (not implemented, as decided).
@@ -109,8 +131,5 @@ Recommendation: keep them backed up (not implemented, as decided).
   backup, so a disk failure before they upload loses them.
 - A directory excluded on macOS stays excluded if the workspace later loses its
   encryption, which cannot happen (encryption is fixed at creation).
-- `handleSessionFileSendLocal` copies a local file into `session-files/<ws>/`
-  without the encrypted-attachment guard the other attachment paths have. No
-  renderer caller was found; it is reported here, not changed.
 - The macOS test runs only on macOS; this change was validated on Linux, where
   the platform reports `unsupported`.

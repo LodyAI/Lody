@@ -11445,6 +11445,17 @@ export class MessageHandler {
       } as SessionFileSendLocalResponse);
     };
 
+    // As for local image and attachment preparation: a protected send uses encrypted transfer.
+    if (this.encryptedAttachments) {
+      respond({
+        success: false,
+        workspaceId: this.workspaceId,
+        error: 'encrypted_transfer_required',
+        message: 'Local file handoff is unavailable in an encrypted workspace',
+      });
+      return;
+    }
+
     const sessionMetaRecord = await this.workspaceDocument.repo.getDocMeta(
       getSessionRoomId(sessionId)
     );
