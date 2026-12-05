@@ -82,7 +82,7 @@ import { traceAsync } from '@/utils/trace-span';
 import {
   captureAgentServiceEvent,
   captureCliActivePing,
-  captureCliActiveUser,
+  createCliDailyActiveTracker,
   ACTIVE_PING_MIN_INTERVAL_MS,
 } from './analytics-events';
 import {
@@ -612,7 +612,7 @@ async function startAgentService(
 ): Promise<void> {
   logger.info(`Starting agent service...`);
 
-  // `app/active` distinct_id is the machine_id (non-PII) for cross-client DAU.
+  const dailyActive = createCliDailyActiveTracker();
   const serviceStartMs = Date.now();
   let activePingTimer: ReturnType<typeof setInterval> | null = null;
   const stopActivePing = () => {
@@ -973,14 +973,14 @@ async function startAgentService(
       builtin_agent_config_cli_types: builtinAgentConfigCliTypes,
       startup_duration_ms: Date.now() - startupStartMs,
     });
-    captureCliActiveUser({ auth_method: authMethod });
+    dailyActive.recordIfNewDay({ auth_method: authMethod });
 
-    // app/active_ping: emit while the service is doing work (>=1 active
-    // session). >=60s interval (tier C), idle-stop (skipped when no active
-    // session) so an idle daemon does not generate a steady ping stream.
+    // Emit daily `app/active` rollover only while the daemon is doing work
+    // (>=1 active session), so an idle daemon does not inflate DAU.
     activePingTimer = setInterval(() => {
       const snapshot = runtimeStateReporter.snapshot();
       if ((snapshot.activeSessionCount ?? 0) <= 0) return;
+      dailyActive.recordIfNewDay({ auth_method: authMethod });
       captureCliActivePing({
         active_context: 'cli_agent_service',
         active_session_count: snapshot.activeSessionCount,

@@ -149,6 +149,8 @@ import {
 } from '@lody/shared';
 import { readSessionHistoryMetadata, type SessionTurn } from '@lody/shared/session-data';
 import { AuthClient } from '@/lib/auth';
+import { setCliAnalyticsUserId } from '@/lib/analytics/posthog';
+import { createCliDailyActiveTracker } from './analytics-events';
 import {
   dispatchLocalControl,
   withWorkspaceManager as withCommandWorkspaceManager,
@@ -1046,12 +1048,16 @@ export async function rollbackPendingSessionCreate(
   }
 }
 
+const sessionCommandDailyActive = createCliDailyActiveTracker();
+
 function getAuthContextOrThrow(): AuthContext {
   const authClient = new AuthClient(getLogger('session'));
   const authInfo = authClient.getAuthInfo();
   if (!authInfo) {
     throw new Error('Not logged in. Run `lody login` first.');
   }
+  setCliAnalyticsUserId(authInfo.user.id);
+  sessionCommandDailyActive.recordIfNewDay();
 
   return {
     token: authInfo.token,
