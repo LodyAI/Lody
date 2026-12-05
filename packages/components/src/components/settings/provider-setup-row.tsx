@@ -1,5 +1,5 @@
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Trans, useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
@@ -31,6 +31,7 @@ import { settingsCatalog as catalog } from './surface';
 /** Where the agent's text column starts: the mark, its gap, and the row's inset. */
 const TEXT_INSET = '52px';
 const DIMCODE_INSTALL_COMMAND = 'npm install -g dimcode';
+const MCODE_INSTALL_COMMAND = 'npm install -g @minimax-ai/code';
 
 const styles = stylex.create({
   root: { minWidth: 0 },
@@ -130,6 +131,9 @@ export function ProviderSetupRow({
   const installDocsUrl = isBubSetup ? BUB_ACP_INSTALL_DOCS_URL : undefined;
   const showDimcodeInstallCommand =
     isDimcodeSetup && setup.status === 'failed' && setup.failureCode === 'runtime-unavailable';
+  const isMcodeSetup = config.cliType === 'builtin' && config.agentType === 'mcode';
+  const showMcodeInstallCommand =
+    isMcodeSetup && setup.status === 'failed' && setup.failureCode === 'runtime-unavailable';
   const showBubInstallCommand =
     isBubSetup && setup.status === 'failed' && setup.failureCode === 'runtime-unavailable';
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -214,6 +218,16 @@ export function ProviderSetupRow({
       setActionPending(null);
     }
   };
+
+  // Auth stays dormant until the UI resumes it. Opening this row is that
+  // resume, so a login completed outside Lody (terminal or the agent's own
+  // key command) can finish setup without deleting the provider.
+  const recheckedAuthRef = useRef(false);
+  useEffect(() => {
+    if (setup.status !== 'awaiting-auth' || recheckedAuthRef.current) return;
+    recheckedAuthRef.current = true;
+    void runAction('retry', onRetry);
+  }, [onRetry, setup]);
 
   // A setup row sits in the same list as a published AgentConfig row, so it
   // borrows that row's geometry exactly: the same mark, the same two-line text
@@ -309,18 +323,31 @@ export function ProviderSetupRow({
       {/* Aligned to the name above it, not to the edge: the sentence is about
           this agent, so it starts where the agent's text column starts. */}
       <div {...stylex.props(styles.detail)}>
-        {showDimcodeInstallCommand ? (
+        {showDimcodeInstallCommand || showMcodeInstallCommand ? (
           <p {...stylex.props(styles.installCommand)}>
-            <Trans
-              t={t}
-              i18nKey="settings.agent.setup.dimcodeInstallHint"
-              defaults="dimcode not detected. Install it with <command>{{command}}</command><copy/>."
-              values={{ command: DIMCODE_INSTALL_COMMAND }}
-              components={{
-                command: <code {...stylex.props(styles.command)} />,
-                copy: <DimcodeInstallCopyButton />,
-              }}
-            />
+            {showMcodeInstallCommand ? (
+              <Trans
+                t={t}
+                i18nKey="settings.agent.setup.mcodeInstallHint"
+                defaults="mcode not detected. Install it with <command>{{command}}</command><copy/>."
+                values={{ command: MCODE_INSTALL_COMMAND }}
+                components={{
+                  command: <code {...stylex.props(styles.command)} />,
+                  copy: <InstallCommandCopyButton command={MCODE_INSTALL_COMMAND} />,
+                }}
+              />
+            ) : (
+              <Trans
+                t={t}
+                i18nKey="settings.agent.setup.dimcodeInstallHint"
+                defaults="dimcode not detected. Install it with <command>{{command}}</command><copy/>."
+                values={{ command: DIMCODE_INSTALL_COMMAND }}
+                components={{
+                  command: <code {...stylex.props(styles.command)} />,
+                  copy: <InstallCommandCopyButton command={DIMCODE_INSTALL_COMMAND} />,
+                }}
+              />
+            )}
           </p>
         ) : (
           <p {...stylex.props(styles.status, setup.status === 'failed' && styles.statusFailed)}>
@@ -363,7 +390,7 @@ export function ProviderSetupRow({
 
 // Keep the Trans slot childless: a self-closing slot with JSX children gets a
 // new wrapper type on every Trans render, remounting the button during a press.
-function DimcodeInstallCopyButton() {
+function InstallCommandCopyButton({ command }: { command: string }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   return (
@@ -374,7 +401,7 @@ function DimcodeInstallCopyButton() {
       icon
       aria-label={copied ? t('common.copied', 'Copied') : t('common.copy', 'Copy')}
       onClick={() => {
-        void writeTextToClipboard(DIMCODE_INSTALL_COMMAND).then(setCopied);
+        void writeTextToClipboard(command).then(setCopied);
       }}
     >
       {copied ? (

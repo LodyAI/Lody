@@ -59,7 +59,7 @@ export const supportsBuiltinAuthentication = (input: {
   if (input.cliType !== 'builtin') return false;
   const agentType = input.agentType;
   if (agentType === 'pi' || agentType === 'devin') return false;
-  if (!agentType || !isManagedBuiltinAgentType(agentType)) return false;
+  if (!agentType || !(isManagedBuiltinAgentType(agentType) || agentType === 'mcode')) return false;
   if (hasBuiltinEnvAuthentication(agentType, input.env)) return false;
   // A persisted brand marks a preset routed through a third-party provider even
   // when its env vars have since been edited away. Only the persisted marker is
@@ -99,4 +99,4 @@ export const supportsAuthenticationWhenRequired = (input: {
   (input.cliType === 'builtin' &&
     !!input.agentType &&
     input.agentType !== 'pi' &&
-    isManagedBuiltinAgentType(input.agentType));
+    (isManagedBuiltinAgentType(input.agentType) || input.agentType === 'mcode'));

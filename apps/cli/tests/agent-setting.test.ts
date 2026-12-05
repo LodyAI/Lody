@@ -466,6 +466,19 @@ describe('resolveBuiltinACPSetting', () => {
     expect(() => resolveBuiltinACPSetting('dimcode')).toThrow(/resolveACPProcessLaunchAsync/);
   });
 
+  it('launches the user-installed MiniMax Code as `mcode acp`', async () => {
+    for (const extraArgs of [undefined, ['--verbose']]) {
+      const input = { cliType: 'builtin' as const, agentType: 'mcode', extraArgs };
+      const launch = await resolveACPProcessLaunchAsync(input);
+      expect(launch).toEqual({
+        command: 'mcode',
+        args: ['acp', ...(extraArgs ?? [])],
+        capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
+      });
+      expect(launch.capabilitySourceVersion).toBe('builtin-mcode:local-acp');
+    }
+  });
+
   it('launches Bub through the user-installed `bub acp` command', async () => {
     await expect(
       resolveACPProcessLaunchAsync({
@@ -585,6 +598,26 @@ describe('resolveBuiltinACPSetting', () => {
         cliType: 'builtin',
         agentType: 'kimi',
         runtimeOverrides: { kimiPath: '/opt/kimi' },
+        action: 'status',
+      })
+    ).resolves.toBeNull();
+  });
+
+  it('signs in user-installed MiniMax Code with its device-code login command', async () => {
+    await expect(
+      resolveBuiltinAuthenticationProcessLaunch({
+        cliType: 'builtin',
+        agentType: 'mcode',
+        action: 'login',
+      })
+    ).resolves.toEqual({
+      command: 'mcode',
+      args: ['login', '--no-browser'],
+    });
+    await expect(
+      resolveBuiltinAuthenticationProcessLaunch({
+        cliType: 'builtin',
+        agentType: 'mcode',
         action: 'status',
       })
     ).resolves.toBeNull();
@@ -928,7 +961,7 @@ describe('resolveBuiltinACPSetting', () => {
   });
 
   it('keeps removed registry providers launchable without listing duplicates', () => {
-    for (const id of ['devin', 'dimcode', 'kimi', 'kimi-code']) {
+    for (const id of ['devin', 'dimcode', 'kimi', 'kimi-code', 'minimax-code']) {
       expect(REGISTRY_ACP_AGENTS.some((agent) => agent.id === id)).toBe(false);
     }
     expect(() => resolveACPSetting({ cliType: 'registry', agentType: 'devin' })).toThrow(
@@ -940,6 +973,9 @@ describe('resolveBuiltinACPSetting', () => {
       'dimcode@0.5.12',
       'acp',
     ]);
+    expect(resolveACPSetting({ cliType: 'registry', agentType: 'minimax-code' }).exec.args).toEqual(
+      ['--prefer-offline', '-y', '@minimax-ai/code-acp@0.7.9', 'acp']
+    );
   });
 
   it('uses the hardcoded Interactive Claude registry provider with exact platform npx packages', () => {
