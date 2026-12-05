@@ -5,6 +5,7 @@ import { bindClientSessionCreate } from '../plugins/client-session-create';
 import type { CreateSessionRequest } from '@lody/plugin-sdk';
 import { useAtomValue, useStore } from 'jotai';
 import { userAtom } from '../atoms';
+import { workspaceCloudMachinesByIdAtom } from '../atoms/cloud-machines';
 import { activeWorkspaceRuntimeAtom } from '../atoms/runtime';
 import { useSessionManagementGuard } from '../hooks/use-session-management-guard';
 import { executeScheduleCommand } from './schedule-commands';
@@ -151,6 +152,9 @@ export function usePluginCommandBindings(
       await guard([]);
       check();
       const savedWorkspaceId = runtime!.workspaceId;
+      const savedUserId = actor!;
+      const isEncrypted = runtime!.contentMode === 'e2ee';
+      const isCloudMachine = store.get(workspaceCloudMachinesByIdAtom).has(machineId as MachineId);
       return (await executeScheduleCommand(
         runtime!,
         command.id,
@@ -160,8 +164,16 @@ export function usePluginCommandBindings(
         actor!,
         check,
         {
+          isCloudMachine,
           onEnabledChanged: (info) => {
-            void syncUpsertScheduleAlarm({ workspaceId: savedWorkspaceId, ...info });
+            if (!isEncrypted) {
+              void syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                userId: savedUserId,
+                isEncryptedWorkspace: false,
+                ...info,
+              });
+            }
           },
           onRunNow: (targetMachineId) => {
             void ensureCloudMachineAwake(targetMachineId, { reason: 'send' });

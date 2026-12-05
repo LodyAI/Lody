@@ -162,6 +162,8 @@ export function ScheduledMessageEditor({
           retryPolicy,
         } = document.definition;
         const savedWorkspaceId = runtime.workspaceId;
+        const savedUserId = user.id;
+        const isEncrypted = runtime.contentMode === 'e2ee';
         const saved = await saveScheduledMessage({
           runtime,
           actorId: user.id,
@@ -181,14 +183,18 @@ export function ScheduledMessageEditor({
             trigger: { kind: 'once', at },
           },
         });
-        void syncUpsertScheduleAlarm({
-          workspaceId: savedWorkspaceId,
-          lodyMachineId: saved.definition.machineId,
-          scheduleId: saved.definition.scheduleId,
-          enabled: saved.definition.enabled,
-          trigger: saved.definition.trigger,
-          activeFrom: saved.definition.activeFrom,
-        });
+        if (!isEncrypted) {
+          void syncUpsertScheduleAlarm({
+            workspaceId: savedWorkspaceId,
+            userId: savedUserId,
+            isEncryptedWorkspace: false,
+            lodyMachineId: saved.definition.machineId,
+            scheduleId: saved.definition.scheduleId,
+            enabled: saved.definition.enabled,
+            trigger: saved.definition.trigger,
+            activeFrom: saved.definition.activeFrom,
+          });
+        }
       });
       onSaved();
     } catch (cause) {

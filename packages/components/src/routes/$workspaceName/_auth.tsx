@@ -46,6 +46,7 @@ import {
 } from '@/components/workspace-data-wait';
 import { useOptionalAuthenticatedConvex } from '../../hooks/use-authenticated-convex';
 import { BillingOverviewPreload } from '../../hooks/use-billing-overview-preload';
+import { useFlushPendingCloudMachineScheduleAlarms } from '../../hooks/use-cloud-machine-schedule-alarms';
 import { useFlushPendingCloudMachineSendWakes } from '../../hooks/use-ensure-cloud-machine-awake';
 import { useWorkspaceCloudMachinesSync } from '../../hooks/use-workspace-cloud-machines';
 
@@ -362,6 +363,7 @@ function BillingOverviewPreloadHost() {
 
 function WorkspaceCloudMachinesWakeFlushHost() {
   useFlushPendingCloudMachineSendWakes();
+  useFlushPendingCloudMachineScheduleAlarms();
   return null;
 }
 

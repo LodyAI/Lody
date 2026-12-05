@@ -27,7 +27,6 @@ import {
   getProjectMcpKey,
   getServerNow,
   machineSupportsSchedulesProtocol,
-  machineSupportsScheduledMessagesProtocol,
   scheduleOwnSessionId,
   type ScheduleRepository,
   type SessionId,
@@ -64,7 +63,12 @@ import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
-import { buildCloudMachineDisplayInfo, canUserRunScheduleOnMachine } from '@/lib/cloud-machines';
+import {
+  buildCloudMachineDisplayInfo,
+  canMachineRunScheduledMessages,
+  canMachineRunSchedules,
+  canUserRunScheduleOnMachine,
+} from '@/lib/cloud-machines';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useOpenSettings } from '@/hooks/use-open-settings';
@@ -322,6 +326,7 @@ function SupportedSchedulesWorkspace({
     };
   }, [createScheduleRef]);
   const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const { machinesById: cloudMachinesById } = useWorkspaceCloudMachines();
   const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm } = useCloudMachineScheduleAlarms();
   const mutate = async <T,>(action: () => Promise<T>): Promise<T | undefined> => {
     try {
@@ -340,10 +345,18 @@ function SupportedSchedulesWorkspace({
     const apply = async () => {
       if (!repository || !user || !runtime) return;
       const savedWorkspaceId = runtime.workspaceId;
-      if (!row.enabled && !machineSupportsSchedulesProtocol(machines.get(row.machineId as never)))
+      const savedUserId = user.id;
+      const isEncrypted = runtime.contentMode === 'e2ee';
+      const targetMachine = machines.get(row.machineId as never);
+      if (!row.enabled && !canMachineRunSchedules({ machine: targetMachine, cloudMachinesById })) {
         throw new Error(
-          t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
+          targetMachine &&
+            cloudMachinesById.has(targetMachine.id) &&
+            machineSupportsSchedulesProtocol(targetMachine)
+            ? t('cloudMachines.schedules.upgrade', 'Update this Cloud Machine to use schedules.')
+            : t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
         );
+      }
       const nextEnabled = !row.enabled;
       const now = getServerNow();
       await runtime.withScheduleStore(row.scheduleId, () =>
@@ -356,14 +369,18 @@ function SupportedSchedulesWorkspace({
           requestId: uuid(),
         })
       );
-      void syncUpsertScheduleAlarm({
-        workspaceId: savedWorkspaceId,
-        lodyMachineId: row.machineId,
-        scheduleId: row.scheduleId,
-        enabled: nextEnabled,
-        trigger: row.trigger,
-        activeFrom: now,
-      });
+      if (!isEncrypted) {
+        void syncUpsertScheduleAlarm({
+          workspaceId: savedWorkspaceId,
+          userId: savedUserId,
+          isEncryptedWorkspace: false,
+          lodyMachineId: row.machineId,
+          scheduleId: row.scheduleId,
+          enabled: nextEnabled,
+          trigger: row.trigger,
+          activeFrom: now,
+        });
+      }
     };
     // Resuming does not re-ask about the permission mode. The mode is chosen and
     // shown in the editor; a second dialog here only trained people to confirm
@@ -409,7 +426,12 @@ function SupportedSchedulesWorkspace({
     ) {
       return null;
     }
-    if (!machineSupportsSchedulesProtocol(latest.machines.get(liveRow.machineId as never))) {
+    if (
+      !canMachineRunSchedules({
+        machine: latest.machines.get(liveRow.machineId as never),
+        cloudMachinesById,
+      })
+    ) {
       return null;
     }
     return liveRow;
@@ -604,13 +626,17 @@ function SupportedSchedulesWorkspace({
   const deleteSchedule = (id: string) => async () => {
     if (!repository || !user || !runtime) return;
     const savedWorkspaceId = runtime.workspaceId;
+    const savedUserId = user.id;
+    const isEncrypted = runtime.contentMode === 'e2ee';
     const rowMachineId =
       registry.rows.find((entry) => entry.scheduleId === id)?.machineId ??
       detail.document?.definition.machineId;
     await runtime.withScheduleStore(id, () => repository.delete(id, user.id, getServerNow()));
-    if (rowMachineId) {
+    if (rowMachineId && !isEncrypted) {
       void syncDeleteScheduleAlarm({
         workspaceId: savedWorkspaceId,
+        userId: savedUserId,
+        isEncryptedWorkspace: false,
         lodyMachineId: rowMachineId,
         scheduleId: id,
       });
@@ -620,6 +646,8 @@ function SupportedSchedulesWorkspace({
   const cancelMessage = (row: ScheduleRegistryRow) => async () => {
     if (!repository || !user || !runtime) return;
     const savedWorkspaceId = runtime.workspaceId;
+    const savedUserId = user.id;
+    const isEncrypted = runtime.contentMode === 'e2ee';
     const now = getServerNow();
     await runtime.withScheduleStore(row.scheduleId, () =>
       repository.setEnabled({
@@ -631,16 +659,20 @@ function SupportedSchedulesWorkspace({
         requestId: uuid(),
       })
     );
-    const activeFrom =
-      row.trigger.kind === 'once' ? Date.parse(row.trigger.at) || now : (row.activeFrom ?? now);
-    void syncUpsertScheduleAlarm({
-      workspaceId: savedWorkspaceId,
-      lodyMachineId: row.machineId,
-      scheduleId: row.scheduleId,
-      enabled: false,
-      trigger: row.trigger,
-      activeFrom,
-    });
+    if (!isEncrypted) {
+      const activeFrom =
+        row.trigger.kind === 'once' ? Date.parse(row.trigger.at) || now : (row.activeFrom ?? now);
+      void syncUpsertScheduleAlarm({
+        workspaceId: savedWorkspaceId,
+        userId: savedUserId,
+        isEncryptedWorkspace: false,
+        lodyMachineId: row.machineId,
+        scheduleId: row.scheduleId,
+        enabled: false,
+        trigger: row.trigger,
+        activeFrom,
+      });
+    }
   };
   // From the list, idle or new-chat schedules start at once with a toast;
   // bound chats that are running (or whose live status is unknown) confirm first.
@@ -738,17 +770,24 @@ function SupportedSchedulesWorkspace({
         : 'unknown',
     canRun:
       item.ownerId === user?.id &&
-      machineSupportsSchedulesProtocol(machines.get(item.machineId as never)),
+      canMachineRunSchedules({
+        machine: machines.get(item.machineId as never),
+        cloudMachinesById,
+      }),
     canDelete: item.ownerId === user?.id,
     canToggle:
       item.ownerId === user?.id &&
-      (item.enabled || machineSupportsSchedulesProtocol(machines.get(item.machineId as never))),
+      (item.enabled ||
+        canMachineRunSchedules({
+          machine: machines.get(item.machineId as never),
+          cloudMachinesById,
+        })),
     chat: chatFor(item),
   });
   const row = registry.rows.find((r) => r.scheduleId === scheduleId);
   const isOwner = !!row && row.ownerId === user?.id;
-  const canManage =
-    isOwner && machineSupportsSchedulesProtocol(machines.get(row.machineId as never));
+  const rowMachine = row ? machines.get(row.machineId as never) : undefined;
+  const canManage = isOwner && canMachineRunSchedules({ machine: rowMachine, cloudMachinesById });
   const [tab, setTab] = useState<'settings' | 'history'>('settings');
   useEffect(() => setTab('settings'), [scheduleId]);
   useCommand({
@@ -879,8 +918,16 @@ function SupportedSchedulesWorkspace({
           disabledReason={
             !isOwner
               ? t('schedules.ownerOnly')
-              : !machineSupportsScheduledMessagesProtocol(machines.get(row.machineId as MachineId))
-                ? t('scheduledMessage.upgrade')
+              : !canMachineRunScheduledMessages({
+                    machine: rowMachine,
+                    cloudMachinesById,
+                  })
+                ? rowMachine && cloudMachinesById.has(rowMachine.id)
+                  ? t(
+                      'cloudMachines.schedules.upgrade',
+                      'Update this Cloud Machine to use schedules.'
+                    )
+                  : t('scheduledMessage.upgrade')
                 : undefined
           }
           sent={!!rowRuntime?.lastDispatch}
@@ -896,7 +943,14 @@ function SupportedSchedulesWorkspace({
             !isOwner
               ? t('schedules.ownerOnly', 'Only the schedule owner can save changes.')
               : !canManage
-                ? t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
+                ? rowMachine &&
+                  cloudMachinesById.has(rowMachine.id) &&
+                  machineSupportsSchedulesProtocol(rowMachine)
+                  ? t(
+                      'cloudMachines.schedules.upgrade',
+                      'Update this Cloud Machine to use schedules.'
+                    )
+                  : t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
                 : undefined
           }
           onSaved={() => open()}
@@ -1066,7 +1120,9 @@ function ScheduleEditor({
               userId: user?.id,
               cloudMachinesById,
               isE2eeWorkspace,
-            }) && agents.some((config) => config.machineId === entry.id)
+            }) &&
+            canMachineRunSchedules({ machine: entry, cloudMachinesById }) &&
+            agents.some((config) => config.machineId === entry.id)
         )
         .map((entry) => {
           const cloudMachine = cloudMachinesById.get(entry.id);
@@ -1108,13 +1164,14 @@ function ScheduleEditor({
   const ownedMachines = useMemo(
     () =>
       new Map(
-        [...machines].filter(([, entry]) =>
-          canUserRunScheduleOnMachine({
-            machine: entry,
-            userId: user?.id,
-            cloudMachinesById,
-            isE2eeWorkspace,
-          })
+        [...machines].filter(
+          ([, entry]) =>
+            canUserRunScheduleOnMachine({
+              machine: entry,
+              userId: user?.id,
+              cloudMachinesById,
+              isE2eeWorkspace,
+            }) && canMachineRunSchedules({ machine: entry, cloudMachinesById })
         )
       ),
     [cloudMachinesById, isE2eeWorkspace, machines, user?.id]
@@ -1255,6 +1312,7 @@ function ScheduleEditor({
       agent,
       agentConfig: selected ?? null,
       machine,
+      machineIsCloudMachine: Boolean(machine && cloudMachinesById.has(machine.id)),
       machineIsReadyCloudMachine: Boolean(
         machine &&
         canUserRunScheduleOnMachine({
@@ -1296,6 +1354,8 @@ function ScheduleEditor({
   const save = async (value: ScheduleFormValue) => {
     if (saving || issues.length || !runtime || !user || !selected || !agent) return;
     const savedWorkspaceId = runtime.workspaceId;
+    const savedUserId = user.id;
+    const isEncrypted = runtime.contentMode === 'e2ee';
     setSaving(true);
     setError(undefined);
     try {
@@ -1328,21 +1388,27 @@ function ScheduleEditor({
           }),
         { create: !document }
       );
-      if (document && document.definition.machineId !== savedDocument.definition.machineId) {
-        void syncDeleteScheduleAlarm({
+      if (!isEncrypted) {
+        if (document && document.definition.machineId !== savedDocument.definition.machineId) {
+          void syncDeleteScheduleAlarm({
+            workspaceId: savedWorkspaceId,
+            userId: savedUserId,
+            isEncryptedWorkspace: false,
+            lodyMachineId: document.definition.machineId,
+            scheduleId: savedDocument.definition.scheduleId,
+          });
+        }
+        void syncUpsertScheduleAlarm({
           workspaceId: savedWorkspaceId,
-          lodyMachineId: document.definition.machineId,
+          userId: savedUserId,
+          isEncryptedWorkspace: false,
+          lodyMachineId: savedDocument.definition.machineId,
           scheduleId: savedDocument.definition.scheduleId,
+          enabled: savedDocument.definition.enabled,
+          trigger: savedDocument.definition.trigger,
+          activeFrom: savedDocument.definition.activeFrom,
         });
       }
-      void syncUpsertScheduleAlarm({
-        workspaceId: savedWorkspaceId,
-        lodyMachineId: savedDocument.definition.machineId,
-        scheduleId: savedDocument.definition.scheduleId,
-        enabled: savedDocument.definition.enabled,
-        trigger: savedDocument.definition.trigger,
-        activeFrom: savedDocument.definition.activeFrom,
-      });
       onSaved(identity.scheduleId);
     } catch (e) {
       setError(

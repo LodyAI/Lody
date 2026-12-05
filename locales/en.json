@@ -7742,5 +7742,6 @@
   "cloudMachines.compute.confirmSpecFilesPreserved": "Workspace files stored on disk are preserved.",
   "cloudMachines.compute.confirmSpecProcessesStopped": "Running agent tasks and background processes will stop during the 10–20 second restart.",
   "cloudMachines.compute.confirmSpecActiveSessionsWarning": "{{count}} active session(s) on this cloud machine will be interrupted by the restart.",
-  "cloudMachines.compute.errorFallback": "Cloud machine encountered an error. Try waking it again, or remove and recreate it."
+  "cloudMachines.compute.errorFallback": "Cloud machine encountered an error. Try waking it again, or remove and recreate it.",
+  "cloudMachines.schedules.upgrade": "Update this Cloud Machine to use schedules."
 }

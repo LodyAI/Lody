@@ -243,7 +243,11 @@ import {
   useEnsureCloudMachineAwake,
 } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
-import { buildCloudMachineDisplayInfo, canUserRunScheduleOnMachine } from '@/lib/cloud-machines';
+import {
+  buildCloudMachineDisplayInfo,
+  canMachineRunScheduledMessages,
+  canUserRunScheduleOnMachine,
+} from '@/lib/cloud-machines';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
@@ -6592,6 +6596,8 @@ export const SessionChatInterface = memo(
         const definition = document.definition;
         try {
           const savedWorkspaceId = runtime.workspaceId;
+          const savedUserId = currentUser.id;
+          const isEncrypted = runtime.contentMode === 'e2ee';
           const saved = await saveScheduledMessage({
             runtime,
             actorId: currentUser.id,
@@ -6612,14 +6618,18 @@ export const SessionChatInterface = memo(
               trigger: { kind: 'once', at },
             },
           });
-          void syncUpsertScheduleAlarm({
-            workspaceId: savedWorkspaceId,
-            lodyMachineId: saved.definition.machineId,
-            scheduleId: saved.definition.scheduleId,
-            enabled: saved.definition.enabled,
-            trigger: saved.definition.trigger,
-            activeFrom: saved.definition.activeFrom,
-          });
+          if (!isEncrypted) {
+            void syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              userId: savedUserId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: saved.definition.machineId,
+              scheduleId: saved.definition.scheduleId,
+              enabled: saved.definition.enabled,
+              trigger: saved.definition.trigger,
+              activeFrom: saved.definition.activeFrom,
+            });
+          }
         } catch {
           toast.error(t('scheduledMessage.saveError'));
         }
@@ -6631,6 +6641,8 @@ export const SessionChatInterface = memo(
       async (item: ScheduledQueueItem) => {
         if (!runtime || !currentUser) return false;
         const savedWorkspaceId = runtime.workspaceId;
+        const savedUserId = currentUser.id;
+        const isEncrypted = runtime.contentMode === 'e2ee';
         try {
           const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
           const now = getServerNow();
@@ -6647,14 +6659,18 @@ export const SessionChatInterface = memo(
               requestId: uuidv4(),
             })
           );
-          void syncUpsertScheduleAlarm({
-            workspaceId: savedWorkspaceId,
-            lodyMachineId: session.machineId,
-            scheduleId: item.scheduleId,
-            enabled: false,
-            trigger: { kind: 'once', at: new Date(item.at).toISOString() },
-            activeFrom: item.at || now,
-          });
+          if (!isEncrypted) {
+            void syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              userId: savedUserId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: session.machineId,
+              scheduleId: item.scheduleId,
+              enabled: false,
+              trigger: { kind: 'once', at: new Date(item.at).toISOString() },
+              activeFrom: item.at || now,
+            });
+          }
           return true;
         } catch {
           toast.error(t('scheduledMessage.saveError'));
@@ -6676,8 +6692,14 @@ export const SessionChatInterface = memo(
                 isE2eeWorkspace: runtime?.contentMode === 'e2ee',
               })
             ? t('scheduledMessage.ownMachine')
-            : !machineSupportsScheduledMessagesProtocol(sessionMachine)
-              ? t('scheduledMessage.upgrade')
+            : !canMachineRunScheduledMessages({ machine: sessionMachine, cloudMachinesById })
+              ? cloudMachinesById.has(sessionMachine.id as never) &&
+                machineSupportsScheduledMessagesProtocol(sessionMachine)
+                ? t(
+                    'cloudMachines.schedules.upgrade',
+                    'Update this Cloud Machine to use schedules.'
+                  )
+                : t('scheduledMessage.upgrade')
               : session.isArchived
                 ? t('scheduledMessage.archived')
                 : undefined;

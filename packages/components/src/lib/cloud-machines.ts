@@ -6,7 +6,15 @@ import type {
   CloudMachineShape,
   CloudMachineSummary,
 } from '@lody/cloud-api';
-import { isConvexError, isConvexUnauthenticatedError, type MachineId } from '@lody/shared';
+import {
+  isConvexError,
+  isConvexUnauthenticatedError,
+  machineSupportsScheduledMessagesProtocol,
+  machineSupportsSchedulesProtocol,
+  type MachineId,
+} from '@lody/shared';
+
+type ScheduleCapabilityCarrier = Parameters<typeof machineSupportsSchedulesProtocol>[0];
 
 export type CloudMachineDisplayState =
   | 'awake'
@@ -154,6 +162,46 @@ export function isCloudMachineWakeable(
   machine: { lifecycleState: CloudMachineLifecycleState | string } | null | undefined
 ): boolean {
   return machine?.lifecycleState === 'ready';
+}
+
+export function machineSupportsManagedCloudSchedules(
+  machine:
+    | {
+        protocolCapabilities?: {
+          managedCloudSchedules?: unknown;
+        } | null;
+      }
+    | null
+    | undefined
+): boolean {
+  const version = machine?.protocolCapabilities?.managedCloudSchedules;
+  return typeof version === 'number' && Number.isFinite(version) && version >= 1;
+}
+
+export function canMachineRunSchedules(args: {
+  machine: (NonNullable<ScheduleCapabilityCarrier> & { id: string }) | null | undefined;
+  cloudMachinesById?: ReadonlyMap<MachineId, CloudMachineSummary> | null;
+}): boolean {
+  if (!args.machine || !machineSupportsSchedulesProtocol(args.machine)) {
+    return false;
+  }
+  if (args.cloudMachinesById?.has(args.machine.id as MachineId)) {
+    return machineSupportsManagedCloudSchedules(args.machine);
+  }
+  return true;
+}
+
+export function canMachineRunScheduledMessages(args: {
+  machine: (NonNullable<ScheduleCapabilityCarrier> & { id: string }) | null | undefined;
+  cloudMachinesById?: ReadonlyMap<MachineId, CloudMachineSummary> | null;
+}): boolean {
+  if (!args.machine || !machineSupportsScheduledMessagesProtocol(args.machine)) {
+    return false;
+  }
+  if (args.cloudMachinesById?.has(args.machine.id as MachineId)) {
+    return machineSupportsManagedCloudSchedules(args.machine);
+  }
+  return true;
 }
 
 export function isReadyHostedCloudMachine(

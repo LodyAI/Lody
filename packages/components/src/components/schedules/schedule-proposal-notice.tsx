@@ -417,6 +417,7 @@ export function ScheduleProposalNotice({
           agent: target.agent,
           agentConfig: target.agentConfig,
           machine,
+          machineIsCloudMachine: Boolean(machine && cloudMachinesById.has(machine.id)),
           machineIsReadyCloudMachine: Boolean(
             machine &&
             canUserRunScheduleOnMachine({
@@ -473,6 +474,8 @@ export function ScheduleProposalNotice({
         // write cannot create two schedules.
         const scheduleId = meta.proposalId;
         const savedWorkspaceId = runtime.workspaceId;
+        const savedUserId = user.id;
+        const isEncrypted = runtime.contentMode === 'e2ee';
         const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
         const saved = await runtime.withScheduleStore(
           scheduleId,
@@ -502,14 +505,18 @@ export function ScheduleProposalNotice({
             }),
           { create: true }
         );
-        void syncUpsertScheduleAlarm({
-          workspaceId: savedWorkspaceId,
-          lodyMachineId: saved.definition.machineId,
-          scheduleId: saved.definition.scheduleId,
-          enabled: saved.definition.enabled,
-          trigger: saved.definition.trigger,
-          activeFrom: saved.definition.activeFrom,
-        });
+        if (!isEncrypted) {
+          void syncUpsertScheduleAlarm({
+            workspaceId: savedWorkspaceId,
+            userId: savedUserId,
+            isEncryptedWorkspace: false,
+            lodyMachineId: saved.definition.machineId,
+            scheduleId: saved.definition.scheduleId,
+            enabled: saved.definition.enabled,
+            trigger: saved.definition.trigger,
+            activeFrom: saved.definition.activeFrom,
+          });
+        }
         await writeOutcome({ ...meta, outcome: 'created', scheduleId });
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
@@ -797,6 +804,8 @@ export function ScheduleEditProposalNotice({
         if (await readOutcome()) return;
         if (outcome === 'applied') {
           const savedWorkspaceId = runtime.workspaceId;
+          const savedUserId = user.id;
+          const isEncrypted = runtime.contentMode === 'e2ee';
           const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
           const saved = await runtime.withScheduleStore(meta.scheduleId, async () => {
             const repository = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
@@ -825,14 +834,18 @@ export function ScheduleEditProposalNotice({
               activityId,
             });
           });
-          void syncUpsertScheduleAlarm({
-            workspaceId: savedWorkspaceId,
-            lodyMachineId: saved.definition.machineId,
-            scheduleId: saved.definition.scheduleId,
-            enabled: saved.definition.enabled,
-            trigger: saved.definition.trigger,
-            activeFrom: saved.definition.activeFrom,
-          });
+          if (!isEncrypted) {
+            void syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              userId: savedUserId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: saved.definition.machineId,
+              scheduleId: saved.definition.scheduleId,
+              enabled: saved.definition.enabled,
+              trigger: saved.definition.trigger,
+              activeFrom: saved.definition.activeFrom,
+            });
+          }
         } else if (notOwner) {
           throw new Error(t('schedules.ownerOnly', 'Only the schedule owner can save changes.'));
         }
@@ -893,6 +906,7 @@ export function ScheduleEditProposalNotice({
               agent: definition.agent as AgentRunRef,
               agentConfig: agents.find((config) => config.id === definition.agent.agentConfigId),
               machine,
+              machineIsCloudMachine: Boolean(machine && cloudMachinesById.has(machine.id)),
               machineIsReadyCloudMachine: Boolean(
                 machine &&
                 canUserRunScheduleOnMachine({

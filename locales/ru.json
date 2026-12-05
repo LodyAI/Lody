@@ -7887,5 +7887,6 @@
   "cloudMachines.compute.confirmSpecFilesPreserved": "Файлы рабочего пространства на диске полностью сохранятся.",
   "cloudMachines.compute.confirmSpecProcessesStopped": "Во время перезагрузки (10–20 секунд) запущенные задачи агента и фоновые процессы будут остановлены.",
   "cloudMachines.compute.confirmSpecActiveSessionsWarning": "На этой облачной машине есть активные сессии ({{count}}); перезагрузка прервёт их.",
-  "cloudMachines.compute.errorFallback": "На облачной машине произошла ошибка. Попробуйте разбудить её снова или удалите и создайте заново."
+  "cloudMachines.compute.errorFallback": "На облачной машине произошла ошибка. Попробуйте разбудить её снова или удалите и создайте заново.",
+  "cloudMachines.schedules.upgrade": "Обновите эту облачную машину, чтобы использовать расписания."
 }

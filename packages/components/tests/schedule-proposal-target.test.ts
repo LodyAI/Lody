@@ -329,12 +329,37 @@ describe('schedule-save-blockers', () => {
       expect(
         collectScheduleSaveBlockers(
           ready({
-            machine: { ...machine!, ownerUserId: 'svc_ws_ws-1' },
+            machine: {
+              ...machine!,
+              ownerUserId: 'svc_ws_ws-1',
+              protocolCapabilities: {
+                ...machine!.protocolCapabilities,
+                managedCloudSchedules: 1,
+              },
+            },
             machineIsReadyCloudMachine: true,
           }),
           t
         )
       ).toEqual([]);
+      expect(
+        collectScheduleSaveBlockers(
+          ready({
+            machine: { ...machine!, ownerUserId: 'svc_ws_ws-1' },
+            machineIsReadyCloudMachine: true,
+          }),
+          t
+        )
+      ).toContain(en['cloudMachines.schedules.upgrade']);
+      expect(
+        collectScheduleSaveBlockers(
+          ready({
+            machine: { ...machine!, ownerUserId: 'owner' },
+            machineIsCloudMachine: true,
+          }),
+          t
+        )
+      ).toContain(en['cloudMachines.schedules.upgrade']);
       expect(
         collectScheduleSaveBlockers(
           ready({ machine: { ...machine!, protocolCapabilities: {} } }),

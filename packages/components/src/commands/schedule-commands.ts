@@ -6,6 +6,7 @@ import {
   type ScheduleTrigger,
 } from '@lody/shared';
 import { scheduleCommandInputs as inputs } from '@lody/shared/commands/host-commands';
+import { machineSupportsManagedCloudSchedules } from '../lib/cloud-machines';
 import type { WorkspaceRuntime } from '../atoms/runtime';
 
 export async function executeScheduleCommand(
@@ -17,6 +18,7 @@ export async function executeScheduleCommand(
   actor: string,
   check: () => void,
   hooks?: {
+    isCloudMachine?: boolean;
     onEnabledChanged?: (info: {
       lodyMachineId: string;
       scheduleId: string;
@@ -53,7 +55,10 @@ export async function executeScheduleCommand(
       throw Error('Operation unavailable for schedule');
     if (id === 'scheduleRunNow' || enabled === true) {
       const machine = await runtime.repo.getDocMeta(getMachineRoomId(machineId as MachineId));
-      if (!machineSupportsSchedulesProtocol(machine?.meta))
+      if (
+        !machineSupportsSchedulesProtocol(machine?.meta) ||
+        (hooks?.isCloudMachine && !machineSupportsManagedCloudSchedules(machine?.meta))
+      )
         throw Error('Machine schedule protocol unavailable');
     }
     check();

@@ -19,7 +19,7 @@ import { userAtom } from '@/atoms';
 import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
 import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { canUserRunScheduleOnMachine } from '@/lib/cloud-machines';
+import { canMachineRunScheduledMessages, canUserRunScheduleOnMachine } from '@/lib/cloud-machines';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useWorkspaceFeatureReason } from '@/hooks/use-workspace-feature';
 import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
@@ -115,8 +115,12 @@ export function useScheduledMessageDraft(
             isE2eeWorkspace: runtime.contentMode === 'e2ee',
           })
         ? t('scheduledMessage.ownMachine')
-        : !machineSupportsScheduledMessagesProtocol(machine)
-          ? t('scheduledMessage.upgrade')
+        : !canMachineRunScheduledMessages({ machine, cloudMachinesById })
+          ? machine &&
+            cloudMachinesById.has(machine.id as MachineId) &&
+            machineSupportsScheduledMessagesProtocol(machine)
+            ? t('cloudMachines.schedules.upgrade', 'Update this Cloud Machine to use schedules.')
+            : t('scheduledMessage.upgrade')
           : session.isArchived
             ? t('scheduledMessage.archived')
             : undefined);
@@ -246,6 +250,8 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
           signal.throwIfAborted();
           const prompt = scheduledMessagePrompt(message);
           const savedWorkspaceId = runtime.workspaceId;
+          const savedUserId = user.id;
+          const isEncrypted = runtime.contentMode === 'e2ee';
           const saved = await saveScheduledMessage({
             runtime,
             actorId: user.id,
@@ -262,14 +268,18 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
               ...SCHEDULED_MESSAGE_POLICY,
             },
           });
-          void syncUpsertScheduleAlarm({
-            workspaceId: savedWorkspaceId,
-            lodyMachineId: saved.definition.machineId,
-            scheduleId: saved.definition.scheduleId,
-            enabled: saved.definition.enabled,
-            trigger: saved.definition.trigger,
-            activeFrom: saved.definition.activeFrom,
-          });
+          if (!isEncrypted) {
+            void syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              userId: savedUserId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: saved.definition.machineId,
+              scheduleId: saved.definition.scheduleId,
+              enabled: saved.definition.enabled,
+              trigger: saved.definition.trigger,
+              activeFrom: saved.definition.activeFrom,
+            });
+          }
         }, owned.controller.signal);
         // The write may have completed after navigation; retire only this draft identity.
         shared.clearAccepted(draft.activityId);

@@ -381,6 +381,15 @@ it('enables scheduled messages on a hosted Cloud Machine owned by a workspace se
     id: 'cloud-1',
     name: 'Cloud Box',
     ownerUserId: `svc_ws_${workspaceId}`,
+    protocolCapabilities: {
+      ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      managedCloudSchedules: 1,
+    },
+  } as unknown as MachineMeta;
+  const legacyHostedCloudMachine = {
+    id: 'cloud-1',
+    name: 'Cloud Box',
+    ownerUserId: `svc_ws_${workspaceId}`,
     protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   } as unknown as MachineMeta;
   const unownedPrivateMachine = {
@@ -403,6 +412,17 @@ it('enables scheduled messages on a hosted Cloud Machine owned by a workspace se
     )
   );
   expect(container.querySelector('output')!.textContent).toBe('enabled');
+
+  await act(async () =>
+    root.render(
+      <Provider store={store}>
+        <Probe machine={legacyHostedCloudMachine} />
+      </Provider>
+    )
+  );
+  expect(container.querySelector('output')!.textContent).toBe(
+    'Update this Cloud Machine to use schedules.'
+  );
 
   await act(async () =>
     root.render(
