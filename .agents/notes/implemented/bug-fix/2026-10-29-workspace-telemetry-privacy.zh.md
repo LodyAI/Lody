@@ -5,7 +5,7 @@ Translation: current
 
 [English](2026-10-29-workspace-telemetry-privacy.md)
 
-> 以下记录早期按工作区控制遥测的实现。当前上传规则在所有工作区关闭录屏，所有事件都经过字段白名单。参见[平台遥测隐私规则](../../../../packages/platform/AGENTS.md#telemetry-privacy)。
+> 以下记录早期按工作区控制遥测的实现。当前上传规则在所有工作区关闭录屏，所有事件都经过同一套上传投影；这套投影已不再有事件名或属性白名单（见[移除白名单](../simplification/2026-12-05-remove-telemetry-allowlist.zh.md)）。参见[平台遥测隐私规则](../../../../packages/platform/AGENTS.md#telemetry-privacy)。
 
 ## 摘要
 
