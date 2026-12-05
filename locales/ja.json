@@ -3206,6 +3206,7 @@
   "sessions.prTab.mergeCheckingNotice": "このブランチをマージできるか確認しています…",
   "sessions.prTab.mergeConflictBody": "このブランチには競合があるため、マージする前に GitHub またはローカルリポジトリで解消する必要があります。",
   "sessions.prTab.mergeConflictNotice": "このブランチはベースブランチと競合しています — マージする前に競合を解消してください。",
+  "sessions.prTab.mergeEnqueued": "マージキューに追加しました",
   "sessions.prTab.mergeError": "マージに失敗しました",
   "sessions.prTab.mergeMerge": "マージコミットを作成",
   "sessions.prTab.mergeMergeDesc": "このブランチのすべてのコミットがベースブランチに追加されます。",

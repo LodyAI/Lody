@@ -3380,6 +3380,7 @@
   "sessions.prTab.mergeCheckingNotice": "正在檢查此分支是否可合併…",
   "sessions.prTab.mergeConflictBody": "此分支存在衝突，必須先在 GitHub 或本機儲存庫中解決衝突才能合併。",
   "sessions.prTab.mergeConflictNotice": "此分支與目標分支存在衝突 — 請先解決衝突再合併。",
+  "sessions.prTab.mergeEnqueued": "已加入合併佇列",
   "sessions.prTab.mergeError": "合併失敗",
   "sessions.prTab.mergeMerge": "建立合併提交",
   "sessions.prTab.mergeMergeDesc": "此分支上的所有提交都將加入目標分支。",

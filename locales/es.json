@@ -3206,6 +3206,7 @@
   "sessions.prTab.mergeCheckingNotice": "Comprobando si esta rama se puede fusionar…",
   "sessions.prTab.mergeConflictBody": "Esta rama tiene conflictos que deben resolverse en GitHub o en tu repositorio local antes de fusionar.",
   "sessions.prTab.mergeConflictNotice": "Esta rama tiene conflictos con la rama base; resuélvelos antes de poder fusionarla.",
+  "sessions.prTab.mergeEnqueued": "Añadida a la cola de fusión",
   "sessions.prTab.mergeError": "No se pudo fusionar",
   "sessions.prTab.mergeMerge": "Crear un commit de fusión",
   "sessions.prTab.mergeMergeDesc": "Todos los commits de esta rama se agregarán a la rama base.",

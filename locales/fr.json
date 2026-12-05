@@ -3206,6 +3206,7 @@
   "sessions.prTab.mergeCheckingNotice": "Vérification en cours pour savoir si cette branche peut être fusionnée…",
   "sessions.prTab.mergeConflictBody": "Cette branche présente des conflits qui doivent être résolus sur GitHub ou dans votre dépôt local avant la fusion.",
   "sessions.prTab.mergeConflictNotice": "Cette branche présente des conflits avec la branche de base — résolvez-les avant de pouvoir la fusionner.",
+  "sessions.prTab.mergeEnqueued": "Ajoutée à la file de fusion",
   "sessions.prTab.mergeError": "Échec de la fusion",
   "sessions.prTab.mergeMerge": "Créer un commit de fusion",
   "sessions.prTab.mergeMergeDesc": "Tous les commits de cette branche seront ajoutés à la branche de base.",

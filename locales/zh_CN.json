@@ -3271,6 +3271,7 @@
   "sessions.prTab.mergeCheckingNotice": "正在检查该分支是否可合并…",
   "sessions.prTab.mergeConflictBody": "当前分支存在冲突，请在 GitHub 或本地仓库解决后再合并。",
   "sessions.prTab.mergeConflictNotice": "当前分支与目标分支存在冲突——请先解决冲突再合并。",
+  "sessions.prTab.mergeEnqueued": "已加入合并队列",
   "sessions.prTab.mergeError": "合并失败",
   "sessions.prTab.mergeMerge": "创建合并提交",
   "sessions.prTab.mergeMergeDesc": "该分支上的所有提交将被加入到基础分支。",

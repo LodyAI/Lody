@@ -3206,6 +3206,7 @@
   "sessions.prTab.mergeCheckingNotice": "Проверка возможности слияния этой ветки…",
   "sessions.prTab.mergeConflictBody": "В этой ветке есть конфликты, которые необходимо разрешить на GitHub или в локальном репозитории перед слиянием.",
   "sessions.prTab.mergeConflictNotice": "В этой ветке есть конфликты с базовой веткой — разрешите их перед слиянием.",
+  "sessions.prTab.mergeEnqueued": "Добавлено в очередь слияния",
   "sessions.prTab.mergeError": "Не удалось выполнить слияние",
   "sessions.prTab.mergeMerge": "Создать merge-коммит",
   "sessions.prTab.mergeMergeDesc": "Все коммиты из этой ветки будут добавлены в базовую ветку.",
