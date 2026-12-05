@@ -119,7 +119,6 @@ import {
   type ChatFailedReason,
   type CustomAcpLaunchSpec,
   decideAcpCapabilityRefreshCache,
-  formatAgentSwitchedTurnId,
   getManagedBuiltinRuntimeByAgentType,
   getManagedBuiltinRuntimeByRuntimeName,
   getServerNow,
@@ -212,23 +211,22 @@ import {
 import {
   findLastHistoryEntry,
   isActivationAwaitingHistory,
-  isTurnSwitchingSessionAgent,
   resolveDispatchAcpSessionId,
 } from './session-dispatch-logic';
 import { buildPrompt } from './session-execution-helpers';
 import {
-  AgentSwitchCommitError,
   AgentSwitchHistorySyncError,
+  AgentSwitchPrepareIoError,
   AgentSwitchValidationError,
-  appendNotSubmittedAcpSessionIdToNoticeTurn,
   applySwitchLaunchOverlay,
-  commitTurnHandover,
-  completeTurnHandover,
   CONTEXT_FREE_RESTORE_MESSAGE,
   hasPriorReplayableEntryBefore,
+  isActiveHandoverPlan,
+  makeHandoverWriteFence,
   prepareTurnHandover,
+  runPromptWithHandover,
   shouldRetireMountedSessionForAgentIdentity,
-  withPromptSubmittedHandoverFence,
+  type TurnHandoverCommitPorts,
   type TurnHandoverPlan,
   type TurnHandoverPreparePorts,
 } from './session-agent-switch';
@@ -1528,7 +1526,7 @@ export class SessionExecutionService {
   /** At most one goal action waits per session; a newer action replaces it. */
   private readonly pendingGoalTurnBySession = new Map<SessionId, SessionGoalTurnRequest>();
   private readonly goalTurnWaiterSessions = new Set<SessionId>();
-  private readonly activeHandoverWriteToken = new Map<SessionId, symbol>();
+  private readonly handoverFence = makeHandoverWriteFence();
   // Serializes ownership mutations per session so prompt completion and steer
   // application never race the boundary. No global concurrency cap (Infinity):
   // this is pure per-session serialization, matching the old hand-rolled lock.
@@ -2515,7 +2513,12 @@ export class SessionExecutionService {
         preparedDoc ??
         (await wait(this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId)));
       preparedDoc = sessionDoc;
-      if (isAgentIdentityDifferent(runtime.session.getAgentIdentity?.(), options.inputConfig)) {
+      if (
+        isAgentIdentityDifferent({
+          base: runtime.session.getAgentIdentity?.(),
+          candidate: options.inputConfig,
+        })
+      ) {
         return (
           (await rejectBeforeProviderSubmission()) ??
           (await rejectAndPromote(
@@ -3411,151 +3414,97 @@ export class SessionExecutionService {
     };
   }
 
-  private withFencedHandoverWrites<A, E, R>(
+  private makeHandoverCommitPorts(
     sessionId: SessionId,
-    run: (isCurrentWrite: (signal?: AbortSignal) => boolean) => Effect.Effect<A, E, R>
-  ): Effect.Effect<A, E, R> {
-    return Effect.acquireUseRelease(
-      Effect.sync(() => {
-        const token = Symbol('handover-write');
-        this.activeHandoverWriteToken.set(sessionId, token);
-        return token;
-      }),
-      (token) =>
-        run(
-          (signal?: AbortSignal) =>
-            !signal?.aborted && this.activeHandoverWriteToken.get(sessionId) === token
-        ),
-      (token) =>
-        Effect.sync(() => {
-          if (this.activeHandoverWriteToken.get(sessionId) === token) {
-            this.activeHandoverWriteToken.delete(sessionId);
-          }
-        })
-    );
+    sessionDoc: SessionDocument
+  ): TurnHandoverCommitPorts {
+    return {
+      sessionId,
+      now: getServerNow,
+      readTurn: async (turnId, signal) => {
+        if (signal?.aborted) return { state: 'missing' as const };
+        const backend = await this.getSessionBackend(sessionDoc, sessionId);
+        if (signal?.aborted) return { state: 'missing' as const };
+        return await backend.readTurn(turnId);
+      },
+      upsertNoticeTurn: async (entry, beforeTurnId, signal) => {
+        if (signal?.aborted) return;
+        const backend = await this.getSessionBackend(sessionDoc, sessionId);
+        if (signal?.aborted) return;
+        await backend.applyHistoryAction({
+          kind: 'upsert-turn',
+          turn: entry,
+          ...(beforeTurnId !== undefined ? { beforeTurnId } : {}),
+        });
+      },
+      removeNotice: async (turnId, signal) => {
+        if (signal?.aborted) return;
+        const backend = await this.getSessionBackend(sessionDoc, sessionId);
+        if (signal?.aborted) return;
+        await backend.applyHistoryAction({ kind: 'remove-turn', turnId });
+      },
+      commitSwitchedAgentMeta: async (metaArgs, signal) => {
+        if (signal?.aborted) return;
+        if (typeof sessionDoc.commitAgentSwitch === 'function') {
+          await sessionDoc.commitAgentSwitch(metaArgs, signal);
+          return;
+        }
+        await this.upsertSessionMeta(sessionId, {
+          ...(metaArgs.agentConfigId !== undefined
+            ? { agentConfigId: metaArgs.agentConfigId }
+            : {}),
+          cliType: metaArgs.cliType,
+          agentType: metaArgs.agentType,
+          acpSessionId: metaArgs.acpSessionId,
+          pendingAcpFork: undefined,
+          pendingAgentSwitchHandover: metaArgs.pendingAgentSwitchHandover,
+        });
+        metaArgs.onCommitted?.();
+      },
+      updatePendingHandover: async (handover, signal) => {
+        if (signal?.aborted) return;
+        await this.upsertSessionMeta(sessionId, { pendingAgentSwitchHandover: handover });
+      },
+      clearPendingHandover: async (signal) => {
+        if (signal?.aborted) return;
+        await this.upsertSessionMeta(sessionId, { pendingAgentSwitchHandover: undefined });
+      },
+      clearRuntimeConfig: async (preserveAcpSessionId, signal) => {
+        if (signal?.aborted) return;
+        if (typeof sessionDoc.clearAcpRuntimeConfig === 'function') {
+          await sessionDoc.clearAcpRuntimeConfig(preserveAcpSessionId, signal);
+        }
+      },
+      persistPendingChanges: async (signal) => {
+        if (signal?.aborted) return;
+        await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
+      },
+      logWarn: (message) => {
+        this.deps.logger.warn(message);
+      },
+    };
   }
 
-  private commitSessionTurnHandover(args: {
+  private runHandoverPrompt<E, R>(args: {
     sessionId: SessionId;
     sessionDoc: SessionDocument;
-    plan: Extract<TurnHandoverPlan, { readonly kind: 'switch' | 'recover' }>;
-    acpSessionId: ACPSessionId;
-  }): Effect.Effect<SessionPendingAgentSwitchHandover, AgentSwitchCommitError> {
-    return this.withFencedHandoverWrites(args.sessionId, (isCurrentWrite) =>
-      commitTurnHandover({
-        plan: args.plan,
-        acpSessionId: args.acpSessionId,
-        ports: {
-          sessionId: args.sessionId,
-          now: getServerNow,
-          writeNotice: async (entry, beforeTurnId, signal) => {
-            if (!isCurrentWrite(signal)) return;
-            const backend = await this.getSessionBackend(args.sessionDoc, args.sessionId);
-            if (!isCurrentWrite(signal)) return;
-            await backend.applyHistoryAction({
-              kind: 'upsert-turn',
-              turn: entry,
-              beforeTurnId,
-            });
-          },
-          removeNotice: async (turnId, signal) => {
-            if (!isCurrentWrite(signal)) return;
-            const backend = await this.getSessionBackend(args.sessionDoc, args.sessionId);
-            if (!isCurrentWrite(signal)) return;
-            await backend.applyHistoryAction({ kind: 'remove-turn', turnId });
-          },
-          commitSwitchedAgentMeta: (metaArgs, signal) =>
-            this.commitSwitchedAgentMeta(args.sessionDoc, args.sessionId, {
-              ...metaArgs,
-              shouldWrite: () => isCurrentWrite(signal),
-            }),
-          clearRuntimeConfig: async (signal) => {
-            if (!isCurrentWrite(signal)) return;
-            if (typeof args.sessionDoc.clearAcpRuntimeConfig === 'function') {
-              await args.sessionDoc.clearAcpRuntimeConfig(args.acpSessionId, () =>
-                isCurrentWrite(signal)
-              );
-            }
-          },
-          persistPendingChanges: async () => {
-            await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
-          },
-          logWarn: (message) => {
-            this.deps.logger.warn(message);
-          },
-        },
-      })
-    );
-  }
-
-  private executeHandoverFencedPrompt<E, R>(args: {
-    sessionId: SessionId;
-    sessionDoc: SessionDocument;
-    handover: SessionPendingAgentSwitchHandover | null;
-    hasPromptStarted: () => boolean;
-    getSubmissionOutcome?: () => SubmissionOutcome | undefined;
-    hasPriorPromptAttempt?: () => boolean;
+    plan: TurnHandoverPlan;
+    acpSessionId: ACPSessionId | null | undefined;
+    promptState: {
+      hasPromptStarted: () => boolean;
+      getSubmissionOutcome?: () => SubmissionOutcome | undefined;
+      hasPriorPromptAttempt?: () => boolean;
+    };
     runPrompt: Effect.Effect<void, E, R>;
-  }): Effect.Effect<void, E | AgentSwitchCommitError, R> {
-    if (!args.handover) {
-      return args.runPrompt;
-    }
-    return this.withFencedHandoverWrites(args.sessionId, (isCurrentWrite) =>
-      withPromptSubmittedHandoverFence({
-        sessionId: args.sessionId,
-        handover: args.handover,
-        hasPromptStarted: args.hasPromptStarted,
-        getSubmissionOutcome: args.getSubmissionOutcome,
-        hasPriorPromptAttempt: args.hasPriorPromptAttempt,
-        updatePendingHandover: async (nextHandover, signal) => {
-          if (!isCurrentWrite(signal)) return;
-          await this.upsertSessionMeta(args.sessionId, {
-            pendingAgentSwitchHandover: nextHandover,
-          });
-        },
-        recordNotSubmittedProof: async (revertedHandover, signal) => {
-          if (!isCurrentWrite(signal)) return;
-          const backend = await this.getSessionBackend(args.sessionDoc, args.sessionId);
-          if (!isCurrentWrite(signal)) return;
-          const noticeTurnId = formatAgentSwitchedTurnId(revertedHandover.triggerUserTurnId);
-          const read = await backend.readTurn(noticeTurnId);
-          if (!isCurrentWrite(signal) || read.state !== 'ready') return;
-          const updated = appendNotSubmittedAcpSessionIdToNoticeTurn(
-            read.turn as SessionHistoryInput,
-            revertedHandover.acpSessionId
-          );
-          if (!updated || !isCurrentWrite(signal)) return;
-          await backend.applyHistoryAction({ kind: 'upsert-turn', turn: updated });
-        },
-        persistPendingChanges: async () => {
-          await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
-        },
-        logWarn: (msg) => {
-          this.deps.logger.warn(msg);
-        },
-        runPrompt: args.runPrompt,
-      })
-    );
-  }
-
-  private completeSessionTurnHandover(args: {
-    sessionId: SessionId;
-    shouldClear: boolean;
-  }): Effect.Effect<void, never> {
-    if (!args.shouldClear) return Effect.void;
-    return this.withFencedHandoverWrites(args.sessionId, (isCurrentWrite) =>
-      completeTurnHandover({
-        sessionId: args.sessionId,
-        shouldClear: args.shouldClear,
-        clearPendingHandover: async (signal) => {
-          if (!isCurrentWrite(signal)) return;
-          await this.upsertSessionMeta(args.sessionId, { pendingAgentSwitchHandover: undefined });
-        },
-        logWarn: (msg) => {
-          this.deps.logger.warn(msg);
-        },
-      })
-    );
+  }) {
+    return runPromptWithHandover({
+      plan: args.plan,
+      acpSessionId: args.acpSessionId,
+      promptState: args.promptState,
+      ports: this.makeHandoverCommitPorts(args.sessionId, args.sessionDoc),
+      fence: this.handoverFence,
+      runPrompt: args.runPrompt,
+    });
   }
 
   private prepareSessionTurnHandover(args: {
@@ -3575,8 +3524,8 @@ export class SessionExecutionService {
       messageUserTurnId: args.messageUserTurnId,
       ports: this.makeHandoverPreparePorts(args.sessionId, args.sessionDoc),
     }).pipe(
-      Effect.catch((error) => {
-        if (error instanceof AgentSwitchValidationError) {
+      Effect.catchTags({
+        AgentSwitchValidationError: (error) => {
           self.deps.logger.warn(`[${args.sessionId}] Agent type mismatch: ${error.message}`);
           return self.recordKnownChatFailureAndHaltEffect({
             sessionId: args.sessionId,
@@ -3585,8 +3534,8 @@ export class SessionExecutionService {
             reason: 'agent_type_mismatch',
             message: error.message,
           });
-        }
-        if (error instanceof AgentSwitchHistorySyncError) {
+        },
+        AgentSwitchHistorySyncError: (error) => {
           self.deps.logger.error(`[${args.sessionId}] ${error.message}`);
           return self.recordKnownChatFailureAndHaltEffect({
             sessionId: args.sessionId,
@@ -3595,44 +3544,10 @@ export class SessionExecutionService {
             reason: 'session_restore_failed',
             message: error.message,
           });
-        }
-        return Effect.fail(error);
+        },
+        AgentSwitchPrepareIoError: (error) => Effect.fail(error.cause),
       })
     );
-  }
-
-  private async commitSwitchedAgentMeta(
-    sessionDoc: SessionDocument,
-    sessionId: SessionId,
-    args: {
-      agentConfigId?: AgentConfigId;
-      cliType: AgentConfigCliType;
-      agentType: AgentType;
-      acpSessionId: ACPSessionId;
-      pendingAgentSwitchHandover?: SessionPendingAgentSwitchHandover;
-      shouldWrite?: () => boolean;
-      onCommitted?: () => void;
-    }
-  ): Promise<void> {
-    if (args.shouldWrite?.() === false) {
-      return;
-    }
-    if (typeof sessionDoc.commitAgentSwitch === 'function') {
-      await sessionDoc.commitAgentSwitch(args);
-      return;
-    }
-    if (args.shouldWrite?.() === false) {
-      return;
-    }
-    await this.upsertSessionMeta(sessionId, {
-      ...(args.agentConfigId !== undefined ? { agentConfigId: args.agentConfigId } : {}),
-      cliType: args.cliType,
-      agentType: args.agentType,
-      acpSessionId: args.acpSessionId,
-      pendingAcpFork: undefined,
-      pendingAgentSwitchHandover: args.pendingAgentSwitchHandover,
-    });
-    args.onCommitted?.();
   }
 
   private async evictForTurnStart(sessionId: SessionId): Promise<MemoryPressureEvictionResult> {
@@ -7775,10 +7690,27 @@ export class SessionExecutionService {
     let replayPromptResult: ReplayPromptResult | null = null;
     let usedHistoryReplay = false;
     let handoverPlan: TurnHandoverPlan = { kind: 'none' };
-    let precomputedHandoverPlan: TurnHandoverPlan | null = null;
-    let pendingHandoverCommitPlan: TurnHandoverPlan | null = null;
-    let committedHandoverRecord: SessionPendingAgentSwitchHandover | null = null;
     const self = this;
+    const canRestorePreserveRequiredNativeSession = (checkArgs: {
+      readonly meta: SessionMeta | undefined;
+      readonly handoverPlan: TurnHandoverPlan;
+    }): boolean => {
+      if (!requiredNativeSessionId) return true;
+      if (isActiveHandoverPlan(checkArgs.handoverPlan)) return false;
+      if (isAgentIdentityDifferent({ base: checkArgs.meta, candidate: acpSessionConfig })) {
+        return false;
+      }
+      const resolved = resolveRestoreAcpPlan({
+        requestedResumeSessionId: acpSessionConfig.resume,
+        meta: checkArgs.meta,
+      });
+      const planResumeSessionId =
+        resolved.plan.kind === 'resume' ? resolved.plan.acpSessionId : undefined;
+      return (
+        resolved.storedOwnedAcpSessionId === requiredNativeSessionId &&
+        planResumeSessionId === requiredNativeSessionId
+      );
+    };
     const turnErrorContext: VisibleSessionTurnUnhandledErrorContext = {
       code: 'session_chat_failed',
       describe: (error) =>
@@ -7795,7 +7727,8 @@ export class SessionExecutionService {
     };
 
     const restoreMissingSession = Effect.fnUntraced(function* (
-      ctx: VisibleSessionTurnContext
+      ctx: VisibleSessionTurnContext,
+      precomputedPlan?: TurnHandoverPlan
     ): Effect.fn.Return<ISession, unknown, Scope.Scope> {
       const current = yield* self.tryPromise(() => sessionDoc.getMetaState());
       const frozen = authorized?.meta;
@@ -7836,12 +7769,15 @@ export class SessionExecutionService {
         });
       }
 
-      if (requiredNativeSessionId && isTurnSwitchingSessionAgent(meta, acpSessionConfig)) {
+      if (
+        requiredNativeSessionId &&
+        isAgentIdentityDifferent({ base: meta, candidate: acpSessionConfig })
+      ) {
         return yield* Effect.fail(new Error('AUTOMATION_NATIVE_SESSION_CHANGED'));
       }
 
       const nextHandoverPlan =
-        precomputedHandoverPlan ??
+        precomputedPlan ??
         (yield* self.prepareSessionTurnHandover({
           sessionId,
           sessionDoc,
@@ -7851,31 +7787,27 @@ export class SessionExecutionService {
           messageUserTurnId: message.userTurnId,
           failureUserTurnId: executionUserTurnId,
         }));
-      precomputedHandoverPlan = null;
       handoverPlan = nextHandoverPlan;
 
-      let agentConfigEnv: Record<string, string> | undefined;
-      let resumeCustomAcp = acpSessionConfig.customAcp;
-      let resumeRuntimeOverrides = acpSessionConfig.runtimeOverrides;
-      let restoreMagpieGatewayUrl = acpSessionConfig.magpieGatewayUrl;
-      let restoreAgentConfigId = meta?.agentConfigId;
+      if (!canRestorePreserveRequiredNativeSession({ meta, handoverPlan: nextHandoverPlan })) {
+        return yield* Effect.fail(new Error('AUTOMATION_NATIVE_SESSION_CHANGED'));
+      }
+
+      const restoreTarget = {
+        agentConfigId: meta?.agentConfigId,
+        codexAuth: undefined as SessionConfig['codexAuth'],
+        env: undefined as Record<string, string> | undefined,
+        customAcp: acpSessionConfig.customAcp,
+        runtimeOverrides: acpSessionConfig.runtimeOverrides,
+        magpieGatewayUrl: acpSessionConfig.magpieGatewayUrl,
+      };
       let restorePlan: ReturnType<typeof resolveRestoreAcpPlan>['plan'];
-      let storedOwnedAcpSessionId: ACPSessionId | undefined;
-      let restoreCodexAuth: SessionConfig['codexAuth'];
 
       if (nextHandoverPlan.kind === 'switch') {
-        agentConfigEnv = nextHandoverPlan.launchOverlay.env;
-        restoreCodexAuth = nextHandoverPlan.launchOverlay.codexAuth;
-        resumeCustomAcp = nextHandoverPlan.launchOverlay.customAcp ?? acpSessionConfig.customAcp;
-        resumeRuntimeOverrides =
-          nextHandoverPlan.launchOverlay.runtimeOverrides ?? acpSessionConfig.runtimeOverrides;
-        restoreMagpieGatewayUrl =
-          nextHandoverPlan.launchOverlay.magpieGatewayUrl ?? acpSessionConfig.magpieGatewayUrl;
-        restoreAgentConfigId = nextHandoverPlan.targetAgentConfigId;
+        applySwitchLaunchOverlay(restoreTarget, nextHandoverPlan.launchOverlay, acpSessionConfig);
         restorePlan = { kind: 'fresh' as const };
-        storedOwnedAcpSessionId = undefined;
         self.deps.logger.debug(
-          `[${sessionId}] Agent switch target resolved (from=${meta?.agentConfigId ?? `${meta?.cliType ?? 'unknown'}/${meta?.agentType ?? 'unknown'}`} to=${restoreAgentConfigId ?? 'none'} replayMessages=${nextHandoverPlan.replay?.stats.messagesIncluded ?? 0})`
+          `[${sessionId}] Agent switch target resolved (from=${meta?.agentConfigId ?? `${meta?.cliType ?? 'unknown'}/${meta?.agentType ?? 'unknown'}`} to=${restoreTarget.agentConfigId ?? 'none'} replayMessages=${nextHandoverPlan.replay?.stats.messagesIncluded ?? 0})`
         );
       } else {
         const storedLaunchConfig = yield* self.tryPromise(() =>
@@ -7888,40 +7820,28 @@ export class SessionExecutionService {
             logger: self.deps.logger,
           })
         );
-        agentConfigEnv = storedLaunchConfig.config?.env;
-        restoreCodexAuth = storedLaunchConfig.config?.codexAuth;
-        resumeCustomAcp =
+        restoreTarget.env = storedLaunchConfig.config?.env;
+        restoreTarget.codexAuth = storedLaunchConfig.config?.codexAuth;
+        restoreTarget.customAcp =
           acpSessionConfig.customAcp ?? storedLaunchConfig.config?.customAcp ?? undefined;
-        resumeRuntimeOverrides =
+        restoreTarget.runtimeOverrides =
           acpSessionConfig.runtimeOverrides ??
           storedLaunchConfig.config?.runtimeOverrides ??
           undefined;
-        restoreMagpieGatewayUrl =
+        restoreTarget.magpieGatewayUrl =
           acpSessionConfig.magpieGatewayUrl ?? storedLaunchConfig.config?.magpieGatewayUrl;
         self.deps.logger.debug(
-          `[${sessionId}] Resume env resolved (agentConfigId=${meta?.agentConfigId ?? 'none'} source=${storedLaunchConfig.source} keys=${agentConfigEnv ? Object.keys(agentConfigEnv).length : 0})`
+          `[${sessionId}] Resume env resolved (agentConfigId=${meta?.agentConfigId ?? 'none'} source=${storedLaunchConfig.source} keys=${restoreTarget.env ? Object.keys(restoreTarget.env).length : 0})`
         );
 
-        const resolvedPlan = resolveRestoreAcpPlan({
-          requestedResumeSessionId: acpSessionConfig.resume,
-          meta: meta ?? undefined,
-        });
-        if (nextHandoverPlan.kind === 'recover') {
-          restorePlan = { kind: 'fresh' as const };
-          storedOwnedAcpSessionId = undefined;
-        } else {
-          restorePlan = resolvedPlan.plan;
-          storedOwnedAcpSessionId = resolvedPlan.storedOwnedAcpSessionId;
-        }
+        restorePlan =
+          nextHandoverPlan.kind === 'recover'
+            ? { kind: 'fresh' as const }
+            : resolveRestoreAcpPlan({
+                requestedResumeSessionId: acpSessionConfig.resume,
+                meta: meta ?? undefined,
+              }).plan;
       }
-      const planResumeSessionId =
-        restorePlan.kind === 'resume' ? restorePlan.acpSessionId : undefined;
-      if (
-        requiredNativeSessionId &&
-        (storedOwnedAcpSessionId !== requiredNativeSessionId ||
-          planResumeSessionId !== requiredNativeSessionId)
-      )
-        return yield* Effect.fail(new Error('AUTOMATION_NATIVE_SESSION_CHANGED'));
       const restoreSource =
         restorePlan.kind === 'resume'
           ? restorePlan.source
@@ -7960,8 +7880,8 @@ export class SessionExecutionService {
       const restoreConfig: SessionConfig = {
         projectRun: meta?.projectRun,
         sessionId,
-        agentConfigId: restoreAgentConfigId,
-        codexAuth: restoreCodexAuth,
+        agentConfigId: restoreTarget.agentConfigId,
+        codexAuth: restoreTarget.codexAuth,
         workspaceId: message.workspaceId,
         agentCliType: acpSessionConfig.cliType,
         agentType: acpSessionConfig.agentType,
@@ -7969,13 +7889,13 @@ export class SessionExecutionService {
         configOptionValues: acpSessionConfig.configOptionValues,
         memory: acpSessionConfig.memory,
         mcpServerIds: acpSessionConfig.mcpServerIds ?? [],
-        customAcp: resumeCustomAcp,
-        runtimeOverrides: resumeRuntimeOverrides,
-        magpieGatewayUrl: restoreMagpieGatewayUrl,
+        customAcp: restoreTarget.customAcp,
+        runtimeOverrides: restoreTarget.runtimeOverrides,
+        magpieGatewayUrl: restoreTarget.magpieGatewayUrl,
         requesterUserId: userId,
         machineId: self.deps.machineId,
         assumeDocExisting: true,
-        env: agentConfigEnv,
+        env: restoreTarget.env,
         githubRepo: resolveProjectGitHubRepo(project),
         branch: restoreBranch,
         restoreBranchName: meta?.branchName?.trim() || undefined,
@@ -8010,8 +7930,7 @@ export class SessionExecutionService {
         );
         restoreConfig.authorizeExecutionInputs = self.encryptedInputGuard(allowed);
       }
-      const activeHandoverPlan = nextHandoverPlan;
-      const deferSwitchPersistence = activeHandoverPlan.kind !== 'none';
+      const deferSwitchPersistence = isActiveHandoverPlan(nextHandoverPlan);
       const restoreAttempt = Effect.gen(function* () {
         if (restorePlan.kind !== 'fresh') {
           yield* acpReplaySuppression.acquire;
@@ -8057,13 +7976,12 @@ export class SessionExecutionService {
         const actual = restoredSession.acpSessionId ?? null;
         if (requiredNativeSessionId && actual !== requiredNativeSessionId)
           return yield* Effect.fail(new Error('AUTOMATION_NATIVE_RESUME_UNCONFIRMED'));
-        if (activeHandoverPlan.kind !== 'none') {
-          pendingHandoverCommitPlan = activeHandoverPlan;
-          if (activeHandoverPlan.replay && activeHandoverPlan.replay.stats.messagesIncluded > 0) {
-            replayPromptResult = activeHandoverPlan.replay;
+        if (isActiveHandoverPlan(nextHandoverPlan)) {
+          if (nextHandoverPlan.replay && nextHandoverPlan.replay.stats.messagesIncluded > 0) {
+            replayPromptResult = nextHandoverPlan.replay;
             usedHistoryReplay = true;
             self.deps.logger.debug(
-              `[${sessionId}] Built replay prompt for agent switch (chars=${activeHandoverPlan.replay.stats.usedChars} messages=${activeHandoverPlan.replay.stats.messagesIncluded} omitted=${activeHandoverPlan.replay.stats.messagesOmitted ?? 0} paths=${activeHandoverPlan.replay.stats.pathsCount} truncated=${activeHandoverPlan.replay.stats.truncated})`
+              `[${sessionId}] Built replay prompt for agent switch (chars=${nextHandoverPlan.replay.stats.usedChars} messages=${nextHandoverPlan.replay.stats.messagesIncluded} omitted=${nextHandoverPlan.replay.stats.messagesOmitted ?? 0} paths=${nextHandoverPlan.replay.stats.pathsCount} truncated=${nextHandoverPlan.replay.stats.truncated})`
             );
           } else {
             replayPromptResult = null;
@@ -8362,7 +8280,8 @@ export class SessionExecutionService {
         targetSession: ISession,
         triggerReason: 'initial' | 'stale_acp_recovery' | 'owner_change'
       ): Effect.Effect<void, unknown, never> => {
-        const targetAgentConfigId = resolvePromptTargetAgentConfigId(targetSession, handoverPlan);
+        const targetAgentConfigId =
+          handoverPlan.kind === 'switch' ? (handoverPlan.targetAgentConfigId ?? null) : undefined;
         return self.tryPromise((signal) =>
           traceAsync(
             self.deps.logger,
@@ -8418,24 +8337,6 @@ export class SessionExecutionService {
         return replacement;
       });
 
-      const commitPendingSwitchIfNeeded = Effect.fnUntraced(function* (
-        targetSession: ISession
-      ): Effect.fn.Return<void, unknown, never> {
-        const commitPlan = pendingHandoverCommitPlan;
-        const nextAcpSessionId = targetSession.acpSessionId;
-        if (!commitPlan || commitPlan.kind === 'none' || !nextAcpSessionId) {
-          return undefined;
-        }
-        pendingHandoverCommitPlan = null;
-        committedHandoverRecord = yield* self.commitSessionTurnHandover({
-          sessionId,
-          sessionDoc,
-          plan: commitPlan,
-          acpSessionId: nextAcpSessionId,
-        });
-        return undefined;
-      });
-
       // Inbox has already crossed its durable start fence before prompt submission.
       // A disconnected transport with no observed output cannot prove non-consumption.
       // Encrypted turns also retain their start evidence instead of retrying an
@@ -8449,23 +8350,23 @@ export class SessionExecutionService {
               const hasPromptEvents =
                 (self.deps.hasPromptEventsForTurn?.(sessionId, runtime.turnId) ?? true) ||
                 runtime.submissionOutcome?.status === 'inserted';
-              const isAmbiguousTransport =
-                classifyTurnSubmissionFailure(error, runtime.submissionOutcome).outcome?.status ===
-                'transport_ambiguous';
+              const failureClassification = classifyTurnSubmissionFailure(
+                error,
+                runtime.submissionOutcome
+              );
               if (
                 self.deps.encryptedWorkspace ||
                 Boolean(self.deps.encryptedExecution) ||
                 dispatchOptions?.dispatchSource === 'inbox' ||
                 Boolean(dispatchOptions?.inboxBatch) ||
                 Boolean(ctx.runtime.inboxOwner?.batch) ||
-                committedHandoverRecord !== null ||
-                handoverPlan.kind !== 'none' ||
-                isAmbiguousTransport ||
                 runtime.turnId !== turnId ||
                 !shouldRecoverStaleACPConnectionPrompt({
                   error,
                   alreadyAttempted: staleAcpPromptRecoveryAttempted,
                   hasPromptOutput: hasPromptEvents,
+                  isHandoverTurn: isActiveHandoverPlan(handoverPlan),
+                  submissionOutcome: failureClassification.outcome,
                 })
               ) {
                 return yield* Effect.fail(error);
@@ -8552,29 +8453,21 @@ export class SessionExecutionService {
 
       yield* abortIfCancelled();
 
-      yield* commitPendingSwitchIfNeeded(activeSession);
-
       // Owner handoff and cross-agent switch permit one submission without auto-retry.
-      const singleSubmissionOnly =
-        ownerChanged || committedHandoverRecord !== null || handoverPlan.kind !== 'none';
-      yield* self.executeHandoverFencedPrompt({
+      const singleSubmissionOnly = ownerChanged || isActiveHandoverPlan(handoverPlan);
+      yield* self.runHandoverPrompt({
         sessionId,
         sessionDoc,
-        handover: committedHandoverRecord,
-        hasPromptStarted: () => runtime.promptStarted === true,
-        getSubmissionOutcome: () => runtime.submissionOutcome,
-        hasPriorPromptAttempt: () => staleAcpPromptRecoveryAttempted,
+        plan: handoverPlan,
+        acpSessionId: activeSession.acpSessionId,
+        promptState: {
+          hasPromptStarted: () => runtime.promptStarted === true,
+          getSubmissionOutcome: () => runtime.submissionOutcome,
+          hasPriorPromptAttempt: () => staleAcpPromptRecoveryAttempted,
+        },
         runPrompt: singleSubmissionOnly
           ? prompt(promptBlocks)
           : promptWithStaleACPRecovery(promptBlocks),
-      });
-
-      yield* self.completeSessionTurnHandover({
-        sessionId,
-        shouldClear:
-          committedHandoverRecord !== null ||
-          handoverPlan.kind === 'recover' ||
-          (handoverPlan.kind === 'none' && handoverPlan.clearStaleHandoverMarker === true),
       });
 
       const completedTurnId = runtime.turnId;
@@ -8753,23 +8646,19 @@ export class SessionExecutionService {
           yield* self.tryPromise(() => sessionDoc.setStatus(SessionStatusFactory.initializing()));
 
           let readySession = session;
+          let initialRetirePlan: TurnHandoverPlan | undefined;
           // MCP servers are mounted at ACP startup. Replace between prompts so the
           // driving turn's selection takes effect without hot-loading a busy agent.
           const retireIfReconfigured = (mounted: ISession) =>
             Effect.gen(function* () {
               const currentMeta =
                 scopedMeta ?? (yield* self.tryPromise(() => sessionDoc.getMetaState()));
-              const metaIdentityMismatch =
-                shouldRetireMountedSessionForAgentIdentity(
-                  mounted.getAgentIdentity?.(),
-                  currentMeta,
-                  acpSessionConfig
-                ) ||
-                (currentMeta !== undefined &&
-                  (Boolean(currentMeta.pendingAgentSwitchHandover) ||
-                    (Boolean(mounted.acpSessionId) &&
-                      Boolean(currentMeta.acpSessionId) &&
-                      mounted.acpSessionId !== currentMeta.acpSessionId)));
+              const metaIdentityMismatch = shouldRetireMountedSessionForAgentIdentity({
+                mountedIdentity: mounted.getAgentIdentity?.(),
+                mountedAcpSessionId: mounted.acpSessionId,
+                currentMeta,
+                incomingConfig: acpSessionConfig,
+              });
               const reconfigure =
                 metaIdentityMismatch ||
                 self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
@@ -8778,15 +8667,16 @@ export class SessionExecutionService {
                 (yield* self.tryPromise(() =>
                   self.hasMcpConfigurationChanged(mounted, acpSessionConfig, userId)
                 ));
-              if (!reconfigure) return false;
+              if (!reconfigure) return { retired: false as const };
+              let candidatePlan: TurnHandoverPlan = { kind: 'none' };
               if (metaIdentityMismatch) {
                 if (
                   requiredNativeSessionId &&
-                  isTurnSwitchingSessionAgent(currentMeta, acpSessionConfig)
+                  isAgentIdentityDifferent({ base: currentMeta, candidate: acpSessionConfig })
                 ) {
                   return yield* Effect.fail(new Error('AUTOMATION_NATIVE_SESSION_CHANGED'));
                 }
-                precomputedHandoverPlan = yield* self.prepareSessionTurnHandover({
+                candidatePlan = yield* self.prepareSessionTurnHandover({
                   sessionId,
                   sessionDoc,
                   meta: currentMeta ?? undefined,
@@ -8796,15 +8686,30 @@ export class SessionExecutionService {
                   failureUserTurnId: executionUserTurnId,
                 });
               }
+              if (
+                !canRestorePreserveRequiredNativeSession({
+                  meta: currentMeta,
+                  handoverPlan: candidatePlan,
+                })
+              ) {
+                return yield* Effect.fail(new Error('AUTOMATION_NATIVE_SESSION_CHANGED'));
+              }
               yield* ctx.abortIfCancelled();
               yield* self.tryPromise(() =>
                 self.deps.sessionManager.retireSessionForReconfiguration(mounted)
               );
-              return true;
+              return {
+                retired: true as const,
+                ...(metaIdentityMismatch ? { precomputedPlan: candidatePlan } : {}),
+              };
             });
-          if (readySession && (yield* retireIfReconfigured(readySession))) {
-            readySession = null;
-            session = null;
+          if (readySession) {
+            const retire = yield* retireIfReconfigured(readySession);
+            if (retire.retired) {
+              readySession = null;
+              session = null;
+              initialRetirePlan = retire.precomputedPlan;
+            }
           }
           if (
             readySession &&
@@ -8849,15 +8754,17 @@ export class SessionExecutionService {
               );
               session = readySession;
               yield* ctx.abortIfCancelled();
-              if (yield* retireIfReconfigured(readySession)) {
+              const retire = yield* retireIfReconfigured(readySession);
+              if (retire.retired) {
                 readySession = null;
                 session = null;
+                initialRetirePlan = retire.precomputedPlan;
               }
             }
           }
 
           if (!readySession) {
-            readySession = yield* restoreMissingSession(ctx);
+            readySession = yield* restoreMissingSession(ctx, initialRetirePlan);
           } else {
             ctx.bindSession(readySession);
           }
@@ -9203,17 +9110,18 @@ export class SessionExecutionService {
           }
 
           yield* abortIfCancelled();
-          const replayPromptResult: ReplayPromptResult | undefined =
-            handoverPlan.kind !== 'none'
-              ? (handoverPlan.replay ?? undefined)
-              : yield* self.tryPromise(() =>
-                  self.buildCreateHistoryReplay({
-                    sessionId,
-                    sessionDoc,
-                    userTurnId,
-                    meta: latestMeta,
-                  })
-                );
+          const replayPromptResult: ReplayPromptResult | undefined = isActiveHandoverPlan(
+            handoverPlan
+          )
+            ? (handoverPlan.replay ?? undefined)
+            : yield* self.tryPromise(() =>
+                self.buildCreateHistoryReplay({
+                  sessionId,
+                  sessionDoc,
+                  userTurnId,
+                  meta: latestMeta,
+                })
+              );
           yield* abortIfCancelled();
           if (project?.kind === 'local') {
             if (!workdir) {
@@ -9353,7 +9261,7 @@ export class SessionExecutionService {
           }
           // Session creation enriches its config with the acquired credential environment.
           // Preserve launch inputs for a replacement before handing them to the manager.
-          const deferStartHandoverPersistence = handoverPlan.kind !== 'none';
+          const deferStartHandoverPersistence = isActiveHandoverPlan(handoverPlan);
           const replacementConfig = { ...sessionConfig, resume: true };
           let session = yield* self.startWithTransientRetry({
             sessionId,
@@ -9432,7 +9340,10 @@ export class SessionExecutionService {
             `[${sessionId}] session ready (workdir=${session.getWorkdir()} acpSessionId=${session.acpSessionId ?? 'null'})`
           );
           const configurePrompt = (target: ISession) => {
-            const targetAgentConfigId = resolvePromptTargetAgentConfigId(target, handoverPlan);
+            const targetAgentConfigId =
+              handoverPlan.kind === 'switch'
+                ? (handoverPlan.targetAgentConfigId ?? null)
+                : undefined;
             return self.tryPromise((signal) =>
               traceAsync(
                 self.deps.logger,
@@ -9506,32 +9417,16 @@ export class SessionExecutionService {
           }
           yield* abortIfCancelled();
 
-          let committedStartHandoverRecord: SessionPendingAgentSwitchHandover | null = null;
-          if (handoverPlan.kind !== 'none' && session.acpSessionId) {
-            const startAcpSessionId = session.acpSessionId;
-            committedStartHandoverRecord = yield* self.commitSessionTurnHandover({
-              sessionId,
-              sessionDoc,
-              plan: handoverPlan,
-              acpSessionId: startAcpSessionId,
-            });
-          }
-
-          yield* self.executeHandoverFencedPrompt({
+          yield* self.runHandoverPrompt({
             sessionId,
             sessionDoc,
-            handover: committedStartHandoverRecord,
-            hasPromptStarted: () => runtime.promptStarted === true,
-            getSubmissionOutcome: () => runtime.submissionOutcome,
+            plan: handoverPlan,
+            acpSessionId: session.acpSessionId,
+            promptState: {
+              hasPromptStarted: () => runtime.promptStarted === true,
+              getSubmissionOutcome: () => runtime.submissionOutcome,
+            },
             runPrompt: prompt(promptBlocks),
-          });
-
-          yield* self.completeSessionTurnHandover({
-            sessionId,
-            shouldClear:
-              committedStartHandoverRecord !== null ||
-              handoverPlan.kind === 'recover' ||
-              (handoverPlan.kind === 'none' && handoverPlan.clearStaleHandoverMarker === true),
           });
 
           const completedTurnId = runtime.turnId;
@@ -11126,17 +11021,6 @@ const buildAcpCapabilitiesRefreshResponseFromCache = (
   availableCommands: capability.availableCommands,
   ...(capability.authMethods ? { authMethods: capability.authMethods } : {}),
 });
-
-/** Resolve the live agent config id before switch commit mutates durable SessionMeta. */
-const resolvePromptTargetAgentConfigId = (
-  targetSession: { getAgentIdentity?: () => { agentConfigId?: AgentConfigId } },
-  plan: { readonly kind: string; readonly targetAgentConfigId?: AgentConfigId }
-): AgentConfigId | null | undefined =>
-  plan.kind === 'switch'
-    ? (plan.targetAgentConfigId ?? null)
-    : typeof targetSession.getAgentIdentity === 'function'
-      ? (targetSession.getAgentIdentity().agentConfigId ?? null)
-      : undefined;
 
 const findRegistryAcpAgent = (agentType: string): RegistryAcpAgent | undefined =>
   REGISTRY_ACP_AGENTS.find((agent) => agent.id === agentType);

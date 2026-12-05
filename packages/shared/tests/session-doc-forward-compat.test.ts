@@ -4,11 +4,9 @@ import { Loro, LoroDoc, LoroList, LoroMap, LoroText } from 'loro-crdt';
 import { Mirror, schema } from 'loro-mirror';
 
 import {
-  CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   getLoroStreamIdForDocId,
   getSessionIdFromRoomId,
   isSessionDocRoomId,
-  machineSupportsSessionAgentSwitch,
   type WorkspaceId,
 } from '../src';
 import { sessionDocSchema } from '../src/session-doc-schemas';
@@ -256,14 +254,7 @@ describe('createSessionControlPlaneMirror', () => {
     mirror.dispose();
   });
 
-  it('bounds editable tails at agent_switched notices and advertises sessionAgentSwitch capability', () => {
-    expect(
-      machineSupportsSessionAgentSwitch({
-        protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
-      })
-    ).toBe(true);
-    expect(machineSupportsSessionAgentSwitch({ protocolCapabilities: {} })).toBe(false);
-
+  it('bounds editable tails at agent_switched notices', () => {
     const switchBoundary = [
       { id: 'u-1', role: 'user' as const },
       { id: 'a-1', role: 'assistant' as const, finished: true, acpTurnId: 'acp-turn-1' },

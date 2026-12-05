@@ -90,6 +90,31 @@ function resolveSessionLaunchConfigFromSources(input: {
   };
 }
 
+function buildSnapshot(
+  legacy: SessionLaunchConfig | undefined,
+  agentConfig: AgentConfigLaunchFields | null,
+  preserveLegacyLaunchFields: boolean
+): MachineSessionLaunchSnapshot {
+  return {
+    legacy,
+    agentConfig,
+    resolution: resolveSessionLaunchConfigFromSources({
+      legacy,
+      agentConfig,
+      preserveLegacyLaunchFields,
+    }),
+  };
+}
+
+function isOverridingSessionAgent(
+  agentConfigIdOverride: AgentConfigId | undefined,
+  sessionMeta: SessionMeta | undefined
+): boolean {
+  return (
+    agentConfigIdOverride !== undefined && agentConfigIdOverride !== sessionMeta?.agentConfigId
+  );
+}
+
 export function readMachineSessionLaunchSnapshotFromFlock(input: {
   flock: MachineFlockReadableFlock;
   sessionId: SessionId;
@@ -98,9 +123,6 @@ export function readMachineSessionLaunchSnapshotFromFlock(input: {
 }): MachineSessionLaunchSnapshot {
   const metaLegacy = getSessionLaunchConfigLegacyFields(input.sessionMeta);
   const agentConfigId = input.agentConfigIdOverride ?? input.sessionMeta?.agentConfigId;
-  const overridingAgent =
-    input.agentConfigIdOverride !== undefined &&
-    input.agentConfigIdOverride !== input.sessionMeta?.agentConfigId;
   const rows = readMachineFlockRowsFromFlock(input.flock, {
     prefixes: [
       machineFlockKeys.sessionLaunchConfig(input.sessionId),
@@ -114,15 +136,11 @@ export function readMachineSessionLaunchSnapshotFromFlock(input: {
   const agentConfig = agentConfigId
     ? (getMachineFlockAgentConfigs(rows)[agentConfigId] ?? null)
     : null;
-  return {
+  return buildSnapshot(
     legacy,
     agentConfig,
-    resolution: resolveSessionLaunchConfigFromSources({
-      legacy,
-      agentConfig,
-      preserveLegacyLaunchFields: !overridingAgent,
-    }),
-  };
+    !isOverridingSessionAgent(input.agentConfigIdOverride, input.sessionMeta)
+  );
 }
 
 async function readMachineSessionLaunchSnapshot(input: {
@@ -184,9 +202,10 @@ export async function resolveSessionLaunchSnapshot(input: {
 }): Promise<MachineSessionLaunchSnapshot> {
   const machineId = input.sessionMeta?.machineId ?? input.machineId;
   const agentConfigId = input.agentConfigIdOverride ?? input.sessionMeta?.agentConfigId;
-  const overridingAgent =
-    input.agentConfigIdOverride !== undefined &&
-    input.agentConfigIdOverride !== input.sessionMeta?.agentConfigId;
+  const preserveLegacyLaunchFields = !isOverridingSessionAgent(
+    input.agentConfigIdOverride,
+    input.sessionMeta
+  );
   let snapshot: MachineSessionLaunchSnapshot;
   try {
     snapshot = await readMachineSessionLaunchSnapshot({
@@ -203,16 +222,11 @@ export async function resolveSessionLaunchSnapshot(input: {
         error
       )}`
     );
-    const legacy = getSessionLaunchConfigLegacyFields(input.sessionMeta);
-    snapshot = {
-      legacy,
-      agentConfig: null,
-      resolution: resolveSessionLaunchConfigFromSources({
-        legacy,
-        agentConfig: null,
-        preserveLegacyLaunchFields: !overridingAgent,
-      }),
-    };
+    snapshot = buildSnapshot(
+      getSessionLaunchConfigLegacyFields(input.sessionMeta),
+      null,
+      preserveLegacyLaunchFields
+    );
   }
 
   if (!agentConfigId || snapshot.agentConfig) {
@@ -221,41 +235,14 @@ export async function resolveSessionLaunchSnapshot(input: {
 
   try {
     const agentConfig = await input.workspaceDocument.getAgentConfigById(agentConfigId, machineId);
-    if (!agentConfig) {
-      return {
-        ...snapshot,
-        agentConfig: null,
-        resolution: resolveSessionLaunchConfigFromSources({
-          legacy: snapshot.legacy,
-          agentConfig: null,
-          preserveLegacyLaunchFields: !overridingAgent,
-        }),
-      };
-    }
-    return {
-      ...snapshot,
-      agentConfig,
-      resolution: resolveSessionLaunchConfigFromSources({
-        legacy: snapshot.legacy,
-        agentConfig,
-        preserveLegacyLaunchFields: !overridingAgent,
-      }),
-    };
+    return buildSnapshot(snapshot.legacy, agentConfig ?? null, preserveLegacyLaunchFields);
   } catch (error) {
     input.logger.debug(
       `[${input.sessionId}] Failed to read agent config ${agentConfigId}; using legacy session launch config fallback: ${formatErrorMessage(
         error
       )}`
     );
-    return {
-      ...snapshot,
-      agentConfig: null,
-      resolution: resolveSessionLaunchConfigFromSources({
-        legacy: snapshot.legacy,
-        agentConfig: null,
-        preserveLegacyLaunchFields: !overridingAgent,
-      }),
-    };
+    return buildSnapshot(snapshot.legacy, null, preserveLegacyLaunchFields);
   }
 }
 

@@ -1503,30 +1503,45 @@ it('preserves direct local file payloads in a same-machine fork', async () => {
   }
 });
 
-it('rejects forking an earlier turn followed by an agent_switched notice', async () => {
-  const switchedHistory: SessionHistoryInput[] = [
-    ...sourceHistory,
+it.each([
+  [
+    'hydrated notice',
     {
       id: 'switch-notice-1',
       timestamp: '2026-07-27T00:00:02.000Z',
-      role: 'system',
+      role: 'system' as const,
       items: [
         {
-          type: 'system_notice',
-          name: 'agent_switched',
-          meta: { toCliType: 'builtin', toAgentType: 'claude' },
+          type: 'system_notice' as const,
+          name: 'agent_switched' as const,
+          meta: { toCliType: 'builtin' as const, toAgentType: 'claude' as const },
         },
       ],
       fileDiff: [],
       read: true,
     },
-  ];
-  const harness = createForkHarness(undefined, {
-    sourceHistory: switchedHistory,
-  });
-  const result = await harness.service.fork(forkSpec);
-  expect(result).toMatchObject({
-    success: false,
-    error: { code: 'SOURCE_TURN_NOT_FORKABLE' },
-  });
-});
+  ],
+  [
+    'unhydrated agent-switched placeholder id',
+    {
+      id: 'agent-switched:turn-user-1',
+      timestamp: '2026-07-27T00:00:02.000Z',
+      role: 'system' as const,
+      items: [],
+      fileDiff: [],
+      read: true,
+    },
+  ],
+])(
+  'rejects forking an earlier turn followed by an agent switch (%s)',
+  async (_label, switchEntry) => {
+    const harness = createForkHarness(undefined, {
+      sourceHistory: [...sourceHistory, switchEntry],
+    });
+    const result = await harness.service.fork(forkSpec);
+    expect(result).toMatchObject({
+      success: false,
+      error: { code: 'SOURCE_TURN_NOT_FORKABLE' },
+    });
+  }
+);

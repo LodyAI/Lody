@@ -330,6 +330,48 @@ describe('buildReplayPromptFromHistory', () => {
   });
 
   describe('agent_switch mode', () => {
+    const msg = (
+      id: string,
+      role: 'user' | 'assistant',
+      text: string,
+      idx = 0
+    ): SessionHistoryInput => ({
+      id,
+      role,
+      timestamp: `2026-10-01T00:${String(idx).padStart(2, '0')}:00Z`,
+      fileDiff: [],
+      items: [{ type: 'text', text }],
+    });
+
+    const switchBoundary: SessionHistoryInput = {
+      id: 'agent-switched:u-switch',
+      role: 'system',
+      timestamp: '2026-10-01T00:01:00Z',
+      fileDiff: [],
+      items: [
+        {
+          type: 'system_notice',
+          name: 'agent_switched',
+          meta: { toCliType: 'builtin', toAgentType: 'claude' },
+        },
+      ],
+    };
+
+    const runBothCrossProviderModes = (
+      preSwitch: SessionHistoryInput[],
+      excludeTurnId = 'u-switch'
+    ) => {
+      const history: SessionHistoryInput[] = [
+        ...preSwitch,
+        switchBoundary,
+        msg(excludeTurnId, 'user', 'Next turn', 59),
+      ];
+      return [
+        buildReplayPromptFromHistory({ mode: 'agent_switch', excludeTurnId, history }),
+        buildReplayPromptFromHistory({ excludeTurnId, history }),
+      ] as const;
+    };
+
     it('strips thought blocks, preserves proposed plans, escapes leading slashes, and emits factual metadata only', () => {
       const history: SessionHistoryInput[] = [
         {
@@ -677,39 +719,26 @@ describe('buildReplayPromptFromHistory', () => {
         sessionId: 'sess-dup-seq',
         maxChars: 900,
         history: [
-          {
-            id: 'u-1',
-            role: 'user',
-            timestamp: '2026-10-01T00:00:00Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: 'continue ' + 'a'.repeat(160) }],
-          },
-          {
-            id: 'a-1',
-            role: 'assistant',
-            timestamp: '2026-10-01T00:01:00Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: 'step-1 ' + 'b'.repeat(240) }],
-          },
-          {
-            id: 'u-2',
-            role: 'user',
-            timestamp: '2026-10-01T00:02:00Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: 'continue ' + 'a'.repeat(160) }],
-          },
-          {
-            id: 'a-2',
-            role: 'assistant',
-            timestamp: '2026-10-01T00:03:00Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: 'final-step' }],
-          },
+          msg('u-1', 'user', 'continue ' + 'a'.repeat(160), 0),
+          msg('a-1', 'assistant', 'step-1 ' + 'b'.repeat(240), 1),
+          msg('u-2', 'user', 'continue ' + 'a'.repeat(160), 2),
+          msg('a-2', 'assistant', 'final-step', 3),
         ],
       });
-      expect(dupResult.promptText).toContain('final-step');
+      expect(dupResult.stats.messagesIncluded).toBe(3);
+      expect(dupResult.stats.messagesOmitted).toBe(1);
+      expect(dupResult.promptText).not.toContain('step-1');
       expect(dupResult.promptText).toContain('continue ');
-      expect(dupResult.stats.messagesIncluded).toBeGreaterThanOrEqual(2);
+      expect(dupResult.promptText).toContain('final-step');
+      expect(dupResult.promptText.indexOf('[User]')).toBeLessThan(
+        dupResult.promptText.indexOf('final-step')
+      );
+      expect(dupResult.promptText.indexOf('omitted')).toBeGreaterThan(
+        dupResult.promptText.indexOf('continue ')
+      );
+      expect(dupResult.promptText.indexOf('omitted')).toBeLessThan(
+        dupResult.promptText.indexOf('final-step')
+      );
     });
 
     it('redacts database and non-http credentialed URIs, tokens, and private keys in free text while preserving @ path segments', () => {
@@ -722,27 +751,20 @@ describe('buildReplayPromptFromHistory', () => {
         mode: 'agent_switch',
         sessionId: 'sess-uri-secrets',
         history: [
-          {
-            id: 'u-1',
-            role: 'user',
-            timestamp: '2026-10-01T00:00:00Z',
-            fileDiff: [],
-            items: [
-              {
-                type: 'text',
-                text: [
-                  'DB=postgresql://dbuser:Sup3rS3cretPw@db.internal:5432/app',
-                  'MONGO=mongodb+srv://muser:MongoPass99@cluster0.example.net/prod',
-                  'REDIS=redis://:RedisAuthPass@cache.internal:6379/0',
-                  'BASIC=Basic dXNlcjpzZWNyZXRwYXNzd29yZA==',
-                  'OPENAI=sk-proj-1234567890abcdefghijklmnop',
-                  'AWS=AKIA1234567890ABCDEF',
-                  'NPM=https://registry.npmjs.org/@scope/pkg-name',
-                  privateKey,
-                ].join('\n'),
-              },
-            ],
-          },
+          msg(
+            'u-1',
+            'user',
+            [
+              'DB=postgresql://dbuser:Sup3rS3cretPw@db.internal:5432/app',
+              'MONGO=mongodb+srv://muser:MongoPass99@cluster0.example.net/prod',
+              'REDIS=redis://:RedisAuthPass@cache.internal:6379/0',
+              'BASIC=Basic dXNlcjpzZWNyZXRwYXNzd29yZA==',
+              'OPENAI=sk-proj-1234567890abcdefghijklmnop',
+              'AWS=AKIA1234567890ABCDEF',
+              'NPM=https://registry.npmjs.org/@scope/pkg-name',
+              privateKey,
+            ].join('\n')
+          ),
         ],
       });
 
@@ -767,13 +789,7 @@ describe('buildReplayPromptFromHistory', () => {
       const result = buildReplayPromptFromHistory({
         excludeTurnId: 'u-3',
         history: [
-          {
-            id: 'u-1',
-            role: 'user',
-            timestamp: '2026-10-01T00:00:00Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: 'Connect to postgresql://ops:DbPass999@db.local/app' }],
-          },
+          msg('u-1', 'user', 'Connect to postgresql://ops:DbPass999@db.local/app', 0),
           {
             id: 'assistant:u-1',
             role: 'assistant',
@@ -806,33 +822,9 @@ describe('buildReplayPromptFromHistory', () => {
               { type: 'text', text: 'Provider A checked DB health.' },
             ],
           },
-          {
-            id: 'agent-switched:u-2',
-            role: 'system',
-            timestamp: '2026-10-01T00:01:00Z',
-            fileDiff: [],
-            items: [
-              {
-                type: 'system_notice',
-                name: 'agent_switched',
-                meta: { toCliType: 'builtin', toAgentType: 'claude' },
-              },
-            ],
-          },
-          {
-            id: 'u-2',
-            role: 'user',
-            timestamp: '2026-10-01T00:01:01Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: 'Continue with Provider B' }],
-          },
-          {
-            id: 'u-3',
-            role: 'user',
-            timestamp: '2026-10-01T00:02:00Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: 'Resume failed follow-up turn' }],
-          },
+          switchBoundary,
+          msg('u-2', 'user', 'Continue with Provider B', 2),
+          msg('u-3', 'user', 'Resume failed follow-up turn', 3),
         ],
       });
 
@@ -850,89 +842,36 @@ describe('buildReplayPromptFromHistory', () => {
       expect('messagesOmitted' in result.stats).toBe(false);
     });
 
-    it('strips URL query parameters and fragments across cross-provider modes while preserving paths and non-query URLs', () => {
-      const history: SessionHistoryInput[] = [
-        {
-          id: 'u-1',
-          role: 'user',
-          timestamp: '2026-10-01T00:00:00Z',
-          fileDiff: [],
-          items: [
-            {
-              type: 'text',
-              text: [
-                'Artifact: [download](https://example.invalid/bucket/obj.zip?X-Amz-Algorithm=AWS4&X-Amz-Signature=TOPSECRET_AMZ_SIG)',
-                'Custom sig: https://example.invalid/signed?custom_sig=TOPSECRET_CUSTOM_SIG#access_token=TOPSECRET_FRAG',
-                'Package: https://registry.npmjs.org/@scope/pkg-name',
-              ].join('\n'),
-            },
-          ],
-        },
-        {
-          id: 'agent-switched:u-2',
-          role: 'system',
-          timestamp: '2026-10-01T00:01:00Z',
-          fileDiff: [],
-          items: [{ type: 'system_notice', name: 'agent_switched' }],
-        },
-        {
-          id: 'u-2',
-          role: 'user',
-          timestamp: '2026-10-01T00:01:01Z',
-          fileDiff: [],
-          items: [{ type: 'text', text: 'Next provider turn' }],
-        },
-      ];
-
-      for (const result of [
-        buildReplayPromptFromHistory({ mode: 'agent_switch', excludeTurnId: 'u-2', history }),
-        buildReplayPromptFromHistory({ excludeTurnId: 'u-2', history }),
-      ]) {
-        expect(result.promptText).not.toContain('TOPSECRET_AMZ_SIG');
-        expect(result.promptText).not.toContain('TOPSECRET_CUSTOM_SIG');
-        expect(result.promptText).not.toContain('TOPSECRET_FRAG');
-        expect(result.promptText).toContain(
-          '[download](https://example.invalid/bucket/obj.zip?***)'
-        );
-        expect(result.promptText).toContain('https://example.invalid/signed?***');
-        expect(result.promptText).toContain('https://registry.npmjs.org/@scope/pkg-name');
-      }
-    });
-
-    it('handles multi-line blank inputs, adversarial scheme repetitions, and >100KB straddling PEM blocks cleanly', () => {
+    it('handles multi-line blank inputs, adversarial scheme repetitions, <=52KB full-path unclosed PEMs, and >100KB straddling PEMs', () => {
       const blankResult = buildReplayPromptFromHistory({
         mode: 'agent_switch',
-        history: [
-          {
-            id: 'u-blanks',
-            role: 'user',
-            timestamp: '2026-10-01T00:00:00Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: `${' \n'.repeat(32_000)}/plan` }],
-          },
-        ],
+        history: [msg('u-blanks', 'user', `${' \n'.repeat(32_000)}/plan`)],
       });
       expect(blankResult.promptText).toContain('/\u2060plan');
 
       const schemeResult = buildReplayPromptFromHistory({
         mode: 'agent_switch',
         history: [
-          {
-            id: 'u-schemes',
-            role: 'user',
-            timestamp: '2026-10-01T00:00:00Z',
-            fileDiff: [],
-            items: [
-              {
-                type: 'text',
-                text: `${'http://.'.repeat(20_000)} https://example.invalid/?sig=HIDE`,
-              },
-            ],
-          },
+          msg(
+            'u-schemes',
+            'user',
+            `${'http://.'.repeat(20_000)} https://example.invalid/?sig=HIDE`
+          ),
         ],
       });
       expect(schemeResult.promptText).not.toContain('HIDE');
       expect(schemeResult.stats.truncated).toBe(true);
+
+      const fullPathUnclosedPem = `HEAD_FULL\n-----BEGIN PRIVATE KEY-----\n${'FULL_PATH_PEM_SECRET_'.repeat(1_200)}`;
+      expect(fullPathUnclosedPem.length).toBeLessThan(52_000);
+      for (const res of runBothCrossProviderModes([
+        msg('u-full-pem', 'user', fullPathUnclosedPem),
+      ])) {
+        expect(res.promptText).toContain('HEAD_FULL');
+        expect(res.promptText).toContain('[REDACTED PRIVATE KEY]');
+        expect(res.promptText).not.toContain('FULL_PATH_PEM_SECRET_');
+        expect(res.promptText).not.toContain('BEGIN PRIVATE KEY');
+      }
 
       const pemStraddling = [
         `HEAD_MARKER ${'x'.repeat(3_000)}-----BEGIN OPENSSH PRIVATE KEY-----`,
@@ -940,18 +879,9 @@ describe('buildReplayPromptFromHistory', () => {
         `-----END OPENSSH PRIVATE KEY-----${'y'.repeat(25_000)} TAIL_MARKER`,
       ].join('\n');
       expect(pemStraddling.length).toBeGreaterThan(100_000);
-
       const pemResult = buildReplayPromptFromHistory({
         mode: 'agent_switch',
-        history: [
-          {
-            id: 'u-pem',
-            role: 'user',
-            timestamp: '2026-10-01T00:00:00Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: pemStraddling }],
-          },
-        ],
+        history: [msg('u-pem', 'user', pemStraddling)],
       });
       expect(pemResult.promptText).not.toContain('SECRET_PEM_BODY_');
       expect(pemResult.promptText).not.toContain('BEGIN OPENSSH PRIVATE KEY');
@@ -963,48 +893,14 @@ describe('buildReplayPromptFromHistory', () => {
     });
 
     it('strips URLs with parentheses/brackets and redacts huge unbroken credential or unclosed PEM tails on both replay paths', () => {
-      const parenHistory: SessionHistoryInput[] = [
-        {
-          id: 'u-1',
-          role: 'user',
-          timestamp: '2026-10-01T00:00:00Z',
-          fileDiff: [],
-          items: [
-            {
-              type: 'text',
-              text: [
-                'File: https://example.invalid/files/report(1).pdf?X-Amz-Signature=PAREN_AMZ_SECRET',
-                'Query: https://example.invalid/obj?a=f(1)&custom_sig=PAREN_CUSTOM_SECRET#frag=PAREN_FRAG_SECRET',
-                'Markdown: [dl](https://example.invalid/a(1)?sig=PAREN_MD_SECRET)',
-                'Safe: https://example.invalid/files/report[2](clean).pdf',
-              ].join('\n'),
-            },
-          ],
-        },
-        {
-          id: 'agent-switched:u-2',
-          role: 'system',
-          timestamp: '2026-10-01T00:01:00Z',
-          fileDiff: [],
-          items: [{ type: 'system_notice', name: 'agent_switched' }],
-        },
-        {
-          id: 'u-2',
-          role: 'user',
-          timestamp: '2026-10-01T00:01:01Z',
-          fileDiff: [],
-          items: [{ type: 'text', text: 'Continue' }],
-        },
-      ];
-
-      for (const res of [
-        buildReplayPromptFromHistory({
-          mode: 'agent_switch',
-          excludeTurnId: 'u-2',
-          history: parenHistory,
-        }),
-        buildReplayPromptFromHistory({ excludeTurnId: 'u-2', history: parenHistory }),
-      ]) {
+      const parenText = [
+        'File: https://example.invalid/files/report(1).pdf?X-Amz-Signature=PAREN_AMZ_SECRET',
+        'Query: https://example.invalid/obj?a=f(1)&custom_sig=PAREN_CUSTOM_SECRET#frag=PAREN_FRAG_SECRET',
+        'Markdown: [dl](https://example.invalid/a(1)?sig=PAREN_MD_SECRET)',
+        'Safe: https://example.invalid/files/report[2](clean).pdf',
+        'Package: https://registry.npmjs.org/@scope/pkg-name',
+      ].join('\n');
+      for (const res of runBothCrossProviderModes([msg('u-1', 'user', parenText)])) {
         expect(res.promptText).not.toContain('PAREN_AMZ_SECRET');
         expect(res.promptText).not.toContain('PAREN_CUSTOM_SECRET');
         expect(res.promptText).not.toContain('PAREN_FRAG_SECRET');
@@ -1013,6 +909,7 @@ describe('buildReplayPromptFromHistory', () => {
         expect(res.promptText).toContain('https://example.invalid/obj?***');
         expect(res.promptText).toContain('[dl](https://example.invalid/a(1)?***)');
         expect(res.promptText).toContain('https://example.invalid/files/report[2](clean).pdf');
+        expect(res.promptText).toContain('https://registry.npmjs.org/@scope/pkg-name');
       }
 
       const hugeInputs = [
@@ -1026,38 +923,7 @@ describe('buildReplayPromptFromHistory', () => {
       ];
 
       for (const hugeText of hugeInputs) {
-        const hugeHistory: SessionHistoryInput[] = [
-          {
-            id: 'u-huge-1',
-            role: 'user',
-            timestamp: '2026-10-01T00:00:00Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: hugeText }],
-          },
-          {
-            id: 'agent-switched:u-huge-2',
-            role: 'system',
-            timestamp: '2026-10-01T00:01:00Z',
-            fileDiff: [],
-            items: [{ type: 'system_notice', name: 'agent_switched' }],
-          },
-          {
-            id: 'u-huge-2',
-            role: 'user',
-            timestamp: '2026-10-01T00:01:01Z',
-            fileDiff: [],
-            items: [{ type: 'text', text: 'Next' }],
-          },
-        ];
-
-        for (const res of [
-          buildReplayPromptFromHistory({
-            mode: 'agent_switch',
-            excludeTurnId: 'u-huge-2',
-            history: hugeHistory,
-          }),
-          buildReplayPromptFromHistory({ excludeTurnId: 'u-huge-2', history: hugeHistory }),
-        ]) {
+        for (const res of runBothCrossProviderModes([msg('u-huge-1', 'user', hugeText)])) {
           expect(res.promptText).not.toContain('TAIL_SECRET');
           expect(res.promptText).not.toContain('dXNlcjpzZWNyZXRwYXNzd29yZA==');
           expect(res.promptText).not.toContain('PEM_SECRET_CHUNK_');

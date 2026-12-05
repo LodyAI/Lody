@@ -121,19 +121,19 @@ export class SessionAgentSwitchFixture {
     eventName: SessionAgentSwitchEvent['event'],
     variant: SessionAgentSwitchVariant
   ): Promise<SessionAgentSwitchEvent> {
+    let match: SessionAgentSwitchEvent | undefined;
     await expect
       .poll(
-        () =>
-          this.readEvents().find(
+        () => {
+          match = this.readEvents().find(
             (entry) =>
               entry.event === eventName && entry.variant === variant && entry.purpose === 'turn'
-          ),
+          );
+          return match;
+        },
         { timeout: 30_000, intervals: [50, 100, 250, 500] }
       )
       .toBeDefined();
-    const match = this.readEvents().find(
-      (entry) => entry.event === eventName && entry.variant === variant && entry.purpose === 'turn'
-    );
     if (!match) throw new Error(`Missing ${eventName} event for ${variant}`);
     return match;
   }

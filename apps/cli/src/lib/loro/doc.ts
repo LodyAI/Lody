@@ -4560,21 +4560,18 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
 
   async clearAcpRuntimeConfig(
     preserveAcpSessionId?: ACPSessionId,
-    shouldWrite?: () => boolean
+    signal?: AbortSignal
   ): Promise<void> {
     const next = this.acpRuntimeConfigPatchSerial.then(async () => {
-      if (shouldWrite?.() === false) return;
-      if (!this.mirror) return;
+      if (signal?.aborted || !this.mirror || !this.handle) return;
       const state = this.mirror.getState();
-      if (!state || state.acpRuntimeConfig === undefined) return;
-      if (preserveAcpSessionId && state.acpRuntimeConfig.acpSessionId === preserveAcpSessionId) {
+      const current = state?.acpRuntimeConfig;
+      if (!current || Object.keys(current).length === 0) return;
+      if (preserveAcpSessionId && current.acpSessionId === preserveAcpSessionId) {
         return;
       }
-      if (shouldWrite?.() === false) return;
-      this.mirror.setState((prev) => {
-        prev.acpRuntimeConfig = undefined;
-        return prev;
-      });
+      this.handle.doc.getMap('acpRuntimeConfig').clear();
+      this.handle.doc.commit();
     });
     this.acpRuntimeConfigPatchSerial = next.then(
       () => undefined,
@@ -4583,19 +4580,15 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return next;
   }
 
-  async commitAgentSwitch(args: {
-    agentConfigId?: AgentConfigId;
-    cliType: AgentConfigCliType;
-    agentType: AgentType;
-    acpSessionId: ACPSessionId;
-    pendingAgentSwitchHandover?: SessionMeta['pendingAgentSwitchHandover'];
-    shouldWrite?: () => boolean;
-    onCommitted?: () => void;
-  }): Promise<void> {
+  private async upsertMetaIfAlive(
+    patch: Partial<SessionMeta>,
+    label: string,
+    options?: { signal?: AbortSignal; onCommitted?: () => void }
+  ): Promise<void> {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
     }
-    if (args.shouldWrite?.() === false) {
+    if (options?.signal?.aborted) {
       return;
     }
     const current = await withSlowOperationWarning(
@@ -4605,56 +4598,54 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       this.sessionId
     );
     if (isLoroRepoDocDeleted(current)) {
-      this.logger.debug(`[${this.sessionId}] commitAgentSwitch: doc deleted, skipping`);
+      this.logger.debug(`[${this.sessionId}] ${label}: doc deleted, skipping`);
       return;
     }
-    if (args.shouldWrite?.() === false) {
+    if (options?.signal?.aborted) {
       return;
     }
     await withSlowOperationWarning(
-      this.repo.upsertDocMeta(this.roomId, {
+      this.repo.upsertDocMeta(this.roomId, patch),
+      this.logger,
+      `repo.upsertDocMeta(${label})`,
+      this.sessionId
+    );
+    options?.onCommitted?.();
+  }
+
+  async commitAgentSwitch(
+    args: {
+      agentConfigId?: AgentConfigId;
+      cliType: AgentConfigCliType;
+      agentType: AgentType;
+      acpSessionId: ACPSessionId;
+      pendingAgentSwitchHandover?: SessionMeta['pendingAgentSwitchHandover'];
+      onCommitted?: () => void;
+    },
+    signal?: AbortSignal
+  ): Promise<void> {
+    await this.upsertMetaIfAlive(
+      {
         ...(args.agentConfigId !== undefined ? { agentConfigId: args.agentConfigId } : {}),
         cliType: args.cliType,
         agentType: args.agentType,
         acpSessionId: args.acpSessionId,
         pendingAcpFork: undefined,
         pendingAgentSwitchHandover: args.pendingAgentSwitchHandover,
-      }),
-      this.logger,
-      'repo.upsertDocMeta(commitAgentSwitch)',
-      this.sessionId
+      },
+      'commitAgentSwitch',
+      { signal, onCommitted: args.onCommitted }
     );
-    args.onCommitted?.();
   }
 
   async setACPSessionId(acpSessionId: ACPSessionId) {
-    if (!this.mirror) {
-      throw new Error('SessionDocument not initialized');
-    }
-    this.logger.debug(`[${this.sessionId}] setACPSessionId: getting current doc meta`);
-    const current = await withSlowOperationWarning(
-      this.repo.getDocMeta(this.roomId),
-      this.logger,
-      'repo.getDocMeta',
-      this.sessionId
-    );
-    if (isLoroRepoDocDeleted(current)) {
-      this.logger.debug(`[${this.sessionId}] setACPSessionId: doc deleted, skipping`);
-      return;
-    }
-    this.logger.debug(
-      `[${this.sessionId}] setACPSessionId: calling upsertDocMeta (acpSessionId=${acpSessionId})`
-    );
-    await withSlowOperationWarning(
-      this.repo.upsertDocMeta(this.roomId, {
+    await this.upsertMetaIfAlive(
+      {
         acpSessionId,
         pendingAcpFork: undefined,
-      }),
-      this.logger,
-      'repo.upsertDocMeta(acpSessionId)',
-      this.sessionId
+      },
+      'acpSessionId'
     );
-    this.logger.debug(`[${this.sessionId}] setACPSessionId: upsertDocMeta complete`);
   }
 
   async setTitle(title: string, source?: SessionTitleSource) {

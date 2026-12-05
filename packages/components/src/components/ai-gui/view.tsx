@@ -8,6 +8,7 @@ import {
   isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
   readMessageAuthor,
+  type AgentSwitchedMeta,
   type SessionLocalAttachment,
 } from '@lody/shared';
 import { AgentRoleProposalNotice } from './agent-role-proposal-notice';
@@ -3288,15 +3289,16 @@ export const SessionChatStreamView = forwardRef<
       messageFileDiffEntriesByTurn,
     ]);
     const lastAgentSwitchedTurnIndex = useMemo(() => {
-      let latest = -1;
-      for (const item of items) {
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        const item = items[i];
         if (item?.type === 'message' && isAgentSwitchedEntry(item.message)) {
-          latest = Math.max(latest, item.turnIndex);
-        } else if (item?.type === 'placeholder' && isAgentSwitchedEntry(item.row)) {
-          latest = Math.max(latest, item.turnIndex);
+          return item.turnIndex;
+        }
+        if (item?.type === 'placeholder' && isAgentSwitchedEntry(item.row)) {
+          return item.turnIndex;
         }
       }
-      return latest;
+      return -1;
     }, [items]);
     const queuedBehindActiveTurnKey = useMemo(() => {
       const ids = collectQueuedBehindActiveAssistantIds(items);
@@ -5013,15 +5015,7 @@ const SystemNoticeView = ({
     case 'agent_warning':
       return <AgentWarningNoticeView notice={notice} inTurn={inTurn} />;
     case 'agent_switched': {
-      const switchMeta = notice.meta as
-        | {
-            fromAgentName?: string;
-            fromAgentType?: string;
-            toAgentName?: string;
-            toAgentType?: string;
-            truncated?: boolean;
-          }
-        | undefined;
+      const switchMeta = notice.meta as AgentSwitchedMeta | undefined;
       const fromLabel = switchMeta?.fromAgentName || switchMeta?.fromAgentType;
       const toLabel = switchMeta?.toAgentName || switchMeta?.toAgentType;
       let switchMessage =

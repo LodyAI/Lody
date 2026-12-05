@@ -86,7 +86,18 @@ export * from './acp/ask-user-question';
 export * from './acp/lody-rate-limit-migration';
 export * from './acp/skills';
 export * from './replay-prompt-builder';
-export * from './session-agent-switch';
+export {
+  appendNotSubmittedAcpSessionIdToNoticeTurn,
+  areConcreteAgentIdentitiesEqual,
+  buildAgentSwitchedHistoryEntry,
+  findAgentSwitchedNoticeMeta,
+  formatAgentSwitchedTurnId,
+  isAgentIdentityDifferent,
+  isAgentSwitchedEntry,
+  resolvePendingAgentSwitchHandover,
+  type PartialSessionAgentIdentity,
+  type SessionAgentIdentity,
+} from './session-agent-switch';
 export * from './conversation-markdown';
 export * from './token-estimate';
 export * from './reliable-message';

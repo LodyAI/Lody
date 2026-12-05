@@ -1129,34 +1129,42 @@ Failed release detaches the old Agent and returns its slot; see the [Inbox avail
 ## Mid-session agent switch handover
 
 In-place mid-session agent switching runs through the Effect v4 handover workflow in
-`session-agent-switch.ts` (`prepareTurnHandover`, `commitTurnHandover`, `completeTurnHandover`),
-invoked uniformly by both `startSession` and `continueSession`:
+`session-agent-switch.ts` (`prepareTurnHandover`, `runPromptWithHandover`,
+`makeHandoverWriteFence`), invoked uniformly by both `startSession` and `continueSession`:
 
-- **Target validation (`validateSwitchTargetConfig`)**: Fail-closed before retiring or creating
-  any ACP runtime. Missing target configs, missing `machineId`, cross-machine configs, missing
-  `cliType`/`agentType`, or identity mismatches against the turn request reject with
-  `AgentSwitchValidationError`. `applySwitchLaunchOverlay` applies validated launch overrides onto
-  the runtime `SessionConfig` without corrupting fallback defaults.
+- **Pre-retire validation & automation native-session lock**: `continueSession` validates the
+  target config, verifies prior history sync, and checks
+  `canRestorePreserveRequiredNativeSession` (rejecting any active `switch`/`recover` plan when
+  `requiredNativeSessionId` is bound) **before** calling `retireSessionForReconfiguration`, so
+  validation or lock failures never tear down a live mounted agent runtime. Missing target
+  configs, missing/foreign `machineId`, missing/mismatched `cliType`/`agentType`, or missing
+  turn IDs reject with `AgentSwitchValidationError`.
 - **Sync guard & recovery (`prepareTurnHandover`, `classifyPendingHandoverRecovery`)**: Before
-  switching when prior history is expected (`hasPriorSwitchHistoryExpectation`), execution waits
-  for pre-boundary history and rejects context-free switches with `AgentSwitchHistorySyncError`
-  (`CONTEXT_FREE_RESTORE_MESSAGE`) if no prior replayable user/assistant turns are available. On
-  recovery of an interrupted `pendingAgentSwitchHandover`, `readTurn` loads the full notice turn
-  (even when directory index rows omit `items`) and combines `pendingHandover.expectedPriorHistory`
-  with `fullNoticeTurn`'s `messagesIncluded` so prior history expectations survive index-only syncs.
-  Already consumed or `delivery_unknown` handover turns yield
-  `{ kind: 'none', clearStaleHandoverMarker: true }` without suppressing fallback notices.
-- **Atomic commit & bounded compensation (`commitTurnHandover`)**: Wrapped in
-  `Effect.uninterruptibleMask` + `Effect.onExit`, with explicit `restore(Effect.void)`
-  interruption checkpoints strictly between `writeNotice`, `commitSwitchedAgentMeta`, and
-  `persistPendingChanges` so non-cancelable local writes always settle before rollback or
-  post-commit continuation runs. Failure or fiber interruption after writing a
-  new `agent-switched:<triggerUserTurnId>` notice and before `commitSwitchedAgentMeta` settles
-  triggers a bounded 5-second `removeNotice` rollback that logs warnings rather than throwing past
-  `AgentSwitchCommitError`; once `commitSwitchedAgentMeta` succeeds, notice rollback is suppressed
-  so recovery can resume from `pendingAgentSwitchHandover`, and `clearAcpRuntimeConfig` stays
-  best-effort after metadata commit.
+  switching or recovering when prior history is expected (`expectedPriorHistory`), execution
+  waits for pre-boundary history and rejects context-free switches with
+  `AgentSwitchHistorySyncError` (`CONTEXT_FREE_RESTORE_MESSAGE`). On recovery of
+  `pendingAgentSwitchHandover`, `readTurn` loads the full notice turn (including when directory
+  index rows omit `items`), checks `notSubmittedAcpSessionIds` for crash proof when
+  `stage === 'prompt_submitted'` and no positive delivery evidence exists, and classifies
+  consumed or `delivery_unknown` turns into `{ kind: 'clear_stale_marker' }`.
+- **Unified fenced prompt execution (`runPromptWithHandover`, `makeHandoverWriteFence`)**: Acquires
+  a per-session `AbortController` lease (`HandoverWriteFence`) composed with each step's timeout
+  and Stop signal via `AbortSignal.any([leaseSignal, stepSignal])`:
+  1. **Commit**: `writeNotice` and `commitSwitchedAgentMeta` are interruptible inside `restore(...)`
+     with 10-second timeouts; `onCommitted` flips `metaCommitted` synchronously upon
+     `upsertDocMeta` before best-effort 5-second `clearAcpRuntimeConfig` (guarded by `AbortSignal`
+     inside `acpRuntimeConfigPatchSerial`) and 10-second `persistPendingChanges`. Interruption or
+     failure before `metaCommitted` rolls back a newly written notice within 5 seconds.
+  2. **Prompt fence & durable non-submission revert**: Marks `stage = 'prompt_submitted'` and
+     flushes (both interruptible, 10-second bounded) before `runPrompt`, disabling stale-ACP
+     auto-retry on active handovers and `transport_ambiguous` outcomes. On pre-start failure or
+     first-attempt `rejected_before_insert`, `onExit` runs three independent 2-second bounded
+     best-effort steps (without skipping Loro durability after a forward flush failure/timeout):
+     revert `stage = 'committed'`, append `acpSessionId` to `notSubmittedAcpSessionIds` on
+     `agent-switched:<turnId>`, and flush `persistPendingChanges`.
+  3. **Completion**: Strictly after `runPrompt` succeeds, clears `pendingAgentSwitchHandover` in a
+     bounded 5-second `Effect<void, never>` step.
 - **Symmetric runtime retirement (`shouldRetireMountedSessionForAgentIdentity`)**: Retires any
-  mounted ACP session whenever `pendingAgentSwitchHandover` is active, when mounted identity
-  differs symmetrically from committed `SessionMeta` (preventing uncommitted switched processes
-  from serving legacy sessions), or when incoming turn identity differs.
+  mounted ACP session whenever `pendingAgentSwitchHandover` is set, `mounted.acpSessionId`
+  diverges from committed `SessionMeta.acpSessionId`, mounted identity differs symmetrically
+  from committed `SessionMeta`, or incoming turn identity differs.

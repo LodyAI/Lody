@@ -1,13 +1,13 @@
 import {
   buildPendingUserHistoryEntry,
   buildSessionTurnInputConfig,
+  isAgentIdentityDifferent,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
   resolveResumableAcpSessionId,
   type SessionHistoryInput,
   type SessionMeta,
 } from '@lody/shared';
-import { isTurnSwitchingSessionAgent } from './session-dispatch-logic';
 
 /**
  * A Turn interrupted by a process end is not replayed. After the next start its
@@ -76,10 +76,13 @@ export function planInterruptedTurnContinuation(args: {
   const agentType = config?.agentType ?? meta.agentType;
   if (interruptedTurn?.role !== 'user' || !cliType || !agentType)
     return { kind: 'skip', reason: 'not-a-user-turn' };
-  const isSwitchingAgent = isTurnSwitchingSessionAgent(meta, {
-    agentConfigId: config?.agentConfigId,
-    cliType,
-    agentType,
+  const isSwitchingAgent = isAgentIdentityDifferent({
+    base: meta,
+    candidate: {
+      agentConfigId: config?.agentConfigId,
+      cliType,
+      agentType,
+    },
   });
   const inputBlocks = normalizeSessionInputBlocks(undefined, INTERRUPTED_TURN_CONTINUATION_TEXT);
   const pending = buildPendingUserHistoryEntry({

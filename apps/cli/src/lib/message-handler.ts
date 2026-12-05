@@ -22,6 +22,18 @@ import {
   isContainedSession,
   withAgentSessionDefaults,
 } from '@lody/shared';
+
+export function resolveEffectiveAcpAgentConfigId(args: {
+  override: AgentConfigId | null | undefined;
+  liveAgentConfigId?: AgentConfigId;
+  hasLiveIdentity?: boolean;
+  metaAgentConfigId?: AgentConfigId;
+}): AgentConfigId | undefined {
+  if (args.override !== undefined) {
+    return args.override ?? undefined;
+  }
+  return args.hasLiveIdentity ? args.liveAgentConfigId : args.metaAgentConfigId;
+}
 import { setTimeout as backfillWait } from 'node:timers/promises';
 import { publishRoostHistorySubscription } from '@/session/roost-history-subscription';
 import {
@@ -2075,10 +2087,13 @@ export class MessageHandler {
   ): Promise<AcpSessionRunConfig> {
     if (config.agentType !== 'sorbet') return config;
     try {
-      const agentConfigId =
-        agentConfigIdOverride !== undefined
-          ? (agentConfigIdOverride ?? undefined)
-          : (await sessionDoc.getMetaState())?.agentConfigId;
+      const agentConfigId = resolveEffectiveAcpAgentConfigId({
+        override: agentConfigIdOverride,
+        metaAgentConfigId:
+          agentConfigIdOverride === undefined
+            ? (await sessionDoc.getMetaState())?.agentConfigId
+            : undefined,
+      });
       if (!agentConfigId) return config;
       const provider = await this.workspaceDocument.getAgentConfigById(
         agentConfigId,
@@ -2105,12 +2120,18 @@ export class MessageHandler {
       const sessionDoc =
         sessionDocHint ?? (await this.workspaceDocument.getOrCreateSessionDoc(sessionId));
       const liveSession = this.sessionManager.getSession(sessionId);
-      const agentConfigId =
-        agentConfigIdOverride !== undefined
-          ? (agentConfigIdOverride ?? undefined)
-          : typeof liveSession?.getAgentIdentity === 'function'
-            ? liveSession.getAgentIdentity().agentConfigId
-            : (await sessionDoc.getMetaState())?.agentConfigId;
+      const hasLiveIdentity = typeof liveSession?.getAgentIdentity === 'function';
+      const agentConfigId = resolveEffectiveAcpAgentConfigId({
+        override: agentConfigIdOverride,
+        hasLiveIdentity,
+        liveAgentConfigId: hasLiveIdentity
+          ? liveSession.getAgentIdentity!().agentConfigId
+          : undefined,
+        metaAgentConfigId:
+          agentConfigIdOverride === undefined && !hasLiveIdentity
+            ? (await sessionDoc.getMetaState())?.agentConfigId
+            : undefined,
+      });
       if (!agentConfigId) return;
       const sourceVersion =
         liveSession?.getAcpCapabilitySourceVersion?.() ??

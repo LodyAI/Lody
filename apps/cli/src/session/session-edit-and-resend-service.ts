@@ -1,5 +1,6 @@
 import { resolveSessionConversationConfig, type MemoryBinding } from '@lody/shared';
 import {
+  areConcreteAgentIdentitiesEqual,
   buildPendingUserHistoryEntry,
   getServerNow,
   getSessionRoomId,
@@ -32,7 +33,25 @@ import { formatErrorMessage } from '@/utils/format-error';
 import type { SessionExecutionService } from './session-execution-service';
 import type { ISession, SessionManager } from './session-manager';
 import type { SessionUserResolver } from './session-user-resolver';
-import { createSessionBackend } from './session-backend';
+import { createSessionBackend, type SessionBackend } from './session-backend';
+
+function isSameSessionProviderBinding(
+  a: Pick<SessionMeta, 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>,
+  b: Pick<SessionMeta, 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>
+): boolean {
+  return (
+    a.machineId === b.machineId &&
+    a.acpSessionId === b.acpSessionId &&
+    areConcreteAgentIdentitiesEqual(a, b)
+  );
+}
+
+const readEditableHistory = async (
+  backend: Pick<SessionBackend, 'history' | 'readHistoryQuery'>
+) =>
+  typeof backend.readHistoryQuery === 'function'
+    ? await backend.readHistoryQuery()
+    : await readSessionHistoryMetadata(backend.history);
 
 export type SessionEditAndResendInput = Omit<SessionEditAndResendSpec, 'inputConfig'> & {
   inputConfig: SessionTurnInputConfig;
@@ -244,9 +263,7 @@ export class SessionEditAndResendService {
 
         const [freshMeta, freshHistory] = await Promise.all([
           sessionDoc.getMetaState(),
-          typeof backend.readHistoryQuery === 'function'
-            ? backend.readHistoryQuery()
-            : readSessionHistoryMetadata(backend.history),
+          readEditableHistory(backend),
         ]);
         const freshEditable = resolveEditableTail<EditableTailTurn>(
           freshHistory,
@@ -260,13 +277,7 @@ export class SessionEditAndResendService {
             'The editable history boundary changed while the provider session was prepared.'
           );
         }
-        if (
-          freshMeta.machineId !== meta.machineId ||
-          freshMeta.agentConfigId !== meta.agentConfigId ||
-          freshMeta.cliType !== meta.cliType ||
-          freshMeta.agentType !== meta.agentType ||
-          freshMeta.acpSessionId !== meta.acpSessionId
-        ) {
+        if (!isSameSessionProviderBinding(freshMeta, meta)) {
           await discardPrepared();
           return sessionEditAndResendFailure(
             spec,
@@ -334,11 +345,7 @@ export class SessionEditAndResendService {
         if (
           !preCommitMeta ||
           preCommitMeta.isArchived ||
-          preCommitMeta.machineId !== commitMeta.machineId ||
-          preCommitMeta.agentConfigId !== commitMeta.agentConfigId ||
-          preCommitMeta.cliType !== commitMeta.cliType ||
-          preCommitMeta.agentType !== commitMeta.agentType ||
-          preCommitMeta.acpSessionId !== commitMeta.acpSessionId
+          !isSameSessionProviderBinding(preCommitMeta, commitMeta)
         ) {
           await discardPrepared();
           return sessionEditAndResendFailure(

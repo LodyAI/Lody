@@ -10,7 +10,6 @@ import { getImportFence, isMissingHistoryUserTurn } from '@lody/shared';
  * See the class-level doc on `SessionDispatchWatcher` for the full behavioral design.
  */
 import {
-  isAgentIdentityDifferent,
   resolvePendingAcpFork,
   resolveResumableAcpSessionId,
   resolveSessionAcpIdentity,
@@ -28,7 +27,6 @@ import {
   type SessionHistoryInput,
   type SessionInputBlock,
   type SessionMeta,
-  type SessionTurnInputConfig,
 } from '@lody/shared';
 import type { SessionDispatchEntry } from './session-dispatch-history';
 
@@ -426,12 +424,4 @@ export function isImportFencedQueueItem(
     (item.$cid !== undefined && fence.queueItemIds.includes(item.$cid)) ||
     (item.userTurnId !== undefined && fence.turnIds.includes(item.userTurnId))
   );
-}
-
-/** Whether a Turn targets a different Agent Config / CLI / agentType than SessionMeta. */
-export function isTurnSwitchingSessionAgent(
-  meta: Pick<SessionMeta, 'agentConfigId' | 'cliType' | 'agentType'> | undefined,
-  config: Pick<SessionTurnInputConfig, 'agentConfigId' | 'cliType' | 'agentType'> | undefined
-): boolean {
-  return isAgentIdentityDifferent(meta, config);
 }

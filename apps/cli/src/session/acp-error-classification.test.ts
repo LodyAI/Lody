@@ -352,4 +352,54 @@ describe('ACP error classification', () => {
       })
     ).toBe(false);
   });
+
+  it('gates stale ACP prompt recovery on handover and submission outcome boundaries', () => {
+    const disconnectError = {
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Internal error',
+      data: { details: 'Connection is disposed.' },
+    };
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        submissionOutcome: { status: 'transport_ambiguous', message: 'Connection is disposed.' },
+      })
+    ).toBe(false);
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        isHandoverTurn: true,
+      })
+    ).toBe(false);
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        isHandoverTurn: true,
+        submissionOutcome: {
+          status: 'rejected_before_insert',
+          code: 'not_inserted',
+          message: 'stale',
+        },
+      })
+    ).toBe(false);
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error: disconnectError,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+        isHandoverTurn: false,
+        submissionOutcome: {
+          status: 'rejected_before_insert',
+          code: 'not_inserted',
+          message: 'stale',
+        },
+      })
+    ).toBe(true);
+  });
 });

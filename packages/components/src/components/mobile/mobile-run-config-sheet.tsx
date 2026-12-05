@@ -21,7 +21,10 @@ import {
 } from '@/components/shared/acp-selector-options';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import type { AgentSelection } from '@/components/shared/agent-selector';
-import type { AgentLockMode } from '@/lib/session-agent-switch';
+import {
+  resolveRunConfigAgentLock,
+  type AgentLockMode,
+} from '@/lib/session-agent-switch';
 import { orderAcpConfigOptionSelectors } from '@/lib/acp-selector-order';
 import { permissionModeControlLabel, resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import {
@@ -372,7 +375,11 @@ function MobileRunConfigSheetRows({
         : null,
     [agentSelection, executorConfigs]
   );
-  const agentRowLocked = agentLockMode === 'locked' || onAgentConfigChange == null;
+  const { agentLocked: agentRowLocked, presetLocked } = resolveRunConfigAgentLock({
+    agentLockMode,
+    hasChangeHandler: onAgentConfigChange != null,
+    optionCount: agentOptions.length,
+  });
   const showAgent = agentOptions.length > 0 || selectedAgentConfig != null;
 
   /* ── Model (free-text modelOptions first, else the model selector) ── */
@@ -626,7 +633,7 @@ function MobileRunConfigSheetRows({
         );
         const selectedLabel =
           pickerOptions.find((option) => option.value === selectedValue)?.label ?? selectedValue;
-        const locked = selector.configId === 'agent_preset' && agentLockMode !== 'unlocked';
+        const locked = selector.configId === 'agent_preset' && presetLocked;
         return (
           <RunConfigRow key={selector.configId} label={selector.label}>
             <MobileInlinePicker<string>

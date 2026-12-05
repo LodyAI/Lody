@@ -11,6 +11,7 @@ import {
   getServerNow,
   normalizeSessionTurnInputConfig,
   getSessionRoomId,
+  isAgentIdentityDifferent,
   isSessionCancelRequestMarker,
   type ChatFailedReason,
   isLoroRepoDocDeleted,
@@ -56,7 +57,6 @@ import {
   resolveResumableAcpSessionId,
   resolveSessionCancelAction,
   isImportFencedQueueItem,
-  isTurnSwitchingSessionAgent,
   resolveSessionDispatchAction,
   shouldWatchSession,
   type SessionDispatchSnapshot,
@@ -2266,6 +2266,49 @@ export class SessionDispatchWatcher {
     return args.userResolution.getSettled() ?? this.fallbackUserProfile(args.requesterUserId);
   }
 
+  private buildDispatchAcpSessionConfig(
+    meta: SessionMeta,
+    entry: SessionHistoryInput,
+    launchConfig: SessionLaunchConfig | undefined,
+    options: { readonly allowMetaResumeFallback: boolean }
+  ): SessionChatRequestValidated['acpSessionConfig'] {
+    const { inputBlocks, prompt } = this.resolveDispatchInput(entry);
+    const agentConfigId = entry.inputConfig?.agentConfigId ?? meta.agentConfigId;
+    const switchingAgent = isAgentIdentityDifferent({
+      base: meta,
+      candidate: entry.inputConfig,
+    });
+    const resume = switchingAgent
+      ? undefined
+      : this.deps.encryptedWorkspace
+        ? options.allowMetaResumeFallback
+          ? resolveDispatchAcpSessionId(meta)
+          : undefined
+        : options.allowMetaResumeFallback
+          ? (entry.inputConfig?.resume ?? resolveDispatchAcpSessionId(meta))
+          : entry.inputConfig?.resume;
+    return {
+      prompt,
+      inputBlocks: inputBlocks.length > 0 ? inputBlocks : undefined,
+      ...(agentConfigId ? { agentConfigId } : {}),
+      cliType: entry.inputConfig?.cliType ?? meta.cliType,
+      agentType: entry.inputConfig?.agentType ?? meta.agentType,
+      customAcp: launchConfig?.customAcp,
+      runtimeOverrides: launchConfig?.runtimeOverrides,
+      magpieGatewayUrl: launchConfig?.magpieGatewayUrl,
+      modeId: entry.inputConfig?.modeId,
+      modelId: entry.inputConfig?.modelId,
+      configOptionValues: entry.inputConfig?.configOptionValues,
+      memory: entry.inputConfig?.memory,
+      mcpServerIds: entry.inputConfig?.mcpServerIds ?? [],
+      agentRoleId: entry.inputConfig?.agentRoleId,
+      agentRoleRevision: entry.inputConfig?.agentRoleRevision,
+      agentRoleSnapshot: entry.inputConfig?.agentRoleSnapshot,
+      issuePRMentions: entry.inputConfig?.issuePRMentions,
+      resume,
+    };
+  }
+
   private async buildChatRequestFromHistoryEntry(
     meta: SessionMeta,
     entry: SessionHistoryInput,
@@ -2273,43 +2316,15 @@ export class SessionDispatchWatcher {
     user: SessionUserProfile,
     requesterUserId?: string
   ): Promise<SessionChatRequestValidated> {
-    const project: ProjectRef | undefined = meta.project;
-    const { inputBlocks, prompt } = this.resolveDispatchInput(entry);
-    const agentConfigId = entry.inputConfig?.agentConfigId ?? meta.agentConfigId;
-    const switchingAgent = isTurnSwitchingSessionAgent(meta, entry.inputConfig);
-
     return {
       type: 'session/chat',
       sessionId: meta.id,
       machineId: this.deps.machineId,
       workspaceId: this.deps.workspaceId,
-      project,
-      acpSessionConfig: {
-        prompt,
-        inputBlocks: inputBlocks.length > 0 ? inputBlocks : undefined,
-        ...(agentConfigId ? { agentConfigId } : {}),
-        cliType: entry.inputConfig?.cliType ?? meta.cliType,
-        agentType: entry.inputConfig?.agentType ?? meta.agentType,
-        customAcp: launchConfig?.customAcp,
-        runtimeOverrides: launchConfig?.runtimeOverrides,
-        magpieGatewayUrl: launchConfig?.magpieGatewayUrl,
-        modeId: entry.inputConfig?.modeId,
-        modelId: entry.inputConfig?.modelId,
-        configOptionValues: entry.inputConfig?.configOptionValues,
-        memory: entry.inputConfig?.memory,
-        mcpServerIds: entry.inputConfig?.mcpServerIds ?? [],
-        agentRoleId: entry.inputConfig?.agentRoleId,
-        agentRoleRevision: entry.inputConfig?.agentRoleRevision,
-        agentRoleSnapshot: entry.inputConfig?.agentRoleSnapshot,
-        issuePRMentions: entry.inputConfig?.issuePRMentions,
-        // Encrypted inputs omit `resume` from signatures (resolved from Session metadata);
-        // cross-agent turns never reuse the previous agent's ACP session id.
-        resume: switchingAgent
-          ? undefined
-          : this.deps.encryptedWorkspace
-            ? resolveDispatchAcpSessionId(meta)
-            : (entry.inputConfig?.resume ?? resolveDispatchAcpSessionId(meta)),
-      },
+      project: meta.project,
+      acpSessionConfig: this.buildDispatchAcpSessionConfig(meta, entry, launchConfig, {
+        allowMetaResumeFallback: true,
+      }),
       userTurnId: entry.id,
       userId: requesterUserId ?? entry.userId ?? meta.userId,
       userName: user.name,
@@ -2324,44 +2339,20 @@ export class SessionDispatchWatcher {
     user: SessionUserProfile,
     requesterUserId?: string
   ): Promise<SessionCreateRequestValidated> {
-    const project: ProjectRef | undefined = meta.project;
-    const { inputBlocks, prompt } = this.resolveDispatchInput(entry);
-    const agentConfigId = entry.inputConfig?.agentConfigId ?? meta.agentConfigId;
-    const switchingAgent = isTurnSwitchingSessionAgent(meta, entry.inputConfig);
-
     return {
       type: 'session/create',
       sessionId: meta.id,
       machineId: this.deps.machineId,
       workspaceId: this.deps.workspaceId,
-      project,
+      project: meta.project,
       meta: meta.fromFeedbackPostId
         ? {
             fromFeedbackPostId: meta.fromFeedbackPostId,
           }
         : undefined,
-      acpSessionConfig: {
-        prompt,
-        inputBlocks: inputBlocks.length > 0 ? inputBlocks : undefined,
-        ...(agentConfigId ? { agentConfigId } : {}),
-        cliType: entry.inputConfig?.cliType ?? meta.cliType,
-        agentType: entry.inputConfig?.agentType ?? meta.agentType,
-        customAcp: launchConfig?.customAcp,
-        runtimeOverrides: launchConfig?.runtimeOverrides,
-        magpieGatewayUrl: launchConfig?.magpieGatewayUrl,
-        modeId: entry.inputConfig?.modeId,
-        modelId: entry.inputConfig?.modelId,
-        configOptionValues: entry.inputConfig?.configOptionValues,
-        memory: entry.inputConfig?.memory,
-        mcpServerIds: entry.inputConfig?.mcpServerIds ?? [],
-        agentRoleId: entry.inputConfig?.agentRoleId,
-        agentRoleRevision: entry.inputConfig?.agentRoleRevision,
-        agentRoleSnapshot: entry.inputConfig?.agentRoleSnapshot,
-        issuePRMentions: entry.inputConfig?.issuePRMentions,
-        // As above: an encrypted row's unsigned `resume` is never a requested target.
-        resume:
-          switchingAgent || this.deps.encryptedWorkspace ? undefined : entry.inputConfig?.resume,
-      },
+      acpSessionConfig: this.buildDispatchAcpSessionConfig(meta, entry, launchConfig, {
+        allowMetaResumeFallback: false,
+      }),
       worktreeSetup: launchConfig?.worktreeSetup,
       worktreeCleanup: launchConfig?.worktreeCleanup,
       env: launchConfig?.env,
@@ -2407,7 +2398,10 @@ export class SessionDispatchWatcher {
       queuedItem.acpSessionConfig?.inputBlocks,
       queuedItem.acpSessionConfig?.prompt ?? queuedItem.task
     );
-    const switchingAgent = isTurnSwitchingSessionAgent(meta, queuedItem.acpSessionConfig);
+    const switchingAgent = isAgentIdentityDifferent({
+      base: meta,
+      candidate: queuedItem.acpSessionConfig,
+    });
     const inputConfig = buildSessionTurnInputConfig({
       inputBlocks,
       prompt:

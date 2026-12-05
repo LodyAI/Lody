@@ -115,6 +115,7 @@ import {
 import {
   buildSnoozePresets,
   expiredSnoozeTimestamp,
+  isAgentIdentityDifferent,
   resolveSessionPullRequests,
   statusViewTier,
 } from '@lody/shared';
@@ -152,8 +153,6 @@ import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import type {
   ACPSessionId,
-  AgentConfigCliType,
-  AgentConfigId,
   LocalProjectId,
   LineChange,
   MessageContent,
@@ -218,11 +217,7 @@ import {
   resolveSessionPullRequestLinkList,
 } from '@lody/shared';
 import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
-import {
-  doConversationPreferencesMatchAgent,
-  resolveCapacityRetryRunConfig,
-  resolveTurnInputAgentSwitchFields,
-} from '../../lib/session-agent-switch';
+import type { SessionTurnAgentOverride } from '../../lib/session-agent-switch';
 import { useSessionAgentSwitch } from '@/hooks/use-session-agent-switch';
 import { useIsMobile } from '../../hooks/use-mobile';
 import { useStableCallback } from '@/hooks/use-stable-callback';
@@ -235,7 +230,6 @@ import {
   conversationWideModeAtom,
   currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
-  getAllAgentConfigAtom,
   queuedMessageBehaviorAtom,
   userAtom,
 } from '@/atoms';
@@ -383,6 +377,7 @@ import {
 import { resolveSessionMessageSubmitRoute } from './session-message-submit-route';
 import {
   CAPACITY_RETRY_CONTINUATION_PROMPT,
+  resolveCapacityRetryRunConfig,
   useCapacityAutoRetry,
 } from './use-capacity-auto-retry';
 import { useSessionDocStaleReport } from './use-session-doc-stale-report';
@@ -2698,13 +2693,6 @@ export type SessionChatInterfaceHandle = {
   ) => boolean;
 };
 
-type DispatchAgentConfigOverride = {
-  agentConfigId?: AgentConfigId;
-  cliType: AgentConfigCliType;
-  agentType: string;
-  resume?: ACPSessionId;
-};
-
 export type DispatchInputBlocksOptions = {
   attachments?: SessionAttachmentDraft[];
   forceQueue?: boolean;
@@ -2715,7 +2703,7 @@ export type DispatchInputBlocksOptions = {
   modelIdOverride?: string | null;
   configOptionValuesOverride?: Record<string, AcpConfigOptionValue>;
   /** Explicit committed-agent override for background retries that must bypass staged switches. */
-  agentConfigOverride?: DispatchAgentConfigOverride;
+  agentConfigOverride?: SessionTurnAgentOverride;
   /** Role identity frozen beside this Turn's run config; null is explicit None. */
   agentRole?: SessionTurnAgentRoleSelection;
   /** The MCP selection captured when the user pressed send. */
@@ -2724,11 +2712,6 @@ export type DispatchInputBlocksOptions = {
 };
 
 const EMPTY_CONFIG_OPTION_VALUES: Record<string, AcpConfigOptionValue> = {};
-const EMPTY_SWITCH_CONFIG_PREFERENCES = {
-  modeId: undefined,
-  modelId: undefined,
-  configOptionValues: undefined,
-} as const;
 
 /**
  * Session chat interface component
@@ -3040,34 +3023,29 @@ export const SessionChatInterface = memo(
         ),
       [sessionDoc?.acpRuntimeConfig, conversationConfigSources, sessionDoc?.mq]
     );
-    const agentConfigs = useAtomValue(getAllAgentConfigAtom);
     const sessionHistoryLength = conversationView?.turnCount ?? 0;
     const isEmptyConversation = useMemo(() => {
       if (!effectiveDocReady) return false;
       return sessionHistoryLength === 0;
     }, [effectiveDocReady, sessionHistoryLength]);
     const isChildSession = isChildTab || !!session.parentSessionId;
-    const inFlightSwitchAgentConfigId = useMemo(
+    const inFlightHistoryAgentConfigId = useMemo(
       () =>
-        hasPendingConfig
-          ? sessionConversationConfig.agentConfigId
-          : conversationView
-            ? resolveInFlightTurnAgentConfigId(conversationView, session)
-            : undefined,
+        conversationView
+          ? resolveInFlightTurnAgentConfigId(conversationView, session)
+          : undefined,
       // eslint-disable-next-line react-hooks/exhaustive-deps
-      [
-        conversationVersion,
-        conversationView,
-        hasPendingConfig,
-        session,
-        sessionConversationConfig.agentConfigId,
-      ]
+      [conversationVersion, conversationView, session]
     );
     const agentSwitch = useSessionAgentSwitch({
       session,
-      agentConfigs,
+      pendingSendAgentConfigId: hasPendingConfig ? sessionConversationConfig.agentConfigId : undefined,
       mq: sessionDoc?.mq,
-      inFlightAgentConfigId: inFlightSwitchAgentConfigId,
+      inFlightHistoryAgentConfigId,
+      hasPendingConfig,
+      conversationConfig: sessionConversationConfig,
+      sessionRuntimeConfig,
+      sessionRuntimeAvailableCommands: sessionDoc?.acpRuntimeConfig?.availableCommands,
       isEmptyConversation,
       isChildSession,
       hasRuntime: Boolean(runtime),
@@ -3083,11 +3061,10 @@ export const SessionChatInterface = memo(
     });
     const {
       committedAgentConfig: committedSessionAgentConfig,
-      canSwitchAgent,
-      isSwitchingAgent,
-      active: {
+      machineAgentConfigs,
+      switchesCommittedAgent,
+      activeTarget: {
         agentConfigId: effectiveAgentConfigId,
-        agentConfig: effectiveAgentConfig,
         cliType: effectiveCliType,
         agentType: effectiveAgentType,
       },
@@ -3103,30 +3080,11 @@ export const SessionChatInterface = memo(
       cliType: effectiveCliType,
       agentType: effectiveAgentType,
     });
-    const sessionConfigPreferences = useMemo(
-      () => ({
-        modeId: sessionConversationConfig.modeId,
-        modelId: sessionConversationConfig.modelId,
-        configOptionValues: sessionConversationConfig.configOptionValues,
-      }),
-      [
-        sessionConversationConfig.configOptionValues,
-        sessionConversationConfig.modeId,
-        sessionConversationConfig.modelId,
-      ]
-    );
     /* User edits are the only stored selection state, scoped to this session;
        effective values derive per render. The UNVALIDATED candidates feed the
        capability lookup so the catalog can depend on the selection (Codex
        reasoning tiers, provisional menu enrichment) without feeding back into
        the values it validates — the #185 reconcile loop is unrepresentable. */
-    const preferencesMatchEffectiveAgent = doConversationPreferencesMatchAgent({
-      isSwitchingAgent,
-      conversationConfig: sessionConversationConfig,
-      effectiveAgentConfigId,
-      effectiveCliType,
-      effectiveAgentType,
-    });
     const {
       selection: sessionConfigSelection,
       candidates: sessionConfigCandidates,
@@ -3139,10 +3097,8 @@ export const SessionChatInterface = memo(
       enabled: !hideMessageArea && (effectiveDocReady || hasPendingConfig),
       targetKey: sessionRunConfigTargetKey,
       preferenceRevision: sessionConversationConfigRevision,
-      preferences: preferencesMatchEffectiveAgent
-        ? sessionConfigPreferences
-        : EMPTY_SWITCH_CONFIG_PREFERENCES,
-      runtimePreferences: hasPendingConfig || isSwitchingAgent ? null : sessionRuntimeConfig,
+      preferences: agentSwitch.preferences,
+      runtimePreferences: agentSwitch.runtimePreferences,
       preserveUnsentUserEdits: true,
       draftScope:
         runtime?.accountId && runtime.workspaceId
@@ -3172,23 +3128,13 @@ export const SessionChatInterface = memo(
       selectedModeId: sessionConfigCandidates.modeId,
       selectedModelId: sessionConfigCandidates.modelId,
       configOptionValues: sessionConfigCandidates.configOptionValues,
-      sessionCommands: isSwitchingAgent
-        ? undefined
-        : sessionDoc?.acpRuntimeConfig?.availableCommands,
+      sessionCommands: agentSwitch.sessionCommands,
     });
     const steerCapability = effectiveAgentConfigId
       ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(effectiveAgentConfigId)]
       : undefined;
-    const turnAgentSwitchPreview = resolveTurnInputAgentSwitchFields({
-      session,
-      isSwitchingAgent,
-      effectiveAgentConfigId,
-      effectiveCliType,
-      effectiveAgentType,
-      machine: sessionMachine,
-    });
     const nativeSteerAvailable =
-      !turnAgentSwitchPreview.isTurnSwitchingMeta &&
+      !switchesCommittedAgent &&
       !rpcReason &&
       shouldRequestNativeQueueSteer(capabilityAuthority, steerCapability);
     const { selectedModeId, selectedModelId, configOptionValues } =
@@ -3200,15 +3146,11 @@ export const SessionChatInterface = memo(
        frozen values and keyed by the row, so the Session's unsent choices stay
        untouched. The same pure derivation as the Session's selection. */
     const queuedEdit = useAtomValue(queuedMessageEditAtomFamily(session.id));
-    const queuedEditAgentConfigId =
-      queuedEdit?.original.acpSessionConfig?.agentConfigId ?? session.agentConfigId;
-    const queuedEditCliType = queuedEdit?.original.acpSessionConfig?.cliType ?? session.cliType;
-    const queuedEditAgentType =
-      queuedEdit?.original.acpSessionConfig?.agentType ?? session.agentType;
+    const queuedEditTarget = agentSwitch.resolveTarget(queuedEdit);
     const queuedEditTargetKey = `${getSessionRunConfigDraftTargetKey({
-      agentConfigId: queuedEditAgentConfigId,
-      cliType: queuedEditCliType,
-      agentType: queuedEditAgentType,
+      agentConfigId: queuedEditTarget.agentConfigId,
+      cliType: queuedEditTarget.cliType,
+      agentType: queuedEditTarget.agentType,
     })}#queue-edit:${queuedEdit?.cid ?? ''}`;
     const queuedEditPreferences = useMemo(() => {
       const frozen = queuedEdit ? queuedRunConfigOf(queuedEdit.original) : null;
@@ -3248,21 +3190,21 @@ export const SessionChatInterface = memo(
     });
     const queuedEditSelector = useSessionAcpSelectorContext({
       machineId: queuedEdit ? session.machineId : null,
-      configId: queuedEditAgentConfigId,
-      cliType: queuedEditCliType,
-      agentType: queuedEditAgentType,
+      configId: queuedEditTarget.agentConfigId,
+      cliType: queuedEditTarget.cliType,
+      agentType: queuedEditTarget.agentType,
       selectedModeId: queuedEditCandidates.modeId,
       selectedModelId: queuedEditCandidates.modelId,
       configOptionValues: queuedEditCandidates.configOptionValues,
       sessionCommands:
-        queuedEditAgentConfigId === session.agentConfigId
+        queuedEdit && !isAgentIdentityDifferent({ base: session, candidate: queuedEditTarget })
           ? sessionDoc?.acpRuntimeConfig?.availableCommands
           : undefined,
     });
     const queuedEditResolved = useResolvedAcpSessionConfigSelection(
       queuedEditSelection,
       queuedEditSelector.selectorOptions,
-      { cliType: queuedEditCliType, agentType: queuedEditAgentType }
+      { cliType: queuedEditTarget.cliType, agentType: queuedEditTarget.agentType }
     );
     const machineDotlodyPath = useMemo(
       () => resolveMachineDotlodyPath(machineFlockRows, isLocalSession ? localHomeDir : null),
@@ -3342,25 +3284,29 @@ export const SessionChatInterface = memo(
       session.repoFullName,
       sessionMachine,
     ]);
-    const sessionAgentConfig = effectiveAgentConfig;
+    const composerAgent = useMemo(
+      () => agentSwitch.resolveComposerAgent(queuedEdit),
+      [agentSwitch.resolveComposerAgent, queuedEdit]
+    );
+    const composerTarget = composerAgent.target;
     // Same guard as the rate limits below: wait for the config to resolve, then
     // judge on the full provider identity. `cliType`/`agentType` alone would let
     // a Codex-compatible provider behind a custom key show OpenAI's forecast.
     const showCodexResetForecast =
-      (!effectiveAgentConfigId || !!sessionAgentConfig) &&
+      (!composerTarget.agentConfigId || !!composerTarget.agentConfig) &&
       canShowCodexResetForecast({
-        cliType: effectiveCliType,
-        agentType: effectiveAgentType,
-        config: sessionAgentConfig,
+        cliType: composerTarget.cliType,
+        agentType: composerTarget.agentType,
+        config: composerTarget.agentConfig,
       });
     const sessionRateLimits =
-      (!effectiveAgentConfigId || sessionAgentConfig) &&
+      (!composerTarget.agentConfigId || composerTarget.agentConfig) &&
       canShowSubscriptionRateLimits({
-        cliType: effectiveCliType,
-        agentType: effectiveAgentType,
-        config: sessionAgentConfig,
-        capability: effectiveAgentConfigId
-          ? sessionMachine?.acpCapabilities?.[effectiveAgentConfigId]?.rateLimits
+        cliType: composerTarget.cliType,
+        agentType: composerTarget.agentType,
+        config: composerTarget.agentConfig,
+        capability: composerTarget.agentConfigId
+          ? sessionMachine?.acpCapabilities?.[composerTarget.agentConfigId]?.rateLimits
           : undefined,
       })
         ? sessionMachine?.raceLimits
@@ -4296,7 +4242,7 @@ export const SessionChatInterface = memo(
                 .join(' · ') || null;
         const itemAgentConfigId = item.acpSessionConfig?.agentConfigId ?? session.agentConfigId;
         const itemAgentConfig = itemAgentConfigId
-          ? (agentConfigs.find((cfg) => cfg.id === itemAgentConfigId) ?? null)
+          ? (machineAgentConfigs.find((cfg) => cfg.id === itemAgentConfigId) ?? null)
           : null;
         return {
           agentLabel: (itemAgentConfig ?? committedSessionAgentConfig)?.name ?? null,
@@ -4310,10 +4256,10 @@ export const SessionChatInterface = memo(
         };
       },
       [
-        agentConfigs,
         committedSessionAgentConfig,
         configOptionSelectors,
         configOptionValues,
+        machineAgentConfigs,
         modeOptions,
         modelOptions,
         queueAgentRoles,
@@ -5398,6 +5344,95 @@ export const SessionChatInterface = memo(
       [requestSessionSteer, session.id, session.machineId]
     );
 
+    /** One Turn's frozen config, shared across direct dispatch, steer, and queue rows. */
+    const buildTurnInputConfig = useCallback(
+      (
+        inputBlocks: SessionInputBlock[],
+        options?: Pick<
+          DispatchInputBlocksOptions,
+          | 'modeIdOverride'
+          | 'modelIdOverride'
+          | 'configOptionValuesOverride'
+          | 'agentConfigOverride'
+          | 'agentRole'
+          | 'mcpServerIds'
+        >
+      ) => {
+        const turnModeId =
+          options?.modeIdOverride !== undefined ? options.modeIdOverride : selectedModeId;
+        const turnModelId =
+          options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
+        const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
+        const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
+        const issuePRMentions = prompt
+          ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
+          : undefined;
+        const turnPlan = agentSwitch.prepareTurnSend(options?.agentConfigOverride);
+        const mcpIds = [...(options?.mcpServerIds ?? mcpSelection.selectedIds)];
+        const inputConfig = buildSessionTurnInputConfig({
+          inputBlocks,
+          ...(turnPlan.fields.agentConfigId
+            ? { agentConfigId: turnPlan.fields.agentConfigId }
+            : {}),
+          cliType: turnPlan.fields.cliType,
+          agentType: turnPlan.fields.agentType,
+          modeId: turnModeId,
+          modelId: turnModelId,
+          configOptionValues: turnConfigOptionValues,
+          issuePRMentions,
+          mcpServerIds: mcpIds,
+          agentRoleId:
+            options?.agentRole?.agentRoleId ?? (options?.agentRole === null ? null : undefined),
+          agentRoleRevision: options?.agentRole?.agentRoleRevision,
+          memory:
+            options?.agentRole === undefined
+              ? sessionConversationConfig.memory
+              : options.agentRole?.memory,
+          agentRoleSnapshot: options?.agentRole?.agentRoleSnapshot,
+          resume: turnPlan.fields.resume,
+        });
+        const runConfigOnAccepted =
+          turnPlan.kind === 'composer-turn' ? captureRunConfigForSend(inputConfig) : undefined;
+        const onAccepted =
+          turnPlan.kind === 'composer-turn'
+            ? () => {
+                runConfigOnAccepted?.();
+                turnPlan.onAccepted();
+              }
+            : undefined;
+        const queuedInputConfig: MessageQueueItemInput['acpSessionConfig'] = {
+          prompt: inputConfig.prompt,
+          inputBlocks,
+          ...(inputConfig.agentConfigId ? { agentConfigId: inputConfig.agentConfigId } : {}),
+          cliType: inputConfig.cliType,
+          agentType: inputConfig.agentType,
+          modeId: inputConfig.modeId ?? undefined,
+          modelId: inputConfig.modelId ?? undefined,
+          configOptionValues: inputConfig.configOptionValues ?? undefined,
+          issuePRMentions: inputConfig.issuePRMentions ?? undefined,
+          mcpServerIds: mcpIds,
+          agentRoleId: inputConfig.agentRoleId,
+          agentRoleRevision: inputConfig.agentRoleRevision,
+          memory: inputConfig.memory,
+          agentRoleSnapshot: inputConfig.agentRoleSnapshot,
+          resume: inputConfig.resume ?? undefined,
+          chainDepth: 0,
+        };
+        return { inputConfig, queuedInputConfig, onAccepted };
+      },
+      [
+        agentSwitch.prepareTurnSend,
+        captureRunConfigForSend,
+        configOptionValues,
+        knownIssuePrItems,
+        mcpSelection.selectedIds,
+        repoFullName,
+        selectedModeId,
+        selectedModelId,
+        sessionConversationConfig.memory,
+      ]
+    );
+
     const enqueueInputBlocks = useCallback(
       async (
         inputBlocks: SessionInputBlock[],
@@ -5410,69 +5445,18 @@ export const SessionChatInterface = memo(
           modeIdOverride?: string | null;
           modelIdOverride?: string | null;
           configOptionValuesOverride?: Record<string, AcpConfigOptionValue>;
-          agentConfigOverride?: DispatchAgentConfigOverride;
+          agentConfigOverride?: SessionTurnAgentOverride;
           agentRole?: SessionTurnAgentRoleSelection;
           mcpServerIds?: readonly McpServerId[];
         }
       ): Promise<boolean> => {
         try {
-          const stagedSwitchRevision = options?.agentConfigOverride
-            ? null
-            : agentSwitch.captureStagedRevision();
-          const turnModeId =
-            options?.modeIdOverride !== undefined ? options.modeIdOverride : selectedModeId;
-          const turnModelId =
-            options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
-          const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
+          const { inputConfig, onAccepted } = buildTurnInputConfig(inputBlocks, options);
           const derivedUserId =
             (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ??
             currentUser?.id ??
             session.userId;
-          const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
-          const issuePRMentions = prompt
-            ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
-            : undefined;
-          const {
-            agentConfigId: turnAgentConfigId,
-            cliType: turnCliType,
-            agentType: turnAgentType,
-            resume: turnResume,
-            includeAgentConfigId,
-          } = resolveTurnInputAgentSwitchFields({
-            session,
-            isSwitchingAgent,
-            effectiveAgentConfigId,
-            effectiveCliType,
-            effectiveAgentType,
-            machine: sessionMachine,
-            agentConfigOverride: options?.agentConfigOverride,
-          });
-          const inputConfig = buildSessionTurnInputConfig({
-            inputBlocks,
-            ...(includeAgentConfigId && turnAgentConfigId
-              ? { agentConfigId: turnAgentConfigId }
-              : {}),
-            cliType: turnCliType,
-            agentType: turnAgentType,
-            modeId: turnModeId,
-            modelId: turnModelId,
-            configOptionValues: turnConfigOptionValues,
-            issuePRMentions,
-            mcpServerIds: [...(options?.mcpServerIds ?? mcpSelection.selectedIds)],
-            agentRoleId:
-              options?.agentRole?.agentRoleId ?? (options?.agentRole === null ? null : undefined),
-            agentRoleRevision: options?.agentRole?.agentRoleRevision,
-            memory:
-              options?.agentRole === undefined
-                ? sessionConversationConfig.memory
-                : options.agentRole?.memory,
-            agentRoleSnapshot: options?.agentRole?.agentRoleSnapshot,
-            resume: turnResume,
-          });
 
-          const onAccepted = options?.agentConfigOverride
-            ? undefined
-            : captureRunConfigForSend(inputConfig);
           let userTurnId = options?.existingUserTurnId?.trim() || null;
           if (!userTurnId && options?.createHistory) {
             const pendingHistoryEntry = buildDraftUserHistoryEntry(
@@ -5509,6 +5493,7 @@ export const SessionChatInterface = memo(
               inputConfig,
               read: false,
             }));
+            onAccepted?.();
           }
 
           // Track CRDT sync to server for this message
@@ -5547,7 +5532,6 @@ export const SessionChatInterface = memo(
           }
 
           if (userTurnId && !options?.guideExpectedTurnId) anchorChatToMessage(userTurnId);
-          agentSwitch.reconcileOnSendSettled(stagedSwitchRevision);
           return true;
         } catch (err) {
           console.error('Failed to queue session message', err);
@@ -5564,131 +5548,20 @@ export const SessionChatInterface = memo(
         runtime?.accountId,
         runtime?.contentMode,
         addSessionHistory,
-        captureRunConfigForSend,
+        anchorChatToMessage,
+        buildTurnInputConfig,
         captureSessionEvent,
-        configOptionValues,
-        currentUser?.id,
-        effectiveAgentConfigId,
-        effectiveAgentType,
-        effectiveCliType,
+        currentUser,
         guardNewBillableTurn,
         guideHistoryEntry,
-        isSwitchingAgent,
-        knownIssuePrItems,
-        agentSwitch.captureStagedRevision,
-        agentSwitch.reconcileOnSendSettled,
-        sessionConversationConfig.memory,
-        mcpSelection.selectedIds,
-        repoFullName,
         requestSessionDispatch,
-        anchorChatToMessage,
-        selectedModeId,
-        selectedModelId,
-        session,
-        sessionMachine,
-        trackMessageSend,
+        session.id,
+        session.machineId,
+        session.userId,
         touchSessionActivity,
+        trackMessageSend,
         updateHistoryEntry,
         t,
-      ]
-    );
-
-    /** One Turn's frozen config, as a queue row carries it. */
-    const buildQueuedTurnConfig = useCallback(
-      (
-        inputBlocks: SessionInputBlock[],
-        options?: Pick<
-          DispatchInputBlocksOptions,
-          | 'modeIdOverride'
-          | 'modelIdOverride'
-          | 'configOptionValuesOverride'
-          | 'agentRole'
-          | 'mcpServerIds'
-        > & {
-          agentConfigOverride?: DispatchAgentConfigOverride;
-        }
-      ) => {
-        const turnModeId =
-          options?.modeIdOverride !== undefined ? options.modeIdOverride : selectedModeId;
-        const turnModelId =
-          options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
-        const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
-        const {
-          agentConfigId: resolvedAgentConfigId,
-          cliType: turnCliType,
-          agentType: turnAgentType,
-          resume: turnResume,
-          includeAgentConfigId,
-        } = resolveTurnInputAgentSwitchFields({
-          session,
-          isSwitchingAgent,
-          effectiveAgentConfigId,
-          effectiveCliType,
-          effectiveAgentType,
-          machine: sessionMachine,
-          agentConfigOverride: options?.agentConfigOverride,
-        });
-        const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
-        const issuePRMentions = prompt
-          ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
-          : undefined;
-        const inputConfig = buildSessionTurnInputConfig({
-          inputBlocks,
-          ...(includeAgentConfigId && resolvedAgentConfigId
-            ? { agentConfigId: resolvedAgentConfigId }
-            : {}),
-          cliType: turnCliType,
-          agentType: turnAgentType,
-          modeId: turnModeId,
-          modelId: turnModelId,
-          configOptionValues: turnConfigOptionValues,
-          issuePRMentions,
-          mcpServerIds: [...(options?.mcpServerIds ?? mcpSelection.selectedIds)],
-          agentRoleId:
-            options?.agentRole?.agentRoleId ?? (options?.agentRole === null ? null : undefined),
-          agentRoleRevision: options?.agentRole?.agentRoleRevision,
-          memory:
-            options?.agentRole === undefined
-              ? sessionConversationConfig.memory
-              : options.agentRole?.memory,
-          agentRoleSnapshot: options?.agentRole?.agentRoleSnapshot,
-          resume: turnResume,
-        });
-        const queuedInputConfig: MessageQueueItemInput['acpSessionConfig'] = {
-          prompt: inputConfig.prompt,
-          inputBlocks,
-          ...(inputConfig.agentConfigId ? { agentConfigId: inputConfig.agentConfigId } : {}),
-          cliType: inputConfig.cliType,
-          agentType: inputConfig.agentType,
-          modeId: inputConfig.modeId ?? undefined,
-          modelId: inputConfig.modelId ?? undefined,
-          configOptionValues: inputConfig.configOptionValues ?? undefined,
-          issuePRMentions: inputConfig.issuePRMentions ?? undefined,
-          mcpServerIds: [...(options?.mcpServerIds ?? mcpSelection.selectedIds)],
-          agentRoleId: inputConfig.agentRoleId,
-          agentRoleRevision: inputConfig.agentRoleRevision,
-          memory: inputConfig.memory,
-          agentRoleSnapshot: inputConfig.agentRoleSnapshot,
-          resume: inputConfig.resume ?? undefined,
-          chainDepth: 0,
-        };
-
-        return { inputConfig, queuedInputConfig };
-      },
-      [
-        configOptionValues,
-        effectiveAgentConfigId,
-        effectiveAgentType,
-        effectiveCliType,
-        isSwitchingAgent,
-        knownIssuePrItems,
-        sessionConversationConfig.memory,
-        mcpSelection.selectedIds,
-        repoFullName,
-        selectedModeId,
-        selectedModelId,
-        session,
-        sessionMachine,
       ]
     );
 
@@ -5707,22 +5580,15 @@ export const SessionChatInterface = memo(
         >
       ): Promise<boolean> => {
         try {
-          const stagedSwitchRevision = options?.agentConfigOverride
-            ? null
-            : agentSwitch.captureStagedRevision();
-          const { inputConfig, queuedInputConfig } = buildQueuedTurnConfig(inputBlocks, options);
+          if (!guardNewBillableTurn()) {
+            return false;
+          }
+          const { queuedInputConfig, onAccepted } = buildTurnInputConfig(inputBlocks, options);
           const derivedUserId =
             (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ??
             currentUser?.id ??
             session.userId;
-
-          if (!guardNewBillableTurn()) {
-            return false;
-          }
           const userTurnId = uuidv4();
-          const onAccepted = options?.agentConfigOverride
-            ? undefined
-            : captureRunConfigForSend(inputConfig);
           await pushMessageQueue(
             {
               task: queueTask(inputBlocks, options?.attachments),
@@ -5735,7 +5601,6 @@ export const SessionChatInterface = memo(
             },
             { onAccepted }
           );
-          agentSwitch.reconcileOnSendSettled(stagedSwitchRevision);
           return true;
         } catch (err) {
           console.error('Failed to queue session message', err);
@@ -5753,15 +5618,11 @@ export const SessionChatInterface = memo(
       [
         runtime?.accountId,
         runtime?.contentMode,
-        buildQueuedTurnConfig,
-        captureRunConfigForSend,
+        buildTurnInputConfig,
         captureSessionEvent,
         currentUser,
         guardNewBillableTurn,
-        agentSwitch.captureStagedRevision,
-        agentSwitch.reconcileOnSendSettled,
         pushMessageQueue,
-        session.id,
         session.userId,
         sessionProject,
         t,
@@ -6073,7 +5934,7 @@ export const SessionChatInterface = memo(
             attachments: options?.attachments ?? [],
             runConfig,
             buildConfig: (blocks) => {
-              const { queuedInputConfig } = buildQueuedTurnConfig(blocks, {
+              const { queuedInputConfig } = buildTurnInputConfig(blocks, {
                 modeIdOverride: runConfig.modeId,
                 modelIdOverride: runConfig.modelId,
                 configOptionValuesOverride: runConfig.configOptionValues,
@@ -6099,7 +5960,7 @@ export const SessionChatInterface = memo(
         return await dispatchInputBlocks(inputBlocks, { ...options, agentRole });
       },
       [
-        buildQueuedTurnConfig,
+        buildTurnInputConfig,
         dispatchInputBlocks,
         ensureCloudMachineAwake,
         queuedEdit,
@@ -9056,7 +8917,9 @@ export const SessionChatInterface = memo(
                             agentRoleSelectionScope={
                               queuedEdit
                                 ? queuedEditRoleScope(session.id, queuedEdit.cid)
-                                : undefined
+                                : switchesCommittedAgent
+                                  ? `${session.id}:switch:${sessionRunConfigTargetKey}`
+                                  : undefined
                             }
                             messageHistory={conversationView}
                             sessionLocalProjectRootPath={resolvedLocalProjectMeta?.rootPath ?? null}
@@ -9099,7 +8962,7 @@ export const SessionChatInterface = memo(
                                   modelOptions,
                                 })}
                             rateLimits={sessionRateLimits}
-                            quotaConfig={sessionAgentConfig}
+                            quotaConfig={composerTarget.agentConfig}
                             showCodexResetForecast={showCodexResetForecast}
                             isContextCompacting={isContextCompacting}
                             configOptionSelectors={
@@ -9114,7 +8977,9 @@ export const SessionChatInterface = memo(
                             }
                             isRepoPublic={isRepoPublic}
                             isRepoLinked={isRepoLinked}
-                            availableCommands={availableCommands}
+                            availableCommands={
+                              queuedEdit ? queuedEditSelector.availableCommands : availableCommands
+                            }
                             commandsEnabled={isVisible}
                             freeTurnLimitNotice={freeSessionTurnNotice}
                             mcp={mcpSelection.menu}
@@ -9140,29 +9005,7 @@ export const SessionChatInterface = memo(
                               void handleStop();
                             }}
                             onRemoveQueueItem={handleRemoveQueueItem}
-                            onAgentConfigChange={
-                              !queuedEdit && ((isEmptyConversation && isChildSession) || canSwitchAgent)
-                                ? agentSwitch.selectAgentConfig
-                                : undefined
-                            }
-                            agentLockMode={
-                              queuedEdit
-                                ? 'locked'
-                                : isEmptyConversation
-                                  ? 'unlocked'
-                                  : canSwitchAgent
-                                    ? 'switch-only'
-                                    : 'locked'
-                            }
-                            effectiveAgentConfigId={
-                              queuedEdit ? queuedEditAgentConfigId : effectiveAgentConfigId
-                            }
-                            effectiveAgent={
-                              queuedEdit
-                                ? { cliType: queuedEditCliType, agentType: queuedEditAgentType }
-                                : { cliType: effectiveCliType, agentType: effectiveAgentType }
-                            }
-                            pendingAgentSwitch={queuedEdit ? null : agentSwitch.pendingSwitchNotice}
+                            composerAgent={composerAgent}
                             onNavigateToComment={onNavigateToComment}
                             onCommentReferencesChange={onCommentReferencesChange}
                             onVisualAnnotationReferencesChange={onVisualAnnotationReferencesChange}

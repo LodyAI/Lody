@@ -37,8 +37,12 @@ import type { ConversationView } from '@/lib/conversation-view/types';
 import { useComposerMessageRecall } from './composer-message-recall';
 import { ScheduledMessageTimeDialog } from '../schedules/scheduled-message-time';
 import { formatUpcoming } from '../schedules/schedule-format';
-import type { AgentConfigCliType, AgentConfigId, AgentConfigMeta } from '@lody/shared';
-import type { AgentLockMode } from '@/lib/session-agent-switch';
+import type { AgentConfigMeta } from '@lody/shared';
+import type {
+  AgentLockMode,
+  ComposerAgentState,
+  PendingSwitchNotice,
+} from '@/lib/session-agent-switch';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
@@ -164,7 +168,7 @@ import {
   currentWorkspaceSlugAtom,
   mobileKeyboardActionAtom,
 } from '@/atoms';
-import { getAllAgentConfigAtom } from '@/atoms';
+import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import { getDroppedFileLocalPath, toPathMentionInsertion } from '@/lib/dropped-local-path';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { toast } from '@/lib/toast';
@@ -188,7 +192,6 @@ import {
 } from '@/lib/pasted-text-draft';
 import { wrapPastedTextChipLabel } from '@/components/mentions/mention-chips';
 import { toIntlLocale } from '@/lib/intl-locale';
-import type { AgentSelection } from '@/components/shared/agent-selector';
 import { isNativeAppShell } from '@/lib/native-platform';
 import {
   resolveMobileKeyboardEnterKeyHint,
@@ -275,20 +278,12 @@ const styles = stylex.create({
     fontSize: '0.75rem',
     lineHeight: '1rem',
   },
-  freeTurnNotice: {
+  amberBannerSurface: {
     display: 'flex',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    columnGap: 'calc(var(--spacing) * 1.5)',
-    rowGap: 'calc(var(--spacing) * 1)',
-    marginBottom: 'calc(var(--spacing) * 2)',
-    paddingBlock: 'calc(var(--spacing) * 2)',
-    paddingInline: 'calc(var(--spacing) * 3)',
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor:
-      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 30%, transparent)',
-    borderRadius: 'var(--radius-lg)',
+      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 32%, transparent)',
     backgroundColor:
       'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 10%, transparent)',
     color: {
@@ -296,13 +291,8 @@ const styles = stylex.create({
       ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
         'var(--color-amber-100, oklch(96.2% 0.059 95.617))',
     },
-    fontSize: '0.75rem',
-    fontWeight: 500,
-    lineHeight: '1rem',
-    boxShadow: '0 1px 2px 0 rgb(0 0 0 / 0.05)',
   },
-  freeTurnUpgrade: {
-    fontWeight: 600,
+  amberBannerLink: {
     color: {
       default: 'var(--color-amber-700, oklch(55.5% 0.163 48.998))',
       ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
@@ -315,6 +305,26 @@ const styles = stylex.create({
     },
     textDecorationLine: 'underline',
     textUnderlineOffset: '2px',
+    cursor: 'pointer',
+  },
+  freeTurnNotice: {
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: 'calc(var(--spacing) * 1.5)',
+    rowGap: 'calc(var(--spacing) * 1)',
+    marginBottom: 'calc(var(--spacing) * 2)',
+    paddingBlock: 'calc(var(--spacing) * 2)',
+    paddingInline: 'calc(var(--spacing) * 3)',
+    borderColor:
+      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 30%, transparent)',
+    borderRadius: 'var(--radius-lg)',
+    fontSize: '0.75rem',
+    fontWeight: 500,
+    lineHeight: '1rem',
+    boxShadow: '0 1px 2px 0 rgb(0 0 0 / 0.05)',
+  },
+  freeTurnUpgrade: {
+    fontWeight: 600,
   },
   stopGlyph: {
     borderRadius: '3px',
@@ -388,24 +398,12 @@ const styles = stylex.create({
     cursor: 'pointer',
   },
   agentSwitchBanner: {
-    display: 'flex',
     flexDirection: 'column',
     gap: 'calc(var(--spacing) * 1)',
     paddingBlock: 'calc(var(--spacing) * 1.5)',
     paddingInline: 'calc(var(--spacing) * 2)',
     marginBottom: 'calc(var(--spacing) * 1.5)',
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor:
-      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 32%, transparent)',
     borderRadius: 'var(--radius-md)',
-    backgroundColor:
-      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 10%, transparent)',
-    color: {
-      default: 'var(--color-amber-950, oklch(27.9% 0.077 45.635))',
-      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
-        'var(--color-amber-100, oklch(96.2% 0.059 95.617))',
-    },
     fontSize: '12px',
     lineHeight: '16px',
   },
@@ -430,38 +428,23 @@ const styles = stylex.create({
     borderWidth: 0,
     padding: 0,
     backgroundColor: 'transparent',
-    color: {
-      default: 'var(--color-amber-700, oklch(55.5% 0.163 48.998))',
-      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
-        'var(--color-amber-200, oklch(92.4% 0.12 95.746))',
-      '@media (hover: hover)': {
-        ':hover': 'var(--color-amber-800, oklch(47.3% 0.137 46.201))',
-        ':hover:where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
-          'var(--color-amber-100, oklch(96.2% 0.059 95.617))',
-      },
-    },
     fontSize: '12px',
     fontWeight: 500,
     lineHeight: '16px',
-    textDecorationLine: 'underline',
-    textUnderlineOffset: '2px',
-    cursor: 'pointer',
   },
   agentSwitchBody: {
     opacity: 0.9,
   },
 });
 
-type PendingAgentSwitchBannerInfo = {
-  fromName: string;
-  toName: string;
-  onRevert: () => void;
-};
-
-function AgentSwitchBanner({ switchInfo }: { switchInfo: PendingAgentSwitchBannerInfo }) {
+function AgentSwitchBanner({ switchInfo }: { switchInfo: PendingSwitchNotice }) {
   const { t } = useTranslation();
   return (
-    <div {...stylex.props(styles.agentSwitchBanner)} role="status" data-agent-switch-banner="">
+    <div
+      {...stylex.props(styles.amberBannerSurface, styles.agentSwitchBanner)}
+      role="status"
+      data-agent-switch-banner=""
+    >
       <div {...stylex.props(styles.agentSwitchHeader)}>
         <TriangleAlert
           size={13}
@@ -477,7 +460,7 @@ function AgentSwitchBanner({ switchInfo }: { switchInfo: PendingAgentSwitchBanne
         <button
           type="button"
           data-agent-switch-revert=""
-          {...stylex.props(styles.agentSwitchRevert)}
+          {...stylex.props(styles.amberBannerLink, styles.agentSwitchRevert)}
           onClick={switchInfo.onRevert}
         >
           {t('sessions.agentSwitch.revert', 'Revert')}
@@ -838,15 +821,8 @@ export interface SessionChatInputAreaProps {
   /** Restore the archived workspace using the host's existing lifecycle action. */
   onRestoreSession?: () => void | Promise<void>;
   onRemoveQueueItem: (itemId: string) => Promise<void>;
-  /** When provided and allowed, the agent config badge becomes a selector. */
-  onAgentConfigChange?: (selection: AgentSelection) => void;
-  agentLockMode?: AgentLockMode;
-  effectiveAgentConfigId?: AgentConfigId;
-  effectiveAgent?: {
-    cliType: AgentConfigCliType;
-    agentType: string;
-  };
-  pendingAgentSwitch?: PendingAgentSwitchBannerInfo | null;
+  /** Consolidated agent target and switch state; defaults to locked/unlocked committed session agent. */
+  composerAgent?: ComposerAgentState;
   /**
    * New-Session surfaces may provide complete Role semantics. Existing
    * Sessions omit this and keep the same-agent-type run-config-only behavior.
@@ -969,11 +945,7 @@ export const SessionChatInputArea = memo(
       onStop,
       onRestoreSession,
       onRemoveQueueItem: _onRemoveQueueItem,
-      onAgentConfigChange,
-      agentLockMode,
-      effectiveAgentConfigId,
-      effectiveAgent,
-      pendingAgentSwitch = null,
+      composerAgent,
       agentRoleControl,
       onAgentRoleSaved,
       initialInputText,
@@ -1071,11 +1043,28 @@ export const SessionChatInputArea = memo(
         cancelNavigationDismissal.current = dismissComposerKeyboardAfterPaint(textareaRef.current);
       }
     }, [claimNavigationFocus, usesMobileKeyboardAction]);
-    const activeAgentConfigId = effectiveAgentConfigId ?? session.agentConfigId;
-    const activeCliType = effectiveAgent?.cliType ?? session.cliType;
-    const activeAgentType = effectiveAgent?.agentType ?? session.agentType;
-    const resolvedAgentLockMode: AgentLockMode =
-      agentLockMode ?? (isEmptyConversation ? 'unlocked' : 'locked');
+    const resolvedComposerAgent: ComposerAgentState = composerAgent ?? {
+      target: {
+        agentConfigId: session.agentConfigId,
+        cliType: session.cliType,
+        agentType: session.agentType,
+      },
+      mode: { kind: isEmptyConversation ? 'unlocked' : 'locked' },
+    };
+    const activeAgentConfigId = resolvedComposerAgent.target.agentConfigId ?? session.agentConfigId;
+    const activeCliType = resolvedComposerAgent.target.cliType;
+    const activeAgentType = resolvedComposerAgent.target.agentType;
+    const effectiveQuotaConfig = resolvedComposerAgent.target.agentConfig ?? quotaConfig;
+    const resolvedAgentLockMode: AgentLockMode = resolvedComposerAgent.mode.kind;
+    const resolvedOnAgentConfigChange =
+      resolvedComposerAgent.mode.kind !== 'locked'
+        ? resolvedComposerAgent.mode.onSelectAgent
+        : undefined;
+    const pendingAgentSwitch =
+      resolvedComposerAgent.mode.kind === 'switch-only'
+        ? resolvedComposerAgent.mode.pendingSwitch
+        : null;
+    const composerAgentModeRef = useLatestRef(resolvedComposerAgent.mode);
     const permissionDefault = useAgentPermissionDefault(activeAgentConfigId);
     const agentRoleTurnSelectionRef = useRef<SessionTurnAgentRoleSelection>(undefined);
     const selectedAgentRoleRef = useRef<AgentRole | undefined>(undefined);
@@ -1296,13 +1285,13 @@ export const SessionChatInputArea = memo(
       session.machineId,
       activeAgentConfigId,
       isVisible &&
-        !!quotaConfig &&
+        !!effectiveQuotaConfig &&
         !!activeAgentConfigId &&
         quotaMachine?.acpCapabilities?.[activeAgentConfigId]?.rateLimits?.query === true &&
         canShowSubscriptionRateLimits({
-          cliType: quotaConfig.cliType,
-          agentType: quotaConfig.agentType,
-          config: quotaConfig,
+          cliType: effectiveQuotaConfig.cliType,
+          agentType: effectiveQuotaConfig.agentType,
+          config: effectiveQuotaConfig,
           capability: quotaMachine?.acpCapabilities?.[activeAgentConfigId]?.rateLimits,
         })
     );
@@ -2558,6 +2547,9 @@ export const SessionChatInputArea = memo(
                 ...(mcpServerIds ? { mcpServerIds } : {}),
               });
           if (accepted) {
+            if (scheduledAt && composerAgentModeRef.current.kind === 'switch-only') {
+              composerAgentModeRef.current.pendingSwitch?.onRevert();
+            }
             if (!scheduled.at && workspaceId) messageSubmitted(workspaceId, session);
             // A sent message answers the prediction shown before it; the next turn
             // publishes its own suggestion.
@@ -2760,13 +2752,19 @@ export const SessionChatInputArea = memo(
       () =>
         !isArchived && activeCliType && activeAgentType
           ? {
-              magpieGatewayUrl: quotaConfig?.magpieGatewayUrl,
+              magpieGatewayUrl: effectiveQuotaConfig?.magpieGatewayUrl,
               cliType: activeCliType,
               agentType: activeAgentType,
               machineId: session.machineId,
             }
           : undefined,
-      [activeAgentType, activeCliType, quotaConfig?.magpieGatewayUrl, isArchived, session.machineId]
+      [
+        activeAgentType,
+        activeCliType,
+        effectiveQuotaConfig?.magpieGatewayUrl,
+        isArchived,
+        session.machineId,
+      ]
     );
     const { expand: expandPromptMentions } = useMentionPromptExpansion({
       source: isArchived ? undefined : mentionSource,
@@ -2808,10 +2806,14 @@ export const SessionChatInputArea = memo(
        mode / agent / Plan / Fast) into ONE compact button that opens the
        run-config sheet — the footer just holds that button next to the +
        menu. Same control is used by the mobile new-chat sheet. */
-    const mobileAgentSelection =
+    const composerAgentSelection =
       activeAgentConfigId && session.machineId
         ? { agentId: activeAgentConfigId, machineId: session.machineId }
         : null;
+    const allowedAgentMachineIds = useMemo(
+      () => (session.machineId ? [session.machineId] : []),
+      [session.machineId]
+    );
     /* Existing Sessions use their exact machine/provider, run-config-only Role control.
        A not-yet-created child-tab draft supplies its own complete new-Session
        control instead. The row is NOT gated on `isEmptyConversation`: these
@@ -2848,10 +2850,11 @@ export const SessionChatInputArea = memo(
           (item) => item.role.id === effectiveAgentRoleControl.selectedRoleId
         )
       : undefined;
-    const agentConfigs = useAtomValue(getAllAgentConfigAtom);
+    const machineAgentConfigs = useAtomValue(getAgentConfigsByMachineAtomFamily(session.machineId));
     const compactPlaceholderName =
       selectedAgentRoleItem?.role.name ??
-      agentConfigs.find((config) => config.id === activeAgentConfigId)?.name ??
+      resolvedComposerAgent.target.agentConfig?.name ??
+      machineAgentConfigs.find((config) => config.id === activeAgentConfigId)?.name ??
       null;
     const selectedAgentRoleItemId = selectedAgentRoleItem?.role.id;
     const selectedAgentRoleItemRevision = selectedAgentRoleItem?.role.revision;
@@ -2944,10 +2947,10 @@ export const SessionChatInputArea = memo(
     const mobileFooterSelectorNode = isMobile ? (
       <MobileSessionRunConfig
         disabled={submissionPending}
-        agentSelection={mobileAgentSelection}
-        allowedMachineIds={session.machineId ? [session.machineId] : []}
+        agentSelection={composerAgentSelection}
+        allowedMachineIds={allowedAgentMachineIds}
         agentLockMode={resolvedAgentLockMode}
-        onAgentConfigChange={onAgentConfigChange}
+        onAgentConfigChange={resolvedOnAgentConfigChange}
         modelOptions={modelOptions}
         selectedModelId={selectedModelId}
         onModelChange={onModelChange}
@@ -2961,10 +2964,6 @@ export const SessionChatInputArea = memo(
         agentRoles={agentRolesProp}
       />
     ) : null;
-    const desktopAgentMachineIds = useMemo(
-      () => (session.machineId ? [session.machineId] : undefined),
-      [session.machineId]
-    );
     /* Desktop mirrors the mobile consolidation with TWO buttons: one
        run-config dropdown (agent/model/reasoning submenus + Plan/Fast
        toggles) and a standalone permission-mode button showing the full
@@ -2979,15 +2978,11 @@ export const SessionChatInputArea = memo(
               ? t('sessions.sendConfigLocked', 'Configuration is locked while sending')
               : undefined
           }
-          agentSelection={
-            activeAgentConfigId && session.machineId
-              ? { agentId: activeAgentConfigId, machineId: session.machineId }
-              : null
-          }
-          allowedMachineIds={desktopAgentMachineIds}
+          agentSelection={composerAgentSelection}
+          allowedMachineIds={allowedAgentMachineIds}
           agentLockMode={resolvedAgentLockMode}
           fallbackAgent={{ cliType: activeCliType, agentType: activeAgentType }}
-          onAgentConfigChange={onAgentConfigChange}
+          onAgentConfigChange={resolvedOnAgentConfigChange}
           modelOptions={modelOptions}
           selectedModelId={selectedModelId}
           onModelChange={onModelChange}
@@ -3054,7 +3049,7 @@ export const SessionChatInputArea = memo(
         </div>
       ) : null;
     const freeTurnLimitNoticeNode = freeTurnLimitNotice ? (
-      <div {...stylex.props(styles.freeTurnNotice)}>
+      <div {...stylex.props(styles.amberBannerSurface, styles.freeTurnNotice)}>
         <span>
           {t('sessions.freeTurnLimitNotice', {
             current: numberFormatter.format(freeTurnLimitNotice.current),
@@ -3064,7 +3059,7 @@ export const SessionChatInputArea = memo(
         {freeTurnLimitNotice.onUpgrade ? (
           <button
             type="button"
-            {...stylex.props(styles.freeTurnUpgrade)}
+            {...stylex.props(styles.amberBannerLink, styles.freeTurnUpgrade)}
             onClick={freeTurnLimitNotice.onUpgrade}
           >
             {t('sessions.freeTurnLimitUpgrade')}

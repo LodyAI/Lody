@@ -99,23 +99,8 @@ export class SessionAgentSwitchPage {
 
     await this.expectAssistantTurnForkState(this.requireTurn1AssistantId(), false);
     await this.expectToolbarForkAvailable(false);
-
-    const turn1Row = this.page
-      .locator('[data-conversation-turn-id]')
-      .filter({ hasText: this.fixture.initialPrompt })
-      .first();
-    await turn1Row.hover();
-    await expect(turn1Row.getByRole('button', { name: /^(Edit message|编辑消息)$/u })).toHaveCount(
-      0
-    );
-    const turn2Row = this.page
-      .locator('[data-conversation-turn-id]')
-      .filter({ hasText: this.fixture.handoverPrompt })
-      .first();
-    await turn2Row.hover();
-    await expect(turn2Row.getByRole('button', { name: /^(Edit message|编辑消息)$/u })).toHaveCount(
-      0
-    );
+    await this.expectUserTurnEditUnavailable(this.fixture.initialPrompt);
+    await this.expectUserTurnEditUnavailable(this.fixture.handoverPrompt);
   }
 
   async completeHandoverAndCleanup(): Promise<void> {
@@ -138,14 +123,8 @@ export class SessionAgentSwitchPage {
     await this.expectAssistantTurnForkState(turn2AssistantId!, true);
     await this.expectToolbarForkAvailable(true);
 
-    const turn1Row = this.page
-      .locator('[data-conversation-turn-id]')
-      .filter({ hasText: this.fixture.initialPrompt })
-      .first();
-    await turn1Row.hover();
-    await expect(turn1Row.getByRole('button', { name: /^(Edit message|编辑消息)$/u })).toHaveCount(
-      0
-    );
+    await this.expectUserTurnEditUnavailable(this.fixture.initialPrompt);
+    await this.expectUserTurnEditUnavailable(this.fixture.handoverPrompt);
 
     const sessionId = this.requireSessionId();
     await this.archiveAndDeleteCurrentSession(sessionId);
@@ -259,17 +238,18 @@ export class SessionAgentSwitchPage {
     await expect(archivedRow).toHaveCount(0);
   }
 
-  private async expectAssistantTurnForkState(
-    assistantTurnId: string,
-    expectForkable: boolean
-  ): Promise<void> {
-    const trigger = this.page
-      .locator(`[data-assistant-turn-id="${assistantTurnId}"]`)
-      .getByRole('button', { name: /^(Fork session|分叉会话)$/u })
+  private async expectUserTurnEditUnavailable(promptText: string): Promise<void> {
+    const turnRow = this.page
+      .locator('[data-conversation-turn-id]')
+      .filter({ hasText: promptText })
       .first();
-    await trigger.scrollIntoViewIfNeeded();
-    await expect(trigger).toBeVisible({ timeout: 30_000 });
-    await trigger.click();
+    await turnRow.hover();
+    await expect(turnRow.getByRole('button', { name: /^(Edit message|编辑消息)$/u })).toHaveCount(
+      0
+    );
+  }
+
+  private async expectForkMenuItems(expectForkable: boolean): Promise<Locator> {
     const copyItem = this.page.getByRole('menuitem', {
       name: /^(Copy context as Markdown|复制上下文为 Markdown)/u,
     });
@@ -282,6 +262,21 @@ export class SessionAgentSwitchPage {
     } else {
       await expect(newTabItem).toHaveCount(0);
     }
+    return copyItem;
+  }
+
+  private async expectAssistantTurnForkState(
+    assistantTurnId: string,
+    expectForkable: boolean
+  ): Promise<void> {
+    const trigger = this.page
+      .locator(`[data-assistant-turn-id="${assistantTurnId}"]`)
+      .getByRole('button', { name: /^(Fork session|分叉会话)$/u })
+      .first();
+    await trigger.scrollIntoViewIfNeeded();
+    await expect(trigger).toBeVisible({ timeout: 30_000 });
+    await trigger.click();
+    const copyItem = await this.expectForkMenuItems(expectForkable);
     await copyItem.press('Escape');
     if (await copyItem.isVisible()) {
       await this.page.locator('[data-keyboard-nav="composer"]').click({ force: true });
@@ -302,18 +297,7 @@ export class SessionAgentSwitchPage {
     if ((await forkSubmenu.getAttribute('aria-expanded')) !== 'true') {
       await forkSubmenu.click();
     }
-    const copyItem = this.page.getByRole('menuitem', {
-      name: /^(Copy context as Markdown|复制上下文为 Markdown)/u,
-    });
-    const newTabItem = this.page.getByRole('menuitem', {
-      name: /^(Fork to new tab|分叉到新标签页)/u,
-    });
-    await expect(copyItem).toBeVisible({ timeout: 15_000 });
-    if (expectForkable) {
-      await expect(newTabItem).toBeVisible();
-    } else {
-      await expect(newTabItem).toHaveCount(0);
-    }
+    const copyItem = await this.expectForkMenuItems(expectForkable);
     await copyItem.press('Escape');
     if (await archiveItem.isVisible()) {
       await archiveItem.press('Escape');

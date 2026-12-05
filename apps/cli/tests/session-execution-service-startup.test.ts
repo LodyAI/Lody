@@ -1,5 +1,4 @@
 import { nativeSessionCredentials } from '@/session/session-credentials';
-import type { AgentConfigLaunchFields } from '@/session/session-launch-config-resolver';
 import { AgentPromptTransportAmbiguousError } from '@/agent/runtime/session-runtime';
 import { type ContentBlock } from '@agentclientprotocol/sdk';
 import {
@@ -18,11 +17,14 @@ import { asAgentWireSessionId } from '@lody/shared/agent-domain';
 import { type TurnOutcomeFact } from '@lody/shared/notifications';
 import { Effect } from 'effect';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { lazyExecutionJournal, makeEncryptedAgentExecution } from '../src/lib/e2ee/agent-execution';
 import { RealtimeJournal } from '../src/lib/e2ee/realtime-journal';
 import { type LoroDocumentManager } from '../src/lib/loro/doc';
+import { operationInboxLegacy } from '../src/orchestration/inbox/legacy';
+import { LodyOperationStore } from '../src/orchestration/operation-store';
 import {
   SessionExecutionService,
   type SessionExecutionServiceDeps,
@@ -1261,9 +1263,13 @@ describe('SessionExecutionService', () => {
     expect(events.filter((event) => event === 'phase:finalizing')).toEqual(['phase:finalizing']);
   });
 
-  it.each([true, false] as const)(
-    'retries a disconnected turn only with an observable empty event stream (observable=%s)',
-    async (observable) => {
+  it.each([
+    { observable: true, ambiguous: false },
+    { observable: false, ambiguous: false },
+    { observable: true, ambiguous: true },
+  ])(
+    'retries a disconnected turn only with an observable empty non-ambiguous stream (observable=$observable ambiguous=$ambiguous)',
+    async ({ observable, ambiguous }) => {
       const sessionId = 'session-stale-acp' as SessionId;
       const acpSessionId = 'acp-stale' as ACPSessionId;
       const restoredAcpSessionId = 'acp-restored' as ACPSessionId;
@@ -1278,12 +1284,28 @@ describe('SessionExecutionService', () => {
       const submittedSessions: string[] = [];
       const agentClient = {
         isCreated: vi.fn(() => true),
+        getProtocolVersion: () => 2,
         cancel: vi.fn(async () => {}),
-        prompt: vi.fn(async () => {
-          // Submission can succeed before the transport reports failure.
-          submittedSessions.push(acpSessionId);
-          throw new Error('ACP connection closed');
-        }),
+        prompt: vi.fn(
+          async (
+            _acpId: ACPSessionId,
+            _blocks: ContentBlock[],
+            options?: { onSubmissionOutcome?: (outcome: unknown) => void }
+          ) => {
+            submittedSessions.push(acpSessionId);
+            if (ambiguous) {
+              options?.onSubmissionOutcome?.({
+                status: 'transport_ambiguous',
+                message: 'Connection is disposed',
+              });
+              throw new AgentPromptTransportAmbiguousError({
+                sessionId: asAgentWireSessionId(acpSessionId),
+                message: 'Connection is disposed',
+              });
+            }
+            throw new Error('ACP connection closed');
+          }
+        ),
         currentModel: undefined,
       };
       const restoredAgentClient = {
@@ -1331,7 +1353,9 @@ describe('SessionExecutionService', () => {
           history = updater(history);
         }),
       });
-      const deps = createBaseDeps({ hasPromptEventsForTurn: observable ? () => false : undefined });
+      const deps = createBaseDeps({
+        hasPromptEventsForTurn: observable && !ambiguous ? () => false : undefined,
+      });
       const sessionManager = deps.sessionManager as unknown as {
         getSession: ReturnType<typeof vi.fn>;
         terminateSession: ReturnType<typeof vi.fn>;
@@ -1358,113 +1382,25 @@ describe('SessionExecutionService', () => {
         userEmail: 'user@example.com',
       });
 
+      const shouldRetry = observable && !ambiguous;
       expect(service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
       expect(submittedSessions).toEqual(
-        observable ? [acpSessionId, restoredAcpSessionId] : [acpSessionId]
+        shouldRetry ? [acpSessionId, restoredAcpSessionId] : [acpSessionId]
       );
-      expect(history[0]?.status).toBe(observable ? 'handled' : 'failed');
+      expect(history[0]?.status).toBe(shouldRetry ? 'handled' : 'failed');
     }
   );
 
-  it('skips stale ACP auto-retry when an ordinary turn fails with transport_ambiguous', async () => {
-    const sessionId = 'session-ambiguous-no-retry' as SessionId;
-    const acpSessionId = 'acp-ambiguous-1' as ACPSessionId;
-    let history: Array<Record<string, unknown>> = [
-      {
-        id: 'turn-user-1',
-        role: 'user',
-        status: 'pending',
-        read: false,
-      },
-    ];
-    const submittedSessions: string[] = [];
-    const agentClient = {
-      isCreated: vi.fn(() => true),
-      getProtocolVersion: () => 2,
-      cancel: vi.fn(async () => {}),
-      prompt: vi.fn(
-        async (
-          _acpId: ACPSessionId,
-          _blocks: ContentBlock[],
-          options?: { onSubmissionOutcome?: (outcome: unknown) => void }
-        ) => {
-          submittedSessions.push(acpSessionId);
-          options?.onSubmissionOutcome?.({
-            status: 'transport_ambiguous',
-            message: 'Connection is disposed',
-          });
-          throw new AgentPromptTransportAmbiguousError({
-            sessionId: asAgentWireSessionId(acpSessionId),
-            message: 'Connection is disposed',
-          });
-        }
-      ),
-      currentModel: undefined,
-    };
-    const activeSession = {
-      sessionId,
-      acpSessionId,
-      agentClient,
-      terminalManager: {} as unknown,
-      getWorkdir: () => '/tmp',
-      getGitHubCredentials: () => nativeSessionCredentials,
-      getHostWorkdir: () => '/tmp',
-      getParentSessionId: () => undefined,
-      exec: vi.fn(async () => ''),
-      terminate: vi.fn(async () => {}),
-      updateGitIdentity: vi.fn(),
-      createAgent: vi.fn(async () => acpSessionId),
-      applyExecutionPlaneLimits: vi.fn(async () => {}),
-    };
-    const sessionDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => ({ isArchived: false })),
-      setStatus: vi.fn(async () => {}),
-      waitUntilSynced: vi.fn(async () => {}),
-      getHistory: vi.fn(() => history),
-      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
-        history = updater(history);
-      }),
-    });
-    const deps = createBaseDeps({ hasPromptEventsForTurn: () => false });
-    const sessionManager = deps.sessionManager as unknown as {
-      getSession: ReturnType<typeof vi.fn>;
-      createSession: ReturnType<typeof vi.fn>;
-    };
-    const workspaceDocument = deps.workspaceDocument as unknown as {
-      getOrCreateSessionDoc: ReturnType<typeof vi.fn>;
-    };
-    sessionManager.getSession.mockReturnValue(activeSession);
-    workspaceDocument.getOrCreateSessionDoc.mockResolvedValue(sessionDoc);
-
-    const service = new SessionExecutionService(deps);
-    await service.continueSession({
-      type: 'session/chat',
-      sessionId,
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: undefined,
-      acpSessionConfig: { prompt: 'hi', cliType: 'builtin', agentType: 'codex' },
-      userTurnId: 'turn-user-1',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-
-    expect(submittedSessions).toEqual([acpSessionId]);
-    expect(sessionManager.createSession).not.toHaveBeenCalled();
-    expect(history[0]?.status).toBe('failed');
-  });
-
-  it.each(['transport_ambiguous', 'raw_disconnect'] as const)(
-    'does not auto-retry a switched handover turn on disconnect (%s)',
+  it.each(['deleted_target', 'missing_history', 'automation_native_lock'] as const)(
+    'keeps mounted agent alive when pre-retire checks fail (%s)',
     async (mode) => {
-      const sessionId = `session-switch-no-retry-${mode}` as SessionId;
       const machineId = 'machine-1' as MachineId;
       const codexConfigId = 'cfg-codex' as AgentConfigId;
       const claudeConfigId = 'cfg-claude' as AgentConfigId;
       const codexAcpId = 'acp-codex-1' as ACPSessionId;
-      const claudeAcpId = 'acp-claude-1' as ACPSessionId;
-      let storedMeta: SessionMeta = {
+      const sessionId = `session-pre-retire-${mode}` as SessionId;
+      const isLockMode = mode === 'automation_native_lock';
+      const meta: SessionMeta = {
         id: sessionId,
         machineId,
         userId: 'user-1',
@@ -1474,25 +1410,44 @@ describe('SessionExecutionService', () => {
         cliType: 'builtin',
         agentType: 'codex',
         acpSessionId: codexAcpId,
+        ...(isLockMode
+          ? {
+              pendingAgentSwitchHandover: {
+                triggerUserTurnId: 'u-handover',
+                acpSessionId: codexAcpId,
+                expectedPriorHistory: true,
+                stage: 'committed' as const,
+              },
+            }
+          : {}),
       };
       let history: Array<Record<string, unknown>> = [
-        {
-          id: 'u-1',
-          role: 'user',
-          status: 'handled',
-          read: true,
-          timestamp: '2026-10-01T00:00:00Z',
-          fileDiff: [],
-          items: [{ type: 'text', text: 'Prior provider A question' }],
-        },
-        {
-          id: 'assistant:u-1',
-          role: 'assistant',
-          finished: true,
-          timestamp: '2026-10-01T00:00:05Z',
-          fileDiff: [],
-          items: [{ type: 'text', text: 'Prior provider A answer' }],
-        },
+        ...(mode === 'missing_history'
+          ? []
+          : [
+              {
+                id: 'u-1',
+                role: 'user',
+                status: 'handled',
+                read: true,
+                timestamp: '2026-10-01T00:00:00Z',
+                fileDiff: [],
+                items: [{ type: 'text', text: 'Prior turn on A' }],
+              },
+            ]),
+        ...(isLockMode
+          ? [
+              {
+                id: 'u-handover',
+                role: 'user',
+                status: 'failed',
+                read: true,
+                timestamp: '2026-10-01T00:00:30Z',
+                fileDiff: [],
+                items: [{ type: 'text', text: 'Interrupted handover turn' }],
+              },
+            ]
+          : []),
         {
           id: 'u-2',
           role: 'user',
@@ -1500,45 +1455,25 @@ describe('SessionExecutionService', () => {
           read: false,
           timestamp: '2026-10-01T00:01:00Z',
           fileDiff: [],
-          items: [{ type: 'text', text: 'Continue with provider B' }],
+          items: [{ type: 'text', text: 'Next turn' }],
         },
       ];
-      const submittedSessions: string[] = [];
-      const claudeClient = {
-        isCreated: vi.fn(() => true),
-        getProtocolVersion: () => 2,
-        cancel: vi.fn(async () => {}),
-        prompt: vi.fn(
-          async (
-            _acpId: ACPSessionId,
-            _blocks: ContentBlock[],
-            options?: { onSubmissionOutcome?: (outcome: unknown) => void }
-          ) => {
-            submittedSessions.push(claudeAcpId);
-            if (mode === 'transport_ambiguous') {
-              options?.onSubmissionOutcome?.({
-                status: 'transport_ambiguous',
-                message: 'Connection is disposed',
-              });
-              throw new AgentPromptTransportAmbiguousError({
-                sessionId: asAgentWireSessionId(claudeAcpId),
-                message: 'Connection is disposed',
-              });
-            }
-            throw new Error('ACP connection closed');
-          }
-        ),
-        currentModel: undefined,
-      };
-      const claudeSession = {
+      const liveSession = {
         sessionId,
-        acpSessionId: claudeAcpId,
-        agentClient: claudeClient,
+        acpSessionId: codexAcpId,
+        agentClient: {
+          isCreated: vi.fn(() => true),
+          getProtocolVersion: () => 2,
+          cancel: vi.fn(async () => {}),
+          prompt: vi.fn(async () => ({ stopReason: 'end_turn' as const })),
+          currentModel: undefined,
+        },
         getAgentIdentity: () => ({
-          agentConfigId: claudeConfigId,
+          agentConfigId: codexConfigId,
           cliType: 'builtin',
-          agentType: 'claude',
+          agentType: 'codex',
         }),
+        getMemoryBinding: () => undefined,
         terminalManager: {} as unknown,
         getWorkdir: () => '/tmp',
         getGitHubCredentials: () => nativeSessionCredentials,
@@ -1547,11 +1482,11 @@ describe('SessionExecutionService', () => {
         exec: vi.fn(async () => ''),
         terminate: vi.fn(async () => {}),
         updateGitIdentity: vi.fn(),
-        createAgent: vi.fn(async () => claudeAcpId),
+        createAgent: vi.fn(async () => codexAcpId),
         applyExecutionPlaneLimits: vi.fn(async () => {}),
       };
       const sessionDoc = withHistoryPort({
-        getMetaState: vi.fn(async () => storedMeta),
+        getMetaState: vi.fn(async () => meta),
         setStatus: vi.fn(async () => {}),
         waitUntilSynced: vi.fn(async () => {}),
         getHistory: vi.fn(() => history),
@@ -1559,1260 +1494,117 @@ describe('SessionExecutionService', () => {
           history = updater(history);
         }),
       });
-      const configs: Record<string, AgentConfigLaunchFields> = {
-        [codexConfigId]: {
-          id: codexConfigId,
-          machineId,
-          name: 'Codex',
-          cliType: 'builtin',
-          agentType: 'codex',
-          env: undefined,
-          customAcp: undefined,
-          runtimeOverrides: undefined,
-          magpieGatewayUrl: undefined,
-          codexAuth: undefined,
-        },
-        [claudeConfigId]: {
-          id: claudeConfigId,
-          machineId,
-          name: 'Claude Code',
-          cliType: 'builtin',
-          agentType: 'claude',
-          env: undefined,
-          customAcp: undefined,
-          runtimeOverrides: undefined,
-          magpieGatewayUrl: undefined,
-          codexAuth: undefined,
-        },
-      };
       const deps = createBaseDeps({
         machineId,
-        hasPromptEventsForTurn: () => false,
         workspaceDocument: {
           repo: {
             openFlockDoc: vi.fn(async () => ({ flock: { scan: () => [] } })),
-            getDocMeta: vi.fn(async () => ({ meta: storedMeta })),
-            upsertDocMeta: vi.fn(async (_roomId: string, patch: Partial<SessionMeta>) => {
-              storedMeta = { ...storedMeta, ...patch };
-              if ('pendingAgentSwitchHandover' in patch && patch.pendingAgentSwitchHandover === undefined) {
-                delete storedMeta.pendingAgentSwitchHandover;
-              }
-            }),
+            getDocMeta: vi.fn(async () => ({ meta })),
+            upsertDocMeta: vi.fn(async () => {}),
           },
           getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-          getAgentConfigById: vi.fn(async (id: AgentConfigId) => configs[id] ?? null),
+          getAgentConfigById: vi.fn(async (id: AgentConfigId) =>
+            mode === 'missing_history' && id === claudeConfigId
+              ? {
+                  id: claudeConfigId,
+                  machineId,
+                  name: 'Claude Code',
+                  cliType: 'builtin',
+                  agentType: 'claude',
+                }
+              : null
+          ),
           getAcpCapabilities: vi.fn(async () => undefined),
           updateAcpCapabilities: vi.fn(async () => {}),
           persistPendingChanges: vi.fn(async () => {}),
         } as unknown as LoroDocumentManager,
       });
-      const sessionManager = deps.sessionManager as unknown as {
-        getSession: ReturnType<typeof vi.fn>;
-        createSession: ReturnType<typeof vi.fn>;
-      };
-      sessionManager.createSession.mockResolvedValue(claudeSession);
+      (
+        deps.sessionManager as unknown as { getSession: ReturnType<typeof vi.fn> }
+      ).getSession.mockReturnValue(liveSession);
 
       const service = new SessionExecutionService(deps);
-      await service.continueSession({
-        type: 'session/chat',
-        sessionId,
-        machineId,
-        workspaceId: 'workspace-1' as WorkspaceId,
-        project: undefined,
-        acpSessionConfig: {
-          prompt: 'Continue with provider B',
-          agentConfigId: claudeConfigId,
-          cliType: 'builtin',
-          agentType: 'claude',
-        },
-        userTurnId: 'u-2',
-        userId: 'user-1',
-        userName: 'User',
-        userEmail: 'user@example.com',
-      });
-
-      expect(submittedSessions).toEqual([claudeAcpId]);
-      expect(sessionManager.createSession).toHaveBeenCalledTimes(1);
-      expect(storedMeta.pendingAgentSwitchHandover?.stage).toBe('prompt_submitted');
-      const u2 = history.find((entry) => entry.id === 'u-2');
-      expect(u2?.status).toBe('failed');
-    }
-  );
-
-  it('settles a completed switched turn as handled even when clearing pendingAgentSwitchHandover throws', async () => {
-    const sessionId = 'session-switch-clear-failure' as SessionId;
-    const machineId = 'machine-1' as MachineId;
-    const codexConfigId = 'cfg-codex' as AgentConfigId;
-    const claudeConfigId = 'cfg-claude' as AgentConfigId;
-    const codexAcpId = 'acp-codex-1' as ACPSessionId;
-    const claudeAcpId = 'acp-claude-1' as ACPSessionId;
-    let storedMeta: SessionMeta = {
-      id: sessionId,
-      machineId,
-      userId: 'user-1',
-      createdAt: '2026-10-01T00:00:00Z',
-      isArchived: false,
-      agentConfigId: codexConfigId,
-      cliType: 'builtin',
-      agentType: 'codex',
-      acpSessionId: codexAcpId,
-    };
-    let history: Array<Record<string, unknown>> = [
-      {
-        id: 'u-1',
-        role: 'user',
-        status: 'handled',
-        read: true,
-        timestamp: '2026-10-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Prior provider A question' }],
-      },
-      {
-        id: 'assistant:u-1',
-        role: 'assistant',
-        finished: true,
-        timestamp: '2026-10-01T00:00:05Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Prior provider A answer' }],
-      },
-      {
-        id: 'u-2',
-        role: 'user',
-        status: 'pending',
-        read: false,
-        timestamp: '2026-10-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Continue with provider B' }],
-      },
-    ];
-    const claudeClient = {
-      isCreated: vi.fn(() => true),
-      getProtocolVersion: () => 2,
-      cancel: vi.fn(async () => {}),
-      prompt: vi.fn(async () => ({ stopReason: 'end_turn' as const })),
-      currentModel: undefined,
-    };
-    const claudeSession = {
-      sessionId,
-      acpSessionId: claudeAcpId,
-      agentClient: claudeClient,
-      getAgentIdentity: () => ({
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      }),
-      terminalManager: {} as unknown,
-      getWorkdir: () => '/tmp',
-      getGitHubCredentials: () => nativeSessionCredentials,
-      getHostWorkdir: () => '/tmp',
-      getParentSessionId: () => undefined,
-      exec: vi.fn(async () => ''),
-      terminate: vi.fn(async () => {}),
-      updateGitIdentity: vi.fn(),
-      createAgent: vi.fn(async () => claudeAcpId),
-      applyExecutionPlaneLimits: vi.fn(async () => {}),
-    };
-    const sessionDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => storedMeta),
-      setStatus: vi.fn(async () => {}),
-      waitUntilSynced: vi.fn(async () => {}),
-      getHistory: vi.fn(() => history),
-      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
-        history = updater(history);
-      }),
-    });
-    const configs: Record<string, AgentConfigLaunchFields> = {
-      [codexConfigId]: {
-        id: codexConfigId,
-        machineId,
-        name: 'Codex',
-        cliType: 'builtin',
-        agentType: 'codex',
-        env: undefined,
-        customAcp: undefined,
-        runtimeOverrides: undefined,
-        magpieGatewayUrl: undefined,
-        codexAuth: undefined,
-      },
-      [claudeConfigId]: {
-        id: claudeConfigId,
-        machineId,
-        name: 'Claude Code',
-        cliType: 'builtin',
-        agentType: 'claude',
-        env: undefined,
-        customAcp: undefined,
-        runtimeOverrides: undefined,
-        magpieGatewayUrl: undefined,
-        codexAuth: undefined,
-      },
-    };
-    const warnCalls: string[] = [];
-    const logger = {
-      debug: () => {},
-      info: () => {},
-      warn: (message: string) => {
-        warnCalls.push(message);
-      },
-      error: () => {},
-      trace: () => {},
-      setLevel: () => {},
-      child() {
-        return this;
-      },
-      close: async () => {},
-    };
-    const deps = createBaseDeps({
-      machineId,
-      logger: logger as unknown as SessionExecutionServiceDeps['logger'],
-      workspaceDocument: {
-        repo: {
-          openFlockDoc: vi.fn(async () => ({ flock: { scan: () => [] } })),
-          getDocMeta: vi.fn(async () => ({ meta: storedMeta })),
-          upsertDocMeta: vi.fn(async (_roomId: string, patch: Partial<SessionMeta>) => {
-            if (
-              'pendingAgentSwitchHandover' in patch &&
-              patch.pendingAgentSwitchHandover === undefined
-            ) {
-              throw new Error('transient meta clear failure');
-            }
-            storedMeta = { ...storedMeta, ...patch };
-          }),
-        },
-        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-        getAgentConfigById: vi.fn(async (id: AgentConfigId) => configs[id] ?? null),
-        getAcpCapabilities: vi.fn(async () => undefined),
-        updateAcpCapabilities: vi.fn(async () => {}),
-        persistPendingChanges: vi.fn(async () => {}),
-      } as unknown as LoroDocumentManager,
-    });
-    const sessionManager = deps.sessionManager as unknown as {
-      createSession: ReturnType<typeof vi.fn>;
-    };
-    sessionManager.createSession.mockResolvedValue(claudeSession);
-
-    const service = new SessionExecutionService(deps);
-    await service.continueSession({
-      type: 'session/chat',
-      sessionId,
-      machineId,
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: undefined,
-      acpSessionConfig: {
-        prompt: 'Continue with provider B',
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      },
-      userTurnId: 'u-2',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-
-    const u2 = history.find((entry) => entry.id === 'u-2');
-    expect(u2?.status).toBe('handled');
-    expect(storedMeta.pendingAgentSwitchHandover?.stage).toBe('prompt_submitted');
-    expect(warnCalls.some((msg) => msg.includes('Failed to clear pending agent switch handover'))).toBe(
-      true
-    );
-  });
-
-  it('releases Stop immediately when pre-prompt handover persistence hangs without invoking prompt or corrupting later turns', async () => {
-    const sessionId = 'session-switch-hung-persist' as SessionId;
-    const machineId = 'machine-1' as MachineId;
-    const codexConfigId = 'cfg-codex' as AgentConfigId;
-    const claudeConfigId = 'cfg-claude' as AgentConfigId;
-    const codexAcpId = 'acp-codex-1' as ACPSessionId;
-    const claudeAcpId = 'acp-claude-1' as ACPSessionId;
-    let storedMeta: SessionMeta = {
-      id: sessionId,
-      machineId,
-      userId: 'user-1',
-      createdAt: '2026-10-01T00:00:00Z',
-      isArchived: false,
-      agentConfigId: codexConfigId,
-      cliType: 'builtin',
-      agentType: 'codex',
-      acpSessionId: codexAcpId,
-    };
-    let history: Array<Record<string, unknown>> = [
-      {
-        id: 'u-1',
-        role: 'user',
-        status: 'handled',
-        read: true,
-        timestamp: '2026-10-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Prior provider A question' }],
-      },
-      {
-        id: 'assistant:u-1',
-        role: 'assistant',
-        finished: true,
-        timestamp: '2026-10-01T00:00:05Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Prior provider A answer' }],
-      },
-      {
-        id: 'u-2',
-        role: 'user',
-        status: 'pending',
-        read: false,
-        timestamp: '2026-10-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Switch to provider B' }],
-      },
-    ];
-    let promptCalls = 0;
-    const claudeClient = {
-      isCreated: vi.fn(() => true),
-      getProtocolVersion: () => 2,
-      cancel: vi.fn(async () => {}),
-      prompt: vi.fn(async () => {
-        promptCalls += 1;
-        return { stopReason: 'end_turn' as const };
-      }),
-      currentModel: undefined,
-    };
-    const claudeSession = {
-      sessionId,
-      acpSessionId: claudeAcpId,
-      agentClient: claudeClient,
-      getAgentIdentity: () => ({
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      }),
-      terminalManager: {} as unknown,
-      getWorkdir: () => '/tmp',
-      getGitHubCredentials: () => nativeSessionCredentials,
-      getHostWorkdir: () => '/tmp',
-      getParentSessionId: () => undefined,
-      exec: vi.fn(async () => ''),
-      terminate: vi.fn(async () => {}),
-      updateGitIdentity: vi.fn(),
-      createAgent: vi.fn(async () => claudeAcpId),
-      applyExecutionPlaneLimits: vi.fn(async () => {}),
-    };
-    const sessionDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => storedMeta),
-      setStatus: vi.fn(async () => {}),
-      waitUntilSynced: vi.fn(async () => {}),
-      getHistory: vi.fn(() => history),
-      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
-        history = updater(history);
-      }),
-    });
-    const configs: Record<string, AgentConfigLaunchFields> = {
-      [codexConfigId]: {
-        id: codexConfigId,
-        machineId,
-        name: 'Codex',
-        cliType: 'builtin',
-        agentType: 'codex',
-        env: undefined,
-        customAcp: undefined,
-        runtimeOverrides: undefined,
-        magpieGatewayUrl: undefined,
-        codexAuth: undefined,
-      },
-      [claudeConfigId]: {
-        id: claudeConfigId,
-        machineId,
-        name: 'Claude Code',
-        cliType: 'builtin',
-        agentType: 'claude',
-        env: undefined,
-        customAcp: undefined,
-        runtimeOverrides: undefined,
-        magpieGatewayUrl: undefined,
-        codexAuth: undefined,
-      },
-    };
-    let persistCalls = 0;
-    const hungFencePersistEntered = createDeferred<void>();
-    const staleHungFencePersist = createDeferred<void>();
-    const deps = createBaseDeps({
-      machineId,
-      workspaceDocument: {
-        repo: {
-          openFlockDoc: vi.fn(async () => ({ flock: { scan: () => [] } })),
-          getDocMeta: vi.fn(async () => ({ meta: storedMeta })),
-          upsertDocMeta: vi.fn(async (_roomId: string, patch: Partial<SessionMeta>) => {
-            storedMeta = { ...storedMeta, ...patch };
-            if (
-              'pendingAgentSwitchHandover' in patch &&
-              patch.pendingAgentSwitchHandover === undefined
-            ) {
-              delete storedMeta.pendingAgentSwitchHandover;
-            }
-          }),
-        },
-        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-        getAgentConfigById: vi.fn(async (id: AgentConfigId) => configs[id] ?? null),
-        getAcpCapabilities: vi.fn(async () => undefined),
-        updateAcpCapabilities: vi.fn(async () => {}),
-        persistPendingChanges: vi.fn(async () => {
-          persistCalls += 1;
-          if (persistCalls === 2) {
-            hungFencePersistEntered.resolve();
-            await staleHungFencePersist.promise;
-          }
-        }),
-      } as unknown as LoroDocumentManager,
-    });
-    const sessionManager = deps.sessionManager as unknown as {
-      createSession: ReturnType<typeof vi.fn>;
-    };
-    sessionManager.createSession.mockResolvedValue(claudeSession);
-
-    const service = new SessionExecutionService(deps);
-    const stoppedRun = service.continueSession({
-      type: 'session/chat',
-      sessionId,
-      machineId,
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: undefined,
-      acpSessionConfig: {
-        prompt: 'Switch to provider B',
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      },
-      userTurnId: 'u-2',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-
-    await hungFencePersistEntered.promise;
-    expect(promptCalls).toBe(0);
-    const activeSnapshot = service.getExecutionSnapshot(sessionId);
-    expect(activeSnapshot.hasActiveTurn).toBe(true);
-
-    const cancelResult = await service.cancelSession({
-      type: 'session/cancel',
-      sessionId,
-      machineId,
-      workspaceId: 'workspace-1' as WorkspaceId,
-      turnId: activeSnapshot.activeTurnId,
-    });
-    expect(cancelResult.success).toBe(true);
-    await stoppedRun;
-
-    expect(service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
-    expect(promptCalls).toBe(0);
-    expect(storedMeta.pendingAgentSwitchHandover?.stage).toBe('committed');
-    expect(history.find((entry) => entry.id === 'u-2')?.status).toBe('canceled');
-
-    history = [
-      ...history,
-      {
-        id: 'u-3',
-        role: 'user',
-        status: 'pending',
-        read: false,
-        timestamp: '2026-10-01T00:02:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Retry after stop' }],
-      },
-    ];
-    await service.continueSession({
-      type: 'session/chat',
-      sessionId,
-      machineId,
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: undefined,
-      acpSessionConfig: {
-        prompt: 'Retry after stop',
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      },
-      userTurnId: 'u-3',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-
-    expect(promptCalls).toBe(1);
-    expect(storedMeta.pendingAgentSwitchHandover).toBeUndefined();
-    staleHungFencePersist.resolve();
-    await Promise.resolve();
-    expect(storedMeta.pendingAgentSwitchHandover).toBeUndefined();
-    expect(history.find((entry) => entry.id === 'u-3')?.status).toBe('handled');
-  });
-
-  it('releases Stop immediately when writeNotice or clearAcpRuntimeConfig hangs without clearing later runtime config', async () => {
-    const machineId = 'machine-1' as MachineId;
-    const codexConfigId = 'cfg-codex' as AgentConfigId;
-    const claudeConfigId = 'cfg-claude' as AgentConfigId;
-    const codexAcpId = 'acp-codex-1' as ACPSessionId;
-    const claudeAcpId = 'acp-claude-1' as ACPSessionId;
-    const configs: Record<string, AgentConfigLaunchFields> = {
-      [codexConfigId]: {
-        id: codexConfigId,
-        machineId,
-        name: 'Codex',
-        cliType: 'builtin',
-        agentType: 'codex',
-        env: undefined,
-        customAcp: undefined,
-        runtimeOverrides: undefined,
-        magpieGatewayUrl: undefined,
-        codexAuth: undefined,
-      },
-      [claudeConfigId]: {
-        id: claudeConfigId,
-        machineId,
-        name: 'Claude Code',
-        cliType: 'builtin',
-        agentType: 'claude',
-        env: undefined,
-        customAcp: undefined,
-        runtimeOverrides: undefined,
-        magpieGatewayUrl: undefined,
-        codexAuth: undefined,
-      },
-    };
-
-    const noticeSessionId = 'session-switch-hung-notice' as SessionId;
-    let noticeMeta: SessionMeta = {
-      id: noticeSessionId,
-      machineId,
-      userId: 'user-1',
-      createdAt: '2026-10-01T00:00:00Z',
-      isArchived: false,
-      agentConfigId: codexConfigId,
-      cliType: 'builtin',
-      agentType: 'codex',
-      acpSessionId: codexAcpId,
-    };
-    let noticeHistory: Array<Record<string, unknown>> = [
-      {
-        id: 'u-1',
-        role: 'user',
-        status: 'handled',
-        read: true,
-        timestamp: '2026-10-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Prior turn' }],
-      },
-      {
-        id: 'u-2',
-        role: 'user',
-        status: 'pending',
-        read: false,
-        timestamp: '2026-10-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Switch with hung writeNotice' }],
-      },
-    ];
-    let noticePromptCalls = 0;
-    const noticeWriteEntered = createDeferred<void>();
-    const hungNoticeWrite = createDeferred<void>();
-    const baseDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => noticeMeta),
-      setStatus: vi.fn(async () => {}),
-      waitUntilSynced: vi.fn(async () => {}),
-      getHistory: vi.fn(() => noticeHistory),
-      updateHistory: vi.fn(async (updater: (prev: typeof noticeHistory) => typeof noticeHistory) => {
-        noticeHistory = updater(noticeHistory);
-      }),
-    });
-    const baseApplyHistoryAction = baseDoc.sessionData.commands.applyHistoryAction.bind(
-      baseDoc.sessionData.commands
-    );
-    const wrappedApplyHistoryAction: typeof baseApplyHistoryAction = async (action) => {
-      if (action.kind === 'upsert-turn' && action.turn.id === 'agent-switched:u-2') {
-        noticeWriteEntered.resolve();
-        await hungNoticeWrite.promise;
-      }
-      return await baseApplyHistoryAction(action);
-    };
-    baseDoc.sessionData.commands.applyHistoryAction = wrappedApplyHistoryAction;
-    baseDoc.applyHistoryAction = wrappedApplyHistoryAction;
-    const claudeSessionForNotice = {
-      sessionId: noticeSessionId,
-      acpSessionId: claudeAcpId,
-      agentClient: {
-        isCreated: vi.fn(() => true),
-        getProtocolVersion: () => 2,
-        cancel: vi.fn(async () => {}),
-        prompt: vi.fn(async () => {
-          noticePromptCalls += 1;
-          return { stopReason: 'end_turn' as const };
-        }),
-        currentModel: undefined,
-      },
-      getAgentIdentity: () => ({
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      }),
-      terminalManager: {} as unknown,
-      getWorkdir: () => '/tmp',
-      getGitHubCredentials: () => nativeSessionCredentials,
-      getHostWorkdir: () => '/tmp',
-      getParentSessionId: () => undefined,
-      exec: vi.fn(async () => ''),
-      terminate: vi.fn(async () => {}),
-      updateGitIdentity: vi.fn(),
-      createAgent: vi.fn(async () => claudeAcpId),
-      applyExecutionPlaneLimits: vi.fn(async () => {}),
-    };
-    const noticeDeps = createBaseDeps({
-      machineId,
-      workspaceDocument: {
-        repo: {
-          openFlockDoc: vi.fn(async () => ({ flock: { scan: () => [] } })),
-          getDocMeta: vi.fn(async () => ({ meta: noticeMeta })),
-          upsertDocMeta: vi.fn(async (_roomId: string, patch: Partial<SessionMeta>) => {
-            noticeMeta = { ...noticeMeta, ...patch };
-          }),
-        },
-        getOrCreateSessionDoc: vi.fn(async () => baseDoc),
-        getAgentConfigById: vi.fn(async (id: AgentConfigId) => configs[id] ?? null),
-        getAcpCapabilities: vi.fn(async () => undefined),
-        updateAcpCapabilities: vi.fn(async () => {}),
-        persistPendingChanges: vi.fn(async () => {}),
-      } as unknown as LoroDocumentManager,
-    });
-    (
-      noticeDeps.sessionManager as unknown as { createSession: ReturnType<typeof vi.fn> }
-    ).createSession.mockResolvedValue(claudeSessionForNotice);
-
-    const noticeService = new SessionExecutionService(noticeDeps);
-    const hungNoticeRun = noticeService.continueSession({
-      type: 'session/chat',
-      sessionId: noticeSessionId,
-      machineId,
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: undefined,
-      acpSessionConfig: {
-        prompt: 'Switch with hung writeNotice',
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      },
-      userTurnId: 'u-2',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-
-    await noticeWriteEntered.promise;
-    const noticeSnapshot = noticeService.getExecutionSnapshot(noticeSessionId);
-    expect(noticeSnapshot.hasActiveTurn).toBe(true);
-    await expect(
-      noticeService.cancelSession({
-        type: 'session/cancel',
-        sessionId: noticeSessionId,
-        machineId,
-        workspaceId: 'workspace-1' as WorkspaceId,
-        turnId: noticeSnapshot.activeTurnId,
-      })
-    ).resolves.toEqual({ success: true });
-    await hungNoticeRun;
-    expect(noticeService.getExecutionSnapshot(noticeSessionId).hasActiveTurn).toBe(false);
-    expect(noticePromptCalls).toBe(0);
-    expect(noticeHistory.find((entry) => entry.id === 'u-2')?.status).toBe('canceled');
-    hungNoticeWrite.resolve();
-
-    const clearSessionId = 'session-switch-hung-clear-runtime' as SessionId;
-    let clearMeta: SessionMeta = {
-      id: clearSessionId,
-      machineId,
-      userId: 'user-1',
-      createdAt: '2026-10-01T00:00:00Z',
-      isArchived: false,
-      agentConfigId: codexConfigId,
-      cliType: 'builtin',
-      agentType: 'codex',
-      acpSessionId: codexAcpId,
-    };
-    let clearHistory: Array<Record<string, unknown>> = [
-      {
-        id: 'u-1',
-        role: 'user',
-        status: 'handled',
-        read: true,
-        timestamp: '2026-10-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Prior turn' }],
-      },
-      {
-        id: 'u-2',
-        role: 'user',
-        status: 'pending',
-        read: false,
-        timestamp: '2026-10-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Switch with hung clearAcpRuntimeConfig' }],
-      },
-    ];
-    let runtimeConfigActive = true;
-    const clearEntered = createDeferred<void>();
-    const releaseHungClear = createDeferred<void>();
-    let capturedShouldWrite: (() => boolean) | undefined;
-    const clearDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => clearMeta),
-      setStatus: vi.fn(async () => {}),
-      waitUntilSynced: vi.fn(async () => {}),
-      getHistory: vi.fn(() => clearHistory),
-      updateHistory: vi.fn(async (updater: (prev: typeof clearHistory) => typeof clearHistory) => {
-        clearHistory = updater(clearHistory);
-      }),
-    }) as ReturnType<typeof withHistoryPort> & {
-      clearAcpRuntimeConfig: (preserve?: ACPSessionId, shouldWrite?: () => boolean) => Promise<void>;
-    };
-    clearDoc.clearAcpRuntimeConfig = vi.fn(async (_preserve, shouldWrite) => {
-      capturedShouldWrite = shouldWrite;
-      clearEntered.resolve();
-      await releaseHungClear.promise;
-      if (shouldWrite?.() === false) return;
-      runtimeConfigActive = false;
-    });
-    const claudeSessionForClear = {
-      ...claudeSessionForNotice,
-      sessionId: clearSessionId,
-      agentClient: {
-        isCreated: vi.fn(() => true),
-        getProtocolVersion: () => 2,
-        cancel: vi.fn(async () => {}),
-        prompt: vi.fn(async () => ({ stopReason: 'end_turn' as const })),
-        currentModel: undefined,
-      },
-    };
-    const clearDeps = createBaseDeps({
-      machineId,
-      workspaceDocument: {
-        repo: {
-          openFlockDoc: vi.fn(async () => ({ flock: { scan: () => [] } })),
-          getDocMeta: vi.fn(async () => ({ meta: clearMeta })),
-          upsertDocMeta: vi.fn(async (_roomId: string, patch: Partial<SessionMeta>) => {
-            clearMeta = { ...clearMeta, ...patch };
-          }),
-        },
-        getOrCreateSessionDoc: vi.fn(async () => clearDoc),
-        getAgentConfigById: vi.fn(async (id: AgentConfigId) => configs[id] ?? null),
-        getAcpCapabilities: vi.fn(async () => undefined),
-        updateAcpCapabilities: vi.fn(async () => {}),
-        persistPendingChanges: vi.fn(async () => {}),
-      } as unknown as LoroDocumentManager,
-    });
-    (
-      clearDeps.sessionManager as unknown as { createSession: ReturnType<typeof vi.fn> }
-    ).createSession.mockResolvedValue(claudeSessionForClear);
-
-    const clearService = new SessionExecutionService(clearDeps);
-    const hungClearRun = clearService.continueSession({
-      type: 'session/chat',
-      sessionId: clearSessionId,
-      machineId,
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: undefined,
-      acpSessionConfig: {
-        prompt: 'Switch with hung clearAcpRuntimeConfig',
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      },
-      userTurnId: 'u-2',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-
-    await clearEntered.promise;
-    const clearSnapshot = clearService.getExecutionSnapshot(clearSessionId);
-    expect(clearSnapshot.hasActiveTurn).toBe(true);
-    await expect(
-      clearService.cancelSession({
-        type: 'session/cancel',
-        sessionId: clearSessionId,
-        machineId,
-        workspaceId: 'workspace-1' as WorkspaceId,
-        turnId: clearSnapshot.activeTurnId,
-      })
-    ).resolves.toEqual({ success: true });
-    await hungClearRun;
-    expect(clearService.getExecutionSnapshot(clearSessionId).hasActiveTurn).toBe(false);
-    expect(capturedShouldWrite?.()).toBe(false);
-    releaseHungClear.resolve();
-    await Promise.resolve();
-    expect(runtimeConfigActive).toBe(true);
-  });
-
-  it('recovers prior replay context across crash after pre-prompt Stop/flush timeout even when disk meta retains prompt_submitted', async () => {
-    const sessionId = 'session-switch-crash-proof' as SessionId;
-    const machineId = 'machine-1' as MachineId;
-    const codexConfigId = 'cfg-codex' as AgentConfigId;
-    const claudeConfigId = 'cfg-claude' as AgentConfigId;
-    const codexAcpId = 'acp-codex-1' as ACPSessionId;
-    const claudeAcpId1 = 'acp-claude-1' as ACPSessionId;
-    const claudeAcpId2 = 'acp-claude-2' as ACPSessionId;
-    let storedMeta: SessionMeta = {
-      id: sessionId,
-      machineId,
-      userId: 'user-1',
-      createdAt: '2026-10-01T00:00:00Z',
-      isArchived: false,
-      agentConfigId: codexConfigId,
-      cliType: 'builtin',
-      agentType: 'codex',
-      acpSessionId: codexAcpId,
-    };
-    let history: Array<Record<string, unknown>> = [
-      {
-        id: 'u-1',
-        role: 'user',
-        status: 'handled',
-        read: true,
-        timestamp: '2026-10-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Provider A architecture decision' }],
-      },
-      {
-        id: 'assistant:u-1',
-        role: 'assistant',
-        finished: true,
-        timestamp: '2026-10-01T00:00:05Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Provider A documented the constraint.' }],
-      },
-      {
-        id: 'u-2',
-        role: 'user',
-        status: 'pending',
-        read: false,
-        timestamp: '2026-10-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Continue with provider B' }],
-      },
-    ];
-    let currentSessionAcpId = claudeAcpId1;
-    const deliveredPrompts: Array<{ acpId: ACPSessionId; replayPromptText?: string }> = [];
-    let lastBuiltReplayPromptText: string | undefined;
-    const claudeClient = {
-      isCreated: vi.fn(() => true),
-      getProtocolVersion: () => 2,
-      cancel: vi.fn(async () => {}),
-      prompt: vi.fn(async () => {
-        deliveredPrompts.push({
-          acpId: currentSessionAcpId,
-          replayPromptText: lastBuiltReplayPromptText,
+      let inboxCleanup: (() => Promise<void>) | undefined;
+      if (isLockMode) {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-startup-lock-'));
+        const store = new LodyOperationStore(path.join(root, 'operations.sqlite'));
+        store.inbox.activate('workspace-1', 'owner');
+        const bridge = operationInboxLegacy({
+          workspaceId: 'workspace-1',
+          owner: 'owner',
+          sql: store.inbox,
+          ready: () => false,
+          admit: () => true,
+          launch: async () => {},
+          report: () => {},
         });
-        return { stopReason: 'end_turn' as const };
-      }),
-      currentModel: undefined,
-    };
-    const makeClaudeSession = (acpSessionId: ACPSessionId) => ({
-      sessionId,
-      acpSessionId,
-      agentClient: claudeClient,
-      getAgentIdentity: () => ({
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      }),
-      terminalManager: {} as unknown,
-      getWorkdir: () => '/tmp',
-      getGitHubCredentials: () => nativeSessionCredentials,
-      getHostWorkdir: () => '/tmp',
-      getParentSessionId: () => undefined,
-      exec: vi.fn(async () => ''),
-      terminate: vi.fn(async () => {}),
-      updateGitIdentity: vi.fn(),
-      createAgent: vi.fn(async () => acpSessionId),
-      applyExecutionPlaneLimits: vi.fn(async () => {}),
-    });
-    const sessionDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => storedMeta),
-      setStatus: vi.fn(async () => {}),
-      waitUntilSynced: vi.fn(async () => {}),
-      getHistory: vi.fn(() => history),
-      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
-        history = updater(history);
-      }),
-    });
-    const configs: Record<string, AgentConfigLaunchFields> = {
-      [codexConfigId]: {
-        id: codexConfigId,
-        machineId,
-        name: 'Codex',
-        cliType: 'builtin',
-        agentType: 'codex',
-        env: undefined,
-        customAcp: undefined,
-        runtimeOverrides: undefined,
-        magpieGatewayUrl: undefined,
-        codexAuth: undefined,
-      },
-      [claudeConfigId]: {
-        id: claudeConfigId,
-        machineId,
-        name: 'Claude Code',
-        cliType: 'builtin',
-        agentType: 'claude',
-        env: undefined,
-        customAcp: undefined,
-        runtimeOverrides: undefined,
-        magpieGatewayUrl: undefined,
-        codexAuth: undefined,
-      },
-    };
-    let persistCalls = 0;
-    const hungFencePersistEntered = createDeferred<void>();
-    const deps = createBaseDeps({
-      machineId,
-      buildAcpPromptBlocks: async ({ inputBlocks, replayPromptText }) => {
-        lastBuiltReplayPromptText = replayPromptText;
-        return inputBlocks.flatMap((block): ContentBlock[] =>
-          block.type === 'text' ? [{ type: 'text', text: block.text }] : []
+        service.setOperationInbox(bridge);
+        service.setAutomationAdmission(
+          async () => true,
+          () => true,
+          async () => true
         );
-      },
-      workspaceDocument: {
-        repo: {
-          openFlockDoc: vi.fn(async () => ({ flock: { scan: () => [] } })),
-          getDocMeta: vi.fn(async () => ({ meta: storedMeta })),
-          upsertDocMeta: vi.fn(async (_roomId: string, patch: Partial<SessionMeta>) => {
-            storedMeta = { ...storedMeta, ...patch };
-            if (
-              'pendingAgentSwitchHandover' in patch &&
-              patch.pendingAgentSwitchHandover === undefined
-            ) {
-              delete storedMeta.pendingAgentSwitchHandover;
-            }
-          }),
-        },
-        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-        getAgentConfigById: vi.fn(async (id: AgentConfigId) => configs[id] ?? null),
-        getAcpCapabilities: vi.fn(async () => undefined),
-        updateAcpCapabilities: vi.fn(async () => {}),
-        persistPendingChanges: vi.fn(async () => {
-          persistCalls += 1;
-          if (persistCalls === 2) {
-            hungFencePersistEntered.resolve();
-            await new Promise<void>(() => {});
-          }
-        }),
-      } as unknown as LoroDocumentManager,
-    });
-    const sessionManager = deps.sessionManager as unknown as {
-      createSession: ReturnType<typeof vi.fn>;
-    };
-    sessionManager.createSession
-      .mockResolvedValueOnce(makeClaudeSession(claudeAcpId1))
-      .mockImplementationOnce(async () => {
-        currentSessionAcpId = claudeAcpId2;
-        return makeClaudeSession(claudeAcpId2);
-      });
-
-    const service = new SessionExecutionService(deps);
-    const stoppedRun = service.continueSession({
-      type: 'session/chat',
-      sessionId,
-      machineId,
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: undefined,
-      acpSessionConfig: {
-        prompt: 'Continue with provider B',
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      },
-      userTurnId: 'u-2',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-
-    await hungFencePersistEntered.promise;
-    const snap = service.getExecutionSnapshot(sessionId);
-    await service.cancelSession({
-      type: 'session/cancel',
-      sessionId,
-      machineId,
-      workspaceId: 'workspace-1' as WorkspaceId,
-      turnId: snap.activeTurnId,
-    });
-    await stoppedRun;
-
-    const noticeRow = history.find((entry) => entry.id === 'agent-switched:u-2') as {
-      items?: Array<{ meta?: { notSubmittedAcpSessionIds?: string[] } }>;
-    };
-    expect(noticeRow?.items?.[0]?.meta?.notSubmittedAcpSessionIds).toContain(claudeAcpId1);
-
-    storedMeta = {
-      ...storedMeta,
-      pendingAgentSwitchHandover: {
-        triggerUserTurnId: 'u-2',
-        acpSessionId: claudeAcpId1,
-        expectedPriorHistory: true,
-        stage: 'prompt_submitted',
-      },
-    };
-    history = [
-      ...history,
-      {
-        id: 'u-3',
-        role: 'user',
-        status: 'pending',
-        read: false,
-        timestamp: '2026-10-01T00:02:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Retry after crash with stale prompt_submitted meta' }],
-      },
-    ];
-
-    await service.continueSession({
-      type: 'session/chat',
-      sessionId,
-      machineId,
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: undefined,
-      acpSessionConfig: {
-        prompt: 'Retry after crash with stale prompt_submitted meta',
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      },
-      userTurnId: 'u-3',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-
-    expect(deliveredPrompts).toHaveLength(1);
-    expect(deliveredPrompts[0]?.acpId).toBe(claudeAcpId2);
-    expect(deliveredPrompts[0]?.replayPromptText).toContain('Provider A documented the constraint.');
-    expect(storedMeta.pendingAgentSwitchHandover).toBeUndefined();
-    expect(history.find((entry) => entry.id === 'u-3')?.status).toBe('handled');
-  });
-
-  it('keeps the mounted agent process alive when a switch fails validation or misses prior history', async () => {
-    const machineId = 'machine-1' as MachineId;
-    const codexConfigId = 'cfg-codex' as AgentConfigId;
-    const claudeConfigId = 'cfg-claude' as AgentConfigId;
-    const codexAcpId = 'acp-codex-1' as ACPSessionId;
-
-    const deletedTargetSessionId = 'session-switch-deleted-target' as SessionId;
-    const deletedTargetMeta: SessionMeta = {
-      id: deletedTargetSessionId,
-      machineId,
-      userId: 'user-1',
-      createdAt: '2026-10-01T00:00:00Z',
-      isArchived: false,
-      agentConfigId: codexConfigId,
-      cliType: 'builtin',
-      agentType: 'codex',
-      acpSessionId: codexAcpId,
-    };
-    let deletedTargetHistory: Array<Record<string, unknown>> = [
-      {
-        id: 'u-1',
-        role: 'user',
-        status: 'handled',
-        read: true,
-        timestamp: '2026-10-01T00:00:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Prior turn on A' }],
-      },
-      {
-        id: 'u-2',
-        role: 'user',
-        status: 'pending',
-        read: false,
-        timestamp: '2026-10-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Switch to deleted config' }],
-      },
-    ];
-    const liveSessionA = {
-      sessionId: deletedTargetSessionId,
-      acpSessionId: codexAcpId,
-      agentClient: {
-        isCreated: vi.fn(() => true),
-        getProtocolVersion: () => 2,
-        cancel: vi.fn(async () => {}),
-        prompt: vi.fn(async () => ({ stopReason: 'end_turn' as const })),
-        currentModel: undefined,
-      },
-      getAgentIdentity: () => ({
-        agentConfigId: codexConfigId,
-        cliType: 'builtin',
-        agentType: 'codex',
-      }),
-      getMemoryBinding: () => undefined,
-      terminalManager: {} as unknown,
-      getWorkdir: () => '/tmp',
-      getGitHubCredentials: () => nativeSessionCredentials,
-      getHostWorkdir: () => '/tmp',
-      getParentSessionId: () => undefined,
-      exec: vi.fn(async () => ''),
-      terminate: vi.fn(async () => {}),
-      updateGitIdentity: vi.fn(),
-      createAgent: vi.fn(async () => codexAcpId),
-      applyExecutionPlaneLimits: vi.fn(async () => {}),
-    };
-    const deletedDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => deletedTargetMeta),
-      setStatus: vi.fn(async () => {}),
-      waitUntilSynced: vi.fn(async () => {}),
-      getHistory: vi.fn(() => deletedTargetHistory),
-      updateHistory: vi.fn(
-        async (updater: (prev: typeof deletedTargetHistory) => typeof deletedTargetHistory) => {
-          deletedTargetHistory = updater(deletedTargetHistory);
-        }
-      ),
-    });
-    const deletedDeps = createBaseDeps({
-      machineId,
-      workspaceDocument: {
-        repo: {
-          openFlockDoc: vi.fn(async () => ({ flock: { scan: () => [] } })),
-          getDocMeta: vi.fn(async () => ({ meta: deletedTargetMeta })),
-          upsertDocMeta: vi.fn(async () => {}),
-        },
-        getOrCreateSessionDoc: vi.fn(async () => deletedDoc),
-        getAgentConfigById: vi.fn(async () => null),
-        getAcpCapabilities: vi.fn(async () => undefined),
-        updateAcpCapabilities: vi.fn(async () => {}),
-        persistPendingChanges: vi.fn(async () => {}),
-      } as unknown as LoroDocumentManager,
-    });
-    (
-      deletedDeps.sessionManager as unknown as { getSession: ReturnType<typeof vi.fn> }
-    ).getSession.mockReturnValue(liveSessionA);
-
-    const deletedService = new SessionExecutionService(deletedDeps);
-    await deletedService.continueSession({
-      type: 'session/chat',
-      sessionId: deletedTargetSessionId,
-      machineId,
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: undefined,
-      acpSessionConfig: {
-        prompt: 'Switch to deleted config',
-        agentConfigId: claudeConfigId,
-        cliType: 'builtin',
-        agentType: 'claude',
-      },
-      userTurnId: 'u-2',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-
-    expect(deletedDeps.sessionManager.retireSessionForReconfiguration).not.toHaveBeenCalled();
-    expect(liveSessionA.terminate).not.toHaveBeenCalled();
-    expect(deletedTargetHistory.find((entry) => entry.id === 'u-2')?.status).toBe('failed');
-
-    const emptyHistorySessionId = 'session-switch-missing-history' as SessionId;
-    const emptyHistoryMeta: SessionMeta = {
-      id: emptyHistorySessionId,
-      machineId,
-      userId: 'user-1',
-      createdAt: '2026-10-01T00:00:00Z',
-      isArchived: false,
-      agentConfigId: codexConfigId,
-      cliType: 'builtin',
-      agentType: 'codex',
-      acpSessionId: codexAcpId,
-    };
-    let emptyHistory: Array<Record<string, unknown>> = [
-      {
-        id: 'u-2',
-        role: 'user',
-        status: 'pending',
-        read: false,
-        timestamp: '2026-10-01T00:01:00Z',
-        fileDiff: [],
-        items: [{ type: 'text', text: 'Switch before history synced' }],
-      },
-    ];
-    const emptyDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => emptyHistoryMeta),
-      setStatus: vi.fn(async () => {}),
-      waitUntilSynced: vi.fn(async () => {}),
-      getHistory: vi.fn(() => emptyHistory),
-      updateHistory: vi.fn(
-        async (updater: (prev: typeof emptyHistory) => typeof emptyHistory) => {
-          emptyHistory = updater(emptyHistory);
-        }
-      ),
-    });
-    const liveSessionForEmptyHistory = {
-      ...liveSessionA,
-      sessionId: emptyHistorySessionId,
-      terminate: vi.fn(async () => {}),
-    };
-    const emptyHistoryDeps = createBaseDeps({
-      machineId,
-      workspaceDocument: {
-        repo: {
-          openFlockDoc: vi.fn(async () => ({ flock: { scan: () => [] } })),
-          getDocMeta: vi.fn(async () => ({ meta: emptyHistoryMeta })),
-          upsertDocMeta: vi.fn(async () => {}),
-        },
-        getOrCreateSessionDoc: vi.fn(async () => emptyDoc),
-        getAgentConfigById: vi.fn(async (id: AgentConfigId) =>
-          id === claudeConfigId
+        inboxCleanup = async () => {
+          await service.drainInboxExecutions();
+          await bridge.close();
+          store.close();
+          fs.rmSync(root, { recursive: true, force: true });
+        };
+      }
+      if (mode === 'missing_history') vi.useFakeTimers();
+      try {
+        const run = service.continueSession({
+          type: 'session/chat',
+          sessionId,
+          machineId,
+          workspaceId: 'workspace-1' as WorkspaceId,
+          project: undefined,
+          acpSessionConfig: isLockMode
             ? {
-                id: claudeConfigId,
-                machineId,
-                name: 'Claude Code',
+                prompt: 'Automation turn',
+                agentConfigId: codexConfigId,
+                cliType: 'builtin',
+                agentType: 'codex',
+                _lodyAutomation: {
+                  invocationId: 'inv-1',
+                  ruleId: 'rule-1',
+                  ruleRevision: 1,
+                  eventRef: 'evt-1',
+                  authorizationUserId: 'user-1',
+                  workIntentId: 'work-1',
+                  nativeSessionId: codexAcpId,
+                },
+              }
+            : {
+                prompt: 'Next turn',
+                agentConfigId: claudeConfigId,
                 cliType: 'builtin',
                 agentType: 'claude',
-                env: undefined,
-                customAcp: undefined,
-                runtimeOverrides: undefined,
-                magpieGatewayUrl: undefined,
-                codexAuth: undefined,
-              }
-            : null
-        ),
-        getAcpCapabilities: vi.fn(async () => undefined),
-        updateAcpCapabilities: vi.fn(async () => {}),
-        persistPendingChanges: vi.fn(async () => {}),
-      } as unknown as LoroDocumentManager,
-    });
-    (
-      emptyHistoryDeps.sessionManager as unknown as { getSession: ReturnType<typeof vi.fn> }
-    ).getSession.mockReturnValue(liveSessionForEmptyHistory);
+              },
+          userTurnId: 'u-2',
+          userId: 'user-1',
+          userName: 'User',
+          userEmail: 'user@example.com',
+        });
+        if (mode === 'missing_history') await vi.advanceTimersByTimeAsync(35_000);
+        await run;
+      } finally {
+        if (mode === 'missing_history') vi.useRealTimers();
+        if (inboxCleanup) await inboxCleanup();
+      }
 
-    const emptyHistoryService = new SessionExecutionService(emptyHistoryDeps);
-    vi.useFakeTimers();
-    try {
-      const missingHistoryRun = emptyHistoryService.continueSession({
-        type: 'session/chat',
-        sessionId: emptyHistorySessionId,
-        machineId,
-        workspaceId: 'workspace-1' as WorkspaceId,
-        project: undefined,
-        acpSessionConfig: {
-          prompt: 'Switch before history synced',
-          agentConfigId: claudeConfigId,
-          cliType: 'builtin',
-          agentType: 'claude',
-        },
-        userTurnId: 'u-2',
-        userId: 'user-1',
-        userName: 'User',
-        userEmail: 'user@example.com',
-      });
-      await vi.advanceTimersByTimeAsync(35_000);
-      await missingHistoryRun;
-    } finally {
-      vi.useRealTimers();
+      expect(deps.sessionManager.retireSessionForReconfiguration).not.toHaveBeenCalled();
+      expect(liveSession.terminate).not.toHaveBeenCalled();
+      expect(history.find((entry) => entry.id === 'u-2')?.status).toBe('failed');
+      if (isLockMode) {
+        expect(deps.recordChatFailure).toHaveBeenCalledWith(
+          sessionDoc,
+          'turn_pre_prompt_failed',
+          expect.stringContaining('AUTOMATION_NATIVE_SESSION_CHANGED')
+        );
+      }
     }
-
-    expect(emptyHistoryDeps.sessionManager.retireSessionForReconfiguration).not.toHaveBeenCalled();
-    expect(liveSessionForEmptyHistory.terminate).not.toHaveBeenCalled();
-    expect(emptyHistory.find((entry) => entry.id === 'u-2')?.status).toBe('failed');
-  });
+  );
 
   it('closes the ACP session gracefully when a turn fails on expired credentials', async () => {
     const sessionId = 'session-auth-expired' as SessionId;

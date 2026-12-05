@@ -1,5 +1,7 @@
 import {
+  appendNotSubmittedAcpSessionIdToNoticeTurn,
   areConcreteAgentIdentitiesEqual,
+  buildAgentSwitchedHistoryEntry,
   findAgentSwitchedNoticeMeta,
   formatAgentSwitchedTurnId,
   isAgentIdentityDifferent,
@@ -29,7 +31,6 @@ import {
   type AgentConfigLaunchFields,
   type MachineSessionLaunchSnapshot,
 } from './session-launch-config-resolver';
-import { isTurnSwitchingSessionAgent } from './session-dispatch-logic';
 import { classifyTurnSubmissionFailure } from './turn-prompt-lifecycle';
 import type { SessionConfig } from './types';
 
@@ -39,6 +40,7 @@ export const CONTEXT_FREE_RESTORE_MESSAGE =
   'started — retry once the session finishes syncing so the agent keeps its history.';
 
 const HANDOVER_NOTICE_ROLLBACK_TIMEOUT = '5 seconds' as const;
+const HANDOVER_REVERT_STEP_TIMEOUT = '2 seconds' as const;
 const HANDOVER_PERSIST_TIMEOUT = '10 seconds' as const;
 
 export class AgentSwitchValidationError extends Data.TaggedError('AgentSwitchValidationError')<{
@@ -49,6 +51,11 @@ export class AgentSwitchValidationError extends Data.TaggedError('AgentSwitchVal
 export class AgentSwitchHistorySyncError extends Data.TaggedError('AgentSwitchHistorySyncError')<{
   readonly sessionId: SessionId;
   readonly message: string;
+}> {}
+
+export class AgentSwitchPrepareIoError extends Data.TaggedError('AgentSwitchPrepareIoError')<{
+  readonly sessionId: SessionId;
+  readonly cause: unknown;
 }> {}
 
 export class AgentSwitchCommitError extends Data.TaggedError('AgentSwitchCommitError')<{
@@ -66,19 +73,7 @@ export type SwitchLaunchOverlay = {
   readonly magpieGatewayUrl?: SessionConfig['magpieGatewayUrl'];
 };
 
-export type ValidatedSwitchTarget = {
-  readonly targetAgentConfigId: AgentConfigId;
-  readonly snapshot: MachineSessionLaunchSnapshot;
-  readonly fromAgentName?: string;
-  readonly toAgentName?: string;
-  readonly launchOverlay: SwitchLaunchOverlay;
-};
-
-export type TurnHandoverPlan =
-  | {
-      readonly kind: 'none';
-      readonly clearStaleHandoverMarker?: boolean;
-    }
+export type ActiveHandoverPlan =
   | {
       readonly kind: 'switch';
       readonly triggerUserTurnId: string;
@@ -102,6 +97,15 @@ export type TurnHandoverPlan =
       readonly replay: ReplayPromptResult | null;
       readonly expectedPriorHistory: boolean;
     };
+
+export type TurnHandoverPlan =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'clear_stale_marker' }
+  | ActiveHandoverPlan;
+
+export function isActiveHandoverPlan(plan: TurnHandoverPlan): plan is ActiveHandoverPlan {
+  return plan.kind === 'switch' || plan.kind === 'recover';
+}
 
 export type TurnHandoverPreparePorts = {
   readonly sessionId: SessionId;
@@ -127,9 +131,10 @@ export type TurnHandoverPreparePorts = {
 export type TurnHandoverCommitPorts = {
   readonly sessionId: SessionId;
   readonly now: () => number;
-  readonly writeNotice: (
+  readonly readTurn?: (turnId: string, signal?: AbortSignal) => Promise<SessionTurnRead>;
+  readonly upsertNoticeTurn: (
     entry: SessionHistoryInput,
-    beforeTurnId: string,
+    beforeTurnId: string | undefined,
     signal?: AbortSignal
   ) => Promise<void>;
   readonly removeNotice: (turnId: string, signal?: AbortSignal) => Promise<void>;
@@ -144,28 +149,79 @@ export type TurnHandoverCommitPorts = {
     },
     signal?: AbortSignal
   ) => Promise<void>;
-  readonly clearRuntimeConfig?: (signal?: AbortSignal) => Promise<void>;
+  readonly updatePendingHandover: (
+    handover: SessionPendingAgentSwitchHandover,
+    signal?: AbortSignal
+  ) => Promise<void>;
+  readonly clearPendingHandover: (signal?: AbortSignal) => Promise<void>;
+  readonly clearRuntimeConfig?: (
+    preserveAcpSessionId: ACPSessionId,
+    signal?: AbortSignal
+  ) => Promise<void>;
   readonly persistPendingChanges: (signal?: AbortSignal) => Promise<void>;
   readonly logWarn: (message: string) => void;
 };
 
+export interface HandoverWriteFence {
+  readonly withSessionLease: <A, E, R>(
+    sessionId: SessionId,
+    body: (leaseSignal: AbortSignal) => Effect.Effect<A, E, R>
+  ) => Effect.Effect<A, E, R>;
+}
+
+/**
+ * Per-session lease fence that aborts any prior lingering lease on acquire and
+ * aborts the active lease on exit, fencing out late uncooperative writes.
+ */
+export const makeHandoverWriteFence = (): HandoverWriteFence => {
+  const activeControllers = new Map<SessionId, AbortController>();
+  return {
+    withSessionLease: (sessionId, body) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          activeControllers.get(sessionId)?.abort();
+          const controller = new AbortController();
+          activeControllers.set(sessionId, controller);
+          return controller;
+        }),
+        (controller) => body(controller.signal),
+        (controller) =>
+          Effect.sync(() => {
+            controller.abort();
+            if (activeControllers.get(sessionId) === controller) {
+              activeControllers.delete(sessionId);
+            }
+          })
+      ),
+  };
+};
+
 /**
  * Determine whether a mounted ACP session must be retired before handling a turn.
- * Mounted-vs-committed meta comparison is symmetric so a legacy session never
+ * Mounted-vs-committed identity comparison is symmetric so a legacy session never
  * reuses an uncommitted switched agent process.
  */
-export function shouldRetireMountedSessionForAgentIdentity(
-  mountedIdentity: SessionAgentIdentity | null | undefined,
-  currentMeta:
+export function shouldRetireMountedSessionForAgentIdentity(args: {
+  readonly mountedIdentity: SessionAgentIdentity | null | undefined;
+  readonly mountedAcpSessionId?: ACPSessionId | null;
+  readonly currentMeta:
     | Pick<
         SessionMeta,
         'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId' | 'pendingAgentSwitchHandover'
       >
-    | undefined,
-  incomingConfig: PartialSessionAgentIdentity
-): boolean {
+    | undefined;
+  readonly incomingConfig: PartialSessionAgentIdentity;
+}): boolean {
+  const { mountedIdentity, mountedAcpSessionId, currentMeta, incomingConfig } = args;
   if (currentMeta !== undefined) {
-    if (resolvePendingAgentSwitchHandover(currentMeta)) {
+    if (currentMeta.pendingAgentSwitchHandover || resolvePendingAgentSwitchHandover(currentMeta)) {
+      return true;
+    }
+    if (
+      mountedAcpSessionId &&
+      currentMeta.acpSessionId &&
+      mountedAcpSessionId !== currentMeta.acpSessionId
+    ) {
       return true;
     }
     if (mountedIdentity && !areConcreteAgentIdentitiesEqual(mountedIdentity, currentMeta)) {
@@ -173,7 +229,7 @@ export function shouldRetireMountedSessionForAgentIdentity(
     }
   }
   if (!mountedIdentity) return false;
-  return isAgentIdentityDifferent(mountedIdentity, incomingConfig);
+  return isAgentIdentityDifferent({ base: mountedIdentity, candidate: incomingConfig });
 }
 
 /** Merge validated target agent launch fields onto a SessionConfig without mutating fallback defaults. */
@@ -217,112 +273,6 @@ export function hasPriorReplayableEntryBefore(
     }
   }
   return false;
-}
-
-export function hasPriorSwitchHistoryExpectation(
-  meta:
-    | Pick<
-        SessionMeta,
-        | 'acpSessionId'
-        | 'externalHistory'
-        | 'lastHandledUserMsgId'
-        | 'processingUserMsgId'
-        | 'latestUserMsgId'
-      >
-    | undefined,
-  userTurnId: string | undefined
-): boolean {
-  if (!meta) return false;
-  if (meta.acpSessionId?.trim()) return true;
-  if ((meta.externalHistory?.importedTurnCount ?? 0) > 0) return true;
-  return [meta.lastHandledUserMsgId, meta.processingUserMsgId, meta.latestUserMsgId].some(
-    (turnId) => !!turnId && turnId !== userTurnId
-  );
-}
-
-/**
- * Validate resolved target agent config identity fail-closed. Missing machineId,
- * cliType, or agentType is rejected rather than silently accepted.
- */
-export function validateSwitchTargetConfig(args: {
-  sessionId: SessionId;
-  machineId: MachineId;
-  meta: SessionMeta | undefined;
-  acpSessionConfig: Pick<ACPTurnConfig, 'agentConfigId' | 'cliType' | 'agentType'>;
-  snapshot: MachineSessionLaunchSnapshot;
-  fromAgentName?: string;
-}): Effect.Effect<ValidatedSwitchTarget, AgentSwitchValidationError> {
-  const { sessionId, machineId, meta, acpSessionConfig, snapshot, fromAgentName } = args;
-  const targetAgentConfigId = acpSessionConfig.agentConfigId ?? meta?.agentConfigId;
-  if (!targetAgentConfigId) {
-    return Effect.fail(
-      new AgentSwitchValidationError({
-        sessionId,
-        message: `Session was created with ${meta?.cliType ?? 'unknown'}/${meta?.agentType ?? 'unknown'} and cannot switch to ${acpSessionConfig.cliType}/${acpSessionConfig.agentType} without a target agent configuration`,
-      })
-    );
-  }
-  const targetConfig = snapshot.agentConfig;
-  if (!targetConfig) {
-    return Effect.fail(
-      new AgentSwitchValidationError({
-        sessionId,
-        message: `Target agent configuration ${targetAgentConfigId} was not found on this machine`,
-      })
-    );
-  }
-  if (!targetConfig.machineId) {
-    return Effect.fail(
-      new AgentSwitchValidationError({
-        sessionId,
-        message: `Target agent configuration ${targetAgentConfigId} is missing a machine binding`,
-      })
-    );
-  }
-  if (targetConfig.machineId !== machineId) {
-    return Effect.fail(
-      new AgentSwitchValidationError({
-        sessionId,
-        message: `Target agent configuration ${targetAgentConfigId} belongs to another machine`,
-      })
-    );
-  }
-  if (!targetConfig.cliType || !targetConfig.agentType) {
-    return Effect.fail(
-      new AgentSwitchValidationError({
-        sessionId,
-        message: `Target agent configuration ${targetAgentConfigId} has incomplete provider identity`,
-      })
-    );
-  }
-  if (
-    targetConfig.cliType !== acpSessionConfig.cliType ||
-    targetConfig.agentType !== acpSessionConfig.agentType
-  ) {
-    return Effect.fail(
-      new AgentSwitchValidationError({
-        sessionId,
-        message: `Target agent configuration ${targetAgentConfigId} (${targetConfig.cliType}/${targetConfig.agentType}) does not match requested ${acpSessionConfig.cliType}/${acpSessionConfig.agentType}`,
-      })
-    );
-  }
-
-  const resolvedLaunch = snapshot.resolution.config;
-  const toAgentName = typeof targetConfig.name === 'string' ? targetConfig.name : undefined;
-  return Effect.succeed({
-    targetAgentConfigId,
-    snapshot,
-    ...(fromAgentName ? { fromAgentName } : {}),
-    ...(toAgentName ? { toAgentName } : {}),
-    launchOverlay: {
-      agentConfigId: targetAgentConfigId,
-      codexAuth: resolvedLaunch?.codexAuth,
-      env: resolvedLaunch?.env,
-      customAcp: resolvedLaunch?.customAcp,
-      runtimeOverrides: resolvedLaunch?.runtimeOverrides,
-      magpieGatewayUrl: resolvedLaunch?.magpieGatewayUrl,
-    },
-  });
 }
 
 export function classifyPendingHandoverRecovery(args: {
@@ -369,18 +319,120 @@ export function classifyPendingHandoverRecovery(args: {
     return { status: 'consumed_or_unknown' };
   }
 
-  const expectedPriorHistory =
-    args.pendingHandover.expectedPriorHistory === true ||
-    (fullNoticeMeta?.messagesIncluded ?? 0) > 0;
-
   return {
     status: 'needs_replay',
     needsNotice: !noticeRow,
-    expectedPriorHistory,
+    expectedPriorHistory:
+      args.pendingHandover.expectedPriorHistory === true ||
+      (fullNoticeMeta?.messagesIncluded ?? 0) > 0,
   };
 }
 
-export function buildAgentSwitchedNoticeMeta(args: {
+type ValidatedSwitchTarget = {
+  readonly targetAgentConfigId: AgentConfigId;
+  readonly toAgentName?: string;
+  readonly launchOverlay: SwitchLaunchOverlay;
+};
+
+type CommittedHandoverRecord = SessionPendingAgentSwitchHandover & {
+  readonly stage: 'committed';
+};
+
+function hasPriorSwitchHistoryExpectation(
+  meta:
+    | Pick<
+        SessionMeta,
+        | 'acpSessionId'
+        | 'externalHistory'
+        | 'lastHandledUserMsgId'
+        | 'processingUserMsgId'
+        | 'latestUserMsgId'
+      >
+    | undefined,
+  userTurnId: string | undefined
+): boolean {
+  if (!meta) return false;
+  if (meta.acpSessionId?.trim()) return true;
+  if ((meta.externalHistory?.importedTurnCount ?? 0) > 0) return true;
+  return [meta.lastHandledUserMsgId, meta.processingUserMsgId, meta.latestUserMsgId].some(
+    (turnId) => !!turnId && turnId !== userTurnId
+  );
+}
+
+function failValidation(
+  sessionId: SessionId,
+  message: string
+): Effect.Effect<never, AgentSwitchValidationError> {
+  return Effect.fail(new AgentSwitchValidationError({ sessionId, message }));
+}
+
+function validateSwitchTargetConfig(args: {
+  sessionId: SessionId;
+  machineId: MachineId;
+  meta: SessionMeta | undefined;
+  acpSessionConfig: Pick<ACPTurnConfig, 'agentConfigId' | 'cliType' | 'agentType'>;
+  snapshot: MachineSessionLaunchSnapshot;
+}): Effect.Effect<ValidatedSwitchTarget, AgentSwitchValidationError> {
+  const { sessionId, machineId, meta, acpSessionConfig, snapshot } = args;
+  const targetAgentConfigId = acpSessionConfig.agentConfigId ?? meta?.agentConfigId;
+  if (!targetAgentConfigId) {
+    return failValidation(
+      sessionId,
+      `Session was created with ${meta?.cliType ?? 'unknown'}/${meta?.agentType ?? 'unknown'} and cannot switch to ${acpSessionConfig.cliType}/${acpSessionConfig.agentType} without a target agent configuration`
+    );
+  }
+  const targetConfig = snapshot.agentConfig;
+  if (!targetConfig) {
+    return failValidation(
+      sessionId,
+      `Target agent configuration ${targetAgentConfigId} was not found on this machine`
+    );
+  }
+  if (!targetConfig.machineId) {
+    return failValidation(
+      sessionId,
+      `Target agent configuration ${targetAgentConfigId} is missing a machine binding`
+    );
+  }
+  if (targetConfig.machineId !== machineId) {
+    return failValidation(
+      sessionId,
+      `Target agent configuration ${targetAgentConfigId} belongs to another machine`
+    );
+  }
+  if (!targetConfig.cliType || !targetConfig.agentType) {
+    return failValidation(
+      sessionId,
+      `Target agent configuration ${targetAgentConfigId} has incomplete provider identity`
+    );
+  }
+  if (
+    targetConfig.cliType !== acpSessionConfig.cliType ||
+    targetConfig.agentType !== acpSessionConfig.agentType
+  ) {
+    return failValidation(
+      sessionId,
+      `Target agent configuration ${targetAgentConfigId} (${targetConfig.cliType}/${targetConfig.agentType}) does not match requested ${acpSessionConfig.cliType}/${acpSessionConfig.agentType}`
+    );
+  }
+
+  const resolvedLaunch = snapshot.resolution.config;
+  const toAgentName = typeof targetConfig.name === 'string' ? targetConfig.name : undefined;
+  return Effect.succeed({
+    targetAgentConfigId,
+    ...(toAgentName ? { toAgentName } : {}),
+    launchOverlay: {
+      agentConfigId: targetAgentConfigId,
+      codexAuth: resolvedLaunch?.codexAuth,
+      env: resolvedLaunch?.env,
+      customAcp: resolvedLaunch?.customAcp,
+      runtimeOverrides: resolvedLaunch?.runtimeOverrides,
+      magpieGatewayUrl: resolvedLaunch?.magpieGatewayUrl,
+    },
+  });
+}
+
+function buildAgentSwitchedNoticeMeta(args: {
   fromMeta: SessionMeta | undefined;
   fromAgentName?: string;
   toAgentConfigId?: AgentConfigId;
@@ -406,259 +458,249 @@ export function buildAgentSwitchedNoticeMeta(args: {
   };
 }
 
-export function buildAgentSwitchedHistoryEntry(
-  meta: AgentSwitchedMeta,
-  nowMs: number,
-  beforeTurnId: string
-): SessionHistoryInput {
-  return {
-    id: formatAgentSwitchedTurnId(beforeTurnId),
-    role: 'system',
-    timestamp: new Date(nowMs).toISOString(),
-    read: undefined,
-    userId: undefined,
-    fileDiff: [],
-    items: [
-      {
-        type: 'system_notice',
-        text: undefined,
-        name: 'agent_switched',
-        meta,
-      },
-    ],
-  };
-}
-
-/**
- * Record an `acpSessionId` in `agent_switched.meta.notSubmittedAcpSessionIds` so
- * restart recovery retains durable proof even if `pendingAgentSwitchHandover`
- * on session metadata kept `stage: 'prompt_submitted'` across a crash.
- */
-export function appendNotSubmittedAcpSessionIdToNoticeTurn(
-  turn: SessionHistoryInput,
-  acpSessionId: ACPSessionId
-): SessionHistoryInput | null {
-  if (turn.role !== 'system' || !Array.isArray(turn.items)) return null;
-  let updated = false;
-  const items = turn.items.map((item) => {
-    if (
-      updated ||
-      !item ||
-      typeof item !== 'object' ||
-      item.type !== 'system_notice' ||
-      item.name !== 'agent_switched' ||
-      !item.meta ||
-      typeof item.meta !== 'object'
-    ) {
-      return item;
-    }
-    const meta = item.meta as AgentSwitchedMeta;
-    const existing = Array.isArray(meta.notSubmittedAcpSessionIds)
-      ? meta.notSubmittedAcpSessionIds
-      : [];
-    const nextIds = existing.includes(acpSessionId)
-      ? existing
-      : [...existing, acpSessionId].slice(-32);
-    updated = true;
-    return {
-      ...item,
-      meta: {
-        ...meta,
-        notSubmittedAcpSessionIds: nextIds,
-      },
-    };
+const tryPrepareIo = <A>(
+  sessionId: SessionId,
+  tryFn: () => Promise<A>
+): Effect.Effect<A, AgentSwitchPrepareIoError> =>
+  Effect.tryPromise({
+    try: tryFn,
+    catch: (cause) => new AgentSwitchPrepareIoError({ sessionId, cause }),
   });
-  return updated ? { ...turn, items } : null;
-}
+
+const prepareBoundedReplay = Effect.fnUntraced(function* (
+  boundaryTurnId: string,
+  expectedPriorHistory: boolean,
+  ports: TurnHandoverPreparePorts
+): Effect.fn.Return<
+  { readonly replay: ReplayPromptResult | null; readonly expectedPriorHistory: boolean },
+  AgentSwitchHistorySyncError | AgentSwitchPrepareIoError
+> {
+  const preBoundaryHistory = yield* tryPrepareIo(ports.sessionId, () =>
+    ports.waitForReplayableHistory(boundaryTurnId)
+  );
+  const hasPriorHistory = hasPriorReplayableEntryBefore(preBoundaryHistory, boundaryTurnId, true);
+  if (expectedPriorHistory && !hasPriorHistory) {
+    return yield* Effect.fail(
+      new AgentSwitchHistorySyncError({
+        sessionId: ports.sessionId,
+        message: CONTEXT_FREE_RESTORE_MESSAGE,
+      })
+    );
+  }
+  const replay = hasPriorHistory
+    ? yield* tryPrepareIo(ports.sessionId, () => ports.buildAgentSwitchReplay(boundaryTurnId))
+    : null;
+  const includedReplay = replay && replay.stats.messagesIncluded > 0 ? replay : null;
+  return {
+    replay: includedReplay,
+    expectedPriorHistory: expectedPriorHistory || includedReplay !== null,
+  };
+});
 
 /**
  * Plan explicit cross-agent handover or crash recovery for the current turn.
  * Validates target configs fail-closed and blocks context-free handovers when
  * prior history is expected but not yet synced on this machine.
  */
-export const prepareTurnHandover = (args: {
+export const prepareTurnHandover = Effect.fnUntraced(function* (args: {
   meta: SessionMeta | undefined;
   acpSessionConfig: Pick<ACPTurnConfig, 'agentConfigId' | 'cliType' | 'agentType'>;
   executionUserTurnId?: string;
   messageUserTurnId?: string;
   ports: TurnHandoverPreparePorts;
-}): Effect.Effect<
+}): Effect.fn.Return<
   TurnHandoverPlan,
-  AgentSwitchValidationError | AgentSwitchHistorySyncError | unknown
-> =>
-  Effect.gen(function* () {
-    const { meta, acpSessionConfig, ports } = args;
-    if (isTurnSwitchingSessionAgent(meta, acpSessionConfig)) {
-      const triggerUserTurnId = args.executionUserTurnId ?? args.messageUserTurnId;
-      if (!triggerUserTurnId) {
-        return yield* Effect.fail(
-          new AgentSwitchValidationError({
-            sessionId: ports.sessionId,
-            message: 'Cannot switch agent without a concrete user turn id',
-          })
-        );
-      }
-
-      const targetAgentConfigId = acpSessionConfig.agentConfigId ?? meta?.agentConfigId;
-      const [snapshot, fromConfig] = yield* Effect.tryPromise({
-        try: () =>
-          Promise.all([
-            resolveSessionLaunchSnapshot({
-              workspaceDocument: ports.workspaceDocument,
-              workspaceId: ports.workspaceId,
-              machineId: ports.machineId,
-              sessionId: ports.sessionId,
-              sessionMeta: meta,
-              agentConfigIdOverride: targetAgentConfigId,
-              logger: ports.logger,
-            }),
-            meta?.agentConfigId && targetAgentConfigId && meta.agentConfigId !== targetAgentConfigId
-              ? ports.workspaceDocument
-                  .getAgentConfigById(meta.agentConfigId, ports.machineId)
-                  .catch(() => null)
-              : Promise.resolve(null),
-          ]),
-        catch: (error) => error,
-      });
-
-      const fromAgentName =
-        fromConfig && 'name' in fromConfig && typeof fromConfig.name === 'string'
-          ? fromConfig.name
-          : undefined;
-
-      const validated = yield* validateSwitchTargetConfig({
-        sessionId: ports.sessionId,
-        machineId: ports.machineId,
-        meta,
-        acpSessionConfig,
-        snapshot,
-        fromAgentName,
-      });
-
-      const preBoundaryHistory = yield* Effect.tryPromise({
-        try: () => ports.waitForReplayableHistory(triggerUserTurnId),
-        catch: (error) => error,
-      });
-      const hasPriorHistory = hasPriorReplayableEntryBefore(
-        preBoundaryHistory,
-        triggerUserTurnId,
-        true
+  AgentSwitchValidationError | AgentSwitchHistorySyncError | AgentSwitchPrepareIoError
+> {
+  const { meta, acpSessionConfig, ports } = args;
+  if (isAgentIdentityDifferent({ base: meta, candidate: acpSessionConfig })) {
+    const triggerUserTurnId = args.executionUserTurnId ?? args.messageUserTurnId;
+    if (!triggerUserTurnId) {
+      return yield* failValidation(
+        ports.sessionId,
+        'Cannot switch agent without a concrete user turn id'
       );
-      if (hasPriorSwitchHistoryExpectation(meta, triggerUserTurnId) && !hasPriorHistory) {
-        return yield* Effect.fail(
-          new AgentSwitchHistorySyncError({
-            sessionId: ports.sessionId,
-            message: CONTEXT_FREE_RESTORE_MESSAGE,
-          })
-        );
-      }
-
-      const replay = hasPriorHistory
-        ? yield* Effect.tryPromise({
-            try: () => ports.buildAgentSwitchReplay(triggerUserTurnId),
-            catch: (error) => error,
-          })
-        : null;
-      const includedReplay = replay && replay.stats.messagesIncluded > 0 ? replay : null;
-
-      return {
-        kind: 'switch',
-        triggerUserTurnId,
-        targetAgentConfigId: validated.targetAgentConfigId,
-        cliType: acpSessionConfig.cliType,
-        agentType: acpSessionConfig.agentType,
-        fromMeta: meta,
-        ...(validated.fromAgentName ? { fromAgentName: validated.fromAgentName } : {}),
-        ...(validated.toAgentName ? { toAgentName: validated.toAgentName } : {}),
-        launchOverlay: validated.launchOverlay,
-        replay: includedReplay,
-        expectedPriorHistory: hasPriorHistory || includedReplay !== null,
-      } satisfies TurnHandoverPlan;
     }
 
-    const pendingHandover = resolvePendingAgentSwitchHandover(meta);
-    if (!pendingHandover) {
-      return { kind: 'none' } satisfies TurnHandoverPlan;
-    }
-
-    const handoverHistory = yield* Effect.tryPromise({
-      try: () => ports.getSessionHistoryQuery(),
-      catch: (error) => error,
-    });
-    const noticeTurnId = formatAgentSwitchedTurnId(pendingHandover.triggerUserTurnId);
-    const hasNoticeRow = handoverHistory.some((entry) => entry.id === noticeTurnId);
-    const fullNoticeTurn = hasNoticeRow
-      ? yield* Effect.tryPromise({
-          try: () => ports.readTurn(noticeTurnId),
-          catch: (error) => error,
-        })
-      : undefined;
-
-    const classification = classifyPendingHandoverRecovery({
-      pendingHandover,
-      history: handoverHistory,
-      fullNoticeTurn,
-    });
-    if (classification.status === 'consumed_or_unknown') {
-      return {
-        kind: 'none',
-        clearStaleHandoverMarker: true,
-      } satisfies TurnHandoverPlan;
-    }
-
-    const recoveryBoundaryTurnId = args.executionUserTurnId ?? pendingHandover.triggerUserTurnId;
-    const recoveryPreBoundary = yield* Effect.tryPromise({
-      try: () => ports.waitForReplayableHistory(recoveryBoundaryTurnId),
-      catch: (error) => error,
-    });
-    const hasPriorHistory = hasPriorReplayableEntryBefore(
-      recoveryPreBoundary,
-      recoveryBoundaryTurnId,
-      true
-    );
-    if (classification.expectedPriorHistory && !hasPriorHistory) {
-      return yield* Effect.fail(
-        new AgentSwitchHistorySyncError({
+    const targetAgentConfigId = acpSessionConfig.agentConfigId ?? meta?.agentConfigId;
+    const [snapshot, fromConfig] = yield* tryPrepareIo(ports.sessionId, () =>
+      Promise.all([
+        resolveSessionLaunchSnapshot({
+          workspaceDocument: ports.workspaceDocument,
+          workspaceId: ports.workspaceId,
+          machineId: ports.machineId,
           sessionId: ports.sessionId,
-          message: CONTEXT_FREE_RESTORE_MESSAGE,
-        })
-      );
-    }
+          sessionMeta: meta,
+          agentConfigIdOverride: targetAgentConfigId,
+          logger: ports.logger,
+        }),
+        meta?.agentConfigId && targetAgentConfigId && meta.agentConfigId !== targetAgentConfigId
+          ? ports.workspaceDocument
+              .getAgentConfigById(meta.agentConfigId, ports.machineId)
+              .catch(() => null)
+          : Promise.resolve(null),
+      ])
+    );
 
-    const replay = hasPriorHistory
-      ? yield* Effect.tryPromise({
-          try: () => ports.buildAgentSwitchReplay(recoveryBoundaryTurnId),
-          catch: (error) => error,
-        })
-      : null;
-    const includedReplay = replay && replay.stats.messagesIncluded > 0 ? replay : null;
+    const validated = yield* validateSwitchTargetConfig({
+      sessionId: ports.sessionId,
+      machineId: ports.machineId,
+      meta,
+      acpSessionConfig,
+      snapshot,
+    });
+
+    const fromAgentName =
+      fromConfig && 'name' in fromConfig && typeof fromConfig.name === 'string'
+        ? fromConfig.name
+        : undefined;
+
+    const { replay, expectedPriorHistory } = yield* prepareBoundedReplay(
+      triggerUserTurnId,
+      hasPriorSwitchHistoryExpectation(meta, triggerUserTurnId),
+      ports
+    );
 
     return {
-      kind: 'recover',
-      triggerUserTurnId: pendingHandover.triggerUserTurnId,
-      ...(meta?.agentConfigId ? { targetAgentConfigId: meta.agentConfigId } : {}),
+      kind: 'switch',
+      triggerUserTurnId,
+      targetAgentConfigId: validated.targetAgentConfigId,
       cliType: acpSessionConfig.cliType,
       agentType: acpSessionConfig.agentType,
-      needsNotice: classification.needsNotice,
-      replay: includedReplay,
-      expectedPriorHistory: classification.expectedPriorHistory || includedReplay !== null,
-    } satisfies TurnHandoverPlan;
+      fromMeta: meta,
+      ...(fromAgentName ? { fromAgentName } : {}),
+      ...(validated.toAgentName ? { toAgentName: validated.toAgentName } : {}),
+      launchOverlay: validated.launchOverlay,
+      replay,
+      expectedPriorHistory,
+    };
+  }
+
+  const pendingHandover = resolvePendingAgentSwitchHandover(meta);
+  if (!pendingHandover) {
+    return { kind: 'none' };
+  }
+
+  const handoverHistory = yield* tryPrepareIo(ports.sessionId, () =>
+    ports.getSessionHistoryQuery()
+  );
+  const noticeTurnId = formatAgentSwitchedTurnId(pendingHandover.triggerUserTurnId);
+  const fullNoticeTurn = handoverHistory.some((entry) => entry.id === noticeTurnId)
+    ? yield* tryPrepareIo(ports.sessionId, () => ports.readTurn(noticeTurnId))
+    : undefined;
+
+  const classification = classifyPendingHandoverRecovery({
+    pendingHandover,
+    history: handoverHistory,
+    fullNoticeTurn,
+  });
+  if (classification.status === 'consumed_or_unknown') {
+    return { kind: 'clear_stale_marker' };
+  }
+
+  const recoveryBoundaryTurnId = args.executionUserTurnId ?? pendingHandover.triggerUserTurnId;
+  const { replay, expectedPriorHistory } = yield* prepareBoundedReplay(
+    recoveryBoundaryTurnId,
+    classification.expectedPriorHistory,
+    ports
+  );
+
+  return {
+    kind: 'recover',
+    triggerUserTurnId: pendingHandover.triggerUserTurnId,
+    ...(meta?.agentConfigId ? { targetAgentConfigId: meta.agentConfigId } : {}),
+    cliType: acpSessionConfig.cliType,
+    agentType: acpSessionConfig.agentType,
+    needsNotice: classification.needsNotice,
+    replay,
+    expectedPriorHistory,
+  };
+});
+
+const tryFenced = <A, E>(
+  leaseSignal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<A>,
+  onError: (cause: unknown) => E
+): Effect.Effect<A, E> =>
+  Effect.tryPromise({
+    try: (stepSignal) => {
+      const signal = AbortSignal.any([leaseSignal, stepSignal]);
+      if (signal.aborted) {
+        return Promise.reject(signal.reason ?? new Error('Handover write fenced'));
+      }
+      return run(signal);
+    },
+    catch: onError,
   });
 
-/**
- * Commit handover notice and target agent metadata with interruption-safe
- * compensation: any failure or fiber interruption before `commitSwitchedAgentMeta`
- * succeeds rolls back only a newly written notice within a bounded timeout.
- */
-export const commitTurnHandover = (args: {
-  plan: Extract<TurnHandoverPlan, { readonly kind: 'switch' | 'recover' }>;
-  acpSessionId: ACPSessionId;
-  ports: TurnHandoverCommitPorts;
-}): Effect.Effect<SessionPendingAgentSwitchHandover, AgentSwitchCommitError> => {
-  const { plan, acpSessionId, ports } = args;
+const runBoundedCommitStep = <A>(
+  sessionId: SessionId,
+  leaseSignal: AbortSignal,
+  label: string,
+  run: (signal: AbortSignal) => Promise<A>
+): Effect.Effect<A, AgentSwitchCommitError> =>
+  tryFenced(
+    leaseSignal,
+    run,
+    (cause) =>
+      new AgentSwitchCommitError({
+        sessionId,
+        message: `Failed ${label}: ${formatErrorMessage(cause)}`,
+        cause,
+      })
+  ).pipe(
+    Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT),
+    Effect.flatMap(
+      Option.match({
+        onNone: () =>
+          Effect.fail(
+            new AgentSwitchCommitError({
+              sessionId,
+              message: `Timed out ${label}`,
+            })
+          ),
+        onSome: Effect.succeed,
+      })
+    )
+  );
+
+const runBestEffortBounded = (
+  sessionId: SessionId,
+  leaseSignal: AbortSignal,
+  label: string,
+  logWarn: (message: string) => void,
+  run: (signal: AbortSignal) => Promise<void>,
+  timeout: '2 seconds' | '5 seconds' = HANDOVER_NOTICE_ROLLBACK_TIMEOUT
+): Effect.Effect<void, never> =>
+  Effect.suspend(() => {
+    if (leaseSignal.aborted) return Effect.void;
+    return tryFenced(leaseSignal, run, (error) => error).pipe(
+      Effect.timeoutOption(timeout),
+      Effect.flatMap((result) =>
+        Option.isNone(result)
+          ? Effect.sync(() => {
+              logWarn(`[${sessionId}] Timed out ${label}`);
+            })
+          : Effect.void
+      ),
+      Effect.catch((error) =>
+        Effect.sync(() => {
+          logWarn(`[${sessionId}] Failed ${label}: ${formatErrorMessage(error)}`);
+        })
+      )
+    );
+  });
+
+const commitHandoverInternal = (args: {
+  readonly plan: ActiveHandoverPlan;
+  readonly acpSessionId: ACPSessionId;
+  readonly leaseSignal: AbortSignal;
+  readonly ports: TurnHandoverCommitPorts;
+}): Effect.Effect<CommittedHandoverRecord, AgentSwitchCommitError> => {
+  const { plan, acpSessionId, leaseSignal, ports } = args;
   const shouldWriteNotice = plan.kind === 'switch' || plan.needsNotice;
   const noticeTurnId = formatAgentSwitchedTurnId(plan.triggerUserTurnId);
-  const committedHandover: SessionPendingAgentSwitchHandover = {
+  const committedHandover: CommittedHandoverRecord = {
     triggerUserTurnId: plan.triggerUserTurnId,
     acpSessionId,
     ...(plan.expectedPriorHistory ? { expectedPriorHistory: true } : {}),
@@ -673,47 +715,35 @@ export const commitTurnHandover = (args: {
       yield* restore(Effect.void);
 
       if (shouldWriteNotice) {
-        const noticeMeta = buildAgentSwitchedNoticeMeta({
-          fromMeta: plan.kind === 'switch' ? plan.fromMeta : undefined,
-          fromAgentName: plan.kind === 'switch' ? plan.fromAgentName : undefined,
-          toAgentConfigId: plan.targetAgentConfigId,
-          toCliType: plan.cliType,
-          toAgentType: plan.agentType,
-          toAgentName: plan.kind === 'switch' ? plan.toAgentName : undefined,
-          replay: plan.replay,
-        });
         const entry = buildAgentSwitchedHistoryEntry(
-          noticeMeta,
+          buildAgentSwitchedNoticeMeta({
+            fromMeta: plan.kind === 'switch' ? plan.fromMeta : undefined,
+            fromAgentName: plan.kind === 'switch' ? plan.fromAgentName : undefined,
+            toAgentConfigId: plan.targetAgentConfigId,
+            toCliType: plan.cliType,
+            toAgentType: plan.agentType,
+            toAgentName: plan.kind === 'switch' ? plan.toAgentName : undefined,
+            replay: plan.replay,
+          }),
           ports.now(),
           plan.triggerUserTurnId
         );
         noticeWriteStarted = true;
-        const wroteNotice = yield* restore(
-          Effect.tryPromise({
-            try: (signal) => ports.writeNotice(entry, plan.triggerUserTurnId, signal),
-            catch: (cause) =>
-              new AgentSwitchCommitError({
-                sessionId: ports.sessionId,
-                message: `Failed to write agent-switched notice: ${formatErrorMessage(cause)}`,
-                cause,
-              }),
-          }).pipe(Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT))
+        yield* restore(
+          runBoundedCommitStep(ports.sessionId, leaseSignal, 'writing agent-switched notice', (s) =>
+            ports.upsertNoticeTurn(entry, plan.triggerUserTurnId, s)
+          )
         );
-        if (Option.isNone(wroteNotice)) {
-          return yield* Effect.fail(
-            new AgentSwitchCommitError({
-              sessionId: ports.sessionId,
-              message: 'Timed out writing agent-switched notice',
-            })
-          );
-        }
       }
 
       yield* restore(Effect.void);
 
-      const committedMeta = yield* restore(
-        Effect.tryPromise({
-          try: (signal) =>
+      yield* restore(
+        runBoundedCommitStep(
+          ports.sessionId,
+          leaseSignal,
+          'committing switched agent metadata',
+          (s) =>
             ports.commitSwitchedAgentMeta(
               {
                 ...(plan.targetAgentConfigId !== undefined
@@ -727,75 +757,35 @@ export const commitTurnHandover = (args: {
                   metaCommitted = true;
                 },
               },
-              signal
-            ),
-          catch: (cause) =>
-            new AgentSwitchCommitError({
-              sessionId: ports.sessionId,
-              message: `Failed to commit switched agent metadata: ${formatErrorMessage(cause)}`,
-              cause,
-            }),
-        }).pipe(Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT))
+              s
+            )
+        )
       );
-      if (Option.isNone(committedMeta)) {
-        return yield* Effect.fail(
-          new AgentSwitchCommitError({
-            sessionId: ports.sessionId,
-            message: 'Timed out committing switched agent metadata',
-          })
-        );
-      }
       metaCommitted = true;
 
       if (ports.clearRuntimeConfig) {
         const clearRuntimeConfig = ports.clearRuntimeConfig;
         yield* restore(
-          Effect.tryPromise({
-            try: (signal) => clearRuntimeConfig(signal),
-            catch: (error) => error,
-          }).pipe(
-            Effect.timeoutOption(HANDOVER_NOTICE_ROLLBACK_TIMEOUT),
-            Effect.flatMap((result) =>
-              Option.isNone(result)
-                ? Effect.sync(() => {
-                    ports.logWarn(
-                      `[${ports.sessionId}] Timed out clearing runtime config during agent switch`
-                    );
-                  })
-                : Effect.void
-            ),
-            Effect.catch((error) =>
-              Effect.sync(() => {
-                ports.logWarn(
-                  `[${ports.sessionId}] Failed to clear runtime config during agent switch: ${formatErrorMessage(error)}`
-                );
-              })
-            )
+          runBestEffortBounded(
+            ports.sessionId,
+            leaseSignal,
+            'clearing runtime config during agent switch',
+            ports.logWarn,
+            (s) => clearRuntimeConfig(acpSessionId, s)
           )
         );
       }
 
       yield* restore(Effect.void);
 
-      const persisted = yield* restore(
-        Effect.tryPromise({
-          try: (signal) => ports.persistPendingChanges(signal),
-          catch: (cause) =>
-            new AgentSwitchCommitError({
-              sessionId: ports.sessionId,
-              message: `Failed to persist pending agent switch changes: ${formatErrorMessage(cause)}`,
-              cause,
-            }),
-        }).pipe(Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT))
+      yield* restore(
+        runBoundedCommitStep(
+          ports.sessionId,
+          leaseSignal,
+          'persisting pending agent switch changes',
+          (s) => ports.persistPendingChanges(s)
+        )
       );
-      if (Option.isNone(persisted)) {
-        return yield* Effect.fail(
-          new AgentSwitchCommitError({
-            sessionId: ports.sessionId,
-            message: 'Timed out persisting pending agent switch changes',
-          })
-        );
-      }
 
       return committedHandover;
     }).pipe(
@@ -803,157 +793,59 @@ export const commitTurnHandover = (args: {
         if (!Exit.isFailure(exit) || !noticeWriteStarted || metaCommitted) {
           return Effect.void;
         }
-        return Effect.tryPromise({
-          try: (signal) => ports.removeNotice(noticeTurnId, signal),
-          catch: (error) => error,
-        }).pipe(
-          Effect.timeoutOption(HANDOVER_NOTICE_ROLLBACK_TIMEOUT),
-          Effect.flatMap((result) =>
-            Option.isNone(result)
-              ? Effect.sync(() => {
-                  ports.logWarn(
-                    `[${ports.sessionId}] Timed out rolling back agent-switched notice ${noticeTurnId}`
-                  );
-                })
-              : Effect.void
-          ),
-          Effect.catch((error) =>
-            Effect.sync(() => {
-              ports.logWarn(
-                `[${ports.sessionId}] Failed to roll back agent-switched notice ${noticeTurnId}: ${formatErrorMessage(error)}`
-              );
-            })
-          )
+        return runBestEffortBounded(
+          ports.sessionId,
+          leaseSignal,
+          `rolling back agent-switched notice ${noticeTurnId}`,
+          ports.logWarn,
+          (s) => ports.removeNotice(noticeTurnId, s)
         );
       })
     );
   });
 };
 
-/**
- * Clear `pendingAgentSwitchHandover` once a turn finishes. Clearing failures and
- * timeouts are logged and swallowed so an already-completed turn still settles
- * normally while the surviving `prompt_submitted` fence prevents duplicate replay.
- */
-export const completeTurnHandover = (args: {
-  readonly sessionId: SessionId;
-  readonly shouldClear: boolean;
-  readonly clearPendingHandover: (signal?: AbortSignal) => Promise<void>;
-  readonly logWarn: (message: string) => void;
-}): Effect.Effect<void, never> => {
-  if (!args.shouldClear) return Effect.void;
-  return Effect.tryPromise({
-    try: (signal) => args.clearPendingHandover(signal),
-    catch: (error) => error,
-  }).pipe(
-    Effect.timeoutOption(HANDOVER_NOTICE_ROLLBACK_TIMEOUT),
-    Effect.flatMap((result) =>
-      Option.isNone(result)
-        ? Effect.sync(() => {
-            args.logWarn(
-              `[${args.sessionId}] Timed out clearing pending agent switch handover after completed turn`
-            );
-          })
-        : Effect.void
-    ),
-    Effect.catch((error) =>
-      Effect.sync(() => {
-        args.logWarn(
-          `[${args.sessionId}] Failed to clear pending agent switch handover after completed turn: ${formatErrorMessage(error)}`
-        );
-      })
-    )
-  );
-};
-
-/**
- * Mark `pendingAgentSwitchHandover.stage = 'prompt_submitted'` right before a
- * switched prompt executes, reverting to `'committed'` only if the prompt fails
- * before starting or fails on its initial attempt with an authoritative
- * `rejected_before_insert` verdict.
- */
-export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
-  readonly sessionId: SessionId;
-  readonly handover: SessionPendingAgentSwitchHandover | null;
-  readonly hasPromptStarted: () => boolean;
-  readonly getSubmissionOutcome?: () => SubmissionOutcome | undefined;
-  readonly hasPriorPromptAttempt?: () => boolean;
-  readonly updatePendingHandover: (
-    handover: SessionPendingAgentSwitchHandover,
-    signal?: AbortSignal
-  ) => Promise<void>;
-  readonly recordNotSubmittedProof?: (
-    handover: SessionPendingAgentSwitchHandover,
-    signal?: AbortSignal
-  ) => Promise<void>;
-  readonly persistPendingChanges: (signal?: AbortSignal) => Promise<void>;
-  readonly logWarn: (message: string) => void;
+const withPromptSubmittedFenceInternal = <A, E, R>(args: {
+  readonly committed: CommittedHandoverRecord;
+  readonly leaseSignal: AbortSignal;
+  readonly promptState: {
+    readonly hasPromptStarted: () => boolean;
+    readonly getSubmissionOutcome?: () => SubmissionOutcome | undefined;
+    readonly hasPriorPromptAttempt?: () => boolean;
+  };
+  readonly ports: TurnHandoverCommitPorts;
   readonly runPrompt: Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E | AgentSwitchCommitError, R> => {
-  const { handover } = args;
-  if (!handover) {
-    return args.runPrompt;
-  }
+  const { committed, leaseSignal, promptState, ports } = args;
   const submittedHandover: SessionPendingAgentSwitchHandover = {
-    ...handover,
+    ...committed,
     stage: 'prompt_submitted',
-  };
-  const committedHandover: SessionPendingAgentSwitchHandover = {
-    ...handover,
-    stage: 'committed',
   };
 
   return Effect.uninterruptibleMask((restore) => {
     let markAttempted = false;
-    let markedSubmitted = false;
-    let persistPending = false;
 
     return Effect.gen(function* () {
       yield* restore(Effect.void);
-
       markAttempted = true;
-      const marked = yield* restore(
-        Effect.tryPromise({
-          try: (signal) => args.updatePendingHandover(submittedHandover, signal),
-          catch: (cause) =>
-            new AgentSwitchCommitError({
-              sessionId: args.sessionId,
-              message: `Failed to mark prompt_submitted handover stage: ${formatErrorMessage(cause)}`,
-              cause,
-            }),
-        }).pipe(Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT))
-      );
-      if (Option.isNone(marked)) {
-        return yield* Effect.fail(
-          new AgentSwitchCommitError({
-            sessionId: args.sessionId,
-            message: 'Timed out marking prompt_submitted handover stage',
-          })
-        );
-      }
-      markedSubmitted = true;
 
-      persistPending = true;
-      const persisted = yield* restore(
-        Effect.tryPromise({
-          try: (signal) => args.persistPendingChanges(signal),
-          catch: (cause) =>
-            new AgentSwitchCommitError({
-              sessionId: args.sessionId,
-              message: `Failed to persist prompt_submitted handover stage: ${formatErrorMessage(cause)}`,
-              cause,
-            }),
-        }).pipe(Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT))
+      yield* restore(
+        runBoundedCommitStep(
+          ports.sessionId,
+          leaseSignal,
+          'marking prompt_submitted handover stage',
+          (s) => ports.updatePendingHandover(submittedHandover, s)
+        )
       );
-      if (Option.isNone(persisted)) {
-        return yield* Effect.fail(
-          new AgentSwitchCommitError({
-            sessionId: args.sessionId,
-            message: 'Timed out persisting prompt_submitted handover stage',
-          })
-        );
-      }
-      persistPending = false;
+
+      yield* restore(
+        runBoundedCommitStep(
+          ports.sessionId,
+          leaseSignal,
+          'persisting prompt_submitted handover stage',
+          (s) => ports.persistPendingChanges(s)
+        )
+      );
 
       return yield* restore(args.runPrompt);
     }).pipe(
@@ -962,57 +854,137 @@ export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
           return Effect.void;
         }
         const provablyNotSubmitted =
-          !args.hasPromptStarted() ||
-          (!(args.hasPriorPromptAttempt?.() === true) &&
-            classifyTurnSubmissionFailure(Cause.squash(exit.cause), args.getSubmissionOutcome?.())
-              .provablyNotInserted);
+          !promptState.hasPromptStarted() ||
+          (!(promptState.hasPriorPromptAttempt?.() === true) &&
+            classifyTurnSubmissionFailure(
+              Cause.squash(exit.cause),
+              promptState.getSubmissionOutcome?.()
+            ).provablyNotInserted);
         if (!provablyNotSubmitted) {
           return Effect.void;
         }
-        const shouldPersistRevert = markedSubmitted && !persistPending;
-        return Effect.tryPromise({
-          try: async (signal) => {
-            try {
-              await args.updatePendingHandover(committedHandover, signal);
-            } catch (error) {
-              args.logWarn(
-                `[${args.sessionId}] Failed to revert prompt_submitted handover stage: ${formatErrorMessage(error)}`
-              );
-            }
-            if (args.recordNotSubmittedProof && !signal.aborted) {
-              try {
-                await args.recordNotSubmittedProof(committedHandover, signal);
-              } catch (error) {
-                args.logWarn(
-                  `[${args.sessionId}] Failed to record durable non-submission proof: ${formatErrorMessage(error)}`
+        return Effect.gen(function* () {
+          yield* runBestEffortBounded(
+            ports.sessionId,
+            leaseSignal,
+            'reverting prompt_submitted handover stage',
+            ports.logWarn,
+            (s) => ports.updatePendingHandover(committed, s),
+            HANDOVER_REVERT_STEP_TIMEOUT
+          );
+          if (ports.readTurn) {
+            const readTurn = ports.readTurn;
+            const noticeTurnId = formatAgentSwitchedTurnId(committed.triggerUserTurnId);
+            yield* runBestEffortBounded(
+              ports.sessionId,
+              leaseSignal,
+              'recording durable non-submission proof',
+              ports.logWarn,
+              async (s) => {
+                const read = await readTurn(noticeTurnId, s);
+                if (s.aborted || read.state !== 'ready') return;
+                const updated = appendNotSubmittedAcpSessionIdToNoticeTurn(
+                  read.turn as SessionHistoryInput,
+                  committed.acpSessionId
                 );
-              }
-            }
-            if (shouldPersistRevert && !signal.aborted) {
-              await args.persistPendingChanges(signal);
-            }
-          },
-          catch: (error) => error,
-        }).pipe(
-          Effect.timeoutOption(HANDOVER_NOTICE_ROLLBACK_TIMEOUT),
-          Effect.flatMap((result) =>
-            Option.isNone(result)
-              ? Effect.sync(() => {
-                  args.logWarn(
-                    `[${args.sessionId}] Timed out reverting prompt_submitted handover stage`
-                  );
-                })
-              : Effect.void
-          ),
-          Effect.catch((error) =>
-            Effect.sync(() => {
-              args.logWarn(
-                `[${args.sessionId}] Failed to revert prompt_submitted handover stage: ${formatErrorMessage(error)}`
-              );
-            })
-          )
-        );
+                if (!updated || s.aborted) return;
+                await ports.upsertNoticeTurn(updated, undefined, s);
+              },
+              HANDOVER_REVERT_STEP_TIMEOUT
+            );
+          }
+          yield* runBestEffortBounded(
+            ports.sessionId,
+            leaseSignal,
+            'persisting reverted handover stage',
+            ports.logWarn,
+            (s) => ports.persistPendingChanges(s),
+            HANDOVER_REVERT_STEP_TIMEOUT
+          );
+        });
       })
     );
   });
+};
+
+/**
+ * Execute a turn with full mid-session handover lifecycle protection:
+ * commits notice and switched agent metadata (rolling back newly written notices
+ * only before meta commits), fences `stage = 'prompt_submitted'` around `runPrompt`
+ * (reverting with durable `notSubmittedAcpSessionIds` proof on provable
+ * non-submission), and performs bounded non-fatal completion cleanup on success.
+ */
+export const runPromptWithHandover = <A, E, R>(args: {
+  readonly plan: TurnHandoverPlan;
+  readonly acpSessionId: ACPSessionId | null | undefined;
+  readonly promptState: {
+    readonly hasPromptStarted: () => boolean;
+    readonly getSubmissionOutcome?: () => SubmissionOutcome | undefined;
+    readonly hasPriorPromptAttempt?: () => boolean;
+  };
+  readonly ports: TurnHandoverCommitPorts;
+  readonly fence?: HandoverWriteFence;
+  readonly runPrompt: Effect.Effect<A, E, R>;
+}): Effect.Effect<A, E | AgentSwitchCommitError, R> => {
+  if (args.plan.kind === 'none') {
+    return args.runPrompt;
+  }
+
+  const withLease = args.fence
+    ? <X, XE, XR>(body: (leaseSignal: AbortSignal) => Effect.Effect<X, XE, XR>) =>
+        args.fence!.withSessionLease(args.ports.sessionId, body)
+    : <X, XE, XR>(body: (leaseSignal: AbortSignal) => Effect.Effect<X, XE, XR>) =>
+        body(new AbortController().signal);
+
+  if (args.plan.kind === 'clear_stale_marker') {
+    return withLease((leaseSignal) =>
+      Effect.gen(function* () {
+        const result = yield* args.runPrompt;
+        yield* runBestEffortBounded(
+          args.ports.sessionId,
+          leaseSignal,
+          'clearing pending agent switch handover after completed turn',
+          args.ports.logWarn,
+          (s) => args.ports.clearPendingHandover(s)
+        );
+        return result;
+      })
+    );
+  }
+
+  const activePlan: ActiveHandoverPlan = args.plan;
+  return withLease((leaseSignal) =>
+    Effect.gen(function* () {
+      const committed = args.acpSessionId
+        ? yield* commitHandoverInternal({
+            plan: activePlan,
+            acpSessionId: args.acpSessionId,
+            leaseSignal,
+            ports: args.ports,
+          })
+        : null;
+
+      const result = committed
+        ? yield* withPromptSubmittedFenceInternal({
+            committed,
+            leaseSignal,
+            promptState: args.promptState,
+            ports: args.ports,
+            runPrompt: args.runPrompt,
+          })
+        : yield* args.runPrompt;
+
+      if (committed !== null || activePlan.kind === 'recover') {
+        yield* runBestEffortBounded(
+          args.ports.sessionId,
+          leaseSignal,
+          'clearing pending agent switch handover after completed turn',
+          args.ports.logWarn,
+          (s) => args.ports.clearPendingHandover(s)
+        );
+      }
+
+      return result;
+    })
+  );
 };

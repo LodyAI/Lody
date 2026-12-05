@@ -33,7 +33,10 @@ import { getModeIcon as getPermissionModeIcon } from '@/components/chat/chat-lan
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { StackedZapIcon } from '@/components/icons/stacked-zap-icon';
 import { ComposerAgentRolePanel } from '@/components/sessions/composer-agent-role-panel';
-import type { AgentLockMode } from '@/lib/session-agent-switch';
+import {
+  resolveRunConfigAgentLock,
+  type AgentLockMode,
+} from '@/lib/session-agent-switch';
 import {
   RecentRunConfigMenuGroup,
   type RecentRunConfigItem,
@@ -671,8 +674,11 @@ export function DesktopRunConfigMenu({
         : null,
     [agentSelection, selectableAgentConfigs]
   );
-  const isAgentLocked =
-    agentLockMode === 'locked' || onAgentConfigChange == null || agentOptions.length === 0;
+  const { agentLocked: isAgentLocked, presetLocked } = resolveRunConfigAgentLock({
+    agentLockMode,
+    hasChangeHandler: onAgentConfigChange != null,
+    optionCount: agentOptions.length,
+  });
 
   /* Model (free-standing modelOptions first, else the model config selector). */
   const modelConfigSelector: AcpSelectConfigOptionSelector | undefined = modelSelectors[0];
@@ -1074,7 +1080,7 @@ export function DesktopRunConfigMenu({
             const selectedLabel =
               selector.options.find((option) => option.value === selectedValue)?.label ??
               selectedValue;
-            const locked = selector.configId === 'agent_preset' && agentLockMode !== 'unlocked';
+            const locked = selector.configId === 'agent_preset' && presetLocked;
             return (
               <Menu.Submenu key={selector.configId}>
                 <ValueSubTrigger label={selector.label} value={selectedLabel} disabled={locked} />

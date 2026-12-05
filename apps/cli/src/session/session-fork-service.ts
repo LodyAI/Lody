@@ -1,6 +1,7 @@
 import { toShared } from '@/platform/process-options';
 import {
   getServerNow,
+  isAgentSwitchedEntry,
   resolveForkableAcpOrigin,
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
@@ -651,15 +652,7 @@ export class SessionForkService {
     );
     const hasAgentSwitchAfterTurn =
       sourceTurnIndex >= 0 &&
-      sourceSnapshot.history
-        .slice(sourceTurnIndex + 1)
-        .some(
-          (entry) =>
-            entry.role === 'system' &&
-            entry.items?.some(
-              (item) => item.type === 'system_notice' && item.name === 'agent_switched'
-            )
-        );
+      sourceSnapshot.history.slice(sourceTurnIndex + 1).some(isAgentSwitchedEntry);
     if (hasAgentSwitchAfterTurn) {
       return sessionForkFailure(
         spec,

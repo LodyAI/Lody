@@ -48,6 +48,7 @@ import {
   ACP_AUTHORIZATION_URL_MAX_LENGTH,
   isAcpAuthenticationFormWithinByteLimit,
 } from './acp-authentication-limits';
+import { MAX_AGENT_SWITCHED_NOT_SUBMITTED_ACP_SESSION_IDS } from './session-agent-switch';
 
 const SharedStringSchema = z.string();
 const SharedOptionalStringSchema = SharedStringSchema.optional();
@@ -69,14 +70,6 @@ export const SessionPendingAcpForkSchema = z
       (value) => value as ACPSessionId
     ),
     forkSessionTurnId: SharedTrimmedNonEmptyStringSchema,
-  })
-  .strict();
-
-export const SessionPendingAgentSwitchHandoverSchema = z
-  .object({
-    triggerUserTurnId: SharedTrimmedNonEmptyStringSchema,
-    acpSessionId: SharedTrimmedNonEmptyStringSchema.transform((value) => value as ACPSessionId),
-    expectedPriorHistory: z.boolean().optional(),
   })
   .strict();
 
@@ -4160,7 +4153,10 @@ export const AgentSwitchedMetaSchema = z.object({
   truncated: z.boolean().optional(),
   messagesIncluded: z.number().int().nonnegative().optional(),
   messagesOmitted: z.number().int().nonnegative().optional(),
-  notSubmittedAcpSessionIds: z.array(SharedTrimmedNonEmptyStringSchema).max(32).optional(),
+  notSubmittedAcpSessionIds: z
+    .array(SharedTrimmedNonEmptyStringSchema)
+    .max(MAX_AGENT_SWITCHED_NOT_SUBMITTED_ACP_SESSION_IDS)
+    .optional(),
 });
 
 export const SystemNoticeSchema = z.discriminatedUnion('name', [

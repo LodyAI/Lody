@@ -1819,8 +1819,11 @@ const SessionDetail = ({
     activeSessionMachineId,
     sessionMachine?.acpCapabilities
   );
-  const isActiveTabForkBlockedByAgentSwitch = Boolean(
-    activeTabSession && activeTabDocForkBlockedByAgentSwitch
+  const canForkActiveTab = Boolean(
+    !activeDraftTab &&
+    activeTabSession &&
+    canForkSession(activeTabSession) &&
+    !activeTabDocForkBlockedByAgentSwitch
   );
   // `useResolvedMachineMeta` already merged the Machine Flock local-project rows
   // (honouring deletions) into `sessionMachine`; do not re-scan the raw rows.
@@ -4546,13 +4549,7 @@ const SessionDetail = ({
   // into a top tab, the side-panel launcher forks into a right-hand panel.
   const forkActiveConversation = useCallback(
     (placement: 'tab' | 'side-panel' | 'worktree' = 'tab') => {
-      const sourceSession = activeDraftTab ? null : activeTabSession;
-      if (
-        !sourceSession ||
-        !canForkSession(sourceSession) ||
-        isActiveTabForkBlockedByAgentSwitch ||
-        forkController.getForkingTurnId(sourceSession.id)
-      ) {
+      if (!canForkActiveTab || !activeTabSession || forkController.getForkingTurnId(activeTabSession.id)) {
         return;
       }
       const activeChatRef = chatRefsMap.current.get(activeTabSessionId);
@@ -4564,14 +4561,12 @@ const SessionDetail = ({
         toast.error(t('sessions.forkNoAssistant', 'No assistant response is available to fork'));
         return;
       }
-      void forkController.startFork(sourceSession, turnId, placement);
+      void forkController.startFork(activeTabSession, turnId, placement);
     },
     [
-      activeDraftTab,
       activeTabSession,
       activeTabSessionId,
-      canForkSession,
-      isActiveTabForkBlockedByAgentSwitch,
+      canForkActiveTab,
       forkController.getForkingTurnId,
       forkController.startFork,
       t,
@@ -4773,12 +4768,7 @@ const SessionDetail = ({
   ]);
   const sideChatOption = useMemo<SessionSidePanelOption | null>(() => {
     const launcherState = getSideChatLauncherState({
-      providerSupportsFork: Boolean(
-        !activeDraftTab &&
-        activeTabSession &&
-        canForkSession(activeTabSession) &&
-        !isActiveTabForkBlockedByAgentSwitch
-      ),
+      providerSupportsFork: canForkActiveTab,
       machineOffline: activeTabSessionMachineOnlineStatus === 'offline',
     });
     if (launcherState === 'hidden') return null;
@@ -4790,11 +4780,8 @@ const SessionDetail = ({
       disabled: launcherState === 'disabled' || isCreatingSideSession,
     };
   }, [
-    activeDraftTab,
-    activeTabSession,
     activeTabSessionMachineOnlineStatus,
-    canForkSession,
-    isActiveTabForkBlockedByAgentSwitch,
+    canForkActiveTab,
     isCreatingSideSession,
     t,
   ]);
@@ -5968,13 +5955,7 @@ const SessionDetail = ({
         onCopyConversationHistory: exportAllowed ? handleCopyConversationHistory : undefined,
         onCopyUrl: (linkFormat) => handleCopyUrl(undefined, undefined, linkFormat),
         onRequestRename: canRenameCurrentSession ? handleRenameCurrentSession : undefined,
-        onForkSession:
-          !activeDraftTab &&
-          activeTabSession &&
-          canForkSession(activeTabSession) &&
-          !isActiveTabForkBlockedByAgentSwitch
-            ? handleForkCurrentSession
-            : undefined,
+        onForkSession: canForkActiveTab ? handleForkCurrentSession : undefined,
         forkWorktreeAvailability: activeTabSession
           ? getForkWorktreeAvailability(activeTabSession)
           : 'hidden',
@@ -6016,8 +5997,7 @@ const SessionDetail = ({
     canRenameCurrentSession,
     handleRenameCurrentSession,
     activeTabSession,
-    canForkSession,
-    isActiveTabForkBlockedByAgentSwitch,
+    canForkActiveTab,
     handleForkCurrentSession,
     getForkWorktreeAvailability,
     resolveForkWorktreeAvailability,
@@ -6419,12 +6399,7 @@ const SessionDetail = ({
       });
     }
     if (!activeSession?.isArchived) {
-      if (
-        !activeDraftTab &&
-        activeTabSession &&
-        canForkSession(activeTabSession) &&
-        !isActiveTabForkBlockedByAgentSwitch
-      ) {
+      if (canForkActiveTab && activeTabSession) {
         const pendingForkTurnId = forkController.getForkingTurnId(activeTabSession.id);
         const worktreeAvailability = getForkWorktreeAvailability(activeTabSession);
         if (worktreeAvailability === 'hidden') {

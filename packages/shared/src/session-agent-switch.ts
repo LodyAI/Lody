@@ -1,10 +1,13 @@
 import type { ACPSessionId, AgentConfigCliType, AgentSwitchedMeta } from './ai';
 import type { AgentConfigId } from './ids';
-import type { SessionMeta, SessionPendingAgentSwitchHandover } from './schema';
+import type { SessionHistoryInput, SessionMeta, SessionPendingAgentSwitchHandover } from './schema';
 
-export const AGENT_SWITCHED_TURN_ID_PREFIX = 'agent-switched:' as const;
+const AGENT_SWITCHED_TURN_ID_PREFIX = 'agent-switched:' as const;
 
-export type AgentSwitchedTurnId = `${typeof AGENT_SWITCHED_TURN_ID_PREFIX}${string}`;
+type AgentSwitchedTurnId = `${typeof AGENT_SWITCHED_TURN_ID_PREFIX}${string}`;
+
+/** Shared cap for durable pre-submit failure receipts on one notice turn and its Zod schema. */
+export const MAX_AGENT_SWITCHED_NOT_SUBMITTED_ACP_SESSION_IDS = 32;
 
 export type SessionAgentIdentity = {
   readonly agentConfigId?: AgentConfigId;
@@ -18,7 +21,7 @@ export type PartialSessionAgentIdentity = {
   readonly agentType?: string | null;
 };
 
-export type AgentSwitchedHistoryEntryCandidate = {
+type AgentSwitchedHistoryEntryCandidate = {
   readonly id?: unknown;
   readonly role?: unknown;
   readonly items?: unknown;
@@ -28,7 +31,7 @@ export function formatAgentSwitchedTurnId(triggerUserTurnId: string): AgentSwitc
   return `${AGENT_SWITCHED_TURN_ID_PREFIX}${triggerUserTurnId}`;
 }
 
-export function isAgentSwitchedTurnId(id: unknown): id is AgentSwitchedTurnId {
+function isAgentSwitchedTurnId(id: unknown): id is AgentSwitchedTurnId {
   return typeof id === 'string' && id.startsWith(AGENT_SWITCHED_TURN_ID_PREFIX);
 }
 
@@ -62,23 +65,73 @@ export function isAgentSwitchedEntry(
   return Array.isArray(entry.items) && entry.items.some(isAgentSwitchedSystemNoticeItem);
 }
 
-export function findLastAgentSwitchedIndex(
-  history: readonly (AgentSwitchedHistoryEntryCandidate | null | undefined)[]
-): number {
-  for (let index = history.length - 1; index >= 0; index -= 1) {
-    if (isAgentSwitchedEntry(history[index])) return index;
-  }
-  return -1;
+export function buildAgentSwitchedHistoryEntry(
+  meta: AgentSwitchedMeta,
+  nowMs: number,
+  beforeTurnId: string
+): SessionHistoryInput {
+  return {
+    id: formatAgentSwitchedTurnId(beforeTurnId),
+    role: 'system',
+    timestamp: new Date(nowMs).toISOString(),
+    read: undefined,
+    userId: undefined,
+    fileDiff: [],
+    items: [
+      {
+        type: 'system_notice',
+        text: undefined,
+        name: 'agent_switched',
+        meta,
+      },
+    ],
+  };
 }
 
-export function hasAgentSwitchAfterTurn(
-  history: readonly (AgentSwitchedHistoryEntryCandidate | null | undefined)[],
-  turnId: string | null | undefined
-): boolean {
-  if (!turnId) return false;
-  const idx = history.findIndex((entry) => entry?.id === turnId);
-  const afterSlice = idx < 0 ? history : history.slice(idx + 1);
-  return afterSlice.some(isAgentSwitchedEntry);
+/**
+ * Record an `acpSessionId` in `agent_switched.meta.notSubmittedAcpSessionIds` so
+ * restart recovery retains durable proof even if `pendingAgentSwitchHandover`
+ * on session metadata kept `stage: 'prompt_submitted'` across a crash.
+ */
+export function appendNotSubmittedAcpSessionIdToNoticeTurn(
+  turn: SessionHistoryInput,
+  acpSessionId: ACPSessionId
+): SessionHistoryInput | null {
+  if (turn.role !== 'system' || !Array.isArray(turn.items)) return null;
+  let updated = false;
+  const items = turn.items.map((item) => {
+    if (
+      updated ||
+      !isAgentSwitchedSystemNoticeItem(item) ||
+      !item.meta ||
+      typeof item.meta !== 'object'
+    ) {
+      return item;
+    }
+    const existing = Array.isArray(item.meta.notSubmittedAcpSessionIds)
+      ? item.meta.notSubmittedAcpSessionIds
+      : [];
+    const nextIds = existing.includes(acpSessionId)
+      ? existing
+      : [...existing, acpSessionId].slice(-MAX_AGENT_SWITCHED_NOT_SUBMITTED_ACP_SESSION_IDS);
+    updated = true;
+    return {
+      ...item,
+      meta: {
+        ...item.meta,
+        notSubmittedAcpSessionIds: nextIds,
+      },
+    };
+  });
+  return updated ? { ...turn, items } : null;
+}
+
+function normalizeAgentConfigId(
+  agentConfigId: AgentConfigId | null | undefined
+): AgentConfigId | undefined {
+  if (typeof agentConfigId !== 'string') return undefined;
+  const trimmed = agentConfigId.trim();
+  return trimmed ? (trimmed as AgentConfigId) : undefined;
 }
 
 /**
@@ -90,30 +143,25 @@ export function areConcreteAgentIdentitiesEqual(
   b: SessionAgentIdentity
 ): boolean {
   return (
-    (a.agentConfigId ?? undefined) === (b.agentConfigId ?? undefined) &&
+    normalizeAgentConfigId(a.agentConfigId) === normalizeAgentConfigId(b.agentConfigId) &&
     a.cliType === b.cliType &&
     a.agentType === b.agentType
   );
 }
 
 /**
- * Compare an incoming or partial identity candidate against a base identity.
+ * Compare an incoming or partial identity `candidate` against a `base` identity.
  * Explicit fields on `candidate` trigger mismatch; omitted fields do not so legacy
  * clients without `agentConfigId` remain compatible.
  */
-export function isAgentIdentityDifferent(
-  base: PartialSessionAgentIdentity | undefined,
-  candidate: PartialSessionAgentIdentity | undefined
-): boolean {
+export function isAgentIdentityDifferent(args: {
+  readonly base: PartialSessionAgentIdentity | undefined;
+  readonly candidate: PartialSessionAgentIdentity | undefined;
+}): boolean {
+  const { base, candidate } = args;
   if (!base || !candidate) return false;
-  const baseConfigId =
-    typeof base.agentConfigId === 'string' && base.agentConfigId.trim()
-      ? (base.agentConfigId.trim() as AgentConfigId)
-      : undefined;
-  const candidateConfigId =
-    typeof candidate.agentConfigId === 'string' && candidate.agentConfigId.trim()
-      ? (candidate.agentConfigId.trim() as AgentConfigId)
-      : undefined;
+  const baseConfigId = normalizeAgentConfigId(base.agentConfigId);
+  const candidateConfigId = normalizeAgentConfigId(candidate.agentConfigId);
   if (candidateConfigId !== undefined && candidateConfigId !== baseConfigId) {
     return true;
   }
