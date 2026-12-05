@@ -472,6 +472,7 @@ jobs:
           # Windows hard links can make tsc resolve a package file to its store path,
           # breaking that file's relative imports; copy packages there instead.
           npm_config_package_import_method: ${{ runner.os == 'Windows' && 'copy' || 'auto' }}
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
         run: corepack pnpm install --frozen-lockfile --prefer-offline
       - name: Prepare macOS signing and notarization credentials
         if: startsWith(matrix.target, 'mac')
@@ -521,6 +522,7 @@ jobs:
           MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64 }}
           CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          LODY_PASSKEY_ARCHES: ${{ matrix.target == 'mac-arm64' && 'arm64' || (matrix.target == 'mac-x64' && 'x64' || 'arm64 x64') }}
         shell: bash
         run: bash .github/scripts/prepare-macos-passkey.sh
       - name: Build Electron package (${{ matrix.target }})
@@ -1778,6 +1780,7 @@ jobs:
       - name: Upload iOS IPA artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
+          compression-level: 0
           name: mobile-ios-ipa
           path: ${{ runner.temp }}/LodyIpa/*.ipa
           if-no-files-found: error
