@@ -29,6 +29,6 @@ for (const file of files(product)) {
   if (/\/loro-repo-engine-[^/]+\/[^/]+\.node$/u.test(normalized)) { engineBytes+=bytes; engineFiles++ }
   if (/\/resources\/cli\/native-repo-host\.js$/u.test(normalized)) hostEntry=true
 }
-assert.equal(hostEntry,label==='b1','expected packaged native host entry only on B1')
-assert.equal(engineFiles,label==='b1'?1:0,'expected exactly one target native engine binary on B1')
+assert.equal(hostEntry,label!=='main','expected packaged native host entry only on B1')
+assert.equal(engineFiles,label!=='main'?1:0,'expected exactly one target native engine binary on B1')
 console.log(JSON.stringify({label,revision,platform:process.platform,arch:process.arch,archive,compressedBytes:fs.statSync(path.join(output,archive)).size,unpackedBytes,engineBytes,executable}))
