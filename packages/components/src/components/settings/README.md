@@ -106,6 +106,10 @@ provider. New sessions see gateways added through Lody without restarting the sh
 service or interrupting existing sessions. Awaiting-auth and failed pending configs keep their saved endpoint rows
 editable, with retry available after correcting a failed setup. Only publication
 enables progression to session-default configuration.
+If creation is not acknowledged, the form keeps the submitted fields and offers a
+check of that machine’s endpoint list before another submission. A matching row
+or an acknowledged save leads to the same next step: reload sign-in methods,
+without creating another endpoint.
 Preparation, failure and retry stay in the current Provider section; they never
 replace the wizard with another setup page. Switching workspace
 or machine resets local action state without discarding durable tasks.
@@ -119,9 +123,9 @@ initial setup is awaiting authentication, using the pending config on the target
 machine. Completing authentication lets the daemon resume verification; only a
 successful verification publishes the Agent config. Runtime preparation and
 verification do not mount connection-management probes. Selecting a sign-in method
-opens a dialog for its progress, input and errors. Each custom endpoint retains an
-API key action while the advertised-method cache refreshes; the daemon validates
-the selected method against the agent before requesting credentials.
+opens a dialog for its progress, input and errors. A custom endpoint offers the
+API key action advertised by the machine; the daemon validates that method
+before requesting credentials.
 
 Connection management uses the target machine’s local capabilities for same-machine
 IPC. Remote access requires the operation's encrypted `Remote` capability or its

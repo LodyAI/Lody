@@ -993,9 +993,18 @@ describe('original provider onboarding', () => {
     expect(getHarness().credentials).toEqual({});
     expect(mounted.configs).toEqual([]);
   });
-  it.each([false, true])(
-    'creates a custom endpoint on the pending identity without builtin auth (probe failure=%s)',
-    async (probeFails) => {
+  it.each([
+    'ready',
+    'catalog-unavailable',
+    'catalog-stale',
+    'create-unacknowledged',
+    'create-not-applied',
+  ])(
+    'creates a custom endpoint on the pending identity without builtin auth (recovery=%s)',
+    async (scenario) => {
+      let catalogStale = scenario === 'catalog-stale';
+      let listUnavailable = scenario === 'create-not-applied';
+      let catalogUnavailable = scenario === 'catalog-unavailable';
       const createdTasks: AgentConfigMeta[] = [];
       const saved: Array<{ machineId: string; configId: string }> = [];
       let endpoint:
@@ -1011,11 +1020,20 @@ describe('original provider onboarding', () => {
       };
       store.set(activeWorkspaceRuntimeAtom, {
         ...runtime,
-        requestLocalSorbetCredentials: async () => ({
-          type: 'sorbet/credentials-list',
-          credentials: [],
-          authenticationMethods: endpoint ? [method] : [],
-        }),
+        requestLocalSorbetCredentials: async (
+          _machine: string,
+          request: { params: { configId?: string } }
+        ) => {
+          if (endpoint && !request.params.configId && catalogUnavailable)
+            throw new Error('Directory unavailable');
+          return {
+            type: 'sorbet/credentials-list',
+            credentials: [],
+            authenticationMethods: endpoint
+              ? [catalogStale ? { ...method, providerId: 'another-gateway' } : method]
+              : [],
+          };
+        },
         requestLocalSorbetProviders: async (
           target: string,
           request: {
@@ -1028,11 +1046,18 @@ describe('original provider onboarding', () => {
         ) => {
           if (request.method === 'sorbet/providers-create') {
             saved.push({ machineId: target, configId: request.params.configId });
+            if (scenario === 'create-not-applied' && saved.length === 1)
+              throw new Error('Reply lost');
             endpoint = { id: method.providerId, ...request.params.provider!, models: [] };
+            if (scenario === 'create-unacknowledged') {
+              throw new Error('Reply lost');
+            }
             return { type: request.method, provider: endpoint };
           }
-          if (request.method === 'sorbet/providers-list')
+          if (request.method === 'sorbet/providers-list') {
+            if (saved.length && listUnavailable) throw new Error('List unavailable');
             return { type: request.method, providers: endpoint ? [endpoint] : [] };
+          }
           return { type: 'sorbet/models-list', models: [] };
         },
       } as never);
@@ -1051,10 +1076,6 @@ describe('original provider onboarding', () => {
             updatedAt: 1,
           },
         ]);
-      };
-      mounted.probe = async () => {
-        if (probeFails) throw new Error('Synthetic probe unavailable');
-        return { success: true };
       };
       harness.rerunSetup();
       await act(async () =>
@@ -1076,7 +1097,7 @@ describe('original provider onboarding', () => {
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
         for (const [input, value] of [
           [inputs[0], 'First Gateway'],
-          [inputs[inputs.length - 1], 'https://gateway.example.test/v1'],
+          [inputs[inputs.length - 1], '  https://gateway.example.test/v1/  '],
         ] as const) {
           setter.call(input, value);
           input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1086,18 +1107,54 @@ describe('original provider onboarding', () => {
       expect(saved, container.textContent ?? '').toEqual([
         { machineId, configId: createdTasks[0]!.id },
       ]);
+      if (scenario === 'create-not-applied') {
+        const check = () =>
+          act(async () =>
+            Array.from(form.querySelectorAll('button'))
+              .find((b) => b.textContent === 'Check connection list')!
+              .click()
+          );
+        await check();
+        expect(form.textContent).toContain('Could not read connections');
+        expect(form.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(true);
+        listUnavailable = false;
+        await check();
+        expect(form.textContent).toContain('No matching endpoint');
+        expect(saved).toHaveLength(1);
+        expect((inputs[0] as HTMLInputElement).value).toBe('First Gateway');
+        await act(async () => form.requestSubmit());
+      }
+      if (scenario === 'create-unacknowledged') {
+        expect(form.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(true);
+        await act(async () =>
+          Array.from(form.querySelectorAll('button'))
+            .find((b) => b.textContent === 'Check connection list')!
+            .click()
+        );
+        expect(container.querySelector('form')).toBeNull();
+      }
       expect(container.textContent).toContain('First Gateway');
       expect(mounted.configs).toEqual([]);
       expect(mounted.authTargets).toEqual([]);
-      if (probeFails) {
+      if (catalogUnavailable || catalogStale) {
         expect(container.textContent).toContain('Endpoint saved');
         expect(container.querySelector('form')).toBeNull();
-        const close = Array.from(container.querySelectorAll('button')).find(
-          (button) => button.textContent?.trim() === 'Close'
+        catalogUnavailable = false;
+        catalogStale = false;
+        const retry = Array.from(container.querySelectorAll('button')).find(
+          (button) => button.textContent?.trim() === 'Reload sign-in methods'
         );
-        await act(async () => close?.click());
-        expect(saved).toHaveLength(1);
+        await act(async () => retry!.click());
+        expect(getHarness().authenticationStatus).toBe('ready');
+        expect(container.textContent).not.toContain('Endpoint saved');
       }
+      expect(
+        Array.from(container.querySelectorAll('button')).find(
+          (b) => b.textContent?.trim() === 'Add API key'
+        )?.disabled
+      ).toBe(false);
+      expect(getHarness().authenticationMethods).toContainEqual(method);
+      expect(saved).toHaveLength(scenario === 'create-not-applied' ? 2 : 1);
       await act(async () =>
         store.set(
           setupsAtom,
