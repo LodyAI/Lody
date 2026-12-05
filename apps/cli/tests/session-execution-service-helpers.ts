@@ -860,6 +860,7 @@ const runProductionSignedTurn = async (
         });
         const inputConfig = { prompt: 'hi', cliType: 'builtin', agentType: 'codex' };
         // The sending device signs what will run, stored in the row itself.
+        const ledgerPosition = view.length - 1;
         const intentSignature = yield* signExecutionIntent({
           kind: E2EE_INTENT_KIND.memberInput,
           genesis: genesis.genesis,
@@ -868,7 +869,9 @@ const runProductionSignedTurn = async (
           scope: sessionId,
           messageId: 'turn-user-1',
           contentDigest: Buffer.from(turnExecutionDigest({ inputConfig })!, 'hex'),
-          signer: originalSigner,
+          ledgerPosition,
+          ledgerHead: view.head,
+          signer: originalSigner.ledgerSigner,
         });
         const row = source.getList('history').insertContainer(0, new LoroMap());
         row.set('id', 'turn-user-1');
@@ -883,8 +886,10 @@ const runProductionSignedTurn = async (
             'e2eeIntent',
             encodeE2eeIntentRecord({
               kind: E2EE_INTENT_KIND.memberInput,
-              signer: originalSigner.publicKey.toBytes(),
-              signature: intentSignature.toBytes(),
+              signerDeviceId: originalSigner.deviceId,
+              ledgerPosition,
+              ledgerHead: view.head.toBytes(),
+              signature: intentSignature,
             })
           );
         source.commit();

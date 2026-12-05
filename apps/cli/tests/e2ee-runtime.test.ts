@@ -829,6 +829,7 @@ describe('machine E2EE local runtime', () => {
               wrapper,
             });
             const signer = yield* custody.openDevice(fixture.genesis);
+            const ledgerPosition = fixture.current.length - 1;
             const signature = yield* signExecutionIntent({
               kind: E2EE_INTENT_KIND.memberInput,
               genesis: fixture.genesis,
@@ -840,12 +841,16 @@ describe('machine E2EE local runtime', () => {
                 turnExecutionDigest({ inputConfig: input.inputConfig })!,
                 'hex'
               ),
-              signer,
+              ledgerPosition,
+              ledgerHead: fixture.current.head,
+              signer: signer.ledgerSigner,
             });
             return encodeE2eeIntentRecord({
               kind: E2EE_INTENT_KIND.memberInput,
-              signer: signer.publicKey.toBytes(),
-              signature: signature.toBytes(),
+              signerDeviceId: signer.deviceId,
+              ledgerPosition,
+              ledgerHead: fixture.current.head.toBytes(),
+              signature,
             });
           })
         );

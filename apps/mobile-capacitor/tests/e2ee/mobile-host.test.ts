@@ -765,7 +765,7 @@ it('assembles the real public host with native custody through approval, keys, c
     })
   );
   expect(declaration?.kind).toBe(E2EE_INTENT_KIND.scheduleDeclaration);
-  expect(declaration?.signature).toHaveLength(64);
+  expect(declaration?.signature).toHaveLength(96);
   // Machine sharing is the shared host every Web/mobile runtime carries (#4303, #4306).
   expect(first.runtime.readMachineSharing).toBeTypeOf('function');
   // Without a native iroh port the facade offers no route, so sends stay on Streams.

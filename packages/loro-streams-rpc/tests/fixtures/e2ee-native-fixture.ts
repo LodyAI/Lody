@@ -69,12 +69,28 @@ export function encryptedRpcFixture(options: { guest?: boolean; teammate?: boole
       originals: new E2eeRpcOriginals(join(directory, `${filename}.sqlite`)),
       ...(authorizeTarget ? { authorizeTarget } : {}),
       ledger: ledger.ledger,
-      signIntent: (request) =>
-        signExecutionIntent({
-          ...request,
-          genesis: ledger.context.genesis,
-          signer: (who === 'teammate' ? teammate : ledger[who]).signer,
-        }).pipe(Effect.map((signature) => signature.toBytes())),
+      signIntent: (request) => {
+        const actor = who === 'teammate' ? teammate : ledger[who];
+        return ledger.ledger().pipe(
+          Effect.flatMap((current) => {
+            const ledgerPosition = current.length - 1;
+            return signExecutionIntent({
+              ...request,
+              genesis: ledger.context.genesis,
+              ledgerPosition,
+              ledgerHead: current.head,
+              signer: actor.ledgerSigner,
+            }).pipe(
+              Effect.map((signature) => ({
+                signerDeviceId: actor.deviceId.toBytes(),
+                ledgerPosition,
+                ledgerHead: current.head.toBytes(),
+                signature,
+              }))
+            );
+          })
+        );
+      },
       binding: (resource) =>
         makeRealtimeContentBinding({
           genesis: ledger.context.genesis,
