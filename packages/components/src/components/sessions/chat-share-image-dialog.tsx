@@ -26,6 +26,12 @@ import { Button } from '@lody/ui/button';
 import { Slider } from '@/ui/slider';
 import { copyShareImage, exportShareImage } from '@/lib/share-image-export';
 import { usePlaintextCopy } from '@/hooks/use-plaintext-copy';
+import { useShareCardImages } from '@/hooks/use-share-card-images';
+import {
+  chatShareCardContentWidth,
+  type ChatShareCardImage,
+} from '@/components/share-card/chat-share-card';
+import type { ShareCardImageResolver } from '@/lib/share-card-images';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import {
@@ -611,6 +617,12 @@ export interface ChatShareImageDialogProps {
    */
   initialDestination?: ChatShareCardDestination;
   /**
+   * Injection seam for stories and tests: resolves share-card image references
+   * without the session image cache. The product never passes it and resolves
+   * through the current workspace's credentials.
+   */
+  imageResolver?: ShareCardImageResolver;
+  /**
    * The image reached its destination — copied, or actually written to disk. The
    * host ends the whole flow here, this surface and the selection behind it. It
    * does NOT fire for a dismissal or for a cancelled save dialog: backing out of
@@ -646,6 +658,7 @@ export function ChatShareImageDialog({
   messages,
   agentName,
   initialDestination,
+  imageResolver,
   onCompleted,
 }: ChatShareImageDialogProps) {
   const plaintextCopy = usePlaintextCopy(sourceRuntime, messages, open);
@@ -785,11 +798,44 @@ export function ChatShareImageDialog({
   const hasMessages = messages.length > 0;
   const dialogTitle = t('sessions.shareImage.dialogTitle', 'Share as image');
 
+  // Screenshots ride along as references; the hook resolves them into data
+  // URLs under the height budget and the memory ceilings. Failed references
+  // are simply absent, so the card keeps its prose.
+  const shareCardImages = useShareCardImages(messages, {
+    enabled: open && hasMessages,
+    sessionId: session?.id,
+    contentWidthPx: chatShareCardContentWidth(destination),
+    ...(imageResolver ? { resolver: imageResolver } : {}),
+  });
+  const cardMessages = useMemo(
+    () =>
+      messages.map((message) => {
+        const images: ChatShareCardImage[] = [];
+        for (const [index, image] of (message.images ?? []).entries()) {
+          const resolved = shareCardImages.images.get(`${message.id}:${index}:${image.imageId}`);
+          if (resolved)
+            images.push({
+              key: resolved.key,
+              src: resolved.src,
+              width: resolved.width,
+              height: resolved.height,
+            });
+        }
+        return {
+          id: message.id,
+          role: message.role,
+          text: message.text,
+          ...(images.length > 0 ? { images } : {}),
+        };
+      }),
+    [messages, shareCardImages.images]
+  );
+
   const preview = hasMessages ? (
     <FitPreview>
       <div ref={exportRef} {...stylex.props(styles.exportFrame)}>
         <ChatShareCard
-          messages={messages}
+          messages={cardMessages}
           title={session?.title?.trim() || undefined}
           destination={destination}
           mat={mat}
@@ -828,7 +874,7 @@ export function ChatShareImageDialog({
       variant="secondary"
       size={actionSize}
       onClick={() => void handleCopy()}
-      disabled={exporting || !hasMessages}
+      disabled={exporting || shareCardImages.pending || !hasMessages}
     >
       {operation === 'copy' ? (
         <Spinner size="small" label={null} />
@@ -848,7 +894,7 @@ export function ChatShareImageDialog({
       variant="primary"
       size={actionSize}
       onClick={() => void handleExport()}
-      disabled={exporting || !hasMessages}
+      disabled={exporting || shareCardImages.pending || !hasMessages}
     >
       {operation === 'export' ? (
         <Spinner size="small" label={null} />

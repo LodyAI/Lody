@@ -14,10 +14,22 @@ import {
 } from '../../style/theme-scale.stylex';
 import lodyLogo from '@/assets/lody-icon.png';
 
+export interface ChatShareCardImage {
+  /** Stable identity for the message+image pair. */
+  key: string;
+  /** Data URL; the capture pipeline serializes data URLs, never live refs. */
+  src: string;
+  width?: number;
+  height?: number;
+}
+
 export interface ChatShareCardMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  /** Already-resolved image data URLs, in message order. Unresolved or
+   * failed references are absent — the card never renders a placeholder. */
+  images?: ChatShareCardImage[];
 }
 
 /**
@@ -176,6 +188,18 @@ const LAYOUT: Record<ChatShareCardDestination, CardLayout> = {
   chat: { ...chatLayoutStyles, width: 360, exchangeGap: 24, replyGap: 12 },
   post: { ...postLayoutStyles, width: 560, exchangeGap: 28, replyGap: 14 },
 };
+
+/**
+ * The conversation band's content width per destination: the card width less
+ * its shared gutter. Image budget planning measures against this, because the
+ * display height of a screenshot depends on the width the card gives it.
+ */
+export function chatShareCardContentWidth(destination: ChatShareCardDestination): number {
+  // Gutters are `calc(var(--spacing) * n)` with --spacing = 4px: 5 => 20px,
+  // 7 => 28px, on both sides.
+  const gutter = destination === 'chat' ? 20 : 28;
+  return LAYOUT[destination].width - gutter * 2;
+}
 
 /**
  * The canvas the card is printed on. It is part of the exported image, not a
@@ -364,20 +388,48 @@ export function ChatShareCard({
                 : message.role === 'assistant' && previous.role === 'user'
                   ? layout.replyGap
                   : layout.exchangeGap;
+            const hasText = message.text.trim().length > 0;
+            const images = message.images ?? [];
             return (
               <div key={message.id} style={{ marginTop }}>
-                {message.role === 'user' ? (
-                  <div {...stylex.props(styles.prompt, layout.promptRadius, layout.promptPad)}>
-                    <div
-                      className={stylex.props(styles.promptText).className}
-                      style={{ fontSize: BODY_FONT_SIZE }}
-                    >
-                      {message.text}
+                {hasText ? (
+                  message.role === 'user' ? (
+                    <div {...stylex.props(styles.prompt, layout.promptRadius, layout.promptPad)}>
+                      <div
+                        className={stylex.props(styles.promptText).className}
+                        style={{ fontSize: BODY_FONT_SIZE }}
+                      >
+                        {message.text}
+                      </div>
                     </div>
+                  ) : (
+                    <MarkdownRenderer
+                      text={message.text}
+                      size={BODY_FONT_SIZE}
+                      isStreaming={false}
+                    />
+                  )
+                ) : null}
+                {images.length > 0 ? (
+                  <div
+                    {...stylex.props(styles.messageImages)}
+                    style={hasText ? { marginTop: layout.replyGap } : undefined}
+                  >
+                    {images.map((image) => (
+                      <img
+                        key={image.key}
+                        src={image.src}
+                        alt=""
+                        {...stylex.props(styles.messageImage)}
+                        style={
+                          image.width && image.height
+                            ? { aspectRatio: `${image.width} / ${image.height}` }
+                            : undefined
+                        }
+                      />
+                    ))}
                   </div>
-                ) : (
-                  <MarkdownRenderer text={message.text} size={BODY_FONT_SIZE} isStreaming={false} />
-                )}
+                ) : null}
               </div>
             );
           })}
@@ -498,6 +550,18 @@ const styles = stylex.create({
     lineHeight: '1.55',
     overflowWrap: 'anywhere',
     color: themeColors.foreground,
+  },
+  /** Screenshots attached to a turn: full content width, natural aspect. */
+  messageImages: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+  },
+  messageImage: {
+    display: 'block',
+    width: '100%',
+    height: 'auto',
+    borderRadius: themeRadius.md,
   },
   /** The caption band, camera-style: the runtime on the left, its parameters
       and the capture date on the right. */

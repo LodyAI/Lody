@@ -1,7 +1,7 @@
 # Chat image selection and export
 
 Status: draft
-Translation: current
+Translation: stale
 
 [中文](chat-share-image.zh.md)
 
@@ -10,9 +10,10 @@ as one image card, then save it as PNG. Selection belongs to the chat surface;
 the preview owns the capture. This feature operates locally and does not publish
 the conversation.
 
-The selection unit is a persisted user or assistant message with prose. A folded
+The selection unit is a persisted user or assistant message. A folded
 assistant turn remains one selectable message even when it occupies multiple
-virtual rows. Mouse drag, Shift range extension, Ctrl/Command inversion, and
+virtual rows. An image-only turn is selectable too, so a selected screenshot
+still shares. Mouse drag, Shift range extension, Ctrl/Command inversion, and
 edge scrolling preserve chronological order. Cancelling selection restores the
 composer. Dismissing the preview retains the selection, so it can be reopened and
 adjusted, but finishing the share ends the whole flow: once the image is on the
@@ -26,13 +27,25 @@ selection under someone who did that would throw away work still in hand. The
 export reports whether it actually saved rather than merely whether it failed,
 which is what lets the two be told apart.
 
-The card displays prose, while its approximate token count includes stored
+The card displays the prose of its selected messages and the screenshots
+attached to them, while its approximate token count includes stored
 thinking, plans, and textual tool input/output from selected messages. This is
 not billed usage and cannot account for unavailable output or repeated context.
 The model label comes from the last selected assistant message's recorded model,
 not the current composer. Multiple-model aggregation is outside this scope.
 Custom runtimes use the current session configuration's display name. The date
 remains the session creation date; elapsed runtime is not displayed.
+
+Attached screenshots render at the card's content width in message order, at
+their natural aspect. They resolve as thumbnails before the card is drawn, under
+two budgets that keep a selection full of screenshots from exhausting memory: a
+total display-height budget decided before fetching, so images that cannot fit
+are never loaded, and per-image and card-wide decoded-pixel and encoded-byte
+ceilings applied after loading, with oversized sources downscaled and overflow
+dropped. Every failure mode — unavailable reference, load error, budget
+overflow — hides that image and keeps the rest of the card: a share image is
+reading material, and one missing screenshot must not fail the export. Nothing
+marks a hidden image; the card simply reads as if it were never there.
 
 The card is a fixed template. Its bands, their order, their gutters and their
 type scale are the same on every card, and the preview offers four choices, none
@@ -146,10 +159,12 @@ handset, with the same preview, the same control and the same actions in both.
 
 Evidence: [selection tests](../packages/components/tests/message-selection.test.tsx),
 [metadata tests](../packages/shared/tests/conversation-markdown.test.ts), and
-[export tests](../packages/components/tests/share-image-export.test.ts), and
+[image resolution and budget tests](../packages/components/tests/share-card-images.test.ts),
+and [export tests](../packages/components/tests/share-image-export.test.ts), and
 [interactive story](../packages/components/src/stories/SessionConversationPage.stories.tsx),
 and [card stories](../packages/components/src/stories/ChatShareCard.stories.tsx)
-covering both forms in both palettes. The redesign is recorded in
+covering both forms in both palettes, including attached screenshots. The
+redesign is recorded in
 [its note](../.agents/notes/implemented/feature/2026-09-14-chat-share-card-fixed-template.md).
 This draft does not claim visual acceptance.
 
