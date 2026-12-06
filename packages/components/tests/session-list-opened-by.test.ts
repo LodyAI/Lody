@@ -102,6 +102,78 @@ describe('session group opened-by tree', () => {
     expect(visible).toHaveLength(MAX_VISIBLE_SESSIONS);
     expect(visible).not.toContain('opened');
   });
+
+  it('detaches parentConversationId=null rows to top-level and own workspace group while keeping provenance', () => {
+    const parentMeta: SessionMeta = {
+      id: 'parent' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      cliType: 'builtin',
+      agentType: 'codex',
+      createdAt: '2026-04-22T09:00:00.000Z',
+      lastMessageAt: 1000,
+      project: { kind: 'github', repoFullName: 'org/repo-a' },
+    };
+    const detachedMeta: SessionMeta = {
+      id: 'detached' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      cliType: 'builtin',
+      agentType: 'codex',
+      createdAt: '2026-04-22T09:05:00.000Z',
+      lastMessageAt: 2000,
+      openedBySessionId: 'parent' as SessionId,
+      parentConversationId: null,
+      project: { kind: 'github', repoFullName: 'org/repo-b' },
+    };
+    const attachedMeta: SessionMeta = {
+      id: 'attached' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      cliType: 'builtin',
+      agentType: 'codex',
+      createdAt: '2026-04-22T09:10:00.000Z',
+      lastMessageAt: 3000,
+      parentConversationId: 'parent' as SessionId,
+      project: { kind: 'github', repoFullName: 'org/repo-b' },
+    };
+    const all = [parentMeta, detachedMeta, attachedMeta];
+    const rows = buildSessionListRows(
+      all,
+      { scope: 'my', currentUserId: 'user-1', defaultTitle: 'Untitled' },
+      all
+    );
+    const detachedRow = rows.find((row) => row.sessionId === 'detached')!;
+    const attachedRow = rows.find((row) => row.sessionId === 'attached')!;
+    expect(detachedRow.openedBySessionId).toBe('parent');
+    expect(detachedRow.openerRootSessionId).toBe('parent');
+    expect(detachedRow.openedByRowSessionId).toBeNull();
+    expect(attachedRow.openedBySessionId).toBeNull();
+    expect(attachedRow.openerRootSessionId).toBeNull();
+    expect(attachedRow.openedByRowSessionId).toBe('parent');
+
+    const placed = placeWorkspaceSessionsWithOpeners(
+      {
+        chatSessions: [],
+        repoSessions: rows,
+        projectGroupSessions: [],
+        localProjectSessionsByKey: new Map(),
+      } satisfies WorkspaceSidebarGroups,
+      {
+        sessions: all,
+        isRenderedLocalProject: () => false,
+        resolveOpenerRowId: (id) => id ?? null,
+        toTaskRows: () => [],
+        latestMessageAt: (s) => s.lastMessageAt ?? 0,
+      }
+    );
+    expect(placed.repoSessions.find((r) => r.sessionId === 'detached')?.repoFullName).toBe(
+      'org/repo-b'
+    );
+    expect(placed.repoSessions.find((r) => r.sessionId === 'attached')?.repoFullName).toBe(
+      'org/repo-a'
+    );
+  });
 });
 
 describe('SessionList opened-by rendering', () => {
@@ -316,6 +388,100 @@ describe('SessionList opened-by rendering', () => {
     });
 
     expect(container?.querySelector('[data-sidebar-session-id="opened-1"]')).toBeNull();
+  });
+
+  it('aggregates hidden child failure, waiting, and working priority onto a folded opener row', () => {
+    // Failed child surfaces failed-turn indicator and summary label on a quiet folded opener.
+    renderList(
+      [
+        makeRow({ sessionId: 'opener', latestMessageAt: '2026-04-22T10:00:00.000Z' }),
+        makeRow({
+          sessionId: 'child-failed',
+          openedBySessionId: 'opener',
+          hasFailedTurn: true,
+          latestMessageAt: '2026-04-22T09:30:00.000Z',
+        }),
+      ],
+      { opener: true }
+    );
+    const failedIndicator = container?.querySelector(
+      '[data-sidebar-session-id="opener"] [data-session-row-indicator]'
+    );
+    expect(failedIndicator).not.toBeNull();
+    expect(failedIndicator?.getAttribute('data-session-failed-turn')).toBe('');
+    expect(failedIndicator?.getAttribute('aria-label')).toContain('1 failed');
+
+    // Waiting outranks failed: `data-session-failed-turn` must not be stamped when waiting wins.
+    flushSync(() => root?.unmount());
+    container?.remove();
+    renderList(
+      [
+        makeRow({ sessionId: 'opener', latestMessageAt: '2026-04-22T10:00:00.000Z' }),
+        makeRow({
+          sessionId: 'child-failed',
+          openedBySessionId: 'opener',
+          hasFailedTurn: true,
+          latestMessageAt: '2026-04-22T09:30:00.000Z',
+        }),
+        makeRow({
+          sessionId: 'child-waiting',
+          openedBySessionId: 'opener',
+          isWaitingPermission: true,
+          latestMessageAt: '2026-04-22T09:40:00.000Z',
+        }),
+      ],
+      { opener: true }
+    );
+    const mixedIndicator = container?.querySelector(
+      '[data-sidebar-session-id="opener"] [data-session-row-indicator]'
+    );
+    expect(mixedIndicator?.hasAttribute('data-session-failed-turn')).toBe(false);
+    expect(mixedIndicator?.getAttribute('aria-label')).toContain('1 waiting for approval');
+    expect(mixedIndicator?.getAttribute('aria-label')).toContain('1 failed');
+
+    // Parent's own higher-priority `working` is not overwritten by a lower-priority folded child `failedTurn`.
+    flushSync(() => root?.unmount());
+    container?.remove();
+    renderList(
+      [
+        makeRow({
+          sessionId: 'opener',
+          isWorking: true,
+          latestMessageAt: '2026-04-22T10:00:00.000Z',
+        }),
+        makeRow({
+          sessionId: 'child-failed',
+          openedBySessionId: 'opener',
+          hasFailedTurn: true,
+          latestMessageAt: '2026-04-22T09:30:00.000Z',
+        }),
+      ],
+      { opener: true }
+    );
+    const workingOpenerIndicator = container?.querySelector(
+      '[data-sidebar-session-id="opener"] [data-session-row-indicator]'
+    );
+    expect(workingOpenerIndicator).not.toBeNull();
+    expect(workingOpenerIndicator?.hasAttribute('data-session-failed-turn')).toBe(false);
+    expect(workingOpenerIndicator?.getAttribute('aria-label')).toBeNull();
+
+    // Quiet hidden children keep the folded opener row quiet.
+    flushSync(() => root?.unmount());
+    container?.remove();
+    renderList(
+      [
+        makeRow({ sessionId: 'opener', latestMessageAt: '2026-04-22T10:00:00.000Z' }),
+        makeRow({
+          sessionId: 'child-quiet',
+          openedBySessionId: 'opener',
+          latestMessageAt: '2026-04-22T09:30:00.000Z',
+        }),
+      ],
+      { opener: true }
+    );
+    expect(
+      container?.querySelector('[data-sidebar-session-id="opener"] [data-session-row-indicator]')
+    ).toBeNull();
   });
 });
 

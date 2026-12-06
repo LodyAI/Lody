@@ -7966,5 +7966,16 @@
   "bugReport.nativeDiagnosticsPreview": "Показать, что будет отправлено",
   "bugReport.nativeDiagnosticsUploading": "Диагностика нативного движка загружается. Это окно можно закрыть.",
   "bugReport.nativeDiagnosticsFailed": "Отчёт сохранён, но диагностику нативного движка приложить не удалось. Повторите попытку.",
-  "bugReport.nativeDiagnosticsUploaded": "Диагностика нативного движка загружена."
+  "bugReport.nativeDiagnosticsUploaded": "Диагностика нативного движка загружена.",
+  "sidebar.groupActivity.failedTurn": "{{count}} с ошибкой",
+  "sessions.contextMenu.setParentConversation": "Выбрать родительский диалог…",
+  "sessions.contextMenu.changeParentConversation": "Изменить родительский диалог…",
+  "sessions.contextMenu.detachFromParent": "Отделить как самостоятельный",
+  "sessions.relations.changeParent": "Родитель…",
+  "sessions.parentPicker.setTitle": "Выбрать родительский диалог",
+  "sessions.parentPicker.changeTitle": "Изменить родительский диалог",
+  "sessions.parentPicker.searchPlaceholder": "Поиск диалогов…",
+  "sessions.parentPicker.noMatches": "Подходящие диалоги не найдены",
+  "sessions.parentPicker.empty": "Нет подходящих родительских диалогов",
+  "sessions.parentPicker.saveFailed": "Не удалось обновить родительский диалог."
 }

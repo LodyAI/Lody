@@ -7824,5 +7824,16 @@
   "bugReport.nativeDiagnosticsPreview": "Afficher ce qui sera envoyé",
   "bugReport.nativeDiagnosticsUploading": "Les diagnostics du moteur natif sont en cours d’envoi. Vous pouvez fermer cette fenêtre.",
   "bugReport.nativeDiagnosticsFailed": "Votre rapport est enregistré, mais les diagnostics du moteur natif n’ont pas pu être joints. Réessayez.",
-  "bugReport.nativeDiagnosticsUploaded": "Les diagnostics du moteur natif ont été envoyés."
+  "bugReport.nativeDiagnosticsUploaded": "Les diagnostics du moteur natif ont été envoyés.",
+  "sidebar.groupActivity.failedTurn": "{{count}} en échec",
+  "sessions.contextMenu.setParentConversation": "Définir la conversation parente…",
+  "sessions.contextMenu.changeParentConversation": "Changer la conversation parente…",
+  "sessions.contextMenu.detachFromParent": "Détacher en conversation indépendante",
+  "sessions.relations.changeParent": "Parente…",
+  "sessions.parentPicker.setTitle": "Définir la conversation parente",
+  "sessions.parentPicker.changeTitle": "Changer la conversation parente",
+  "sessions.parentPicker.searchPlaceholder": "Rechercher des conversations…",
+  "sessions.parentPicker.noMatches": "Aucune conversation correspondante",
+  "sessions.parentPicker.empty": "Aucune conversation parente éligible",
+  "sessions.parentPicker.saveFailed": "Impossible de mettre à jour la conversation parente."
 }

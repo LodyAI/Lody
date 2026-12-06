@@ -4,7 +4,8 @@
 
 Discover archive/restore/delete from one ready Repo snapshot, never UI caches.
 Archive uses `collectSessionArchiveTargets`; restore/delete keep direct containment.
-Exact deletion bypasses discovery: [relations](../../specs/session-relations.md).
+Exact deletion bypasses discovery: [relations](../../specs/session-relations.md),
+[parent/unread contracts](src/AGENTS.md#session-relations-and-unread).
 
 Snapshot compression is available only through `@lody/shared/streams-snapshot-codec`. Keep its runtime imports out of the shared root so Convex isolate bundles can use protocol helpers without loading Node compression dependencies.
 

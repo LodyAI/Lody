@@ -469,6 +469,7 @@ export const SessionHistoryInputConfigSchema = ACPTurnConfigSchema.partial()
   .extend({
     _lodyDeliveryKind: SessionHistoryDeliveryKindSchema.optional(),
     _lodyAutomation: automationOriginSchema.optional(),
+    _lodyStandaloneCreate: z.literal(true).optional(),
   })
   .strip();
 
@@ -615,6 +616,10 @@ export const normalizeSessionTurnInputConfig = (
   const deliveryKind = maybeParseField(SessionHistoryDeliveryKindSchema, record._lodyDeliveryKind);
   if (deliveryKind !== undefined) {
     normalized._lodyDeliveryKind = deliveryKind;
+  }
+
+  if (record._lodyStandaloneCreate === true) {
+    normalized._lodyStandaloneCreate = true;
   }
 
   const looseParsed = LooseSessionTurnInputConfigSchema.safeParse(record);

@@ -109,6 +109,7 @@ import {
   SquareArrowOutUpRight,
   Timer,
   Trash2,
+  Unlink,
   Users,
   X,
 } from 'lucide-react';
@@ -341,6 +342,8 @@ import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { RenameSessionDialog, type RenameSessionDialogTarget } from './rename-session-dialog';
+import { useOpenParentConversationPicker } from './parent-conversation-picker-dialog';
+import { resolveSidebarLogicalParentRowId } from '@/lib/session-opened-by-tree';
 import {
   unlinkSessionPullRequestFromUi,
   type SessionPullRequestLinksProps,
@@ -1555,6 +1558,7 @@ export function SessionHeaderMenu({
   forkWorktreeAvailability = 'hidden',
   onForkMenuOpen,
   onRename,
+  onSetParentConversation,
   onSnooze,
   onSettle,
   onMoveToFocus,
@@ -1596,6 +1600,8 @@ export function SessionHeaderMenu({
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
   onForkMenuOpen?: () => void;
   onRename?: () => void | Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  onSetParentConversation?: (parentConversationId: SessionId | null) => void | Promise<void>;
   onSnooze?: (snoozedUntil: number) => void | Promise<void>;
   onSettle?: () => void | Promise<void>;
   onMoveToFocus?: () => void | Promise<void>;
@@ -1642,6 +1648,11 @@ export function SessionHeaderMenu({
   const isArchived = !!session.isArchived;
   const [customSnoozeTarget, setCustomSnoozeTarget] = useState<CustomSnoozeDialogTarget | null>(
     null
+  );
+  const openParentPicker = useOpenParentConversationPicker();
+  const currentParentId = resolveSidebarLogicalParentRowId(session) as SessionId | null;
+  const canEditParentConversation = Boolean(
+    !readOnly && !isArchived && !session.parentSessionId && onSetParentConversation
   );
   const statusNow = new Date(getServerNow());
   const statusGroup = statusViewTier(
@@ -2008,6 +2019,46 @@ export function SessionHeaderMenu({
           )}
 
           {openedByRelationRows}
+
+          {canEditParentConversation ? (
+            <>
+              <Menu.Item
+                xstyle={styles.headerMenuItem}
+                icon={GitBranchPlus}
+                onClick={() =>
+                  openParentPicker({
+                    sessionId: session.id,
+                    sessionTitle: session.title ?? '',
+                    onSelectParent: onSetParentConversation
+                      ? async (_id, parentId) => {
+                          await onSetParentConversation(parentId);
+                        }
+                      : undefined,
+                  })
+                }
+              >
+                {currentParentId
+                  ? t(
+                      'sessions.contextMenu.changeParentConversation',
+                      'Change parent conversation…'
+                    )
+                  : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…')}
+              </Menu.Item>
+              {currentParentId ? (
+                <Menu.Item
+                  xstyle={styles.headerMenuItem}
+                  icon={Unlink}
+                  onClick={() => {
+                    void Promise.resolve(onSetParentConversation?.(null)).catch((error: unknown) =>
+                      toast.error(error instanceof Error ? error.message : String(error))
+                    );
+                  }}
+                >
+                  {t('sessions.contextMenu.detachFromParent', 'Detach as standalone')}
+                </Menu.Item>
+              ) : null}
+            </>
+          ) : null}
 
           {/* The header pill is the primary launcher; the menu lists it only
               while the narrow-page container query hides that pill. Opening the
@@ -3033,15 +3084,15 @@ export const SessionChatInterface = memo(
     const isChildSession = isChildTab || !!session.parentSessionId;
     const inFlightHistoryAgentConfigId = useMemo(
       () =>
-        conversationView
-          ? resolveInFlightTurnAgentConfigId(conversationView, session)
-          : undefined,
+        conversationView ? resolveInFlightTurnAgentConfigId(conversationView, session) : undefined,
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [conversationVersion, conversationView, session]
     );
     const agentSwitch = useSessionAgentSwitch({
       session,
-      pendingSendAgentConfigId: hasPendingConfig ? sessionConversationConfig.agentConfigId : undefined,
+      pendingSendAgentConfigId: hasPendingConfig
+        ? sessionConversationConfig.agentConfigId
+        : undefined,
       mq: sessionDoc?.mq,
       inFlightHistoryAgentConfigId,
       hasPendingConfig,
@@ -3601,6 +3652,7 @@ export const SessionChatInterface = memo(
       requestSessionSteer,
       touchSessionActivity,
       transferSessionOwner,
+      setSessionParentConversation,
       setTreeCollaborationStopped,
       updateSessionMetadata,
       snoozeSession,
@@ -4998,6 +5050,7 @@ export const SessionChatInterface = memo(
       const surfaceVisible = isVisible && !preparingWindow;
       const lastMessageAt = getEffectiveSessionLastMessageAt({
         lastMessageAt: parseTimestamp(session.lastMessageAt),
+        unreadMessageAt: parseTimestamp(session.unreadMessageAt),
         snoozedUntil: parseTimestamp(session.snoozedUntil),
       });
       const lastReadAt = parseTimestamp(session.lastReadAt);
@@ -5072,6 +5125,7 @@ export const SessionChatInterface = memo(
       session.lastFailedUserMsgId,
       session.lastHandledUserMsgId,
       session.lastMessageAt,
+      session.unreadMessageAt,
       session.lastReadAt,
       session.lastSeenFailedUserMsgId,
       session.parentSessionId,
@@ -8177,6 +8231,12 @@ export const SessionChatInterface = memo(
                   });
                 }
         }
+        onSetParentConversation={
+          headerSharing?.access !== 'read' && !session.parentSessionId && !session.isArchived
+            ? (parentConversationId) =>
+                setSessionParentConversation(session.id, parentConversationId)
+            : undefined
+        }
         onSnooze={
           statusViewWritable && headerSharing?.access !== 'read'
             ? (snoozedUntil) =>
@@ -8763,6 +8823,7 @@ export const SessionChatInterface = memo(
                           hasSessionRelations ? (
                             <CurrentSessionRelationsChip
                               sessionId={session.id}
+                              readOnly={headerSharing?.access === 'read'}
                               onOpenSession={handleOpenRelatedSession}
                             />
                           ) : undefined
