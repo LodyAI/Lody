@@ -40,6 +40,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   e2eeSessionEditAndResend: 'e2eeSessionEditAndResend',
   e2eeRemoteControl: 'e2eeRemoteControl',
   e2eeRoostHistory: 'e2eeRoostHistory',
+  e2eeRoostStreams: 'e2eeRoostStreams',
   acpAuthenticationMethodSelection: 'acpAuthenticationMethodSelection',
   localProjectRemoval: 'localProjectRemoval',
   localProjectCreateDirectory: 'localProjectCreateDirectory',
@@ -104,6 +105,8 @@ export const E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `E2EE_REMOTE_CONTROL_METHODS` (`e2ee-rpc.ts`). */
 export const E2EE_ROOST_HISTORY_PROTOCOL_VERSION = 1;
 export const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION = 1;
+/** Encrypted workspace Roost history syncs directly over `lody-ec` Streams (`LSCE v2` `roost-update`). */
+export const E2EE_ROOST_STREAMS_PROTOCOL_VERSION = 1;
 export const SESSION_DIRECTORY_LISTING_PROTOCOL_VERSION = 1;
 
 export const OPERATION_INBOX_PROTOCOL_VERSION = 2;
@@ -507,6 +510,17 @@ export function machineSupportsSessionHistoryProtocol(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionHistory,
     SESSION_HISTORY_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the target daemon syncs encrypted Roost history over `lody-ec` Streams (`LSCE v2`). */
+export function machineSupportsE2eeRoostStreams(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.e2eeRoostStreams,
+    E2EE_ROOST_STREAMS_PROTOCOL_VERSION
   );
 }
 

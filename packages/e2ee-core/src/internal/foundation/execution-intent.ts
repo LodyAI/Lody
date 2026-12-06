@@ -6,7 +6,7 @@ import { ValidationError } from './errors';
 
 const domain = new TextEncoder().encode('lody-e2ee/execution-intent/v2\0');
 const MAX_FIELD_BYTES = 1024;
-const kinds = new Set([1, 2, 3]);
+const kinds = new Set([1, 2, 3, 4]);
 
 /**
  * What one execution intent v2 signature binds (formats-v1 §14.1): the message,
@@ -14,12 +14,12 @@ const kinds = new Set([1, 2, 3]);
  * Never binds a document operation, frame or epoch.
  */
 export interface ExecutionIntent {
-  /** 1 member input, 2 machine input, 3 schedule declaration. */
+  /** 1 member input, 2 machine input, 3 schedule declaration, 4 permission response. */
   readonly kind: number;
   readonly genesis: Bytes.GenesisHash;
   readonly workspaceId: string;
   readonly targetMachineId: string;
-  /** Session for inputs, schedule for declarations. */
+  /** Session for inputs and permission responses, schedule for declarations. */
   readonly scope: string;
   readonly messageId: string;
   /** SHA-256 of the canonical content that will run. */
@@ -41,7 +41,7 @@ function executionIntentEncoding(input: ExecutionIntent) {
       typeof input.ledgerPosition !== 'number' ||
       !Number.isSafeInteger(input.ledgerPosition) ||
       input.ledgerPosition < 0 ||
-      ((input.kind === 1 || input.kind === 2) &&
+      ((input.kind === 1 || input.kind === 2 || input.kind === 4) &&
         (typeof input.targetMachineId !== 'string' || input.targetMachineId.length === 0))
     )
       return yield* Result.fail(new ValidationError({ code: 'canonical' }));
