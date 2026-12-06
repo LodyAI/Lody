@@ -260,9 +260,11 @@ export function makePersonalCloudAccountPairingPorts(
         return (
           accountId: string,
           workspaceId: string,
-          genesis: Bytes.GenesisHash
+          genesis: Bytes.GenesisHash,
+          credential?: string
         ): LedgerJoinSource['Service'] => {
-          const key = `${accountId}:${workspaceId}:${Array.from(genesis.toBytes(), (b) => b.toString(16).padStart(2, '0')).join('')}`;
+          const cred = credential ?? '';
+          const key = `${accountId}:${workspaceId}:${Array.from(genesis.toBytes(), (b) => b.toString(16).padStart(2, '0')).join('')}:${cred}`;
           let source = sources.get(key);
           if (!source) {
             source = makePersonalCloudNetwork({
@@ -274,7 +276,7 @@ export function makePersonalCloudAccountPairingPorts(
                 : {}),
               ...(input.retryBackoffMs ? { retryBackoffMs: input.retryBackoffMs } : {}),
               ...(input.snapshotRoutes ? { snapshotRoutes: input.snapshotRoutes } : {}),
-            }).ledger('').join;
+            }).ledger(cred).join;
             sources.set(key, source);
           }
           return source;

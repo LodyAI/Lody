@@ -1405,6 +1405,11 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           acceptAccountCheckpoint: (input) => checked(requester.acceptAccountCheckpoint!(input)),
         }
       : {}),
+    ...(requester.deviceCredential
+      ? {
+          deviceCredential: () => checked(requester.deviceCredential!()),
+        }
+      : {}),
   };
   const exposed = Object.assign(runtime, { accountRequester });
   requesters.set(exposed, accountRequester);

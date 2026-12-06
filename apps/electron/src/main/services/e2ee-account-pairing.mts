@@ -257,7 +257,7 @@ export function makeDesktopAccountPairing(input: {
     filter?: AccountPairingApproverFilter
   ) => Effect.Effect<readonly AccountPairingApproverWorkspace[], unknown>
   requesterWorkspaces: (
-    hints?: unknown,
+    hints?: readonly { workspaceId: string; name: string; genesisHash: string }[],
     filter?: AccountPairingRequesterFilter
   ) => Effect.Effect<readonly AccountPairingRequesterWorkspace[], unknown>
   locallyJoinedWorkspaces?: (

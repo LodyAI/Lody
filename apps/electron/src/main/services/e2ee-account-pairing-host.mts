@@ -51,7 +51,11 @@ export interface AccountPairingCloud {
   appendRecordsBatch?(
     items: E2eeAppendRecordRequest[]
   ): Effect.Effect<E2eeWorkspaceBatchReply<E2eeAppendRecordReply>, unknown>
-  joinSource?(workspaceId: string, genesis: Bytes.GenesisHash): LedgerJoinSource['Service']
+  joinSource?(
+    workspaceId: string,
+    genesis: Bytes.GenesisHash,
+    access?: { readonly credential?: string; readonly cliToken?: string }
+  ): LedgerJoinSource['Service']
   /** Key-round services for one device, bound to the current signed-in client. */
   keyServices(access: E2eeDeviceAccess): Effect.Effect<KeyRoundServices, unknown>
   pairingSubmit(
@@ -639,15 +643,45 @@ export function makeDesktopAccountPairingWorkspaces(
     }
   }
 
+  const localCredential = (workspaceId: string) =>
+    transient(
+      workspaceId,
+      owner(workspaceId, (current) => current.bootstrap.deviceCredential(workspaceId))
+    ).pipe(Effect.orElseSucceed(() => undefined))
+
   let activeFilter: AccountPairingRequesterFilter | undefined
   const portableRequester = makePortableAccountPairingRequester({
     accountId: input.accountId,
     workspaces: input.workspaces,
-    history: (request) => cloud.history(request),
+    history: (request) =>
+      Effect.flatMap(
+        request.credential
+          ? Effect.succeed(request.credential)
+          : localCredential(request.workspaceId),
+        (credential) => cloud.history(credential ? { ...request, credential } : request)
+      ),
     ...(cloud.historyBatch ? { historyBatch: cloud.historyBatch } : {}),
     ...(cloud.joinSource
       ? {
-          joinSource: (workspaceId, genesis) => cloud.joinSource!(workspaceId, genesis)
+          joinSource: (workspaceId, genesis) =>
+            ({
+              readRecords: (fromIndex, limit) =>
+                Effect.flatMap(localCredential(workspaceId), (credential) =>
+                  cloud.joinSource!(
+                    workspaceId,
+                    genesis,
+                    credential ? { credential } : undefined
+                  ).readRecords(fromIndex, limit)
+                ),
+              readSnapshot: (stateDigest, budget) =>
+                Effect.flatMap(localCredential(workspaceId), (credential) =>
+                  cloud.joinSource!(
+                    workspaceId,
+                    genesis,
+                    credential ? { credential } : undefined
+                  ).readSnapshot(stateDigest, budget)
+                )
+            }) satisfies LedgerJoinSource['Service']
         }
       : {}),
     verifyHistory: verifyMemberHistory,

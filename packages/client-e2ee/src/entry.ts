@@ -103,7 +103,8 @@ export interface PersonalEntryOptions {
       readonly joinSource?: (
         accountId: string,
         workspaceId: string,
-        genesis: Bytes.GenesisHash
+        genesis: Bytes.GenesisHash,
+        credential?: string
       ) => LedgerJoinSource['Service'];
     };
     /** Observes the background key delivery the shared approver starts after each
@@ -1152,12 +1153,42 @@ export function personalEntry(options: PersonalEntryOptions) {
           ...(configured.onKeyDelivery ? { onKeyDelivery: configured.onKeyDelivery } : {}),
           ...(configured.keyDeliveryRetry ? { keyDeliveryRetry: configured.keyDeliveryRetry } : {}),
         });
+        const localRequesterCredential = (workspaceId: string) =>
+          Effect.gen(function* () {
+            const pin = yield* options.pins
+              .read(owner, workspaceId)
+              .pipe(Effect.catch(() => Effect.succeed(null)));
+            if (!pin || pin.phase !== 'ready') return undefined;
+            const opened = yield* Effect.tryPromise({
+              try: () => get(workspaceId),
+              catch: (error) => error,
+            }).pipe(Effect.catch(() => Effect.succeed(null)));
+            if (!opened) return undefined;
+            const requester = personalRuntimeAccountRequester(opened.runtime);
+            if (!requester?.deviceCredential) return undefined;
+            return (
+              (yield* requester
+                .deviceCredential()
+                .pipe(Effect.catch(() => Effect.succeed(null)))) ?? undefined
+            );
+          });
         let includeReadyRequester = false;
         const portableRequester = configured.requester
           ? makePortableAccountPairingRequester({
               accountId: owner,
               workspaces: () => requesterHints,
-              history: (request) => bounded(() => configured.requester!.history(request)),
+              history: (request) =>
+                Effect.flatMap(
+                  request.credential
+                    ? Effect.succeed(request.credential)
+                    : localRequesterCredential(request.workspaceId),
+                  (credential) =>
+                    bounded(() =>
+                      configured.requester!.history(
+                        credential ? { ...request, credential } : request
+                      )
+                    )
+                ),
               ...(configured.requester.historyBatch
                 ? {
                     historyBatch: (items: E2eeWorkspaceHistoryRequest[]) =>
@@ -1167,7 +1198,26 @@ export function personalEntry(options: PersonalEntryOptions) {
               ...(configured.requester.joinSource
                 ? {
                     joinSource: (workspaceId: string, genesis: Bytes.GenesisHash) =>
-                      configured.requester!.joinSource!(owner, workspaceId, genesis),
+                      ({
+                        readRecords: (fromIndex, limit) =>
+                          Effect.flatMap(localRequesterCredential(workspaceId), (credential) =>
+                            configured.requester!.joinSource!(
+                              owner,
+                              workspaceId,
+                              genesis,
+                              credential
+                            ).readRecords(fromIndex, limit)
+                          ),
+                        readSnapshot: (stateDigest, budget) =>
+                          Effect.flatMap(localRequesterCredential(workspaceId), (credential) =>
+                            configured.requester!.joinSource!(
+                              owner,
+                              workspaceId,
+                              genesis,
+                              credential
+                            ).readSnapshot(stateDigest, budget)
+                          ),
+                      }) satisfies LedgerJoinSource['Service'],
                   }
                 : {}),
               host: (workspaceId, suppliedHint) =>

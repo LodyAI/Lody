@@ -1590,6 +1590,22 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         )
       ),
     scope: platform.scope,
+    deviceCredential: () =>
+      run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const current = yield* installations.read();
+            if (!current) return null;
+            const { own } = yield* accountOriginals(current);
+            if (!own) return null;
+            const { prepared, opened } = yield* prepareRetainedScoped(own);
+            if (opened) return toHex(opened.credential);
+            return yield* withIdentity(prepared, (identity) =>
+              Effect.succeed(toHex(identity.credential))
+            );
+          }).pipe(Effect.catch(() => Effect.succeed(null)))
+        )
+      ),
     capabilities: Object.freeze({
       rpc: !!platform.rpc,
       iroh: !!(platform.rpc && platform.iroh),

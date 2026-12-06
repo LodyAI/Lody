@@ -2612,6 +2612,53 @@ void test('desktop account pairing host recovers locally activated sibling on co
     ),
     [{ workspaceId: f.workspaceId, genesisHex }]
   )
+
+  const expectedCredential = await Effect.runPromise(
+    newDevice.bootstrap.deviceCredential(f.workspaceId)
+  )
+  const seenAccess = []
+  const workspacesWithBoundJoinSource = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [],
+    localWorkspaceIds: () => [f.workspaceId],
+    cloud: {
+      ...cloud,
+      joinSource: (wsId, _genesis, access) => ({
+        readRecords: () => {
+          seenAccess.push({ wsId, credential: access?.credential })
+          if (access?.credential !== expectedCredential) {
+            return Effect.fail(new Error('e2ee_network'))
+          }
+          return Effect.fail(new Error('e2ee_member_removed'))
+        },
+        readSnapshot: () => Effect.fail(new Error('unused'))
+      })
+    },
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: newDevice.host,
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  const [wsForRemoved] = await Effect.runPromise(
+    workspacesWithBoundJoinSource.requesterWorkspaces(
+      [{ workspaceId: f.workspaceId, name: f.workspaceId, genesisHash: genesisHex }],
+      { geneses: new Set([genesisHex]), includeJoined: true }
+    )
+  )
+  assert.ok(wsForRemoved)
+  await assert.rejects(
+    Effect.runPromise(wsForRemoved.admissionSigner(new Uint8Array(32).fill(1))),
+    (err) => err?.cause?.message === 'e2ee_member_removed'
+  )
+  assert.deepEqual(seenAccess, [{ wsId: f.workspaceId, credential: expectedCredential }])
 })
 
 void test('SQLite pairing store retries through brief cross-connection write lock and atomically persists upgrade halt with workspace entries', async (t) => {

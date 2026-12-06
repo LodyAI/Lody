@@ -312,6 +312,7 @@ export interface AccountPairingIdentityHost {
   /** Optional: open and receive keys from a preview before refreshing if needed. */
   activate?(preview?: E2eeAccountPairingMailboxPreview): Effect.Effect<void, unknown>;
   isLocallyJoined?(): Effect.Effect<boolean, unknown>;
+  deviceCredential?(): Effect.Effect<string | null, unknown>;
 }
 
 /** The portable personal device host of one workspace, as account pairing uses it.
@@ -320,7 +321,8 @@ export function personalHostAccountPairing(
   host: Pick<
     Effect.Success<ReturnType<typeof makePersonalDeviceHost>>,
     'scope' | 'prepareAccount' | 'acceptAccountHistory' | 'acceptAccountCheckpoint'
-  >
+  > &
+    Partial<Pick<Effect.Success<ReturnType<typeof makePersonalDeviceHost>>, 'deviceCredential'>>
 ): AccountPairingIdentityHost {
   return {
     workspaceId: host.scope.workspaceId,
@@ -344,6 +346,7 @@ export function personalHostAccountPairing(
     // Not tracked on portable hosts yet: an unfinished per-workspace join there is
     // not reported as blocked (recorded limit).
     pendingPersonalJoin: () => Effect.succeed(null),
+    ...(host.deviceCredential ? { deviceCredential: host.deviceCredential } : {}),
     acceptAccountHistory: (input) =>
       host.acceptAccountHistory({
         genesisRecordHex: input.genesisRecordHex,

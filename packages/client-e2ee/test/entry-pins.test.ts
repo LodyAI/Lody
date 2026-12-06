@@ -503,6 +503,30 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
     nextCursor: null,
   };
   const pins = personalEntryPins('mobile-removed-cancel-pins');
+  const offerGone = {
+    version: 1 as const,
+    workspaceId: 'ws-gone',
+    genesisHash: genesisHex,
+    genesisRecordHex: records[0]!,
+    endorser: '00'.repeat(32),
+    membershipId: '11'.repeat(16),
+    pairingSessionId: '22'.repeat(16),
+  };
+  await Effect.runPromise(pins.prepare('acc1', offerGone));
+  await Effect.runPromise(pins.finish('acc1', offerGone, 'ready'));
+  const boundCredential = 'fe'.repeat(32);
+  const actualE2ee = await vi.importActual<typeof import('@lody/e2ee-client')>('@lody/e2ee-client');
+  vi.mocked(makePersonalWorkspaceRuntime).mockImplementation((opts) =>
+    actualE2ee.makePersonalWorkspaceRuntime({
+      ...opts,
+      ports: Layer.effectContext(
+        Effect.sync(() => {
+          throw new Error('unused');
+        })
+      ) as never,
+    })
+  );
+  const seenCredentials: (string | undefined)[] = [];
   const lookupId = 'bc'.repeat(16);
   const requestBytes = Result.getOrThrow(
     encodePairingRequest({
@@ -534,6 +558,28 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
     seedStore.addJoined(lookupId, `verify:accept:1:${genesisHex}:${admissionHashHex}:ws-gone`)
   );
   seedStore.close();
+
+  const { makePersonalCloudAccountPairingPorts } = await import('../src/account-pairing');
+  const cloudPairing = makePersonalCloudAccountPairingPorts({
+    client: {
+      action: async (_api: unknown, args: unknown) => {
+        const req = args as { credential?: string; fromIndex?: number };
+        seenCredentials.push(req.credential);
+        if (req.credential !== boundCredential) throw new Error('e2ee_network');
+        return page;
+      },
+    } as never,
+    currentAccount: () => Effect.succeed('acc1'),
+  });
+  const boundJoinSource = cloudPairing.requester!.joinSource!(
+    'acc1',
+    'ws-gone',
+    signed.context.genesis,
+    boundCredential
+  );
+  const fetchedWithCred = await Effect.runPromise(boundJoinSource.readRecords(0, 10));
+  expect(fetchedWithCred.records.length).toBe(records.length);
+  expect(seenCredentials).toEqual([boundCredential]);
 
   let historyCalls = 0;
   const session = createStore<PlatformSessionState>(signedIn('acc1'));

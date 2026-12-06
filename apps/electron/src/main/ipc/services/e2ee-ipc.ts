@@ -295,11 +295,11 @@ function liveAccountPairingCloud(accountId: string): AccountPairingCloud {
           ? client.appendRecordsBatch(items)
           : Effect.fail(new Error('e2ee_batch_unsupported'))
       ),
-    joinSource: (workspaceId, genesis) =>
+    joinSource: (workspaceId, genesis, access) =>
       LedgerJoinSource.of({
         readRecords: (fromIndex, limit) =>
           Effect.flatMap(current, (client) =>
-            client.joinSource(workspaceId, genesis).readRecords(fromIndex, limit)
+            client.joinSource(workspaceId, genesis, access).readRecords(fromIndex, limit)
           ).pipe(
             Effect.mapError((cause) =>
               cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
@@ -307,7 +307,7 @@ function liveAccountPairingCloud(accountId: string): AccountPairingCloud {
           ),
         readSnapshot: (stateDigest, budget) =>
           Effect.flatMap(current, (client) =>
-            client.joinSource(workspaceId, genesis).readSnapshot(stateDigest, budget)
+            client.joinSource(workspaceId, genesis, access).readSnapshot(stateDigest, budget)
           ).pipe(
             Effect.mapError((cause) =>
               cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
