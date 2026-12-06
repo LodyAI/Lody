@@ -2712,7 +2712,8 @@ export function LoroAppSidebar({
           await archiveSession(sessionId as SessionId);
         }
         if (!workspaceSlug) return;
-        if (!selectedSessionId || !sessionIds.includes(selectedSessionId)) return;
+        const currentSelected = selectedSessionIdRef.current;
+        if (!currentSelected || !sessionIds.includes(currentSelected)) return;
         await router.navigate({
           to: '/$workspaceName/chat',
           params: { workspaceName: workspaceSlug },
@@ -2721,7 +2722,7 @@ export function LoroAppSidebar({
         toast.error(error instanceof Error ? error.message : String(error));
       });
     },
-    [archiveSession, rejectHistoryWrite, router, selectedSessionId, workspaceSlug]
+    [archiveSession, rejectHistoryWrite, router, workspaceSlug]
   );
 
   const handleRevealProject = useCallback(
@@ -2795,6 +2796,13 @@ export function LoroAppSidebar({
       setLocalProjectCollapseState,
       workspaceSlug,
     ]
+  );
+
+  const handleRequestRemovalCallback = useCallback(
+    (request: Parameters<typeof handleRequestRemoval>[0]) => {
+      void handleRequestRemoval(request);
+    },
+    [handleRequestRemoval]
   );
 
   // Sub-session times roll up into the parent — opening or messaging in a child
@@ -4176,9 +4184,7 @@ export function LoroAppSidebar({
                               onToggleCollapsed={toggleLocalProjectCollapsed}
                               onShowMore={handleShowMoreLocalProjectRows}
                               onShowLess={handleShowLessLocalProjectRows}
-                              onRequestRemoval={(request) => {
-                                void handleRequestRemoval(request);
-                              }}
+                              onRequestRemoval={handleRequestRemovalCallback}
                             />
                           );
                         })}
@@ -4540,11 +4546,21 @@ export function LoroAppSidebar({
     [setRepoOrder]
   );
 
-  const sidebarSessionListProps = useMemo(
-    () => ({
-      sessions: githubWorktreesSectionCollapsed
+  const sidebarListSessions = useMemo(
+    () =>
+      githubWorktreesSectionCollapsed
         ? []
         : [...workspaceRepoSessions, ...projectGroupPlacement.anywhere.sessions],
+    [
+      githubWorktreesSectionCollapsed,
+      projectGroupPlacement.anywhere.sessions,
+      workspaceRepoSessions,
+    ]
+  );
+
+  const sidebarSessionListProps = useMemo(
+    () => ({
+      sessions: sidebarListSessions,
       repos: githubWorktreesSectionCollapsed ? [] : repos,
       projectGroups: githubWorktreesSectionCollapsed ? [] : projectGroupPlacement.anywhere.states,
       onToggleProjectGroupCollapsed: handleToggleProjectGroupCollapsed,
@@ -4599,8 +4615,8 @@ export function LoroAppSidebar({
       handleDeleteProjectGroup,
       handleToggleProjectGroupCollapsed,
       isMobile,
-      projectGroupPlacement,
-      workspaceRepoSessions,
+      projectGroupPlacement.anywhere.states,
+      sidebarListSessions,
       repos,
       selectedSessionId,
       sessionsListLoading,

@@ -20,7 +20,10 @@ export class EpochKeyError extends Data.TaggedError('EpochKeyError')<{
     | 'missing-key';
 }> {}
 const fail = (code: EpochKeyError['code']) => Result.fail(new EpochKeyError({ code }));
-const domain = (name: string) => new TextEncoder().encode(`lody-e2ee/${name}/v1\0`);
+const encoder = new TextEncoder();
+const EPOCH_KEY_DOMAIN = encoder.encode('lody-e2ee/epoch-key/v1\0');
+const EPOCH_HISTORY_DOMAIN = encoder.encode('lody-e2ee/epoch-history/v1\0');
+const EPOCH_ABANDON_HISTORY_DOMAIN = encoder.encode('lody-e2ee/epoch-abandon-history/v1\0');
 function context(genesis: Bytes.GenesisHash, epoch: number) {
   return Result.gen(function* () {
     const anchor = yield* Result.mapError(
@@ -40,10 +43,10 @@ function historyAad(genesis: Bytes.GenesisHash, epoch: number, baseEpoch?: numbe
   return Result.gen(function* () {
     const checked = yield* context(genesis, epoch);
     if (baseEpoch === undefined)
-      return concat([domain('epoch-history'), checked.genesis, checked.bytes]);
+      return concat([EPOCH_HISTORY_DOMAIN, checked.genesis, checked.bytes]);
     const base = yield* context(genesis, baseEpoch);
     if (baseEpoch >= epoch - 1) return yield* fail('invalid-input');
-    return concat([domain('epoch-abandon-history'), checked.genesis, checked.bytes, base.bytes]);
+    return concat([EPOCH_ABANDON_HISTORY_DOMAIN, checked.genesis, checked.bytes, base.bytes]);
   });
 }
 function material(key: Bytes.EpochKey) {
@@ -81,8 +84,8 @@ function commitMaterial(
 ): Result.Result<Bytes.EpochCommitment, EpochKeyError> {
   const tagged =
     checked.epoch === 0
-      ? concat([domain('epoch-key'), key])
-      : concat([domain('epoch-key'), checked.genesis, checked.bytes, key]);
+      ? concat([EPOCH_KEY_DOMAIN, key])
+      : concat([EPOCH_KEY_DOMAIN, checked.genesis, checked.bytes, key]);
   try {
     return Result.mapError(
       Bytes.epochCommitment(sha256(tagged)),

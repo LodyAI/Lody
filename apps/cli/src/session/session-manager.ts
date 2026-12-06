@@ -13,7 +13,7 @@ import {
   resolveAccountProfileLegacy,
   resolveGitIdentityPreferenceLegacy,
 } from './git-identity-policy';
-import { inspectMachineGitIdentity, type MachineGitIdentity } from './git-identity';
+import { inspectMachineGitIdentityAsync, type MachineGitIdentity } from './git-identity';
 import { readWorkspaceMemberGitIdentity } from '@/lib/workspace-git-identity-store';
 import {
   acquireSessionCredentialsLegacy,
@@ -1024,6 +1024,35 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     let session: Session | undefined;
     let usageState: 'starting' | 'active' | 'failed' = 'starting';
     const pendingUsage: Parameters<CreateAgentConfig['onUsageUpdate']>[] = [];
+    // Overlap ACP runtime binary resolution (fs/metadata check or download) with
+    // worktree creation, git fetch, setup scripts, and git-identity resolution.
+    const launchResolutionStartedAt = performance.now();
+    let managedRuntimeReadyLogged = false;
+    const isPluginProvider = Boolean(config.agentConfigId?.startsWith('plugin:'));
+    const prestartedLaunchPromise: Promise<ResolvedAcpProcessLaunch> | undefined = isPluginProvider
+      ? undefined
+      : resolveACPProcessLaunchAsync({
+          signal,
+          agentConfigId: config.agentConfigId,
+          magpieGatewayUrl: config.magpieGatewayUrl,
+          cliType: config.agentCliType,
+          agentType: config.agentType,
+          customAcp: config.customAcp,
+          runtimeOverrides: config.runtimeOverrides,
+          env: config.env,
+          onManagedRuntimeProgress: (event) => {
+            config.onPresencePhase?.('managed-runtime', formatManagedRuntimeProgressDetail(event));
+            if (event.phase === 'complete' && !managedRuntimeReadyLogged) {
+              managedRuntimeReadyLogged = true;
+              this.logger.debug(
+                `[${config.sessionId}] Managed runtime ready in ${Math.round(performance.now() - launchResolutionStartedAt)}ms (runtime=${event.runtimeName})`
+              );
+            }
+          },
+        });
+    // Observe early rejections while worktree setup is still running so an earlier
+    // failure never triggers an unhandled rejection from the overlapped launch leg.
+    void prestartedLaunchPromise?.catch(() => {});
     try {
       const requestedResumeSessionId = agentStart?.resumeSessionId;
       const requestedForkSessionId = agentStart?.forkSessionId;
@@ -1073,11 +1102,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       let acpSessionId: string | undefined;
 
       this.reportStartStage(config, 'agent-runtime');
-      const launchResolutionStartedAt = performance.now();
-      let managedRuntimeReadyLogged = false;
       let withManagedProvider: CreateAgentConfig['withManagedProvider'];
-      if (config.agentConfigId?.startsWith('plugin:')) {
-        const id = config.agentConfigId,
+      if (isPluginProvider) {
+        const id = config.agentConfigId!,
           runtime = await this.workspaceDocument.pluginRuntime?.();
         if (
           !runtime ||
@@ -1107,25 +1134,28 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           return bind(spawn);
         };
       }
-      const launch: ResolvedAcpProcessLaunch = await resolveACPProcessLaunchAsync({
-        signal,
-        agentConfigId: config.agentConfigId,
-        magpieGatewayUrl: config.magpieGatewayUrl,
-        cliType: config.agentCliType,
-        agentType: config.agentType,
-        customAcp: config.customAcp,
-        runtimeOverrides: config.runtimeOverrides,
-        env: config.env,
-        onManagedRuntimeProgress: (event) => {
-          config.onPresencePhase?.('managed-runtime', formatManagedRuntimeProgressDetail(event));
-          if (event.phase === 'complete' && !managedRuntimeReadyLogged) {
-            managedRuntimeReadyLogged = true;
-            this.logger.debug(
-              `[${sessionId}] Managed runtime ready in ${Math.round(performance.now() - launchResolutionStartedAt)}ms (runtime=${event.runtimeName})`
-            );
-          }
-        },
-      }).catch((error: unknown) => {
+      const launch: ResolvedAcpProcessLaunch = await (
+        prestartedLaunchPromise ??
+        resolveACPProcessLaunchAsync({
+          signal,
+          agentConfigId: config.agentConfigId,
+          magpieGatewayUrl: config.magpieGatewayUrl,
+          cliType: config.agentCliType,
+          agentType: config.agentType,
+          customAcp: config.customAcp,
+          runtimeOverrides: config.runtimeOverrides,
+          env: config.env,
+          onManagedRuntimeProgress: (event) => {
+            config.onPresencePhase?.('managed-runtime', formatManagedRuntimeProgressDetail(event));
+            if (event.phase === 'complete' && !managedRuntimeReadyLogged) {
+              managedRuntimeReadyLogged = true;
+              this.logger.debug(
+                `[${sessionId}] Managed runtime ready in ${Math.round(performance.now() - launchResolutionStartedAt)}ms (runtime=${event.runtimeName})`
+              );
+            }
+          },
+        })
+      ).catch((error: unknown) => {
         if (error instanceof ManagedRuntimeError) {
           const runtimeName = resolveManagedRuntimeNameForBuiltin(config.agentType);
           const runtimeDiagnostics = runtimeName
@@ -1391,7 +1421,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     }
     let probedMachine: MachineGitIdentity | undefined;
     if (preferMachineIdentity && !effectivePreference.overrideMyMachine) {
-      const inspected = inspectMachineGitIdentity(workdir);
+      const inspected = await inspectMachineGitIdentityAsync(workdir);
       probedMachine = inspected.machine;
       if (inspected.usable) {
         return {

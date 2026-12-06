@@ -4843,18 +4843,32 @@ export class SessionExecutionService {
   }): Promise<{ executionBranch: string; baseRef: string }> {
     const { project, workdir, branch } = options;
 
-    const gitState = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(workdir);
-    if (!gitState.git) {
-      throw new Error(`Local project is not a git repository: ${project.localProjectId}`);
-    }
-
-    const resolvedBranch = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
-      workdir,
-      branch,
-      {
-        preferLocalOnCollision: true,
+    // Resolve the target branch directly instead of calling
+    // `getLocalProjectGitStateAtRootPath`, which enumerates every branch in the
+    // repository and probes GitHub remotes only to discard them.
+    let resolvedBranch: Awaited<
+      ReturnType<typeof localProjectsLegacy.resolveLocalProjectBranchAtRootPath>
+    >;
+    try {
+      resolvedBranch = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
+        workdir,
+        branch,
+        {
+          preferLocalOnCollision: true,
+        }
+      );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.name === 'LocalProjectNotGitRepositoryError' ||
+          error.message.includes('not a git repository'))
+      ) {
+        throw new Error(`Local project is not a git repository: ${project.localProjectId}`, {
+          cause: error,
+        });
       }
-    );
+      throw error;
+    }
 
     // Persist the namespace decision before checkout can create a same-named
     // local tracking branch. A process exit after checkout must not make the
@@ -4867,8 +4881,12 @@ export class SessionExecutionService {
         baseRef: resolvedBranch.refName,
       };
     }
-    if (resolvedBranch.kind === 'local' && gitState.currentBranch === resolvedBranch.branchName) {
-      return { executionBranch: resolvedBranch.branchName, baseRef: resolvedBranch.refName };
+    if (resolvedBranch.kind === 'local') {
+      const currentBranch =
+        await localProjectsLegacy.getLocalProjectCurrentBranchNameAtRootPath(workdir);
+      if (currentBranch === resolvedBranch.branchName) {
+        return { executionBranch: resolvedBranch.branchName, baseRef: resolvedBranch.refName };
+      }
     }
 
     return {

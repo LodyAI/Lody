@@ -270,11 +270,42 @@ const readTickIndex = (target: EventTarget | null): number =>
  * re-run after any commit that re-creates them — hence the dependency on the
  * tick list's own inputs, not just on `activeIndex`.
  */
+const OUTLINE_WINDOW_THRESHOLD = 120;
+const OUTLINE_WINDOW_OVERSCAN = 24;
+const OUTLINE_DEFAULT_VIEWPORT_TICKS = 48;
+
+function resolveOutlineWindow(
+  tickCount: number,
+  scrollTop: number,
+  clientHeight: number,
+  anchorIndex: number
+): { start: number; end: number } {
+  if (tickCount <= OUTLINE_WINDOW_THRESHOLD) {
+    return { start: 0, end: tickCount };
+  }
+  if (clientHeight <= 0) {
+    const center = anchorIndex >= 0 ? anchorIndex : tickCount - 1;
+    const half = Math.ceil(OUTLINE_DEFAULT_VIEWPORT_TICKS / 2) + OUTLINE_WINDOW_OVERSCAN;
+    const start = Math.max(0, Math.min(tickCount - 1, center - half));
+    const end = Math.min(tickCount, start + half * 2);
+    return { start, end };
+  }
+  const visibleStart = Math.floor(Math.max(0, scrollTop - RAIL_SCROLL_PADDING) / TICK_PITCH);
+  const visibleEnd = Math.ceil(
+    Math.max(0, scrollTop - RAIL_SCROLL_PADDING + clientHeight) / TICK_PITCH
+  );
+  const start = Math.max(0, visibleStart - OUTLINE_WINDOW_OVERSCAN);
+  const end = Math.min(tickCount, visibleEnd + OUTLINE_WINDOW_OVERSCAN);
+  return { start, end };
+}
+
 function useActiveTickSync(
   containerRef: React.RefObject<HTMLOListElement | null>,
   activeIndex: number,
   /** The tick list's own input — re-run whenever a commit re-created the buttons. */
-  entries: readonly ConversationOutlineEntry[]
+  entries: readonly ConversationOutlineEntry[],
+  windowStart: number,
+  windowEnd: number
 ): void {
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -284,7 +315,7 @@ function useActiveTickSync(
     if (activeIndex < 0) return;
     const next = container.querySelector(`[${OUTLINE_INDEX_ATTRIBUTE}="${activeIndex}"]`);
     next?.setAttribute('aria-current', 'true');
-  }, [activeIndex, containerRef, entries]);
+  }, [activeIndex, containerRef, entries, windowStart, windowEnd]);
 }
 
 /**
@@ -324,29 +355,36 @@ const OutlineTick = memo(function OutlineTick({
 
 const OutlineTickList = memo(function OutlineTickList({
   entries,
+  windowStart,
+  windowEnd,
   tabbableIndex,
   magnifiedIndex,
   jumpLabel,
 }: {
   entries: readonly ConversationOutlineEntry[];
+  windowStart: number;
+  windowEnd: number;
   tabbableIndex: number;
   /** Tick under the pointer, or -1 when the pointer is off the rail. */
   magnifiedIndex: number;
   jumpLabel: (entry: ConversationOutlineEntry) => string;
 }) {
-  return (
-    <>
-      {entries.map((entry, index) => (
-        <OutlineTick
-          key={entry.key}
-          index={index}
-          width={outlineTickWidthAt(outlineTickRestingWidth(entry.weight), index, magnifiedIndex)}
-          tabbable={index === tabbableIndex}
-          label={jumpLabel(entry)}
-        />
-      ))}
-    </>
-  );
+  const start = Math.max(0, Math.min(windowStart, entries.length));
+  const end = Math.max(start, Math.min(windowEnd, entries.length));
+  const rendered: React.ReactNode[] = [];
+  for (let index = start; index < end; index += 1) {
+    const entry = entries[index]!;
+    rendered.push(
+      <OutlineTick
+        key={entry.key}
+        index={index}
+        width={outlineTickWidthAt(outlineTickRestingWidth(entry.weight), index, magnifiedIndex)}
+        tabbable={index === tabbableIndex}
+        label={jumpLabel(entry)}
+      />
+    );
+  }
+  return <>{rendered}</>;
 });
 
 export function ConversationOutlineRail({
@@ -387,7 +425,19 @@ export function ConversationOutlineRail({
     [untitledRound]
   );
 
-  useActiveTickSync(listRef, activeIndex, entries);
+  const [tickWindow, setTickWindow] = useState(() =>
+    resolveOutlineWindow(tickCount, 0, 0, activeIndex)
+  );
+  const pendingFocusIndexRef = useRef<number | null>(null);
+  const effectiveWindow =
+    tickCount <= OUTLINE_WINDOW_THRESHOLD
+      ? { start: 0, end: tickCount }
+      : {
+          start: Math.max(0, Math.min(tickWindow.start, tickCount)),
+          end: Math.max(0, Math.min(tickWindow.end, tickCount)),
+        };
+
+  useActiveTickSync(listRef, activeIndex, entries, effectiveWindow.start, effectiveWindow.end);
 
   useEffect(() => {
     if (!enableArrivalIntent) {
@@ -478,7 +528,16 @@ export function ConversationOutlineRail({
     if (!strip) return;
     const next = readScrollEdgeOverflow(strip);
     setEdgeOverflow((current) => (scrollEdgeOverflowEquals(current, next) ? current : next));
-  }, []);
+    const nextWindow = resolveOutlineWindow(
+      tickCount,
+      strip.scrollTop,
+      strip.clientHeight,
+      activeIndexRef.current
+    );
+    setTickWindow((current) =>
+      current.start === nextWindow.start && current.end === nextWindow.end ? current : nextWindow
+    );
+  }, [activeIndexRef, tickCount]);
 
   // Only the tick COUNT can change which edges overflow, and `entries` takes a
   // new identity for every delta that grows a preview — so keying this on the
@@ -622,12 +681,48 @@ export function ConversationOutlineRail({
     [arrivalIntentDebugRef, cardOpenRef, clearOpenTimer, jumpTo, postHog, tickCount]
   );
 
-  const focusTick = useCallback((index: number) => {
-    const container = listRef.current;
-    if (!container) return;
-    const tick = container.querySelector<HTMLElement>(`[${OUTLINE_INDEX_ATTRIBUTE}="${index}"]`);
-    tick?.focus();
-  }, []);
+  const focusTick = useCallback(
+    (index: number) => {
+      const container = listRef.current;
+      if (!container) return;
+      const tick = container.querySelector<HTMLElement>(`[${OUTLINE_INDEX_ATTRIBUTE}="${index}"]`);
+      if (tick) {
+        pendingFocusIndexRef.current = null;
+        tick.focus();
+        return;
+      }
+      // Target tick lies outside the currently windowed slice: scroll the strip
+      // to bring it into the window and focus it once React commits the slice.
+      pendingFocusIndexRef.current = index;
+      const strip = scrollRef.current;
+      if (strip) {
+        const viewport = strip.clientHeight;
+        const lineTop = RAIL_SCROLL_PADDING + tickLineTopOffset(index);
+        const target = Math.max(0, Math.min(lineTop - viewport / 2, strip.scrollHeight - viewport));
+        strip.scrollTop = target;
+      }
+      setTickWindow(
+        resolveOutlineWindow(
+          tickCount,
+          scrollRef.current?.scrollTop ?? 0,
+          scrollRef.current?.clientHeight ?? 0,
+          index
+        )
+      );
+    },
+    [tickCount]
+  );
+
+  useLayoutEffect(() => {
+    const targetIndex = pendingFocusIndexRef.current;
+    if (targetIndex === null) return;
+    const tick = listRef.current?.querySelector<HTMLElement>(
+      `[${OUTLINE_INDEX_ATTRIBUTE}="${targetIndex}"]`
+    );
+    if (!tick) return;
+    pendingFocusIndexRef.current = null;
+    tick.focus();
+  }, [effectiveWindow.start, effectiveWindow.end]);
 
   /**
    * Tab lands on the round the reader is actually in rather than always on the
@@ -737,6 +832,14 @@ export function ConversationOutlineRail({
           <ol
             ref={listRef}
             {...stylex.props(styles.list)}
+            style={
+              tickCount > OUTLINE_WINDOW_THRESHOLD
+                ? {
+                    paddingTop: effectiveWindow.start * TICK_PITCH,
+                    paddingBottom: (tickCount - effectiveWindow.end) * TICK_PITCH,
+                  }
+                : undefined
+            }
             onPointerOver={handlePointerOver}
             onPointerLeave={handlePointerLeave}
             onClick={handleClick}
@@ -745,7 +848,15 @@ export function ConversationOutlineRail({
           >
             <OutlineTickList
               entries={entries}
-              tabbableIndex={tabbableIndex}
+              windowStart={effectiveWindow.start}
+              windowEnd={effectiveWindow.end}
+              tabbableIndex={
+                tabbableIndex >= effectiveWindow.start && tabbableIndex < effectiveWindow.end
+                  ? tabbableIndex
+                  : activeIndex >= effectiveWindow.start && activeIndex < effectiveWindow.end
+                    ? activeIndex
+                    : effectiveWindow.start
+              }
               magnifiedIndex={pointerIndex}
               jumpLabel={jumpLabel}
             />

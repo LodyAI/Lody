@@ -388,14 +388,12 @@ process.exit(result.status ?? 1);
       );
       expect(readFileSync(path.join(info.hostPath, 'README.md'), 'utf8')).toBe('fixture content');
       expect(info.headSha).toBe(fixture.head);
-      expect(fixture.calls()).toBe(needsClone ? 2 : 1);
-      expect(fixture.contexts()).toEqual(
-        Array.from({ length: needsClone ? 2 : 1 }, () => 'requester-a')
-      );
+      expect(fixture.calls()).toBe(1);
+      expect(fixture.contexts()).toEqual(['requester-a']);
       if (mode === 'restore-cache') expect(info.branch).toBe('fixture-base');
       // Existing checkout restores offline, without authenticating or fetching.
       expect((await manager.createWorktree(sessionId)).headSha).toBe(fixture.head);
-      expect(fixture.calls()).toBe(needsClone ? 2 : 1);
+      expect(fixture.calls()).toBe(1);
     }
   );
 
@@ -560,7 +558,7 @@ process.exit(result.status ?? 1);
     expect(isGitExecutableNotFoundError(failure)).toBe(true);
   });
 
-  it.each(['remote', 'fetch', 'rev-parse'])(
+  it.each(['remote', 'fetch'])(
     'propagates %s infrastructure failure instead of best-effort success',
     async (verb) => {
       const normal = spawnImpl;
@@ -580,6 +578,23 @@ process.exit(result.status ?? 1);
       expect(manager.hasWorktree('failed-fetch' as SessionId)).toBe(false);
     }
   );
+
+  it('propagates rev-parse infrastructure failure during worktree creation instead of best-effort success', async () => {
+    const normal = spawnImpl;
+    spawnImpl = (command, args, options) => {
+      if (args[0] !== 'rev-parse') return normal(command, args, options);
+      const child = new EventEmitter();
+      queueMicrotask(() =>
+        child.emit('error', Object.assign(new Error('git access denied'), { code: 'EACCES' }))
+      );
+      return child as unknown as ChildProcess;
+    };
+    const manager = await newManager();
+    await expect(manager.createWorktree('failed-rev-parse' as SessionId)).rejects.toMatchObject({
+      _tag: 'WorktreeGitExecutionFailed',
+      cause: { _tag: 'SpawnFailed' },
+    });
+  });
 
   it('force removal preserves files when Git cannot start', async () => {
     const sessionId = 'preserved-on-failure' as SessionId;

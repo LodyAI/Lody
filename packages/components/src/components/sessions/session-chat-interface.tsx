@@ -301,6 +301,8 @@ import {
   buildPathLauncherProbes,
   getAvailablePathLauncherOptions,
   getPathLauncherId,
+  peekAvailablePathLaunchers,
+  probePathLaunchersCached,
   PATH_LAUNCHER_PREFERENCE_CHANGED_EVENT,
   PATH_LAUNCHER_PREFERENCE_STORAGE_KEY,
   readStoredPathLauncherPreference,
@@ -504,7 +506,6 @@ import {
 import { useIncrementalSearchBlocks } from '@/hooks/use-incremental-search-blocks';
 import { useConversationSearchJump } from '@/hooks/use-conversation-search-jump';
 import {
-  useConversationIndexRows,
   useConversationTail,
   useConversationVersion,
   useTurn,
@@ -4016,9 +4017,6 @@ export const SessionChatInterface = memo(
       sessionHistory
     );
     const turnFacts = useSessionTurnFacts(conversationView, isVisible && !hideMessageArea);
-    const conversationIndexRows = useConversationIndexRows(conversationView, {
-      includeSummary: false,
-    });
     // Read the same index-only result as the stream; no child effect/state mirror.
     const lastCompletedAssistantMessageId = useMemo(
       () =>
@@ -5256,7 +5254,16 @@ export const SessionChatInterface = memo(
       return { kind: 'github', repoFullName: fallbackRepo, branch: sessionBranch };
     }, [session.isWorktree, session.project, session.repoFullName, sessionBranch]);
     const trackUserInterruptEnd = useCallback(() => {
-      const timing = summarizeSessionEndTiming(conversationIndexRows);
+      const loadedIndexRows: Array<
+        Pick<SessionHistory, 'role' | 'startedAt' | 'timestamp' | 'endedAt' | 'permissionWaitMs'>
+      > = [];
+      if (conversationView) {
+        for (let i = 0; i < conversationView.turnCount; i += 1) {
+          const row = conversationView.index(i);
+          if (row) loadedIndexRows.push(row);
+        }
+      }
+      const timing = summarizeSessionEndTiming(loadedIndexRows);
       capturePostHogEvent(postHog, 'session/end_user_interrupt', {
         session_id: session.id,
         workspace_id: workspaceId ?? null,
@@ -5279,7 +5286,7 @@ export const SessionChatInterface = memo(
       session.id,
       session.machineId,
       session.repoFullName,
-      conversationIndexRows,
+      conversationView,
       sessionProject,
       workspaceId,
     ]);
@@ -7808,46 +7815,54 @@ export const SessionChatInterface = memo(
         pathLauncherPreference.customLaunchers,
       ]
     );
-    const [availableLauncherIds, setAvailableLauncherIds] = useState(new Set<string>());
+    const launcherProbes = useMemo(
+      () =>
+        isElectronRendererForPathLaunch && openInIdePath
+          ? buildPathLauncherProbes(launcherCandidates, openInIdePath, electronPathLauncherPlatform)
+          : null,
+      [
+        electronPathLauncherPlatform,
+        isElectronRendererForPathLaunch,
+        launcherCandidates,
+        openInIdePath,
+      ]
+    );
+    const [availableLauncherIds, setAvailableLauncherIds] = useState<ReadonlySet<string>>(
+      () => (launcherProbes ? peekAvailablePathLaunchers(launcherProbes) : undefined) ?? new Set()
+    );
     useEffect(() => {
-      if (!isElectronRendererForPathLaunch || !openInIdePath) {
-        setAvailableLauncherIds(new Set());
+      if (!launcherProbes) {
+        setAvailableLauncherIds((prev) => (prev.size === 0 ? prev : new Set()));
+        return undefined;
+      }
+      const cached = peekAvailablePathLaunchers(launcherProbes);
+      if (cached) {
+        setAvailableLauncherIds((prev) => (prev === cached ? prev : cached));
         return undefined;
       }
       const services = getIpcServices();
       if (!services) return undefined;
 
       let cancelled = false;
-      const launchers = buildPathLauncherProbes(
-        launcherCandidates,
-        openInIdePath,
-        electronPathLauncherPlatform
-      );
-      void services.app
-        .probePathLaunchers({
-          launchers,
-        })
-        .then(
-          (result) => {
-            if (!cancelled) {
-              setAvailableLauncherIds(new Set(result.availableIds));
-            }
-          },
-          () => {
-            // A failed probe must not advertise launchers whose presence could
-            // not be established.
-            if (!cancelled) setAvailableLauncherIds(new Set());
+      void probePathLaunchersCached(
+        (payload) => services.app.probePathLaunchers(payload),
+        launcherProbes
+      ).then(
+        (availableIds) => {
+          if (!cancelled) {
+            setAvailableLauncherIds(availableIds);
           }
-        );
+        },
+        () => {
+          // A failed probe must not advertise launchers whose presence could
+          // not be established.
+          if (!cancelled) setAvailableLauncherIds((prev) => (prev.size === 0 ? prev : new Set()));
+        }
+      );
       return () => {
         cancelled = true;
       };
-    }, [
-      launcherCandidates,
-      electronPathLauncherPlatform,
-      isElectronRendererForPathLaunch,
-      openInIdePath,
-    ]);
+    }, [launcherProbes]);
     const pathLauncherOptions = useMemo(
       () =>
         launcherCandidates.filter(

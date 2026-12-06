@@ -506,6 +506,19 @@ it('desktop sidebar read-only pin and unread actions reach the checked preferenc
   }
 });
 
+it('desktop sidebar renders an expanded local-project section without initialization errors', async () => {
+  await renderLanding((store) => {
+    store.set(chatScopeAtom, 'team');
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(TOUR_MACHINE_ID)]: {
+        ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+        ownerUserId: TOUR_USER_ID,
+      },
+    });
+  }, 'sidebar');
+  expect(container.textContent).toContain(DEFAULT_TOUR_IDENTITY.projectName);
+});
+
 const PAGE_DRAFT_KEY = buildChatLandingDraftKey(TOUR_USER_ID, TOUR_WORKSPACE_SLUG);
 function RemountableComposer() {
   const [key, setKey] = useState(0);

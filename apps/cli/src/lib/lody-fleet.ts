@@ -376,13 +376,6 @@ export class LodyFleet {
       initCliAnalytics();
     }
     this.memoryPressure.start();
-    // Await the first calibration attempt before time-sensitive operations (heartbeats, unread
-    // detection). Local platform: no time server; getServerNow() falls back to
-    // the local clock.
-    if (this.startupTimeSync) {
-      this.runtimeStateReporter.setStartupStage('sync-time');
-      await this.startupTimeSync;
-    }
 
     const localProbeConfig: LocalProbeConfig = {
       machineId: this.machineId,
@@ -528,6 +521,14 @@ export class LodyFleet {
         await startLodyMcpHttpServer({ logger: this.logger });
       }),
     ]);
+
+    // Await the first server-time calibration after local sockets are bound so
+    // Electron/CLI probes and the local Loro data plane can connect immediately,
+    // while still calibrating before time-sensitive heartbeats and unread detection.
+    if (this.startupTimeSync) {
+      this.runtimeStateReporter.setStartupStage('sync-time');
+      await this.startupTimeSync;
+    }
 
     // Start the PR poller BEFORE any workspace runtime can connect: the
     // local-first catalog bootstrap below registers each workspace with the

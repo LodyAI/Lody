@@ -41,28 +41,34 @@ export class ManagedRuntimeUpdateCoordinator {
     if (this.started) {
       throw new Error('Managed runtime update coordinator has already started');
     }
+    if (this.stopped) return;
     this.started = true;
+    if (this.queued.size > 0) {
+      this.drainPromise ??= this.drain();
+    }
     const updates = await this.manager.listAvailableUpdates();
+    if (this.stopped) return;
     for (const name of updates) {
       this.enqueue(name);
     }
   }
 
   enqueue(name: ManagedRuntimeName): void {
-    if (!this.started || this.stopped) {
-      throw new Error('Managed runtime update coordinator is not running');
-    }
+    if (this.stopped) return;
     const targetVersion = this.manager.getTargetVersion(name);
     const key = `${name}:${targetVersion}`;
     if (this.attempted.has(key) || this.queued.has(name)) return;
     this.attempted.add(key);
     this.queued.add(name);
-    this.drainPromise ??= this.drain();
+    if (this.started) {
+      this.drainPromise ??= this.drain();
+    }
   }
 
   async shutdown(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.queued.clear();
     this.controller.abort();
     await this.waitForIdle();
   }

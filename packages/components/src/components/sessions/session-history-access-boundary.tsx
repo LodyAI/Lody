@@ -109,7 +109,10 @@ export function SessionHistoryAccessBoundary({
   );
   useEffect(() => {
     let retired = false;
-    if (!root?.machineId || !access.store || editable) {
+    if (localOnly || editable) {
+      return;
+    }
+    if (!root?.machineId || !access.store) {
       setChecked(checkKey);
       return;
     }
@@ -128,7 +131,7 @@ export function SessionHistoryAccessBoundary({
     return () => {
       retired = true;
     };
-  }, [root?.machineId, access.store, editable, checkKey]);
+  }, [root?.machineId, access.store, editable, localOnly, checkKey]);
   if (editable || localOnly) return children;
   // Without a machine policy to read, the effect only records the check; waiting for
   // it would paint one loading frame.

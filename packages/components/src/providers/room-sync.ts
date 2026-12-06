@@ -100,7 +100,7 @@ export async function waitForRoomToSync<T extends SyncRoomSubscription>(
 
   const cancelled = () => Boolean(signal?.aborted) || (isCancelled?.() ?? false);
 
-  if (initialDelayMs !== undefined) {
+  if (initialDelayMs !== undefined && initialDelayMs > 0) {
     const delayed = await raceAbortSignal(sleep(initialDelayMs), signal);
     if (delayed.aborted || cancelled()) {
       return null;

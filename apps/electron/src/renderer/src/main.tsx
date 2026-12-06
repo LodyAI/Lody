@@ -11,7 +11,7 @@ import {
   isWarmWindow,
   clearWarmWindowFlag
 } from '@lody/components/lib/desktop-window'
-import { useLayoutEffect } from 'react'
+import { lazy, Suspense, useLayoutEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createHashHistory, RouterProvider } from '@tanstack/react-router'
 import { createRouter } from '@lody/components/router'
@@ -35,9 +35,12 @@ import { ErrorBoundary } from '@/components/error-boundary'
 import { authClient } from './auth'
 import { installNativeTabBehavior } from './native-tab-behavior'
 import { createRendererErrorReporting, type RendererFatalScope } from './renderer-error-reporting'
-import { DesktopDevbar } from './devbar/index'
 import { installAppIconBridge } from './app-icon'
 import { markTodayWindowBoot } from '@lody/components/lib/today/today-window-boot-timeline'
+
+const DesktopDevbar = lazy(() =>
+  import('./devbar/index').then((module) => ({ default: module.DesktopDevbar }))
+)
 
 markTodayWindowBoot('renderer-entry')
 
@@ -254,7 +257,19 @@ try {
   const storedLanguage = readStoredLanguagePreference()
   const detectedLanguage = storedLanguage ?? detectBrowserLanguage()
   const bootLanguage = detectedLanguage ?? fallbackLanguage
-  await initI18n(bootLanguage)
+  // Start preloading the primary shell chunk in parallel with i18n and devbar IPC
+  // on non-Today desktop windows so MainLayout does not suspend after mount.
+  if (!isTodayWindow()) {
+    void preloadMainLayout().catch((error) => {
+      console.warn('[Lody] Workspace layout preload failed', error)
+    })
+  }
+  const [, devbar] = await Promise.all([
+    initI18n(bootLanguage),
+    getIpcServices()
+      ?.app.getDevbarConfig()
+      .catch(() => null)
+  ])
   markTodayWindowBoot('i18n-ready')
   if (!storedLanguage && detectedLanguage) {
     jotaiStore.set(languageAtom, detectedLanguage)
@@ -262,9 +277,6 @@ try {
 
   const usesHashHistory =
     window.location.protocol === 'file:' || window.location.pathname.endsWith('/devbar.html')
-  const devbar = await getIpcServices()
-    ?.app.getDevbarConfig()
-    .catch(() => null)
   if (devbar?.enabled) document.documentElement.setAttribute('data-desktop-devbar', '')
   const router = createRouter({
     authClient,
@@ -274,11 +286,6 @@ try {
   installWarmWindowBinding(router)
   installTodayWindowBinding(router)
   installWindowPreparationIntent()
-  if (isWarmWindow()) {
-    void preloadMainLayout().catch((error) => {
-      console.warn('[Lody] Warm workspace layout preload failed', error)
-    })
-  }
   if (isSessionWindow() && !sessionStorage.getItem('lody:windowFocusConsumed')) {
     const sessionId = router.history.location.pathname.split('/sessions/')[1]?.split('/')[0]
     if (sessionId) {
@@ -308,7 +315,9 @@ try {
         // A diagnostics footer must never take the app down with it: a crash
         // here degrades to no bar, not to the fatal renderer path.
         <ErrorBoundary name="DesktopDevbar" fallbackRender={() => null}>
-          <DesktopDevbar />
+          <Suspense fallback={null}>
+            <DesktopDevbar />
+          </Suspense>
         </ErrorBoundary>
       )}
     </>
