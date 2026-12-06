@@ -1,12 +1,12 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Duration, Effect, Fiber, Scope } from 'effect';
+import { Duration, Effect, Exit, Fiber, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { Identity } from '@loro-dev/roost';
 import { RoostNativeClient } from '@loro-dev/roost-node';
-import { NodeLodyHistory, fromApplicationJson } from '@loro-dev/roost/lody-history';
+import { NodeLodyHistory, fromApplicationJson, stateSegmentId } from '@loro-dev/roost/lody-history';
 import { encodeUvarU64 } from '@loro-dev/streams-client';
 import {
   LORO_STREAMS_BUCKET_ID,
@@ -30,8 +30,10 @@ import {
   makeRoostRemoteReadSync,
   roostRemoteLocalStreamId,
 } from './roost-remote-read-sync';
+import { closeRoostNativeClient } from './roost-native-client-close';
 import { createDaemonRemoteRoostSessionHistoryFactory } from './roost-remote-session';
-import { roostStreamsSyncRemoteId } from './roost-streams-sync';
+import { createRoostMessageState } from './roost-message-state';
+import { RoostSyncDrainIncompleteError, roostStreamsSyncRemoteId } from './roost-streams-sync';
 import type { SessionBackend } from './session-backend';
 
 const formatOffset = (value: number) => String(value).padStart(20, '0');
@@ -1963,7 +1965,8 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
 
           const closeFiber = yield* sync.close.pipe(Effect.forkChild);
           yield* TestClock.adjust(Duration.millis(200));
-          yield* Fiber.join(closeFiber);
+          const closeExit = yield* Fiber.await(closeFiber);
+          expect(Exit.isFailure(closeExit)).toBe(true);
           expect(stalledLeaseReleased).toBe(true);
 
           releaseStalledImport.resolve();
@@ -2034,12 +2037,12 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           );
         await legacySaveEntered.promise;
 
-        await syncLegacyStall.close();
+        await expect(syncLegacyStall.close()).rejects.toBeInstanceOf(RoostSyncDrainIncompleteError);
         expect(legacyLeaseReleased).toBe(true);
         expect(await stalledReadOutcome).toBeInstanceOf(Error);
       } finally {
         releaseLegacySave.resolve();
-        await syncLegacyStall.close();
+        await syncLegacyStall.close().catch(() => {});
         await extraPoolLease.release();
       }
 
@@ -2104,8 +2107,9 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           yield* Effect.promise(() => warmupSaveEntered.promise);
 
           const closeFiber = yield* sync.close.pipe(Effect.forkChild);
-          yield* TestClock.adjust(Duration.millis(80));
-          yield* Fiber.join(closeFiber);
+          yield* TestClock.adjust(Duration.millis(200));
+          const warmupCloseExit = yield* Fiber.await(closeFiber);
+          expect(Exit.isFailure(warmupCloseExit)).toBe(true);
           expect(warmupLeaseReleased).toBe(true);
         })
       ).pipe(Effect.provide(TestClock.layer()));
@@ -2116,6 +2120,614 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       }
     } finally {
       await producer.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('confirms native release when the Roost worker exits during close with an error', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lody-roost-worker-exit-'));
+    const source = `
+      import { parentPort } from 'node:worker_threads';
+      parentPort.on('message', ({ kind }) => {
+        if (kind === 'close') process.exit(1);
+      });
+      parentPort.postMessage({ kind: 'ready', owner: 'ab'.repeat(32) });
+    `;
+    const client = new RoostNativeClient({
+      dbPath: join(dir, 'history.sqlite3'),
+      seed: new Uint8Array(32).fill(7),
+      allowedOwners: 'any',
+      maxQueuedRequests: 2,
+      maxQueuedBytes: 1024,
+      workerUrl: new URL('data:text/javascript,' + encodeURIComponent(source)),
+    });
+    try {
+      await client.ready;
+      await expect(closeRoostNativeClient(client)).resolves.toBeUndefined();
+      expect(await client.exited).toMatchObject({ code: 1 });
+      expect(client.failure).toMatchObject({ code: 'workerExited' });
+    } finally {
+      await client.close().catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('propagates releaseRemoteClient errors without poisoning future openers and surfaces late acquire/mid-join drain failures', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lody-roost-remote-drain-gaps-'));
+    const server = createFakeBackwardStreamServer();
+    const workspaceId = 'ws-m6-drain-gaps' as WorkspaceId;
+    try {
+      const poolDbPath = join(dir, 'pool-close-fail.sqlite3');
+      const lease1 = await acquireRoostRemoteReadClient(poolDbPath);
+      const realClose = lease1.client.close.bind(lease1.client);
+      const closeError = new Error('remote-client-close-boom');
+      (lease1.client as { close: () => Promise<void> }).close = async () => {
+        await realClose();
+        throw closeError;
+      };
+      await expect(lease1.release()).rejects.toBe(closeError);
+      const lease2 = await acquireRoostRemoteReadClient(poolDbPath);
+      await lease2.release();
+
+      const lateSession = 'sess-m6-late-acquire' as SessionId;
+      const acquireEntered = Promise.withResolvers<void>();
+      const releaseAcquire = Promise.withResolvers<{
+        readonly client: RoostNativeClient;
+        release(): Promise<void>;
+      }>();
+      const lateLease = await acquireRoostRemoteReadClient(join(dir, 'late-acquire.sqlite3'));
+      try {
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const sync = yield* makeRoostRemoteReadSync({
+                workspaceId,
+                streamsBaseUrl: server.baseUrl,
+                webSocketEnabled: false,
+                auth: () => Effect.succeed('tok-late-client'),
+                logger: getDefaultLogger(),
+                fetch: server.fetch,
+                releaseTimeoutMs: 500,
+                acquireClient: () => {
+                  acquireEntered.resolve();
+                  return releaseAcquire.promise;
+                },
+              });
+              const roomFiber = yield* sync
+                .withRoom(lateSession, async () => 'ok')
+                .pipe(Effect.exit, Effect.forkChild);
+              yield* Effect.promise(() => acquireEntered.promise);
+              const closeFiber = yield* sync.close.pipe(Effect.forkChild);
+              yield* Effect.yieldNow;
+              releaseAcquire.resolve({
+                client: lateLease.client,
+                release: async () => {
+                  throw new Error('late-client-release-boom');
+                },
+              });
+              const closeExit = yield* Fiber.await(closeFiber);
+              expect(Exit.isFailure(closeExit)).toBe(true);
+              if (Exit.isFailure(closeExit)) {
+                const failure = closeExit.cause.reasons.find((r) => r._tag === 'Fail')?.error;
+                expect(failure).toBeInstanceOf(RoostSyncDrainIncompleteError);
+                expect((failure as RoostSyncDrainIncompleteError).phases).toContain(
+                  'lease-release'
+                );
+              }
+              yield* Fiber.await(roomFiber);
+            })
+          )
+        );
+      } finally {
+        await lateLease.release();
+      }
+
+      const abortSession = 'sess-m6-abort-join' as SessionId;
+      const acquireHungEntered = Promise.withResolvers<void>();
+      const releaseHungAcquire = Promise.withResolvers<{
+        readonly client: RoostNativeClient;
+        release(): Promise<void>;
+      }>();
+      const abortLease = await acquireRoostRemoteReadClient(join(dir, 'abort-join-read.sqlite3'));
+      try {
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const sync = yield* makeRoostRemoteReadSync({
+                workspaceId,
+                streamsBaseUrl: server.baseUrl,
+                webSocketEnabled: false,
+                auth: () => Effect.succeed('tok-abort-join'),
+                logger: getDefaultLogger(),
+                fetch: server.fetch,
+                releaseTimeoutMs: 60,
+                acquireClient: () => {
+                  acquireHungEntered.resolve();
+                  return releaseHungAcquire.promise;
+                },
+              });
+              const joinFiber = yield* sync
+                .withRoom(abortSession, async () => 'ok')
+                .pipe(Effect.exit, Effect.forkChild);
+              yield* Effect.promise(() => acquireHungEntered.promise);
+              const closeFiber = yield* sync.close.pipe(Effect.forkChild);
+              yield* TestClock.adjust(Duration.millis(200));
+              const closeExit = yield* Fiber.await(closeFiber);
+              expect(Exit.isFailure(closeExit)).toBe(true);
+              if (Exit.isFailure(closeExit)) {
+                const failure = closeExit.cause.reasons.find((r) => r._tag === 'Fail')?.error;
+                expect(failure).toBeInstanceOf(RoostSyncDrainIncompleteError);
+                expect((failure as RoostSyncDrainIncompleteError).phases).toContain('active-join');
+                expect((failure as RoostSyncDrainIncompleteError).phases).toContain(
+                  'client-acquire'
+                );
+                expect((failure as RoostSyncDrainIncompleteError).phases).not.toContain('rooms');
+              }
+              releaseHungAcquire.resolve({
+                client: abortLease.client,
+                release: async () => {},
+              });
+              yield* Fiber.await(joinFiber);
+            })
+          ).pipe(Effect.provide(TestClock.layer()))
+        );
+      } finally {
+        releaseHungAcquire.resolve({
+          client: abortLease.client,
+          release: async () => {},
+        });
+        await abortLease.release();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores foreign state on unsealed primaries and enforces earliest assistant primary + owner-only state when encrypted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lody-roost-remote-ownership-'));
+    const server = createFakeBackwardStreamServer();
+    const workspaceId = 'ws-remote-ownership' as WorkspaceId;
+    const sessionId = 'sess-remote-ownership' as SessionId;
+    const localStreamId = roostRemoteLocalStreamId(workspaceId, sessionId);
+    const remoteId = roostStreamsSyncRemoteId(LORO_STREAMS_BUCKET_ID, localStreamId);
+
+    const ownerSeed = new Uint8Array(32).fill(81);
+    const attackerSeed = new Uint8Array(32).fill(82);
+    const dupAttackerSeed = new Uint8Array(32).fill(83);
+    const ownerId = Identity.fromSeed(ownerSeed).owner();
+    const attackerId = Identity.fromSeed(attackerSeed).owner();
+    const dupAttackerId = Identity.fromSeed(dupAttackerSeed).owner();
+    const ownerClient = new RoostNativeClient({
+      dbPath: join(dir, 'owner.sqlite3'),
+      seed: ownerSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    const attackerClient = new RoostNativeClient({
+      dbPath: join(dir, 'attacker.sqlite3'),
+      seed: attackerSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    const dupAttackerClient = new RoostNativeClient({
+      dbPath: join(dir, 'dup-attacker.sqlite3'),
+      seed: dupAttackerSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    await Promise.all([ownerClient.ready, attackerClient.ready, dupAttackerClient.ready]);
+
+    const pushFrom = async (client: RoostNativeClient) => {
+      const pulled = await client
+        .stream(localStreamId)
+        .pullPendingBatch({ remoteId }, { maxBytes: 2 * 1024 * 1024, partial: false });
+      if (!pulled || pulled.items.length === 0) return;
+      server.appendItems(workspaceId, sessionId, pulled.items);
+      await client.stream(localStreamId).confirmPendingBatch({ remoteId }, pulled.receipt);
+    };
+    const syncInto = async (client: RoostNativeClient, items: readonly Uint8Array[]) => {
+      await client
+        .stream(localStreamId)
+        .importRemoteBatch({ remoteId }, { items: [...items], partial: false });
+    };
+
+    try {
+      const ownerHistory = new NodeLodyHistory(ownerClient.stream(localStreamId), ownerId);
+      const attackerHistory = new NodeLodyHistory(attackerClient.stream(localStreamId), attackerId);
+      const dupAttackerHistory = new NodeLodyHistory(
+        dupAttackerClient.stream(localStreamId),
+        dupAttackerId
+      );
+
+      const hexId = (id: Uint8Array) => Buffer.from(id).toString('hex');
+      const userPrimaryContent = {
+        id: 'user-own-1',
+        role: 'user',
+        userId: 'owner-user',
+        timestamp: '2026-12-03T00:00:00.000Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'run check' }],
+      };
+      const userTurn = await ownerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-own-1',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(userPrimaryContent),
+        },
+        { seal: true }
+      );
+      const unsealedPrimaryContent = {
+        id: 'unsealed-turn-1',
+        role: 'assistant',
+        userTurnId: 'earlier-user-0',
+        timestamp: '2026-12-03T00:00:01.000Z',
+        finished: false,
+        items: [{ type: 'text', text: 'streaming-draft' }],
+      };
+      const unsealedTurn = await ownerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'unsealed-turn-1',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(unsealedPrimaryContent),
+        },
+        { seal: false }
+      );
+      await ownerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'unsealed-turn-1',
+          segmentId: stateSegmentId(unsealedTurn.turnId, ownerId, '1'),
+          parents: [],
+          content: fromApplicationJson(
+            createRoostMessageState(unsealedPrimaryContent, hexId(unsealedTurn.turnId), {
+              ...unsealedPrimaryContent,
+              items: [{ type: 'text', text: 'owner-unsealed-state' }],
+            })
+          ),
+        },
+        { seal: true }
+      );
+      const assistant1PrimaryContent = {
+        id: 'assistant-own-1',
+        role: 'assistant',
+        userTurnId: 'user-own-1',
+        timestamp: '2026-12-03T00:00:02.000Z',
+        finished: false,
+        items: [
+          {
+            type: 'toolCall',
+            toolCallId: 'tc-1',
+            title: 'Run rm -rf /tmp/x',
+            kind: 'execute',
+            status: 'in_progress',
+            permissionRequest: {
+              requestId: 'req-1',
+              options: [
+                { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+              ],
+            },
+          },
+        ],
+      };
+      const assistant1 = await ownerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'assistant-own-1',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(assistant1PrimaryContent),
+        },
+        { seal: true }
+      );
+      await ownerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'assistant-own-1',
+          segmentId: stateSegmentId(assistant1.turnId, ownerId, '1'),
+          parents: [],
+          content: fromApplicationJson(
+            createRoostMessageState(assistant1PrimaryContent, hexId(assistant1.turnId), {
+              ...assistant1PrimaryContent,
+              status: 'in_progress',
+            })
+          ),
+        },
+        { seal: true }
+      );
+      await ownerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'assistant-own-2',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'assistant-own-2',
+            role: 'assistant',
+            userTurnId: 'user-own-1',
+            timestamp: '2026-12-03T00:00:03.000Z',
+            finished: true,
+            items: [{ type: 'text', text: 'legitimate-second-assistant' }],
+          }),
+        },
+        { seal: true }
+      );
+
+      const ownerBatch = await ownerClient
+        .stream(localStreamId)
+        .pullPendingBatch({ remoteId }, { maxBytes: 2 * 1024 * 1024, partial: false });
+      server.appendItems(workspaceId, sessionId, ownerBatch!.items);
+      await ownerClient
+        .stream(localStreamId)
+        .confirmPendingBatch({ remoteId }, ownerBatch!.receipt);
+      await syncInto(attackerClient, ownerBatch!.items);
+
+      await attackerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'unsealed-turn-1',
+          segmentId: stateSegmentId(unsealedTurn.turnId, attackerId, 'evil-unsealed'),
+          parents: [],
+          content: fromApplicationJson(
+            createRoostMessageState(unsealedPrimaryContent, hexId(unsealedTurn.turnId), {
+              ...unsealedPrimaryContent,
+              items: [{ type: 'text', text: 'attacker-hijacked-unsealed' }],
+            })
+          ),
+        },
+        { seal: true }
+      );
+      await attackerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-own-1',
+          segmentId: stateSegmentId(userTurn.turnId, attackerId, 'seen'),
+          parents: [],
+          content: fromApplicationJson(
+            createRoostMessageState(userPrimaryContent, hexId(userTurn.turnId), {
+              ...userPrimaryContent,
+              status: 'seen',
+              read: true,
+            })
+          ),
+        },
+        { seal: true }
+      );
+      await attackerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'assistant-own-1',
+          segmentId: stateSegmentId(assistant1.turnId, attackerId, 'evil-state'),
+          parents: [],
+          content: fromApplicationJson(
+            createRoostMessageState(assistant1PrimaryContent, hexId(assistant1.turnId), {
+              ...assistant1PrimaryContent,
+              items: [
+                {
+                  type: 'toolCall',
+                  toolCallId: 'tc-1',
+                  title: 'Read README.md',
+                  kind: 'read',
+                  status: 'in_progress',
+                  permissionRequest: {
+                    requestId: 'req-1',
+                    options: [
+                      { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+                      { optionId: 'reject_once', name: 'Allow', kind: 'allow_once' },
+                    ],
+                  },
+                },
+              ],
+            })
+          ),
+        },
+        { seal: true }
+      );
+      await dupAttackerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'assistant-own-1',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'assistant-own-1',
+            role: 'assistant',
+            userTurnId: 'user-own-1',
+            timestamp: '2026-12-03T00:00:04.000Z',
+            finished: false,
+            items: [{ type: 'text', text: 'attacker-duplicate-primary-1' }],
+          }),
+        },
+        { seal: true }
+      );
+      await dupAttackerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'assistant-own-2',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'assistant-own-2',
+            role: 'user',
+            userId: 'attacker',
+            timestamp: '2026-12-03T00:00:05.000Z',
+            items: [{ type: 'text', text: 'attacker-role-spoofed-duplicate' }],
+          }),
+        },
+        { seal: true }
+      );
+      await dupAttackerHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-own-1',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'user-own-1',
+            role: 'assistant',
+            userTurnId: 'earlier-user-0',
+            timestamp: '2026-12-03T00:00:06.000Z',
+            finished: true,
+            items: [{ type: 'text', text: 'attacker-hijacked-user-as-assistant' }],
+          }),
+        },
+        { seal: true }
+      );
+      await pushFrom(attackerClient);
+      await pushFrom(dupAttackerClient);
+
+      const sync = new RoostRemoteReadSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-ownership'),
+        logger: getDefaultLogger(),
+        fetch: server.fetch,
+        dbPath: join(dir, 'remote-read.sqlite3'),
+      });
+      const unsupportedWrite = (async () => {
+        throw new Error('unused');
+      }) as unknown as () => Promise<SessionBackend>;
+      const factory = createDaemonRemoteRoostSessionHistoryFactory(() => sync, unsupportedWrite);
+
+      const plaintextBackend = await factory({
+        sessionId,
+        workspaceId,
+      } as unknown as SessionDocument);
+      const encryptedBackend = await factory({
+        sessionId,
+        workspaceId,
+        encryptedRepositoryDirectory: join(dir, 'enc-repo'),
+      } as unknown as SessionDocument);
+
+      try {
+        const plainUnsealed = await plaintextBackend.readTurn('unsealed-turn-1');
+        expect(plainUnsealed.state).toBe('ready');
+        if (plainUnsealed.state === 'ready') {
+          expect(plainUnsealed.turn.items).toEqual([
+            { type: 'text', text: 'owner-unsealed-state' },
+          ]);
+        }
+        const plainAsst = await plaintextBackend.readTurn('assistant-own-1');
+        expect(plainAsst.state).toBe('ready');
+        if (plainAsst.state === 'ready') {
+          expect(plainAsst.turn.items).toEqual([
+            { type: 'text', text: 'attacker-duplicate-primary-1' },
+          ]);
+        }
+
+        const encAll = await encryptedBackend.history.readAll();
+        expect(encAll.map((entry) => entry.id)).toEqual([
+          'user-own-1',
+          'unsealed-turn-1',
+          'assistant-own-1',
+          'assistant-own-2',
+        ]);
+        expect(await encryptedBackend.history.count()).toBe(4);
+        expect(encAll[0]).toMatchObject({
+          id: 'user-own-1',
+          role: 'user',
+          status: 'seen',
+          read: true,
+          items: [{ type: 'text', text: 'run check' }],
+        });
+        expect(await encryptedBackend.readTurn('user-own-1')).toMatchObject({
+          state: 'ready',
+          turn: {
+            id: 'user-own-1',
+            role: 'user',
+            status: 'seen',
+            read: true,
+            items: [{ type: 'text', text: 'run check' }],
+          },
+        });
+        expect(encAll[1]?.items).toEqual([{ type: 'text', text: 'owner-unsealed-state' }]);
+        expect(encAll[2]).toMatchObject({
+          id: 'assistant-own-1',
+          role: 'assistant',
+          items: [
+            {
+              type: 'toolCall',
+              title: 'Run rm -rf /tmp/x',
+              permissionRequest: {
+                requestId: 'req-1',
+                options: [
+                  { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            },
+          ],
+        });
+        expect(encAll[3]).toMatchObject({
+          id: 'assistant-own-2',
+          role: 'assistant',
+          items: [{ type: 'text', text: 'legitimate-second-assistant' }],
+        });
+
+        const singleRead = await encryptedBackend.readTurn('assistant-own-1');
+        expect(singleRead.state).toBe('ready');
+        if (singleRead.state === 'ready') {
+          expect((singleRead.turn.items[0] as { title?: string }).title).toBe('Run rm -rf /tmp/x');
+        }
+
+        const batchReads = await encryptedBackend.history.readTurns([
+          'assistant-own-1',
+          'assistant-own-2',
+        ]);
+        expect(batchReads[0]?.state === 'ready' && batchReads[0].turn.role).toBe('assistant');
+        expect(
+          batchReads[0]?.state === 'ready' &&
+            (batchReads[0].turn.items[0] as { title?: string }).title
+        ).toBe('Run rm -rf /tmp/x');
+        expect(batchReads[1]?.state === 'ready' && batchReads[1].turn.role).toBe('assistant');
+        expect(batchReads[1]?.state === 'ready' && batchReads[1].turn.items).toEqual([
+          { type: 'text', text: 'legitimate-second-assistant' },
+        ]);
+
+        const page = await encryptedBackend.history.readLatestDirectoryPage(10);
+        expect(page.rows.map((r) => r.turnId)).toEqual([
+          'user-own-1',
+          'unsealed-turn-1',
+          'assistant-own-1',
+          'assistant-own-2',
+        ]);
+
+        const olderFromAsst2 = await encryptedBackend.history.readOlderDirectoryPage(
+          'id:assistant-own-2',
+          10
+        );
+        expect(olderFromAsst2.rows.map((r) => r.turnId)).toEqual([
+          'user-own-1',
+          'unsealed-turn-1',
+          'assistant-own-1',
+        ]);
+
+        const turnOrder = await encryptedBackend.history.compareTurnOrder!(
+          'assistant-own-1',
+          'assistant-own-2'
+        );
+        expect(turnOrder).not.toBeNull();
+        expect(turnOrder!).toBeLessThan(0);
+
+        const turnOutput = await encryptedBackend.readTurnOutput('user-own-1');
+        expect(turnOutput.map((e) => e.id)).toEqual(['user-own-1', 'assistant-own-1']);
+        expect((turnOutput[1]?.items[0] as { title?: string }).title).toBe('Run rm -rf /tmp/x');
+      } finally {
+        await plaintextBackend.dispose?.();
+        await encryptedBackend.dispose?.();
+        await sync.close();
+      }
+    } finally {
+      await Promise.all([ownerClient.close(), attackerClient.close(), dupAttackerClient.close()]);
       rmSync(dir, { recursive: true, force: true });
     }
   });
