@@ -44,6 +44,7 @@ import {
 } from '@/lib/session-file-root-mounts';
 import {
   checkMultiRootSessionPaths,
+  listMultiRootSessionDir,
   searchMultiRootSessionFiles,
 } from '@/lib/code-collab-on-demand';
 import { machineMetaAtomFamily, sessionMetaAtomFamily } from '@/atoms/doc-meta';
@@ -760,35 +761,22 @@ export function useCodeCollabSessionFileProvider(
                     { ownerSessionId }
                   ),
               }),
-            listDir: async (dirPath, dirOptions) => {
-              const target = at(dirPath);
-              const response = await runtime.requestCodeCollabListDir!(
-                machineId,
-                {
-                  sessionId,
-                  ...target,
-                  ...(dirOptions?.cursor === undefined ? {} : { cursor: dirOptions.cursor }),
-                  ...(dirOptions?.limit === undefined ? {} : { limit: dirOptions.limit }),
-                },
-                { ownerSessionId }
-              );
-              if (!response || response.status !== 'ok') return response;
-              const isRoot = !('rootId' in target) && (target.path === '' || target.path === '.');
-              if (!isRoot || mounts.length === 0) return response;
-              const existingNames = new Set(response.entries.map((entry) => entry.name));
-              const extraMountDirs = mounts
-                .map((mount) => mount.mountPath.split('/')[0])
-                .filter((name): name is string => Boolean(name) && !existingNames.has(name));
-              if (extraMountDirs.length === 0) return response;
-              const uniqueMountDirs = [...new Set(extraMountDirs)];
-              return {
-                ...response,
-                entries: [
-                  ...uniqueMountDirs.map((name) => ({ name, kind: 'dir' as const })),
-                  ...response.entries,
-                ],
-              };
-            },
+            listDir: (dirPath, dirOptions) =>
+              listMultiRootSessionDir({
+                dirPath,
+                mounts,
+                listRoot: (target) =>
+                  runtime.requestCodeCollabListDir!(
+                    machineId,
+                    {
+                      sessionId,
+                      ...target,
+                      ...(dirOptions?.cursor === undefined ? {} : { cursor: dirOptions.cursor }),
+                      ...(dirOptions?.limit === undefined ? {} : { limit: dirOptions.limit }),
+                    },
+                    { ownerSessionId }
+                  ),
+              }),
             checkPaths: async (paths) => {
               const result = await checkMultiRootSessionPaths({
                 paths,

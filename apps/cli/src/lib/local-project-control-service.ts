@@ -38,6 +38,11 @@ import {
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
+import {
+  collectGitWorkspacePaths,
+  hasGitMetadataSegment,
+  isWithinCanonicalRoot,
+} from './workspace-path-containment';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 import {
   buildPrecomputedFileSearchIndex,
@@ -102,9 +107,7 @@ function normalizeProjectRelativePath(pathValue: string): string {
 }
 
 function isPathWithinRoot(rootPath: string, targetPath: string): boolean {
-  const relPath = relative(rootPath, targetPath);
-  if (relPath === '') return true;
-  return !relPath.startsWith('..') && !isAbsolute(relPath);
+  return isWithinCanonicalRoot(rootPath, targetPath);
 }
 
 function toProjectRelativePath(rootPath: string, absolutePath: string): string {
@@ -113,8 +116,7 @@ function toProjectRelativePath(rootPath: string, absolutePath: string): string {
 
 function isBlockedLocalProjectRelativePath(relativePath: string): boolean {
   const normalized = normalizeProjectRelativePath(relativePath);
-  if (!normalized) return false;
-  return normalized.split('/').some((segment) => segment === '.git');
+  return normalized ? hasGitMetadataSegment(normalized) : false;
 }
 
 function shouldExcludeLocalProjectRelativePath(
@@ -240,115 +242,6 @@ async function readLocalFileAtRootAsync(
     };
   } finally {
     await handle.close();
-  }
-}
-
-function readLocalFileAtRoot(
-  rootPath: string,
-  relativePath: string,
-  maxBytes: number,
-  allowBinary = false
-): LocalProjectFileReadResult | null {
-  const requestedRelativePath = normalizeProjectRelativePath(relativePath.trim());
-  const safePath = resolveSafeProjectFilePath(rootPath, requestedRelativePath);
-  if (!safePath) return null;
-
-  let rootRealPath: string;
-  try {
-    rootRealPath = fs.realpathSync(rootPath);
-  } catch {
-    return null;
-  }
-
-  let targetRealPath: string;
-  try {
-    targetRealPath = fs.realpathSync(safePath);
-  } catch {
-    return null;
-  }
-
-  if (!isPathWithinRoot(rootRealPath, targetRealPath)) {
-    return null;
-  }
-
-  const targetRelativePath = toProjectRelativePath(rootRealPath, targetRealPath);
-  const shouldIgnorePath = buildGitignoreMatcher(rootRealPath);
-  if (
-    shouldExcludeLocalProjectRelativePath(requestedRelativePath, shouldIgnorePath) ||
-    shouldExcludeLocalProjectRelativePath(targetRelativePath, shouldIgnorePath)
-  ) {
-    return null;
-  }
-
-  let fd: number;
-  try {
-    fd = fs.openSync(targetRealPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  } catch {
-    return null;
-  }
-
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) return null;
-
-    // Read to EOF, or to one byte past the budget so a file AT the limit is not
-    // reported as truncated.
-    //
-    // The buffer starts at the stat size rather than at the budget, because
-    // `Buffer.alloc(maxBytes + 1)` reserved the whole ceiling on every read and
-    // a viewer-sized budget would tax every small read with it. That makes
-    // `stat` a HINT, never the end condition: an agent appending to the file
-    // between the stat and the read would otherwise fill the buffer exactly,
-    // and returning that prefix as the whole file is worse than any budget —
-    // it is wrong content with no flag on it. A full buffer therefore grows and
-    // keeps reading, and only `read === 0` (EOF) or the budget stops the loop.
-    // The loop is also what makes a SHORT read safe, which a single `readSync`
-    // never was.
-    const readLimit = maxBytes + 1;
-    let buffer = Buffer.alloc(Math.max(1, Math.min(readLimit, stat.size + 1)));
-    let bytesRead = 0;
-    for (;;) {
-      if (bytesRead >= readLimit) break;
-      if (bytesRead === buffer.length) {
-        const grown = Buffer.alloc(Math.min(readLimit, buffer.length * 2));
-        buffer.copy(grown, 0, 0, bytesRead);
-        buffer = grown;
-      }
-      const read = fs.readSync(fd, buffer, bytesRead, buffer.length - bytesRead, bytesRead);
-      if (read === 0) break;
-      bytesRead += read;
-    }
-    // Derived from what was actually read, never from the possibly stale
-    // `stat.size`: a file that SHRANK to fit is not truncated either.
-    const truncated = bytesRead > maxBytes;
-    const safeBytes = Math.min(bytesRead, maxBytes);
-    const resolvedRelativePath = toProjectRelativePath(rootRealPath, targetRealPath);
-    // Image files are read as raw bytes and base64-encoded so they survive the
-    // JSON/Streams transport intact; a UTF-8 decode would corrupt them. A
-    // truncated image is unusable, so the caller treats `truncated` as
-    // "too large to preview" rather than rendering a partial blob.
-    if (allowBinary && isBinaryImagePath(resolvedRelativePath)) {
-      return {
-        path: resolvedRelativePath,
-        content: buffer.subarray(0, safeBytes).toString('base64'),
-        truncated,
-        encoding: 'base64',
-      };
-    }
-    // Backward compatibility: text reads must NOT carry `encoding`. Older
-    // clients validate this response with a `.strict()` zod schema that rejects
-    // unknown keys, so emitting `encoding: 'utf8'` here would make a newer CLI
-    // break *every* text read for an older web/mobile bundle (version skew is
-    // real: the CLI auto-updates on the machine independently of the loaded
-    // client). Absent `encoding` is the documented UTF-8 default, so omitting it
-    // keeps the wire format byte-identical to the legacy format.
-    return {
-      path: resolvedRelativePath,
-      content: buffer.subarray(0, safeBytes).toString('utf8'),
-      truncated,
-    };
-  } finally {
-    fs.closeSync(fd);
   }
 }
 
@@ -595,42 +488,17 @@ async function listLocalProjectFilesFromGit(
   ]);
   if (tracked.status !== 0 || untracked.status !== 0) return null;
 
-  const deletedSet = new Set<string>();
-  if (deleted.status === 0 && deleted.stdout.length > 0) {
-    for (const entry of deleted.stdout.split('\0')) {
-      const normalized = normalizeProjectRelativePath(entry);
-      if (normalized) deletedSet.add(normalized);
-    }
-  }
-
-  const deduped = new Set<string>();
-  let truncated = false;
-
-  for (const entry of tracked.stdout.split('\0')) {
-    const normalized = normalizeProjectRelativePath(entry);
-    if (!normalized || deletedSet.has(normalized)) continue;
-    if (deduped.has(normalized)) continue;
-    if (deduped.size >= maxFiles) {
-      truncated = true;
-      break;
-    }
-    deduped.add(normalized);
-  }
-  if (!truncated) {
-    for (const entry of untracked.stdout.split('\0')) {
-      const normalized = normalizeProjectRelativePath(entry);
-      if (!normalized || isInCodeCollabIgnoredDirectory(normalized)) continue;
-      if (deduped.has(normalized)) continue;
-      if (deduped.size >= maxFiles) {
-        truncated = true;
-        break;
-      }
-      deduped.add(normalized);
-    }
-  }
+  const { paths, truncated } = collectGitWorkspacePaths({
+    trackedStdout: tracked.stdout,
+    untrackedPaths: untracked.stdout.split('\0'),
+    deletedStdout: deleted.status === 0 ? deleted.stdout : undefined,
+    normalizePath: normalizeProjectRelativePath,
+    isAllowedPath: (normalized) => normalized.length > 0,
+    maxFiles,
+  });
 
   return {
-    paths: Array.from(deduped).sort((a, b) => a.localeCompare(b)),
+    paths: paths.sort((a, b) => a.localeCompare(b)),
     truncated,
   };
 }
@@ -1960,23 +1828,6 @@ export class LocalProjectControlService {
     );
   }
 
-  readProjectFile(
-    rootPath: string,
-    relativePath: string,
-    options?: { maxBytes?: number }
-  ): LocalProjectFileReadResult | null {
-    const maxBytes = clampInteger(
-      options?.maxBytes,
-      1,
-      HARD_LOCAL_PROJECT_READ_MAX_BYTES,
-      DEFAULT_LOCAL_PROJECT_READ_MAX_BYTES
-    );
-
-    // Local-project reads back the file browser, which can render images, so
-    // image files are returned as base64 bytes here.
-    return readLocalFileAtRoot(rootPath, relativePath, maxBytes, true);
-  }
-
   async readProjectFileAsync(
     rootPath: string,
     relativePath: string,
@@ -1989,6 +1840,8 @@ export class LocalProjectControlService {
       DEFAULT_LOCAL_PROJECT_READ_MAX_BYTES
     );
 
+    // Local-project reads back the file browser, which can render images, so
+    // image files are returned as base64 bytes here.
     return await readLocalFileAtRootAsync(rootPath, relativePath, maxBytes, true);
   }
 
@@ -2031,27 +1884,6 @@ export class LocalProjectControlService {
     );
 
     return await listFilesAtRootPath(rootPath, maxFiles);
-  }
-
-  readWorktreeFile(
-    repoKey: string,
-    sessionId: string,
-    relativePath: string,
-    options?: { maxBytes?: number }
-  ): LocalProjectFileReadResult | null {
-    const rootPath = resolveSessionWorktreeRootPath(repoKey, sessionId);
-    if (!rootPath) {
-      return null;
-    }
-
-    const maxBytes = clampInteger(
-      options?.maxBytes,
-      1,
-      HARD_LOCAL_PROJECT_READ_MAX_BYTES,
-      DEFAULT_LOCAL_PROJECT_READ_MAX_BYTES
-    );
-
-    return readLocalFileAtRoot(rootPath, relativePath, maxBytes);
   }
 
   async readWorktreeFileAsync(

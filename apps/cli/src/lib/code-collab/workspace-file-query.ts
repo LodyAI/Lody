@@ -35,6 +35,23 @@ const GIT_LS_FILES_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const GIT_LS_FILES_TIMEOUT_MS = 20_000;
 const CHECK_PATHS_CONCURRENCY = 16;
 
+import {
+  collectGitWorkspacePaths,
+  hasGitMetadataSegment,
+  isWithinCanonicalRoot,
+  normalizeRelativeDirectoryPath,
+} from '../workspace-path-containment';
+
+export class WorkspaceFileQueryError extends Error {
+  constructor(
+    readonly code: 'invalid_path' | 'transient_io',
+    message: string
+  ) {
+    super(message);
+    this.name = 'WorkspaceFileQueryError';
+  }
+}
+
 type CanonicalWorkspaceRoot = string & { readonly __brand: 'CanonicalWorkspaceRoot' };
 
 async function resolveCanonicalWorkspaceRoot(rawRoot: string): Promise<CanonicalWorkspaceRoot> {
@@ -192,41 +209,16 @@ async function listPathsFromGit(
   if (tracked.status === 'failed') return tracked;
   if (untracked.status === 'failed') return untracked;
 
-  const deletedSet = new Set<string>();
-  if (deleted.status === 'ok' && deleted.stdout.length > 0) {
-    for (const raw of deleted.stdout.split('\0')) {
-      if (!raw) continue;
-      deletedSet.add(normalizeGitPath(raw));
-    }
-  }
+  const { paths, truncated } = collectGitWorkspacePaths({
+    trackedStdout: tracked.stdout,
+    untrackedPaths: untracked.stdout.split('\0'),
+    deletedStdout: deleted.status === 'ok' ? deleted.stdout : undefined,
+    normalizePath: normalizeGitPath,
+    isAllowedPath: isSafeProjectPath,
+    maxFiles,
+  });
 
-  const deduped = new Set<string>();
-  let truncated = false;
-  for (const raw of tracked.stdout.split('\0')) {
-    if (!raw) continue;
-    const normalized = normalizeGitPath(raw);
-    if (!isSafeProjectPath(normalized) || deletedSet.has(normalized)) continue;
-    if (deduped.size >= maxFiles) {
-      truncated = true;
-      break;
-    }
-    deduped.add(normalized);
-  }
-  if (!truncated) {
-    for (const raw of untracked.stdout.split('\0')) {
-      if (!raw) continue;
-      const normalized = normalizeGitPath(raw);
-      if (!isSafeProjectPath(normalized) || isInCodeCollabIgnoredDirectory(normalized)) continue;
-      if (deduped.has(normalized)) continue;
-      if (deduped.size >= maxFiles) {
-        truncated = true;
-        break;
-      }
-      deduped.add(normalized);
-    }
-  }
-
-  return { status: 'ok', paths: [...deduped], truncated };
+  return { status: 'ok', paths, truncated };
 }
 
 async function listPathsByWalk(
@@ -323,40 +315,10 @@ async function buildWorkspaceSearchIndex(
     return buildPrecomputedFileSearchIndex(gitResult.paths, gitResult.truncated);
   }
   if (gitResult.status === 'failed') {
-    throw Object.assign(new Error(gitResult.message), { code: 'transient_io' });
+    throw new WorkspaceFileQueryError('transient_io', gitResult.message);
   }
   const listed = await listPathsByWalk(canonicalRoot, maxFiles);
   return buildPrecomputedFileSearchIndex(listed.paths, listed.truncated);
-}
-
-function isWithinCanonicalRoot(canonicalRoot: CanonicalWorkspaceRoot, targetPath: string): boolean {
-  const rel = path.relative(canonicalRoot, targetPath);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
-function hasGitMetadataSegment(relativePath: string): boolean {
-  if (!relativePath) return false;
-  return relativePath
-    .replaceAll('\\', '/')
-    .split('/')
-    .some((segment) => segment.toLowerCase() === '.git');
-}
-
-function normalizeOnDemandRelativeDirPath(rawPath: string): string | null {
-  const trimmed = rawPath.trim();
-  if (trimmed === '' || trimmed === '.') return '';
-  if (trimmed.includes('\0')) return null;
-  const normalized = trimmed
-    .replace(/\\/gu, '/')
-    .replace(/\/{2,}/gu, '/')
-    .replace(/\/+$/u, '');
-  if (!normalized || normalized === '.') return '';
-  if (normalized.startsWith('/') || /^[A-Za-z]:/u.test(normalized)) return null;
-  const segments = normalized.split('/');
-  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
-    return null;
-  }
-  return normalized.normalize('NFC');
 }
 
 export async function listWorkspaceDirectoryOnDemand(args: {
@@ -365,30 +327,26 @@ export async function listWorkspaceDirectoryOnDemand(args: {
   readonly limit?: number;
   readonly cursor?: string;
 }): Promise<CodeCollabV2ListDirOk> {
-  const normalizedRel = normalizeOnDemandRelativeDirPath(args.relativePath);
+  const normalizedRel = normalizeRelativeDirectoryPath(args.relativePath);
   if (normalizedRel === null || hasGitMetadataSegment(normalizedRel)) {
-    throw Object.assign(new Error('Invalid directory path.'), { code: 'invalid_path' });
+    throw new WorkspaceFileQueryError('invalid_path', 'Invalid directory path.');
   }
   const canonicalRoot = await resolveCanonicalWorkspaceRoot(args.workspaceRoot);
   const targetPath = normalizedRel ? path.resolve(canonicalRoot, normalizedRel) : canonicalRoot;
   if (!isWithinCanonicalRoot(canonicalRoot, targetPath)) {
-    throw Object.assign(new Error('Directory path escapes workspace root.'), {
-      code: 'invalid_path',
-    });
+    throw new WorkspaceFileQueryError('invalid_path', 'Directory path escapes workspace root.');
   }
   const canonicalTarget = await realpath(targetPath);
   if (!isWithinCanonicalRoot(canonicalRoot, canonicalTarget)) {
-    throw Object.assign(new Error('Directory path escapes workspace root.'), {
-      code: 'invalid_path',
-    });
+    throw new WorkspaceFileQueryError('invalid_path', 'Directory path escapes workspace root.');
   }
   const canonicalRelCheck = path.relative(canonicalRoot, canonicalTarget).split(path.sep).join('/');
   if (hasGitMetadataSegment(canonicalRelCheck)) {
-    throw Object.assign(new Error('Invalid directory path.'), { code: 'invalid_path' });
+    throw new WorkspaceFileQueryError('invalid_path', 'Invalid directory path.');
   }
   const targetStat = await stat(canonicalTarget);
   if (!targetStat.isDirectory()) {
-    throw Object.assign(new Error('Path is not a directory.'), { code: 'invalid_path' });
+    throw new WorkspaceFileQueryError('invalid_path', 'Path is not a directory.');
   }
 
   const limit = Math.max(
@@ -402,7 +360,7 @@ export async function listWorkspaceDirectoryOnDemand(args: {
   if (args.cursor !== undefined) {
     const parsedOffset = Number(args.cursor);
     if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
-      throw Object.assign(new Error('Invalid directory cursor.'), { code: 'invalid_path' });
+      throw new WorkspaceFileQueryError('invalid_path', 'Invalid directory cursor.');
     }
     offset = parsedOffset;
   }

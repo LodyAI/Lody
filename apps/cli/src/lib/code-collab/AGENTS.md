@@ -118,4 +118,6 @@ File-by-file responsibilities: [README.md](README.md).
   Whole-list manifests omit patches; single-file requests prepare bounded remote hunks.
   Generation rows contain no content hashes. Disk identity and non-Git base metadata
   stay daemon-local and invalidate generations even when line counts are unchanged.
+  Read-only readers share the writer's `WorkspaceFileSearchCache` and
+  `getPublishedDiffGeneration` lookup.
   [Decision](../../../../../.agents/notes/implemented/architecture/2026-10-31-remote-diff-transport.md).

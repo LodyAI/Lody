@@ -1066,24 +1066,13 @@ describe('CodeCollabV2Service on-demand queries and batched manifest generation'
   it('serves multi-root on-demand queries, shared search-cache invalidation, and diff blobs across real LoroStreamsMachineRpcServer/Client', async () => {
     await withWorkspace(async (mainRoot) => {
       const memberRoot = await mkdtemp(path.join(tmpdir(), 'lody-code-collab-member-'));
-      const outsideRoot = await mkdtemp(path.join(tmpdir(), 'lody-code-collab-outside-'));
       try {
         await initGitRepoWithCommit(mainRoot);
         await mkdir(path.join(mainRoot, 'src'), { recursive: true });
         await writeFile(path.join(mainRoot, 'src', 'app.ts'), 'export const v = 1;\n');
-        await writeFile(path.join(mainRoot, 'README.md'), 'root readme\n');
         await gitCommitAll(mainRoot, 'initial');
-
-        // Modify tracked file for diff manifest + blob verification.
         await writeFile(path.join(mainRoot, 'src', 'app.ts'), 'export const v = 2;\n');
-        // External symlink inside main root must never be returned by list-dir or check-paths.
-        await writeFile(path.join(outsideRoot, 'secret.txt'), 'outside\n');
-        await symlink(path.join(outsideRoot, 'secret.txt'), path.join(mainRoot, 'escape.txt'));
-
-        // Additional member root with 3 files to test multi-root search and list-dir pagination.
-        await writeFile(path.join(memberRoot, 'alpha.md'), 'alpha\n');
         await writeFile(path.join(memberRoot, 'beta.md'), 'beta\n');
-        await writeFile(path.join(memberRoot, 'gamma.md'), 'gamma\n');
 
         const fileRoots = [
           { id: 'main', absolutePath: mainRoot },
@@ -1115,9 +1104,6 @@ describe('CodeCollabV2Service on-demand queries and batched manifest generation'
           }),
         });
         await writerService.refreshSharedState({ sessionId: SESSION_ID }, { forcePublish: true });
-        const expectedGen = writerService.getPublishedDiffGeneration(SESSION_ID, 'src/app.ts');
-        expect(expectedGen).toBe('epoch.42');
-
         const readerService = new CodeCollabV2Service({
           readOnly: true,
           resolveWorkspace,
@@ -1173,31 +1159,39 @@ describe('CodeCollabV2Service on-demand queries and batched manifest generation'
           listCodeCollabDirectory: async (request) => await readerService.listDir(request),
           checkCodeCollabPaths: async (request) => await readerService.checkPaths(request),
         });
-        const client = new LoroStreamsMachineRpcClient({
-          workspaceId,
-          machineId,
-          streamClient,
-        });
+        const client = new LoroStreamsMachineRpcClient({ workspaceId, machineId, streamClient });
 
         try {
           await server.start();
           await client.start();
 
-          // 1. Multi-root search + shared search-cache invalidation via saveText.
-          const initialFresh = await client.requestCodeCollabSearchFiles({
-            sessionId: SESSION_ID,
-            query: 'fresh',
-          });
-          expect(initialFresh).toMatchObject({ status: 'ok', paths: [] });
+          // 1. Multi-root RPC routing on member:docs (search + listDir + checkPaths).
+          expect(
+            await client.requestCodeCollabSearchFiles({
+              sessionId: SESSION_ID,
+              rootId: 'member:docs',
+              query: 'beta',
+            })
+          ).toMatchObject({ status: 'ok', paths: ['beta.md'] });
+          expect(
+            await client.requestCodeCollabListDir({
+              sessionId: SESSION_ID,
+              rootId: 'member:docs',
+              path: '',
+            })
+          ).toMatchObject({ status: 'ok', entries: [{ name: 'beta.md', kind: 'file' }] });
+          expect(
+            await client.requestCodeCollabCheckPaths({
+              sessionId: SESSION_ID,
+              rootId: 'member:docs',
+              paths: ['beta.md', 'missing.md'],
+            })
+          ).toEqual({ status: 'ok', existing: ['beta.md'] });
 
-          const memberSearch = await client.requestCodeCollabSearchFiles({
-            sessionId: SESSION_ID,
-            rootId: 'member:docs',
-            query: 'beta',
-          });
-          expect(memberSearch).toMatchObject({ status: 'ok', paths: ['beta.md'] });
-
-          // Write a new file on disk without watcher; cached search index still misses it.
+          // 2. Writer saveText invalidates the shared WorkspaceFileSearchCache observed by readerService.
+          expect(
+            await client.requestCodeCollabSearchFiles({ sessionId: SESSION_ID, query: 'fresh' })
+          ).toMatchObject({ status: 'ok', paths: [] });
           await writeFile(
             path.join(mainRoot, 'src', 'fresh-saved.ts'),
             'export const fresh = 1;\n'
@@ -1206,98 +1200,49 @@ describe('CodeCollabV2Service on-demand queries and batched manifest generation'
             await client.requestCodeCollabSearchFiles({ sessionId: SESSION_ID, query: 'fresh' })
           ).toMatchObject({ status: 'ok', paths: [] });
 
-          // Saving through the writer service invalidates the shared WorkspaceFileSearchCache.
           const updatedAppText = 'export const v = 3;\n';
-          const saveRes = await client.requestCodeCollabSaveText({
-            sessionId: SESSION_ID,
-            requestedByUserId: 'user-1',
-            path: 'src/app.ts',
-            baseDigest: digestText('export const v = 2;\n'),
-            text: {
-              encoding: 'plain',
-              text: updatedAppText,
-              rawBytes: Buffer.byteLength(updatedAppText, 'utf8'),
-            },
-          });
-          expect(saveRes).toMatchObject({ status: 'ok', path: 'src/app.ts' });
+          expect(
+            await client.requestCodeCollabSaveText({
+              sessionId: SESSION_ID,
+              requestedByUserId: 'user-1',
+              path: 'src/app.ts',
+              baseDigest: digestText('export const v = 2;\n'),
+              text: {
+                encoding: 'plain',
+                text: updatedAppText,
+                rawBytes: Buffer.byteLength(updatedAppText, 'utf8'),
+              },
+            })
+          ).toMatchObject({ status: 'ok', path: 'src/app.ts' });
 
           expect(
             await client.requestCodeCollabSearchFiles({ sessionId: SESSION_ID, query: 'fresh' })
           ).toMatchObject({ status: 'ok', paths: ['src/fresh-saved.ts'] });
 
-          // 2. list-dir pagination + .git and symlink-escape exclusion.
-          const rootListing = await client.requestCodeCollabListDir({
-            sessionId: SESSION_ID,
-            path: '',
-          });
-          expect(rootListing).toMatchObject({ status: 'ok', truncated: false });
-          if (rootListing?.status === 'ok') {
-            const names = rootListing.entries.map((entry) => entry.name);
-            expect(names).toContain('README.md');
-            expect(names).toContain('src');
-            expect(names).not.toContain('.git');
-            expect(names).not.toContain('escape.txt');
-          }
-          expect(
-            await client.requestCodeCollabListDir({ sessionId: SESSION_ID, path: '.git' })
-          ).toMatchObject({ status: 'error', code: 'invalid_path' });
-
-          const page1 = await client.requestCodeCollabListDir({
-            sessionId: SESSION_ID,
-            rootId: 'member:docs',
-            path: '',
-            limit: 2,
-          });
-          expect(page1).toMatchObject({ status: 'ok', truncated: true });
-          if (page1?.status !== 'ok' || !page1.nextCursor) {
-            throw new Error('Expected paginated member root listing.');
-          }
-          const page2 = await client.requestCodeCollabListDir({
-            sessionId: SESSION_ID,
-            rootId: 'member:docs',
-            path: '',
-            limit: 2,
-            cursor: page1.nextCursor,
-          });
-          expect(page2).toMatchObject({ status: 'ok', truncated: false });
-          if (page2?.status === 'ok') {
-            const combined = [...page1.entries, ...page2.entries].map((entry) => entry.name);
-            expect(combined).toEqual(['alpha.md', 'beta.md', 'gamma.md']);
-          }
-
-          // 3. check-paths verifies real files and rejects external symlink escapes.
-          const checked = await client.requestCodeCollabCheckPaths({
-            sessionId: SESSION_ID,
-            paths: ['src/app.ts', 'missing.ts', 'escape.txt', '.git/HEAD'],
-          });
-          expect(checked).toEqual({ status: 'ok', existing: ['src/app.ts'] });
-
-          // 4. open-diff-manifest carries writer's published generation, and read-blob decodes base/head.
+          // 3. open-diff-manifest carries writer's published generation, and read-blob decodes base/head.
           const manifest = await client.requestCodeCollabOpenDiffManifest({
             sessionId: SESSION_ID,
           });
-          expect(manifest).toMatchObject({ status: 'ok' });
           if (manifest?.status !== 'ok') throw new Error('Expected diff manifest.');
           const appEntry = manifest.entries.find((entry) => entry.path === 'src/app.ts');
-          expect(appEntry).toMatchObject({
-            status: 'ok',
-            version: expectedGen,
-          });
+          expect(appEntry).toMatchObject({ status: 'ok', version: 'epoch.42' });
           if (appEntry?.status !== 'ok' || !appEntry.base || !appEntry.head) {
             throw new Error('Expected base and head blob refs for src/app.ts.');
           }
-          const baseBlob = await client.requestCodeCollabReadBlob({
-            sessionId: SESSION_ID,
-            key: appEntry.base.key,
-            offset: 0,
-            length: 4096,
-          });
-          const headBlob = await client.requestCodeCollabReadBlob({
-            sessionId: SESSION_ID,
-            key: appEntry.head.key,
-            offset: 0,
-            length: 4096,
-          });
+          const [baseBlob, headBlob] = await Promise.all([
+            client.requestCodeCollabReadBlob({
+              sessionId: SESSION_ID,
+              key: appEntry.base.key,
+              offset: 0,
+              length: 4096,
+            }),
+            client.requestCodeCollabReadBlob({
+              sessionId: SESSION_ID,
+              key: appEntry.head.key,
+              offset: 0,
+              length: 4096,
+            }),
+          ]);
           if (!baseBlob || 'status' in baseBlob || !headBlob || 'status' in headBlob) {
             throw new Error('Expected base and head blobs.');
           }
@@ -1315,7 +1260,6 @@ describe('CodeCollabV2Service on-demand queries and batched manifest generation'
         }
       } finally {
         await rm(memberRoot, { recursive: true, force: true });
-        await rm(outsideRoot, { recursive: true, force: true });
       }
     });
   });

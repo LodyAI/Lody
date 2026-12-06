@@ -994,155 +994,99 @@ describe('useCodeCollabSessionFileProvider', () => {
     unsubscribe();
   });
 
-  it('skips opening the file-index Flock when acquireFileIndex is false and the daemon supports on-demand queries', async () => {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    const store = createStore();
-    const sessionId = 'session-on-demand-only' as SessionId;
-    const machineId = 'machine-on-demand' as MachineId;
-    const openFlockDoc = vi.fn();
-    const requestLocalCodeCollabFileIndex = vi.fn();
-    const requestCodeCollabSearchFiles = vi.fn(async () => ({
-      status: 'ok' as const,
-      paths: ['src/app.ts'],
-      truncated: false,
-    }));
-    const requestCodeCollabListDir = vi.fn(async () => ({
-      status: 'ok' as const,
-      path: '.',
-      entries: [{ name: 'src', kind: 'dir' as const }],
-      truncated: false,
-    }));
-    const requestCodeCollabCheckPaths = vi.fn(async () => ({
-      status: 'ok' as const,
-      existing: ['src/app.ts'],
-      directories: ['src'],
-    }));
-    store.set(
-      runtimeAtom,
-      createRuntime({
-        repo: { openFlockDoc },
-        requestLocalCodeCollabFileIndex,
-        requestCodeCollabSearchFiles,
-        requestCodeCollabListDir,
-        requestCodeCollabCheckPaths,
-      })
-    );
-    store.set(machineMetaCacheAtom, {
-      [getMachineRoomId(machineId)]: {
-        id: machineId,
-        protocolCapabilities: { codeCollabOnDemandQueries: 1 },
-      } as unknown as MachineMeta,
-    });
-    store.set(sessionMetaCacheAtom, {
-      [getSessionRoomId(sessionId)]: {
-        id: sessionId,
-        machineId,
-        userId: 'user-1',
-      } as SessionMeta,
-    });
-
-    const updates: UseCodeCollabSessionFileProviderResult[] = [];
-    function OnDemandHarness() {
-      const result = useCodeCollabSessionFileProvider({
-        workspaceId: 'workspace-1',
-        sessionId,
-        enabled: true,
-        acquireFileIndex: false,
-        machineId,
-        requestedByUserId: 'user-1',
+  it.each([
+    {
+      label: 'on-demand daemon',
+      capabilities: { codeCollabOnDemandQueries: 1 },
+      expectFlock: false,
+    },
+    { label: 'legacy daemon', capabilities: {}, expectFlock: true },
+  ])(
+    'gates file-index Flock subscription when acquireFileIndex is false ($label)',
+    async ({ capabilities, expectFlock }) => {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+      const store = createStore();
+      const sessionId = `session-gate-${expectFlock ? 'legacy' : 'ondemand'}` as SessionId;
+      const machineId = `machine-gate-${expectFlock ? 'legacy' : 'ondemand'}` as MachineId;
+      const flock = {
+        scan: vi.fn(() => [{ key: ['README.md'], value: { kind: 'text' } }]),
+        subscribe: vi.fn(() => vi.fn()),
+      };
+      const openFlockDoc = vi.fn(async () => ({
+        flock,
+        joinRoom: vi.fn(async () => makeSyncedFlockRoom()),
+      }));
+      const requestLocalCodeCollabFileIndex = vi.fn();
+      store.set(
+        runtimeAtom,
+        createRuntime({
+          repo: { openFlockDoc },
+          requestLocalCodeCollabFileIndex,
+          requestCodeCollabSearchFiles: vi.fn(),
+          requestCodeCollabListDir: vi.fn(),
+          requestCodeCollabCheckPaths: vi.fn(),
+        })
+      );
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          id: machineId,
+          protocolCapabilities: capabilities,
+        } as unknown as MachineMeta,
       });
-      useEffect(() => {
-        updates.push(result);
-      }, [result]);
-      return null;
-    }
-    render(createElement(Provider, { store }, createElement(OnDemandHarness)));
-    await flushMicrotasks();
-
-    const latest = updates.at(-1);
-    expect(latest?.status).toBe('ready');
-    expect(openFlockDoc).not.toHaveBeenCalled();
-    expect(requestLocalCodeCollabFileIndex).not.toHaveBeenCalled();
-    expect(latest?.provider?.supportsOnDemandQueries).toBe(true);
-  });
-
-  it('still opens the file-index Flock when acquireFileIndex is false on a legacy daemon without on-demand capability', async () => {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    const store = createStore();
-    const sessionId = 'session-legacy-no-on-demand' as SessionId;
-    const machineId = 'machine-legacy' as MachineId;
-    const flock = {
-      scan: vi.fn(() => [{ key: ['README.md'], value: { kind: 'text' } }]),
-      subscribe: vi.fn(() => vi.fn()),
-    };
-    const openFlockDoc = vi.fn(async () => ({
-      flock,
-      joinRoom: vi.fn(async () => makeSyncedFlockRoom()),
-    }));
-    store.set(
-      runtimeAtom,
-      createRuntime({
-        repo: { openFlockDoc },
-        requestCodeCollabSearchFiles: vi.fn(),
-        requestCodeCollabListDir: vi.fn(),
-        requestCodeCollabCheckPaths: vi.fn(),
-      })
-    );
-    store.set(machineMetaCacheAtom, {
-      [getMachineRoomId(machineId)]: {
-        id: machineId,
-        protocolCapabilities: {},
-      } as unknown as MachineMeta,
-    });
-    store.set(sessionMetaCacheAtom, {
-      [getSessionRoomId(sessionId)]: {
-        id: sessionId,
-        machineId,
-        userId: 'user-1',
-      } as SessionMeta,
-    });
-
-    const updates: UseCodeCollabSessionFileProviderResult[] = [];
-    function LegacyHarness() {
-      const result = useCodeCollabSessionFileProvider({
-        workspaceId: 'workspace-1',
-        sessionId,
-        enabled: true,
-        acquireFileIndex: false,
-        machineId,
-        requestedByUserId: 'user-1',
+      store.set(sessionMetaCacheAtom, {
+        [getSessionRoomId(sessionId)]: {
+          id: sessionId,
+          machineId,
+          userId: 'user-1',
+        } as SessionMeta,
       });
-      useEffect(() => {
-        updates.push(result);
-      }, [result]);
-      return null;
-    }
-    render(createElement(Provider, { store }, createElement(LegacyHarness)));
-    await flushMicrotasks();
 
-    const latest = updates.at(-1);
-    expect(latest?.status).toBe('ready');
-    expect(openFlockDoc).toHaveBeenCalledTimes(1);
-    expect(latest?.provider?.supportsOnDemandQueries).toBe(false);
-    expect((await latest?.provider?.listFiles())?.map((entry) => entry.path)).toEqual([
-      'README.md',
-    ]);
-  });
+      const updates: UseCodeCollabSessionFileProviderResult[] = [];
+      render(
+        createElement(
+          Provider,
+          { store },
+          createElement(ProviderHarness, {
+            sessionId,
+            machineId,
+            acquireFileIndex: false,
+            onUpdate: (result) => updates.push(result),
+          })
+        )
+      );
+      await flushMicrotasks();
+
+      const latest = updates.at(-1);
+      expect(latest?.status).toBe('ready');
+      expect(latest?.provider?.supportsOnDemandQueries).toBe(!expectFlock);
+      expect(openFlockDoc).toHaveBeenCalledTimes(expectFlock ? 1 : 0);
+      if (!expectFlock) {
+        expect(requestLocalCodeCollabFileIndex).not.toHaveBeenCalled();
+      } else {
+        expect((await latest?.provider?.listFiles())?.map((entry) => entry.path)).toEqual([
+          'README.md',
+        ]);
+      }
+    }
+  );
 });
 
 function ProviderHarness({
   sessionId,
   machineId,
+  acquireFileIndex,
   onUpdate,
 }: {
   readonly sessionId: SessionId;
   readonly machineId: MachineId;
+  readonly acquireFileIndex?: boolean;
   readonly onUpdate: (result: UseCodeCollabSessionFileProviderResult) => void;
 }) {
   const result = useCodeCollabSessionFileProvider({
     workspaceId: 'workspace-1',
     sessionId,
     enabled: true,
+    ...(acquireFileIndex === undefined ? {} : { acquireFileIndex }),
     machineId,
     requestedByUserId: 'user-1',
   });

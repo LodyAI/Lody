@@ -345,13 +345,22 @@ describe('LocalProjectControlService.readProjectFile', () => {
    * observes, without racing a writer.
    */
   const understateSize = (byBytes: number): void => {
-    const realFstat = fs.fstatSync.bind(fs);
-    vi.spyOn(fs, 'fstatSync').mockImplementation(((fd: number, options?: unknown) => {
-      const stat = realFstat(fd, options as never);
-      if (!stat.isFile()) return stat;
-      Object.defineProperty(stat, 'size', { value: Math.max(0, stat.size - byBytes) });
-      return stat;
-    }) as typeof fs.fstatSync);
+    const realOpen = fs.promises.open.bind(fs.promises);
+    vi.spyOn(fs.promises, 'open').mockImplementation((async (
+      target: fs.PathLike,
+      flags?: string | number,
+      mode?: fs.Mode
+    ) => {
+      const handle = await realOpen(target, flags, mode);
+      const realStat = handle.stat.bind(handle);
+      handle.stat = (async (options?: unknown) => {
+        const stat = await realStat(options as never);
+        if (!stat.isFile()) return stat;
+        Object.defineProperty(stat, 'size', { value: Math.max(0, Number(stat.size) - byBytes) });
+        return stat;
+      }) as typeof handle.stat;
+      return handle;
+    }) as typeof fs.promises.open);
   };
 
   it('reads the whole file when it grew past the stat-sized buffer', async () => {
@@ -359,7 +368,9 @@ describe('LocalProjectControlService.readProjectFile', () => {
     await writeFile(path.join(rootPath, 'grows.txt'), content);
     understateSize(4_900);
 
-    const result = service.readProjectFile(rootPath, 'grows.txt', { maxBytes: 1024 * 1024 });
+    const result = await service.readProjectFileAsync(rootPath, 'grows.txt', {
+      maxBytes: 1024 * 1024,
+    });
 
     // A full buffer is not proof of EOF; the prefix must not be served as the file.
     expect(result?.content).toBe(content);
@@ -370,7 +381,9 @@ describe('LocalProjectControlService.readProjectFile', () => {
     await writeFile(path.join(rootPath, 'grows-past-budget.txt'), 'y'.repeat(5_000));
     understateSize(4_900);
 
-    const result = service.readProjectFile(rootPath, 'grows-past-budget.txt', { maxBytes: 200 });
+    const result = await service.readProjectFileAsync(rootPath, 'grows-past-budget.txt', {
+      maxBytes: 200,
+    });
 
     expect(result?.content).toHaveLength(200);
     expect(result?.truncated).toBe(true);

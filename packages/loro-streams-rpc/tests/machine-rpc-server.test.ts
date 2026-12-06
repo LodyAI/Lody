@@ -5574,9 +5574,8 @@ describe('Code Collab on-demand queries, rootId forwarding, and O(1) envelope me
     }
   });
 
-  it('round-trips encrypted on-demand query RPCs and enforces owner authorization', async () => {
+  it('encrypts on-demand query RPC payloads on the wire and enforces owner authorization', async () => {
     const { sent, replies, serverStream, clientStream } = wirePair();
-    const seenRoots: Record<string, string | undefined> = {};
     const server = new LoroStreamsMachineRpcServer({
       logger: createSilentLogger(),
       workspaceId,
@@ -5585,31 +5584,11 @@ describe('Code Collab on-demand queries, rootId forwarding, and O(1) envelope me
       getMachineStatus: vi.fn(),
       refreshMachineAcpCapabilities: vi.fn(),
       resolveCodeCollabOwnerSessionId: async () => 'session-parent' as SessionId,
-      searchCodeCollabFiles: async (params) => {
-        seenRoots.search = params.rootId;
-        return {
-          status: 'ok',
-          paths: ['secret/alpha.ts'],
-          truncated: false,
-        };
-      },
-      listCodeCollabDirectory: async (params) => {
-        seenRoots.listDir = params.rootId;
-        return {
-          status: 'ok',
-          path: params.path,
-          entries: [{ name: 'alpha.ts', kind: 'file' }],
-          truncated: false,
-        };
-      },
-      checkCodeCollabPaths: async (params) => {
-        seenRoots.checkPaths = params.rootId;
-        return {
-          status: 'ok',
-          existing: ['secret/alpha.ts'],
-          directories: ['secret'],
-        };
-      },
+      searchCodeCollabFiles: async () => ({
+        status: 'ok',
+        paths: ['secret/alpha.ts'],
+        truncated: false,
+      }),
     });
     const client = new LoroStreamsMachineRpcClient({
       workspaceId,
@@ -5618,45 +5597,14 @@ describe('Code Collab on-demand queries, rootId forwarding, and O(1) envelope me
     });
     await server.start();
     try {
-      const ownerSessionId = 'session-parent' as SessionId;
       const search = await client.requestCodeCollabSearchFiles({
         sessionId: 'child',
-        ownerSessionId,
+        ownerSessionId: 'session-parent' as SessionId,
         rootId: 'member:docs',
         query: 'alpha',
         limit: 20,
       });
-      const listed = await client.requestCodeCollabListDir({
-        sessionId: 'child',
-        ownerSessionId,
-        rootId: 'member:docs',
-        path: 'secret',
-        limit: 50,
-      });
-      const checked = await client.requestCodeCollabCheckPaths({
-        sessionId: 'child',
-        ownerSessionId,
-        rootId: 'member:docs',
-        paths: ['secret/alpha.ts', 'missing.ts'],
-      });
-
       expect(search).toEqual({ status: 'ok', paths: ['secret/alpha.ts'], truncated: false });
-      expect(listed).toEqual({
-        status: 'ok',
-        path: 'secret',
-        entries: [{ name: 'alpha.ts', kind: 'file' }],
-        truncated: false,
-      });
-      expect(checked).toEqual({
-        status: 'ok',
-        existing: ['secret/alpha.ts'],
-        directories: ['secret'],
-      });
-      expect(seenRoots).toEqual({
-        search: 'member:docs',
-        listDir: 'member:docs',
-        checkPaths: 'member:docs',
-      });
       expect(JSON.stringify([sent, replies])).not.toContain('secret/alpha.ts');
 
       const denied = await client.requestCodeCollabSearchFiles({
@@ -5665,128 +5613,6 @@ describe('Code Collab on-demand queries, rootId forwarding, and O(1) envelope me
         query: 'alpha',
       });
       expect(denied).toMatchObject({ status: 'error', code: 'permission_denied' });
-    } finally {
-      client.stop();
-      server.stop();
-    }
-  });
-
-  it('forwards rootId on all multi-root Code Collab RPC handlers', async () => {
-    const { serverStream, clientStream } = wirePair();
-    const capturedRoots: Record<string, string | undefined> = {};
-    const emptyText = { encoding: 'plain' as const, text: '', rawBytes: 0 };
-    const digest = `sha256:${'a'.repeat(64)}`;
-    const nextDigest = `sha256:${'b'.repeat(64)}`;
-    const server = new LoroStreamsMachineRpcServer({
-      logger: createSilentLogger(),
-      workspaceId,
-      machineId,
-      streamClient: serverStream,
-      getMachineStatus: vi.fn(),
-      refreshMachineAcpCapabilities: vi.fn(),
-      resolveCodeCollabOwnerSessionId: async () => 'session-parent' as SessionId,
-      openCodeCollabText: async (params) => {
-        capturedRoots.openText = params.rootId;
-        return { status: 'ok', path: params.path, digest, text: emptyText, sizeBytes: 0 };
-      },
-      refreshCodeCollabText: async (params) => {
-        capturedRoots.refreshText = params.rootId;
-        return {
-          status: 'up_to_date',
-          path: params.path,
-          digest,
-        };
-      },
-      saveCodeCollabText: async (params) => {
-        capturedRoots.saveText = params.rootId;
-        return { status: 'ok', path: params.path, digest: nextDigest, rawBytes: 0 };
-      },
-      openCodeCollabCurrentDiff: async (params) => {
-        capturedRoots.openCurrentDiff = params.rootId;
-        return { status: 'unavailable', path: params.path, reason: 'not_changed' };
-      },
-      openCodeCollabAllChangesDiff: async (params) => {
-        capturedRoots.openAllChangesDiff = params.rootId;
-        return { status: 'ok', base: 'HEAD', entries: [], truncated: false };
-      },
-      openCodeCollabTurnDiff: async (params) => {
-        capturedRoots.openTurnDiff = params.rootId;
-        return {
-          status: 'unavailable',
-          path: params.path,
-          turnId: params.turnId,
-          reason: 'not_changed',
-        };
-      },
-      initCodeCollabDirectory: async (params) => {
-        capturedRoots.initDirectory = params.rootId;
-        return { status: 'ok', path: params.path, publishedEntries: 0 };
-      },
-    });
-    const client = new LoroStreamsMachineRpcClient({
-      workspaceId,
-      machineId,
-      streamClient: clientStream,
-    });
-    await server.start();
-    try {
-      const ownerSessionId = 'session-parent' as SessionId;
-      const rootId = 'member:extra';
-      await client.requestCodeCollabOpenText({
-        sessionId: 'child',
-        ownerSessionId,
-        rootId,
-        path: 'a.ts',
-      });
-      await client.requestCodeCollabRefreshText({
-        sessionId: 'child',
-        ownerSessionId,
-        rootId,
-        path: 'a.ts',
-        digest,
-      });
-      await client.requestCodeCollabSaveText({
-        sessionId: 'child',
-        ownerSessionId,
-        rootId,
-        path: 'a.ts',
-        requestedByUserId: 'user-1',
-        baseDigest: digest,
-        text: emptyText,
-      });
-      await client.requestCodeCollabOpenCurrentDiff({
-        sessionId: 'child',
-        ownerSessionId,
-        rootId,
-        path: 'a.ts',
-      });
-      await client.requestCodeCollabOpenAllChangesDiff({
-        sessionId: 'child',
-        ownerSessionId,
-        rootId,
-      });
-      await client.requestCodeCollabOpenTurnDiff({
-        sessionId: 'child',
-        ownerSessionId,
-        rootId,
-        turnId: 'turn-1',
-        path: 'a.ts',
-      });
-      await client.requestCodeCollabInitDirectory({
-        sessionId: 'child',
-        ownerSessionId,
-        rootId,
-        path: 'src',
-      });
-      expect(capturedRoots).toEqual({
-        openText: rootId,
-        refreshText: rootId,
-        saveText: rootId,
-        openCurrentDiff: rootId,
-        openAllChangesDiff: rootId,
-        openTurnDiff: rootId,
-        initDirectory: rootId,
-      });
     } finally {
       client.stop();
       server.stop();

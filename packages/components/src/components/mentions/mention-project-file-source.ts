@@ -437,6 +437,9 @@ export function useMentionProjectFiles(
       void provider
         .checkPaths(candidatePaths)
         .then((result) => {
+          if (!result && remoteHydratedSourceRef.current === remoteSourceKey) {
+            remoteHydratedSourceRef.current = null;
+          }
           update((prev) => {
             if (!result) {
               return { ...prev, pending: prev.pending - 1, settled: true };
@@ -456,6 +459,9 @@ export function useMentionProjectFiles(
           });
         })
         .catch(() => {
+          if (remoteHydratedSourceRef.current === remoteSourceKey) {
+            remoteHydratedSourceRef.current = null;
+          }
           update((prev) => ({ ...prev, pending: prev.pending - 1, settled: true }));
         });
       return;

@@ -21,6 +21,7 @@ import type {
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
 import { isInCodeCollabIgnoredDirectory } from './workspace-watch-path-policy';
+import { collectGitWorkspacePaths } from '../workspace-path-containment';
 import { gitDiffBaseRefCandidates } from '../git/git-diff-base';
 
 // Pure Git-backed scanning + All Changes computation shared by the file-index
@@ -116,25 +117,14 @@ async function runGitLsFiles(
   if (!tracked.ok || (untracked !== undefined && !untracked.ok)) {
     return { ok: false };
   }
-  const deletedPaths = deleted.ok
-    ? new Set(deleted.stdout.split('\0').map(normalizeGitPath).filter(isValidRelativeGitPath))
-    : new Set<string>();
-  const paths = new Set<string>();
-  for (const filePath of tracked.stdout.split('\0').map(normalizeGitPath)) {
-    if (isValidRelativeGitPath(filePath) && !deletedPaths.has(filePath)) paths.add(filePath);
-  }
-  // `.gitignore` only covers what the project declares; caches such as an
-  // in-project `.pnpm-store` also go through the product policy. Tracked files
-  // above stay visible even when they live under such a directory name.
-  const untrackedList =
-    precomputedUntrackedPaths ??
-    (untracked ? untracked.stdout.split('\0').map(normalizeGitPath) : []);
-  for (const filePath of untrackedList) {
-    if (isValidRelativeGitPath(filePath) && !isInCodeCollabIgnoredDirectory(filePath)) {
-      paths.add(filePath);
-    }
-  }
-  return { ok: true, paths: [...paths] };
+  const { paths } = collectGitWorkspacePaths({
+    trackedStdout: tracked.stdout,
+    untrackedPaths: precomputedUntrackedPaths ?? (untracked ? untracked.stdout.split('\0') : []),
+    deletedStdout: deleted.ok ? deleted.stdout : undefined,
+    normalizePath: normalizeGitPath,
+    isAllowedPath: isValidRelativeGitPath,
+  });
+  return { ok: true, paths };
 }
 
 export type ProjectGitMember = { readonly path: string; readonly base: string };

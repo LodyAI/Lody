@@ -3,6 +3,7 @@ import {
   encodeSessionFilePath,
   type CodeCollabV2CheckPathsOk,
   type CodeCollabV2Error,
+  type CodeCollabV2ListDirOk,
   type CodeCollabV2SearchFilesOk,
 } from '@lody/shared';
 import { scoreMentionMatch } from '@/components/mentions/mention-rank';
@@ -273,6 +274,38 @@ export async function searchMultiRootSessionFiles(input: {
     status: 'ok',
     paths: mergedPaths,
     truncated: truncated || partialFailure || totalCandidates > boundedLimit,
+  };
+}
+
+export async function listMultiRootSessionDir(input: {
+  readonly dirPath: string;
+  readonly mounts: SessionFileRootMounts;
+  readonly listRoot: (target: {
+    readonly rootId?: string;
+    readonly path: string;
+  }) => Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null>;
+}): Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null> {
+  const routed = toSessionFileRequestPath(input.dirPath, input.mounts);
+  const target =
+    routed.rootId === undefined
+      ? { path: routed.path }
+      : { rootId: routed.rootId, path: routed.path };
+  const response = await input.listRoot(target);
+  if (!response || response.status !== 'ok') return response;
+  const isRoot = routed.rootId === undefined && (routed.path === '' || routed.path === '.');
+  if (!isRoot || input.mounts.length === 0) return response;
+  const existingNames = new Set(response.entries.map((entry) => entry.name));
+  const extraMountDirs = input.mounts
+    .map((mount) => mount.mountPath.split('/')[0])
+    .filter((name): name is string => Boolean(name) && !existingNames.has(name));
+  if (extraMountDirs.length === 0) return response;
+  const uniqueMountDirs = [...new Set(extraMountDirs)];
+  return {
+    ...response,
+    entries: [
+      ...uniqueMountDirs.map((name) => ({ name, kind: 'dir' as const })),
+      ...response.entries,
+    ],
   };
 }
 

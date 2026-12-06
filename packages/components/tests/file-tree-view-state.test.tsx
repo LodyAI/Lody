@@ -148,8 +148,14 @@ describe('file tree view state across unmount', () => {
     expect(rowLabels(host)).toEqual(['src', 'README.md']);
   });
 
-  it('recovers from an on-demand root timeout via Try again and lazily expands subfolders', async () => {
+  it('recovers from an on-demand root timeout via Try again and recovers from lazy subfolder timeouts without unhandled rejections', async () => {
     let rootAttempts = 0;
+    let srcAttempts = 0;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
     const onDemandProvider = new CodeCollabSessionFileProvider({
       files: [],
       runtime: createCodeCollabRuntime({
@@ -171,6 +177,8 @@ describe('file tree view state across unmount', () => {
               };
             }
             if (directoryPath === 'src') {
+              srcAttempts += 1;
+              if (srcAttempts === 1) return null;
               return {
                 status: 'ok',
                 path: 'src',
@@ -184,45 +192,61 @@ describe('file tree view state across unmount', () => {
       }),
     });
 
-    const openedPaths: string[] = [];
-    const host = await render(
-      createElement(FileTreeProviderView, {
-        fileProvider: onDemandProvider,
-        fileProviderPending: false,
-        handleOpenFile: (filePath) => openedPaths.push(filePath),
-        viewStateKey: 'session-files:on-demand-retry',
-      })
-    );
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    try {
+      const openedPaths: string[] = [];
+      const host = await render(
+        createElement(FileTreeProviderView, {
+          fileProvider: onDemandProvider,
+          fileProviderPending: false,
+          handleOpenFile: (filePath) => openedPaths.push(filePath),
+          viewStateKey: 'session-files:on-demand-retry',
+        })
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
 
-    expect(host.textContent).toContain('Files unavailable');
-    expect(host.textContent).toMatch(/timed out/i);
-    const retryButton = [...host.querySelectorAll('button')].find((button) =>
-      button.textContent?.includes('Try again')
-    );
-    expect(retryButton).toBeDefined();
+      expect(host.textContent).toContain('Files unavailable');
+      expect(host.textContent).toMatch(/timed out/i);
+      const retryButton = [...host.querySelectorAll('button')].find((button) =>
+        button.textContent?.includes('Try again')
+      );
+      expect(retryButton).toBeDefined();
 
-    await click(retryButton!);
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(rowLabels(host)).toEqual(['src', 'README.md']);
+      await click(retryButton!);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(rowLabels(host)).toEqual(['src', 'README.md']);
 
-    await click(rowByLabel(host, 'src'));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(rowLabels(host)).toEqual(['src', 'app.ts', 'README.md']);
+      // First subfolder expansion times out: must not emit unhandledRejection, and
+      // collapsing + re-expanding must retry cleanly.
+      await click(rowByLabel(host, 'src'));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(unhandled).toEqual([]);
+      expect(rowLabels(host)).toEqual(['src', 'README.md']);
 
-    await click(rowByLabel(host, 'app.ts'));
-    expect(openedPaths).toEqual(['src/app.ts']);
+      await click(rowByLabel(host, 'src'));
+      await click(rowByLabel(host, 'src'));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(rowLabels(host)).toEqual(['src', 'app.ts', 'README.md']);
+
+      await click(rowByLabel(host, 'app.ts'));
+      expect(openedPaths).toEqual(['src/app.ts']);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

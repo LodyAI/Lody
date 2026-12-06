@@ -2424,55 +2424,49 @@ export class LoroStreamsMachineRpcServer {
           });
           return;
         }
-        case 'code-collab/search-files': {
-          const decoded = await this.decryptCodeCollabV2RequestParams(request.params);
-          codeCollabOwnerSessionId = decoded.ownerSessionId;
-          const params = CodeCollabV2SearchFilesRequestSchema.parse(decoded.payload);
-          await this.verifyCodeCollabV2OwnerSession(decoded.ownerSessionId, params.sessionId);
-          if (!this.deps.searchCodeCollabFiles) {
-            await appendErrorResponse(request.replyTo, request.id, request.method, {
-              code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
-              message: 'Code Collab search-files is not available on this machine.',
-            });
-            return;
-          }
-          const response = await this.deps.searchCodeCollabFiles(params);
-          await appendResultResponse(request.replyTo, request.id, request.method, response, {
-            codeCollabOwnerSessionId: decoded.ownerSessionId,
-          });
-          return;
-        }
-        case 'code-collab/list-dir': {
-          const decoded = await this.decryptCodeCollabV2RequestParams(request.params);
-          codeCollabOwnerSessionId = decoded.ownerSessionId;
-          const params = CodeCollabV2ListDirRequestSchema.parse(decoded.payload);
-          await this.verifyCodeCollabV2OwnerSession(decoded.ownerSessionId, params.sessionId);
-          if (!this.deps.listCodeCollabDirectory) {
-            await appendErrorResponse(request.replyTo, request.id, request.method, {
-              code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
-              message: 'Code Collab list-dir is not available on this machine.',
-            });
-            return;
-          }
-          const response = await this.deps.listCodeCollabDirectory(params);
-          await appendResultResponse(request.replyTo, request.id, request.method, response, {
-            codeCollabOwnerSessionId: decoded.ownerSessionId,
-          });
-          return;
-        }
+        case 'code-collab/search-files':
+        case 'code-collab/list-dir':
         case 'code-collab/check-paths': {
           const decoded = await this.decryptCodeCollabV2RequestParams(request.params);
           codeCollabOwnerSessionId = decoded.ownerSessionId;
-          const params = CodeCollabV2CheckPathsRequestSchema.parse(decoded.payload);
-          await this.verifyCodeCollabV2OwnerSession(decoded.ownerSessionId, params.sessionId);
-          if (!this.deps.checkCodeCollabPaths) {
-            await appendErrorResponse(request.replyTo, request.id, request.method, {
-              code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
-              message: 'Code Collab check-paths is not available on this machine.',
-            });
-            return;
+          let response:
+            | CodeCollabV2SearchFilesOk
+            | CodeCollabV2ListDirOk
+            | CodeCollabV2CheckPathsOk;
+          if (request.method === 'code-collab/search-files') {
+            const params = CodeCollabV2SearchFilesRequestSchema.parse(decoded.payload);
+            await this.verifyCodeCollabV2OwnerSession(decoded.ownerSessionId, params.sessionId);
+            if (!this.deps.searchCodeCollabFiles) {
+              await appendErrorResponse(request.replyTo, request.id, request.method, {
+                code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
+                message: 'Code Collab search-files is not available on this machine.',
+              });
+              return;
+            }
+            response = await this.deps.searchCodeCollabFiles(params);
+          } else if (request.method === 'code-collab/list-dir') {
+            const params = CodeCollabV2ListDirRequestSchema.parse(decoded.payload);
+            await this.verifyCodeCollabV2OwnerSession(decoded.ownerSessionId, params.sessionId);
+            if (!this.deps.listCodeCollabDirectory) {
+              await appendErrorResponse(request.replyTo, request.id, request.method, {
+                code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
+                message: 'Code Collab list-dir is not available on this machine.',
+              });
+              return;
+            }
+            response = await this.deps.listCodeCollabDirectory(params);
+          } else {
+            const params = CodeCollabV2CheckPathsRequestSchema.parse(decoded.payload);
+            await this.verifyCodeCollabV2OwnerSession(decoded.ownerSessionId, params.sessionId);
+            if (!this.deps.checkCodeCollabPaths) {
+              await appendErrorResponse(request.replyTo, request.id, request.method, {
+                code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
+                message: 'Code Collab check-paths is not available on this machine.',
+              });
+              return;
+            }
+            response = await this.deps.checkCodeCollabPaths(params);
           }
-          const response = await this.deps.checkCodeCollabPaths(params);
           await appendResultResponse(request.replyTo, request.id, request.method, response, {
             codeCollabOwnerSessionId: decoded.ownerSessionId,
           });

@@ -120,6 +120,7 @@ import { batchReadGitBaseBlobs, type BatchedGitTreeEntry } from './git-batch-rea
 import {
   checkWorkspacePathsOnDemand,
   listWorkspaceDirectoryOnDemand,
+  WorkspaceFileQueryError,
   WorkspaceFileSearchCache,
 } from './workspace-file-query';
 import { CODE_COLLAB_IGNORED_DIRECTORY_NAMES } from './workspace-watch-path-policy';
@@ -775,12 +776,8 @@ export class CodeCollabV2Service {
         limit: request.limit,
       });
     } catch (error) {
-      if (errorCode(error) === 'invalid_path') {
-        throw new CodeCollabV2ServiceError(
-          'invalid_path',
-          error instanceof Error ? error.message : 'Invalid directory path.',
-          { path: request.path }
-        );
+      if (error instanceof WorkspaceFileQueryError) {
+        throw new CodeCollabV2ServiceError(error.code, error.message, { path: request.path });
       }
       throw mapNodeReadError(error, request.path);
     }
