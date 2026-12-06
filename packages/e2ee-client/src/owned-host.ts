@@ -348,6 +348,7 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
     close,
     scope: host!.scope,
     capabilities: host!.capabilities,
+    deviceCredential: () => run(host!.deviceCredential()),
     prepare: (...args: Parameters<RawHost['prepare']>) => run(host!.prepare(...args)),
     begin: (...args: Parameters<RawHost['begin']>) => run(host!.begin(...args)),
     claim: (...args: Parameters<RawHost['claim']>) => run(host!.claim(...args)),

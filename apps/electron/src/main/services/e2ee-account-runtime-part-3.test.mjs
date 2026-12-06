@@ -2659,6 +2659,63 @@ void test('desktop account pairing host recovers locally activated sibling on co
     (err) => err?.cause?.message === 'e2ee_member_removed'
   )
   assert.deepEqual(seenAccess, [{ wsId: f.workspaceId, credential: expectedCredential }])
+
+  const pendingGenesis = 'cd'.repeat(32)
+  const pendingGenesisBytes = Result.getOrThrow(
+    Bytes.genesisHash(Buffer.from(pendingGenesis, 'hex'))
+  )
+  const pendingDevice = await Effect.runPromise(newDevice.custody.createDevice(pendingGenesisBytes))
+  await Effect.runPromise(
+    newDevice.custody.prepareDeviceCredential(pendingGenesisBytes, pendingDevice.deviceId)
+  )
+  const pendingCred = await Effect.runPromise(
+    newDevice.bootstrap.deviceCredential('ws-pending-only', pendingGenesis)
+  )
+  assert.match(pendingCred, /^[0-9a-f]{64}$/)
+
+  let fallbackCalls = 0
+  const workspacesWithCredError = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [],
+    localWorkspaceIds: () => [f.workspaceId],
+    cloud: {
+      ...cloud,
+      joinSource: () => ({
+        readRecords: () => {
+          fallbackCalls++
+          return Effect.fail(new Error('must not fall back to account session'))
+        },
+        readSnapshot: () => Effect.fail(new Error('unused'))
+      })
+    },
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: newDevice.host,
+          bootstrap: {
+            ...newDevice.bootstrap,
+            deviceCredential: () => Effect.fail(new Error('keychain locked'))
+          },
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  const [wsCredErr] = await Effect.runPromise(
+    workspacesWithCredError.requesterWorkspaces(
+      [{ workspaceId: f.workspaceId, name: f.workspaceId, genesisHash: genesisHex }],
+      { geneses: new Set([genesisHex]), includeJoined: true }
+    )
+  )
+  assert.ok(wsCredErr)
+  await assert.rejects(
+    Effect.runPromise(wsCredErr.admissionSigner(new Uint8Array(32).fill(1))),
+    (err) => err?.cause?.cause?.message === 'keychain locked'
+  )
+  assert.equal(fallbackCalls, 0)
 })
 
 void test('SQLite pairing store retries through brief cross-connection write lock and atomically persists upgrade halt with workspace entries', async (t) => {

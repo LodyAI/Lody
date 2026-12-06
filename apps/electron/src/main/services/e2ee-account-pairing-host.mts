@@ -20,7 +20,12 @@ import {
 } from '@lody/e2ee-client/account-requester'
 import type { LedgerJoin } from '@lody/e2ee-core'
 import type { Bytes } from '@lody/e2ee-core/protocol'
-import type { EpochStagingStore, KeyMailbox, LedgerJoinSource } from '@lody/e2ee-core/services'
+import {
+  LedgerLogError,
+  type EpochStagingStore,
+  type KeyMailbox,
+  type LedgerJoinSource
+} from '@lody/e2ee-core/services'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import {
   makeDesktopAccountPairing,
@@ -136,7 +141,7 @@ export interface AccountPairingOwner {
     ): Effect.Effect<unknown, unknown>
   }
   readonly bootstrap: {
-    deviceCredential(workspaceId: string): Effect.Effect<string, unknown>
+    deviceCredential(workspaceId: string, genesisHash?: string): Effect.Effect<string, unknown>
     accountPairingIdentity(pin: {
       genesisHash: string
       genesisRecordHex: string
@@ -643,11 +648,22 @@ export function makeDesktopAccountPairingWorkspaces(
     }
   }
 
-  const localCredential = (workspaceId: string) =>
+  const localCredential = (workspaceId: string, genesisHash?: string) =>
     transient(
       workspaceId,
-      owner(workspaceId, (current) => current.bootstrap.deviceCredential(workspaceId))
-    ).pipe(Effect.orElseSucceed(() => undefined))
+      owner(workspaceId, (current) => current.bootstrap.deviceCredential(workspaceId, genesisHash))
+    ).pipe(
+      Effect.catch((error) => {
+        const code =
+          error && typeof error === 'object' && 'code' in error
+            ? (error as { code: unknown }).code
+            : null
+        const isMissingBinding =
+          code === 'missing-binding' ||
+          (error instanceof Error && error.message === 'e2ee_missing-binding')
+        return isMissingBinding ? Effect.succeed(undefined) : Effect.fail(error)
+      })
+    )
 
   let activeFilter: AccountPairingRequesterFilter | undefined
   const portableRequester = makePortableAccountPairingRequester({
@@ -657,16 +673,26 @@ export function makeDesktopAccountPairingWorkspaces(
       Effect.flatMap(
         request.credential
           ? Effect.succeed(request.credential)
-          : localCredential(request.workspaceId),
+          : localCredential(
+              request.workspaceId,
+              input.workspaces().find((w) => w.workspaceId === request.workspaceId)?.genesisHash
+            ),
         (credential) => cloud.history(credential ? { ...request, credential } : request)
       ),
     ...(cloud.historyBatch ? { historyBatch: cloud.historyBatch } : {}),
     ...(cloud.joinSource
       ? {
-          joinSource: (workspaceId, genesis) =>
-            ({
+          joinSource: (workspaceId, genesis) => {
+            const genesisHex = hex(genesis.toBytes())
+            const resolveCredential = () =>
+              localCredential(workspaceId, genesisHex).pipe(
+                Effect.mapError((cause) =>
+                  cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+                )
+              )
+            return {
               readRecords: (fromIndex, limit) =>
-                Effect.flatMap(localCredential(workspaceId), (credential) =>
+                Effect.flatMap(resolveCredential(), (credential) =>
                   cloud.joinSource!(
                     workspaceId,
                     genesis,
@@ -674,14 +700,15 @@ export function makeDesktopAccountPairingWorkspaces(
                   ).readRecords(fromIndex, limit)
                 ),
               readSnapshot: (stateDigest, budget) =>
-                Effect.flatMap(localCredential(workspaceId), (credential) =>
+                Effect.flatMap(resolveCredential(), (credential) =>
                   cloud.joinSource!(
                     workspaceId,
                     genesis,
                     credential ? { credential } : undefined
                   ).readSnapshot(stateDigest, budget)
                 )
-            }) satisfies LedgerJoinSource['Service']
+            } satisfies LedgerJoinSource['Service']
+          }
         }
       : {}),
     verifyHistory: verifyMemberHistory,

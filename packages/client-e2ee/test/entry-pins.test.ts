@@ -4,16 +4,27 @@ import { Effect, Layer, Result } from 'effect';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { Bytes, signGenesisRecord } from '@lody/e2ee-core/protocol';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
-import { makePersonalWorkspaceRuntime, type PersonalPairingOffer } from '@lody/e2ee-client';
+import {
+  makePersonalWorkspaceRuntime,
+  personalRuntimeAccountRequester,
+  type PersonalPairingOffer,
+} from '@lody/e2ee-client';
 import { createStore, type PlatformSessionState } from '@lody/platform';
 import { personalEntry } from '../src/entry';
 import { personalEntryPins } from '../src/entry-pins';
 
-vi.mock('@lody/e2ee-client', async (original) => ({
-  ...(await original<typeof import('@lody/e2ee-client')>()),
-  makePersonalWorkspaceRuntime: vi.fn(),
-}));
-afterEach(() => vi.mocked(makePersonalWorkspaceRuntime).mockReset());
+vi.mock('@lody/e2ee-client', async (original) => {
+  const actual = await original<typeof import('@lody/e2ee-client')>();
+  return {
+    ...actual,
+    makePersonalWorkspaceRuntime: vi.fn(),
+    personalRuntimeAccountRequester: vi.fn((rt) => actual.personalRuntimeAccountRequester(rt)),
+  };
+});
+afterEach(() => {
+  vi.mocked(makePersonalWorkspaceRuntime).mockReset();
+  vi.mocked(personalRuntimeAccountRequester).mockClear();
+});
 const signedIn = (id: string): PlatformSessionState => ({
   status: 'authenticated',
   user: { id, name: id, email: 'a@example.test', image: null },
@@ -428,6 +439,8 @@ it('mobile entry re-verifies ready pins after receipt crash and refreshes incomp
   let listCalls = 0;
   let historyCalls = 0;
   let includeB = false;
+  const fakeRuntime = { close: async () => undefined } as never;
+  vi.mocked(makePersonalWorkspaceRuntime).mockReturnValue(Effect.succeed(fakeRuntime));
   const session = createStore<PlatformSessionState>(signedIn('acc1'));
   const entry = personalEntry({
     run: Effect.runPromise,
@@ -513,18 +526,19 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
     pairingSessionId: '22'.repeat(16),
   };
   await Effect.runPromise(pins.prepare('acc1', offerGone));
-  await Effect.runPromise(pins.finish('acc1', offerGone, 'ready'));
   const boundCredential = 'fe'.repeat(32);
-  const actualE2ee = await vi.importActual<typeof import('@lody/e2ee-client')>('@lody/e2ee-client');
-  vi.mocked(makePersonalWorkspaceRuntime).mockImplementation((opts) =>
-    actualE2ee.makePersonalWorkspaceRuntime({
-      ...opts,
-      ports: Layer.effectContext(
-        Effect.sync(() => {
-          throw new Error('unused');
-        })
-      ) as never,
-    })
+  const fakeRuntime = { close: async () => undefined } as never;
+  vi.mocked(makePersonalWorkspaceRuntime).mockReturnValue(Effect.succeed(fakeRuntime));
+  vi.mocked(personalRuntimeAccountRequester).mockImplementation(
+    () =>
+      ({
+        workspaceId: 'ws-gone',
+        genesisHash: genesisHex,
+        prepareAccountIdentity: () => Effect.die('unused'),
+        pendingPersonalJoin: () => Effect.succeed(null),
+        acceptAccountHistory: () => Effect.die('unused'),
+        deviceCredential: () => Effect.succeed(boundCredential),
+      }) as never
   );
   const seenCredentials: (string | undefined)[] = [];
   const lookupId = 'bc'.repeat(16);
@@ -563,25 +577,21 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
   const cloudPairing = makePersonalCloudAccountPairingPorts({
     client: {
       action: async (_api: unknown, args: unknown) => {
-        const req = args as { credential?: string; fromIndex?: number };
+        const req = args as { credential?: string; fromIndex?: number; limit?: number };
         seenCredentials.push(req.credential);
         if (req.credential !== boundCredential) throw new Error('e2ee_network');
-        return page;
+        const fromIndex = req.fromIndex ?? 0;
+        const end = req.limit !== undefined ? fromIndex + req.limit : undefined;
+        return {
+          ...page,
+          startIndex: fromIndex,
+          recordsHex: records.slice(fromIndex, end),
+        };
       },
     } as never,
     currentAccount: () => Effect.succeed('acc1'),
   });
-  const boundJoinSource = cloudPairing.requester!.joinSource!(
-    'acc1',
-    'ws-gone',
-    signed.context.genesis,
-    boundCredential
-  );
-  const fetchedWithCred = await Effect.runPromise(boundJoinSource.readRecords(0, 10));
-  expect(fetchedWithCred.records.length).toBe(records.length);
-  expect(seenCredentials).toEqual([boundCredential]);
 
-  let historyCalls = 0;
   const session = createStore<PlatformSessionState>(signedIn('acc1'));
   const entry = personalEntry({
     run: Effect.runPromise,
@@ -601,17 +611,16 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
       appendRecord: () => Promise.resolve({ status: 'committed' as const, recordHash: genesisHex }),
       requester: {
         workspaces: async () => [],
-        history: async () => {
-          historyCalls++;
-          return page;
-        },
+        history: cloudPairing.requester!.history,
+        joinSource: cloudPairing.requester!.joinSource,
       },
     },
   });
 
   const runtime = entry.createRuntime({ session })!;
   await runtime.cancelAccountPairing!({ expectedLookupId: lookupId });
-  expect(historyCalls).toBeGreaterThan(0);
+  expect(seenCredentials.length).toBeGreaterThan(0);
+  expect(seenCredentials.every((c) => c === boundCredential)).toBe(true);
   const checkStore = makeIndexedDbAccountPairingStore({ accountId: 'acc1' });
   expect(await Effect.runPromise(checkStore.terminal(lookupId))).toBe('cancelled');
   checkStore.close();

@@ -1284,6 +1284,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
         false
       );
+      expect(await Effect.runPromise(host.deviceCredential())).toMatch(/^[0-9a-f]{64}$/);
 
       records.push(
         await Effect.runPromise(
@@ -1465,6 +1466,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
         false
       );
+      expect(await Effect.runPromise(host.deviceCredential())).toMatch(/^[0-9a-f]{64}$/);
 
       records.push(
         await Effect.runPromise(
@@ -1605,6 +1607,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
         false
       );
+      expect(await Effect.runPromise(host.deviceCredential())).toMatch(/^[0-9a-f]{64}$/);
 
       const forkParentRecords = records.slice(0, records.length - 1);
       const forkParentView = Result.getOrThrow(
@@ -1659,6 +1662,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
         false
       );
+      expect(await Effect.runPromise(host.deviceCredential())).toMatch(/^[0-9a-f]{64}$/);
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
       disposeEpochKey(f.secret);

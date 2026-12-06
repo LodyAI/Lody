@@ -2391,6 +2391,13 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
         )
         assert.equal(Result.isFailure(retry), true)
         assert.equal(retry.failure?.cause?.code, 'snapshot-budget-exceeded')
+        const withDeviceCred = yield* Effect.result(
+          tightCloud
+            .joinSource('workspace', genesis, { credential: 'ab'.repeat(32) })
+            .readSnapshot(tightDigest, exactBudget)
+        )
+        assert.equal(Result.isFailure(withDeviceCred), true)
+        assert.notEqual(withDeviceCred.failure?.cause?.code, 'snapshot-budget-exceeded')
       })
     )
   )

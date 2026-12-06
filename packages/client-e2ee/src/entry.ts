@@ -22,7 +22,11 @@ import type {
   E2eeWorkspaceHistoryRequest,
   E2eeWorkspaceHistoryPage,
 } from '@lody/cloud-api';
-import type { ClientCustodyBinding, LedgerJoinSource } from '@lody/e2ee-core/services';
+import {
+  LedgerLogError,
+  type ClientCustodyBinding,
+  type LedgerJoinSource,
+} from '@lody/e2ee-core/services';
 import {
   makeAccountPairing,
   type AccountPairingRelay,
@@ -1155,22 +1159,15 @@ export function personalEntry(options: PersonalEntryOptions) {
         });
         const localRequesterCredential = (workspaceId: string) =>
           Effect.gen(function* () {
-            const pin = yield* options.pins
-              .read(owner, workspaceId)
-              .pipe(Effect.catch(() => Effect.succeed(null)));
-            if (!pin || pin.phase !== 'ready') return undefined;
+            const pin = yield* options.pins.read(owner, workspaceId);
+            if (!pin || (pin.phase !== 'ready' && pin.phase !== 'pending')) return undefined;
             const opened = yield* Effect.tryPromise({
               try: () => get(workspaceId),
-              catch: (error) => error,
-            }).pipe(Effect.catch(() => Effect.succeed(null)));
-            if (!opened) return undefined;
+              catch: (error) => (error instanceof PersonalHostError ? error : fail('storage')),
+            });
             const requester = personalRuntimeAccountRequester(opened.runtime);
             if (!requester?.deviceCredential) return undefined;
-            return (
-              (yield* requester
-                .deviceCredential()
-                .pipe(Effect.catch(() => Effect.succeed(null)))) ?? undefined
-            );
+            return (yield* requester.deviceCredential()) ?? undefined;
           });
         let includeReadyRequester = false;
         const portableRequester = configured.requester
@@ -1197,10 +1194,16 @@ export function personalEntry(options: PersonalEntryOptions) {
                 : {}),
               ...(configured.requester.joinSource
                 ? {
-                    joinSource: (workspaceId: string, genesis: Bytes.GenesisHash) =>
-                      ({
+                    joinSource: (workspaceId: string, genesis: Bytes.GenesisHash) => {
+                      const resolveCredential = () =>
+                        localRequesterCredential(workspaceId).pipe(
+                          Effect.mapError((cause) =>
+                            cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+                          )
+                        );
+                      return {
                         readRecords: (fromIndex, limit) =>
-                          Effect.flatMap(localRequesterCredential(workspaceId), (credential) =>
+                          Effect.flatMap(resolveCredential(), (credential) =>
                             configured.requester!.joinSource!(
                               owner,
                               workspaceId,
@@ -1209,7 +1212,7 @@ export function personalEntry(options: PersonalEntryOptions) {
                             ).readRecords(fromIndex, limit)
                           ),
                         readSnapshot: (stateDigest, budget) =>
-                          Effect.flatMap(localRequesterCredential(workspaceId), (credential) =>
+                          Effect.flatMap(resolveCredential(), (credential) =>
                             configured.requester!.joinSource!(
                               owner,
                               workspaceId,
@@ -1217,7 +1220,8 @@ export function personalEntry(options: PersonalEntryOptions) {
                               credential
                             ).readSnapshot(stateDigest, budget)
                           ),
-                      }) satisfies LedgerJoinSource['Service'],
+                      } satisfies LedgerJoinSource['Service'];
+                    },
                   }
                 : {}),
               host: (workspaceId, suppliedHint) =>

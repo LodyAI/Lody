@@ -769,13 +769,41 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     prepareCreation: (input: DesktopE2eeCreationIntent) => withLock(prepare(input)),
     recordCreated,
     creationFor,
-    deviceCredential: (workspaceId: string) =>
+    deviceCredential: (workspaceId: string, genesisHash?: string) =>
       Effect.gen(function* () {
-        const creation = yield* creationFor(workspaceId)
+        const creation = yield* Effect.result(creationFor(workspaceId))
+        let resolvedGenesisHash: string
+        let hasBinding = false
+        if (Result.isSuccess(creation)) {
+          resolvedGenesisHash = creation.success.genesisHash
+          hasBinding = true
+        } else {
+          const isMissingBinding =
+            creation.failure !== null &&
+            typeof creation.failure === 'object' &&
+            'code' in creation.failure &&
+            (creation.failure as { code: unknown }).code === 'missing-binding'
+          if (!isMissingBinding) return yield* Effect.fail(creation.failure)
+          const pending = yield* joins.pending(workspaceId)
+          if (pending) {
+            resolvedGenesisHash = pending.offer.genesisHash
+            hasBinding = true
+          } else if (genesisHash) {
+            resolvedGenesisHash = genesisHash
+          } else {
+            return yield* Effect.fail(creation.failure)
+          }
+        }
         const genesis = yield* Effect.fromResult(
-          Bytes.genesisHash(Buffer.from(creation.genesisHash, 'hex'))
+          Bytes.genesisHash(Buffer.from(resolvedGenesisHash, 'hex'))
         )
-        const device = yield* custody.openDevice(genesis)
+        const device = yield* custody
+          .openDevice(genesis)
+          .pipe(
+            Effect.mapError((error): unknown =>
+              !hasBinding && error.code === 'identity-lost' ? fail('missing-binding') : error
+            )
+          )
         return yield* custody.deviceCredential(genesis, device.deviceId)
       })
   })

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview'
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas'
 import type { SharingRemote } from '@lody/e2ee-machine-sharing'
@@ -1535,7 +1536,12 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
         readSnapshot: (stateDigest, budget) => {
           const digest = stateDigest.toBytes()
           const digestHex = hex(digest)
-          const downloadKey = `${workspaceId}:${genesisHex}:${digestHex}`
+          const authScope = access?.credential
+            ? `cred:${createHash('sha256').update(access.credential).digest('hex')}`
+            : access?.cliToken
+              ? `cli:${createHash('sha256').update(access.cliToken).digest('hex')}`
+              : 'session'
+          const downloadKey = `${workspaceId}:${genesisHex}:${digestHex}:${authScope}`
           return Effect.gen(function* () {
             if (!snapshotRoutes || !snapshotRoutes.origin) return yield* new LedgerLogError({})
             const isClosedOrSwitched = () =>

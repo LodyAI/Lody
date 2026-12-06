@@ -1596,9 +1596,10 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           Effect.gen(function* () {
             const current = yield* installations.read();
             if (!current) return null;
-            const { own } = yield* accountOriginals(current);
-            if (!own) return null;
-            const { prepared, opened } = yield* prepareRetainedScoped(own);
+            const { own, candidate } = yield* accountOriginals(current);
+            const selected = candidate ?? own;
+            if (!selected) return null;
+            const { prepared, opened } = yield* prepareRetainedScoped(selected);
             if (opened) return toHex(opened.credential);
             return yield* withIdentity(prepared, (identity) =>
               Effect.succeed(toHex(identity.credential))
