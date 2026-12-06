@@ -1,6 +1,6 @@
 # native 引擎上的云同步与加密工作区
 
-Status: draft · 第 6 节系统备份排除，owner 2026-12-05 在协调会话中批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#加密工作区不进系统备份)） · 白皮书 0.21 后量子内容帧与签名密钥修订（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)；第 9 节待批准
+Status: approved · 第 6 节系统备份排除，owner 2026-12-05 在协调会话中批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#加密工作区不进系统备份)） · 白皮书 0.21 后量子内容帧与签名密钥修订（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021) · 第 9 节 Prompt Shortcuts、Code Collab 文件索引与 Today 每日页，owner 2026-12-06 批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#原生引擎-prompt-shortcutscode-collab-与-today)）
 Previously approved revision: [批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
 Translation: current
 
@@ -307,7 +307,7 @@ npm 发布版必须包含发布构建用到的全部原语。0.1.0 早于其中�
   - 2026-11-20 转达的 owner 方向：E2EE 优先、Roost 将成默认、权限本地验证、不改格式、可用性优先。
   - owner 于 2026-11-20 在主控会话中给出决定 1–4，记录在 [#2955](https://github.com/LodyAI/Lody/pull/2955)。
   - owner 于 2026-11-20 批准上一修订（`f4bd8d1c0`，[批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)）。
-  - 第 9 节：owner 于 2026-12-05 在协调会话中的决定（三类数据、接法和 Shortcuts 的可见性），待在所在 PR 上批准。
+  - 第 9 节：owner 于 2026-12-05 在协调会话中的决定（三类数据、接法和 Shortcuts 的可见性），owner 于 2026-12-06 批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#原生引擎-prompt-shortcutscode-collab-与-today)）。
 - **已检查**：
   - native 实现栈：draft PR #2902–#2942（顶层 `native-desktop-acceptance-fixes` @ `840f6d05`），以及设计文档 `.agents/docs/native-workspace-meta.md`。
   - loro-dev/loro-repo `main` @ `ad97aa3`：
