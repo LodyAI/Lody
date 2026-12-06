@@ -7188,7 +7188,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         }
       : {}),
     cloudStreamsEnabled: cloudPlaneEnabled,
-    engineOwnsMachineFlocks: nativeMeta !== null && !protectedContent && deps.syncMode === 'local',
+    engineOwnsMachineFlocks: nativeFlockDocs !== null,
     nativeEngine: nativeMeta !== null,
     streamsWebSocketEnabled: isLoroStreamsWebSocketEnabled(
       deps.streamsWebSocketEnabled,
