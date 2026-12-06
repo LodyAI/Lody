@@ -109,7 +109,7 @@ export type CancelAction =
         | 'already-seen'
         | 'awaiting-cancel-request';
     }
-  | { type: 'cancel'; turnId: string; cancelId?: string; pauseInbox?: boolean };
+  | { type: 'cancel'; turnId: string; cancelId?: string; policy: 'stop' | 'interrupt' };
 
 export type DispatchTurnInput = {
   inputBlocks: SessionInputBlock[];
@@ -278,10 +278,10 @@ export function resolveSessionCancelAction(
       type: 'cancel',
       turnId: cancelRequest.turnId,
       cancelId: cancelRequest.id,
-      ...(cancelRequest.pauseInbox === undefined ? {} : { pauseInbox: cancelRequest.pauseInbox }),
+      policy: cancelRequest.pauseInbox === false ? 'interrupt' : 'stop',
     };
   }
-  return { type: 'cancel', turnId: lastCanceledTurn };
+  return { type: 'cancel', turnId: lastCanceledTurn, policy: 'stop' };
 }
 
 /**

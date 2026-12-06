@@ -941,7 +941,7 @@ describe('useSessionActions', () => {
 
     await expect(
       actions.requestSessionSteer(sessionId, 'assistant:older', userTurnId)
-    ).resolves.toBe(false);
+    ).resolves.toBe('not_applied');
 
     const [turn] = await readHistory(runtime, sessionId);
     expect(turn).toMatchObject({ id: userTurnId, status: 'pending' });
@@ -1045,17 +1045,18 @@ describe('useSessionActions', () => {
       runtime.requestSessionDispatchTurn =
         requestSessionDispatchTurn as WorkspaceRuntime['requestSessionDispatchTurn'];
       const actions = await renderActions(runtime);
-      const onUnsupported = vi.fn();
 
       // Uncertain and daemon-owned outcomes resolve without a send failure;
-      // only an applied guide reports true.
+      // applied and unsupported are distinguished by return outcome.
       await expect(
-        actions.requestSessionSteer(sessionId, 'assistant:user-1', userTurnId, {
-          machineId,
-          onUnsupported,
-        })
-      ).resolves.toBe(disposition === 'applied');
-      expect(onUnsupported).toHaveBeenCalledTimes(disposition === 'unsupported' ? 1 : 0);
+        actions.requestSessionSteer(sessionId, 'assistant:user-1', userTurnId, { machineId })
+      ).resolves.toBe(
+        disposition === 'applied'
+          ? 'applied'
+          : disposition === 'unsupported'
+            ? 'unsupported'
+            : 'not_applied'
+      );
 
       if (!repair) {
         // An applied guide still awaiting its verdict is recorded as running.
@@ -1144,7 +1145,7 @@ describe('useSessionActions', () => {
 
       await expect(
         actions.requestSessionSteer(sessionId, 'assistant:user-1', userTurnId, { machineId })
-      ).resolves.toBe(false);
+      ).resolves.toBe('not_applied');
 
       expect(history[0]).toMatchObject({ status: statusAfterRpc });
       expect(setState).not.toHaveBeenCalled();

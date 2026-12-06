@@ -49,7 +49,6 @@ import {
   sanitizeMessageTextSpans,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
-  OPERATION_INBOX_PROTOCOL_VERSION,
   planStatusViewCommand,
   resolveSessionEffectiveUnreadAt,
   resolveSessionTreeParentId,
@@ -57,18 +56,13 @@ import {
   type StatusViewCommand,
   type StatusViewState,
   type StatusViewWrite,
-  getSessionCancelRequestMarker,
 } from '@lody/shared';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 // Default import: `debug` is CJS. Named `{ debug }` breaks Vite 8 / TanStack
 // module-runner interop used by site-docs SSR (UNEXPECTED named-export error).
 import debug from 'debug';
-import {
-  activeWorkspaceRuntimeAtom,
-  type SessionDocDraft,
-  type WorkspaceRuntime,
-} from '@/atoms/runtime';
+import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import {
   clearSessionRunConfigDraftsAtom,
   sessionRunConfigDraftAccountAtom,
@@ -94,6 +88,7 @@ import {
   type CreateSessionResult,
   type StartSessionResult,
 } from '@/lib/session-submission';
+import { cancelSessionTurn, type SteerTurnOutcome } from '@/lib/session-send-delivery';
 
 const log = debug('lody:session-actions');
 
@@ -265,9 +260,7 @@ export type SessionActions = {
     history: Omit<SessionHistoryInput, 'id'>,
     options?: {
       dispatch?: boolean;
-      interruptTurnId?: string;
       guideExpectedTurnId?: string;
-      forceInterruptOnUnsupported?: boolean;
       attachments?: SessionAttachmentDraft[];
       onAccepted?: () => void;
     }
@@ -291,8 +284,8 @@ export type SessionActions = {
     sessionId: SessionId,
     expectedTurnId: string,
     userTurnId: string,
-    options?: { machineId?: MachineId | null; onUnsupported?: () => void }
-  ) => Promise<boolean>;
+    options?: { machineId?: MachineId | null }
+  ) => Promise<SteerTurnOutcome>;
   /**
    * Run a goal action through the agent's control extension.
    *
@@ -669,69 +662,11 @@ export function useSessionActions(): SessionActions {
         throw new Error('Runtime not ready');
       }
       await assertCanManageSessions([sessionId]);
-      const roomId = getSessionRoomId(sessionId);
-      const existing = await runtime.repo.getDocMeta(roomId);
-      if (isLoroRepoDocDeleted(existing)) return;
-      const interrupt = options?.interrupt === true;
-      const meta = existing?.meta as SessionMeta | undefined;
-      const machineId = meta?.machineId;
-      const machine = machineId
-        ? await runtime.repo.getDocMeta(getMachineRoomId(machineId))
-        : undefined;
-      const supportsInbox = machineSupportsProtocolCapability(
-        machine?.meta,
-        MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
-        OPERATION_INBOX_PROTOCOL_VERSION
-      );
-      const supportsCancelPolicy = machineSupportsProtocolCapability(
-        machine?.meta,
-        MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy
-      );
-      const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
-      // A durable interrupt needs explicit policy; older daemons get only the immediate RPC.
-      const persistCancelRequest = Boolean(cancelId && (!interrupt || supportsCancelPolicy));
-      if (machineId) {
-        // RPC and the durable control request share an identity, even if either arrives late.
-        void runtime
-          .requestSessionCancel(machineId, sessionId, turnId, {
-            timeoutMs: 2_000,
-            ...(cancelId ? { cancelId } : {}),
-            ...(interrupt && supportsInbox ? { pauseInbox: false } : {}),
-          })
-          .then((response) => {
-            if (response && !response.success) {
-              log('session cancel rpc failed for %s/%s: %s', sessionId, turnId, response.error);
-            }
-          })
-          .catch((error) => {
-            log('session cancel rpc threw for %s/%s: %o', sessionId, turnId, error);
-          });
-      }
-      if (!interrupt || persistCancelRequest) {
-        // Stop pauses drafts; interrupt writes only its policy payload and leaves queued input eligible.
-        await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
-          sessionStore.setState((draft: SessionDocDraft) => {
-            if (!interrupt) for (const item of draft.mq ?? []) item.paused = true;
-            if (persistCancelRequest && cancelId) {
-              draft.cancelRequest = {
-                id: cancelId,
-                turnId,
-                // Mirror keeps optional keys present as undefined, which diffed data treats as absent.
-                pauseInbox: interrupt ? false : undefined,
-              };
-            }
-          });
-        });
-      }
-      if (!interrupt || persistCancelRequest) {
-        const cancelMarker =
-          persistCancelRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId;
-        await updateSessionMetadata(sessionId, {
-          lastCanceledTurn: cancelMarker,
-        } as Partial<SessionMeta>);
-      }
+      await cancelSessionTurn(runtime, sessionId, turnId, {
+        mode: options?.interrupt === true ? 'interrupt' : 'stop',
+      });
     },
-    [runtime, updateSessionMetadata, assertCanManageSessions]
+    [runtime, assertCanManageSessions]
   );
 
   const requestSessionGoal = useCallback(

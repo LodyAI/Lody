@@ -30,6 +30,7 @@ import {
   subscribeOnFrame,
   type ConversationView,
 } from '@/lib/conversation-view';
+import type { HistorySendDelivery } from '@/lib/session-send-delivery';
 
 declare global {
   interface Window {
@@ -72,10 +73,7 @@ export type UseSessionDocResult = {
   addHistory: (
     history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     options?: {
-      dispatch?: boolean;
-      interruptTurnId?: string;
-      guideExpectedTurnId?: string;
-      forceInterruptOnUnsupported?: boolean;
+      delivery?: HistorySendDelivery;
       attachments?: SessionAttachmentDraft[];
       onAccepted?: () => void;
     }
@@ -316,10 +314,7 @@ export function useSessionDoc(
     async (
       item: Omit<SessionHistoryInput, 'id'> & { id?: string },
       writeOptions?: {
-        dispatch?: boolean;
-        interruptTurnId?: string;
-        guideExpectedTurnId?: string;
-        forceInterruptOnUnsupported?: boolean;
+        delivery?: HistorySendDelivery;
         attachments?: SessionAttachmentDraft[];
         onAccepted?: () => void;
       }
@@ -327,28 +322,14 @@ export function useSessionDoc(
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
+      const delivery: HistorySendDelivery = writeOptions?.delivery ?? { kind: 'history' };
       const entry = { ...item, id: item.id ?? uuidv4() } as SessionHistory;
       if (entry.role === 'user') {
         const accepted = await acceptSessionUserTurn(
           runtime,
           sessionId,
           entry,
-          writeOptions?.guideExpectedTurnId
-            ? {
-                kind: 'guide',
-                expectedTurnId: writeOptions.guideExpectedTurnId,
-                ...(writeOptions.forceInterruptOnUnsupported
-                  ? { forceInterruptOnUnsupported: true }
-                  : {}),
-              }
-            : writeOptions?.dispatch
-              ? {
-                  kind: 'dispatch',
-                  ...(writeOptions.interruptTurnId
-                    ? { interruptTurnId: writeOptions.interruptTurnId }
-                    : {}),
-                }
-              : { kind: 'history' },
+          delivery,
           undefined,
           undefined,
           writeOptions?.attachments,
@@ -356,7 +337,7 @@ export function useSessionDoc(
         );
         return { entry, accepted };
       }
-      if (writeOptions?.dispatch) {
+      if (delivery.kind === 'dispatch') {
         const inputConfig = normalizeSessionTurnInputConfig(entry.inputConfig);
         const userId = entry.userId?.trim();
         const timestamp = entry.timestamp?.trim();

@@ -5,9 +5,10 @@ export type { ScheduledQueueItem } from './scheduled-queue-row';
 export { MessageQueueRow } from './message-queue-row';
 export type { MessageQueueRowProps } from './message-queue-row';
 export {
-  isNativeSteerKnownUnsupported,
+  resolveNativeSteerSupport,
   shouldRequestNativeQueueSteer,
   shouldShowQueuedItemSteer,
+  type NativeSteerSupport,
 } from './queued-message-steer';
 export { QueuedImagePreview } from './queued-image-preview';
 export { PendingQueueRow } from './pending-queue-row';

@@ -1,8 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  isNativeSteerKnownUnsupported,
-  shouldRequestNativeQueueSteer,
-} from '../src/components/sessions/message-queue/queued-message-steer';
+import { resolveNativeSteerSupport } from '../src/components/sessions/message-queue/queued-message-steer';
 import { resolveSessionMessageSubmitRoute } from '../src/components/sessions/session-message-submit-route';
 
 const resolve = (overrides: Partial<Parameters<typeof resolveSessionMessageSubmitRoute>[0]> = {}) =>
@@ -10,7 +7,7 @@ const resolve = (overrides: Partial<Parameters<typeof resolveSessionMessageSubmi
     forceDirect: false,
     forceQueue: false,
     invertBehavior: false,
-    nativeSteerAvailable: true,
+    nativeSteerSupport: 'supported',
     isPromptBusy: false,
     hasUnfinishedAssistantTurn: false,
     queuedMessageBehavior: 'queue',
@@ -53,7 +50,7 @@ describe('resolveSessionMessageSubmitRoute', () => {
         isPromptBusy: true,
         hasUnfinishedAssistantTurn: true,
       })
-    ).toEqual({ type: 'guide' });
+    ).toEqual({ type: 'guide', forceInterruptOnUnsupported: false });
   });
 
   it('inverts a guide default into a queued busy submission', () => {
@@ -96,23 +93,27 @@ describe('resolveSessionMessageSubmitRoute', () => {
           hasUnfinishedAssistantTurn: true,
           queuedMessageBehavior,
           invertBehavior,
-          nativeSteerAvailable: shouldRequestNativeQueueSteer(authority, capability),
+          nativeSteerSupport: resolveNativeSteerSupport(authority, capability),
         })
-      ).toEqual(type === 'guide' ? { type } : { type, reason: 'prompt_busy' });
+      ).toEqual(
+        type === 'guide'
+          ? { type, forceInterruptOnUnsupported: false }
+          : { type, reason: 'prompt_busy' }
+      );
     });
   });
 
   it('keeps idle dispatch and explicit overrides available without native steering', () => {
-    expect(resolve({ nativeSteerAvailable: false, queuedMessageBehavior: 'guide' })).toEqual({
+    expect(resolve({ nativeSteerSupport: 'unsupported', queuedMessageBehavior: 'guide' })).toEqual({
       type: 'direct_dispatch',
     });
-    expect(resolve({ nativeSteerAvailable: false, forceQueue: true })).toEqual({
+    expect(resolve({ nativeSteerSupport: 'unsupported', forceQueue: true })).toEqual({
       type: 'queue',
       reason: 'forced',
     });
     expect(
       resolve({
-        nativeSteerAvailable: false,
+        nativeSteerSupport: 'unsupported',
         forceDirect: true,
         isPromptBusy: true,
         hasUnfinishedAssistantTurn: true,
@@ -127,13 +128,22 @@ describe('resolveSessionMessageSubmitRoute', () => {
         isPromptBusy: true,
         hasUnfinishedAssistantTurn: true,
         queuedMessageBehavior: 'guide',
-        nativeSteerAvailable: false,
         steerForceInterrupt: true,
-        isSteerKnownUnsupported: isNativeSteerKnownUnsupported('authoritative', {
+        nativeSteerSupport: resolveNativeSteerSupport('authoritative', {
           acknowledgedSteer: false,
         }),
       })
     ).toEqual({ type: 'interrupt_and_queue' });
+
+    expect(
+      resolve({
+        isPromptBusy: true,
+        hasUnfinishedAssistantTurn: true,
+        queuedMessageBehavior: 'guide',
+        steerForceInterrupt: true,
+        nativeSteerSupport: 'supported',
+      })
+    ).toEqual({ type: 'guide', forceInterruptOnUnsupported: true });
   });
 
   it.each([
@@ -144,15 +154,15 @@ describe('resolveSessionMessageSubmitRoute', () => {
   ] as const)(
     'does not force interrupt when steer capability is not authoritatively unsupported (%s %o)',
     (authority, capability) => {
-      expect(isNativeSteerKnownUnsupported(authority, capability)).toBe(false);
+      const support = resolveNativeSteerSupport(authority, capability);
+      expect(support).toBe('unknown');
       expect(
         resolve({
           isPromptBusy: true,
           hasUnfinishedAssistantTurn: true,
           queuedMessageBehavior: 'guide',
-          nativeSteerAvailable: false,
           steerForceInterrupt: true,
-          isSteerKnownUnsupported: isNativeSteerKnownUnsupported(authority, capability),
+          nativeSteerSupport: support,
         })
       ).toEqual({ type: 'queue', reason: 'prompt_busy' });
     }
@@ -164,9 +174,8 @@ describe('resolveSessionMessageSubmitRoute', () => {
         isPromptBusy: true,
         hasUnfinishedAssistantTurn: true,
         queuedMessageBehavior: 'queue',
-        nativeSteerAvailable: false,
+        nativeSteerSupport: 'unsupported',
         steerForceInterrupt: true,
-        isSteerKnownUnsupported: true,
       })
     ).toEqual({ type: 'queue', reason: 'prompt_busy' });
 
@@ -176,9 +185,8 @@ describe('resolveSessionMessageSubmitRoute', () => {
         hasUnfinishedAssistantTurn: true,
         queuedMessageBehavior: 'queue',
         invertBehavior: true,
-        nativeSteerAvailable: false,
+        nativeSteerSupport: 'unsupported',
         steerForceInterrupt: true,
-        isSteerKnownUnsupported: true,
       })
     ).toEqual({ type: 'queue', reason: 'prompt_busy' });
 
@@ -188,9 +196,8 @@ describe('resolveSessionMessageSubmitRoute', () => {
         hasUnfinishedAssistantTurn: true,
         queuedMessageBehavior: 'guide',
         invertBehavior: true,
-        nativeSteerAvailable: false,
+        nativeSteerSupport: 'unsupported',
         steerForceInterrupt: true,
-        isSteerKnownUnsupported: true,
       })
     ).toEqual({ type: 'queue', reason: 'prompt_busy' });
 
@@ -200,9 +207,8 @@ describe('resolveSessionMessageSubmitRoute', () => {
         isPromptBusy: true,
         hasUnfinishedAssistantTurn: true,
         queuedMessageBehavior: 'guide',
-        nativeSteerAvailable: false,
+        nativeSteerSupport: 'unsupported',
         steerForceInterrupt: true,
-        isSteerKnownUnsupported: true,
       })
     ).toEqual({ type: 'queue', reason: 'forced' });
   });

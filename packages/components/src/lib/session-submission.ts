@@ -248,9 +248,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     history: Omit<SessionHistoryInput, 'id'>,
     options?: {
       dispatch?: boolean;
-      interruptTurnId?: string;
       guideExpectedTurnId?: string;
-      forceInterruptOnUnsupported?: boolean;
       attachments?: SessionAttachmentDraft[];
       onAccepted?: () => void;
     }
@@ -299,17 +297,8 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
         sessionId,
         entry,
         options?.guideExpectedTurnId
-          ? {
-              kind: 'guide',
-              expectedTurnId: options.guideExpectedTurnId,
-              ...(options.forceInterruptOnUnsupported ? { forceInterruptOnUnsupported: true } : {}),
-            }
-          : options?.dispatch
-            ? {
-                kind: 'dispatch',
-                ...(options.interruptTurnId ? { interruptTurnId: options.interruptTurnId } : {}),
-              }
-            : { kind: 'history' },
+          ? { kind: 'guide', expectedTurnId: options.guideExpectedTurnId }
+          : { kind: options?.dispatch ? 'dispatch' : 'history' },
         undefined,
         undefined,
         options?.attachments,
@@ -357,8 +346,8 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     sessionId: SessionId,
     expectedTurnId: string,
     userTurnId: string,
-    options?: { machineId?: MachineId | null; onUnsupported?: () => void }
-  ): Promise<boolean> => {
+    options?: { machineId?: MachineId | null }
+  ) => {
     if (!runtime) {
       throw new Error('Runtime not ready');
     }
@@ -367,12 +356,11 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
       runtime.pendingSends?.has(userTurnId) ||
       runtime.pendingSends?.ownsDelivery?.(userTurnId, 'guide')
     )
-      return false;
+      return 'not_applied' as const;
     await ports.assertSessionEditable?.(sessionId);
     return steerUserTurn(runtime, sessionId, expectedTurnId, userTurnId, {
       machineId: options?.machineId,
       onApplied: () => onRpcDelivered(sessionId, userTurnId),
-      onUnsupported: options?.onUnsupported,
     });
   };
 

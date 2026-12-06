@@ -17,8 +17,8 @@ import { requireEncryptedRoostOwner } from './encrypted-roost-history';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import { encryptedLocalInstance, type E2eeLocalDataIdentity } from './e2ee-local-data';
 import {
+  cancelSessionTurn,
   deliverUserTurn,
-  interruptActiveTurnForFollowUp,
   prepareSignedIntent,
   prepareUserTurnWrite,
   persistHumanInputReceipt,
@@ -169,20 +169,18 @@ export function createWorkspaceAcceptedInputs(args: {
       if (send.delivery.kind !== 'guide') args.onDelivered?.(send.sessionId, send.id);
     },
     deliver: async (send, signal, receipt) => {
-      if (
-        send.delivery.kind === 'dispatch' &&
-        send.delivery.interruptTurnId &&
-        receipt.dispatchHandled
-      ) {
-        throwIfSendAborted(signal);
-        await interruptActiveTurnForFollowUp(
-          args.runtimeForDelivery?.(signal) ?? runtime,
-          send.sessionId,
-          send.delivery.interruptTurnId,
-          send.targetMachineId ?? null
-        );
+      if (send.delivery.kind === 'dispatch' && receipt.dispatchHandled) {
+        if (send.delivery.interruptTurnId && receipt.status === 'accepted' && receipt.active) {
+          throwIfSendAborted(signal);
+          await cancelSessionTurn(
+            args.runtimeForDelivery?.(signal) ?? runtime,
+            send.sessionId,
+            send.delivery.interruptTurnId,
+            { mode: 'interrupt', machineId: send.targetMachineId ?? null }
+          );
+        }
+        return undefined;
       }
-      if (send.delivery.kind === 'dispatch' && receipt.dispatchHandled) return undefined;
       await validateTarget(send);
       throwIfSendAborted(signal);
       const deliverWithAck = (
@@ -215,11 +213,11 @@ export function createWorkspaceAcceptedInputs(args: {
         }
         if (delivered.status === 'accepted' && delivered.active && send.delivery.interruptTurnId) {
           throwIfSendAborted(signal);
-          await interruptActiveTurnForFollowUp(
+          await cancelSessionTurn(
             args.runtimeForDelivery?.(signal) ?? runtime,
             send.sessionId,
             send.delivery.interruptTurnId,
-            send.targetMachineId ?? null
+            { mode: 'interrupt', machineId: send.targetMachineId ?? null }
           );
         }
         return delivered;

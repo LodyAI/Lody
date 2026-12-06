@@ -749,7 +749,6 @@ export function GeneralSettingsComponent() {
               onChange={setQueuedMessageBehavior}
             />
           </CompactRow>
-          <ConversationSearchSettingRow />
           {queuedMessageBehavior === 'guide' ? (
             <CompactRow
               labelId={steerForceInterruptLabelId}
@@ -772,6 +771,7 @@ export function GeneralSettingsComponent() {
               />
             </CompactRow>
           ) : null}
+          <ConversationSearchSettingRow />
           <CompactRow
             labelId={notificationLabelId}
             helperId={notificationHelperId}

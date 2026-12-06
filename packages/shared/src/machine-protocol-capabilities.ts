@@ -201,7 +201,7 @@ export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
 /** Daemon supports switching to another Agent Config on the same machine for the next turn. */
 export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 
-type MachineProtocolCapabilityCarrier = {
+export type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
 };
 
@@ -273,6 +273,17 @@ export function machineSupportsSubagentCancellation(
 export const MULTI_REPO_PROJECT_PROTOCOL_VERSION = 1;
 export const PROJECT_FILE_ROOTS_PROTOCOL_VERSION = 1;
 export const PROJECT_REPOSITORY_MEMBERS_PROTOCOL_VERSION = 1;
+export const SESSION_CANCEL_POLICY_PROTOCOL_VERSION = 1;
+
+export function machineSupportsSessionCancelPolicy(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy,
+    SESSION_CANCEL_POLICY_PROTOCOL_VERSION
+  );
+}
 
 export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities = {
   [MACHINE_PROTOCOL_CAPABILITIES.machineIdentityRestore]: 1,
@@ -289,7 +300,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.multiRepoProject]: MULTI_REPO_PROJECT_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.projectFileRoots]: PROJECT_FILE_ROOTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.operationInbox]: OPERATION_INBOX_PROTOCOL_VERSION,
-  [MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy]: 1,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy]: SESSION_CANCEL_POLICY_PROTOCOL_VERSION,
   providerRateLimitsRefresh: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.magpieImport]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.magpieCodexSkills]: 1,
