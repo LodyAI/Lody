@@ -5,6 +5,11 @@ import fs from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { LocalProjectControlService } from '../src/lib/local-project-control-service';
+import {
+  buildPrecomputedFileSearchIndex,
+  scoreLocalProjectFilePath,
+  searchPrecomputedFilePaths,
+} from '../src/lib/local-project-file-search';
 import type { LocalProjectId } from '@lody/shared';
 import type { Logger } from '../src/utils/logger';
 
@@ -473,6 +478,70 @@ describe('LocalProjectControlService.browseDirectory symlinks', () => {
       expect(secondPage.truncated).toBe(false);
     } finally {
       await rm(rootPath, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('searchPrecomputedFilePaths min-heap top-K equivalence', () => {
+  it('matches naive full-sort ranking exactly across queries, limits, and tie breaks', () => {
+    const corpus: string[] = [];
+    for (let i = 0; i < 60; i += 1) {
+      corpus.push(`packages/mod-${i % 7}/src/item-${String(i).padStart(2, '0')}.ts`);
+      corpus.push(`apps/web/components/panel-${String(i).padStart(2, '0')}.tsx`);
+    }
+    corpus.push('item.ts', 'src/item.ts', 'a/item-00.ts', 'z/item-00.ts');
+    const index = buildPrecomputedFileSearchIndex(corpus, false);
+
+    const naiveSearch = (query: string, limit: number): string[] => {
+      const normalized = query.trim().replace(/^@+/u, '').toLowerCase();
+      if (!normalized) return index.shallowOrder.slice(0, limit);
+      return corpus
+        .map((p) => ({ path: p, score: scoreLocalProjectFilePath(p, normalized) }))
+        .filter((item): item is { path: string; score: number } => item.score !== null)
+        .sort((left, right) =>
+          right.score === left.score
+            ? left.path.localeCompare(right.path)
+            : right.score - left.score
+        )
+        .slice(0, limit)
+        .map((item) => item.path);
+    };
+
+    for (const query of ['', 'item', 'item.ts', 'item-00', 'pwc', 'nonexistent-xyz']) {
+      for (const limit of [1, 5, 15, 200]) {
+        expect(searchPrecomputedFilePaths(index, query, limit)).toEqual(naiveSearch(query, limit));
+      }
+    }
+  });
+});
+
+describe('LocalProjectControlService.readProjectFileAsync', () => {
+  it('reads text, truncates at maxBytes, and refuses traversal or symlink escapes outside root', async () => {
+    const rootPath = await realpath(await mkdtemp(path.join(os.tmpdir(), 'lody-read-async-')));
+    const outsideDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'lody-read-outside-')));
+    const service = new LocalProjectControlService(noopLogger);
+    try {
+      await writeFile(path.join(rootPath, 'hello.txt'), 'hello world');
+      await writeFile(path.join(rootPath, 'long.txt'), 'a'.repeat(500));
+      await writeFile(path.join(outsideDir, 'secret.txt'), 'top-secret');
+      await symlink(path.join(outsideDir, 'secret.txt'), path.join(rootPath, 'escape.txt'));
+
+      const full = await service.readProjectFileAsync(rootPath, 'hello.txt', { maxBytes: 1024 });
+      expect(full).toEqual({ path: 'hello.txt', content: 'hello world', truncated: false });
+
+      const truncated = await service.readProjectFileAsync(rootPath, 'long.txt', { maxBytes: 100 });
+      expect(truncated?.content).toHaveLength(100);
+      expect(truncated?.truncated).toBe(true);
+
+      await expect(
+        service.readProjectFileAsync(rootPath, '../secret.txt', { maxBytes: 1024 })
+      ).resolves.toBeNull();
+      await expect(
+        service.readProjectFileAsync(rootPath, 'escape.txt', { maxBytes: 1024 })
+      ).resolves.toBeNull();
+    } finally {
+      await rm(rootPath, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
     }
   });
 });

@@ -278,7 +278,7 @@ export function useMentionProjectFiles(
   ]);
 
   const providerSupportsOnDemandSearch = Boolean(
-    sourceKind === 'provider' && provider?.supportsOnDemandSearch
+    sourceKind === 'provider' && provider?.supportsOnDemandQueries
   );
 
   const remoteSearchTransport = React.useMemo<LocalProjectFileTransport | null>(() => {

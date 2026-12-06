@@ -1,4 +1,5 @@
-import { READ_ONLY_ABANDON_POLICY, startProcessLegacy } from '@lody/shared/node/process';
+import { toShared } from '@/platform/process-options';
+import { makeProcessRunnerLegacy, runCommandOk } from '@lody/shared/node/process';
 
 export type BatchedGitTreeEntry =
   | { readonly status: 'missing' }
@@ -8,7 +9,12 @@ export type BatchedGitTreeEntry =
       readonly status: 'blob';
       readonly oid: string;
       readonly size: number;
-      readonly bytes?: Buffer;
+      readonly bytes: Buffer;
+    }
+  | {
+      readonly status: 'blob_deferred';
+      readonly oid: string;
+      readonly size: number;
     };
 
 const MAX_BATCH_CAT_FILE_RAW_BYTES = 32 * 1024 * 1024;
@@ -16,7 +22,10 @@ const MAX_TOTAL_BATCH_RAW_BYTES = 48 * 1024 * 1024;
 const MAX_LS_TREE_PATHS_PER_CHUNK = 200;
 const MAX_LS_TREE_ARGV_BYTES_PER_CHUNK = 16 * 1024;
 const GIT_STDOUT_CAP_BYTES = 64 * 1024 * 1024;
+const GIT_BATCH_TIMEOUT_MS = 30_000;
 const VALID_OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+
+const runBatchGitCommand = makeProcessRunnerLegacy(toShared({}));
 
 function chunkPathsForArgv(paths: readonly string[]): string[][] {
   const chunks: string[][] = [];
@@ -40,85 +49,38 @@ function chunkPathsForArgv(paths: readonly string[]): string[][] {
   return chunks;
 }
 
-function spawnGitBuffer(
+async function runGitBufferCommand(
   cwd: string,
   args: readonly string[],
   options: { readonly input?: string; readonly maxBytes: number; readonly signal?: AbortSignal }
 ): Promise<{ readonly ok: true; readonly stdout: Buffer } | { readonly ok: false }> {
-  return new Promise((resolve) => {
-    if (options.signal?.aborted) {
-      resolve({ ok: false });
-      return;
-    }
-    let handle: ReturnType<typeof startProcessLegacy>;
-    try {
-      handle = startProcessLegacy(
-        {
-          command: 'git',
-          args: ['-C', cwd, ...args],
-          processGroup: true,
-          options: {
-            stdio: ['pipe', 'pipe', 'ignore'],
-            windowsHide: true,
-            env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
-          },
-        },
-        { signal: options.signal }
-      );
-    } catch {
-      resolve({ ok: false });
-      return;
-    }
-    const child = handle.child;
-    if (!child.stdout || !child.stdin) {
-      void handle.terminate(READ_ONLY_ABANDON_POLICY).catch(() => undefined);
-      resolve({ ok: false });
-      return;
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let settled = false;
-    const finish = (
-      result: { readonly ok: true; readonly stdout: Buffer } | { readonly ok: false }
-    ) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
-    child.stdout.on('data', (chunk: Buffer) => {
-      total += chunk.byteLength;
-      if (total > options.maxBytes) {
-        void handle.terminate(READ_ONLY_ABANDON_POLICY).catch(() => undefined);
-        finish({ ok: false });
-        return;
-      }
-      chunks.push(chunk);
-    });
-    child.on('error', () => finish({ ok: false }));
-    void handle.exited.then(
-      (exit) => {
-        if (exit.code === 0 && !exit.signal) {
-          finish({ ok: true, stdout: Buffer.concat(chunks, total) });
-        } else {
-          finish({ ok: false });
-        }
-      },
-      () => finish({ ok: false })
+  if (options.signal?.aborted) return { ok: false };
+  try {
+    const runner = options.signal
+      ? makeProcessRunnerLegacy(toShared({ signal: options.signal }))
+      : runBatchGitCommand;
+    const { stdout } = await runner(
+      runCommandOk({
+        command: 'git',
+        args: ['-C', cwd, ...args],
+        ...(options.input === undefined ? {} : { input: options.input }),
+        maxOutputBytes: options.maxBytes,
+        timeout: GIT_BATCH_TIMEOUT_MS,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+      })
     );
-    if (options.input !== undefined) {
-      child.stdin.end(options.input, 'utf8');
-    } else {
-      child.stdin.end();
-    }
-  });
+    return { ok: true, stdout };
+  } catch {
+    return { ok: false };
+  }
 }
 
 /**
- * Resolves metadata and (for blobs within `maxRawBytes` not already cached) raw bytes for
- * a batch of repository-relative paths at `base` using at most 1 `git ls-tree -r -l -z`
- * plus 1+ bounded `git cat-file --batch` calls instead of 3-4 serial git spawns per file.
+ * Resolves metadata and (for blobs within `maxRawBytes` and total byte budget not already cached)
+ * raw bytes for repository-relative paths at `base` using chunked `git ls-tree -r -l -z`
+ * plus bounded `git cat-file --batch` calls instead of 3-4 serial git spawns per file.
  *
- * Returns `null` when the batch git invocation fails so callers can handle errors per-file.
+ * Returns `null` when a batch git invocation fails so callers can handle errors per-file.
  */
 export async function batchReadGitBaseBlobs(options: {
   readonly repository: string;
@@ -138,7 +100,7 @@ export async function batchReadGitBaseBlobs(options: {
   const oidsToFetch = new Map<string, number>();
   let totalPlannedFetchBytes = 0;
   for (const pathChunk of chunkPathsForArgv(uniquePaths)) {
-    const lsTree = await spawnGitBuffer(
+    const lsTree = await runGitBufferCommand(
       options.repository,
       ['--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', options.base, '--', ...pathChunk],
       { maxBytes: GIT_STDOUT_CAP_BYTES, signal: options.signal }
@@ -174,7 +136,7 @@ export async function batchReadGitBaseBlobs(options: {
         byPath.set(filePath, { status: 'blob', oid, size, bytes: cached });
         continue;
       }
-      byPath.set(filePath, { status: 'blob', oid, size });
+      byPath.set(filePath, { status: 'blob_deferred', oid, size });
       if (!oidsToFetch.has(oid) && totalPlannedFetchBytes + size <= MAX_TOTAL_BATCH_RAW_BYTES) {
         oidsToFetch.set(oid, size);
         totalPlannedFetchBytes += size;
@@ -203,7 +165,7 @@ export async function batchReadGitBaseBlobs(options: {
       GIT_STDOUT_CAP_BYTES,
       batch.expectedBytes + batch.oids.length * 128 + 65_536
     );
-    const result = await spawnGitBuffer(options.repository, ['cat-file', '--batch'], {
+    const result = await runGitBufferCommand(options.repository, ['cat-file', '--batch'], {
       input,
       maxBytes,
       signal: options.signal,
@@ -217,10 +179,10 @@ export async function batchReadGitBaseBlobs(options: {
   }
 
   for (const [filePath, entry] of byPath) {
-    if (entry.status === 'blob' && entry.bytes === undefined) {
+    if (entry.status === 'blob_deferred') {
       const bytes = fetchedByOid.get(entry.oid);
       if (bytes !== undefined) {
-        byPath.set(filePath, { ...entry, bytes });
+        byPath.set(filePath, { status: 'blob', oid: entry.oid, size: entry.size, bytes });
       }
     }
   }

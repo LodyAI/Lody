@@ -14,6 +14,7 @@ import { createLocalPagedFileSource } from './paged-file-source';
 import {
   CODE_COLLAB_V2_TEXT_LIMITS,
   CODE_COLLAB_LIMITS,
+  codeCollabAllChangesValuesEqual,
   type CodeCollabAllChangesScope,
   type CodeCollabFileSourceState,
   type CodeCollabRole,
@@ -112,18 +113,23 @@ export type CodeCollabSessionFileProviderRuntime = {
     turnId: string
   ): Promise<CodeCollabV2OpenTurnDiffResponse | CodeCollabV2Error | null>;
   initDirectory(path: string): Promise<{ readonly status: 'ok' } | CodeCollabV2Error | null>;
-  readonly supportsOnDemandQueries?: boolean;
-  searchFiles?(
-    query: string,
-    limit?: number
-  ): Promise<CodeCollabV2SearchFilesOk | CodeCollabV2Error | null>;
-  listDir?(
-    path: string,
-    options?: { readonly cursor?: string; readonly limit?: number }
-  ): Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null>;
-  checkPaths?(
-    paths: readonly string[]
-  ): Promise<CodeCollabV2CheckPathsOk | CodeCollabV2Error | null>;
+  /**
+   * Present as one cohesive capability bundle when the target machine advertises
+   * `codeCollabOnDemandQueries`. Absence means legacy Flock-backed browsing only.
+   */
+  readonly onDemandQueries?: {
+    searchFiles(
+      query: string,
+      limit?: number
+    ): Promise<CodeCollabV2SearchFilesOk | CodeCollabV2Error | null>;
+    listDir(
+      path: string,
+      options?: { readonly cursor?: string; readonly limit?: number }
+    ): Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null>;
+    checkPaths(
+      paths: readonly string[]
+    ): Promise<CodeCollabV2CheckPathsOk | CodeCollabV2Error | null>;
+  };
   lspDefinition(
     path: string,
     position: { readonly line: number; readonly character: number }
@@ -329,14 +335,8 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     );
   }
   readonly supportsHistoricalDiffs: boolean;
-  get supportsOnDemandSearch(): boolean {
-    return Boolean(this.runtime?.searchFiles && this.runtime.supportsOnDemandQueries !== false);
-  }
-  get supportsOnDemandListDir(): boolean {
-    return Boolean(this.runtime?.listDir && this.runtime.supportsOnDemandQueries !== false);
-  }
-  get supportsOnDemandCheckPaths(): boolean {
-    return Boolean(this.runtime?.checkPaths && this.runtime.supportsOnDemandQueries !== false);
+  get supportsOnDemandQueries(): boolean {
+    return this.runtime?.onDemandQueries !== undefined;
   }
   private readonly runtime?: CodeCollabSessionFileProviderRuntime;
   private readonly diffBlobCache: DiffBlobCache;
@@ -351,8 +351,10 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   private filesByPath: ReadonlyMap<string, SessionFileProviderEntry>;
   private allChanges: CodeCollabV2AllChangesState;
   private generations?: Readonly<Record<string, string>>;
-  private readonly onDemandDirEntries = new Map<string, readonly SessionFileProviderEntry[]>();
-  private readonly onDemandLoadedDirs = new Set<string>();
+  private readonly onDemandDirEntries = new Map<
+    NormalizedDirKey,
+    readonly SessionFileProviderEntry[]
+  >();
   private readonly fileSubscribers = new Set<
     (files: readonly SessionFileProviderEntry[]) => void
   >();
@@ -438,7 +440,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       nextPaths.add(entry.path);
     }
     const removedPaths = new Set<string>();
-    const removedDirs = new Set<string>();
+    const removedDirs = new Set<NormalizedDirKey>();
     for (const prev of previousIndexedFiles) {
       if (nextPaths.has(prev.path)) continue;
       if (prev.entryType === 'lazy-directory') {
@@ -456,7 +458,6 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
           [...removedDirs].some((removedDir) => dirKey.startsWith(`${removedDir}/`)))
       ) {
         this.onDemandDirEntries.delete(dirKey);
-        this.onDemandLoadedDirs.delete(dirKey);
         continue;
       }
       const entries = this.onDemandDirEntries.get(dirKey);
@@ -478,7 +479,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     for (const entry of this.indexedFiles) {
       if (
         entry.entryType === 'lazy-directory' &&
-        this.onDemandLoadedDirs.has(normalizeDirectoryKey(entry.path))
+        this.onDemandDirEntries.has(normalizeDirectoryKey(entry.path))
       ) {
         continue;
       }
@@ -488,7 +489,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       for (const entry of dirEntries) {
         if (
           entry.entryType === 'lazy-directory' &&
-          this.onDemandLoadedDirs.has(normalizeDirectoryKey(entry.path))
+          this.onDemandDirEntries.has(normalizeDirectoryKey(entry.path))
         ) {
           continue;
         }
@@ -526,39 +527,30 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   }
 
   async searchFiles(query: string): Promise<readonly SessionFileProviderEntry[]> {
-    if (this.runtime?.searchFiles && this.runtime.supportsOnDemandQueries !== false) {
-      const response = await this.runtime.searchFiles(query);
-      if (response && !isCodeCollabV2Error(response)) {
-        return response.paths.map(
-          (filePath) => this.filesByPath.get(filePath) ?? textEntry(filePath, this.sourceState)
-        );
+    if (this.runtime?.onDemandQueries) {
+      const response = await this.runtime.onDemandQueries.searchFiles(query);
+      if (!response) {
+        throw new Error('Code Collab file search request timed out.');
       }
-      if (response && isCodeCollabV2Error(response) && this.effectiveFiles.length === 0) {
+      if (isCodeCollabV2Error(response)) {
         throw new Error(response.message ?? response.code);
       }
+      return response.paths.map(
+        (filePath) => this.filesByPath.get(filePath) ?? textEntry(filePath, this.sourceState)
+      );
     }
     const normalized = query.trim().toLowerCase();
     if (!normalized) return this.effectiveFiles;
     return this.effectiveFiles.filter((file) => file.path.toLowerCase().includes(normalized));
   }
 
-  async listDirectory(
-    dirPath: string,
-    options?: { readonly cursor?: string; readonly limit?: number }
-  ): Promise<CodeCollabV2ListDirOk | null> {
-    if (!this.runtime?.listDir || this.runtime.supportsOnDemandQueries === false) return null;
-    const response = await this.runtime.listDir(dirPath, options);
-    if (!response || isCodeCollabV2Error(response)) return null;
-    return response;
-  }
-
   async checkPaths(paths: readonly string[]): Promise<{
     readonly existing: readonly string[];
     readonly directories?: readonly string[];
   } | null> {
-    if (!this.runtime?.checkPaths || this.runtime.supportsOnDemandQueries === false) return null;
+    if (!this.runtime?.onDemandQueries) return null;
     if (paths.length === 0) return { existing: [] };
-    const response = await this.runtime.checkPaths(paths);
+    const response = await this.runtime.onDemandQueries.checkPaths(paths);
     if (!response || isCodeCollabV2Error(response)) return null;
     return {
       existing: response.existing,
@@ -749,24 +741,24 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       throw new Error(this.message ?? CODE_COLLAB_V2_UNAVAILABLE_MESSAGE);
     }
     const dirPath = this.resolvePath(directoryId);
-    if (this.runtime.listDir && this.runtime.supportsOnDemandQueries !== false) {
-      const response = await this.runtime.listDir(dirPath);
-      if (response !== null) {
-        if (isCodeCollabV2Error(response)) {
-          throw new Error(response.message ?? response.code);
-        }
-        const dirKey = normalizeDirectoryKey(dirPath);
-        const mapped = response.entries.map((entry) =>
-          listDirEntryToSessionFileEntry(dirKey, entry, this.sourceState)
-        );
-        this.onDemandLoadedDirs.add(dirKey);
-        this.onDemandDirEntries.set(dirKey, mapped);
-        this.rebuildEffectiveFiles();
-        for (const subscriber of this.fileSubscribers) {
-          subscriber(this.effectiveFiles);
-        }
-        return;
+    if (this.runtime.onDemandQueries) {
+      const response = await this.runtime.onDemandQueries.listDir(dirPath);
+      if (!response) {
+        throw new Error('Code Collab directory request timed out.');
       }
+      if (isCodeCollabV2Error(response)) {
+        throw new Error(response.message ?? response.code);
+      }
+      const dirKey = normalizeDirectoryKey(dirPath);
+      const mapped = response.entries.map((entry) =>
+        listDirEntryToSessionFileEntry(dirKey, entry, this.sourceState)
+      );
+      this.onDemandDirEntries.set(dirKey, mapped);
+      this.rebuildEffectiveFiles();
+      for (const subscriber of this.fileSubscribers) {
+        subscriber(this.effectiveFiles);
+      }
+      return;
     }
     const response = await this.runtime.initDirectory(dirPath);
     if (!response) {
@@ -1585,13 +1577,15 @@ function textEntry(path: string, sourceState: CodeCollabFileSourceState): Sessio
   };
 }
 
-function normalizeDirectoryKey(dirPath: string): string {
+type NormalizedDirKey = string & { readonly __brand: 'NormalizedDirKey' };
+
+function normalizeDirectoryKey(dirPath: string): NormalizedDirKey {
   const trimmed = dirPath.trim().replace(/^\/+|\/+$/gu, '');
-  return trimmed === '.' ? '' : trimmed;
+  return (trimmed === '.' ? '' : trimmed) as NormalizedDirKey;
 }
 
 function listDirEntryToSessionFileEntry(
-  parentDirKey: string,
+  parentDirKey: NormalizedDirKey,
   entry: CodeCollabV2ListDirEntry,
   sourceState: CodeCollabFileSourceState
 ): SessionFileProviderEntry {
@@ -1663,13 +1657,7 @@ function areAllChangesStatesEqual(
   const rightKeys = Object.keys(right);
   if (leftKeys.length !== rightKeys.length) return false;
   for (const key of leftKeys) {
-    const a = left[key];
-    const b = right[key];
-    if (a === b) continue;
-    if (a === true || b === true || a === undefined || b === undefined) return false;
-    if (a.del !== b.del || a.diff?.[0] !== b.diff?.[0] || a.diff?.[1] !== b.diff?.[1]) {
-      return false;
-    }
+    if (!codeCollabAllChangesValuesEqual(left[key], right[key])) return false;
   }
   return true;
 }

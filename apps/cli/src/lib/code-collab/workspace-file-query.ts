@@ -12,6 +12,7 @@ import { realpathSync } from 'node:fs';
 import { opendir, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 
+import { mapWithConcurrency } from '../bounded-concurrency';
 import {
   buildPrecomputedFileSearchIndex,
   searchPrecomputedFilePaths,
@@ -31,8 +32,14 @@ import {
 const SEARCH_INDEX_TTL_MS = 60_000;
 const SEARCH_INDEX_MAX_ROOTS = 16;
 const GIT_LS_FILES_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
-const GIT_LS_FILES_TIMEOUT_MS = 10_000;
+const GIT_LS_FILES_TIMEOUT_MS = 20_000;
 const CHECK_PATHS_CONCURRENCY = 16;
+
+type CanonicalWorkspaceRoot = string & { readonly __brand: 'CanonicalWorkspaceRoot' };
+
+async function resolveCanonicalWorkspaceRoot(rawRoot: string): Promise<CanonicalWorkspaceRoot> {
+  return (await realpath(path.resolve(rawRoot))) as CanonicalWorkspaceRoot;
+}
 
 type CachedRootSearchIndex = {
   readonly createdAtMs: number;
@@ -71,7 +78,7 @@ export class WorkspaceFileSearchCache {
     limit: number = CODE_COLLAB_ON_DEMAND_QUERY_LIMITS.defaultSearchLimit
   ): Promise<CodeCollabV2SearchFilesOk> {
     const resolvedRoot = path.resolve(workspaceRoot);
-    const canonicalRoot = await realpath(resolvedRoot);
+    const canonicalRoot = await resolveCanonicalWorkspaceRoot(resolvedRoot);
     if (resolvedRoot !== canonicalRoot) {
       this.aliasToCanonical.set(resolvedRoot, canonicalRoot);
     }
@@ -87,7 +94,9 @@ export class WorkspaceFileSearchCache {
     };
   }
 
-  private async getOrBuildIndex(canonicalRoot: string): Promise<PrecomputedFileSearchIndex> {
+  private async getOrBuildIndex(
+    canonicalRoot: CanonicalWorkspaceRoot
+  ): Promise<PrecomputedFileSearchIndex> {
     const nowMs = this.now();
     const existing = this.byCanonicalRoot.get(canonicalRoot);
     if (existing && nowMs - existing.createdAtMs <= SEARCH_INDEX_TTL_MS) {
@@ -120,10 +129,15 @@ export class WorkspaceFileSearchCache {
   }
 }
 
+type GitLsFilesResult =
+  | { readonly status: 'ok'; readonly stdout: string }
+  | { readonly status: 'not_git' }
+  | { readonly status: 'failed'; readonly message: string };
+
 async function runGitLsFilesCommand(
-  cwd: string,
+  cwd: CanonicalWorkspaceRoot,
   args: readonly string[]
-): Promise<{ readonly ok: true; readonly stdout: string } | { readonly ok: false }> {
+): Promise<GitLsFilesResult> {
   try {
     const result = await runCommandTextLegacy({
       command: 'git',
@@ -133,16 +147,33 @@ async function runGitLsFilesCommand(
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
       check: 'none',
     });
-    return result.code === 0 ? { ok: true, stdout: result.stdout } : { ok: false };
-  } catch {
-    return { ok: false };
+    if (result.code === 0) return { status: 'ok', stdout: result.stdout };
+    if (result.code === 128) return { status: 'not_git' };
+    return {
+      status: 'failed',
+      message: `git ls-files exited with code ${result.code ?? 'signal'}`,
+    };
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? (error as { readonly code?: unknown }).code
+        : undefined;
+    if (code === 'ENOENT') return { status: 'not_git' };
+    return {
+      status: 'failed',
+      message: error instanceof Error ? error.message : 'git ls-files failed',
+    };
   }
 }
 
 async function listPathsFromGit(
-  canonicalRoot: string,
+  canonicalRoot: CanonicalWorkspaceRoot,
   maxFiles: number
-): Promise<{ readonly paths: string[]; readonly truncated: boolean } | null> {
+): Promise<
+  | { readonly status: 'ok'; readonly paths: string[]; readonly truncated: boolean }
+  | { readonly status: 'not_git' }
+  | { readonly status: 'failed'; readonly message: string }
+> {
   const [tracked, untracked, deleted] = await Promise.all([
     runGitLsFilesCommand(canonicalRoot, ['ls-files', '-z', '--cached', '--deduplicate', '--', '.']),
     runGitLsFilesCommand(canonicalRoot, [
@@ -155,10 +186,14 @@ async function listPathsFromGit(
     ]),
     runGitLsFilesCommand(canonicalRoot, ['ls-files', '-z', '--deleted', '--', '.']),
   ]);
-  if (!tracked.ok || !untracked.ok) return null;
+  if (tracked.status === 'not_git' || untracked.status === 'not_git') {
+    return { status: 'not_git' };
+  }
+  if (tracked.status === 'failed') return tracked;
+  if (untracked.status === 'failed') return untracked;
 
   const deletedSet = new Set<string>();
-  if (deleted.ok && deleted.stdout.length > 0) {
+  if (deleted.status === 'ok' && deleted.stdout.length > 0) {
     for (const raw of deleted.stdout.split('\0')) {
       if (!raw) continue;
       deletedSet.add(normalizeGitPath(raw));
@@ -191,11 +226,11 @@ async function listPathsFromGit(
     }
   }
 
-  return { paths: [...deduped], truncated };
+  return { status: 'ok', paths: [...deduped], truncated };
 }
 
 async function listPathsByWalk(
-  canonicalRoot: string,
+  canonicalRoot: CanonicalWorkspaceRoot,
   maxFiles: number
 ): Promise<{ readonly paths: string[]; readonly truncated: boolean }> {
   const paths: string[] = [];
@@ -252,12 +287,26 @@ async function listPathsByWalk(
       const rel = (current.rel ? `${current.rel}/${entry.name}` : entry.name).normalize('NFC');
       if (entry.isDirectory) {
         queue.push({ abs: path.join(current.abs, entry.name), rel });
-      } else if (entry.isFile || entry.isSymlink) {
+      } else if (entry.isFile) {
         if (paths.length >= maxFiles) {
           truncated = true;
           break;
         }
         paths.push(rel);
+      } else if (entry.isSymlink) {
+        try {
+          const linked = await realpath(path.join(current.abs, entry.name));
+          if (!isWithinCanonicalRoot(canonicalRoot, linked)) continue;
+          const linkedRel = path.relative(canonicalRoot, linked).split(path.sep).join('/');
+          if (hasGitMetadataSegment(linkedRel)) continue;
+          if (paths.length >= maxFiles) {
+            truncated = true;
+            break;
+          }
+          paths.push(rel);
+        } catch {
+          // Skip dangling or unreadable symlinks.
+        }
       }
     }
   }
@@ -266,16 +315,21 @@ async function listPathsByWalk(
 }
 
 async function buildWorkspaceSearchIndex(
-  canonicalRoot: string
+  canonicalRoot: CanonicalWorkspaceRoot
 ): Promise<PrecomputedFileSearchIndex> {
   const maxFiles = CODE_COLLAB_LIMITS.maxSupportedFiles;
-  const listed =
-    (await listPathsFromGit(canonicalRoot, maxFiles)) ??
-    (await listPathsByWalk(canonicalRoot, maxFiles));
+  const gitResult = await listPathsFromGit(canonicalRoot, maxFiles);
+  if (gitResult.status === 'ok') {
+    return buildPrecomputedFileSearchIndex(gitResult.paths, gitResult.truncated);
+  }
+  if (gitResult.status === 'failed') {
+    throw Object.assign(new Error(gitResult.message), { code: 'transient_io' });
+  }
+  const listed = await listPathsByWalk(canonicalRoot, maxFiles);
   return buildPrecomputedFileSearchIndex(listed.paths, listed.truncated);
 }
 
-function isWithinCanonicalRoot(canonicalRoot: string, targetPath: string): boolean {
+function isWithinCanonicalRoot(canonicalRoot: CanonicalWorkspaceRoot, targetPath: string): boolean {
   const rel = path.relative(canonicalRoot, targetPath);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
@@ -288,7 +342,7 @@ function hasGitMetadataSegment(relativePath: string): boolean {
     .some((segment) => segment.toLowerCase() === '.git');
 }
 
-export function normalizeOnDemandRelativeDirPath(rawPath: string): string | null {
+function normalizeOnDemandRelativeDirPath(rawPath: string): string | null {
   const trimmed = rawPath.trim();
   if (trimmed === '' || trimmed === '.') return '';
   if (trimmed.includes('\0')) return null;
@@ -315,7 +369,7 @@ export async function listWorkspaceDirectoryOnDemand(args: {
   if (normalizedRel === null || hasGitMetadataSegment(normalizedRel)) {
     throw Object.assign(new Error('Invalid directory path.'), { code: 'invalid_path' });
   }
-  const canonicalRoot = await realpath(path.resolve(args.workspaceRoot));
+  const canonicalRoot = await resolveCanonicalWorkspaceRoot(args.workspaceRoot);
   const targetPath = normalizedRel ? path.resolve(canonicalRoot, normalizedRel) : canonicalRoot;
   if (!isWithinCanonicalRoot(canonicalRoot, targetPath)) {
     throw Object.assign(new Error('Directory path escapes workspace root.'), {
@@ -369,10 +423,11 @@ export async function listWorkspaceDirectoryOnDemand(args: {
       } else if (entry.isFile()) {
         rawEntries.push({ name: entry.name.normalize('NFC'), kind: 'file', isDirectory: false });
       } else if (entry.isSymbolicLink()) {
-        // Resolve symlink target only when needed to verify containment and classify dir vs file.
         try {
           const linked = await realpath(path.join(canonicalTarget, entry.name));
           if (!isWithinCanonicalRoot(canonicalRoot, linked)) continue;
+          const linkedRel = path.relative(canonicalRoot, linked).split(path.sep).join('/');
+          if (hasGitMetadataSegment(linkedRel)) continue;
           const linkedStat = await stat(linked);
           if (linkedStat.isDirectory()) {
             rawEntries.push({ name: entry.name.normalize('NFC'), kind: 'dir', isDirectory: true });
@@ -390,11 +445,7 @@ export async function listWorkspaceDirectoryOnDemand(args: {
             });
           }
         } catch {
-          rawEntries.push({
-            name: entry.name.normalize('NFC'),
-            kind: 'symlink',
-            isDirectory: false,
-          });
+          // Omit dangling or unreadable symlinks whose target containment cannot be verified.
         }
       } else {
         rawEntries.push({ name: entry.name.normalize('NFC'), kind: 'special', isDirectory: false });
@@ -444,7 +495,7 @@ export async function checkWorkspacePathsOnDemand(args: {
   readonly workspaceRoot: string;
   readonly paths: readonly string[];
 }): Promise<CodeCollabV2CheckPathsOk> {
-  const canonicalRoot = await realpath(path.resolve(args.workspaceRoot));
+  const canonicalRoot = await resolveCanonicalWorkspaceRoot(args.workspaceRoot);
   const uniquePaths = [...new Set(args.paths)].slice(
     0,
     CODE_COLLAB_ON_DEMAND_QUERY_LIMITS.maxCheckPaths
@@ -452,36 +503,27 @@ export async function checkWorkspacePathsOnDemand(args: {
   const existing: string[] = [];
   const directories: string[] = [];
 
-  let nextIndex = 0;
-  const worker = async (): Promise<void> => {
-    while (nextIndex < uniquePaths.length) {
-      const current = nextIndex;
-      nextIndex += 1;
-      const rawPath = uniquePaths[current]!;
-      if (rawPath.includes('\0')) continue;
-      const stripped = rawPath.replace(/\\/gu, '/').replace(/\/+$/u, '');
-      if (!isSafeProjectPath(stripped) || hasGitMetadataSegment(stripped)) continue;
-      const candidate = path.resolve(canonicalRoot, stripped);
-      if (!isWithinCanonicalRoot(canonicalRoot, candidate)) continue;
-      try {
-        const target = await realpath(candidate);
-        if (!isWithinCanonicalRoot(canonicalRoot, target)) continue;
-        const targetRel = path.relative(canonicalRoot, target).split(path.sep).join('/');
-        if (hasGitMetadataSegment(targetRel)) continue;
-        const targetInfo = await stat(target);
-        if (targetInfo.isFile()) {
-          existing.push(rawPath);
-        } else if (targetInfo.isDirectory()) {
-          directories.push(rawPath);
-        }
-      } catch {
-        // Missing or unreadable path simply stays absent from `existing`/`directories`.
+  await mapWithConcurrency(uniquePaths, CHECK_PATHS_CONCURRENCY, async (rawPath) => {
+    if (rawPath.includes('\0')) return;
+    const stripped = rawPath.replace(/\\/gu, '/').replace(/\/+$/u, '');
+    if (!isSafeProjectPath(stripped) || hasGitMetadataSegment(stripped)) return;
+    const candidate = path.resolve(canonicalRoot, stripped);
+    if (!isWithinCanonicalRoot(canonicalRoot, candidate)) return;
+    try {
+      const target = await realpath(candidate);
+      if (!isWithinCanonicalRoot(canonicalRoot, target)) return;
+      const targetRel = path.relative(canonicalRoot, target).split(path.sep).join('/');
+      if (hasGitMetadataSegment(targetRel)) return;
+      const targetInfo = await stat(target);
+      if (targetInfo.isFile()) {
+        existing.push(rawPath);
+      } else if (targetInfo.isDirectory()) {
+        directories.push(rawPath);
       }
+    } catch {
+      // Missing or unreadable path simply stays absent from `existing`/`directories`.
     }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(CHECK_PATHS_CONCURRENCY, uniquePaths.length) }, () => worker())
-  );
+  });
 
   return {
     status: 'ok',

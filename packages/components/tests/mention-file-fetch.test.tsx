@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Provider } from 'jotai';
 import { afterEach, expect, it, vi } from 'vitest';
 import { GitHubAuthError } from '@lody/shared';
 
@@ -9,8 +8,6 @@ const state = vi.hoisted(() => ({
   fetch: vi.fn(),
   client: { capture: vi.fn() },
   control: vi.fn(),
-  ipcControl: null as ((request: unknown) => Promise<unknown>) | null,
-  localMachineId: null as string | null,
 }));
 vi.mock('@lody/shared', async (original) => ({
   ...(await original<object>()),
@@ -27,24 +24,6 @@ vi.mock('../src/atoms', async () => {
     }),
   };
 });
-vi.mock('../src/atoms/local-probe', async (original) => {
-  const { atom } = await import('jotai');
-  return {
-    ...(await original<object>()),
-    localMachineIdAtom: atom(() => state.localMachineId),
-  };
-});
-vi.mock('../src/lib/electron-ipc-client', async (original) => ({
-  ...(await original<object>()),
-  getIpcServices: () =>
-    state.ipcControl
-      ? {
-          localProjects: {
-            control: (request: unknown) => state.ipcControl!(request),
-          },
-        }
-      : undefined,
-}));
 vi.mock('../src/lib/github-token', () => ({
   withGitHubTokenRetry: (_ws: string, _repo: string, run: (token: string) => unknown) =>
     run('token'),
@@ -76,8 +55,6 @@ afterEach(async () => {
   clearRepoFilePathsMemoryCache();
   state.fetch.mockReset();
   state.control.mockReset();
-  state.ipcControl = null;
-  state.localMachineId = null;
   state.client = { capture: vi.fn() };
 });
 it('keeps shared failures visible and retryable without analytics, including after unmount', async () => {
@@ -291,8 +268,7 @@ it('uses provider on-demand search and single-RPC checkPaths hydration without c
   const providerSource: MentionProjectSource = {
     kind: 'provider',
     provider: {
-      supportsOnDemandSearch: true,
-      supportsOnDemandCheckPaths: true,
+      supportsOnDemandQueries: true,
       listFiles,
       searchFiles,
       checkPaths,
@@ -318,39 +294,4 @@ it('uses provider on-demand search and single-RPC checkPaths hydration without c
   expect(searchFiles).toHaveBeenCalledWith('widget');
   expect(listFiles).not.toHaveBeenCalled();
   expect(container.textContent).toBe('ready:src/existing.ts,src/widget.ts');
-});
-
-it('uses Electron IPC local-project/search-files on same-machine local projects without dumping list-files', async () => {
-  const ipcRequests: Array<{ type: string; query?: string }> = [];
-  state.localMachineId = 'machine-local';
-  state.ipcControl = async (request) => {
-    const typed = request as { type: string; query?: string };
-    ipcRequests.push(typed);
-    return {
-      ok: true,
-      type: 'local-project/search-files',
-      result: { paths: ['src/ipc-hit.ts'], truncated: false },
-    };
-  };
-  const localSameMachine = {
-    kind: 'local',
-    machineId: 'machine-local',
-    workspaceId: 'ws',
-    localProjectId: 'lp-same-machine',
-  } as MentionProjectSource;
-
-  await act(async () =>
-    root.render(
-      <Provider>
-        <MentionFilesProbe source={localSameMachine} active />
-      </Provider>
-    )
-  );
-  await act(async () => searchRemote?.('ipc'));
-
-  expect(state.control).not.toHaveBeenCalled();
-  expect(ipcRequests).toEqual([
-    expect.objectContaining({ type: 'local-project/search-files', query: 'ipc' }),
-  ]);
-  expect(container.textContent).toBe('ready:src/ipc-hit.ts');
 });

@@ -264,7 +264,7 @@ function reconstructOldTextFromSingleReplacement(options: {
   return currentText.slice(0, index) + oldFragment + currentText.slice(index + newFragment.length);
 }
 
-async function readUtf8TextIfExists(absolutePath: string): Promise<string | null> {
+export async function readUtf8TextIfExists(absolutePath: string): Promise<string | null> {
   let handle: fs.promises.FileHandle | undefined;
   try {
     handle = await fs.promises.open(absolutePath, 'r');

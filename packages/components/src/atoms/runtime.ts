@@ -623,7 +623,6 @@ export type WorkspaceRuntime = {
     request: CodeCollabV2InitDirectoryRequest,
     options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
   ) => Promise<CodeCollabV2InitDirectoryOk | CodeCollabV2Error | null>;
-  supportsCodeCollabOnDemandQueries?: (machineId: MachineId) => Promise<boolean>;
   requestCodeCollabSearchFiles?: (
     machineId: MachineId,
     request: CodeCollabV2SearchFilesRequest,

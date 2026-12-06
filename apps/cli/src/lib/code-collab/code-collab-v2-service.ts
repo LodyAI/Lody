@@ -1625,17 +1625,21 @@ export class CodeCollabV2Service {
                   match.rootId as keyof typeof resolved.projectRun.members
                 ];
               if (match && member) {
-                const repository = await resolveProjectGitDirectory(
-                  resolved.workspaceRoot,
-                  member.path
-                );
-                const base = pinnedBase.memberBases?.[member.path] ?? 'HEAD';
-                gitTarget = {
-                  repository,
-                  base,
-                  filePath: match.relativePath,
-                  groupKey: `${repository}\0${base}`,
-                };
+                try {
+                  const repository = await resolveProjectGitDirectory(
+                    resolved.workspaceRoot,
+                    member.path
+                  );
+                  const base = pinnedBase.memberBases?.[member.path] ?? 'HEAD';
+                  gitTarget = {
+                    repository,
+                    base,
+                    filePath: match.relativePath,
+                    groupKey: `${repository}\0${base}`,
+                  };
+                } catch {
+                  // Isolate per-member directory failures to describeDiffFile's per-file boundary.
+                }
               }
             } else {
               gitTarget = {
@@ -1706,8 +1710,15 @@ export class CodeCollabV2Service {
       async (item): Promise<DescribedManifestItem> => {
         if (!item.ok) return item;
         const { file, service, resolved, pinnedBase, gitTarget } = item;
-        const preloadedGitBase = gitTarget
-          ? batchedGitBlobsByGroup.get(gitTarget.groupKey)?.get(gitTarget.filePath)
+        const preloadedGit = gitTarget
+          ? {
+              target: {
+                repository: gitTarget.repository,
+                base: gitTarget.base,
+                path: gitTarget.filePath,
+              },
+              entry: batchedGitBlobsByGroup.get(gitTarget.groupKey)?.get(gitTarget.filePath),
+            }
           : undefined;
         let entry: CodeCollabDiffManifestEntry;
         try {
@@ -1717,7 +1728,7 @@ export class CodeCollabV2Service {
               resolved,
               pinnedBase,
               context,
-              preloadedGitBase
+              preloadedGit
             );
           } catch (error) {
             // Retry only this file, against the same pinned base. A failed file
@@ -1815,7 +1826,10 @@ export class CodeCollabV2Service {
     resolved: ResolvedPath,
     page: { base: string; memberBases?: Readonly<Record<string, string>> },
     context: CodeCollabDiffReadContext,
-    preloadedGitBase?: BatchedGitTreeEntry
+    preloadedGit?: {
+      readonly target: GitDiffComparison;
+      readonly entry?: BatchedGitTreeEntry;
+    }
   ): Promise<CodeCollabDiffManifestEntry> {
     const maxRawBytes = Math.min(
       this.deps.maxRawTextBytes ?? CODE_COLLAB_DIFF_BLOB_LIMITS.maxRawBytes,
@@ -1867,10 +1881,14 @@ export class CodeCollabV2Service {
       let bytes: Buffer;
       let key: CodeCollabDiffBlobKey;
       if (side === 'old') {
-        let repository = resolved.workspaceRoot;
-        let filePath = resolved.workspacePath;
-        let base = page.base;
-        if (resolved.projectRun) {
+        let repository: string;
+        let filePath: string;
+        let base: string;
+        if (preloadedGit) {
+          repository = preloadedGit.target.repository;
+          filePath = preloadedGit.target.path;
+          base = preloadedGit.target.base;
+        } else if (resolved.projectRun) {
           const match = resolveSessionFilePath(
             Object.entries(resolved.projectRun.members).map(([id, m]) => ({
               id,
@@ -1886,13 +1904,18 @@ export class CodeCollabV2Service {
           repository = await resolveProjectGitDirectory(resolved.workspaceRoot, member.path);
           filePath = match.relativePath;
           base = page.memberBases?.[member.path] ?? 'HEAD';
+        } else {
+          repository = resolved.workspaceRoot;
+          filePath = resolved.workspacePath;
+          base = page.base;
         }
         gitComparison = { repository, base, path: filePath };
+        const preloadedGitBase = preloadedGit?.entry;
         if (preloadedGitBase !== undefined) {
           if (preloadedGitBase.status === 'missing') return { status: 'missing', blob: null };
           if (preloadedGitBase.status === 'binary') return { status: 'binary', blob: null };
           if (preloadedGitBase.status === 'too_large') return { status: 'too_large', blob: null };
-          if (preloadedGitBase.bytes !== undefined) {
+          if (preloadedGitBase.status === 'blob') {
             bytes = preloadedGitBase.bytes;
           } else {
             const result = await runGitBuffer(
@@ -4769,8 +4792,10 @@ async function batchedGitEntryToDiffSnapshot(
   if (entry.status === 'missing') return ready({ kind: 'missing' });
   if (entry.status === 'binary') return ready({ kind: 'binary' });
   if (entry.status === 'too_large') return ready({ kind: 'too_large' });
-  let bytes = entry.bytes;
-  if (bytes === undefined) {
+  let bytes: Buffer;
+  if (entry.status === 'blob') {
+    bytes = entry.bytes;
+  } else {
     const result = await runGitBuffer(workspaceRoot, ['cat-file', 'blob', entry.oid], maxBytes + 1);
     if (!result.ok) return { status: 'unavailable' };
     bytes = result.stdout;

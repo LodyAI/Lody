@@ -358,11 +358,16 @@ export interface TurnDiffGcCursor {
   deletedChunks: number;
 }
 
+type MinKnownExpiryState =
+  | { readonly kind: 'unknown' }
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'known'; readonly minExpiresAtMs: number };
+
 export class SqliteTurnDiffStore {
   private readonly db: Database.Database;
   private readonly options: NormalizedOptions;
   private readonly stmtCache = new Map<string, Database.Statement>();
-  private minKnownExpiresAtMs: number | null | undefined = undefined;
+  private minKnownExpiry: MinKnownExpiryState = { kind: 'unknown' };
   private closed = false;
   private readonly readOnly: boolean;
 
@@ -516,7 +521,7 @@ export class SqliteTurnDiffStore {
 
     const transactionStartedAt = performance.now();
     const commit = this.db.transaction(() => {
-      const turn = this.getOrCreateTurn(
+      const { turn, inserted } = this.getOrCreateTurn(
         input.ownerId,
         input.turnId,
         orderKey,
@@ -524,7 +529,7 @@ export class SqliteTurnDiffStore {
         expiresAtMs
       );
       if (turn.evicted !== 0 || turn.expires_at_ms <= recordedAtMs) {
-        return false;
+        return { inserted, expiresAtMs: turn.expires_at_ms };
       }
       const materializedSnapshots = new Map<string, number>();
       const releasedSnapshotIds = new Set<number>();
@@ -564,9 +569,18 @@ export class SqliteTurnDiffStore {
         }
       }
       this.deleteUnreferencedSnapshotsAndChunks(releasedSnapshotIds);
-      return true;
+      return { inserted, expiresAtMs: turn.expires_at_ms };
     });
-    commit.immediate();
+    const committed = commit.immediate();
+    if (committed.inserted && this.minKnownExpiry.kind !== 'unknown') {
+      this.minKnownExpiry =
+        this.minKnownExpiry.kind === 'empty'
+          ? { kind: 'known', minExpiresAtMs: committed.expiresAtMs }
+          : {
+              kind: 'known',
+              minExpiresAtMs: Math.min(this.minKnownExpiry.minExpiresAtMs, committed.expiresAtMs),
+            };
+    }
     const transactionMs = performance.now() - transactionStartedAt;
     const files = this.listTurnFiles({
       ownerId: input.ownerId,
@@ -776,13 +790,17 @@ export class SqliteTurnDiffStore {
   shouldRunGc(nowMs: number): boolean {
     if (this.readOnly) return false;
     this.assertOpen();
-    if (this.minKnownExpiresAtMs === undefined) {
+    if (this.minKnownExpiry.kind === 'unknown') {
       const row = this.stmt('SELECT MIN(expires_at_ms) AS min_exp FROM turns').get() as
         | { readonly min_exp: number | null }
         | undefined;
-      this.minKnownExpiresAtMs = row?.min_exp ?? null;
+      this.minKnownExpiry =
+        row?.min_exp === null || row?.min_exp === undefined
+          ? { kind: 'empty' }
+          : { kind: 'known', minExpiresAtMs: row.min_exp };
     }
-    const hasExpired = this.minKnownExpiresAtMs !== null && this.minKnownExpiresAtMs <= nowMs;
+    const hasExpired =
+      this.minKnownExpiry.kind === 'known' && this.minKnownExpiry.minExpiresAtMs <= nowMs;
     return hasExpired || this.storageBytes().total > this.options.maxStorageBytes;
   }
 
@@ -819,11 +837,11 @@ export class SqliteTurnDiffStore {
         ) as IdRow[]
       ).map((row) => row.id);
       if (expiredIds.length === 0) {
-        this.minKnownExpiresAtMs = undefined;
+        this.minKnownExpiry = { kind: 'unknown' };
         cursor.phase = cursor.sizeGcTriggered ? 'turns' : 'vacuum';
         return null;
       }
-      this.minKnownExpiresAtMs = undefined;
+      this.minKnownExpiry = { kind: 'unknown' };
       this.accumulateDeletedTurns(cursor, expiredIds, 'delete');
       return null;
     }
@@ -1059,7 +1077,7 @@ export class SqliteTurnDiffStore {
     orderKey: string,
     capturedAtMs: number,
     expiresAtMs: number
-  ): TurnIdentity {
+  ): { readonly turn: TurnIdentity; readonly inserted: boolean } {
     const insertResult = this.stmt(
       `
         INSERT INTO turns(owner_id, turn_key, order_key, captured_at_ms, expires_at_ms)
@@ -1067,12 +1085,6 @@ export class SqliteTurnDiffStore {
         ON CONFLICT(owner_id, turn_key) DO NOTHING
       `
     ).run(ownerId, turnKey, orderKey, capturedAtMs, expiresAtMs);
-    if (insertResult.changes > 0 && this.minKnownExpiresAtMs !== undefined) {
-      this.minKnownExpiresAtMs =
-        this.minKnownExpiresAtMs === null
-          ? expiresAtMs
-          : Math.min(this.minKnownExpiresAtMs, expiresAtMs);
-    }
     const row = this.stmt(
       `
         SELECT id, captured_at_ms, order_key, expires_at_ms, evicted
@@ -1081,7 +1093,7 @@ export class SqliteTurnDiffStore {
       `
     ).get(ownerId, turnKey) as TurnIdentity | undefined;
     if (!row) throw new Error(`Failed to create turn-diff turn ${turnKey}.`);
-    return row;
+    return { turn: row, inserted: insertResult.changes > 0 };
   }
 
   private prepareSnapshot(

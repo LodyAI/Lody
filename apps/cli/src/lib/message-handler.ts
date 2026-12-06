@@ -483,6 +483,7 @@ import {
   pendingEventFromAgentEditEvidence,
   pendingEventFromStandardDiffEvidence,
   pendingEventFromWriteTextFileEvidence,
+  readUtf8TextIfExists,
   resolveCodeCollabV2EvidencePath,
   type AgentEditLatestText,
   type CodeCollabV2PendingDiffStoreEvent,
@@ -7046,42 +7047,9 @@ export class MessageHandler {
         oldString: edit.oldString,
         newString: edit.newString,
       };
-      // Cache the disk read for this path so falling back from direct evidence to
-      // `getLatestText` does not read the entire file a second time.
       let cachedDiskRead: Promise<string | null> | undefined;
-      const readCurrentTextOnce = async (absolutePath: string): Promise<string | null> => {
-        if (!cachedDiskRead) {
-          cachedDiskRead = (async () => {
-            let handle: fs.promises.FileHandle | undefined;
-            try {
-              handle = await fs.promises.open(absolutePath, 'r');
-              const stat = await handle.stat();
-              if (!stat.isFile() || stat.size > CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes) {
-                return null;
-              }
-              const bytes = await handle.readFile();
-              if (bytes.byteLength > CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes) {
-                return null;
-              }
-              const sniffEnd = Math.min(bytes.byteLength, 8 * 1024);
-              if (bytes.subarray(0, sniffEnd).includes(0)) {
-                return null;
-              }
-              return bytes.toString('utf8');
-            } catch (error) {
-              const code =
-                typeof error === 'object' && error !== null && 'code' in error
-                  ? (error as { readonly code?: unknown }).code
-                  : undefined;
-              if (code === 'ENOENT' || code === 'EISDIR') return null;
-              throw error;
-            } finally {
-              await handle?.close().catch(() => undefined);
-            }
-          })();
-        }
-        return cachedDiskRead;
-      };
+      const readCurrentTextOnce = (absolutePath: string): Promise<string | null> =>
+        (cachedDiskRead ??= readUtf8TextIfExists(absolutePath));
       const hasDirectOldEvidence =
         typeof edit.contentOldText === 'string' ||
         (edit.oldString !== undefined && edit.newString !== undefined);

@@ -2550,33 +2550,20 @@ const parseRpcSuccessResult = async (
       const listParsed = SessionDirectoryListResponseSchema.safeParse(decrypted);
       return listParsed.success ? listParsed.data : null;
     }
-    if (
-      response.method === 'code-collab/open-diff-manifest' ||
-      response.method === 'code-collab/read-blob'
-    ) {
-      const schema =
-        response.method === 'code-collab/read-blob'
+    const methodSchema =
+      response.method === 'code-collab/open-diff-manifest'
+        ? CodeCollabOpenDiffManifestResponseSchema
+        : response.method === 'code-collab/read-blob'
           ? CodeCollabReadBlobResponseSchema
-          : CodeCollabOpenDiffManifestResponseSchema;
-      const parsed = schema.safeParse(decrypted);
-      if (parsed.success) return parsed.data;
-      const error = CodeCollabV2ErrorSchema.safeParse(decrypted);
-      return error.success ? error.data : null;
-    }
-    if (response.method === 'code-collab/search-files') {
-      const parsed = CodeCollabV2SearchFilesOkSchema.safeParse(decrypted);
-      if (parsed.success) return parsed.data;
-      const error = CodeCollabV2ErrorSchema.safeParse(decrypted);
-      return error.success ? error.data : null;
-    }
-    if (response.method === 'code-collab/list-dir') {
-      const parsed = CodeCollabV2ListDirOkSchema.safeParse(decrypted);
-      if (parsed.success) return parsed.data;
-      const error = CodeCollabV2ErrorSchema.safeParse(decrypted);
-      return error.success ? error.data : null;
-    }
-    if (response.method === 'code-collab/check-paths') {
-      const parsed = CodeCollabV2CheckPathsOkSchema.safeParse(decrypted);
+          : response.method === 'code-collab/search-files'
+            ? CodeCollabV2SearchFilesOkSchema
+            : response.method === 'code-collab/list-dir'
+              ? CodeCollabV2ListDirOkSchema
+              : response.method === 'code-collab/check-paths'
+                ? CodeCollabV2CheckPathsOkSchema
+                : null;
+    if (methodSchema) {
+      const parsed = methodSchema.safeParse(decrypted);
       if (parsed.success) return parsed.data;
       const error = CodeCollabV2ErrorSchema.safeParse(decrypted);
       return error.success ? error.data : null;

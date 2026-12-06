@@ -47,7 +47,6 @@ export type PreparedFileSearchEntry = {
 };
 
 export type PrecomputedFileSearchIndex = {
-  readonly paths: readonly string[];
   readonly truncated: boolean;
   readonly entries: readonly PreparedFileSearchEntry[];
   readonly shallowOrder: readonly string[];
@@ -65,8 +64,7 @@ function countPathDepth(pathValue: string): number {
   return depth;
 }
 
-function scorePreparedFilePath(entry: PreparedFileSearchEntry, query: string): number | null {
-  const { lowerPath, lowerBasename } = entry;
+function scoreLowerPath(lowerPath: string, lowerBasename: string, query: string): number | null {
   if (lowerBasename === query) return BASENAME_EXACT;
   if (lowerBasename.startsWith(query)) return BASENAME_PREFIX - lowerBasename.length;
   const basenameIndex = lowerBasename.indexOf(query);
@@ -98,7 +96,6 @@ export function buildPrecomputedFileSearchIndex(
     return depth === 0 ? left.path.localeCompare(right.path) : depth;
   });
   return {
-    paths,
     truncated,
     entries,
     shallowOrder: shallowEntries.map((entry) => entry.path),
@@ -162,7 +159,7 @@ export function searchPrecomputedFilePaths(
 
   for (let i = 0; i < index.entries.length; i += 1) {
     const entry = index.entries[i]!;
-    const score = scorePreparedFilePath(entry, normalized);
+    const score = scoreLowerPath(entry.lowerPath, entry.lowerBasename, normalized);
     if (score === null) continue;
     const candidate = { path: entry.path, score };
     if (heap.length < limit) {
@@ -181,16 +178,7 @@ export function searchPrecomputedFilePaths(
 
 export function scoreLocalProjectFilePath(pathValue: string, query: string): number | null {
   const lowerPath = pathValue.toLowerCase();
-  const basename = basenameOf(lowerPath);
-  if (basename === query) return BASENAME_EXACT;
-  if (basename.startsWith(query)) return BASENAME_PREFIX - basename.length;
-  const basenameIndex = basename.indexOf(query);
-  if (basenameIndex !== -1) return BASENAME_CONTAINS - basenameIndex - basename.length;
-  if (lowerPath.startsWith(query)) return PATH_PREFIX - lowerPath.length / 100;
-  const pathIndex = lowerPath.indexOf(query);
-  if (pathIndex !== -1) return PATH_CONTAINS - pathIndex / 10 - lowerPath.length / 100;
-  const subsequence = scoreSubsequence(lowerPath, query);
-  return subsequence === null ? null : SUBSEQUENCE + subsequence - lowerPath.length / 100;
+  return scoreLowerPath(lowerPath, basenameOf(lowerPath), query);
 }
 
 /**

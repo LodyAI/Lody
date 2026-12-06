@@ -370,8 +370,8 @@ type DiffFileBlockProps = {
   onReload: (path: string) => void;
   filePath: string;
   data: FileDiffData | undefined;
-  defaultOpen: boolean;
-  onExpandedChange?: (path: string, open: boolean) => void;
+  open: boolean;
+  onOpenChange: (path: string, open: boolean) => void;
   /** Whether a card still loading draws a skeleton body; see {@link selectDiffSkeletonBodyPaths}. */
   showSkeletonBody: boolean;
   commentsEnabled: boolean;
@@ -401,8 +401,8 @@ const DiffFileBlock = memo(function DiffFileBlock({
   renderContent,
   filePath,
   data,
-  defaultOpen,
-  onExpandedChange,
+  open,
+  onOpenChange,
   showSkeletonBody,
   commentsEnabled,
   currentUser,
@@ -418,15 +418,12 @@ const DiffFileBlock = memo(function DiffFileBlock({
   onReload,
 }: DiffFileBlockProps) {
   const [hydrationError, setHydrationError] = useState<string | null>(null);
-  const [open, setOpen] = useState(defaultOpen);
   const [viewerRevision, setViewerRevision] = useState(0);
-  useEffect(() => setOpen(defaultOpen), [defaultOpen]);
   const handleOpenChange = useCallback(
     (nextOpen: boolean) => {
-      setOpen(nextOpen);
-      onExpandedChange?.(filePath, nextOpen);
+      onOpenChange(filePath, nextOpen);
     },
-    [filePath, onExpandedChange]
+    [filePath, onOpenChange]
   );
   const retry = useCallback(() => {
     setHydrationError(null);
@@ -524,7 +521,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
           commentReferenceKeys={commentReferenceKeys}
           onCommentError={onCommentError}
           onOpenFile={onOpenFile}
-          defaultOpen={defaultOpen}
+          defaultOpen={open}
           open={open}
           onOpenChange={handleOpenChange}
           deferRenderUntilOpen
@@ -555,7 +552,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
         commentReferenceKeys={commentReferenceKeys}
         onCommentError={onCommentError}
         onOpenFile={onOpenFile}
-        defaultOpen={defaultOpen}
+        defaultOpen={open}
         open={open}
         onOpenChange={handleOpenChange}
         deferRenderUntilOpen
@@ -619,7 +616,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
       commentReferenceKeys={commentReferenceKeys}
       onCommentError={onCommentError}
       onOpenFile={onOpenFile}
-      defaultOpen={defaultOpen}
+      defaultOpen={open}
       open={open}
       onOpenChange={handleOpenChange}
       deferRenderUntilOpen
@@ -1176,9 +1173,7 @@ function SessionConversationDiffPanelImpl({
   const skeletonBodyPaths = selectDiffSkeletonBodyPaths({
     paths: normalizedPaths,
     isLoaded: (path) => resolvedByPath[path] !== undefined,
-    opensByDefault: (path) =>
-      visiblePaths.has(path) &&
-      shouldOpenDiffFileByDefault({ mode, filePath: path, focusFilePath }),
+    opensByDefault: (path) => visiblePaths.has(path) && isPathExpanded(path),
   });
 
   const renderFileBlock = (filePath: string) => (
@@ -1193,8 +1188,8 @@ function SessionConversationDiffPanelImpl({
         renderContent={visiblePaths.has(filePath)}
         filePath={filePath}
         data={resolvedByPath[filePath]}
-        defaultOpen={shouldOpenDiffFileByDefault({ mode, filePath, focusFilePath })}
-        onExpandedChange={handlePathExpandedChange}
+        open={isPathExpanded(filePath)}
+        onOpenChange={handlePathExpandedChange}
         showSkeletonBody={skeletonBodyPaths.has(filePath)}
         commentsEnabled={Boolean(latestPrNumber && repoFullName)}
         currentUser={currentUser}

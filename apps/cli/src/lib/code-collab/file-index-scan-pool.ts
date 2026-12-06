@@ -96,15 +96,6 @@ async function initPool(): Promise<TinypoolInstance | null> {
   }
 }
 
-export async function destroyFileIndexScanPool(): Promise<void> {
-  const current = pool;
-  pool = null;
-  initPromise = null;
-  if (current) {
-    await current.destroy();
-  }
-}
-
 export async function scanDirectoryEntriesInWorker(
   input: FileIndexScanWorkerInput,
   signal?: AbortSignal

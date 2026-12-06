@@ -969,6 +969,14 @@ const AutoFileTreeView = ({
           providerMessage ??
           t('sessions.codeSession.files.unavailable', 'Files are unavailable.')
         }
+        action={
+          fileTreeRenderBranch === 'provider-unavailable' ? (
+            <Button variant="secondary" size="small" onClick={providerFileTree.retry}>
+              <RefreshCw {...stylex.props(styles.retryIcon)} />
+              {t('sessions.codeSession.files.retry', 'Try again')}
+            </Button>
+          ) : undefined
+        }
       />
     );
   }

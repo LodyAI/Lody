@@ -19,12 +19,24 @@ bounded Machine RPC reads. Indexing and saving still require the daemon. See the
 Conversation Markdown treats relative paths as candidates until the owning Session
 confirms an exact file; absolute paths need no index. When the target daemon advertises
 `codeCollabOnDemandQueries`, conversation Markdown batches candidate relative paths into
-`code-collab/check-paths` without opening the `:fi:` Flock; older daemons fall back to the
-owning Session's file-index Flock. Quick Open, `@` file mentions, and the Files tree also
-use `code-collab/search-files`, `code-collab/list-dir`, and `code-collab/check-paths` on
-demand when supported, skipping eager `:fi:` Flock acquisition when only those queries are
-needed, while keeping one stable `CodeCollabSessionFileProvider` instance across updates.
-Clicking opens the
+`code-collab/check-paths` via `code-collab-on-demand.ts` (`createFileLinkPathCheckController`
+and `checkMultiRootSessionPaths`) without opening the `:fi:` Flock; older daemons fall back
+to the owning Session's file-index Flock. Quick Open, `@` file mentions, and the Files tree
+also use `code-collab/search-files`, `code-collab/list-dir`, and `code-collab/check-paths`
+on demand when supported, skipping eager `:fi:` Flock acquisition when only those queries
+are needed, while keeping one stable `CodeCollabSessionFileProvider` instance across updates
+(syncing Flock snapshots in `useIsomorphicLayoutEffect` before child `useEffect`s run).
+On-demand `searchFiles` and `initializeDirectory` reject explicitly on timeout or transport
+error instead of silently returning `[]` or falling through to Flock-only `initDirectory`,
+so mention caches stay retryable and the Files tree renders an explicit retry control.
+Multi-root on-demand search and path checks use `Promise.allSettled` and wire-limit chunking
+(`maxCheckPaths = 128`) so one unhealthy root never discards answers from healthy roots.
+In `SessionConversationDiffPanel`, `isPathExpanded` is the single source of truth for both
+`useDiffViewport` loading and controlled `DiffFileBlock` open state, preventing desync when
+focus/mode changes reset overrides. `diff-blob-client.ts` binds verified memory-cache skips
+to the exact `CodeCollabDiffBlobKey` (`WeakMap<Uint8Array, CodeCollabDiffBlobKey>`), and
+`DiffBlobCache` drops cached `IDBDatabase` handles on `InvalidStateError` so the next read
+reopens cleanly. Clicking opens the
 known target directly, without Git worktree discovery. Invalid targets copy the
 original path and show copy feedback. The context-menu Copy Path action also copies
 the authored path directly, independent of index/daemon availability. Line anchors

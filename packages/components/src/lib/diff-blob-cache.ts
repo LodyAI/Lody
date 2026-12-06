@@ -32,7 +32,7 @@ export class DiffBlobCache {
     const id = `${scope}\0${key}`;
     try {
       const db = await this.openDb();
-      const tx = db.transaction('blobs', 'readonly');
+      const tx = this.beginTransaction(db, 'blobs', 'readonly');
       const row = await requestResult<CachedBlob | undefined>(tx.objectStore('blobs').get(id));
       await transactionDone(tx);
       if (row) {
@@ -55,7 +55,7 @@ export class DiffBlobCache {
     if (!persist) return;
     try {
       const db = await this.openDb();
-      const tx = db.transaction(['blobs', 'sizes'], 'readwrite');
+      const tx = this.beginTransaction(db, ['blobs', 'sizes'], 'readwrite');
       const done = transactionDone(tx);
       const now = Date.now();
       tx.objectStore('blobs').put({
@@ -93,7 +93,7 @@ export class DiffBlobCache {
     if (!persist) return;
     try {
       const db = await this.openDb();
-      const tx = db.transaction(['blobs', 'sizes'], 'readwrite');
+      const tx = this.beginTransaction(db, ['blobs', 'sizes'], 'readwrite');
       const done = transactionDone(tx);
       tx.objectStore('blobs').delete(id);
       tx.objectStore('sizes').delete(id);
@@ -131,6 +131,21 @@ export class DiffBlobCache {
     return promise;
   }
 
+  private beginTransaction(
+    db: IDBDatabase,
+    storeNames: string | readonly string[],
+    mode: IDBTransactionMode
+  ): IDBTransaction {
+    try {
+      return db.transaction(storeNames as string | string[], mode);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'InvalidStateError') {
+        this.dbPromise = null;
+      }
+      throw error;
+    }
+  }
+
   private async touchSizeMetadata(
     db: IDBDatabase,
     id: string,
@@ -138,7 +153,7 @@ export class DiffBlobCache {
     touched: number
   ): Promise<void> {
     try {
-      const tx = db.transaction('sizes', 'readwrite');
+      const tx = this.beginTransaction(db, 'sizes', 'readwrite');
       const done = transactionDone(tx);
       tx.objectStore('sizes').put({ id, size, touched });
       await done;

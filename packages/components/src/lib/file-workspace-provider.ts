@@ -6,7 +6,6 @@ import type {
   CodeCollabProviderKind,
   CodeCollabSpecialKind,
   CodeCollabTextEol,
-  CodeCollabV2ListDirOk,
 } from '@lody/shared';
 
 export type FileWorkspaceProviderEntry = {
@@ -83,17 +82,11 @@ export type FileWorkspaceHostLivenessSnapshot = {
 
 export interface FileWorkspaceProvider {
   readonly kind: CodeCollabProviderKind;
-  readonly supportsOnDemandSearch?: boolean;
-  readonly supportsOnDemandListDir?: boolean;
-  readonly supportsOnDemandCheckPaths?: boolean;
+  readonly supportsOnDemandQueries?: boolean;
   getState(): FileWorkspaceProviderState;
   listFiles(): Promise<readonly FileWorkspaceProviderEntry[]>;
   subscribeFiles?(callback: (files: readonly FileWorkspaceProviderEntry[]) => void): () => void;
   initializeDirectory?(directoryId: string): Promise<void>;
-  listDirectory?(
-    path: string,
-    options?: { readonly cursor?: string; readonly limit?: number }
-  ): Promise<CodeCollabV2ListDirOk | null>;
   checkPaths?(paths: readonly string[]): Promise<{
     readonly existing: readonly string[];
     readonly directories?: readonly string[];

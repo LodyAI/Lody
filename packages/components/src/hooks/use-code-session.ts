@@ -1,5 +1,5 @@
 import type { FileTreeItem } from '@lody/shared';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { buildFileTreeFromPaths } from '../lib/file-tree';
 import type {
   FileWorkspaceProvider,
@@ -60,12 +60,22 @@ function compareFileTreeItems(left: FileTreeItem, right: FileTreeItem): number {
 export const useFileWorkspaceTree = (
   provider: FileWorkspaceProvider | null | undefined,
   options?: { enabled?: boolean }
-): { state: FileTreeItem[]; ready: boolean; synced: boolean; message?: string } => {
+): {
+  state: FileTreeItem[];
+  ready: boolean;
+  synced: boolean;
+  message?: string;
+  retry: () => void;
+} => {
   const enabled = options?.enabled ?? true;
   const [state, setState] = useState<FileTreeItem[]>([]);
   const [ready, setReady] = useState(false);
   const [synced, setSynced] = useState(false);
   const [message, setMessage] = useState<string | undefined>();
+  const [retryNonce, setRetryNonce] = useState(0);
+  const retry = useCallback(() => {
+    setRetryNonce((nonce) => nonce + 1);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -86,10 +96,12 @@ export const useFileWorkspaceTree = (
       if (
         entries.length === 0 &&
         !rootBootstrapRequested &&
-        provider.supportsOnDemandListDir &&
+        provider.supportsOnDemandQueries &&
         provider.initializeDirectory
       ) {
         rootBootstrapRequested = true;
+        setReady(false);
+        setSynced(false);
         void provider.initializeDirectory('.').catch((error: unknown) => {
           if (cancelled) return;
           warnCodeCollab('provider on-demand root directory load failed', {
@@ -168,9 +180,9 @@ export const useFileWorkspaceTree = (
       cancelled = true;
       unsubscribeFiles?.();
     };
-  }, [enabled, provider]);
+  }, [enabled, provider, retryNonce]);
 
-  return { state, ready, synced, ...(message === undefined ? {} : { message }) };
+  return { state, ready, synced, ...(message === undefined ? {} : { message }), retry };
 };
 
 export const useSessionFileProviderTree = useFileWorkspaceTree;

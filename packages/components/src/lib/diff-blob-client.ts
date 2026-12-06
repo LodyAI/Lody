@@ -22,8 +22,8 @@ export class DiffBlobReadError extends Error {
 const sharedTextEncoder = new TextEncoder();
 const sharedUtf8FatalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const BLOB_PAGE_CONCURRENCY = 4;
-/** Only byte arrays verified by `readDiffBlob` itself skip re-hashing on memory hits. */
-const verifiedMemoryBlobs = new WeakSet<Uint8Array>();
+/** Only byte arrays verified by `readDiffBlob` for the exact blob key skip re-hashing on memory hits. */
+const verifiedMemoryBlobs = new WeakMap<Uint8Array, CodeCollabDiffBlobKey>();
 
 function decodeBase64Bytes(base64: string): Uint8Array<ArrayBuffer> {
   const binary = atob(base64);
@@ -109,16 +109,20 @@ export async function readDiffBlob(input: {
   const { blob, cache, scope, persist, read, signal } = input;
   signal?.throwIfAborted();
   const cacheEpoch = cache.epoch;
-  // Skip redundant SHA-256 only for buffers previously verified by `readDiffBlob` itself.
+  // Skip redundant SHA-256 only for buffers previously verified by `readDiffBlob` for this exact key.
   const memoryHit = cache.getMemory(scope, blob.key);
-  if (memoryHit && memoryHit.length === blob.rawBytes && verifiedMemoryBlobs.has(memoryHit)) {
+  if (
+    memoryHit &&
+    memoryHit.length === blob.rawBytes &&
+    verifiedMemoryBlobs.get(memoryHit) === blob.key
+  ) {
     return memoryHit;
   }
   const cached = memoryHit ?? (await cache.get(scope, blob.key, persist));
   signal?.throwIfAborted();
   if (cached) {
     if (cached.length === blob.rawBytes && (await verifyDiffBlob(blob.key, cached))) {
-      verifiedMemoryBlobs.add(cached);
+      verifiedMemoryBlobs.set(cached, blob.key);
       return cached;
     }
     await cache.delete(scope, blob.key, persist);
@@ -178,7 +182,7 @@ export async function readDiffBlob(input: {
   }
   if (!(await verifyDiffBlob(blob.key, bytes)))
     throw new DiffBlobReadError('digest_mismatch', 'File changed while its diff was being read.');
-  verifiedMemoryBlobs.add(bytes);
+  verifiedMemoryBlobs.set(bytes, blob.key);
   signal?.throwIfAborted();
   if (cache.epoch === cacheEpoch) await cache.put(scope, blob.key, bytes, persist);
   return bytes;
