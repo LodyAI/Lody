@@ -471,3 +471,43 @@ describe('local data-plane UTF-8 chunk decoding', () => {
     }
   });
 });
+
+describe('LocalLoroDataPlaneServerLegacy subscribe on shared relay socket', () => {
+  it('re-sends the workspace presence snapshot when another peer subscribes on the same connection', async () => {
+    const store = new EphemeralStore(30_000);
+    store.set('machine:m1', { online: true });
+    const server = new LocalLoroDataPlaneServerLegacy({
+      writerLegacy,
+      workspaceId: WORKSPACE_ID,
+      resolveDoc: async () => new LoroDoc(),
+      resolveFlockDoc: async () => new MemoryFlock(),
+      presenceSource: {
+        encodeLocalOrigin: () => store.encodeAll(),
+        subscribeLocalOrigin: () => () => {},
+      },
+    });
+    const { connection, received } = makeConnection('shared-relay-socket');
+    try {
+      await server.handleMessage(connection, {
+        type: 'subscribe',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: WORKSPACE_ID,
+        peerId: 'renderer:window-1',
+      });
+      await settle();
+      expect(received.filter((m) => m.type === 'presence')).toHaveLength(1);
+
+      await server.handleMessage(connection, {
+        type: 'subscribe',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: WORKSPACE_ID,
+        peerId: 'renderer:window-2',
+      });
+      await settle();
+      expect(received.filter((m) => m.type === 'presence')).toHaveLength(2);
+    } finally {
+      await server.disposeLegacy();
+      store.destroy();
+    }
+  });
+});

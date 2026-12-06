@@ -19,6 +19,7 @@ type MetaFlockTargetScanner = {
 };
 
 type OperationTargetRepo = Pick<LoroRepo, 'listDoc'> & {
+  metadataMode?: LoroRepo['metadataMode'];
   getMeta?: () => unknown;
 };
 
@@ -75,6 +76,7 @@ async function tryReadSessionOperationTargetsFromFlock(
   sessionId: SessionId,
   operation: SessionOperation
 ): Promise<[SessionMeta, ...SessionMeta[]] | null> {
+  if (repo.metadataMode === 'external') return null;
   const rawMeta = repo.getMeta?.() as Partial<MetaFlockTargetScanner> | null | undefined;
   if (!rawMeta || typeof rawMeta.get !== 'function' || typeof rawMeta.scanValues !== 'function') {
     return null;
@@ -103,7 +105,10 @@ async function tryReadSessionOperationTargetsFromFlock(
       ? readMetaStringField(scanner, docId, 'openedBySessionId', legacy)
       : undefined;
     let isArchived: boolean | undefined;
-    if (operation === 'collaboration' && (parentSessionId || openedBySessionId || id === sessionId)) {
+    if (
+      operation === 'collaboration' &&
+      (parentSessionId || openedBySessionId || id === sessionId)
+    ) {
       const directArchived = scanner.get(['m', docId, 'isArchived']);
       isArchived =
         typeof directArchived === 'boolean'
@@ -131,7 +136,8 @@ async function tryReadSessionOperationTargetsFromFlock(
       const parent = parentId ? byId.get(parentId) : undefined;
       if (!parent) break;
       const archived =
-        parent.isArchived ?? (scanner.get(['m', `${SESSION_DOC_PREFIX}${parent.id}`, 'isArchived']) === true);
+        parent.isArchived ??
+        scanner.get(['m', `${SESSION_DOC_PREFIX}${parent.id}`, 'isArchived']) === true;
       if (archived || visited.has(parent.id)) break;
       current = parent;
     }
