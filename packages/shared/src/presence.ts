@@ -155,10 +155,7 @@ const PresenceMachineResourcesSchema = z.preprocess(
     })
 );
 
-const sanitizeMachinePresenceInput = (value: unknown): unknown => {
-  const cleaned = omitNullValues(value);
-  if (typeof cleaned !== 'object' || cleaned === null || Array.isArray(cleaned)) return cleaned;
-  const record = cleaned as Record<string, unknown>;
+const sanitizeMachinePresenceInput = (record: Record<string, unknown>): unknown => {
   if (!('r' in record)) return record;
   const parsed = PresenceMachineResourcesSchema.safeParse(record.r);
   if (!parsed.success) {
@@ -215,15 +212,10 @@ const PresenceDesktopForegroundStateSchema = z.object({
 });
 
 const sanitizePresenceInput = (value: unknown): unknown => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
-  const kind = (value as Record<string, unknown>).kind;
-  if (kind === 'machine') {
-    return sanitizeMachinePresenceInput(value);
-  }
-  if (kind === 'session') {
-    return omitNullValues(value);
-  }
-  return value;
+  const cleaned = omitNullValues(value);
+  if (typeof cleaned !== 'object' || cleaned === null || Array.isArray(cleaned)) return cleaned;
+  const record = cleaned as Record<string, unknown>;
+  return record.kind === 'machine' ? sanitizeMachinePresenceInput(record) : record;
 };
 
 export const LodyPresenceStateSchema = z.preprocess(
@@ -290,13 +282,7 @@ const MinimalActiveSessionStatusSchema = z.preprocess(
 
 /** Only IDs, fixed discriminators/enums and timestamps; z.object strips extra fields. */
 export const MinimalLodyPresenceStateSchema = z.preprocess(
-  (value) =>
-    typeof value === 'object' &&
-    value !== null &&
-    !Array.isArray(value) &&
-    (value as Record<string, unknown>).kind === 'session'
-      ? omitNullValues(value)
-      : value,
+  omitNullValues,
   z.discriminatedUnion('kind', [
     z.object({
       kind: z.literal('machine'),

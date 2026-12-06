@@ -21,8 +21,7 @@ export class PresenceReplica {
   readonly store = new EphemeralStore(LODY_PRESENCE_TTL_MS);
   private readonly local = new EphemeralStore(LODY_PRESENCE_TTL_MS);
   private readonly listeners = new Set<() => void>();
-  private readonly sessions = new Map<SessionId, string>();
-  private readonly sessionLastOutputAt = new Map<string, number>();
+  private readonly sessions = new Map<SessionId, { key: string; lastOutputAt?: number }>();
   private machineId: MachineId | undefined;
   private machineKey: string | undefined;
   private closed = false;
@@ -112,28 +111,31 @@ export class PresenceReplica {
     // Validate before retaining a key: deleting an absent Loro key still emits its bytes.
     if (this.options.minimal && !MinimalLodyPresenceStateSchema.safeParse(state).success) return;
     const key = getLodySessionPresenceKey(args.sessionId, this.instanceId);
-    this.sessions.set(args.sessionId, key);
-    if (lastOutputAt !== undefined) this.sessionLastOutputAt.set(key, lastOutputAt);
-    else this.sessionLastOutputAt.delete(key);
+    this.sessions.set(args.sessionId, {
+      key,
+      ...(lastOutputAt !== undefined ? { lastOutputAt } : {}),
+    });
     this.write(key, state);
   }
   clearSessionPresence(sessionId: SessionId): void {
     if (this.closed) return;
-    const key = this.sessions.get(sessionId);
-    if (!key) return;
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return;
     this.sessions.delete(sessionId);
-    this.sessionLastOutputAt.delete(key);
-    this.remove(key);
+    this.remove(entry.key);
   }
   republish(now: number): void {
     this.heartbeat(now);
-    for (const key of this.sessions.values()) {
+    for (const { key, lastOutputAt } of this.sessions.values()) {
       const state = this.local.get(key) as LodySessionPresenceState | undefined;
       if (!state) continue;
-      const lastOutputAt = this.sessionLastOutputAt.get(key);
-      const o =
-        lastOutputAt !== undefined ? encodeSessionPresenceOutputAgeSec(now, lastOutputAt) : state.o;
-      this.write(key, { ...state, updatedAt: now, ...(o !== undefined ? { o } : {}) });
+      this.write(key, {
+        ...state,
+        updatedAt: now,
+        ...(lastOutputAt !== undefined
+          ? { o: encodeSessionPresenceOutputAgeSec(now, lastOutputAt) }
+          : {}),
+      });
     }
   }
   getPresenceStates(): LodyPresenceStateMap {
@@ -162,10 +164,9 @@ export class PresenceReplica {
     if (this.machineKey) this.remove(this.machineKey);
     this.machineKey = undefined;
     this.machineId = undefined;
-    for (const [sessionId, key] of [...this.sessions]) {
-      this.remove(key);
+    for (const [sessionId, entry] of [...this.sessions]) {
+      this.remove(entry.key);
       this.sessions.delete(sessionId);
-      this.sessionLastOutputAt.delete(key);
     }
   }
   clear(): void {

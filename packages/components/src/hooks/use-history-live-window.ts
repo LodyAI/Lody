@@ -2,15 +2,16 @@ import { useEffect, useState } from 'react';
 import type { HistoryLiveSync, HistoryLiveWindow } from '@/components/ai-gui/assistant-turn-timing';
 
 const MAX_RETAINED_LIVE_WINDOWS = 200;
-const retainedLiveWindows = new Map<string, HistoryLiveWindow>();
+/** Only sessions currently in `live` sync have an entry; leaving `live` removes it. */
+const retainedLiveSinceBySession = new Map<string, number>();
 
-const rememberLiveWindow = (sessionId: string, window: HistoryLiveWindow): void => {
-  retainedLiveWindows.delete(sessionId);
-  retainedLiveWindows.set(sessionId, window);
-  while (retainedLiveWindows.size > MAX_RETAINED_LIVE_WINDOWS) {
-    const oldest = retainedLiveWindows.keys().next().value;
+const rememberLiveSince = (sessionId: string, since: number): void => {
+  retainedLiveSinceBySession.delete(sessionId);
+  retainedLiveSinceBySession.set(sessionId, since);
+  while (retainedLiveSinceBySession.size > MAX_RETAINED_LIVE_WINDOWS) {
+    const oldest = retainedLiveSinceBySession.keys().next().value;
     if (oldest === undefined) break;
-    retainedLiveWindows.delete(oldest);
+    retainedLiveSinceBySession.delete(oldest);
   }
 };
 
@@ -20,10 +21,8 @@ const resolveInitialSince = (
 ): number | null => {
   if (sync !== 'live') return null;
   if (sessionId) {
-    const retained = retainedLiveWindows.get(sessionId);
-    if (retained?.sync === 'live' && retained.since !== null) {
-      return retained.since;
-    }
+    const retained = retainedLiveSinceBySession.get(sessionId);
+    if (retained !== undefined) return retained;
   }
   return Date.now();
 };
@@ -43,40 +42,35 @@ export function useHistoryLiveWindow(
     sessionId: string | undefined;
     sync: HistoryLiveSync;
     since: number | null;
-  }>(() => {
-    const since = resolveInitialSince(sync, sessionId);
-    if (sessionId) rememberLiveWindow(sessionId, { sync, since });
-    return { sessionId, sync, since };
-  });
+  }>(() => ({
+    sessionId,
+    sync,
+    since: resolveInitialSince(sync, sessionId),
+  }));
+
+  if (state.sessionId !== sessionId || state.sync !== sync) {
+    const nextSince =
+      sync === 'live'
+        ? state.sessionId !== sessionId
+          ? resolveInitialSince(sync, sessionId)
+          : Date.now()
+        : null;
+    setState({ sessionId, sync, since: nextSince });
+  }
 
   useEffect(() => {
-    setState((prev) => {
-      if (prev.sessionId === sessionId && prev.sync === sync) {
-        if (sessionId) rememberLiveWindow(sessionId, { sync, since: prev.since });
-        return prev;
-      }
-      const nextSince =
-        sync === 'live'
-          ? prev.sessionId !== sessionId
-            ? resolveInitialSince(sync, sessionId)
-            : Date.now()
-          : null;
-      if (sessionId) rememberLiveWindow(sessionId, { sync, since: nextSince });
-      return { sessionId, sync, since: nextSince };
-    });
-  }, [sessionId, sync]);
+    if (!sessionId) return;
+    if (state.sync === 'live' && state.since !== null) {
+      rememberLiveSince(sessionId, state.since);
+    } else {
+      retainedLiveSinceBySession.delete(sessionId);
+    }
+  }, [sessionId, state.since, state.sync]);
 
-  const effectiveSince =
-    sync !== 'live'
-      ? null
-      : state.sessionId === sessionId && state.sync === 'live'
-        ? state.since
-        : resolveInitialSince(sync, sessionId);
-
-  return { sync, since: effectiveSince };
+  return { sync, since: sync === 'live' ? state.since : null };
 }
 
 /** @internal Test helper to isolate retained per-session live windows. */
 export const clearRetainedHistoryLiveWindows = (): void => {
-  retainedLiveWindows.clear();
+  retainedLiveSinceBySession.clear();
 };

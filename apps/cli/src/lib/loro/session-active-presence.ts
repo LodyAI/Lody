@@ -208,8 +208,9 @@ export interface SessionActivePresenceService {
     detail?: string
   ) => Effect.Effect<SessionActivePresenceLease, SessionPresenceUnavailable, Scope.Scope>;
   readonly setNativeWork: (sessionId: SessionId, work: 'running' | 'background' | null) => void;
-  readonly noteOutput: (sessionId: SessionId, atMs?: number) => void;
-  readonly noteLateActivity: (sessionId: SessionId, atMs?: number) => void;
+  /** Records visible output (server clock ms) in memory only; piggybacked on existing heartbeats. */
+  readonly noteOutput: (sessionId: SessionId, serverNowMs: number) => void;
+  readonly noteLateActivity: (sessionId: SessionId, serverNowMs?: number) => void;
   readonly clearLateActivity: (sessionId: SessionId) => void;
   readonly hasLateActivity: (sessionId: SessionId) => boolean;
   readonly setPhase: (
@@ -241,12 +242,14 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
   const active = new Map<SessionId, ActivePresenceState>();
   const nativeWork = new Map<SessionId, 'running' | 'background'>();
   const lateActivityUntil = new Map<SessionId, number>();
-  const lateOutputAt = new Map<SessionId, number>();
+  const outOfTurnLastOutputAt = new Map<SessionId, number>();
   const nativePublished = new Map<SessionId, number>();
   let idle = yield* Deferred.make<void>();
   yield* Deferred.succeed(idle, undefined);
   let retired = false;
   const now = () => clock.currentTimeMillisUnsafe();
+  const maxStamp = (prev: number | undefined, next: number): number =>
+    prev === undefined ? next : Math.max(prev, next);
   const lateActivityTtlMs = options.lateStreamActivityTtlMs ?? DEFAULT_LATE_STREAM_ACTIVITY_TTL_MS;
 
   const hasActiveLateActivity = (sessionId: SessionId, nowMs: number): boolean => {
@@ -311,14 +314,14 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
       if (active.get(sessionId) !== state) return;
       const nowMs = now();
       if (hasLiveOutOfTurnWork(sessionId, nowMs) && !retired) {
-        const outOfTurnLastOutputAt = lateOutputAt.get(sessionId) ?? state.lastOutputAt;
-        if (outOfTurnLastOutputAt !== undefined) lateOutputAt.set(sessionId, outOfTurnLastOutputAt);
-        host.publish(sessionId, SessionStatusFactory.running(), outOfTurnLastOutputAt);
+        const inherited = outOfTurnLastOutputAt.get(sessionId) ?? state.lastOutputAt;
+        if (inherited !== undefined) outOfTurnLastOutputAt.set(sessionId, inherited);
+        host.publish(sessionId, SessionStatusFactory.running(), inherited);
         nativePublished.set(sessionId, nowMs);
       } else {
         host.clear(sessionId);
         nativePublished.delete(sessionId);
-        lateOutputAt.delete(sessionId);
+        outOfTurnLastOutputAt.delete(sessionId);
       }
       active.delete(sessionId);
       if (active.size === 0) Deferred.doneUnsafe(idle, Effect.void);
@@ -353,7 +356,7 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
         };
         if (active.size === 0) idle = Deferred.makeUnsafe<void>();
         lateActivityUntil.delete(sessionId);
-        lateOutputAt.delete(sessionId);
+        outOfTurnLastOutputAt.delete(sessionId);
         active.set(sessionId, state);
         yield* Scope.addFinalizer(
           scope,
@@ -409,12 +412,16 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
           if (!hasLiveOutOfTurnWork(sessionId, nowMs)) {
             if (lastPublished !== undefined) host.clear(sessionId);
             nativePublished.delete(sessionId);
-            lateOutputAt.delete(sessionId);
+            outOfTurnLastOutputAt.delete(sessionId);
           } else if (
             lastPublished === undefined ||
             nowMs - lastPublished >= (options.intervalMs ?? LODY_PRESENCE_HEARTBEAT_MS)
           ) {
-            host.publish(sessionId, SessionStatusFactory.running(), lateOutputAt.get(sessionId));
+            host.publish(
+              sessionId,
+              SessionStatusFactory.running(),
+              outOfTurnLastOutputAt.get(sessionId)
+            );
             nativePublished.set(sessionId, nowMs);
           }
         } catch (error) {
@@ -442,31 +449,33 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
       if (work) nativeWork.set(sessionId, work);
       else nativeWork.delete(sessionId);
     },
-    noteOutput: (sessionId, atMs) => {
-      if (retired) return;
-      const stamp = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : now();
+    noteOutput: (sessionId, serverNowMs) => {
+      if (retired || !Number.isFinite(serverNowMs)) return;
       const state = active.get(sessionId);
       if (state && !state.closing) {
-        state.lastOutputAt =
-          state.lastOutputAt === undefined ? stamp : Math.max(state.lastOutputAt, stamp);
+        state.lastOutputAt = maxStamp(state.lastOutputAt, serverNowMs);
         return;
       }
       if (hasLiveOutOfTurnWork(sessionId, now())) {
-        const prev = lateOutputAt.get(sessionId);
-        lateOutputAt.set(sessionId, prev === undefined ? stamp : Math.max(prev, stamp));
+        outOfTurnLastOutputAt.set(
+          sessionId,
+          maxStamp(outOfTurnLastOutputAt.get(sessionId), serverNowMs)
+        );
       }
     },
-    noteLateActivity: (sessionId, atMs) => {
+    noteLateActivity: (sessionId, serverNowMs) => {
       if (retired) return;
-      const nowMs = now();
-      const stamp = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : nowMs;
-      lateActivityUntil.set(sessionId, nowMs + lateActivityTtlMs);
-      const prev = lateOutputAt.get(sessionId);
-      lateOutputAt.set(sessionId, prev === undefined ? stamp : Math.max(prev, stamp));
+      lateActivityUntil.set(sessionId, now() + lateActivityTtlMs);
+      if (typeof serverNowMs === 'number' && Number.isFinite(serverNowMs)) {
+        outOfTurnLastOutputAt.set(
+          sessionId,
+          maxStamp(outOfTurnLastOutputAt.get(sessionId), serverNowMs)
+        );
+      }
     },
     clearLateActivity: (sessionId) => {
       lateActivityUntil.delete(sessionId);
-      lateOutputAt.delete(sessionId);
+      if (!nativeWork.has(sessionId)) outOfTurnLastOutputAt.delete(sessionId);
     },
     hasLateActivity: (sessionId) => !retired && hasActiveLateActivity(sessionId, now()),
     setPhase: (sessionId, phase, detail) => {
@@ -507,7 +516,7 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
       }
       nativeWork.clear();
       lateActivityUntil.clear();
-      lateOutputAt.clear();
+      outOfTurnLastOutputAt.clear();
       nativePublished.clear();
     },
     retryRelease: (sessionId) =>

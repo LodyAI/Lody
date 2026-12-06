@@ -202,31 +202,22 @@ describe('live agent status', () => {
     expect(statusRow()?.textContent).toBe('Working (Worked for 8m 40s · no output for 4m)');
   });
 
-  it('preserves silence time across a live-window reset and uses presence lastOutputAt on catch-up', async () => {
+  it('uses presence lastOutputAt across a live-window reset and catch-up instead of resetting to blank', async () => {
     useTickingClock('2026-09-19T00:04:29Z');
+    const presenceAt = Date.now() - 180_000;
     const { deliverUpdate, setLiveWindow } = await render(
       liveTurn([toolCall('a'), { type: 'text', text: 'Running the lint gate.' }]),
       { label: 'Working' },
-      { live: { activity: 'working', window: liveNow() } }
+      { live: { activity: 'working', window: liveNow(), presenceLastOutputAt: presenceAt } }
     );
-    await advance(2_100);
-    await deliverUpdate();
-    await advance(180_000);
-    expect(statusRow()?.textContent).toBe('Working (Worked for 7m 30s · no output for 3m)');
+    await advance(300);
+    expect(statusRow()?.textContent).toBe('Working (Worked for 4m 28s · no output for 3m)');
 
-    // Reopening the live window (e.g. after switching tabs) without a catch-up
-    // batch keeps the verified silence duration instead of resetting to blank.
-    await setLiveWindow(liveNow());
-    await advance(60_000);
-    expect(statusRow()?.textContent).toBe('Working (Worked for 8m 30s · no output for 4m)');
-
-    // If a catch-up batch lands on reconnect, daemon presence lastOutputAt still
-    // reports the true silence duration instead of treating catch-up as fresh.
-    const presenceAt = Date.now() - 180_000;
+    // A catch-up batch on reconnect cannot mask the real daemon output timestamp.
     await setLiveWindow(liveNow(), presenceAt);
     await deliverUpdate();
-    await advance(300);
-    expect(statusRow()?.textContent).toBe('Working (Worked for 8m 30s · no output for 3m)');
+    await advance(60_000);
+    expect(statusRow()?.textContent).toBe('Working (Worked for 5m 28s · no output for 4m)');
   });
 
   it('keeps useHistoryLiveWindow since across remounts while the session stays live', async () => {

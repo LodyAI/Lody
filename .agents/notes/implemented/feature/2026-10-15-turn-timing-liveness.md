@@ -53,19 +53,18 @@ or stuck.
   signal as the Working label. A turn whose daemon died before finalizing stays
   unfinished in history forever. It shows only its start, never "running 3d" or
   a fresh-looking update.
-- **Only output received inside a live window counts, backed by daemon presence `lastOutputAt`.**
+- **Live window combined with daemon presence `o`.**
   The session page turns the room sync state and browser connectivity into
   `live`, `syncing` or `offline`. `useHistoryLiveWindow` keeps a session's
   `since` across remounts while sync stays `live` and opens a new window when
   re-entering `live`. A catch-up stamp inside `LIVE_SYNC_SETTLE_MS` (one second)
-  never counts as fresh output, while an earlier verified live stamp is retained
-  across switches when no catch-up batch moved `lastUpdateAt`. In addition, the
-  owning daemon records visible output timestamps in memory on
-  `SessionActivePresence` (`getServerNow()`) and piggybacks a compact
-  whole-second age (`o`, relative to `updatedAt`, ~4 bytes on the wire) onto
-  existing session presence heartbeats and phase transitions (zero extra
-  ephemeral writes), so switching windows/tabs, reconnecting after catch-up, or
-  opening a running session cold still shows its real last-update time.
+  never counts as fresh output. In addition, the owning daemon records visible
+  output timestamps in memory on `SessionActivePresence` (`getServerNow()`) and
+  piggybacks a compact whole-second age (`o`, relative to `updatedAt`, ~4 bytes
+  on the wire) onto existing session presence heartbeats and phase transitions
+  (zero extra ephemeral writes), so switching windows/tabs, reconnecting after
+  catch-up, or opening a running session cold still shows its real last-update
+  time.
 - **No time means a stated reason.** The row says "Disconnected" in the warning
   tone when this device is offline, "Waiting for you" (no warning) while the
   agent waits on a permission decision, and `—` while catching up or before the

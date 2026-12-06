@@ -57,8 +57,8 @@ export const resolveHistoryLiveSync = (
 /**
  * What the popover can honestly say about a running turn's last update.
  * Only `updated` carries a time: it is reported from a live change received
- * inside a live-sync window, an earlier verified live stamp that no catch-up
- * change superseded, or the daemon's `lastOutputAt` from session presence.
+ * inside a live-sync window or from the daemon's compact output age (`o`)
+ * carried on session presence.
  */
 export type TurnLiveness =
   | { kind: 'offline' }
@@ -72,7 +72,6 @@ export const resolveTurnLiveness = ({
   sync,
   liveSince,
   lastUpdateAt,
-  verifiedLastUpdateAt,
   presenceLastOutputAt,
   nowMs,
 }: {
@@ -82,12 +81,6 @@ export const resolveTurnLiveness = ({
   liveSince: number | null;
   /** `ConversationView.lastUpdateAt`. */
   lastUpdateAt: number | null;
-  /**
-   * Earlier `ConversationView.lastUpdateAt` already verified inside a live
-   * window for this running turn. Remains trustworthy across switches/reconnects
-   * while `lastUpdateAt` has not moved to an unverified catch-up stamp.
-   */
-  verifiedLastUpdateAt?: number | null;
   /**
    * Last output instant reported by the owning daemon via session presence,
    * converted to the local clock (`Date.now()` basis).
@@ -106,17 +99,15 @@ export const resolveTurnLiveness = ({
       ? lastUpdateAt
       : null;
 
-  let newest: number | null = liveUpdateAt;
-  if (
-    typeof verifiedLastUpdateAt === 'number' &&
-    Number.isFinite(verifiedLastUpdateAt) &&
-    lastUpdateAt === verifiedLastUpdateAt
-  ) {
-    newest = newest === null ? verifiedLastUpdateAt : Math.max(newest, verifiedLastUpdateAt);
-  }
-  if (typeof presenceLastOutputAt === 'number' && Number.isFinite(presenceLastOutputAt)) {
-    newest = newest === null ? presenceLastOutputAt : Math.max(newest, presenceLastOutputAt);
-  }
+  const presenceAt =
+    typeof presenceLastOutputAt === 'number' && Number.isFinite(presenceLastOutputAt)
+      ? presenceLastOutputAt
+      : null;
+
+  const newest =
+    liveUpdateAt !== null && presenceAt !== null
+      ? Math.max(liveUpdateAt, presenceAt)
+      : (liveUpdateAt ?? presenceAt);
 
   if (newest !== null) {
     const sinceMs = Math.max(0, nowMs - newest);

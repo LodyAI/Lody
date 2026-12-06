@@ -354,7 +354,6 @@ import {
   buildAssistantTurnTimingRows,
   formatSilenceCompact,
   formatTurnClockTime,
-  LIVE_SYNC_SETTLE_MS,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
   type AssistantTurnTimingRow,
@@ -2014,41 +2013,6 @@ type LiveTurnContextValue = {
 };
 
 const LiveTurnContext = createContext<LiveTurnContextValue | null>(null);
-
-/**
- * Retains the last `ConversationView.lastUpdateAt` verified inside a live-sync
- * window while the turn is running, keyed by the view instance so tab/session
- * switches preserve it whenever no catch-up change supersedes it.
- */
-const verifiedLastUpdateByView = new WeakMap<Pick<ConversationView, 'lastUpdateAt'>, number>();
-
-const syncVerifiedLastUpdateAt = (
-  clock: Pick<ConversationView, 'lastUpdateAt'> | null,
-  activity: LiveTurnActivity | null,
-  live: HistoryLiveWindow
-): number | null => {
-  if (!clock) return null;
-  if (!activity) {
-    verifiedLastUpdateByView.delete(clock);
-    return null;
-  }
-  const lastUpdateAt = clock.lastUpdateAt;
-  if (
-    live.sync === 'live' &&
-    live.since !== null &&
-    lastUpdateAt !== null &&
-    lastUpdateAt >= live.since + LIVE_SYNC_SETTLE_MS
-  ) {
-    verifiedLastUpdateByView.set(clock, lastUpdateAt);
-    return lastUpdateAt;
-  }
-  const verified = verifiedLastUpdateByView.get(clock) ?? null;
-  if (verified !== null && lastUpdateAt !== verified) {
-    verifiedLastUpdateByView.delete(clock);
-    return null;
-  }
-  return verified;
-};
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const QueuedUserTurnIdsContext = createContext<ReadonlySet<string>>(EMPTY_STRING_SET);
 
@@ -2095,13 +2059,11 @@ const NOT_LIVE: HistoryLiveWindow = { sync: 'syncing', since: null };
 const useRunningTurnLiveness = (nowMs: number): TurnLiveness | null => {
   const live = useContext(LiveTurnContext);
   if (!live?.activity) return null;
-  const verifiedLastUpdateAt = syncVerifiedLastUpdateAt(live.clock, live.activity, live.live);
   return resolveTurnLiveness({
     activity: live.activity,
     sync: live.live.sync,
     liveSince: live.live.since,
     lastUpdateAt: live.clock?.lastUpdateAt ?? null,
-    verifiedLastUpdateAt,
     presenceLastOutputAt: live.presenceLastOutputAt,
     nowMs,
   });
@@ -3201,12 +3163,6 @@ export const SessionChatStreamView = forwardRef<
     );
     // Keyed on the window's fields: callers rebuild its object every render.
     const { sync: liveSync, since: liveSince } = historyLive;
-    useEffect(() => {
-      syncVerifiedLastUpdateAt(conversationView ?? null, liveTurnActivity, {
-        sync: liveSync,
-        since: liveSince,
-      });
-    }, [conversationView, items, liveSince, liveSync, liveTurnActivity]);
     const liveTurnContextValue = useMemo<LiveTurnContextValue>(
       () => ({
         clock: conversationView ?? null,

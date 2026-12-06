@@ -108,8 +108,8 @@ the reasoning behind those rules.
   "Running" means presence reports the session active (`liveTurnActivity`),
   never an unfinished history entry. The age combines `ConversationView.lastUpdateAt`
   (in-memory stamp of backend history notifications, counting inside the live
-  window from `hooks/use-history-live-window.ts` and retained across switches
-  until a catch-up batch supersedes it) with `LodySessionPresenceState.o`
+  window from `hooks/use-history-live-window.ts`, which preserves `since` across
+  remounts while sync stays live) with `LodySessionPresenceState.o`
   (whole seconds since the daemon's last visible output, relative to `updatedAt`,
   recorded in memory and piggybacked on existing presence heartbeats/transitions
   so switching windows, reconnecting, or opening cold still shows the real

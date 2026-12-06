@@ -57,28 +57,6 @@ describe('resolveTurnLiveness', () => {
     expect(resolveTurnLiveness({ ...base, lastUpdateAt: null })).toEqual({ kind: 'noUpdateYet' });
   });
 
-  it('retains an earlier verified live stamp across reconnects when no catch-up change arrived', () => {
-    const earlier = LIVE_SINCE - 120_000;
-    expect(
-      resolveTurnLiveness({
-        ...base,
-        lastUpdateAt: earlier,
-        verifiedLastUpdateAt: earlier,
-        nowMs: LIVE_SINCE + 5_000,
-      })
-    ).toEqual({ kind: 'updated', sinceMs: 125_000, stale: true });
-
-    // A catch-up batch moving lastUpdateAt supersedes the older verified stamp.
-    expect(
-      resolveTurnLiveness({
-        ...base,
-        lastUpdateAt: LIVE_SINCE + LIVE_SYNC_SETTLE_MS - 1,
-        verifiedLastUpdateAt: earlier,
-        nowMs: LIVE_SINCE + 5_000,
-      })
-    ).toEqual({ kind: 'noUpdateYet' });
-  });
-
   it('uses daemon presence lastOutputAt across switches, catch-up and syncing while keeping newer live stamps', () => {
     const presenceAt = LIVE_SINCE - 90_000;
     expect(
