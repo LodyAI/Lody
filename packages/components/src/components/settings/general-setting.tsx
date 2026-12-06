@@ -26,6 +26,7 @@ import { usePlatformCapability } from '@lody/platform/react';
 import { CompactRow, CompactSection } from './compact-layout';
 import { settingContainerClass } from '.';
 import { DesktopAppearanceSettings } from './appearance-setting';
+import { ConversationSearchSettingRow } from './conversation-search-setting-row';
 import { NativeEngineSettingRow } from './native-engine-setting-row';
 import {
   getPushPermissionState,
@@ -744,6 +745,7 @@ export function GeneralSettingsComponent() {
               onChange={setQueuedMessageBehavior}
             />
           </CompactRow>
+          <ConversationSearchSettingRow />
           <CompactRow
             labelId={notificationLabelId}
             helperId={notificationHelperId}

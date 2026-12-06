@@ -419,6 +419,7 @@ export const REQUIRED_NATIVE_ENGINE_CAPABILITIES: readonly string[] = [
     'room_expiry',
     'sync_rooms_pull_only',
     'keyring_hold_receiving',
+    'text_index',
   ]),
 ];
 
