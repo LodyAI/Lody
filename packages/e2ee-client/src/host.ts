@@ -734,13 +734,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
   const accountOriginals = (current: ClientInstallation) =>
     Effect.gen(function* () {
       const self = toHex(current.binding.device.toBytes());
-      const successor = accountPairingOffer(
-        platform.scope,
-        { genesisRecordHex: '', membershipId: '' },
-        self
-      ).pairingSessionId;
-      let own: PersonalPairingOffer | null = null,
-        candidate: PersonalPairingOffer | null = null;
+      let own: PersonalPairingOffer | null = null;
+      const bySession = new Map<
+        string,
+        { readonly offer: PersonalPairingOffer; readonly device: string }
+      >();
       let cursor: string | null = null;
       while (true) {
         const listed: Effect.Success<ReturnType<ClientPairingOriginalStore['Service']['list']>> =
@@ -756,11 +754,32 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             saved.binding?.device === self &&
             saved.binding.installationId === current.binding.installationId;
           if (mine) own = saved.offer;
-          else if (saved.offer.pairingSessionId === successor) candidate = saved.offer;
+          else if (typeof saved.binding?.device === 'string') {
+            bySession.set(saved.offer.pairingSessionId, {
+              offer: saved.offer,
+              device: saved.binding.device,
+            });
+          }
         }
         if (listed.next === null) break;
         if (listed.next === cursor) return yield* fail('corrupt');
         cursor = listed.next;
+      }
+      let candidate: PersonalPairingOffer | null = null;
+      let chainDevice = self;
+      const visited = new Set<string>();
+      while (true) {
+        const successor = accountPairingOffer(
+          platform.scope,
+          { genesisRecordHex: '', membershipId: '' },
+          chainDevice
+        ).pairingSessionId;
+        if (visited.has(successor)) break;
+        visited.add(successor);
+        const next = bySession.get(successor);
+        if (!next) break;
+        candidate = next.offer;
+        chainDevice = next.device;
       }
       return { own, candidate, self };
     });
@@ -778,12 +797,30 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       const current = yield* installations.read();
       if (!current) return yield* prepare(base);
       const { own, candidate, self } = yield* accountOriginals(current);
-      if (candidate) return yield* prepare(candidate, true, true);
-      if (verifiedView !== undefined || history !== undefined) {
-        const view = verifiedView ?? (yield* verifyPersonalHistory(base, history));
-        if (verifiedAccessLoss(view, deviceIdHex(current.binding.deviceId)))
-          return yield* prepare(accountPairingOffer(platform.scope, pin, self), true, false, true);
+      const view =
+        verifiedView !== undefined
+          ? verifiedView
+          : history !== undefined
+            ? yield* verifyPersonalHistory(base, history)
+            : undefined;
+      if (candidate) {
+        const preparedCandidate = yield* prepare(candidate, true, true);
+        if (
+          view !== undefined &&
+          verifiedAccessLoss(view, deviceIdHex(preparedCandidate.binding.deviceId))
+        ) {
+          const candidateSelf = toHex(preparedCandidate.binding.device.toBytes());
+          return yield* prepare(
+            accountPairingOffer(platform.scope, pin, candidateSelf),
+            true,
+            false,
+            true
+          );
+        }
+        return preparedCandidate;
       }
+      if (view !== undefined && verifiedAccessLoss(view, deviceIdHex(current.binding.deviceId)))
+        return yield* prepare(accountPairingOffer(platform.scope, pin, self), true, false, true);
       if (current.phase !== 'ready') return yield* prepare(base);
       return yield* prepare(own ?? base);
     });

@@ -20,6 +20,7 @@ import {
   evidenceKeyBundle,
   extendLedgerEffect,
   hashRecordBytes,
+  hasVerifiedTip,
   possessionDigestOf,
   verifyDeviceEvidence,
   verifyLedger,
@@ -758,6 +759,7 @@ export function makePortableAccountPairingRequester(input: {
               const verifiedView = host.needsRevocationCheck
                 ? yield* Effect.gen(function* () {
                     const genesisRecordHash = hashRecordBytes(genesisRecord);
+                    if (first.tip.length < 1) return yield* Effect.fail(fail('invalid-ledger'));
                     let view = yield* Effect.fromResult(
                       verifyLedger({
                         anchor: genesis,
@@ -765,14 +767,32 @@ export function makePortableAccountPairingRequester(input: {
                         checkpoint: { head: genesisRecordHash, length: 1 },
                       })
                     ).pipe(Effect.mapError(() => fail('invalid-ledger')));
-                    if (first.tip.length === 1 && first.tip.head.equals(genesisRecordHash))
+                    if (first.tip.length === 1) {
+                      if (!first.tip.head.equals(genesisRecordHash))
+                        return yield* Effect.fail(fail('invalid-ledger'));
                       return view;
+                    }
+                    const expectedLength = first.tip.length;
+                    const expectedHead = first.tip.head;
+                    let expectedHeadMatched = false;
+                    let highWaterLength = expectedLength;
                     for (let page = 0; page < 16_384; page++) {
                       const response = yield* source.readRecords(view.length, 128);
-                      if (response.tip.length < view.length)
+                      if (
+                        response.tip.length < highWaterLength ||
+                        response.tip.length < view.length
+                      )
                         return yield* Effect.fail(fail('invalid-ledger'));
+                      if (
+                        response.tip.length === expectedLength &&
+                        !response.tip.head.equals(expectedHead)
+                      )
+                        return yield* Effect.fail(fail('invalid-ledger'));
+                      highWaterLength = response.tip.length;
                       if (response.records.length === 0) {
                         if (
+                          view.length < expectedLength ||
+                          !expectedHeadMatched ||
                           response.tip.length !== view.length ||
                           !response.tip.head.equals(view.head)
                         )
@@ -794,10 +814,20 @@ export function makePortableAccountPairingRequester(input: {
                             : fail('invalid-ledger');
                         })
                       );
+                      if (!expectedHeadMatched && view.length >= expectedLength) {
+                        const hasExpected = Result.getOrElse(
+                          hasVerifiedTip(view, { head: expectedHead, length: expectedLength }),
+                          () => false
+                        );
+                        if (!hasExpected) return yield* Effect.fail(fail('invalid-ledger'));
+                        expectedHeadMatched = true;
+                      }
                       if (view.length >= response.tip.length) {
                         if (
-                          response.tip.length === view.length &&
-                          !response.tip.head.equals(view.head)
+                          view.length < expectedLength ||
+                          !expectedHeadMatched ||
+                          (response.tip.length === view.length &&
+                            !response.tip.head.equals(view.head))
                         )
                           return yield* Effect.fail(fail('invalid-ledger'));
                         return view;

@@ -1747,8 +1747,77 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
           deviceIdHex(Result.getOrThrow(Bytes.deviceId(replacementDeviceId)))
         )
       ).toBe('active');
+      const revokeCandidateRecord = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(view(), f.owner.deviceId, {
+              _tag: 'RevokeDevice',
+              target: Result.getOrThrow(Bytes.deviceId(replacementDeviceId)),
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      records.push(revokeCandidateRecord);
+      const rollbackRequester = makePortableAccountPairingRequester({
+        accountId,
+        workspaces: () => [{ workspaceId, name: 'Team', genesisHash: genesisHex, membershipId }],
+        history: () => Effect.die('unused'),
+        joinSource: () => ({
+          readRecords: (fromIndex, limit) => {
+            if (fromIndex === 0) {
+              return Effect.succeed({
+                records: records.slice(0, 1),
+                tip: { length: records.length, head: hashRecordBytes(records.at(-1)!) },
+                nextOffset: `p1:${workspaceId}:${records.length}:tail:0`,
+              });
+            }
+            const truncated = records.slice(0, records.length - 1);
+            return Effect.succeed({
+              records: truncated.slice(fromIndex, fromIndex + limit),
+              tip: { length: truncated.length, head: hashRecordBytes(truncated.at(-1)!) },
+              nextOffset: `p1:${workspaceId}:${truncated.length}:tail:0`,
+            });
+          },
+          readSnapshot: () => Effect.die('unused'),
+        }),
+        host: () =>
+          Effect.succeed({
+            ...personalHostAccountPairing(host),
+            needsRevocationCheck: true,
+          }),
+      });
+      const [rollbackWs] = await Effect.runPromise(rollbackRequester());
+      const rollbackResult = await Effect.runPromise(Effect.result(rollbackWs!.identity()));
+      expect(Result.isFailure(rollbackResult)).toBe(true);
+      const replacement2Identity = await Effect.runPromise(rejoinWs!.identity());
+      const replacement2Bundle = Result.getOrThrow(
+        evidenceKeyBundle(replacement2Identity.possessionEvidence)
+      );
+      const replacement2DeviceId = deviceIdOf(replacement2Bundle);
+      expect(hex(replacement2DeviceId)).not.toBe(hex(revokedDeviceId.toBytes()));
+      expect(hex(replacement2DeviceId)).not.toBe(hex(replacementDeviceId));
+      const readmit2Record = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(view(), f.owner.deviceId, {
+              _tag: 'AdmitDevice',
+              kind: 'personal',
+              keyBundle: replacement2Bundle,
+              possessionDigest: possessionDigestOf(replacement2Identity.possessionEvidence),
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      records.push(readmit2Record);
+      expect(
+        view().classifyDevice?.(
+          deviceIdHex(Result.getOrThrow(Bytes.deviceId(replacement2DeviceId)))
+        )
+      ).toBe('active');
       await Effect.runPromise(
-        rejoinWs!.acceptHistory(hashRecordBytes(readmitRecord).toBytes(), replacementIdentity)
+        rejoinWs!.acceptHistory(hashRecordBytes(readmit2Record).toBytes(), replacement2Identity)
       );
       custodyUnavailable = true;
       const unavailableCred = await Effect.runPromise(Effect.result(host.deviceCredential()));

@@ -406,7 +406,11 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
                 !approved &&
                 (yield* own(() => decode(claim!.original) as { kind?: unknown })).kind === 'member';
               // A wrapped candidate is still unresolved. Only its exact typed terminal exchange permits another offer.
-              if (!sameBinding(binding, current.binding) && !settled)
+              if (
+                !sameBinding(binding, current.binding) &&
+                !settled &&
+                !(replacement && verifiedLost)
+              )
                 return yield* fail('conflict');
               if (sameBinding(binding, current.binding)) {
                 if (!settled && !approved && !(replacement && verifiedLost))

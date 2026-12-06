@@ -741,10 +741,43 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
   expect(submittedToRelay.length).toBe(1);
   expect(newRequestCreds.length).toBeGreaterThan(0);
   expect(newRequestCreds.every((c) => c === undefined)).toBe(true);
-  expect(observedVerifiedViews).toEqual([undefined]);
+  expect((observedVerifiedViews[0] as { length?: number } | undefined)?.length).toBe(
+    records.length
+  );
+  await Effect.runPromise(pins.prepare('acc-fresh', pendingAccountOffer));
+  expect((await Effect.runPromise(pins.read('acc-fresh', 'ws-gone')))?.needsRevocationCheck).toBe(
+    undefined
+  );
   await reapplyRuntime.cancelAccountPairing!({ expectedLookupId: secondReq.lookupId! });
 
   await Effect.runPromise(pins.retire('acc1', pendingAccountOffer, true));
+  let failPrepareOnce = true;
+  observedVerifiedViews.length = 0;
+  vi.mocked(personalRuntimeAccountRequester).mockImplementation(
+    () =>
+      ({
+        workspaceId: 'ws-gone',
+        genesisHash: genesisHex,
+        prepareAccountIdentity: (pin: { verifiedView?: unknown }) => {
+          observedVerifiedViews.push(pin.verifiedView);
+          if (failPrepareOnce) {
+            failPrepareOnce = false;
+            return Effect.fail(new Error('storage-crash-before-write'));
+          }
+          return Effect.succeed({
+            possessionEvidence: evidence,
+            credentialHash: new Uint8Array(32).fill(2),
+          });
+        },
+        pendingPersonalJoin: () => Effect.succeed(null),
+        acceptAccountHistory: () => Effect.die('unused'),
+        deviceCredential: () => Effect.succeed(boundCredential),
+      }) as never
+  );
+  await expect(reapplyRuntime.requestAccountPairing!({})).rejects.toThrow('e2ee_invalid-input');
+  const pinAfterCrash = await Effect.runPromise(pins.read('acc1', 'ws-gone'));
+  expect(pinAfterCrash?.phase).toBe('pending');
+  expect(pinAfterCrash?.needsRevocationCheck).toBe(true);
   observedVerifiedViews.length = 0;
   const thirdReq = await reapplyRuntime.requestAccountPairing!({});
   expect(thirdReq.status).toBe('waiting');
