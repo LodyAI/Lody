@@ -1152,6 +1152,7 @@ export function personalEntry(options: PersonalEntryOptions) {
           ...(configured.onKeyDelivery ? { onKeyDelivery: configured.onKeyDelivery } : {}),
           ...(configured.keyDeliveryRetry ? { keyDeliveryRetry: configured.keyDeliveryRetry } : {}),
         });
+        let includeReadyRequester = false;
         const portableRequester = configured.requester
           ? makePortableAccountPairingRequester({
               accountId: owner,
@@ -1176,7 +1177,7 @@ export function personalEntry(options: PersonalEntryOptions) {
                   if (!hint) return null;
                   const previous = yield* options.pins.read(owner, workspaceId);
                   check(owner);
-                  if (previous?.phase === 'ready') return null;
+                  if (previous?.phase === 'ready' && !includeReadyRequester) return null;
                   const target = async (pin?: {
                     genesisRecordHex: string;
                     membershipId: string;
@@ -1285,9 +1286,21 @@ export function personalEntry(options: PersonalEntryOptions) {
             ? Effect.fnUntraced(function* (hints, filter) {
                 // A retained request already fixes the workspace/genesis set. Its
                 // verified identity prefixes belong to this account's live workflow.
-                if (!filter?.geneses || requesterHints.length === 0)
+                const missingGenesis =
+                  filter?.geneses !== undefined &&
+                  [...filter.geneses].some(
+                    (g) => !requesterHints.some((row) => row.genesisHash.toLowerCase() === g)
+                  );
+                if (!filter?.geneses || requesterHints.length === 0 || missingGenesis)
                   requesterHints = yield* readRequesterHints();
-                return yield* portableRequester(hints, filter);
+                includeReadyRequester = filter?.includeJoined === true;
+                return yield* portableRequester(hints, filter).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      includeReadyRequester = false;
+                    })
+                  )
+                );
               })
             : () => Effect.succeed([]),
           locallyJoinedWorkspaces: (geneses) =>

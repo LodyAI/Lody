@@ -245,6 +245,7 @@ export interface AccountPairingApproverFilter {
 export interface AccountPairingRequesterFilter {
   readonly workspaceId?: string;
   readonly geneses?: ReadonlySet<string>;
+  readonly includeJoined?: boolean;
 }
 
 /** Independent local settlements for one account-wide transport round. */
@@ -778,7 +779,14 @@ export function makeAccountPairing(input: {
       const decoded = decodePairingRequest(row.request);
       if (Result.isFailure(decoded)) return;
       const geneses = new Set(unfinished.items.map((item) => item.genesisHex));
-      const workspaces = yield* requesterWorkspaces(undefined, { geneses });
+      const workspaces = yield* requesterWorkspaces(undefined, { geneses, includeJoined: true });
+      const localJoinedGeneses = new Set<string>();
+      if (input.locallyJoinedWorkspaces) {
+        const localJoined = yield* input
+          .locallyJoinedWorkspaces(geneses)
+          .pipe(Effect.catch(() => Effect.succeed([])));
+        for (const item of localJoined) localJoinedGeneses.add(item.genesisHex);
+      }
       const forceReadOnly = reverifyOptions?.readOnly === true;
       const confirmedHalted: AccountPairingRequesterWorkspace[] = [];
       const confirmedJoined: {
@@ -794,7 +802,17 @@ export function makeAccountPairing(input: {
           hasMissingWorkspace = true;
           continue;
         }
-        if (item.kind === 'signer' || forceReadOnly || now() >= row.expires_at) {
+        const locallyInstalled =
+          localJoinedGeneses.has(item.genesisHex) ||
+          (workspace.isLocallyJoined
+            ? yield* workspace.isLocallyJoined().pipe(Effect.catch(() => Effect.succeed(false)))
+            : false);
+        if (
+          item.kind === 'signer' ||
+          forceReadOnly ||
+          now() >= row.expires_at ||
+          locallyInstalled
+        ) {
           const res = yield* Effect.result(
             workspace.admissionSigner(raw(item.admissionRecordHashHex))
           );
@@ -806,6 +824,8 @@ export function makeAccountPairing(input: {
             } else if (unresolvedFailure === undefined) {
               unresolvedFailure = res.failure;
             }
+          } else if (item.kind === 'accept' && locallyInstalled) {
+            confirmedJoined.push({ item, workspace });
           } else {
             verifiedReadOnly.push(item);
           }
@@ -1401,10 +1421,15 @@ export function makeAccountPairing(input: {
       }
     }
     if (haltedGeneses.size === 0) return;
+    const unfinishedGeneses = parseUnfinishedVerifications(row.lookup_id, entries).byGenesis;
     const unresolvedGeneses = new Set<string>();
     for (const item of decoded.success.rows) {
       const genesisHex = hex(item.genesis);
-      if (!haltedGeneses.has(genesisHex) && !joinedGeneses.has(genesisHex)) {
+      if (
+        !haltedGeneses.has(genesisHex) &&
+        !joinedGeneses.has(genesisHex) &&
+        !unfinishedGeneses.has(genesisHex)
+      ) {
         unresolvedGeneses.add(genesisHex);
       }
     }

@@ -354,3 +354,118 @@ it('reports corrupt pins in listAccountPins and closes its cached IDBDatabase on
     openSpy.mockRestore();
   }
 });
+
+it('mobile entry re-verifies ready pins after receipt crash and refreshes incomplete workspace list cache on missing genesis', async () => {
+  const { accountUserId, encodePairingRequest, hashRecordBytes } =
+    await import('@lody/e2ee-core/protocol');
+  const { envelopeFixture } = await import('../../../packages/e2ee-core/test/keys/fixture');
+  const { makeIndexedDbAccountPairingStore } =
+    await import('../../e2ee-client/src/account-pairing-browser');
+  const signedB = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
+  const genesisHexB = hex(signedB.context.genesis.toBytes());
+  const recordsB = signedB.records().map(hex);
+  const admissionHashHexB = hex(hashRecordBytes(signedB.records().at(-1)!).toBytes());
+  const pageB = {
+    workspaceId: 'ws-b',
+    genesisHash: genesisHexB,
+    checkpoint: { length: recordsB.length, headHash: hex(signedB.view().head.toBytes()) },
+    startIndex: 0,
+    recordsHex: recordsB,
+    position: 'opaque/final',
+    nextCursor: null,
+  };
+  const offerB = {
+    version: 1 as const,
+    workspaceId: 'ws-b',
+    genesisHash: genesisHexB,
+    genesisRecordHex: recordsB[0]!,
+    endorser: '00'.repeat(32),
+    membershipId: '11'.repeat(16),
+    pairingSessionId: '22'.repeat(16),
+  };
+  const pins = personalEntryPins('mobile-reverify-pins');
+  await Effect.runPromise(pins.prepare('acc1', offerB));
+  await Effect.runPromise(pins.finish('acc1', offerB, 'ready'));
+
+  const lookupId = 'ab'.repeat(16);
+  const requestBytes = Result.getOrThrow(
+    encodePairingRequest({
+      account: 'acc1',
+      lookupId: new Uint8Array(Buffer.from(lookupId, 'hex')),
+      direction: 'requester-shows',
+      deviceName: 'Mobile',
+      expiresAt: Date.now() + 600_000,
+      rows: [
+        {
+          genesis: signedB.context.genesis.toBytes(),
+          possessionEvidence: new Uint8Array(32).fill(1),
+          credentialHash: new Uint8Array(32).fill(2),
+        },
+      ],
+    })
+  );
+  const seedStore = makeIndexedDbAccountPairingStore({ accountId: 'acc1' });
+  await Effect.runPromise(
+    seedStore.insertRequest({
+      lookupId,
+      request: requestBytes,
+      requestTag: 'cd'.repeat(32),
+      direction: 'requester-shows',
+      expiresAt: Date.now() + 600_000,
+    })
+  );
+  await Effect.runPromise(
+    seedStore.addJoined(lookupId, `verify:accept:1:${genesisHexB}:${admissionHashHexB}:ws-b`)
+  );
+  seedStore.close();
+
+  let listCalls = 0;
+  let historyCalls = 0;
+  let includeB = false;
+  const session = createStore<PlatformSessionState>(signedIn('acc1'));
+  const entry = personalEntry({
+    run: Effect.runPromise,
+    pins,
+    ports: () => Layer.effectContext(Effect.die('unused')),
+    ledgerRecords: () => Effect.succeed([]),
+    accountPairing: {
+      deviceName: 'Mobile',
+      store: (accountId) => makeIndexedDbAccountPairingStore({ accountId }),
+      relay: {
+        submit: () => Effect.die('unused'),
+        read: () => Effect.succeed(null),
+        decline: () => Effect.void,
+        publish: () => Effect.void,
+        claim: () => Effect.succeed(null),
+      },
+      appendRecord: () =>
+        Promise.resolve({ status: 'committed' as const, recordHash: genesisHexB }),
+      requester: {
+        workspaces: async () => {
+          listCalls++;
+          return [
+            { workspaceId: 'ws-c', name: 'C', genesisHash: 'ee'.repeat(32) },
+            ...(includeB ? [{ workspaceId: 'ws-b', name: 'B', genesisHash: genesisHexB }] : []),
+          ];
+        },
+        history: async () => {
+          historyCalls++;
+          return pageB;
+        },
+      },
+    },
+  });
+
+  const runtime = entry.createRuntime({ session })!;
+  await expect(runtime.accountPairingRequest!()).rejects.toThrow('e2ee_network');
+  expect(listCalls).toBe(1);
+  expect(historyCalls).toBe(0);
+
+  includeB = true;
+  const recovered = await runtime.accountPairingRequest!();
+  expect(listCalls).toBe(2);
+  expect(historyCalls).toBeGreaterThan(0);
+  expect(recovered?.status).toBe('joined');
+  await entry.close();
+  pins.close();
+});
