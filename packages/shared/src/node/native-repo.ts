@@ -23,6 +23,7 @@ import type {
 } from '@loro-dev/loro-repo-client';
 import { getLodyDataDir } from './installation-profile';
 import { recordNativeEvent } from './native-diagnostics';
+import { withLoopbackNoProxy } from '../proxy-env';
 import type { PlatformKind } from '../platform-kind';
 
 /**
@@ -443,11 +444,16 @@ async function engineSpawn(): Promise<NonNullable<NativeRepoHostLauncher['spawn'
  * platform. The host owns its own lifetime (files.lock + idle exit); this
  * process never stops it.
  */
-async function launchHost(dataDir: string, resolveLauncher: () => NativeRepoHostLauncher) {
-  const launcher = resolveLauncher();
+export type NativeRepoHostLauncherResolver = () =>
+  | NativeRepoHostLauncher
+  | Promise<NativeRepoHostLauncher>;
+
+async function launchHost(dataDir: string, resolveLauncher: NativeRepoHostLauncherResolver) {
+  const launcher = await resolveLauncher();
   const spawn = launcher.spawn ?? (await engineSpawn());
+  const normalizedEnv = withLoopbackNoProxy(launcher.env ?? process.env);
   const env = Object.fromEntries(
-    Object.entries(launcher.env ?? process.env).filter(
+    Object.entries(normalizedEnv).filter(
       (entry): entry is [string, string] => entry[1] !== undefined
     )
   );
@@ -474,7 +480,7 @@ const notServing = (error: unknown): error is EngineNotServingError =>
  */
 async function connectOrLaunch(
   dataDir: string,
-  launcher: () => NativeRepoHostLauncher,
+  launcher: NativeRepoHostLauncherResolver,
   wait: (ms: number) => Promise<void>
 ) {
   let deadline: number | undefined;
@@ -517,7 +523,7 @@ export const existingNativeRepoConnection = (dataDir: string) => connections.get
 
 export function connectNativeRepo(options: {
   /** Resolved only when a host must be started. */
-  launcher: () => NativeRepoHostLauncher;
+  launcher: NativeRepoHostLauncherResolver;
   dataDir?: string;
   /** Pauses between attempts while a host starts; tests pass an explicit signal. */
   wait?: (ms: number) => Promise<void>;

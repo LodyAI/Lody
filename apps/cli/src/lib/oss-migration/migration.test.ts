@@ -2,8 +2,14 @@ import { createSessionMirror } from '@lody/shared/session-mirror';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Cause, Effect, Exit } from 'effect';
+import { connectNativeRepo } from '@lody/shared/node/native-repo';
+import { createNativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
+import { createNativeFlockDocs } from '@lody/shared/node/native-flock-docs';
+import { createNativeDocs } from '@lody/shared/node/native-docs';
+import { isNativeDocId, isNativeFlockDocId } from '@lody/shared/native-workspace-meta-ipc';
 
 import { LoroDoc } from 'loro-crdt';
 import { Flock } from '@loro-dev/flock-wasm';
@@ -1160,4 +1166,194 @@ it('requires paired authorization before authenticating or creating encrypted st
     })
   ).rejects.toThrow('approved paired CLI machine');
   expect(requests).toEqual([]);
+});
+
+const nativeHostScript = fileURLToPath(
+  new URL('../../../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
+);
+
+describe('OSS migration with native engine source', () => {
+  it('freezes native-engine-only sessions, machine meta, and Machine Flocks without mutating the OSS source', async () => {
+    const sourcePath = await temporary();
+    const outDir = await temporary();
+    const workspaceId = 'lw_native_oss';
+    const repoDir = path.join(sourcePath, 'loro-repo', workspaceId);
+    await fs.mkdir(repoDir, { recursive: true });
+    const sourceDb = path.join(repoDir, 'repo.sqlite3');
+
+    // Legacy SQLite has no sessions or machine flock rows (e.g. empty pre-native store).
+    const legacyStore = new SqliteRepoStore({ path: sourceDb });
+    const legacyRepo = await LoroRepo.create({
+      storageAdapter: legacyStore.storage,
+      metaDebounceCommitMs: 0,
+    });
+    await legacyRepo.persistMetaNow();
+    await legacyRepo.destroy();
+    await legacyStore.close();
+    const beforeDbBytes = await fs.readFile(sourceDb);
+
+    // Native engine holds the sessions, machine meta, and Machine Flock written in native mode.
+    const nativeDir = path.join(sourcePath, 'native-repo', 'v1');
+    const connection = await connectNativeRepo({
+      dataDir: nativeDir,
+      launcher: () => ({ command: process.execPath, args: [nativeHostScript] }),
+    });
+    let hostPid: number | undefined;
+    try {
+      const info = await connection.client.engineInfo();
+      hostPid = info.pid;
+      const meta = createNativeWorkspaceMeta(connection.client, workspaceId);
+      const externalFlockDocs = createNativeFlockDocs(
+        connection.client,
+        workspaceId,
+        (id) => isNativeFlockDocId(workspaceId, id),
+        (file) => Flock.fromFile(file).exportJson()
+      );
+      const externalDocs = createNativeDocs(connection.client, workspaceId, isNativeDocId);
+      const nativeRepo = await LoroRepo.createWithExternalMetadata(
+        {
+          metaDebounceCommitMs: 0,
+          externalFlockDocs,
+          externalDocs,
+        },
+        meta
+      );
+      try {
+        await nativeRepo.upsertDocMeta('machine-local-machine', {
+          id: 'local-machine',
+          name: 'Native Local Mac',
+          os: 'darwin',
+          cliVersion: '0.99.0',
+        });
+        const sessionHandle = await nativeRepo.openPersistedDoc('session-native-only');
+        const mirror = createSessionMirror({
+          doc: sessionHandle.doc,
+          initialState: { session: { id: 'native-only' as SessionId }, history: [] },
+        });
+        mirror.historyWriter.update(() => [
+          {
+            id: 'u1',
+            role: 'user',
+            timestamp: '2026-12-05T00:00:00.000Z',
+            items: [{ type: 'text', text: 'Written only to native engine' }],
+          },
+        ]);
+        mirror.dispose();
+        await nativeRepo.flush();
+        await nativeRepo.upsertDocMeta('session-native-only', {
+          id: 'native-only',
+          machineId: 'local-machine',
+          userId: 'local:owner',
+          title: 'Native-only session',
+        });
+
+        const mfId = `${workspaceId}:mf:local-machine`;
+        const mfHandle = await nativeRepo.openFlockDoc(mfId);
+        mfHandle.flock.set(['localProject', 'proj-native'], {
+          id: 'proj-native',
+          machineId: 'local-machine',
+          name: 'Native Project',
+          path: '/tmp/native-proj',
+        });
+        await nativeRepo.persistFlockDocNow(mfId, mfHandle.flock);
+        await nativeRepo.flush();
+      } finally {
+        await nativeRepo.destroy();
+      }
+
+      const markerPath = path.join(repoDir, 'native-meta-published');
+      await fs.writeFile(markerPath, workspaceId);
+
+      const manifest = await freezeSource(
+        {
+          sourcePath,
+          sourceWorkspaceId: workspaceId,
+          sourceMachineId: 'local-machine',
+          sourceUserId: 'local:owner',
+          sourceName: 'OSS',
+          targetWorkspaceId: 'cloud',
+          targetMachineId: 'cloud-machine',
+          targetUserId: 'cloud-owner',
+          deployment: 'https://test.invalid',
+          migrationId: 'b'.repeat(32),
+        },
+        outDir
+      );
+
+      expect(manifest.machineMeta).toMatchObject({
+        id: 'local-machine',
+        name: 'Native Local Mac',
+      });
+      expect(manifest.documents.map((d) => d.id)).toEqual(['session-native-only']);
+      const frozenDoc = new LoroDoc();
+      frozenDoc.import(await fs.readFile(sourceDocumentPath(outDir, 'session-native-only')));
+      expect(JSON.stringify(frozenDoc.toJSON())).toContain('Written only to native engine');
+
+      const mf = manifest.flocks.find((f) => f.id === 'cloud:mf:cloud-machine');
+      expect(mf).toBeDefined();
+      expect(mf?.rows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            key: ['localProject', 'proj-native'],
+            value: expect.objectContaining({
+              id: 'proj-native',
+              machineId: 'cloud-machine',
+              name: 'Native Project',
+            }),
+          }),
+        ])
+      );
+
+      // Source directory remains untouched: marker still present, legacy SQLite unchanged.
+      await expect(fs.readFile(markerPath, 'utf8')).resolves.toBe(workspaceId);
+      expect(await fs.readFile(sourceDb)).toEqual(beforeDbBytes);
+    } finally {
+      await connection.close();
+      if (hostPid) {
+        try {
+          process.kill(hostPid, 'SIGTERM');
+        } catch {
+          // already exited
+        }
+      }
+    }
+  });
+
+  it('fails closed when native-meta-published exists without native-repo/v1', async () => {
+    const sourcePath = await temporary();
+    const outDir = await temporary();
+    const workspaceId = 'lw_native_missing';
+    const repoDir = path.join(sourcePath, 'loro-repo', workspaceId);
+    await fs.mkdir(repoDir, { recursive: true });
+    const sourceDb = path.join(repoDir, 'repo.sqlite3');
+
+    const legacyStore = new SqliteRepoStore({ path: sourceDb });
+    const legacyRepo = await LoroRepo.create({
+      storageAdapter: legacyStore.storage,
+      metaDebounceCommitMs: 0,
+    });
+    await legacyRepo.persistMetaNow();
+    await legacyRepo.destroy();
+    await legacyStore.close();
+
+    await fs.writeFile(path.join(repoDir, 'native-meta-published'), workspaceId);
+
+    await expect(
+      freezeSource(
+        {
+          sourcePath,
+          sourceWorkspaceId: workspaceId,
+          sourceMachineId: 'local-machine',
+          sourceUserId: 'local:owner',
+          sourceName: 'OSS',
+          targetWorkspaceId: 'cloud',
+          targetMachineId: 'cloud-machine',
+          targetUserId: 'cloud-owner',
+          deployment: 'https://test.invalid',
+          migrationId: 'c'.repeat(32),
+        },
+        outDir
+      )
+    ).rejects.toThrow('Missing native engine data directory');
+  });
 });
