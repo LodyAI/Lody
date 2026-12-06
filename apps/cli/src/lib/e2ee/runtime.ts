@@ -1242,7 +1242,11 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           return checked.failure.reason === 'missing-key' ? 'pending' : false;
         })
       ),
-    binding: (resource: string, model: 'loro' | 'flock', writeEpoch: number | 'current') =>
+    binding: (
+      resource: string,
+      model: 'loro' | 'flock' | 'roost',
+      writeEpoch: number | 'current'
+    ) =>
       makeStreamsUpdateBinding({
         genesis,
         resource,

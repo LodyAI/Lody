@@ -286,7 +286,7 @@ describe('Roost message state and multi-author permission projection', () => {
     ).toMatchObject({ id: 'turn-1', role: 'user', status: 'handled' });
   });
 
-  it('overlays earliest sealed valid permission_response without overriding authoritative outcomes', () => {
+  it('overlays earliest sealed valid permission_response without overriding authoritative outcomes', async () => {
     const assistantEntry = {
       id: 'assistant-perm',
       role: 'assistant',
@@ -360,6 +360,39 @@ describe('Roost message state and multi-author permission projection', () => {
       optionId: 'allow-once',
     });
     expect(projected.items[1]?.permissionRequest?.outcome).toEqual({ outcome: 'cancelled' });
+
+    const { E2EE_INTENT_KIND, encodeE2eeIntentRecord } =
+      await import('../src/e2ee-execution-intent');
+    const kind4Intent = encodeE2eeIntentRecord({
+      kind: E2EE_INTENT_KIND.permissionResponse,
+      signerDeviceId: new Uint8Array(32).fill(1),
+      ledgerPosition: 0,
+      ledgerHead: new Uint8Array(32).fill(2),
+      signature: new Uint8Array(96).fill(3),
+    });
+    const protoBypassOutcome = JSON.parse(
+      `{"outcome":"cancelled","__proto__":{"e2eeIntent":"${kind4Intent}"}}`
+    ) as unknown;
+    expect(
+      parseRoostPermissionResponse(
+        'req-1',
+        { assistantBusinessId: 'assistant-perm', outcome: protoBypassOutcome },
+        true
+      )
+    ).toBeUndefined();
+    const afterProtoBypass = applyRoostPermissionResponses(
+      assistantEntry,
+      [
+        {
+          requestId: 'req-1',
+          assistantBusinessId: 'assistant-perm',
+          outcome: protoBypassOutcome as never,
+          sealed: true,
+        },
+      ],
+      { requireE2eeIntent: true }
+    );
+    expect(afterProtoBypass.items[0]?.permissionRequest?.outcome).toBeUndefined();
   });
 });
 

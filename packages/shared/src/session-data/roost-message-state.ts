@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import { PermissionOutcomeSchema } from '../message-schemas';
+import {
+  decodeE2eeIntentRecord,
+  E2EE_INTENT_KIND,
+  hasUnsafePrototypeOrProtoKey,
+} from '../e2ee-execution-intent';
 import type { PermissionOutcome } from '../message';
 import type { SessionEntry } from './domain';
 
@@ -169,6 +174,7 @@ export function parseRoostPermissionResponse(
   if (!sealed || !isPlainObject(content)) return undefined;
   const assistantBusinessId = content.assistantBusinessId;
   if (typeof assistantBusinessId !== 'string' || !assistantBusinessId.trim()) return undefined;
+  if (hasUnsafePrototypeOrProtoKey(content.outcome)) return undefined;
   const outcome = PermissionOutcomeSchema.safeParse(content.outcome);
   if (!outcome.success) return undefined;
   return {
@@ -204,7 +210,8 @@ export function collectPendingPermissionRequestIds(entry: unknown): string[] {
  */
 export function applyRoostPermissionResponses<T>(
   entry: T,
-  permissionResponses: readonly RoostPermissionResponseRecord[]
+  permissionResponses: readonly RoostPermissionResponseRecord[],
+  options?: { readonly requireE2eeIntent?: boolean }
 ): T {
   if (
     !permissionResponses.length ||
@@ -220,8 +227,14 @@ export function applyRoostPermissionResponses<T>(
     if (response.sealed === false) continue;
     if (response.assistantBusinessId !== entry.id) continue;
     if (earliestByRequest.has(response.requestId)) continue;
+    if (hasUnsafePrototypeOrProtoKey(response.outcome)) continue;
     const parsed = PermissionOutcomeSchema.safeParse(response.outcome);
     if (!parsed.success) continue;
+    if (options?.requireE2eeIntent) {
+      if (!Object.hasOwn(parsed.data, 'e2eeIntent')) continue;
+      const intent = decodeE2eeIntentRecord((parsed.data as { e2eeIntent?: unknown }).e2eeIntent);
+      if (!intent || intent.kind !== E2EE_INTENT_KIND.permissionResponse) continue;
+    }
     earliestByRequest.set(response.requestId, parsed.data as PermissionOutcome);
   }
   if (!earliestByRequest.size) return entry;
