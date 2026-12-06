@@ -21,14 +21,8 @@ import {
   type ConversationSearchStatus,
 } from '../native-workspace-meta-ipc';
 
-/** Local full-text index name for conversation content search (specs/conversation-search.md). */
 export const CONVERSATION_SEARCH_INDEX_NAME = 'conversation-search';
 
-/**
- * Extracts user messages, assistant reply text, and plans from `session-*` LoroDoc rooms.
- * Reasoning (`thought`) and tool calls (`tool_call`, `subagent_task`) are excluded (C1).
- * Weights prioritize user messages above plans and plans above assistant replies.
- */
 export const CONVERSATION_SEARCH_INDEX_DEFINITION: TextIndexDefinition = {
   index: CONVERSATION_SEARCH_INDEX_NAME,
   version: 1,
@@ -96,10 +90,6 @@ const pendingDropPath = (dataDir: string, workspaceId: string) =>
 const indexedWorkspacePath = (dataDir: string, workspaceId: string) =>
   join(dataDir, INDEXED_WORKSPACES_DIR, `${encodeWorkspaceHex(workspaceId)}.json`);
 
-/**
- * Device-local preference for conversation content search.
- * Enabled by default when the native engine is active; turning it off deletes the local index.
- */
 export function readConversationSearchEnabled(dataDir: string): boolean {
   try {
     const parsed = JSON.parse(readFileSync(settingPath(dataDir), 'utf8')) as {
@@ -145,10 +135,6 @@ export interface PendingConversationSearchDrop {
   clear(): Promise<void>;
 }
 
-/**
- * Durable pending-drop marker for one workspace's local text index.
- * Written before contacting the engine so crashes or offline hosts resume deletion on next start.
- */
 export function conversationSearchPendingDropMarker(
   dataDir: string,
   workspaceId: string
@@ -200,10 +186,6 @@ export function clearConversationSearchDefinedCache(client: RepoClient, workspac
   else definedNamespaces.get(client)?.delete(workspaceId);
 }
 
-/**
- * Ensures the conversation search index is defined on `client` for `workspaceId`.
- * Returns `false` if conversation search is disabled on this device.
- */
 export async function ensureConversationSearchIndex(
   client: RepoClient,
   dataDir: string,
@@ -236,10 +218,6 @@ async function executeConversationSearchDrop(
   await conversationSearchPendingDropMarker(dataDir, workspaceId).clear();
 }
 
-/**
- * Persists a pending-drop marker first, then drops the workspace's local text index.
- * If the host is temporarily unreachable, retries on reconnect and on the next startup sweep.
- */
 export async function dropConversationSearchIndex(
   client: RepoClient,
   dataDir: string,
@@ -262,10 +240,6 @@ export async function dropConversationSearchIndex(
   }
 }
 
-/**
- * Persists a durable pending-drop marker for `workspaceId` immediately and attempts
- * to drop it if an engine connection can be established. Safe when the host is down.
- */
 export async function scheduleConversationSearchDrop(
   dataDir: string,
   workspaceId: string,
@@ -276,16 +250,9 @@ export async function scheduleConversationSearchDrop(
   try {
     const { client } = await connect();
     await executeConversationSearchDrop(client, dataDir, workspaceId);
-  } catch {
-    // Marker remains on disk for finishPendingConversationSearchDrops on next connection.
-  }
+  } catch {}
 }
 
-/**
- * Persists pending-drop markers for every indexed workspace in `dataDir` (plus any
- * explicitly provided `workspaceIds`), then drops them. Used on sign-out and when
- * the user disables conversation search.
- */
 export async function dropAllConversationSearchIndices(
   dataDir: string,
   options?: {
@@ -302,15 +269,9 @@ export async function dropAllConversationSearchIndices(
   try {
     const { client } = await options.connect();
     await finishPendingConversationSearchDrops(client, dataDir);
-  } catch {
-    // Markers remain on disk for finishPendingConversationSearchDrops on next connection.
-  }
+  } catch {}
 }
 
-/**
- * Sweeps every durable pending-drop marker in `dataDir`. Called once per connection
- * so deletions interrupted by a crash or offline host finish before any query runs.
- */
 export async function finishPendingConversationSearchDrops(
   client: RepoClient,
   dataDir: string
@@ -346,10 +307,6 @@ function projectHit(hit: TextIndexHit): ConversationSearchHit {
   };
 }
 
-/**
- * Projects engine groups to renderer-safe groups carrying only `sessionId` and `messageId`,
- * never engine room ids, and re-verifies every hit against `allowedSessionIds`.
- */
 export function projectConversationSearchGroups(
   groups: readonly TextIndexGroup[],
   allowedSessionIds: ReadonlySet<string>

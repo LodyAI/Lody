@@ -56,9 +56,7 @@ async function stopHost(dataDir: string) {
   }
   try {
     process.kill(pid, 'SIGKILL');
-  } catch {
-    // already exited
-  }
+  } catch {}
 }
 
 afterEach(async () => {
@@ -119,7 +117,9 @@ describe('native conversation search (real engine)', () => {
               status: 'completed',
               rawInput: { cmd: 'SECRET_TOOL_INPUT_TOKEN' },
               rawOutput: { stdout: 'SECRET_TOOL_OUTPUT_TOKEN' },
-              content: [{ type: 'content', content: { type: 'text', text: 'SECRET_TOOL_CONTENT' } }],
+              content: [
+                { type: 'content', content: { type: 'text', text: 'SECRET_TOOL_CONTENT' } },
+              ],
             },
             { type: 'text', text: 'We fixed room_expiry handling in the daemon.' },
             {
@@ -136,7 +136,9 @@ describe('native conversation search (real engine)', () => {
               ],
             },
           ],
-          plan: [{ content: 'TurnLevelPlanMarker entry', status: 'in_progress', priority: 'medium' }],
+          plan: [
+            { content: 'TurnLevelPlanMarker entry', status: 'in_progress', priority: 'medium' },
+          ],
           finished: true,
         },
       ]);
@@ -147,7 +149,6 @@ describe('native conversation search (real engine)', () => {
 
       const allow = new Set(['s1']);
 
-      // User message matches camelCase identifier and Traditional->Simplified Chinese folding
       const camelRes = await queryConversationSearch(client, dataDir, workspaceId, allow, {
         query: 'whenVisible',
       });
@@ -156,10 +157,8 @@ describe('native conversation search (real engine)', () => {
       expect(camelRes.groups[0].hits[0].messageId).toBe('turn-user-1');
       expect(camelRes.groups[0].hits[0].source).toBe('user');
       expect(camelRes.groups[0].hits[0].snippet?.highlights.length).toBeGreaterThan(0);
-      // Verify no engine room id leaks in projected group
       expect('room' in camelRes.groups[0]).toBe(false);
 
-      // Traditional/Simplified folding + single Chinese character substring
       const zhRes = await queryConversationSearch(client, dataDir, workspaceId, allow, {
         query: '繁体中文',
       });
@@ -171,7 +170,6 @@ describe('native conversation search (real engine)', () => {
       });
       expect(singleCharRes.groups).toHaveLength(1);
 
-      // Assistant reply text matches snake_case identifier
       const assistantRes = await queryConversationSearch(client, dataDir, workspaceId, allow, {
         query: 'room_expiry',
       });
@@ -179,7 +177,6 @@ describe('native conversation search (real engine)', () => {
       expect(assistantRes.groups[0].hits[0].messageId).toBe('turn-assistant-1');
       expect(assistantRes.groups[0].hits[0].source).toBe('assistant');
 
-      // Plans match (proposed_plan, plan item, turn-level plan) with source='plan'
       for (const marker of ['ProposedPlanMarker', 'ChecklistPlanMarker', 'TurnLevelPlanMarker']) {
         const planRes = await queryConversationSearch(client, dataDir, workspaceId, allow, {
           query: marker,
@@ -188,7 +185,6 @@ describe('native conversation search (real engine)', () => {
         expect(planRes.groups[0].hits[0].source).toBe('plan');
       }
 
-      // C1: thought and tool calls must NEVER match
       for (const secret of [
         'SECRET_THOUGHT_TOKEN',
         'SECRET_TOOL_TITLE_TOKEN',
@@ -214,7 +210,6 @@ describe('native conversation search (real engine)', () => {
       const { client } = conn;
       await ensureConversationSearchIndex(client, dataDir, workspaceId);
 
-      // s-older: user message with keyword (higher tag weight than assistant)
       await createDocRoom(client, workspaceId, 'session-s-older');
       await commitDocUpdates(client, workspaceId, 'session-s-older', [
         buildSessionSnapshot([
@@ -228,7 +223,6 @@ describe('native conversation search (real engine)', () => {
         ]),
       ]);
 
-      // s-newer: assistant message with keyword (newer timestamp, lower tag weight)
       await createDocRoom(client, workspaceId, 'session-s-newer');
       await commitDocUpdates(client, workspaceId, 'session-s-newer', [
         buildSessionSnapshot([
@@ -242,7 +236,6 @@ describe('native conversation search (real engine)', () => {
         ]),
       ]);
 
-      // s-forbidden: contains keyword, NOT in allow-list
       await createDocRoom(client, workspaceId, 'session-s-forbidden');
       await commitDocUpdates(client, workspaceId, 'session-s-forbidden', [
         buildSessionSnapshot([
@@ -273,7 +266,6 @@ describe('native conversation search (real engine)', () => {
       expect(relevant.groups).toHaveLength(2);
       expect(relevant.groups.some((g) => g.sessionId === 's-forbidden')).toBe(false);
 
-      // Status reports unsynced sessions when readable count > local rooms
       const status = await readConversationSearchStatus(client, dataDir, workspaceId, 5);
       expect(status.enabled).toBe(true);
       expect(status.totalReadableSessions).toBe(5);
@@ -308,16 +300,13 @@ describe('native conversation search (real engine)', () => {
 
       expect(await listConversationSearchWorkspaces(dataDir)).toEqual([workspaceId]);
 
-      // Simulate offline/crash drop: schedule drop without connecting
       await scheduleConversationSearchDrop(dataDir, workspaceId);
       expect(await conversationSearchPendingDropMarker(dataDir, workspaceId).read()).toBe(true);
 
-      // Startup sweep finishes the drop and clears the marker
       await finishPendingConversationSearchDrops(client, dataDir);
       expect(await conversationSearchPendingDropMarker(dataDir, workspaceId).read()).toBe(false);
       expect(await listConversationSearchWorkspaces(dataDir)).toEqual([]);
 
-      // Re-enable & re-index, then disable via setting + dropAll
       await ensureConversationSearchIndex(client, dataDir, workspaceId);
       await client.textIndexFlush(workspaceId, CONVERSATION_SEARCH_INDEX_NAME);
       expect(readConversationSearchEnabled(dataDir)).toBe(true);
@@ -327,7 +316,6 @@ describe('native conversation search (real engine)', () => {
       await dropAllConversationSearchIndices(dataDir, { connect: async () => conn });
       expect(await listConversationSearchWorkspaces(dataDir)).toEqual([]);
 
-      // Queries while disabled return empty with enabled=false and do not recreate the index
       const disabledRes = await queryConversationSearch(
         client,
         dataDir,
@@ -338,7 +326,6 @@ describe('native conversation search (real engine)', () => {
       expect(disabledRes.groups).toEqual([]);
       expect(disabledRes.status.enabled).toBe(false);
 
-      // Direct dropConversationSearchIndex is idempotent
       await dropConversationSearchIndex(client, dataDir, workspaceId);
       expect(await conversationSearchPendingDropMarker(dataDir, workspaceId).read()).toBe(false);
     } finally {
