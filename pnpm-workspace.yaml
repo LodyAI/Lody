@@ -11,10 +11,10 @@ packages:
 catalog:
   vitest: 5.0.2
   '@agentclientprotocol/sdk': ^2.12.0
-  '@better-auth/api-key': 1.6.33
-  '@better-auth/core': 1.6.33
-  '@better-auth/electron': 1.6.33
-  '@convex-dev/better-auth': 0.12.5
+  '@better-auth/api-key': 1.7.29
+  '@better-auth/core': 1.7.29
+  '@better-auth/electron': 1.7.29
+  '@convex-dev/better-auth': 0.13.1
   '@devframes/agentic': 1.0.0
   '@devframes/hub': 1.0.0
   '@devframes/hub-ui': 1.0.0
@@ -41,7 +41,7 @@ catalog:
   '@types/react': 19.2.17
   '@types/react-dom': 19.2.3
   '@vitejs/plugin-react': ^5.2.0
-  better-auth: 1.6.33
+  better-auth: 1.7.29
   better-auth-capacitor: 0.3.6
   better-sqlite3: ^13.0.2
   convex: ^1.33.1
@@ -61,7 +61,7 @@ catalog:
   react: 19.2.0
   react-dom: 19.2.0
   typescript: ^5.9.3
-  undici: ^6.29.1
+  undici: ^6.29.2
   vite: ^8.2.2
   vite-plugin-top-level-await: ^1.6.0
   vite-plugin-wasm: ^3.6.0
@@ -133,7 +133,7 @@ minimumReleaseAgeExclude:
   - '@tsconfig/node22@22.0.6 || 22.0.7'
   - '@eslint/js@10.0.1'
   - '@opencode/codemode@2.2.0'
-  - undici@6.29.1 || 7.30.1 || 8.12.2 || 8.12.3
+  - undici@6.29.2 || 7.30.4 || 8.14.1
   - storybook@10.6.2
   - '@storybook/react@10.6.2'
   - '@storybook/react-vite@10.6.2'
@@ -167,7 +167,7 @@ minimumReleaseAgeExclude:
   - mediabunny@1.61.0
   - pele@1.6.0
   - '@peculiar/asn1-schema@2.10.0'
-  - electron@44.9.3
+  - electron@44.12.1
   - electron-vite@6.0.0-beta.5
   - magic-string@1.4.2
   - rolldown@1.2.11
@@ -248,8 +248,9 @@ onlyBuiltDependencies:
 
 overrides:
   # Align cloud clients with the existing public security floor.
-  electron@44.7.0: 44.9.3
-  '@better-auth/utils': 0.4.2
+  'electron@>=44.0.0 <44.12.1': 44.12.1
+  'cross-spawn@>=7.0.0 <7.1.1': 7.1.1
+  '@better-auth/utils': 0.5.1
   'storybook@>=10.6.0 <10.6.2': 10.6.2
   '@storybook/react@>=10.6.0 <10.6.2': 10.6.2
   '@storybook/react-vite@>=10.6.0 <10.6.2': 10.6.2
@@ -269,9 +270,9 @@ overrides:
   hast-util-from-dom>@types/hast: 3.0.5
   hast-util-to-mdast>@types/hast: 3.0.5
   tsx@4.21.0>esbuild: 0.27.0
-  undici@>=6.23.0 <6.29.1: 6.29.1
-  undici@>=7.18.0 <7.30.1: 7.30.1
-  undici@>=8.0.0 <8.12.2: 8.12.2
+  undici@>=6.23.0 <6.29.2: 6.29.2
+  undici@>=7.18.0 <7.30.4: 7.30.4
+  undici@>=8.0.0 <8.14.1: 8.14.1
   vite@7.3.1>esbuild: 0.27.0
   zod: 4.6.7
 
@@ -283,8 +284,7 @@ packageExtensions:
 packageManagerStrictVersion: true
 
 patchedDependencies:
-  '@better-auth/api-key@1.6.33': patches/@better-auth__api-key@1.6.33.patch
-  '@better-auth/electron@1.6.33': patches/@better-auth__electron@1.6.33.patch
+  '@better-auth/api-key@1.7.29': patches/@better-auth__api-key@1.7.29.patch
   '@lobehub/streamdown@1.4.0': patches/@lobehub__streamdown@1.4.0.patch
   '@loro-dev/sqlite-riverrun@0.3.0': patches/@loro-dev__sqlite-riverrun@0.3.0.patch
   '@pierre/diffs@1.6.1': patches/@pierre__diffs@1.6.1.patch
