@@ -1,8 +1,8 @@
-import { ed25519 } from '@noble/curves/ed25519.js';
 import { Effect, Result } from 'effect';
 import * as Bytes from './bytes';
 import { ContentError } from './errors';
 import { createEncryptionHandle } from './encryption-handle';
+import { wasmEd25519PublicKey } from '../crypto/pq-signature-wasm';
 
 /** Borrowed JS/WASM device capabilities. The Scope owns them; close drains HPKE and wipes owned private bytes. */
 export interface BrowserDevice {
@@ -53,9 +53,10 @@ export const importBrowserDevice = Effect.fnUntraced(function* (input: {
           const signing = new Uint8Array(input.signingPrivate);
           let encryptionHandle: ReturnType<typeof createEncryptionHandle> | undefined;
           try {
-            const publicKey = Result.getOrThrow(
-              Bytes.signingPublicKey(ed25519.getPublicKey(signing))
-            );
+            const rawPublicKey = wasmEd25519PublicKey(signing);
+            if (rawPublicKey === undefined) throw fail('wasm-unavailable');
+            if (!rawPublicKey) throw fail('invalid-private-key');
+            const publicKey = Result.getOrThrow(Bytes.signingPublicKey(rawPublicKey));
             encryptionHandle = createEncryptionHandle(input.encryptionPrivate);
             if (Result.isFailure(encryptionHandle)) throw encryptionHandle.failure;
             const managed = encryptionHandle.success;
