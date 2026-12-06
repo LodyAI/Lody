@@ -262,7 +262,7 @@ describe('LocalProjectControlService.listProjectDirectory', () => {
         name: undefined,
         isDirectory: () => true,
         isSymbolicLink: () => false,
-      } as unknown as fs.Dirent);
+      } as unknown as (typeof entries)[number]);
       return entries;
     });
 

@@ -646,6 +646,14 @@ function ControlledFileTreeView({
         description={
           message ?? t('sessions.codeSession.files.unavailable', 'Files are unavailable.')
         }
+        action={
+          fileProvider ? (
+            <Button variant="secondary" size="small" onClick={providerFileTree.retry}>
+              <RefreshCw {...stylex.props(styles.retryIcon)} />
+              {t('sessions.codeSession.files.retry', 'Try again')}
+            </Button>
+          ) : undefined
+        }
       />
     );
   }

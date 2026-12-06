@@ -149,7 +149,6 @@ describe('workspace watch child', () => {
       },
       onDisconnect: () => {},
       exit: () => {},
-      replanDelayMs: 50,
       readDirectory: () => [{ name: 'src', isDirectory: true }],
       watchFactory: (directory, _options, listener) => {
         openCount += 1;

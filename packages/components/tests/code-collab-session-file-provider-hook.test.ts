@@ -19,7 +19,6 @@ import {
 } from '@lody/shared';
 
 import {
-  materializeCodeCollabV2FileIndexForFileProvider,
   useCodeCollabSessionFileProvider,
   type UseCodeCollabSessionFileProviderResult,
 } from '../src/hooks/use-code-collab-session-file-provider';
@@ -134,64 +133,6 @@ const createRuntime = (overrides: Record<string, unknown>): WorkspaceRuntime => 
   fileIndexCaches.push(cache);
   return { ...runtime, codeCollabFileIndexCache: cache };
 };
-
-describe('materializeCodeCollabV2FileIndexForFileProvider', () => {
-  it('shows a member root at its directory and rebuilds when the mounts change', () => {
-    const fileIndex = {
-      'api/main.go': true as const,
-      '\0lody-root:member:docs/guide.md': {
-        kind: 'file' as const,
-        change: { diff: [2, 0] as [number, number] },
-      },
-    };
-    const mounts = [{ rootId: 'member:docs', memberId: 'docs', mountPath: 'docs' }] as never;
-    const state = materializeCodeCollabV2FileIndexForFileProvider({
-      fileIndex,
-      revision: 1,
-      sourceState: 'live-collaborative',
-      mounts,
-    });
-    expect(state?.files.map((entry) => entry.path)).toEqual(['api/main.go', 'docs/guide.md']);
-    expect(state?.allChanges).toEqual({ 'docs/guide.md': { diff: [2, 0] } });
-    // Same revision, new mounts: the display paths must not be reused.
-    const renamed = materializeCodeCollabV2FileIndexForFileProvider({
-      fileIndex,
-      revision: 1,
-      sourceState: 'live-collaborative',
-      previous: state,
-      mounts: [{ rootId: 'member:docs', memberId: 'docs', mountPath: 'notes' }] as never,
-    });
-    expect(renamed?.files.map((entry) => entry.path)).toContain('notes/guide.md');
-  });
-});
-
-describe('file-index generation replication', () => {
-  it('publishes generation-only updates without replacing legacy file rows', async () => {
-    const flock = new Flock('generation-only');
-    flock.set(['a.ts'], { kind: 'text', change: { diff: [1, 1] } });
-    flock.set(['a.ts', 'v'], { g: 'epoch.1' });
-    flock.commit();
-    const runtime = createRuntime({
-      repo: { openFlockDoc: async () => ({ flock, joinRoom: async () => makeSyncedFlockRoom() }) },
-    });
-    const lease = await runtime.codeCollabFileIndexCache!.acquire('workspace:fi:owner');
-    try {
-      await flushMicrotasks(8);
-      const first = lease.resource.getSnapshot();
-      if (first.status !== 'ready') throw new Error('Index not ready.');
-      expect(first.snapshot.generations).toEqual({ 'a.ts': 'epoch.1' });
-      flock.set(['a.ts', 'v'], { g: 'epoch.2' });
-      flock.commit();
-      const second = lease.resource.getSnapshot();
-      if (second.status !== 'ready') throw new Error('Index not ready.');
-      expect(second.snapshot.generations).toEqual({ 'a.ts': 'epoch.2' });
-      expect(second.snapshot.fileIndex).toBe(first.snapshot.fileIndex);
-      expect(second.snapshot.revision).toBeGreaterThan(first.snapshot.revision);
-    } finally {
-      await lease.release();
-    }
-  });
-});
 
 describe('native file-index reader', () => {
   it('projects the rows main sends exactly as a Flock replica of the same room reads them', async () => {
@@ -341,7 +282,7 @@ describe('useCodeCollabSessionFileProvider', () => {
           machineId,
           userId: 'user-1',
           projectRun: { members: { docs: { access: 'additional', path: 'docs' } } },
-        } as SessionMeta,
+        } as unknown as SessionMeta,
       });
       let state: ReturnType<typeof useSessionDiffSummary> | undefined;
       let provider: UseCodeCollabSessionFileProviderResult['provider'] = null;
@@ -366,19 +307,24 @@ describe('useCodeCollabSessionFileProvider', () => {
       expect(state?.summary.changeFilePaths).toEqual(['docs/unindexed.ts', 'indexed.ts']);
       expect(state?.liveDiffStat).toEqual({ add: 2, del: 0, files: 2 });
       expect(bodyBytes).toBe(0);
+      const activeProvider = provider as UseCodeCollabSessionFileProviderResult['provider'];
       if (!blobs) {
         await act(async () => {
-          expect(await provider?.getAllChangesDiff?.(undefined, 'uncommitted')).toMatchObject({
-            status: 'ready',
-            entries: [{ path: 'indexed.ts' }],
-          });
+          expect(await activeProvider?.getAllChangesDiff?.(undefined, 'uncommitted')).toMatchObject(
+            {
+              status: 'ready',
+              entries: [{ path: 'indexed.ts' }],
+            }
+          );
         });
         expect(state?.summary.changeFilePaths).toEqual(['docs/unindexed.ts', 'indexed.ts']);
         rootUnavailable = true;
         await act(async () => {
-          expect(await provider?.refreshChangedFiles?.()).toMatchObject({ status: 'unavailable' });
+          expect(await activeProvider?.refreshChangedFiles?.()).toMatchObject({
+            status: 'unavailable',
+          });
         });
-        expect(await provider?.listChangedFiles()).toMatchObject({
+        expect(await activeProvider?.listChangedFiles()).toMatchObject({
           files: [{ path: 'docs/unindexed.ts' }, { path: 'indexed.ts' }],
         });
       }
@@ -426,11 +372,12 @@ describe('useCodeCollabSessionFileProvider', () => {
       createElement(
         Provider,
         { store },
-        createElement(
-          SessionAgentFileLinkMenuProvider,
-          { session, workspaceId: 'workspace-1', isVisible: visible },
-          createElement(Candidate)
-        ),
+        createElement(SessionAgentFileLinkMenuProvider, {
+          session,
+          workspaceId: 'workspace-1',
+          isVisible: visible,
+          children: createElement(Candidate),
+        }),
         filesOpen ? createElement(ProviderHarness, { sessionId, machineId, onUpdate }) : null
       );
     render(surface(false));
