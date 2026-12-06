@@ -84,7 +84,7 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   (`MAIN_WINDOW_TITLE_BAR_OVERLAY_HEIGHT`), measured by `--window-caption-*`:
   right-edge headers pad by its width, full-window overlays start below it.
 - The onboarding window must be native Light before its first renderer paint; normal product windows start from the committed theme ([main/AGENTS.md](main/AGENTS.md#startup-theme)).
-  An automatic login launch may suppress the initial product window, but onboarding and deep-link launches must remain visible during normal product use. Unpackaged E2E windows are the exception: they stay hidden unless `LODY_E2E_SHOW_WINDOW=1` and always disable background throttling.
+  An automatic login launch may suppress the initial product window, but onboarding and deep-link launches must remain visible during normal product use. Unpackaged E2E windows are the exception: unless `LODY_E2E_SHOW_WINDOW=1`, they stay hidden (including across `focusMainWindow` / deep-link / warm-window / target presentation), suppress macOS Dock and app activation (`prohibited`), and always disable background throttling.
 - `sessionControl.send` streams intermediate responses on `sessionControl.response`
   keyed by request id. The renderer subscribes before `invoke`, removes the
   listener after settlement, and treats only the final response as completion.

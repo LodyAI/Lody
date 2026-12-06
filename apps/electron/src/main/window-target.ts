@@ -2,6 +2,7 @@ import { app, type BrowserWindow } from 'electron'
 import { IPC_PUSH_CHANNELS, type ElectronWindowTarget } from '@lody/shared/electron-ipc'
 import { setReloadTarget, type ReloadTarget } from './renderer-recovery'
 import { unmarkWarmWindow } from './window-state'
+import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
 
 export function getWindowTargetPath(target: ElectronWindowTarget): string {
   const path = `/${target.workspace}` + (target.sessionId ? `/sessions/${target.sessionId}` : '')
@@ -55,6 +56,7 @@ export function presentWindowTarget(
   const reveal = () => {
     cancel()
     if (window.isDestroyed()) return
+    if (!resolveProcessMainWindowRuntimePolicy(app.isPackaged).showWhenReady) return
     if (window.isMinimized()) window.restore()
     if (!window.isVisible()) window.show()
     app.focus({ steal: true })
