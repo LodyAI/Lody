@@ -217,6 +217,71 @@ describe('portable account pairing requester', () => {
     expect(accepted).toEqual([]);
   });
 
+  it('reuses prefetched historyBatch across admissionSigner and acceptHistory without unbatched history RPCs', async () => {
+    const { f, calls, requester } = fixture();
+    const genesisHash = hex(f.context.genesis.toBytes());
+    const admissionHash = hashRecordBytes(f.records().at(-1)!).toBytes();
+    const initialRecords = f.records().slice(0, -1).map(hex);
+    const deltaRecord = hex(f.records().at(-1)!);
+    let singleHistoryCalls = 0;
+    const batchCalls: Array<readonly { workspaceId: string; after?: string }[]> = [];
+    const listWorkspaces = requester('acc1', {
+      history: () => {
+        singleHistoryCalls += 1;
+        return Effect.fail(new Error('unexpected unbatched history call'));
+      },
+      historyBatch: (items) => {
+        batchCalls.push(items);
+        return Effect.succeed({
+          items: items.map((item) => ({
+            workspaceId: item.workspaceId,
+            status: 'ok' as const,
+            result: item.after
+              ? {
+                  workspaceId: item.workspaceId,
+                  genesisHash,
+                  checkpoint: {
+                    length: f.records().length,
+                    headHash: hex(f.view().head.toBytes()),
+                  },
+                  startIndex: initialRecords.length,
+                  recordsHex: [deltaRecord],
+                  position: 'opaque/final',
+                  nextCursor: null,
+                }
+              : {
+                  workspaceId: item.workspaceId,
+                  genesisHash,
+                  checkpoint: {
+                    length: initialRecords.length,
+                    headHash: hex(
+                      hashRecordBytes(f.records()[initialRecords.length - 1]!).toBytes()
+                    ),
+                  },
+                  startIndex: 0,
+                  recordsHex: initialRecords,
+                  position: 'opaque/initial',
+                  nextCursor: null,
+                },
+          })),
+        });
+      },
+    });
+    const [wsBefore] = await Effect.runPromise(listWorkspaces());
+    await Effect.runPromise(wsBefore!.identity());
+    const [wsAfter] = await Effect.runPromise(listWorkspaces());
+    await Effect.runPromise(wsAfter!.prepareHistoryBatch!(['w1']));
+    const signer = await Effect.runPromise(wsAfter!.admissionSigner(admissionHash));
+    expect(hex(signer)).toBe(hex(f.owner.deviceId.toBytes()));
+    await Effect.runPromise(wsAfter!.acceptHistory(admissionHash, asked(f)));
+    expect(singleHistoryCalls).toBe(0);
+    expect(batchCalls).toEqual([
+      [{ workspaceId: 'w1' }],
+      [{ workspaceId: 'w1', after: 'opaque/initial' }],
+    ]);
+    expect(calls.some((call) => call.kind === 'accept')).toBe(true);
+  });
+
   it('installs an admission still in force that is delivered again for a newer request of the same keys', async () => {
     const f = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
     const laptop = testDevice(12);
