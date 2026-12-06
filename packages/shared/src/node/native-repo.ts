@@ -182,6 +182,72 @@ export const nativeLocalImportOptions = (client: RepoClient, namespace: string) 
  * encrypted content remote). A plaintext namespace has none, and its reads are local.
  */
 const namespaceRemote = new WeakMap<RepoClient, Map<string, string>>();
+const namespaceReceiveHalted = new WeakMap<RepoClient, Map<string, boolean>>();
+const namespaceReceiveHaltEpoch = new WeakMap<RepoClient, Map<string, number>>();
+const namespaceReceiveHaltListeners = new WeakMap<
+  RepoClient,
+  Map<string, Set<(halted: boolean) => void | Promise<void>>>
+>();
+export function isNativeNamespaceReceiveHalted(client: RepoClient, namespace: string): boolean {
+  return namespaceReceiveHalted.get(client)?.get(namespace) === true;
+}
+export function getNativeNamespaceReceiveHaltEpoch(client: RepoClient, namespace: string): number {
+  return namespaceReceiveHaltEpoch.get(client)?.get(namespace) ?? 0;
+}
+export async function setNativeNamespaceReceiveHalted(
+  client: RepoClient,
+  namespace: string,
+  halted: boolean
+): Promise<void> {
+  let byNamespace = namespaceReceiveHalted.get(client);
+  if (!byNamespace) namespaceReceiveHalted.set(client, (byNamespace = new Map()));
+  const wasHalted = byNamespace.get(namespace) === true;
+  if (halted) {
+    byNamespace.set(namespace, true);
+    let epochs = namespaceReceiveHaltEpoch.get(client);
+    if (!epochs) namespaceReceiveHaltEpoch.set(client, (epochs = new Map()));
+    epochs.set(namespace, (epochs.get(namespace) ?? 0) + 1);
+    const listeners = namespaceReceiveHaltListeners.get(client)?.get(namespace);
+    if (listeners) {
+      const pending: Promise<void>[] = [];
+      for (const listener of [...listeners]) {
+        const result = listener(true);
+        if (result && typeof (result as Promise<void>).then === 'function') {
+          pending.push(result as Promise<void>);
+        }
+      }
+      if (pending.length > 0) await Promise.all(pending);
+    }
+  } else {
+    byNamespace.delete(namespace);
+    if (wasHalted) {
+      const listeners = namespaceReceiveHaltListeners.get(client)?.get(namespace);
+      if (listeners) {
+        for (const listener of [...listeners]) {
+          try {
+            void listener(false);
+          } catch {
+            undefined;
+          }
+        }
+      }
+    }
+  }
+}
+export function onNativeNamespaceReceiveHalt(
+  client: RepoClient,
+  namespace: string,
+  listener: (halted: boolean) => void | Promise<void>
+): () => void {
+  let byNamespace = namespaceReceiveHaltListeners.get(client);
+  if (!byNamespace) namespaceReceiveHaltListeners.set(client, (byNamespace = new Map()));
+  let listeners = byNamespace.get(namespace);
+  if (!listeners) byNamespace.set(namespace, (listeners = new Set()));
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 const coldSynced = new WeakMap<RepoClient, Set<string>>();
 export function setNativeNamespaceRemote(
   client: RepoClient,
@@ -226,6 +292,13 @@ function enqueueColdPull(
     const current = batch;
     queueMicrotask(() => {
       if (byTarget?.get(batchKey) === current) byTarget.delete(batchKey);
+      if (
+        isNativeNamespaceReceiveHalted(client, namespace) ||
+        namespaceRemote.get(client)?.get(namespace) !== remoteId
+      ) {
+        current.resolve(false);
+        return;
+      }
       client.syncRooms(namespace, [...current.rooms.values()], remoteId, { pullOnly: true }).then(
         () => current.resolve(true),
         () => current.resolve(false)
@@ -246,6 +319,7 @@ export async function syncNativeColdRooms(
   rooms: readonly RoomKey[],
   options: { once?: boolean; timeoutMs?: number } = {}
 ): Promise<void> {
+  if (isNativeNamespaceReceiveHalted(client, namespace)) return;
   const remoteId = namespaceRemote.get(client)?.get(namespace);
   if (!remoteId) return;
   let synced = coldSynced.get(client);
@@ -260,7 +334,11 @@ export async function syncNativeColdRooms(
       timer = setTimeout(() => resolve(false), options.timeoutMs ?? NATIVE_COLD_SYNC_MS);
     }),
   ]).finally(() => clearTimeout(timer));
-  if (pulled && namespaceRemote.get(client)?.get(namespace) === remoteId)
+  if (
+    pulled &&
+    !isNativeNamespaceReceiveHalted(client, namespace) &&
+    namespaceRemote.get(client)?.get(namespace) === remoteId
+  )
     for (const room of pending) synced.add(key(room));
 }
 
@@ -275,10 +353,11 @@ export async function pullNativeRooms(
   rooms: readonly RoomKey[],
   timeoutMs = NATIVE_COLD_SYNC_MS
 ): Promise<boolean> {
+  if (isNativeNamespaceReceiveHalted(client, namespace)) return false;
   const remoteId = namespaceRemote.get(client)?.get(namespace);
   if (!remoteId) return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
+  const ok = await Promise.race([
     client.syncRooms(namespace, rooms, remoteId, { pullOnly: true }).then(
       (report) => report.blockedRooms === 0,
       () => false
@@ -287,6 +366,7 @@ export async function pullNativeRooms(
       timer = setTimeout(() => resolve(false), timeoutMs);
     }),
   ]).finally(() => clearTimeout(timer));
+  return ok && !isNativeNamespaceReceiveHalted(client, namespace);
 }
 
 /** Whether the namespace's remote is configured and replicating (not paused or refused). */
@@ -534,6 +614,7 @@ type Loader<U> = (
  */
 function observe<U extends Update>(
   client: RepoClient,
+  namespace: string,
   subscribe: (onUpdate: (update: U) => void) => Opening,
   load: Loader<U>,
   onChanges: (update: U) => void,
@@ -549,22 +630,25 @@ function observe<U extends Update>(
     rejectReady = reject;
   });
   ready.catch(() => {});
+  const isHalted = () => isNativeNamespaceReceiveHalted(client, namespace);
   const stopState = client.onConnectionStateChange((state) => {
     if (active && state !== 'connected') onInvalidated();
   });
   const begin = () => {
+    if (!active || isHalted()) return;
     const opening: Opening = subscribe((update) => {
-      if (!active || current !== opening) return;
+      if (!active || current !== opening || isHalted()) return;
       if (update.kind === 'gap') {
         onInvalidated();
         void opening.handle.release().catch(() => {});
         begin();
       } else if (update.kind === 'snapshot') {
-        const isCurrent = () => active && current === opening && loading === pending;
+        const isCurrent = () => active && current === opening && loading === pending && !isHalted();
         const pending = load(update, isCurrent);
         loading = pending;
         void (async () => {
           if (client.connectionState !== 'connected') await client.whenConnected();
+          if (!isCurrent()) return;
           if (await pending.run()) {
             if (loading === pending) loading = undefined;
             resolveReady();
@@ -585,7 +669,36 @@ function observe<U extends Update>(
       if (current === opening) rejectReady(error);
     });
   };
-  begin();
+  const pendingReleases = new Set<Opening>();
+  const drainPendingReleases = async () => {
+    let firstError: unknown;
+    for (const opening of [...pendingReleases]) {
+      try {
+        const result = await opening.handle.release();
+        if (result.status !== 'acknowledged' && result.status !== 'disconnected')
+          throw new Error('native_repo_release_unconfirmed');
+        pendingReleases.delete(opening);
+      } catch (error) {
+        if (firstError === undefined) firstError = error;
+      }
+    }
+    if (firstError !== undefined) throw firstError;
+  };
+  const stopHalt = onNativeNamespaceReceiveHalt(client, namespace, async (halted) => {
+    if (!active) return;
+    if (halted) {
+      loading = undefined;
+      if (current) {
+        pendingReleases.add(current);
+        current = undefined;
+      }
+      await drainPendingReleases();
+    } else if (!current) {
+      begin();
+    }
+  });
+  if (isHalted()) resolveReady();
+  else begin();
   return {
     ready,
     whenVisible: (txId) => {
@@ -595,12 +708,12 @@ function observe<U extends Update>(
     async release() {
       active = false;
       stopState();
-      const opening = current;
-      if (!opening) return;
-      const result = await opening.handle.release();
-      if (result.status !== 'acknowledged' && client.connectionState === 'connected')
-        throw new Error('native_repo_release_unconfirmed');
-      current = undefined;
+      stopHalt();
+      if (current) {
+        pendingReleases.add(current);
+        current = undefined;
+      }
+      await drainPendingReleases();
     },
   };
 }
@@ -619,6 +732,7 @@ export function observeFlock(
 ): FlockObservation {
   return observe<FlockChangesUpdate>(
     client,
+    namespace,
     (onUpdate) =>
       client.beginFlockChangesSubscription(namespace, room, prefix, onUpdate, { snapshot: false }),
     (_update, isCurrent) => {
@@ -680,6 +794,7 @@ export function observeFlockRegisters(
 ): FlockObservation {
   return observe<FlockChangesUpdate>(
     client,
+    namespace,
     (onUpdate) =>
       client.beginFlockChangesSubscription(namespace, room, [], onUpdate, {
         snapshot: false,
@@ -727,6 +842,7 @@ export function observeLoroDoc(
 ): FlockObservation {
   return observe<LoroUpdates>(
     client,
+    namespace,
     (onUpdate) => client.beginLoroUpdatesSubscription(namespace, room, onUpdate),
     (_update, isCurrent) => {
       const buffered: Uint8Array[] = [];
@@ -767,12 +883,14 @@ export function observeLoroPaths(
 ): FlockObservation {
   return observe<LoroPathChanges>(
     client,
+    namespace,
     (onUpdate) => client.beginLoroPathsSubscription(namespace, room, onUpdate),
-    (update) => {
+    (update, isCurrent) => {
       const buffered: LoroPathChange[] = [];
       return {
         buffer: (next) => buffered.push(...next.changes),
         async run() {
+          if (!isCurrent()) return false;
           listener({ kind: 'reset', txId: update.roomTxId });
           if (buffered.length)
             listener({ kind: 'changes', changes: buffered, txId: update.roomTxId });

@@ -135,7 +135,10 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       'status' | 'ingest' | 'executionLedger' | 'executionGeneration' | 'upgradeRequired'
     > &
       Partial<
-        Pick<Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>, 'resolveVerifiedHistoricalHash'>
+        Pick<
+          Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>,
+          'resolveVerifiedHistoricalHash' | 'hasExternalUpgradeHalt'
+        >
       >;
   }) {
     const scope = yield* Effect.scope;
@@ -384,6 +387,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
               return denied('not-authorized');
             const isCurrent = () =>
               !closed &&
+              !(options.runtime.hasExternalUpgradeHalt?.() ?? false) &&
               options.runtime.executionGeneration() === generation &&
               shared.isCurrent() &&
               current({
@@ -449,6 +453,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           principal,
           isCurrent: () =>
             !closed &&
+            !(options.runtime.hasExternalUpgradeHalt?.() ?? false) &&
             options.runtime.executionGeneration() === generation &&
             current({
               wall: clock.currentTimeMillisUnsafe(),
@@ -1131,8 +1136,8 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       /** A reply moved the ledger back. Ordinary grants are unaffected; a later read reopens it. */
       endOutageWindow: endWindow,
       /** A background ledger read counts as a successful read once its callback runs. */
-      beginLatestRead: () => {
-        const started = {
+      beginLatestRead: (startedAt?: { readonly wall: number; readonly monotonic: bigint }) => {
+        const started = startedAt ?? {
           wall: clock.currentTimeMillisUnsafe(),
           monotonic: clock.monotonicTimeNanosUnsafe(),
         };

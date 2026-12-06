@@ -21,6 +21,8 @@ import {
 } from '../native-workspace-meta-ipc';
 import { previewVisualCommentDocSchema } from '../preview-comment-schema';
 import {
+  getNativeNamespaceReceiveHaltEpoch,
+  isNativeNamespaceReceiveHalted,
   MIGRATIONS_ROOM,
   nativeLocalImportOptions,
   nativeRoomEncryption,
@@ -261,13 +263,14 @@ export function createNativeDocs(
       if (legacy)
         await importLegacyDoc(client, namespace, docId, legacy.source, () => legacy.load(docId));
       let first: Uint8Array | undefined;
+      let opened = false;
       const observation = await observeNativeDoc(
         client,
         namespace,
         docId,
         (event) => {
           if (event.kind === 'snapshot') {
-            if (first === undefined) first = event.file;
+            if (!opened && first === undefined) first = event.file;
             else onUpdate(event.file);
           } else if (event.kind === 'changes') {
             for (const update of event.updates) onUpdate(update);
@@ -281,6 +284,7 @@ export function createNativeDocs(
         await observation.release().catch(() => {});
         throw error;
       }
+      opened = true;
       const close = () => observation.release();
       if (!first?.byteLength) return { close };
       return known ? { update: first, close } : { snapshot: first, close };
@@ -313,24 +317,41 @@ export function createNativeRemoteHistoryPort(
   const created = createDocRoom(client, namespace, docId).then(() =>
     syncNativeColdRooms(client, namespace, [room])
   );
+  const assertNotHalted = (startEpoch: number) => {
+    if (
+      isNativeNamespaceReceiveHalted(client, namespace) ||
+      getNativeNamespaceReceiveHaltEpoch(client, namespace) !== startEpoch
+    ) {
+      throw new Error('e2ee_upgrade_required');
+    }
+  };
   const readPathAt = async (path: readonly (string | number)[]) => {
+    const startEpoch = getNativeNamespaceReceiveHaltEpoch(client, namespace);
+    assertNotHalted(startEpoch);
     await created;
+    assertNotHalted(startEpoch);
     try {
       const read = await client.readDoc(namespace, room, [...path]);
+      assertNotHalted(startEpoch);
       return { value: read.value as unknown, roomTxId: read.roomTxId };
     } catch (error) {
       if (!/path not found/.test(String(error))) throw error;
+      assertNotHalted(startEpoch);
       const { roomTxId } = await client.readDocListFields(namespace, room, ['history'], {
         start: 0,
         end: 0,
         fields: [],
       });
+      assertNotHalted(startEpoch);
       return { value: undefined, roomTxId };
     }
   };
   return {
     async readListFields(start, end, fields) {
+      const startEpoch = getNativeNamespaceReceiveHaltEpoch(client, namespace);
+      assertNotHalted(startEpoch);
       await created;
+      assertNotHalted(startEpoch);
       const page = await client.readDocListFields(namespace, room, ['history'], {
         start,
         ...(end !== undefined ? { end } : {}),
@@ -349,6 +370,7 @@ export function createNativeRemoteHistoryPort(
           ...(field.omit?.length ? { omit: field.omit.map((path) => [...path]) } : {}),
         })),
       });
+      assertNotHalted(startEpoch);
       return { len: page.len, start: page.start, rows: page.rows, roomTxId: page.roomTxId };
     },
     readPathAt,
@@ -372,16 +394,24 @@ export function createNativeRemoteHistoryPort(
       return { frontiers: (await client.inspectDocCausal(namespace, room)).frontiers };
     },
     observePaths(listener) {
+      let stopped = false;
       const observation = (async () => {
         await created;
+        if (stopped) {
+          return { ready: Promise.resolve(), release: async () => undefined };
+        }
         return observeLoroPaths(client, namespace, room, (event) => {
+          if (stopped) return;
           if (event.kind === 'reset') listener({ kind: 'reset' });
           else if (event.kind === 'changes') listener({ kind: 'changes', changes: event.changes });
         });
       })();
       return {
         ready: observation.then((handle) => handle.ready),
-        close: () => void observation.then((handle) => handle.release()).catch(() => {}),
+        close: () => {
+          stopped = true;
+          void observation.then((handle) => handle.release()).catch(() => {});
+        },
       };
     },
   };
