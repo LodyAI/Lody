@@ -451,6 +451,19 @@ describe('composite control signature (RFC 10073 id-MLDSA65-ECDSA-P384-SHA512)',
       expect(verifySpy.mock.calls.length).toBe(verifiesAfterFirst + 1);
       await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, m2, s2));
       expect(verifySpy.mock.calls.length).toBe(verifiesAfterFirst + 1);
+      resetPqSignatureWasmForTests();
+      providePqSignatureWasmModule(
+        new WebAssembly.Module(Uint8Array.of(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00))
+      );
+      try {
+        expect(await failureCode(verifyComposite(k.controlPublicKey, LEDGER_CTX, m2, s2))).toBe(
+          'native-unavailable'
+        );
+        const syncRes = verifyCompositeSync(k.controlPublicKey, LEDGER_CTX, m2, s2);
+        expect(Result.isFailure(syncRes) && syncRes.failure.code).toBe('native-unavailable');
+      } finally {
+        resetPqSignatureWasmForTests();
+      }
     } finally {
       importSpy.mockRestore();
       verifySpy.mockRestore();
