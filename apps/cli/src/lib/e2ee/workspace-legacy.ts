@@ -49,7 +49,10 @@ import type {
   LocalMachineRpcRequest,
   LocalMachineRpcResponse,
 } from '@lody/shared/local-machine-rpc';
-import { makeVerifiedExecutionIntent } from './execution-intent-verification';
+import {
+  makeVerifiedExecutionIntent,
+  verifyEncryptedUserPrimaryContent,
+} from './execution-intent-verification';
 import { Bytes as IntentBytes } from '@lody/e2ee-core/protocol';
 import {
   E2EE_INTENT_KIND,
@@ -1088,6 +1091,7 @@ async function openWorkspaceOwned(
   let clientLossAuthority:
     | { view: import('@lody/e2ee-core/protocol').LedgerView; generation: number }
     | undefined;
+  let latestVerifiedLedgerState: import('@lody/e2ee-core/protocol').LedgerState | undefined;
   let onUnknownClaimHook: (() => void) | undefined;
   let onVerifiedLedgerRetryHook: (() => void) | undefined;
   const opened = await run(
@@ -1483,6 +1487,7 @@ async function openWorkspaceOwned(
           view: import('@lody/e2ee-core/protocol').LedgerView,
           generation: number
         ) => {
+          latestVerifiedLedgerState = view.inspectState();
           if (daemonLossProbeEnabled) {
             clientLossAuthority = { view, generation };
             daemonLossObserver.changed();
@@ -3197,6 +3202,28 @@ async function openWorkspaceOwned(
             epochPhase: epochTransition.phase(),
           })),
     refresh: () => refreshInBackground(),
+    verifyEncryptedUserPrimary: (input: {
+      readonly sessionId: string;
+      readonly businessId: string;
+      readonly content: Record<string, unknown>;
+      readonly targetMachineId?: string;
+    }): boolean => {
+      if (closed || !latestVerifiedLedgerState) return false;
+      const selfMachineId =
+        deviceByTransportKey(latestVerifiedLedgerState, opened.signingPublicKey)?.machineId ??
+        options.machineId;
+      const targetMachineId = input.targetMachineId ?? selfMachineId;
+      if (!targetMachineId) return false;
+      return verifyEncryptedUserPrimaryContent({
+        state: latestVerifiedLedgerState,
+        genesis: intentGenesis,
+        workspaceId: options.workspaceId,
+        targetMachineId,
+        sessionId: input.sessionId,
+        businessId: input.businessId,
+        content: input.content,
+      });
+    },
     attachNativeEngine,
     /** Actual terminal cleanup receipt; owner close itself never waits for its caller. */
     removalCleanup: () => removalReceipt ?? Promise.resolve(),
