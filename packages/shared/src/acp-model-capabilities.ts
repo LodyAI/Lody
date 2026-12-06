@@ -67,17 +67,24 @@ const parseModels = (value: unknown): Record<string, AcpModelControls> | undefin
 };
 
 /**
- * Reads the adapter's `_meta.lody.modelCapabilities` v1 declaration from a
- * session response. Unknown versions and malformed declarations are ignored
- * whole: a partial read would present a model's missing entry as "unsupported".
+ * Reads the adapter's `_meta.lody.modelCapabilities` (or V2
+ * `_meta['ai.lody/model_capabilities']`) v1 declaration from a session
+ * response. Unknown versions and malformed declarations are ignored whole: a
+ * partial read would present a model's missing entry as "unsupported".
  */
 export const readAcpModelCapabilitiesMeta = (
   sessionResponse: unknown
 ): Record<string, AcpModelControls> | undefined => {
   if (!isRecord(sessionResponse) || !isRecord(sessionResponse._meta)) return undefined;
+  const v2Declaration = sessionResponse._meta['ai.lody/model_capabilities'];
   const lody = sessionResponse._meta.lody;
-  if (!isRecord(lody) || !isRecord(lody.modelCapabilities)) return undefined;
-  const declaration = lody.modelCapabilities;
+  const declaration =
+    v2Declaration !== undefined
+      ? v2Declaration
+      : isRecord(lody)
+        ? lody.modelCapabilities
+        : undefined;
+  if (!isRecord(declaration)) return undefined;
   return declaration.version === 1 ? parseModels(declaration.models) : undefined;
 };
 

@@ -159,7 +159,9 @@ const mapV2DiffToCanonical = (diff: v2.Diff): CanonicalDiff => {
   };
 };
 
-const mapV2ToolContentBlock = (rawBlock: v2.ToolCallContent): DomainToolCallContentBlock | null => {
+export const mapV2ToolContentBlock = (
+  rawBlock: v2.ToolCallContent
+): DomainToolCallContentBlock | null => {
   const block = asKnownV2(rawBlock);
   if (block.type === 'content') {
     return {
@@ -821,7 +823,7 @@ export const mapV2NegotiatedCapabilities = (args: {
       args.lodyCapabilities,
       caps?._meta as Record<string, unknown> | null | undefined,
       {
-        sessionConfigSeed: false,
+        sessionConfigSeed: true,
         acknowledgedSteerLegacy: false,
         sessionActivityLegacy: false,
         subagentEventsLegacy: false,

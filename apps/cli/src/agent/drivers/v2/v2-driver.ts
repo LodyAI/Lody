@@ -394,7 +394,7 @@ export const assembleV2SessionPorts = (args: {
         worktreeProject: params.worktreeProject,
         modelId: params.modelId,
         configOptionValues: params.initialConfigValues,
-        includeSessionConfigInMeta: !capabilities.session.optionsProbe,
+        includeSessionConfigInMeta: true,
       });
       const initialConfigOptions = encodeInitialConfigOptionsForV2(
         params.initialConfigValues,
@@ -429,7 +429,7 @@ export const assembleV2SessionPorts = (args: {
               worktreeProject: params.worktreeProject,
               modelId: params.modelId,
               configOptionValues: params.initialConfigValues,
-              includeSessionConfigInMeta: !capabilities.session.optionsProbe,
+              includeSessionConfigInMeta: true,
             });
             const initialConfigOptions = encodeInitialConfigOptionsForV2(
               params.initialConfigValues,
@@ -491,7 +491,7 @@ export const assembleV2SessionPorts = (args: {
               forkAtTurnId: params.cursorId ? undefined : params.forkAtTurnId,
               modelId: params.modelId,
               configOptionValues: params.initialConfigValues,
-              includeSessionConfigInMeta: !capabilities.session.optionsProbe,
+              includeSessionConfigInMeta: true,
             });
             const res = await connection.forkSession(
               {
@@ -586,6 +586,7 @@ export const assembleV2SessionPorts = (args: {
             return {
               configOptions: mapV2ConfigOptions(res.configOptions),
               availableCommands: mapV2AvailableCommands(res.availableCommands),
+              ...(isPlainRecord(res._meta) ? { rawMeta: res._meta } : {}),
             };
           },
         }
