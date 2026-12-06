@@ -2,12 +2,14 @@ import { Chunk, Context, Effect, Layer, Result } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join as joinPath } from 'node:path';
-import { LedgerFeed } from '../../src/index';
+import { LedgerFeed, VerifiedLedger } from '../../src/index';
 import {
   LedgerFeedSource,
   LedgerFeedStore,
   LedgerJoinSource,
   LedgerLogError,
+  LedgerPinStore,
+  LedgerViewSource,
   WorkspaceScope,
 } from '../../src/services';
 import { joinFromAnchor, rejoinFromAnchor } from '../../src/internal/ledger/join';
@@ -733,5 +735,68 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
         rmSync(dir, { recursive: true, force: true });
       }
     }, 120_000);
+
+    it('clears a durable upgradeRequired halt when an upgraded client completes an endorsed checkpoint join past the halt position', async () => {
+      const atCheckpoint = Result.getOrThrow(
+        await run(
+          joinFromAnchor({
+            kind: 'checkpoint',
+            genesis,
+            position: 129,
+            checkpointHash: hashOf(129),
+          })
+        )
+      );
+      expect(atCheckpoint.view.verification).toBe('endorsed-snapshot');
+      expect(atCheckpoint.view.historyStart).toBe(128);
+      const dir = mkdtempSync(joinPath(tmpdir(), 'lody-halt-clear-checkpoint-'));
+      try {
+        const scopeLayer = Layer.succeed(WorkspaceScope, { genesis });
+        const pinLayer = sqliteLedgerPinStore({
+          path: joinPath(dir, 'pin.sqlite'),
+          mode: 'create',
+        }).pipe(Layer.provide(scopeLayer));
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const ctx = yield* Layer.build(
+                VerifiedLedger.layer.pipe(
+                  Layer.provideMerge(scopeLayer),
+                  Layer.provideMerge(pinLayer),
+                  Layer.provide(
+                    Layer.succeed(LedgerViewSource, {
+                      current: () => Effect.succeed(atCheckpoint.view),
+                    })
+                  )
+                )
+              );
+              const pins = Context.get(ctx, LedgerPinStore);
+              const verified = Context.get(ctx, VerifiedLedger);
+              const olderHalt = {
+                position: 50,
+                head: Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x55))),
+              };
+              yield* pins.upgradeRequired.record(olderHalt);
+              expect(yield* verified.upgradeRequired()).toBe(50);
+
+              const current = yield* verified.current();
+              expect(current.length).toBe(130);
+              expect(yield* verified.upgradeRequired()).toBeNull();
+
+              const futureHalt = {
+                position: 129,
+                head: Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x77))),
+              };
+              yield* pins.upgradeRequired.record(futureHalt);
+              const blocked = yield* Effect.result(verified.current());
+              expect(Result.isFailure(blocked) && blocked.failure.reason).toBe('upgrade-required');
+              expect(yield* verified.upgradeRequired()).toBe(129);
+            })
+          )
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });

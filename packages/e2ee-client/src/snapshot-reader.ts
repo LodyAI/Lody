@@ -1,4 +1,4 @@
-import { Data, Effect, Result } from 'effect';
+import { Cause, Data, Deferred, Effect, Exit, Result } from 'effect';
 import {
   E2EE_SNAPSHOT_CLI_TOKEN_HEADER,
   E2EE_SNAPSHOT_CREDENTIAL_HEADER,
@@ -215,14 +215,7 @@ export const readSnapshotManifest = (
     )
   );
 
-/**
- * Streams chunk `download.next()` and accepts it: the body may not exceed that chunk's exact
- * length, and every received byte is charged to the download first, so a rejected or aborted
- * chunk still counts and the read stops once the download's limit is spent. A chunk the remaining
- * limit cannot cover is refused before any request. Interruption aborts the request and charges
- * nothing further.
- */
-export const readSnapshotChunk = (access: SnapshotRouteAccess, download: SnapshotDownload) =>
+const readSnapshotChunkBytes = (access: SnapshotRouteAccess, download: SnapshotDownload) =>
   Effect.suspend(() => {
     const index = download.next();
     if (download.remaining() < download.chunkLength(index)) return Effect.fail(failed('oversize'));
@@ -239,7 +232,222 @@ export const readSnapshotChunk = (access: SnapshotRouteAccess, download: Snapsho
       Effect.flatMap((chunk) =>
         Effect.fromResult(
           Result.mapError(download.accept(index, chunk), (error) => failed('invalid', error.code))
-        )
+        ).pipe(Effect.as(chunk))
       )
     );
   });
+
+/**
+ * Streams chunk `download.next()` and accepts it: the body may not exceed that chunk's exact
+ * length, and every received byte is charged to the download first, so a rejected or aborted
+ * chunk still counts and the read stops once the download's transfer cap is spent. A chunk the
+ * remaining cap cannot cover is refused before any request. Interruption aborts the request and
+ * charges nothing further.
+ */
+export const readSnapshotChunk = (access: SnapshotRouteAccess, download: SnapshotDownload) =>
+  readSnapshotChunkBytes(access, download).pipe(Effect.asVoid);
+
+const MAX_CACHED_SNAPSHOTS = 8;
+const MAX_CACHED_CHUNK_BYTES = 32 * 1024 * 1024;
+const MAX_CHUNK_ATTEMPTS = 3;
+
+const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+};
+
+/** Reusable bounded snapshot downloader with verified-chunk LRU resume and non-tightening coalescing. */
+export interface SnapshotDownloader {
+  readonly download: (input: {
+    readonly key: string;
+    readonly access: SnapshotRouteAccess;
+    readonly expectedStateDigest: Uint8Array;
+    readonly budget: number;
+    readonly guard?: () => Effect.Effect<void, SnapshotReadError>;
+  }) => Effect.Effect<Uint8Array<ArrayBuffer>, SnapshotReadError>;
+  readonly clear: () => void;
+}
+
+/**
+ * Creates a snapshot downloader shared by a client session. Verified chunks are cached in a
+ * bounded LRU for resumability across retries; failures never poison the cache, each retry
+ * starts with a fresh transfer cap, and concurrent callers never tighten an in-flight download.
+ */
+export function createSnapshotDownloader(): SnapshotDownloader {
+  type PartialCache = {
+    readonly manifest: SnapshotManifestV7;
+    readonly chunks: Map<number, Uint8Array<ArrayBuffer>>;
+    bytes: number;
+  };
+  const verifiedCache = new Map<string, PartialCache>();
+  const inFlight = new Map<
+    string,
+    {
+      readonly budget: number;
+      readonly done: Deferred.Deferred<Uint8Array<ArrayBuffer>, SnapshotReadError>;
+    }
+  >();
+  let totalCachedBytes = 0;
+
+  const deleteCached = (key: string) => {
+    const existing = verifiedCache.get(key);
+    if (!existing) return;
+    totalCachedBytes -= existing.bytes;
+    verifiedCache.delete(key);
+  };
+
+  const evictCache = () => {
+    while (verifiedCache.size > MAX_CACHED_SNAPSHOTS || totalCachedBytes > MAX_CACHED_CHUNK_BYTES) {
+      const oldest = verifiedCache.keys().next().value;
+      if (oldest === undefined) break;
+      deleteCached(oldest);
+    }
+  };
+
+  const touchCache = (key: string, entry: PartialCache) => {
+    verifiedCache.delete(key);
+    verifiedCache.set(key, entry);
+    evictCache();
+  };
+
+  const cacheChunk = (
+    key: string,
+    manifest: SnapshotManifestV7,
+    index: number,
+    chunk: Uint8Array<ArrayBuffer>
+  ) => {
+    let entry = verifiedCache.get(key);
+    if (!entry || !bytesEqual(entry.manifest.stateDigest, manifest.stateDigest)) {
+      deleteCached(key);
+      entry = { manifest, chunks: new Map(), bytes: 0 };
+    }
+    const prev = entry.chunks.get(index);
+    if (!prev) {
+      entry.chunks.set(index, chunk);
+      entry.bytes += chunk.byteLength;
+      totalCachedBytes += chunk.byteLength;
+    }
+    touchCache(key, entry);
+  };
+
+  const runDownload = (input: {
+    readonly key: string;
+    readonly access: SnapshotRouteAccess;
+    readonly expectedStateDigest: Uint8Array;
+    readonly budget: number;
+    readonly guard?: () => Effect.Effect<void, SnapshotReadError>;
+  }): Effect.Effect<Uint8Array<ArrayBuffer>, SnapshotReadError> =>
+    Effect.gen(function* () {
+      const checkGuard = () => (input.guard ? input.guard() : Effect.void);
+      yield* checkGuard();
+
+      const cached = verifiedCache.get(input.key);
+      let manifest: SnapshotManifestV7;
+      let download: SnapshotDownload;
+      if (cached && bytesEqual(cached.manifest.stateDigest, input.expectedStateDigest)) {
+        if (cached.manifest.totalBytes > input.budget) return yield* failed('oversize');
+        manifest = cached.manifest;
+        download = yield* Effect.fromResult(
+          Result.mapError(
+            makeSnapshotDownload(manifest, input.expectedStateDigest, input.budget),
+            (error) => failed(error.code === 'oversize' ? 'oversize' : 'invalid', error.code)
+          )
+        );
+        touchCache(input.key, cached);
+        while (download.next() < manifest.totalChunks) {
+          const nextChunk = cached.chunks.get(download.next());
+          if (!nextChunk) break;
+          const accepted = download.accept(download.next(), nextChunk);
+          if (Result.isFailure(accepted)) {
+            deleteCached(input.key);
+            break;
+          }
+        }
+      } else {
+        const started = yield* readSnapshotManifest(
+          input.access,
+          input.budget,
+          input.expectedStateDigest
+        );
+        manifest = started.manifest;
+        download = started.download;
+      }
+
+      while (download.next() < manifest.totalChunks) {
+        yield* checkGuard();
+        const index = download.next();
+        const cachedChunk = verifiedCache.get(input.key)?.chunks.get(index);
+        if (cachedChunk) {
+          const accepted = download.accept(index, cachedChunk);
+          if (Result.isSuccess(accepted)) continue;
+          deleteCached(input.key);
+        }
+        let lastError: SnapshotReadError | undefined;
+        let fetched = false;
+        for (let attemptIndex = 0; attemptIndex < MAX_CHUNK_ATTEMPTS; attemptIndex++) {
+          yield* checkGuard();
+          const result = yield* Effect.result(readSnapshotChunkBytes(input.access, download));
+          if (Result.isSuccess(result)) {
+            cacheChunk(input.key, manifest, index, result.success);
+            fetched = true;
+            break;
+          }
+          lastError = result.failure;
+          const retryable =
+            (lastError.code === 'unavailable' || lastError.code === 'truncated') &&
+            attemptIndex + 1 < MAX_CHUNK_ATTEMPTS &&
+            download.remaining() >= download.chunkLength(index);
+          if (!retryable) break;
+        }
+        if (!fetched) return yield* lastError ?? failed('unavailable');
+      }
+
+      yield* checkGuard();
+      const bytes = yield* Effect.fromResult(
+        Result.mapError(download.complete(), (error) => failed('invalid', error.code))
+      );
+      deleteCached(input.key);
+      return bytes;
+    });
+
+  return {
+    download: (input) =>
+      Effect.gen(function* () {
+        if (input.guard) yield* input.guard();
+        const running = inFlight.get(input.key);
+        if (running && running.budget >= input.budget) {
+          const bytes = yield* Deferred.await(running.done);
+          if (input.guard) yield* input.guard();
+          if (bytes.byteLength > input.budget) return yield* failed('oversize');
+          return bytes;
+        }
+        if (running) {
+          return yield* runDownload(input);
+        }
+        const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, SnapshotReadError>();
+        const entry = { budget: input.budget, done };
+        inFlight.set(input.key, entry);
+        return yield* runDownload(input).pipe(
+          Effect.onExit((exit) =>
+            Effect.suspend(() => {
+              if (inFlight.get(input.key) === entry) inFlight.delete(input.key);
+              if (Exit.isSuccess(exit)) {
+                return Deferred.succeed(done, exit.value).pipe(Effect.asVoid);
+              }
+              const squashed = Cause.squash(exit.cause);
+              return Deferred.fail(
+                done,
+                squashed instanceof SnapshotReadError ? squashed : failed('unavailable')
+              ).pipe(Effect.asVoid);
+            })
+          )
+        );
+      }),
+    clear: () => {
+      verifiedCache.clear();
+      inFlight.clear();
+      totalCachedBytes = 0;
+    },
+  };
+}
