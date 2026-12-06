@@ -23,8 +23,10 @@ export {
   collectHydratedRange,
   countUserTurns,
   findLastIndex,
+  isLatestAssistantForkBlockedByAgentSwitch,
   loadedStart,
   resolveActiveAssistantTurnIdFromIndex,
+  resolveInFlightTurnAgentConfigId,
   resolveLastAssistantTurnIds,
   resolveTailStart,
 } from './index-queries';

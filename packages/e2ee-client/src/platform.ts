@@ -1,5 +1,10 @@
 import { Context, type Effect, type Layer } from 'effect';
-import type { E2eeWorkflows, LedgerView, WorkspaceInvitationSnapshot } from '@lody/e2ee-core';
+import type {
+  E2eeWorkflows,
+  LedgerJoin,
+  LedgerView,
+  WorkspaceInvitationSnapshot,
+} from '@lody/e2ee-core';
 import type { RetainedLedgerState } from '@lody/e2ee-core/protocol';
 import {
   ClientKeyCustody,
@@ -9,6 +14,7 @@ import {
   ClientPairingOriginalStore,
   DeviceIdentity,
   WorkspaceScope,
+  LedgerJoinSource,
   LedgerSync,
   LedgerLog,
   LedgerPinStore,
@@ -45,6 +51,7 @@ export type PersonalApproval = {
 } & (
   | { readonly kind: 'snapshot'; readonly invitation: WorkspaceInvitationSnapshot }
   | { readonly kind: 'history'; readonly pages: PersonalHistoryPages }
+  | { readonly kind: 'checkpoint'; readonly origin: LedgerJoin['origin'] }
   | { readonly kind: 'retained'; readonly state: RetainedLedgerState; readonly offset: string }
 );
 /** Ledger owners remain independent of key I/O. Preserve the existing origin, exact suffix and rollback pin across incarnations. */
@@ -212,6 +219,8 @@ export class PersonalHostRemote extends Context.Service<
     /** Full signed originals for qualifying an already approved snapshot's prefix.
      * The credential is borrowed only through settlement; pages never grant admission. */
     history?(credential: Uint8Array): Effect.Effect<PersonalHistoryPages, unknown>;
+    /** Positional history and streamed checkpoint snapshot routes for `joinFromAnchor`. */
+    joinSource?(credential: Uint8Array): LedgerJoinSource['Service'];
   }
 >()('@lody/e2ee-client/Remote') {}
 

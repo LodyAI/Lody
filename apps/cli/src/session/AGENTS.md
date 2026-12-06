@@ -2,8 +2,8 @@
 
 `CLAUDE.md` links here; edit this file.
 
-The 1,380-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
-and the isolation of Roost reads alongside authorization and execution boundaries.
+The 1,470-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
+and the isolation of Roost reads alongside authorization, execution, and handover boundaries.
 
 [Docs](README.md); [worktree rules](worktree/AGENTS.md).
 
@@ -140,6 +140,7 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   turn, waits for release, then commits history/meta. Its barrier excludes queue promotion,
   dispatch and steer. Keep the queue, User attribution/config/attachments; use new turn/ACP ids.
   Never replay transcript or roll back files.
+- [Mid-session agent switches](README.md#mid-session-agent-switch-handover) use session-agent-switch.ts Effect v4 preparation, runPromptWithHandover, and HandoverWriteFence. Validate targets, sync, and Automation native-session locks before retiring live runtimes; reuse matching live processes on clear_stale_marker; persist switched meta before writing agent_switched notices; and disable stale-ACP auto-retry on handovers or transport_ambiguous. Persist prompt_submitted before prompting, reverting provable non-submission with bounded notSubmittedAcpSessionIds flushes.
 
 ## Access
 

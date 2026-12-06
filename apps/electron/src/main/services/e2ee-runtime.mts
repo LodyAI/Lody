@@ -493,17 +493,23 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       })
       const openingObservation = observed ? yield* readObservation(observed) : undefined
       const invitation = creation.invitation
+      const checkpointOrigin =
+        'checkpointOrigin' in creation ? creation.checkpointOrigin : undefined
       const retainedOrigin = 'retainedOrigin' in creation ? creation.retainedOrigin : undefined
-      const initialOrigin: Parameters<typeof LedgerFeed.layer>[0]['origin'] = invitation
-        ? { kind: 'snapshot', snapshot: invitation.snapshot }
-        : retainedOrigin
-          ? { kind: 'retained', state: retainedOrigin.state, offset: retainedOrigin.offset }
-          : { kind: 'genesis', record: creation.record }
-      const initialPoint = invitation
-        ? { head: invitation.view.head, length: invitation.view.length }
-        : retainedOrigin
-          ? { head: retainedOrigin.view.head, length: retainedOrigin.view.length }
-          : { head: hashRecordBytes(creation.record), length: 1 }
+      const initialOrigin: Parameters<typeof LedgerFeed.layer>[0]['origin'] = checkpointOrigin
+        ? checkpointOrigin.origin
+        : invitation
+          ? { kind: 'snapshot', snapshot: invitation.snapshot }
+          : retainedOrigin
+            ? { kind: 'retained', state: retainedOrigin.state, offset: retainedOrigin.offset }
+            : { kind: 'genesis', record: creation.record }
+      const initialPoint = checkpointOrigin
+        ? { head: checkpointOrigin.view.head, length: checkpointOrigin.view.length }
+        : invitation
+          ? { head: invitation.view.head, length: invitation.view.length }
+          : retainedOrigin
+            ? { head: retainedOrigin.view.head, length: retainedOrigin.view.length }
+            : { head: hashRecordBytes(creation.record), length: 1 }
       const initialCount = initialPoint.length
       const directory = join(options.directory, 'workspaces', workspaceId)
       yield* Effect.tryPromise({
@@ -564,6 +570,65 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                 connection.exec('ROLLBACK')
                 connection.close()
                 throw cause
+              }
+            }
+            if (checkpointOrigin) {
+              const seeded: Array<{ position: number; record: Uint8Array; locator?: string }> = []
+              if (checkpointOrigin.origin.kind === 'genesis') {
+                const suffix = checkpointOrigin.origin.suffix
+                if (suffix) {
+                  suffix.records.forEach((rec, index) => {
+                    seeded.push({
+                      position: 1 + index,
+                      record: rec,
+                      ...(index === suffix.records.length - 1 ? { locator: suffix.offset } : {})
+                    })
+                  })
+                }
+              } else {
+                const { join, offset, suffix } = checkpointOrigin.origin.checkpoint
+                seeded.push({
+                  position: join.position,
+                  record: join.checkpointRecord,
+                  ...(!suffix || suffix.records.length === 0 ? { locator: offset } : {})
+                })
+                if (suffix) {
+                  suffix.records.forEach((rec, index) => {
+                    seeded.push({
+                      position: join.position + 1 + index,
+                      record: rec,
+                      ...(index === suffix.records.length - 1 ? { locator: suffix.offset } : {})
+                    })
+                  })
+                }
+              }
+              if (seeded.length) {
+                connection.exec('BEGIN IMMEDIATE')
+                try {
+                  for (const item of seeded) {
+                    const prior = connection
+                      .prepare('SELECT record FROM records WHERE position=?')
+                      .get(item.position)
+                    if (
+                      prior &&
+                      (!(prior.record instanceof Uint8Array) ||
+                        hex(prior.record) !== hex(item.record))
+                    )
+                      throw fail('local-evidence-conflict')
+                    connection
+                      .prepare('INSERT OR IGNORE INTO records(position,record) VALUES(?,?)')
+                      .run(item.position, item.record)
+                    if (item.locator)
+                      connection
+                        .prepare('UPDATE records SET locator=COALESCE(locator,?) WHERE position=?')
+                        .run(item.locator, item.position)
+                  }
+                  connection.exec('COMMIT')
+                } catch (cause) {
+                  connection.exec('ROLLBACK')
+                  connection.close()
+                  throw cause
+                }
               }
             }
             connection
@@ -721,27 +786,42 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           import('@lody/e2ee-core/protocol').LedgerView,
           unknown
         > =>
-          invitation
+          checkpointOrigin
             ? extendLedgerEffect(
-                invitation.view,
+                checkpointOrigin.view,
                 rows()
                   .filter((row) => row.position >= initialCount)
                   .map((row) => row.record),
                 endpoint
               )
-            : retainedOrigin
+            : invitation
               ? extendLedgerEffect(
-                  retainedOrigin.view,
+                  invitation.view,
                   rows()
                     .filter((row) => row.position >= initialCount)
                     .map((row) => row.record),
                   endpoint
                 )
-              : verifyLedgerEffect({
-                  anchor: genesis,
-                  records: rows().map((row) => row.record),
-                  checkpoint: endpoint
-                })
+              : retainedOrigin
+                ? extendLedgerEffect(
+                    retainedOrigin.view,
+                    rows()
+                      .filter((row) => row.position >= initialCount)
+                      .map((row) => row.record),
+                    endpoint
+                  )
+                : verifyLedgerEffect({
+                    anchor: genesis,
+                    records: rows().map((row) => row.record),
+                    checkpoint: endpoint
+                  })
+        const checkpointOffset =
+          checkpointOrigin?.origin.kind === 'checkpoint'
+            ? (checkpointOrigin.origin.checkpoint.suffix?.offset ??
+              checkpointOrigin.origin.checkpoint.offset)
+            : checkpointOrigin?.origin.kind === 'genesis'
+              ? (checkpointOrigin.origin.suffix?.offset ?? null)
+              : null
         const currentLocator = () => {
           const row = db
             .prepare(
@@ -750,7 +830,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             .get()
           return typeof row?.locator === 'string'
             ? row.locator
-            : (invitation?.snapshot.offset ?? retainedOrigin?.offset ?? null)
+            : (checkpointOffset ?? invitation?.snapshot.offset ?? retainedOrigin?.offset ?? null)
         }
         // Core calls append only after authenticating the complete page. Persist
         // its originals first so a crash can never leave the pin ahead of them.
@@ -814,10 +894,26 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.gen(function* () {
             if (!/^[a-z0-9-]+\.sqlite$/.test(name)) return yield* fail('corrupt')
             const feedScope = yield* Scope.make()
+            const suffixRecords =
+              origin.kind === 'checkpoint'
+                ? (origin.checkpoint.suffix?.records ?? [])
+                : origin.kind === 'genesis'
+                  ? (origin.suffix?.records ?? [])
+                  : []
+            const suffixBytes = suffixRecords.reduce((sum, rec) => sum + rec.byteLength, 0)
+            const originBudget = Math.min(
+              1_000_000_000,
+              (origin.kind === 'checkpoint' ? origin.checkpoint.join.snapshot.byteLength : 0) +
+                suffixBytes +
+                64 * 1024 * 1024
+            )
             const layer = LedgerFeed.layer({
               origin,
               expected,
-              budget: { maxRecords: 1_000_000, maxBytes: 64 * 1024 * 1024 }
+              budget: {
+                maxRecords: Math.max(1_000_000, suffixRecords.length),
+                maxBytes: Math.max(64 * 1024 * 1024, originBudget)
+              }
             }).pipe(
               Layer.provideMerge(journaledFeedStore(name)),
               Layer.provideMerge(
@@ -1747,9 +1843,19 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                   )
                   .all(page.startIndex, page.startIndex + overlap) as unknown as HistoryRow[]
             )
+            const floor =
+              checkpointOrigin?.origin.kind === 'checkpoint'
+                ? checkpointOrigin.origin.checkpoint.join.position
+                : 0
+            const expectedKnown = Math.max(
+              0,
+              Math.min(length, start) - Math.max(page.startIndex, floor)
+            )
             if (
-              known.length !== overlap ||
-              known.some((row, index) => !Buffer.from(row.record).equals(records[index]!))
+              known.filter((row) => row.position >= floor).length !== expectedKnown ||
+              known.some(
+                (row) => !Buffer.from(row.record).equals(records[row.position - page.startIndex]!)
+              )
             )
               return yield* fail('local-evidence-conflict')
           }

@@ -10,6 +10,8 @@ import {
   Exit,
   Fiber,
   KEY_DELIVERY_RETRY_DELAYS,
+  LedgerJoinSource,
+  LedgerLogError,
   KeyMailbox,
   Layer,
   ObservedLedgerStorage,
@@ -1384,6 +1386,27 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
   const desktop = await nativeAccountFixture(t)
   const client = {
     history: ({ workspaceId }) => Effect.promise(() => ledgerPage(workspaceId)),
+    joinSource: (workspaceId) =>
+      LedgerJoinSource.of({
+        readRecords: (fromIndex, limit) =>
+          Effect.promise(async () => {
+            const page = await ledgerPage(workspaceId)
+            const sliced = page.recordsHex
+              .slice(fromIndex, fromIndex + limit)
+              .map((entry) => new Uint8Array(Buffer.from(entry, 'hex')))
+            return {
+              records: sliced,
+              tip: {
+                length: page.checkpoint.length,
+                head: Result.getOrThrow(
+                  Bytes.recordHash(new Uint8Array(Buffer.from(page.checkpoint.headHash, 'hex')))
+                )
+              },
+              nextOffset: page.position
+            }
+          }),
+        readSnapshot: () => Effect.fail(new LedgerLogError({}))
+      }),
     pairingSubmit: (request) =>
       Effect.sync(() => {
         submitted.push(request)
@@ -1732,9 +1755,12 @@ void test(
     }
     // The invitation names a checkpoint hash the genuine, self-admitting history lacks.
     const original = rewrite((offer) =>
-      JSON.stringify({ ...JSON.parse(offer), checkpointHash: 'ab'.repeat(32) })
+      JSON.stringify({ ...JSON.parse(offer), mode: 'link', checkpointHash: 'ab'.repeat(32) })
     )
-    await assert.rejects(f.joiner.claimMemberJoin('team', submitted.requestId), /invalid-ledger/)
+    await assert.rejects(
+      f.joiner.claimMemberJoin('team', submitted.requestId),
+      /invalid-ledger|conflict/
+    )
     rewrite(() => original)
     assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, true)
   }
@@ -1814,7 +1840,10 @@ void test(
       const row = db
         .prepare('SELECT offer,history FROM member_joins WHERE workspace_id=?')
         .get('team')
-      assert.ok(row.history)
+      const checkpoint = db
+        .prepare('SELECT origin FROM member_join_checkpoints WHERE workspace_id=?')
+        .get('team')
+      assert.ok(row.history || checkpoint?.origin)
       const { signature, ...unsigned } = JSON.parse(row.offer)
       assert.ok(signature)
       db.prepare('UPDATE member_joins SET offer=? WHERE workspace_id=?').run(
@@ -2360,4 +2389,425 @@ void test('makeDesktopIrohClient.reset closes stale pre-sleep endpoint so next p
     )
   )
   assert.equal(closed, 2)
+})
+
+void test('account pairing retries activation after a transient mailbox outage even once registered as personal', async (t) => {
+  const { f, cloud, requester, approving } = await accountPairingFixture(t)
+  const originalKeyServices = cloud.keyServices
+  let failMailbox = true
+  let fetchAttempts = 0
+  cloud.keyServices = (access) =>
+    Effect.map(originalKeyServices(access), (services) => ({
+      ...services,
+      mailbox: () => {
+        const inner = services.mailbox()
+        return {
+          ...inner,
+          fetch: (...args) => {
+            fetchAttempts++
+            if (failMailbox) return Effect.fail(new Error('transient mailbox outage'))
+            return inner.fetch(...args)
+          }
+        }
+      }
+    }))
+  const request = await Effect.runPromise(requester.requestAccountPairing({}))
+  const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+  await Effect.runPromise(
+    approving.approveAccountPairing({
+      pairingString: request.pairingString,
+      requestId: preview.requestId,
+      workspaceIds: [f.workspaceId]
+    })
+  )
+  const firstPoll = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(firstPoll.status, 'waiting')
+  assert.ok(fetchAttempts >= 1)
+
+  failMailbox = false
+  const secondPoll = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(secondPoll.status, 'joined')
+  assert.ok(fetchAttempts >= 2)
+})
+
+void test('account pairing finishes to joined even when normal key sync delivers hasCurrentKey between polls', async (t) => {
+  const { f, newDevice, cloud, requester, approving } = await accountPairingFixture(t)
+  const originalKeyServices = cloud.keyServices
+  let failMailbox = true
+  cloud.keyServices = (access) =>
+    Effect.map(originalKeyServices(access), (services) => ({
+      ...services,
+      mailbox: () => {
+        const inner = services.mailbox()
+        return {
+          ...inner,
+          fetch: (...args) =>
+            failMailbox ? Effect.fail(new Error('transient mailbox outage')) : inner.fetch(...args)
+        }
+      }
+    }))
+  const request = await Effect.runPromise(requester.requestAccountPairing({}))
+  const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+  await Effect.runPromise(
+    approving.approveAccountPairing({
+      pairingString: request.pairingString,
+      requestId: preview.requestId,
+      workspaceIds: [f.workspaceId]
+    })
+  )
+  const firstPoll = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(firstPoll.status, 'waiting')
+
+  failMailbox = false
+  const origStatus = newDevice.host.status.bind(newDevice.host)
+  newDevice.host.status = (workspaceId) =>
+    Effect.map(origStatus(workspaceId), (s) => ({ ...s, hasCurrentKey: true }))
+  const secondPoll = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(secondPoll.status, 'joined')
+})
+
+void test('desktop account pairing host recovers locally activated sibling on cold restart via locallyJoinedWorkspaces', async (t) => {
+  const { f, newDevice, genesisHash, cloud, requester, approving } = await accountPairingFixture(t)
+  const request = await Effect.runPromise(requester.requestAccountPairing({}))
+  const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+  await Effect.runPromise(
+    approving.approveAccountPairing({
+      pairingString: request.pairingString,
+      requestId: preview.requestId,
+      workspaceIds: [f.workspaceId]
+    })
+  )
+  const joined = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(joined.status, 'joined')
+
+  const origStatus = newDevice.host.status.bind(newDevice.host)
+  newDevice.host.status = (workspaceId) =>
+    Effect.map(origStatus(workspaceId), (s) => ({
+      ...s,
+      deviceKind: 'personal',
+      hasCurrentKey: true
+    }))
+
+  const { makeDesktopAccountPairingWorkspaces } = await import('./e2ee-account-pairing-host.mts')
+  const genesisHex = genesisHash.toLowerCase()
+  const spoofedGenesis = 'bb'.repeat(32)
+  const otherGenesis = 'aa'.repeat(32)
+  const workspacesWithSpoofedHint = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [
+      { workspaceId: f.workspaceId, name: 'Team', genesisHash: spoofedGenesis },
+      { workspaceId: 'ws-halted', name: 'Halted', genesisHash: otherGenesis }
+    ],
+    cloud,
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: newDevice.host,
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  assert.deepEqual(
+    await Effect.runPromise(
+      workspacesWithSpoofedHint.locallyJoinedWorkspaces(new Set([spoofedGenesis, otherGenesis]))
+    ),
+    []
+  )
+  assert.deepEqual(
+    await Effect.runPromise(
+      workspacesWithSpoofedHint.locallyJoinedWorkspaces(new Set([genesisHex, otherGenesis]))
+    ),
+    [{ workspaceId: f.workspaceId, genesisHex }]
+  )
+
+  const workspacesOfflineCold = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [],
+    localWorkspaceIds: () => [f.workspaceId],
+    cloud,
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: newDevice.host,
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  assert.deepEqual(
+    await Effect.runPromise(
+      workspacesOfflineCold.locallyJoinedWorkspaces(new Set([genesisHex, otherGenesis]))
+    ),
+    [{ workspaceId: f.workspaceId, genesisHex }]
+  )
+
+  const workspacesWithStatusError = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [{ workspaceId: f.workspaceId, name: 'Test', genesisHash: genesisHex }],
+    localWorkspaceIds: () => [f.workspaceId],
+    cloud,
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: {
+            ...newDevice.host,
+            status: () => Effect.fail(new Error('sqlite status read failed'))
+          },
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  await assert.rejects(
+    Effect.runPromise(workspacesWithStatusError.locallyJoinedWorkspaces(new Set([genesisHex]))),
+    /sqlite status read failed/
+  )
+
+  const workspacesWithUnrelatedB = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [
+      { workspaceId: f.workspaceId, name: 'Target A', genesisHash: genesisHex },
+      { workspaceId: 'ws-unrelated-missing', name: 'Missing B', genesisHash: otherGenesis },
+      { workspaceId: 'ws-unrelated-broken', name: 'Broken B2', genesisHash: 'ee'.repeat(32) }
+    ],
+    localWorkspaceIds: () => [f.workspaceId, 'ws-unrelated-missing', 'ws-unrelated-broken'],
+    cloud,
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: {
+            ...newDevice.host,
+            status: (id) =>
+              id === 'ws-unrelated-missing'
+                ? Effect.fail(new Error('e2ee_missing-binding'))
+                : id === 'ws-unrelated-broken'
+                  ? Effect.fail(new Error('unrelated sqlite error'))
+                  : newDevice.host.status(id)
+          },
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  assert.deepEqual(
+    await Effect.runPromise(
+      workspacesWithUnrelatedB.locallyJoinedWorkspaces(new Set([genesisHex]))
+    ),
+    [{ workspaceId: f.workspaceId, genesisHex }]
+  )
+
+  const expectedCredential = await Effect.runPromise(
+    newDevice.bootstrap.deviceCredential(f.workspaceId)
+  )
+  const seenAccess = []
+  const workspacesWithBoundJoinSource = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [],
+    localWorkspaceIds: () => [f.workspaceId],
+    cloud: {
+      ...cloud,
+      joinSource: (wsId, _genesis, access) => ({
+        readRecords: () => {
+          seenAccess.push({ wsId, credential: access?.credential })
+          if (access?.credential !== expectedCredential) {
+            return Effect.fail(new Error('e2ee_network'))
+          }
+          return Effect.fail(new Error('e2ee_member_removed'))
+        },
+        readSnapshot: () => Effect.fail(new Error('unused'))
+      })
+    },
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: newDevice.host,
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  const [wsForRemoved] = await Effect.runPromise(
+    workspacesWithBoundJoinSource.requesterWorkspaces(
+      [{ workspaceId: f.workspaceId, name: f.workspaceId, genesisHash: genesisHex }],
+      { geneses: new Set([genesisHex]), includeJoined: true }
+    )
+  )
+  assert.ok(wsForRemoved)
+  await assert.rejects(
+    Effect.runPromise(wsForRemoved.admissionSigner(new Uint8Array(32).fill(1))),
+    (err) => err?.cause?.message === 'e2ee_member_removed'
+  )
+  assert.deepEqual(seenAccess, [{ wsId: f.workspaceId, credential: expectedCredential }])
+
+  const pendingGenesis = 'cd'.repeat(32)
+  const pendingGenesisBytes = Result.getOrThrow(
+    Bytes.genesisHash(Buffer.from(pendingGenesis, 'hex'))
+  )
+  const pendingDevice = await Effect.runPromise(newDevice.custody.createDevice(pendingGenesisBytes))
+  await Effect.runPromise(
+    newDevice.custody.prepareDeviceCredential(pendingGenesisBytes, pendingDevice.deviceId)
+  )
+  const pendingCred = await Effect.runPromise(
+    newDevice.bootstrap.deviceCredential('ws-pending-only', pendingGenesis)
+  )
+  assert.match(pendingCred, /^[0-9a-f]{64}$/)
+
+  let fallbackCalls = 0
+  const workspacesWithCredError = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [],
+    localWorkspaceIds: () => [f.workspaceId],
+    cloud: {
+      ...cloud,
+      joinSource: () => ({
+        readRecords: () => {
+          fallbackCalls++
+          return Effect.fail(new Error('must not fall back to account session'))
+        },
+        readSnapshot: () => Effect.fail(new Error('unused'))
+      })
+    },
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: newDevice.host,
+          bootstrap: {
+            ...newDevice.bootstrap,
+            deviceCredential: () => Effect.fail(new Error('keychain locked'))
+          },
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  const [wsCredErr] = await Effect.runPromise(
+    workspacesWithCredError.requesterWorkspaces(
+      [{ workspaceId: f.workspaceId, name: f.workspaceId, genesisHash: genesisHex }],
+      { geneses: new Set([genesisHex]), includeJoined: true }
+    )
+  )
+  assert.ok(wsCredErr)
+  await assert.rejects(
+    Effect.runPromise(wsCredErr.admissionSigner(new Uint8Array(32).fill(1))),
+    (err) => err?.cause?.cause?.message === 'keychain locked'
+  )
+  assert.equal(fallbackCalls, 0)
+
+  const seenNewRequestCreds = []
+  const workspacesReapply = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [
+      { workspaceId: 'ws-pending-only', name: 'Pending', genesisHash: pendingGenesis }
+    ],
+    cloud: {
+      ...cloud,
+      joinSource: (wsId, _genesis, access) => ({
+        readRecords: () => {
+          seenNewRequestCreds.push({ wsId, credential: access?.credential })
+          if (access?.credential !== undefined)
+            return Effect.fail(new Error('e2ee_device_not_found'))
+          return Effect.fail(new Error('session-read-reached'))
+        },
+        readSnapshot: () => Effect.fail(new Error('unused'))
+      })
+    },
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: newDevice.host,
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  const [wsReapply] = await Effect.runPromise(
+    workspacesReapply.requesterWorkspaces([
+      { workspaceId: 'ws-pending-only', name: 'Pending', genesisHash: pendingGenesis }
+    ])
+  )
+  assert.ok(wsReapply)
+  await assert.rejects(
+    Effect.runPromise(wsReapply.identity()),
+    (err) => err?.message === 'session-read-reached'
+  )
+  assert.deepEqual(seenNewRequestCreds, [{ wsId: 'ws-pending-only', credential: undefined }])
+})
+
+void test('SQLite pairing store retries through brief cross-connection write lock and atomically persists upgrade halt with workspace entries', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeSqliteAccountPairingStore } = await import('./e2ee-account-pairing.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-busy-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'account-pairing.sqlite')
+  const db1 = new DatabaseSync(dbPath)
+  const store1 = makeSqliteAccountPairingStore(db1)
+  const lockDb = new DatabaseSync(dbPath)
+  t.after(() => {
+    try {
+      lockDb.close()
+    } catch {}
+    try {
+      db1.close()
+    } catch {}
+  })
+
+  const lookupId = 'ab'.repeat(16)
+  const entryA = `halt:${'11'.repeat(32)}:ws-a`
+  const entryB = `halt:${'22'.repeat(32)}:ws-b`
+  lockDb.exec('BEGIN IMMEDIATE')
+  const releaseTimer = setTimeout(() => {
+    lockDb.exec('COMMIT')
+  }, 60)
+  t.after(() => clearTimeout(releaseTimer))
+
+  await Effect.runPromise(
+    store1.recordUpgradeHaltWithEntries(lookupId, 1_700_000_000_000, [
+      { lookupId: 'upgrade-halt:workspace', workspaceId: entryA },
+      { lookupId: 'upgrade-halt:workspace', workspaceId: entryB },
+      { lookupId, workspaceId: entryA },
+      { lookupId, workspaceId: entryB }
+    ])
+  )
+
+  const db2 = new DatabaseSync(dbPath)
+  t.after(() => db2.close())
+  const store2 = makeSqliteAccountPairingStore(db2)
+  assert.equal(await Effect.runPromise(store2.isUpgradeHalted(lookupId)), true)
+  const scopeEntries = await Effect.runPromise(store2.joined('upgrade-halt:workspace'))
+  assert.equal(scopeEntries.has(entryA), true)
+  assert.equal(scopeEntries.has(entryB), true)
+  const requestEntries = await Effect.runPromise(store2.joined(lookupId))
+  assert.equal(requestEntries.has(entryA), true)
+  assert.equal(requestEntries.has(entryB), true)
 })

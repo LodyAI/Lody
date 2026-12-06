@@ -108,6 +108,9 @@ import {
   BuiltinRuntimeOverridesSchema,
   CustomAcpLaunchSpecSchema,
   createLoroStreamsWebSocketAuth,
+  getLoroStreamsBaseUrl,
+  isNativeLoroStreamsWebSocketEnabled,
+  LORO_STREAMS_BUCKET_ID,
 } from '@lody/shared';
 import { LocalLoroDataPlaneServerLegacy } from '@lody/shared/local-loro-data-plane-server';
 import { getProcessLocalLoroWriterLegacy } from '@lody/shared/local-loro-writer/legacy';
@@ -400,6 +403,10 @@ import { ConcurrentQueue } from '../concurrent-queue';
 import type { CliSqliteRepoStore } from './sqlite-repo-store';
 import type { NativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
 import {
+  attachNativeCloudWorkspace,
+  type NativeCloudWorkspace,
+} from '@lody/shared/node/native-cloud-workspace';
+import {
   openNativeSessionReader,
   openNativeWorkspaceMeta,
   usesNativeWorkspaceMetaFor,
@@ -489,7 +496,8 @@ export type LoroRepoPersistReason =
   | 'session-fork-commit'
   | 'session-fork-rollback'
   | 'session-edit-and-resend-commit'
-  | 'session-edit-and-resend-rollback';
+  | 'session-edit-and-resend-rollback'
+  | 'agent-switch-handover';
 
 /**
  * Upper bound for keeping a transient read's room joined while its first sync
@@ -1175,6 +1183,10 @@ export class LoroDocumentManager {
   }
   /** Native Workspace Meta owner; released after the repo on destroy. */
   private nativeMeta: NativeWorkspaceMeta | null = null;
+  private nativeCloudWorkspace: {
+    workspace: NativeCloudWorkspace;
+    closeTokens: () => Promise<void>;
+  } | null = null;
 
   /**
    * Workspace Meta as raw Flock bytes when the engine holds it; null under legacy
@@ -1370,9 +1382,63 @@ export class LoroDocumentManager {
     let presenceRuntime: CliPresenceRuntimeLegacy | null = null;
     let manager: LoroDocumentManager | null = null;
     let nativeMeta: NativeWorkspaceMeta | null = null;
+    let nativeCloud: {
+      workspace: NativeCloudWorkspace;
+      closeTokens: () => Promise<void>;
+    } | null = null;
     try {
       const createRepoStartMs = Date.now();
       const encryptedWorkspace = options.encryptedWorkspace;
+      const plainCloudRemote =
+        !encryptedWorkspace && options.streamsTokens
+          ? {
+              kind: 'cloud' as const,
+              attachNativeEngine: async (
+                client: Parameters<typeof attachNativeCloudWorkspace>[0]['client']
+              ) => {
+                const tokenProvider = options.streamsTokens!.createTokenProviderLegacy({
+                  workspaceId,
+                });
+                const auth = tokenProvider.createAuthCallback();
+                let configureFailures = 0;
+                const workspace = await attachNativeCloudWorkspace({
+                  client,
+                  workspaceId,
+                  streamsToken: async (rejectedToken) => {
+                    const token = await auth(
+                      rejectedToken
+                        ? { reason: 'unauthorized', previousToken: rejectedToken }
+                        : { reason: 'request' }
+                    );
+                    if (!token) throw new Error('native_cloud_streams_token_unavailable');
+                    return {
+                      token,
+                      expiresIn: 300,
+                      gatewayBaseUrl: getLoroStreamsBaseUrl(tokenProvider.getGatewayBaseUrl()),
+                      bucketId: LORO_STREAMS_BUCKET_ID,
+                    };
+                  },
+                  onRemoteConfigureFailure: (error) => {
+                    if (configureFailures++ % 10 === 0)
+                      logger.warn(
+                        `[${workspaceId}] Native cloud remote not configured yet; retrying (attempt=${configureFailures}): ${formatErrorMessage(error)}`
+                      );
+                  },
+                  webSocket: isNativeLoroStreamsWebSocketEnabled(
+                    process.env.LODY_LORO_STREAMS_WS_ENABLED
+                  ),
+                });
+                nativeCloud = {
+                  workspace,
+                  closeTokens: () => tokenProvider.close().catch(() => {}),
+                };
+              },
+              confirmed: cliLegacyConfirmedVersions(
+                cliSqliteRepoStore,
+                () => LORO_STREAMS_BUCKET_ID
+              ),
+            }
+          : undefined;
       const native = (await usesNativeWorkspaceMetaFor(
         workspaceId,
         !!options.encryptedWorkspace,
@@ -1383,13 +1449,16 @@ export class LoroDocumentManager {
             cliSqliteRepoStore.storageAdapter,
             cliSqliteRepoStore.dbPath,
             logger,
-            encryptedWorkspace && {
-              attachNativeEngine: (client, dataDir) =>
-                encryptedWorkspace.attachNativeEngine(client, dataDir),
-              confirmed: cliLegacyConfirmedVersions(cliSqliteRepoStore, () =>
-                encryptedWorkspace.bucketId()
-              ),
-            }
+            encryptedWorkspace
+              ? {
+                  kind: 'encrypted',
+                  attachNativeEngine: (client, dataDir) =>
+                    encryptedWorkspace.attachNativeEngine(client, dataDir),
+                  confirmed: cliLegacyConfirmedVersions(cliSqliteRepoStore, () =>
+                    encryptedWorkspace.bucketId()
+                  ),
+                }
+              : plainCloudRemote
           ).catch((error: unknown) => {
             if (!isNativeMigrationDeferred(error)) throw error;
             logger.warn(
@@ -1501,6 +1570,7 @@ export class LoroDocumentManager {
         ownerHistoryRouter: options.ownerHistoryRouter,
       });
       manager.nativeMeta = externalMeta;
+      manager.nativeCloudWorkspace = nativeCloud;
       if (options.keepWorkspaceCatalogJoined && !externalMeta) {
         manager.catalogSync = new WorkspaceCatalogSyncLegacy(
           createdRepo,
@@ -1511,6 +1581,16 @@ export class LoroDocumentManager {
       }
     } catch (error) {
       const failures: unknown[] = [error];
+      try {
+        const cloud = nativeCloud as {
+          workspace: NativeCloudWorkspace;
+          closeTokens: () => Promise<void>;
+        } | null;
+        cloud?.workspace.close();
+        await cloud?.closeTokens();
+      } catch (cleanup) {
+        failures.push(cleanup);
+      }
       try {
         await presenceRuntime?.stop();
       } catch (cleanup) {
@@ -1824,6 +1904,7 @@ export class LoroDocumentManager {
       };
       this.remoteStreamsAttached = true;
       this.remoteStreamsGeneration += 1;
+      void this.nativeCloudWorkspace?.workspace.refresh().catch(() => {});
       this.logger.info(`[${this.workspaceId}] Remote Streams transport attached`);
       // addTransport resolves even when individual rooms failed to attach at
       // the repo level (their bindings sit in 'error', and repo.reconnect does
@@ -3630,6 +3711,9 @@ export class LoroDocumentManager {
       );
     }
     await this.destroyRepo({ fast: options.fast });
+    this.nativeCloudWorkspace?.workspace.close();
+    await this.nativeCloudWorkspace?.closeTokens();
+    this.nativeCloudWorkspace = null;
     await this.encryptedWorkspace?.close();
     if (cleanupFailure) throw cleanupFailure;
   }
@@ -4671,11 +4755,39 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     }
   }
 
-  async setACPSessionId(acpSessionId: ACPSessionId) {
+  async clearAcpRuntimeConfig(
+    preserveAcpSessionId?: ACPSessionId,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const next = this.acpRuntimeConfigPatchSerial.then(async () => {
+      if (signal?.aborted || !this.mirror || !this.handle) return;
+      const state = this.mirror.getState();
+      const current = state?.acpRuntimeConfig;
+      if (!current || Object.keys(current).length === 0) return;
+      if (preserveAcpSessionId && current.acpSessionId === preserveAcpSessionId) {
+        return;
+      }
+      this.handle.doc.getMap('acpRuntimeConfig').clear();
+      this.handle.doc.commit();
+    });
+    this.acpRuntimeConfigPatchSerial = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  private async upsertMetaIfAlive(
+    patch: Partial<SessionMeta>,
+    label: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<void> {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
     }
-    this.logger.debug(`[${this.sessionId}] setACPSessionId: getting current doc meta`);
+    if (options?.signal?.aborted) {
+      return;
+    }
     const current = await withSlowOperationWarning(
       this.repo.getDocMeta(this.roomId),
       this.logger,
@@ -4683,22 +4795,52 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       this.sessionId
     );
     if (isLoroRepoDocDeleted(current)) {
-      this.logger.debug(`[${this.sessionId}] setACPSessionId: doc deleted, skipping`);
+      this.logger.debug(`[${this.sessionId}] ${label}: doc deleted, skipping`);
       return;
     }
-    this.logger.debug(
-      `[${this.sessionId}] setACPSessionId: calling upsertDocMeta (acpSessionId=${acpSessionId})`
-    );
+    if (options?.signal?.aborted) {
+      return;
+    }
     await withSlowOperationWarning(
-      this.repo.upsertDocMeta(this.roomId, {
-        acpSessionId,
-        pendingAcpFork: undefined,
-      }),
+      this.repo.upsertDocMeta(this.roomId, patch),
       this.logger,
-      'repo.upsertDocMeta(acpSessionId)',
+      `repo.upsertDocMeta(${label})`,
       this.sessionId
     );
-    this.logger.debug(`[${this.sessionId}] setACPSessionId: upsertDocMeta complete`);
+  }
+
+  async commitAgentSwitch(
+    args: {
+      agentConfigId?: AgentConfigId;
+      cliType: AgentConfigCliType;
+      agentType: AgentType;
+      acpSessionId: ACPSessionId;
+      pendingAgentSwitchHandover?: SessionMeta['pendingAgentSwitchHandover'];
+    },
+    signal?: AbortSignal
+  ): Promise<void> {
+    await this.upsertMetaIfAlive(
+      {
+        ...(args.agentConfigId !== undefined ? { agentConfigId: args.agentConfigId } : {}),
+        cliType: args.cliType,
+        agentType: args.agentType,
+        acpSessionId: args.acpSessionId,
+        pendingAcpFork: undefined,
+        pendingAgentSwitchHandover: args.pendingAgentSwitchHandover,
+      },
+      'commitAgentSwitch',
+      { signal }
+    );
+  }
+
+  async setACPSessionId(acpSessionId: ACPSessionId) {
+    await this.upsertMetaIfAlive(
+      {
+        acpSessionId,
+        pendingAcpFork: undefined,
+      },
+      'acpSessionId'
+    );
   }
 
   async setTitle(title: string, source?: SessionTitleSource) {
@@ -5362,6 +5504,37 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     this.mirror?.dispose();
     this.mirror = null;
     this.handle = null;
+  }
+
+  async persistScopedWrites(
+    scope: 'meta' | 'doc' | 'all' = 'all',
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (signal?.aborted) {
+      return;
+    }
+    if (scope !== 'meta') {
+      if (!this.handle) {
+        throw new Error('SessionDocument not initialized');
+      }
+      await withSlowOperationWarning(
+        this.repo.persistDocNow(this.roomId, this.handle.doc),
+        this.logger,
+        `repo.persistDocNow(${this.roomId})`,
+        this.sessionId
+      );
+      if (signal?.aborted) {
+        return;
+      }
+    }
+    if (scope !== 'doc') {
+      await withSlowOperationWarning(
+        this.repo.persistMetaNow(),
+        this.logger,
+        `repo.persistMetaNow(${this.roomId})`,
+        this.sessionId
+      );
+    }
   }
 
   async flushLocalWrites(): Promise<void> {

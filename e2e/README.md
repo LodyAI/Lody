@@ -138,6 +138,7 @@ suite, so a missed name is caught at release, later and at higher cost.
 | `onboarding` (P0)           | First local desktop launch                                        |
 | `project-lifecycle`         | Removing local project folders safely                             |
 | `project-reopen`            | Reopening local projects keeps catalog identity                   |
+| `session-agent-switch`      | In-place mid-Session Agent switch, sanitized handover, and fences |
 | `session-follow-up` (P0)    | Follow-up messages in an idle Session                             |
 | `session-fork`              | Forking a Session to its own worktree                             |
 | `session-goal`              | Session goal control                                              |

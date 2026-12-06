@@ -95,6 +95,10 @@ export const personalLedgerControl = (input: {
         yield* Effect.fromResult(requireLedgerContinuation(verified.view, approval.view));
         origin = { kind: 'snapshot', snapshot: verified.snapshot };
         originView = verified.view;
+      } else if (approval.kind === 'checkpoint') {
+        yield* Effect.fromResult(requireLedgerContinuation(approval.view, approval.view));
+        origin = approval.origin;
+        originView = approval.view;
       } else if (approval.kind === 'retained') {
         yield* Effect.fromResult(requireLedgerContinuation(approval.view, approval.view));
         origin = { kind: 'retained', state: approval.state, offset: approval.offset };
@@ -124,15 +128,28 @@ export const personalLedgerControl = (input: {
           ? [Layer.succeed(LedgerFeedInvalidation, invalidation.value)]
           : [])
       );
+      const suffixRecords =
+        origin.kind === 'checkpoint'
+          ? (origin.checkpoint.suffix?.records ?? [])
+          : origin.kind === 'genesis'
+            ? (origin.suffix?.records ?? [])
+            : [];
+      const suffixBytes = suffixRecords.reduce((sum, rec) => sum + rec.byteLength, 0);
+      const originBytes = Math.min(
+        1_000_000_000,
+        (origin.kind === 'checkpoint' ? origin.checkpoint.join.snapshot.byteLength : 0) +
+          suffixBytes +
+          32 * 1024 * 1024
+      );
       const services = yield* Layer.build(
         LedgerFeed.layer({
           origin,
           expected,
           // Counts the suffix after the verified origin, not the absolute ledger sequence.
           budget: {
-            maxRecords: input.budget?.maxRecords ?? 1_000_000,
-            maxBytes: input.budget?.maxBytes ?? 32 * 1024 * 1024,
-            maxStateBytes: input.budget?.maxStateBytes ?? 512 * 1024 * 1024,
+            maxRecords: Math.max(input.budget?.maxRecords ?? 1_000_000, suffixRecords.length),
+            maxBytes: Math.max(input.budget?.maxBytes ?? 32 * 1024 * 1024, originBytes),
+            maxStateBytes: Math.max(input.budget?.maxStateBytes ?? 512 * 1024 * 1024, originBytes),
           },
         }).pipe(Layer.provide(feedDeps))
       );

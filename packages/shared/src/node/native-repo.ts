@@ -168,14 +168,27 @@ export const nativeWriteOptions = (client: RepoClient, namespace: string) => {
   const writer = namespaceWriter.get(client)?.get(namespace);
   return writer ? { writer } : {};
 };
-/**
- * Import options for a replica's local edits. With a writer (encrypted), they are
- * queued for upload under it; a plaintext namespace has no remote, so they import
- * as synced state as before.
- */
+const namespaceCloudSynced = new WeakMap<RepoClient, Set<string>>();
+export function setNativeNamespaceCloudSynced(
+  client: RepoClient,
+  namespace: string,
+  synced: boolean
+) {
+  let byNamespace = namespaceCloudSynced.get(client);
+  if (!byNamespace) namespaceCloudSynced.set(client, (byNamespace = new Set()));
+  if (synced) byNamespace.add(namespace);
+  else byNamespace.delete(namespace);
+}
+
 export const nativeLocalImportOptions = (client: RepoClient, namespace: string) => {
   const writer = namespaceWriter.get(client)?.get(namespace);
-  return writer ? { enqueueOutbox: true, writer } : {};
+  if (writer) return { enqueueOutbox: true, writer };
+  if (
+    namespaceCloudSynced.get(client)?.has(namespace) ||
+    namespaceRemote.get(client)?.has(namespace)
+  )
+    return { enqueueOutbox: true };
+  return {};
 };
 
 /**

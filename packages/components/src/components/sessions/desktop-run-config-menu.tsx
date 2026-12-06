@@ -34,6 +34,10 @@ import { AgentIcon } from '@/components/icons/agent-icon';
 import { StackedZapIcon } from '@/components/icons/stacked-zap-icon';
 import { ComposerAgentRolePanel } from '@/components/sessions/composer-agent-role-panel';
 import {
+  resolveRunConfigAgentLock,
+  type AgentLockMode,
+} from '@/lib/session-agent-switch';
+import {
   RecentRunConfigMenuGroup,
   type RecentRunConfigItem,
 } from '@/components/sessions/recent-run-config-menu-group';
@@ -540,7 +544,7 @@ export type DesktopRunConfigMenuProps = {
   emptyAgentLabel?: string;
   /** Keep the whole run-config menu inert and explain why on hover/focus. */
   disabledReason?: string;
-  agentLocked?: boolean;
+  agentLockMode?: AgentLockMode;
   fallbackAgent?: {
     cliType?: AgentConfigCliType | null;
     agentType?: string | null;
@@ -600,7 +604,7 @@ export function DesktopRunConfigMenu({
   showAgentNameInTrigger = false,
   emptyAgentLabel,
   disabledReason,
-  agentLocked = false,
+  agentLockMode = 'unlocked',
   fallbackAgent,
   onAgentConfigChange,
   modelOptions,
@@ -672,7 +676,11 @@ export function DesktopRunConfigMenu({
         : null,
     [agentSelection, selectableAgentConfigs]
   );
-  const isAgentLocked = agentLocked || onAgentConfigChange == null || agentOptions.length === 0;
+  const { agentLocked: isAgentLocked, presetLocked } = resolveRunConfigAgentLock({
+    agentLockMode,
+    hasChangeHandler: onAgentConfigChange != null,
+    optionCount: agentOptions.length,
+  });
 
   /* Model (free-standing modelOptions first, else the model config selector). */
   const modelConfigSelector: AcpSelectConfigOptionSelector | undefined = modelSelectors[0];
@@ -1081,7 +1089,7 @@ export function DesktopRunConfigMenu({
             const selectedLabel =
               selector.options.find((option) => option.value === selectedValue)?.label ??
               selectedValue;
-            const locked = selector.configId === 'agent_preset' && agentLocked;
+            const locked = selector.configId === 'agent_preset' && presetLocked;
             return (
               <Menu.Submenu key={selector.configId}>
                 <ValueSubTrigger label={selector.label} value={selectedLabel} disabled={locked} />

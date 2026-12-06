@@ -175,6 +175,37 @@ export function makeIndexedDbAccountPairingStore(options: {
         };
         return () => undefined;
       }),
+    isUpgradeHalted: (lookupId) =>
+      transact(['terminal'], 'readonly', (tx) => {
+        const row = read(tx.objectStore('terminal').get(`upgrade:${lookupId}`));
+        return () => Boolean(row());
+      }),
+    recordUpgradeHalt: (lookupId, at) =>
+      transact(['terminal'], 'readwrite', (tx) => {
+        const store = tx.objectStore('terminal');
+        const key = `upgrade:${lookupId}`;
+        const existing = store.get(key);
+        existing.onsuccess = () => {
+          if (!existing.result)
+            store.add({ lookupId: key, role: 'requester', state: 'upgrade', at });
+        };
+        return () => undefined;
+      }),
+    recordUpgradeHaltWithEntries: (lookupId, at, entries) =>
+      transact(['terminal', 'joined'], 'readwrite', (tx) => {
+        const terminalStore = tx.objectStore('terminal');
+        const key = `upgrade:${lookupId}`;
+        const existing = terminalStore.get(key);
+        existing.onsuccess = () => {
+          if (!existing.result)
+            terminalStore.add({ lookupId: key, role: 'requester', state: 'upgrade', at });
+        };
+        const joinedStore = tx.objectStore('joined');
+        for (const entry of entries) {
+          joinedStore.put({ lookupId: entry.lookupId, workspaceId: entry.workspaceId });
+        }
+        return () => undefined;
+      }),
     latestRequest: () =>
       transact(['requests'], 'readonly', (tx) => {
         const cursor = tx.objectStore('requests').openCursor(null, 'prev');
@@ -217,6 +248,16 @@ export function makeIndexedDbAccountPairingStore(options: {
         tx.objectStore('joined').put({ lookupId, workspaceId });
         return () => undefined;
       }),
+    addJoinedBatch: (entries) =>
+      entries.length === 0
+        ? Effect.void
+        : transact(['joined'], 'readwrite', (tx) => {
+            const objectStore = tx.objectStore('joined');
+            for (const { lookupId, workspaceId } of entries) {
+              objectStore.put({ lookupId, workspaceId });
+            }
+            return () => undefined;
+          }),
     approvedRequest: (lookupId) =>
       transact(['approved'], 'readonly', (tx) => {
         const row = read(tx.objectStore('approved').get(lookupId));

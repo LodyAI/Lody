@@ -684,15 +684,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       resolveRoomTransportsImpl?.(room) ?? { transportIds: ['cloud' as const] },
   };
   const nativeMeta =
-    protectedContent || deps.syncMode === 'local'
+    protectedContent || deps.syncMode === 'local' || Boolean(getIpcServices()?.nativeWorkspaceMeta)
       ? await openRendererNativeWorkspaceMeta(
           deps.workspaceId,
           repoStorage,
           cacheIdentity.repoDbName,
-          protectedContent
+          deps.syncMode !== 'local'
         )
       : null;
-  if (!nativeMeta && protectedContent && getIpcServices()?.nativeWorkspaceMeta)
+  if (!nativeMeta && deps.syncMode !== 'local' && getIpcServices()?.nativeWorkspaceMeta)
     markLegacyReplicaUse(cacheIdentity.repoDbName);
   const nativeFlockDocs = nativeMeta ? createRendererNativeFlockDocs(deps.workspaceId) : null;
   const nativeOwnsToday =
@@ -766,16 +766,16 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     },
   });
 
-  // Writes the encrypted legacy replica never uploaded reach the engine as this
-  // window's ordinary writes; startup never waits for it.
+  // Writes a cloud legacy replica (encrypted or plaintext) never uploaded reach
+  // the engine as this window's ordinary writes; startup never waits for it.
   const legacyBacklogReplay = new AbortController();
   const e2ee = protectedContent ? deps.e2ee : undefined;
-  if (nativeMeta && e2ee)
+  if (nativeMeta && (e2ee || deps.syncMode !== 'local'))
     void replayRendererLegacyBacklog({
       workspaceId: deps.workspaceId,
       replicaName: cacheIdentity.repoDbName,
-      // Read per round: the bucket is known only after the first content token.
-      bucketId: () => e2ee.bucketId() ?? undefined,
+      // Read per round: encrypted bucket is known only after the first content token.
+      bucketId: () => (e2ee ? (e2ee.bucketId() ?? undefined) : LORO_STREAMS_BUCKET_ID),
       gatewayOrigins: [import.meta.env.VITE_LORO_STREAMS_BASE_URL].filter(
         (url): url is string => typeof url === 'string' && url.length > 0
       ),

@@ -7,22 +7,24 @@ import {
   sharingChangeSchema
 } from '@lody/e2ee-machine-sharing/schemas'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync } from 'node:fs'
+import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { open as openFile, readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { app, BrowserWindow, dialog } from 'electron'
 import {
   E2eeDeviceRevokedError,
   E2eeMemberRemovedError
 } from '../../services/e2ee-cloud-errors.mjs'
-import { Effect, Exit } from 'effect'
+import { Effect, Exit, Layer, Result } from 'effect'
 import { z } from 'zod'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import type { E2eeRefreshKeyMode, E2eeRefreshOptions, E2eeWorkspaceRuntime } from '@lody/platform'
-import type { RecoveryVaultStore } from '@lody/e2ee-core/services'
-import { deviceIdOf } from '@lody/e2ee-core/protocol'
+import { LedgerJoinSource, LedgerLogError, type RecoveryVaultStore } from '@lody/e2ee-core/services'
+import { Bytes, deviceIdOf, type JoinAnchor } from '@lody/e2ee-core/protocol'
+import { joinWorkspaceFromAnchor } from '@lody/e2ee-client/checkpoint-join'
+import { PersonalHostError } from '@lody/e2ee-client/errors'
 import { isLocalPlatform } from '../../platform'
 import {
   validateDesktopE2eeCreationIntent,
@@ -254,7 +256,14 @@ function pairingHints(value: unknown): AccountPairingWorkspaceHint[] {
       !/^[0-9a-f]{64}$/.test(item.genesisHash)
     )
       throw new Error('e2ee_invalid-input')
-    return { workspaceId: item.workspaceId, name: item.name, genesisHash: item.genesisHash }
+    return {
+      workspaceId: item.workspaceId,
+      name: item.name,
+      genesisHash: item.genesisHash,
+      ...(typeof item.membershipId === 'string' && /^[0-9a-f]{32}$/.test(item.membershipId)
+        ? { membershipId: item.membershipId }
+        : {})
+    }
   })
 }
 /** The journal holds no secret, but stays private to this user like the rest of E2EE state. */
@@ -286,6 +295,25 @@ function liveAccountPairingCloud(accountId: string): AccountPairingCloud {
           ? client.appendRecordsBatch(items)
           : Effect.fail(new Error('e2ee_batch_unsupported'))
       ),
+    joinSource: (workspaceId, genesis, access) =>
+      LedgerJoinSource.of({
+        readRecords: (fromIndex, limit) =>
+          Effect.flatMap(current, (client) =>
+            client.joinSource(workspaceId, genesis, access).readRecords(fromIndex, limit)
+          ).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+            )
+          ),
+        readSnapshot: (stateDigest, budget) =>
+          Effect.flatMap(current, (client) =>
+            client.joinSource(workspaceId, genesis, access).readSnapshot(stateDigest, budget)
+          ).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+            )
+          )
+      }),
     keyServices: (access) =>
       Effect.map(current, (client) => ({
         mailbox: (signal: AbortSignal) => client.mailbox(access, signal),
@@ -844,18 +872,24 @@ export class E2eeIpc extends ProductWindowIpcService {
     sender()
     const scope = this.memberScope(workspaceId)
     return scope((owner) =>
-      Effect.map(owner.bootstrap.pendingMemberJoin(workspaceId), (pending) =>
-        pending && !pending.legacy
-          ? {
-              offer: pending.offer,
-              requestId: pending.keyPackageHex
-                ? Buffer.from(
-                    decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
-                  ).toString('hex')
-                : null
-            }
+      Effect.gen(function* () {
+        const upgradeHalted = yield* owner.bootstrap.isMemberJoinUpgradeHalted(workspaceId)
+        const pending = yield* owner.bootstrap.pendingMemberJoin(workspaceId)
+        if (pending && !pending.legacy) {
+          return {
+            offer: pending.offer,
+            requestId: pending.keyPackageHex
+              ? Buffer.from(
+                  decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
+                ).toString('hex')
+              : null,
+            ...(upgradeHalted ? { upgradeRequired: true } : {})
+          }
+        }
+        return upgradeHalted
+          ? { offer: null as never, requestId: null, upgradeRequired: true }
           : null
-      )
+      })
     ).catch((error) => {
       if (error instanceof Error && error.message === 'e2ee_missing-binding') return null
       throw error
@@ -1103,13 +1137,34 @@ export class E2eeIpc extends ProductWindowIpcService {
     return this.memberResult(access, cloud.client.memberRevoke({ ...access, token }))
   }
   @IpcMethod()
-  async claimMemberJoin(workspaceId: string, requestId: string) {
+  async claimMemberJoin(
+    workspaceId: string,
+    requestId: string,
+    recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
+  ) {
     const reader = sender()
     const scope = this.memberScope(workspaceId)
     await scope(() => Effect.void)
+    if (recoveryAnchor !== undefined) {
+      if (
+        !recoveryAnchor ||
+        typeof recoveryAnchor !== 'object' ||
+        !Number.isSafeInteger(recoveryAnchor.checkpointPosition) ||
+        recoveryAnchor.checkpointPosition < 0 ||
+        typeof recoveryAnchor.checkpointHash !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(recoveryAnchor.checkpointHash)
+      )
+        throw new Error('e2ee_invalid-input')
+    }
     const cloud = await desktopE2eeCloudClient()
     // Already committed and accepted here for this exact request: the verified history is
     // local, so a retry only needs this device's key (no relay claim, history or accept).
+    const upgradeHalted = await scope((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.isMemberJoinUpgradeHalted(workspaceId)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
+    if (upgradeHalted) throw new Error('e2ee_upgrade-required')
     const accepted = await scope((owner) =>
       owner.accountId === cloud.accountId
         ? owner.bootstrap.acceptedMemberJoin(workspaceId)
@@ -1128,13 +1183,64 @@ export class E2eeIpc extends ProductWindowIpcService {
       logMemberKeys('member-claim', requestId, { phase: 'relay', state: result.state })
       return { ready: false, state: result.state }
     }
-    const pages = await this.permissionHistory(workspaceId, cloud)
-    await scope((owner) =>
+    const pending = await scope((owner) =>
       owner.accountId === cloud.accountId
-        ? owner.bootstrap.acceptMemberJoin(workspaceId, pages)
+        ? owner.bootstrap.pendingMemberJoin(workspaceId)
         : Effect.fail(new Error('e2ee_account_mismatch'))
     )
-    return this.readyMemberJoin(workspaceId, requestId, reader, scope, cloud, pages, false)
+    if (!pending || pending.legacy) throw new Error('e2ee_missing-binding')
+    const genesis = Result.getOrThrow(
+      Bytes.genesisHash(Buffer.from(pending.offer.genesisHash, 'hex'))
+    )
+    const anchor: JoinAnchor = recoveryAnchor
+      ? {
+          kind: 'checkpoint',
+          genesis,
+          position: recoveryAnchor.checkpointPosition,
+          checkpointHash: Result.getOrThrow(
+            Bytes.recordHash(Buffer.from(recoveryAnchor.checkpointHash, 'hex'))
+          )
+        }
+      : pending.offer.mode === 'email'
+        ? { kind: 'first-use', genesis }
+        : {
+            kind: 'checkpoint',
+            genesis,
+            position: pending.offer.checkpointPosition,
+            checkpointHash: Result.getOrThrow(
+              Bytes.recordHash(Buffer.from(pending.offer.checkpointHash, 'hex'))
+            )
+          }
+    const joined = await Effect.runPromise(
+      joinWorkspaceFromAnchor({ anchor }).pipe(
+        Effect.provide(
+          Layer.succeed(LedgerJoinSource, cloud.client.joinSource(workspaceId, genesis))
+        ),
+        Effect.tapError((error) =>
+          error instanceof PersonalHostError && error.code === 'upgrade-required'
+            ? Effect.tryPromise(() =>
+                scope((owner) =>
+                  owner.accountId === cloud.accountId
+                    ? owner.bootstrap.recordMemberJoinUpgradeHalt(workspaceId)
+                    : Effect.void
+                )
+              ).pipe(Effect.ignore)
+            : Effect.void
+        ),
+        Effect.mapError((error) => {
+          if (error instanceof PersonalHostError) return new Error(`e2ee_${error.code}`)
+          return error
+        })
+      )
+    )
+    await scope((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.acceptMemberJoinCheckpoint(workspaceId, joined, {
+            requireReplayedAdmission: recoveryAnchor !== undefined
+          })
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
+    return this.readyMemberJoin(workspaceId, requestId, reader, scope, cloud, [], true)
   }
   private async readyMemberJoin(
     workspaceId: string,
@@ -1761,6 +1867,15 @@ export class E2eeIpc extends ProductWindowIpcService {
             withDesktopE2eeAccount((owner) => work(owner), workspaceId, create),
           run: (effect) => runDesktopE2eeOperation(accountId, effect),
           workspaces: () => holder.hints,
+          localWorkspaceIds: () => {
+            try {
+              return readdirSync(join(dirname(path), 'identities'), { withFileTypes: true })
+                .filter((entry) => entry.isDirectory() && /^[A-Za-z0-9_-]{1,128}$/.test(entry.name))
+                .map((entry) => entry.name)
+            } catch {
+              return []
+            }
+          },
           // The same main-owned delivery as a member approval: distribute-only round,
           // per-device mailbox evidence, backoff retry and `memberKeyDeliveries` status.
           // The approval waits, bounded, on its first pass before publishing.
@@ -1781,6 +1896,8 @@ export class E2eeIpc extends ProductWindowIpcService {
         if (previous && previous.genesisHash !== hint.genesisHash)
           throw new Error('e2ee_pairing-tampered')
         if (!previous) retained.set(hint.workspaceId, { ...hint })
+        else if (hint.membershipId && previous.membershipId !== hint.membershipId)
+          retained.set(hint.workspaceId, { ...previous, membershipId: hint.membershipId })
       }
       current.hints = [...retained.values()]
     }
@@ -1810,6 +1927,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       expiresAt?: number
       preserveExisting?: true
       workspaceId?: string
+      primaryWorkspace?: { workspaceId: string; name: string; genesisHash: string }
     },
     workspaces: unknown
   ) {
@@ -1827,6 +1945,15 @@ export class E2eeIpc extends ProductWindowIpcService {
         !hints.some((hint) => hint.workspaceId === input.workspaceId))
     )
       throw new Error('e2ee_invalid-input')
+    if (
+      input?.primaryWorkspace !== undefined &&
+      (typeof input.primaryWorkspace !== 'object' ||
+        input.primaryWorkspace === null ||
+        typeof input.primaryWorkspace.workspaceId !== 'string' ||
+        typeof input.primaryWorkspace.name !== 'string' ||
+        typeof input.primaryWorkspace.genesisHash !== 'string')
+    )
+      throw new Error('e2ee_invalid-input')
     const pairing = await this.accountPairing(hints)
     return this.pairingCall(() =>
       Effect.runPromise(
@@ -1834,7 +1961,10 @@ export class E2eeIpc extends ProductWindowIpcService {
           ...(input?.pairingString === undefined ? {} : { pairingString: input.pairingString }),
           ...(input?.expiresAt === undefined ? {} : { expiresAt: input.expiresAt }),
           ...(input?.preserveExisting ? { preserveExisting: true as const } : {}),
-          ...(input?.workspaceId === undefined ? {} : { workspaceId: input.workspaceId })
+          ...(input?.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
+          ...(input?.primaryWorkspace === undefined
+            ? {}
+            : { primaryWorkspace: input.primaryWorkspace })
         })
       )
     )
