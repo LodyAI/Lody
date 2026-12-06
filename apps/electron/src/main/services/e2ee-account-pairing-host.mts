@@ -156,7 +156,6 @@ export interface AccountPairingOwner {
       membershipId: string
       pairingSessionId: string
     }): Effect.Effect<unknown, unknown>
-    acceptPersonalJoin(workspaceId: string, invitationHex: string): Effect.Effect<unknown, unknown>
     acceptPersonalHistory(
       workspaceId: string,
       pages: readonly E2eeWorkspaceHistoryPage[]

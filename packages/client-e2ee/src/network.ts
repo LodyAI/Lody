@@ -517,20 +517,17 @@ export function makePersonalCloudNetwork(
           genesisHash,
           requestHex: original.requestHex,
         };
-        if (reply.status === 'published') {
-          if (!reply.invitationHex) return yield* failure();
+        if (reply.status === 'admitted' || reply.status === 'published') {
           const replacement = input.replacement ? yield* input.replacement(original) : false;
           return {
             ...response,
             status: 'approved' as const,
-            invitationHex: reply.invitationHex,
             ...(replacement ? { history: yield* allHistory() } : {}),
           };
         }
-        // An admission reservation/ledger projection without endorsed original is not approval.
         return {
           ...response,
-          status: reply.status === 'admitted' ? 'admitting' : reply.status,
+          status: reply.status,
         } as PersonalExchangeResponse;
       });
     },

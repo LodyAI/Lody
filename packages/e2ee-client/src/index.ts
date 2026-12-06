@@ -13,11 +13,8 @@ export { PersonalHostError, PersonalRuntimeFailure } from './errors';
 export {
   PersonalPairingOfferSchema,
   decodePersonalRequest,
-  encodePersonalInvitation,
-  decodePersonalInvitation,
   verifyPersonalOffer,
   verifyPersonalRequest,
-  verifyPersonalApproval,
   type PersonalPairingOffer,
   type PersonalPairingRequest,
 } from './pairing';
@@ -25,7 +22,7 @@ export { verifyPersonalHistory } from './admission';
 /** Local custody payload construction only; the packet never crosses the UI. */
 export { clientDeviceId, credentialPacket } from './identity';
 export { openLedgerSigner } from './installation';
-export { personalLedgerControl, type PersonalLedgerOrigin } from './ledger';
+export { personalLedgerControl } from './ledger';
 
 export {
   makeOwnedPersonalDeviceHost,

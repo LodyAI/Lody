@@ -5,17 +5,9 @@ import {
   VerifiedLedger,
   type LedgerFeedOrigin,
   type LedgerReadPage,
-  type WorkspaceInvitationSnapshot,
   type LedgerView,
 } from '@lody/e2ee-core';
-import {
-  Bytes,
-  hashRecordBytes,
-  snapshotTrustFromView,
-  verifyLedgerEffect,
-  verifyLedgerSnapshot,
-  requireLedgerContinuation,
-} from '@lody/e2ee-core/protocol';
+import { Bytes, hashRecordBytes, requireLedgerContinuation } from '@lody/e2ee-core/protocol';
 import {
   LedgerFeedInvalidation,
   LedgerFeedStore,
@@ -27,45 +19,11 @@ import {
   SubmissionJournal,
   WorkspaceScope,
 } from '@lody/e2ee-core/services';
-import { verifyPersonalApproval, verifyPersonalOffer } from './pairing';
+import { verifyPersonalOffer } from './pairing';
 import { fromHex } from './bytes';
 import { fail } from './errors';
 import type { PersonalApproval } from './platform';
 
-/** First signed snapshot original, retained separately from later identity approvals. It is untrusted until qualified on each open. */
-export interface PersonalLedgerOrigin {
-  readonly invitation: WorkspaceInvitationSnapshot;
-  readonly endorser: Bytes.SigningPublicKey;
-}
-
-/** Requalify the unchanged snapshot from its independently replayed signed prefix. */
-export const qualifyPersonalLedgerOrigin = Effect.fnUntraced(function* (
-  approval: Extract<PersonalApproval, { kind: 'history' }>
-) {
-  const original = approval.originalOrigin;
-  if (!original) return yield* fail('invalid-input');
-  const receipt = original.invitation;
-  if (receipt.workspaceId !== approval.offer.workspaceId || receipt.length > approval.view.length)
-    return yield* fail('history-conflict');
-  const prefix = yield* verifyLedgerEffect({
-    anchor: approval.view.genesis,
-    records: approval.pages
-      .flatMap((page) => page.recordsHex)
-      .slice(0, receipt.length)
-      .map(fromHex),
-    checkpoint: { head: receipt.head, length: receipt.length },
-  });
-  const trust = yield* Effect.fromResult(
-    snapshotTrustFromView(prefix, original.endorser, receipt.headSignature)
-  );
-  const view = yield* Effect.fromResult(
-    verifyLedgerSnapshot({ snapshot: receipt.snapshot, trust })
-  );
-  return {
-    view,
-    snapshot: { bytes: new Uint8Array(receipt.snapshot), offset: receipt.offset, trust },
-  };
-});
 /** Feed and submission composition over injected ports, preserving a single origin and rollback pin across local identity replacement. */
 export const personalLedgerControl = (input: {
   readonly approval: PersonalApproval;
@@ -88,14 +46,7 @@ export const personalLedgerControl = (input: {
         injectedReadFrom = log.readFrom?.bind(log),
         append = log.appendCas.bind(log);
       let origin: LedgerFeedOrigin, originView: LedgerView;
-      if (approval.kind === 'snapshot') {
-        const verified = yield* Effect.fromResult(
-          verifyPersonalApproval(approval.offer, approval.invitation)
-        );
-        yield* Effect.fromResult(requireLedgerContinuation(verified.view, approval.view));
-        origin = { kind: 'snapshot', snapshot: verified.snapshot };
-        originView = verified.view;
-      } else if (approval.kind === 'checkpoint') {
+      if (approval.kind === 'checkpoint') {
         yield* Effect.fromResult(requireLedgerContinuation(approval.view, approval.view));
         origin = approval.origin;
         originView = approval.view;
@@ -105,14 +56,8 @@ export const personalLedgerControl = (input: {
         originView = approval.view;
       } else {
         yield* Effect.fromResult(requireLedgerContinuation(approval.view, approval.view));
-        if (approval.originalOrigin) {
-          const qualified = yield* qualifyPersonalLedgerOrigin(approval);
-          originView = qualified.view;
-          origin = { kind: 'snapshot', snapshot: qualified.snapshot };
-        } else {
-          origin = { kind: 'genesis', record: fromHex(approval.offer.genesisRecordHex) };
-          originView = yield* Effect.fromResult(verifyPersonalOffer(approval.offer));
-        }
+        origin = { kind: 'genesis', record: fromHex(approval.offer.genesisRecordHex) };
+        originView = yield* Effect.fromResult(verifyPersonalOffer(approval.offer));
         yield* Effect.fromResult(requireLedgerContinuation(originView, approval.view));
       }
       const tail = yield* store.tail();
