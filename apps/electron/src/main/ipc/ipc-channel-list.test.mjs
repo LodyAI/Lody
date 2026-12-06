@@ -162,6 +162,8 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
   const nativeFlockDocs = await import('@lody/shared/node/native-flock-docs')
   const nativeDocs = await import('@lody/shared/node/native-docs')
+  const nativeConversationSearch = await import('@lody/shared/node/native-conversation-search')
+  const shared = await import('@lody/shared')
   const shortcutHandoff = await import('@lody/shared/node/native-shortcut-handoff')
   const { LoroDoc } = createRequire(
     new URL('../../../../../packages/shared/package.json', import.meta.url)
@@ -191,12 +193,15 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     '../../services/cli-service': {
       bundledNativeRepoHostLauncher: () => ({ command: process.execPath, args: [hostScript] })
     },
+    '@lody/shared': shared,
     '@lody/shared/node/native-repo': {
       ...nativeRepo,
+      nativeRepoDataDir: () => nativeDir,
       connectNativeRepo: (options) =>
         nativeRepo.connectNativeRepo({ ...options, dataDir: nativeDir })
     },
     '@lody/shared/node/native-workspace-meta': nativeMeta,
+    '@lody/shared/node/native-conversation-search': nativeConversationSearch,
     '@lody/shared/node/native-flock-docs': nativeFlockDocs,
     '@lody/shared/node/native-docs': nativeDocs,
     '@lody/shared/node/native-shortcut-handoff': {
@@ -208,10 +213,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       await import('@lody/shared/node/native-encrypted-workspace'),
     '../../services/native-encrypted-access': {},
     '../../services/native-cloud-access': {},
-    '../../services/native-session-read': {
-      authorizeNativeShortcutRoom: (await import('../services/native-session-read.ts'))
-        .authorizeNativeShortcutRoom
-    },
+    '../../services/native-session-read': await import('../services/native-session-read.ts'),
     '../../services/native-views': await import('../services/native-views.ts'),
     '../../services/native-encrypted-workspaces': { onNativeAccessLost: () => () => {} }
   })
@@ -644,6 +646,52 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       fields: [{ path: ['id'] }]
     })
     assert.equal(page.len, 0)
+    // Conversation search IPC boundary: rejects extra room/index params, exposes no engine room id
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.searchConversations')(primary, {
+        ...scope,
+        query: 'hello',
+        rooms: ['session-other']
+      })
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.searchConversations')(primary, {
+        workspaceId: 'lw_foreign',
+        query: 'hello'
+      }),
+      /scope_denied/
+    )
+    const searchStatus = await handlers.get('nativeWorkspaceMeta.conversationSearchStatus')(
+      primary,
+      scope
+    )
+    assert.equal(searchStatus.enabled, true)
+    const searchRes = await handlers.get('nativeWorkspaceMeta.searchConversations')(primary, {
+      ...scope,
+      query: 'hello',
+      order: 'recent'
+    })
+    assert.deepEqual(searchRes.groups, [])
+    assert.equal(
+      (
+        await handlers.get('nativeWorkspaceMeta.setConversationSearchEnabled')(primary, {
+          enabled: false
+        })
+      ).enabled,
+      false
+    )
+    assert.equal(
+      (await handlers.get('nativeWorkspaceMeta.getConversationSearchEnabled')(primary)).enabled,
+      false
+    )
+    assert.equal(
+      (
+        await handlers.get('nativeWorkspaceMeta.setConversationSearchEnabled')(primary, {
+          enabled: true
+        })
+      ).enabled,
+      true
+    )
   } finally {
     const raw = await readText(join(nativeDir, 'engine.json'), 'utf8').catch((error) => {
       if (error.code !== 'ENOENT') throw error

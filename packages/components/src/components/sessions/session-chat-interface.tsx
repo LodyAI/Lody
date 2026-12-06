@@ -499,6 +499,7 @@ import {
   type SessionSearchResult,
 } from '@/lib/session-chat-search';
 import { useIncrementalSearchBlocks } from '@/hooks/use-incremental-search-blocks';
+import { useConversationSearchJump } from '@/hooks/use-conversation-search-jump';
 import {
   useConversationIndexRows,
   useConversationTail,
@@ -4876,6 +4877,14 @@ export const SessionChatInterface = memo(
         suppressStickyAutoScrollRef.current = false;
       };
     }, [activeSearchResult, isSearchOpen]);
+
+    useConversationSearchJump({
+      sessionId: session.id,
+      conversationView,
+      chatStreamRef,
+      messageAreaRef,
+      suppressStickyAutoScrollRef,
+    });
 
     // Pasting a transcript elsewhere loses the session it came from, so the export
     // header carries the repo and branch. Names only reach turn headings when the
