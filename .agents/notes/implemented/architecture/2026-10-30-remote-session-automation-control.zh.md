@@ -20,7 +20,7 @@ Electron 的 Session 控件通过现有 Machine RPC 上限定范围的操作，�
 
 ## 调用者身份
 
-调用者授权遵循[远端 Preview 证明](../../../../apps/cli/src/preview/preview-control-authority.ts)的模式：签名意图绑定请求者、Workspace、机器、Session、准确操作和参数、runtime nonce、请求 ID 和响应公钥。云端签发方从登录会话取得请求者，从不采用请求体中的值；目标 daemon 使用自己的 CLI 凭证核验同一意图，验证方还要求请求者可以使用该机器。Automation 有独立的签发、验证接口、token 版本和密钥域，Preview 证明不能授权 Automation 操作。
+调用者授权遵循[远端 Preview 证明](../../../../apps/cli/src/preview/preview-service.ts)的模式：签名意图绑定请求者、Workspace、机器、Session、准确操作和参数、runtime nonce、请求 ID 和响应公钥。云端签发方从登录会话取得请求者，从不采用请求体中的值；目标 daemon 使用自己的 CLI 凭证核验同一意图，验证方还要求请求者可以使用该机器。Automation 有独立的签发、验证接口、token 版本和密钥域，Preview 证明不能授权 Automation 操作。
 
 [Machine RPC 规则](../../../../packages/loro-streams-rpc/AGENTS.md)明确指出 Workspace RPC 无法认证请求中声明的身份。`verifyMachineAccess` 检查指定用户能否访问机器，不证明请求由该用户发出。Code Collab 信封的内容密钥由 Session ID 派生，不能证明调用者身份。RPC 参数里的 `userId` 不是凭证：验证前目标只检查 Session 是否在本机有效，验证后经验证的请求者必须等于声明的请求者。
 
