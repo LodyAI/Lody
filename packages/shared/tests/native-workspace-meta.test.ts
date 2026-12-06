@@ -1481,9 +1481,7 @@ describe('native document ownership', () => {
       if (pid) {
         try {
           process.kill(pid, 'SIGTERM');
-        } catch {
-          // already exited
-        }
+        } catch {}
       }
       await rm(dataDir, { recursive: true, force: true });
     });
