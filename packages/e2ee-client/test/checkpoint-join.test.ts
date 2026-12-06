@@ -1576,4 +1576,125 @@ describe('checkpoint joins for member invitations and account pairing', () => {
     expect(attempts).toBe(2);
     store.close();
   });
+
+  it('first-use catch-up auto-reanchors across a 129*(k+1) checkpoint boundary and joinWorkspaceFromAdmission probes forward on concurrent append', async () => {
+    const f = await buildCheckpointedLedger();
+    const allRecords = [...f.records];
+    let curView = f.view;
+    const dummyMember = ok(Bytes.membershipId(new Uint8Array(16).fill(2)));
+    const dummyMemberHex = toHex(dummyMember.toBytes());
+    while (allRecords.length < 262) {
+      const prefix = await Effect.runPromise(signWriterPrefix(curView, f.owner.ledgerSigner));
+      if (prefix) {
+        allRecords.push(prefix);
+        curView = ok(
+          extendLedger(curView, [prefix], {
+            head: hashRecordBytes(prefix),
+            length: allRecords.length,
+          })
+        );
+      }
+      if (allRecords.length >= 262) break;
+      const currentRole = curView.inspectState().members.get(dummyMemberHex)?.role;
+      const prepared = ok(
+        prepareLedgerCommand(curView, f.owner.deviceId, {
+          _tag: 'SetRole',
+          membershipId: dummyMember,
+          role: currentRole === 'admin' ? 'member' : 'admin',
+        })
+      );
+      const signed = await Effect.runPromise(signLedgerRecord(prepared, f.owner.ledgerSigner));
+      allRecords.push(signed);
+      curView = ok(
+        extendLedger(curView, [signed], {
+          head: hashRecordBytes(signed),
+          length: allRecords.length,
+        })
+      );
+    }
+    const view129 = ok(
+      verifyLedger({
+        anchor: f.genesis,
+        records: allRecords.slice(0, 129),
+        checkpoint: { head: hashRecordBytes(allRecords[128]!), length: 129 },
+      })
+    );
+    const snap129 = ok(buildSnapshotArchive(view129));
+    const view258 = ok(
+      verifyLedger({
+        anchor: f.genesis,
+        records: allRecords.slice(0, 258),
+        checkpoint: { head: hashRecordBytes(allRecords[257]!), length: 258 },
+      })
+    );
+    const snap258 = ok(buildSnapshotArchive(view258));
+    const snapshots = new Map<string, Uint8Array>([
+      [toHex(snap129.stateDigest), snap129.snapshotBytes],
+      [toHex(snap258.stateDigest), snap258.snapshotBytes],
+    ]);
+
+    // 1. first-use starts while tip is 132 (checkpoint 129), then ledger advances to 262 (past checkpoint 258).
+    let visibleTipLength = 132;
+    let firstUseReads = 0;
+    const growingSource = LedgerJoinSource.of({
+      readRecords: (fromIndex, limit) => {
+        firstUseReads++;
+        if (firstUseReads >= 3) visibleTipLength = allRecords.length;
+        const slice = allRecords.slice(fromIndex, Math.min(visibleTipLength, fromIndex + limit));
+        return Effect.succeed({
+          records: slice.map((r) => new Uint8Array(r)),
+          tip: {
+            length: visibleTipLength,
+            head: hashRecordBytes(allRecords[visibleTipLength - 1]!),
+          },
+          nextOffset: `offset/${fromIndex + slice.length}`,
+        });
+      },
+      readSnapshot: (digest) => {
+        const bytes = snapshots.get(toHex(digest.toBytes()));
+        return bytes ? Effect.succeed(new Uint8Array(bytes)) : Effect.fail(new LedgerLogError({}));
+      },
+    });
+    const reanchored = await Effect.runPromise(
+      joinWorkspaceFromAnchor({
+        anchor: { kind: 'first-use', genesis: f.genesis },
+      }).pipe(Effect.provide(Layer.succeed(LedgerJoinSource, growingSource)))
+    );
+    expect(reanchored.view.length).toBe(allRecords.length);
+    expect(reanchored.view.head.equals(hashRecordBytes(allRecords.at(-1)!))).toBe(true);
+
+    // 2. joinWorkspaceFromAdmission sees tip=260 on first read, then tip=262 (admission at 261) on next read.
+    const admissionHash = hashRecordBytes(allRecords[261]!);
+    let admissionCalls = 0;
+    const requestedStarts: number[] = [];
+    const concurrentAdmissionSource = LedgerJoinSource.of({
+      readRecords: (fromIndex, limit) => {
+        admissionCalls++;
+        requestedStarts.push(fromIndex);
+        const currentLength = admissionCalls === 1 ? 260 : allRecords.length;
+        const slice = allRecords.slice(fromIndex, Math.min(currentLength, fromIndex + limit));
+        return Effect.succeed({
+          records: slice.map((r) => new Uint8Array(r)),
+          tip: {
+            length: currentLength,
+            head: hashRecordBytes(allRecords[currentLength - 1]!),
+          },
+          nextOffset: `offset/${fromIndex + slice.length}`,
+        });
+      },
+      readSnapshot: (digest) => {
+        const bytes = snapshots.get(toHex(digest.toBytes()));
+        return bytes ? Effect.succeed(new Uint8Array(bytes)) : Effect.fail(new LedgerLogError({}));
+      },
+    });
+    const joinedAdmission = await Effect.runPromise(
+      joinWorkspaceFromAdmission({
+        genesis: f.genesis,
+        admissionRecordHash: admissionHash,
+      }).pipe(Effect.provide(Layer.succeed(LedgerJoinSource, concurrentAdmissionSource)))
+    );
+    expect(joinedAdmission.view.length).toBe(allRecords.length);
+    // Forward probe must find record 261 without scanning back to checkpoint 129.
+    expect(requestedStarts).not.toContain(129);
+  }, 60_000);
 });

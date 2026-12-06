@@ -1970,7 +1970,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.gen(function* () {
             const after = (yield* status()).position ?? undefined
             let cursor: string | undefined
-            let pinned: { readonly headHash: string; readonly length: number } | undefined
             let expectedStart: number | undefined
             while (true) {
               if (closing) return yield* fail('closed')
@@ -1983,16 +1982,13 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                       ...(after ? { after } : { fromIndex: 0 })
                     })
               })
-              if (!pinned) {
-                pinned = page.checkpoint
-              } else if (
-                page.checkpoint.length !== pinned.length ||
-                page.checkpoint.headHash !== pinned.headHash ||
-                (expectedStart !== undefined && page.startIndex !== expectedStart)
-              ) {
+              if (expectedStart !== undefined && page.startIndex !== expectedStart) {
                 return yield* fail('invalid-ledger')
               }
               expectedStart = page.startIndex + page.recordsHex.length
+              if (expectedStart > page.checkpoint.length) {
+                return yield* fail('invalid-ledger')
+              }
               const stateAfter = yield* serial.withPermit(
                 Effect.suspend(() =>
                   closing
@@ -2002,9 +1998,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               )
               if (!page.nextCursor) {
                 if (
-                  expectedStart !== pinned.length ||
-                  stateAfter.view.length !== pinned.length ||
-                  hex(stateAfter.view.head.toBytes()) !== pinned.headHash
+                  expectedStart !== page.checkpoint.length ||
+                  stateAfter.view.length !== page.checkpoint.length ||
+                  hex(stateAfter.view.head.toBytes()) !== page.checkpoint.headHash
                 )
                   return yield* fail('invalid-ledger')
                 return undefined

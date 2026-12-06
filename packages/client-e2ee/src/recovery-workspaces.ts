@@ -2,11 +2,7 @@ import { Deferred, Effect, Exit, Option, Result } from 'effect';
 import { readWorkspaceRecoveryProgress, type RecoveryVault } from '@lody/e2ee-core';
 import type { RecoveryVaultLocalStore } from '@lody/e2ee-core/services';
 import { api, type E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
-import {
-  accountPairingOffer,
-  verifyPersonalHistory,
-  type PersonalPairingOffer,
-} from '@lody/e2ee-client';
+import { accountPairingOffer, type PersonalPairingOffer } from '@lody/e2ee-client';
 import {
   persistedRecoveryLedgerWithOffset,
   readRecoveryHistory,
@@ -384,7 +380,15 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
             vault,
             local,
             fetchCurrentEnvelope: envelope(workspace.id, () =>
-              Effect.flatMap(pages(workspace.id), (rows) => verifyPersonalHistory(pin.offer, rows))
+              Effect.map(
+                persistedRecoveryLedgerWithOffset({
+                  workspaceId: workspace.id,
+                  genesis: Result.getOrThrow(Bytes.genesisHash(raw(pin.offer.genesisHash))),
+                  local,
+                  readPage: (query) => readHistoryPage(workspace.id, query),
+                })(),
+                ({ view }) => view
+              )
             ),
             submitOriginal: submitOriginalFor(workspace.id),
           })
@@ -679,7 +683,15 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
           vault,
           local,
           fetchCurrentEnvelope: envelope(workspace.id, () =>
-            Effect.flatMap(pages(workspace.id), (rows) => verifyPersonalHistory(pin.offer, rows))
+            Effect.map(
+              persistedRecoveryLedgerWithOffset({
+                workspaceId: workspace.id,
+                genesis: Result.getOrThrow(Bytes.genesisHash(raw(pin.offer.genesisHash))),
+                local,
+                readPage: (query) => readHistoryPage(workspace.id, query),
+              })(),
+              ({ view }) => view
+            )
           ),
           submitOriginal: submitOriginalFor(workspace.id),
         };

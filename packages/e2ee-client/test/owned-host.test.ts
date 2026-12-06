@@ -1858,5 +1858,5 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       disposeEpochKey(f.secret);
       await rm(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });

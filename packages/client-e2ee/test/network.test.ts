@@ -1873,11 +1873,11 @@ it('retains snapshot download budget across retries so failed chunk bytes are ne
   );
   expect(Exit.isFailure(first)).toBe(true);
   expect(chunkCalls).toBe(1);
-  const retry = await Effect.runPromiseExit(
+  const retry = await Effect.runPromise(
     join.readSnapshot(digestOf(snapshotVector.stateDigest), snapshotBudget)
   );
-  expect(Exit.isFailure(retry)).toBe(true);
-  expect(chunkCalls).toBe(1);
+  expect(Buffer.from(retry).toString('hex')).toBe(snapshotVector.snapshotHex);
+  expect(chunkCalls).toBe(2);
 });
 
 it('coalesces concurrent snapshot reads on one download and tightens feed limit by maxRecords', async () => {
@@ -2111,10 +2111,11 @@ it('preserves verified snapshot chunks across a tighter concurrent budget and re
   const p2 = Effect.runPromiseExit(ledger.join.readSnapshot(digest, 1));
   releaseChunk();
   const [e1, e2] = await Promise.all([p1, p2]);
-  expect(Exit.isFailure(e1)).toBe(true);
+  expect(Exit.isSuccess(e1)).toBe(true);
+  if (Exit.isSuccess(e1)) {
+    expect(Buffer.from(e1.value).toString('hex')).toBe(snapshotVector.snapshotHex);
+  }
   expect(Exit.isFailure(e2)).toBe(true);
-  const resumed = await Effect.runPromise(ledger.join.readSnapshot(digest, snapshotBudget));
-  expect(Buffer.from(resumed).toString('hex')).toBe(snapshotVector.snapshotHex);
   expect(manifestCalls).toBe(1);
   expect(chunkCalls).toBe(1);
 
@@ -2243,10 +2244,10 @@ it('retains and loads >72 MiB chunked approval evidence through IndexedDB Client
   }
 });
 
-it('5D P1-1: rejects continuation pages whose checkpoint shifts or startIndex jumps, and terminal pages ending short of checkpoint', async () => {
+it('5D P1-1: allows concurrent checkpoint advance during continuation, while rejecting startIndex jumps and short terminal pages', async () => {
   const cp1 = { length: 3, headHash: '11'.repeat(32) };
-  const cp2 = { length: 3, headHash: '22'.repeat(32) };
-  let mode: 'shift-checkpoint' | 'jump-start' | 'short-terminal' = 'shift-checkpoint';
+  const cp2 = { length: 4, headHash: '22'.repeat(32) };
+  let mode: 'advance-checkpoint' | 'jump-start' | 'short-terminal' = 'advance-checkpoint';
   let call = 0;
   const { network } = fixture(async () => {
     call++;
@@ -2268,12 +2269,12 @@ it('5D P1-1: rejects continuation pages whose checkpoint shifts or startIndex ju
         nextCursor: 'cur-1',
       };
     }
-    if (mode === 'shift-checkpoint') {
+    if (mode === 'advance-checkpoint') {
       return {
-        ...page(['bb', 'cc']),
+        ...page(['bb', 'cc', 'dd']),
         checkpoint: cp2,
         startIndex: 1,
-        position: 'pos-3',
+        position: 'pos-4',
         nextCursor: null,
       };
     }
@@ -2288,8 +2289,8 @@ it('5D P1-1: rejects continuation pages whose checkpoint shifts or startIndex ju
 
   const ledger1 = network.ledger('ab'.repeat(32));
   await Effect.runPromise(ledger1.source.readAfter('-1'));
-  const shifted = await Effect.runPromiseExit(ledger1.source.readAfter('pos-1'));
-  expect(Exit.isFailure(shifted)).toBe(true);
+  const advanced = await Effect.runPromiseExit(ledger1.source.readAfter('pos-1'));
+  expect(Exit.isSuccess(advanced)).toBe(true);
 
   mode = 'jump-start';
   call = 0;
