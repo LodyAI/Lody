@@ -31,7 +31,7 @@ const sendSchema = z
     queue: z.record(z.string(), z.json()).optional(),
     delivery: z.discriminatedUnion('kind', [
       z.object({ kind: z.literal('history') }),
-      z.object({ kind: z.literal('dispatch') }),
+      z.object({ kind: z.literal('dispatch'), interruptTurnId: z.string().min(1).optional() }),
       z.object({ kind: z.literal('queue') }),
       z.object({ kind: z.literal('guide'), expectedTurnId: z.string().min(1) }),
     ]),
