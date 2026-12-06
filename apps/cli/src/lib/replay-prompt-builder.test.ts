@@ -1056,5 +1056,116 @@ describe('buildReplayPromptFromHistory', () => {
         }
       }
     });
+
+    it('redacts JSON credential headers, multi-word/multiline/unclosed/YAML secrets, and straddling split cuts while keeping code refs', () => {
+      const awsExampleKeyId = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+      const secretMarkers = [
+        'json-x-api-key-secret',
+        'spaced secret key',
+        'short_tok',
+        'TRAILING_LEAK',
+        'tok-sec-123',
+        'header-tok-sec-456',
+        'proxSecret12',
+        'cookieSecret1',
+        'cookieSecret2',
+        'goArrSecret1',
+        'goArrSecret2',
+        'harHeaderSecret1',
+        'escapedHeaderSecret1',
+        'multi word escaped',
+        'curl multi word',
+        'curlSid',
+        'curlTok',
+        'plainSid',
+        'plainSecret',
+        awsExampleKeyId,
+        'sigSecret999',
+        'correct horse battery staple',
+        'L1_SECRET',
+        'L2_SECRET',
+        'L3_SECRET',
+        'escapedPassSecret',
+        'T1_SECRET',
+        'T2_SECRET',
+        'YAML_L1_SECRET',
+        'YAML_L2_SECRET',
+        'UNCLOSED_L1',
+        'UNCLOSED_L2',
+      ];
+      const payload = [
+        'JSON headers: {"X-API-Key": "json-x-api-key-secret", "x-api-key": "spaced secret key", "Authorization": "Bearer short_tok", "Proxy-Authorization": "Basic proxSecret12", "Cookie": "sid=cookieSecret1; csrf=cookieSecret2"}',
+        'Auth bypass check: {"Authorization": "Bearer abcdefghij0123456789 TRAILING_LEAK", "authToken": "Token tok-sec-123"}',
+        'Auth token scheme: {"Authorization": "Token header-tok-sec-456"}',
+        'Go & HAR: {"X-API-Key": ["goArrSecret1", "goArrSecret2"], "har": {"name": "X-API-Key", "value": "harHeaderSecret1"}}',
+        'Escaped JSON: "{\\"X-API-Key\\":\\"escapedHeaderSecret1\\",\\"password\\":\\"multi word escaped\\"}"',
+        'Curl 1: curl -H "X-API-Key: curl multi word" -H \'Cookie: curlSid=111; curlTok=222\' https://api.example.com',
+        'Cookie: plainSid=333; plainSecret=444',
+        `Authorization: AWS4-HMAC-SHA256 Credential=${awsExampleKeyId}/20261206/us-east-1/s3/aws4_request, Signature=sigSecret999`,
+        'PASSWORD="correct horse battery staple"',
+        'PRIVATE_KEY="L1_SECRET\nL2_SECRET\nL3_SECRET"',
+        '{"password": "a \\"escapedPassSecret\\" b"}',
+        'apiSecret: `T1_SECRET\nT2_SECRET`',
+        'private_key: |\n  YAML_L1_SECRET\n  YAML_L2_SECRET\nsafe: ok',
+        'Code refs: X-API-Key: $MY_API_KEY {"Authorization": "Bearer ${process.env.API_TOKEN}"} PASSWORD="$MY_PASSWORD" OPENAI_API_KEY=$MY_LOCAL_ENV_VAR const key = process.env.STRIPE_SECRET_KEY',
+        'Types & metadata: interface Cfg { apiKey: string; password: string; is_secret: boolean; } {"headerName": "X-API-Key", "x-idempotency-key": "req-123", "token_url": "https://oauth.example.com/token"}',
+      ].join('\n');
+
+      for (const res of runBothCrossProviderModes([
+        msg('u-json-secrets', 'user', payload),
+        msg('u-unclosed', 'user', 'HEAD_UNCLOSED\nPASSWORD="UNCLOSED_L1\nUNCLOSED_L2'),
+      ])) {
+        for (const marker of secretMarkers) {
+          expect(res.promptText).not.toContain(marker);
+        }
+        expect(res.promptText).toContain('safe: ok');
+        expect(res.promptText).toContain('X-API-Key: $MY_API_KEY');
+        expect(res.promptText).toContain('"Authorization": "Bearer ${process.env.API_TOKEN}"');
+        expect(res.promptText).toContain('PASSWORD="$MY_PASSWORD"');
+        expect(res.promptText).toContain('OPENAI_API_KEY=$MY_LOCAL_ENV_VAR');
+        expect(res.promptText).toContain('const key = process.env.STRIPE_SECRET_KEY');
+        expect(res.promptText).toContain(
+          'interface Cfg { apiKey: string; password: string; is_secret: boolean; }'
+        );
+        expect(res.promptText).toContain('"headerName": "X-API-Key"');
+        expect(res.promptText).toContain('"x-idempotency-key": "req-123"');
+        expect(res.promptText).toContain('"token_url": "https://oauth.example.com/token"');
+        expect(res.promptText).toContain('HEAD_UNCLOSED\nPASSWORD="***');
+      }
+
+      const splitCases = [
+        `HEAD_TAG\n{"X-API-Key": "HEAD_JSON_API_SECRET\n${'x '.repeat(40_000)}\nTAIL_JSON_API_SECRET", "safe": "TAIL_SAFE"}`,
+        `HEAD_TAG\nPASSWORD="HEAD_UNCLOSED_SECRET\n${'y '.repeat(40_000)}\nTAIL_UNCLOSED_SECRET`,
+        `HEAD_TAG\n{"X-API-Key":${' '.repeat(60_000)}"TAIL_SPACED_API_SECRET", "safe": "TAIL_SAFE"}`,
+        `HEAD_TAG\nCookie: head_sid=HEAD_COOKIE_SECRET; pad=${'z'.repeat(60_000)}; tail_sid=TAIL_COOKIE_SECRET\nTAIL_SAFE`,
+        `HEAD_TAG\nprivate_key: |\n  HEAD_YAML_SECRET\n${'  LINE_SECRET\n'.repeat(5_000)}  TAIL_YAML_SECRET\nsafe: TAIL_SAFE`,
+      ];
+      const splitForbidden = [
+        'HEAD_JSON_API_SECRET',
+        'TAIL_JSON_API_SECRET',
+        'HEAD_UNCLOSED_SECRET',
+        'TAIL_UNCLOSED_SECRET',
+        'TAIL_SPACED_API_SECRET',
+        'HEAD_COOKIE_SECRET',
+        'TAIL_COOKIE_SECRET',
+        'HEAD_YAML_SECRET',
+        'LINE_SECRET',
+        'TAIL_YAML_SECRET',
+      ];
+      for (const hugeCase of splitCases) {
+        for (const splitResult of runBothCrossProviderModes([
+          msg('u-split-fields', 'user', hugeCase),
+        ])) {
+          expect(splitResult.promptText).toContain('HEAD_TAG');
+          if (hugeCase.includes('TAIL_SAFE')) {
+            expect(splitResult.promptText).toContain('TAIL_SAFE');
+          }
+          for (const leaked of splitForbidden) {
+            expect(splitResult.promptText).not.toContain(leaked);
+          }
+          expect(splitResult.stats.truncated).toBe(true);
+        }
+      }
+    });
   });
 });
