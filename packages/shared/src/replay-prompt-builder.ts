@@ -34,7 +34,6 @@ const DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES = 256;
 const DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS = 8_000;
 const DEFAULT_AGENT_SWITCH_PER_MESSAGE_MAX_CHARS = 12_000;
 const MAX_AGENT_SWITCH_FILES_REFERENCED = 64;
-const EAGER_SPLIT_CAPTURE_THRESHOLD = 512_000;
 
 /** Result of the replay prompt generation. */
 export interface ReplayPromptResult {
@@ -487,31 +486,106 @@ function assembleAgentSwitchPrompt(args: {
   });
 }
 
+type CapturedAgentSwitchEntry = {
+  seq: number;
+  role: 'user' | 'assistant';
+  proseSlot: RawTextSlot | null;
+  toolSlot: RawTextSlot | null;
+};
+
+type AgentSwitchCaps = {
+  readonly maxChars: number;
+  readonly maxSourceMessages: number;
+  readonly toolEvidenceMaxChars: number;
+  readonly perMessageMaxChars: number;
+  readonly toolCaptureCap: number;
+  readonly maxRetainedChars: number;
+  readonly prosePass: GenerationPass;
+};
+
 type PreSwitchReplaySeed = {
   readonly rawPaths: ReadonlyMap<string, PathKind>;
   readonly totalEligibleMessages: number;
   readonly rawToolContentOmitted: boolean;
-  readonly anchoredFirstUser: { readonly seq: number; readonly entry: SessionHistoryInput } | null;
-  readonly recentEntries: ReadonlyArray<{ readonly seq: number; readonly entry: SessionHistoryInput }>;
+  readonly anchoredFirstUser: CapturedAgentSwitchEntry | null;
+  readonly recentBuffer: readonly CapturedAgentSwitchEntry[];
+  readonly retainedChars: number;
 };
 
-function inspectPreSwitchEntry(entry: SessionHistoryInput): {
-  eligible: boolean;
-  rawToolContentOmitted: boolean;
-} {
-  if (entry.role !== 'user' && entry.role !== 'assistant') {
-    return { eligible: false, rawToolContentOmitted: false };
-  }
-  let eligible = false;
+function slotRetainedChars(slot: RawTextSlot | null): number {
+  if (!slot) return 0;
+  if (slot.kind === 'full') return slot.text.length;
+  return slot.head.length + slot.tail.length + slot.tailContext.length;
+}
+
+function entryRetainedChars(entry: CapturedAgentSwitchEntry): number {
+  return slotRetainedChars(entry.proseSlot) + slotRetainedChars(entry.toolSlot);
+}
+
+function resolveAgentSwitchCaps(
+  rawMaxChars?: number,
+  rawMaxSourceMessages?: number,
+  rawToolEvidenceMaxChars?: number
+): AgentSwitchCaps {
+  const maxChars = Math.max(0, Math.ceil(rawMaxChars ?? DEFAULT_AGENT_SWITCH_MAX_CHARS));
+  const maxSourceMessages = Math.max(
+    1,
+    Math.floor(rawMaxSourceMessages ?? DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES)
+  );
+  const toolEvidenceMaxChars = Math.max(
+    0,
+    Math.floor(rawToolEvidenceMaxChars ?? DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS)
+  );
+  const perMessageMaxChars = Math.max(
+    512,
+    Math.min(DEFAULT_AGENT_SWITCH_PER_MESSAGE_MAX_CHARS, maxChars)
+  );
+  const toolCaptureCap = Math.min(perMessageMaxChars, Math.max(toolEvidenceMaxChars, 1024));
+  const maxRetainedChars = Math.min(
+    1_048_576,
+    Math.max(262_144, (Number.isFinite(maxChars) ? maxChars : DEFAULT_AGENT_SWITCH_MAX_CHARS) * 4)
+  );
+  return {
+    maxChars,
+    maxSourceMessages,
+    toolEvidenceMaxChars,
+    perMessageMaxChars,
+    toolCaptureCap,
+    maxRetainedChars,
+    prosePass: {
+      includeTerminal: false,
+      includeThinking: false,
+      terminalTailChars: 0,
+    },
+  };
+}
+
+function extractAgentSwitchRawParts(
+  entry: SessionHistoryInput,
+  prosePass: GenerationPass,
+  rawPaths: Map<string, PathKind>
+): { rawProse: string; rawTool: string; rawToolContentOmitted: boolean } | null {
+  if (entry.role !== 'user' && entry.role !== 'assistant') return null;
+  const proseParts: string[] = [];
+  const toolParts: string[] = [];
   let rawToolContentOmitted = false;
 
   for (const item of (entry.items ?? []) as MessageContent[]) {
     if (item.type === 'tool_call') {
-      if (item.toolName || item.kind) eligible = true;
+      for (const collected of collectPathsFromToolCall(item)) {
+        recordCollectedPath(rawPaths, collected.path, collected.kind);
+      }
+      const structuredParts: string[] = [];
+      const toolLabel = item.toolName || item.kind;
+      if (toolLabel) {
+        structuredParts.push(
+          `[Tool: ${toolLabel}${item.status === 'failed' ? ' (failed)' : ''}]`
+        );
+      }
       if (item.title) rawToolContentOmitted = true;
       for (const block of item.content ?? []) {
         if (block.type === 'diff' && block.path) {
-          eligible = true;
+          structuredParts.push(`[Diff: ${block.path}]`);
         } else if (
           block.type === 'terminal_output' ||
           block.type === 'terminal_command' ||
@@ -520,22 +594,29 @@ function inspectPreSwitchEntry(entry: SessionHistoryInput): {
           rawToolContentOmitted = true;
         }
       }
+      if (structuredParts.length > 0) toolParts.push(structuredParts.join('\n'));
       continue;
     }
+
     if (item.type === 'proposed_plan') {
-      if (item.status !== 'cleared' && item.markdown?.trim()) eligible = true;
+      if (item.status !== 'cleared' && item.markdown?.trim()) {
+        proseParts.push(`[Proposed Plan]\n${item.markdown.trim()}`);
+      }
       continue;
     }
-    if (item.type === 'text') {
-      if (item.text.trim().length > 0) eligible = true;
-      continue;
-    }
-    if (item.type === 'plan' && item.entries?.length) {
-      eligible = true;
-    }
+
+    const text = extractTextFromItem(item, prosePass);
+    if (text && text.trim().length > 0) proseParts.push(text);
   }
 
-  return { eligible, rawToolContentOmitted };
+  const rawProse = proseParts.join('\n\n');
+  const rawTool = toolParts.join('\n\n');
+  if (!rawProse && !rawTool) {
+    return rawToolContentOmitted
+      ? { rawProse: '', rawTool: '', rawToolContentOmitted: true }
+      : null;
+  }
+  return { rawProse, rawTool, rawToolContentOmitted };
 }
 
 /** Bounded O(1)-memory replay builder for cross-agent session handovers. */
@@ -543,130 +624,20 @@ function createAgentSwitchReplayBuilder(
   options: AgentSwitchReplayOptions,
   seed?: PreSwitchReplaySeed
 ) {
-  const maxChars = Math.max(0, Math.ceil(options.maxChars ?? DEFAULT_AGENT_SWITCH_MAX_CHARS));
-  const maxSourceMessages = Math.max(
-    1,
-    Math.floor(options.maxSourceMessages ?? DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES)
+  const caps = resolveAgentSwitchCaps(
+    options.maxChars,
+    options.maxSourceMessages,
+    options.toolEvidenceMaxChars
   );
-  const toolEvidenceMaxChars = Math.max(
-    0,
-    Math.floor(options.toolEvidenceMaxChars ?? DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS)
-  );
-  const perMessageMaxChars = Math.max(
-    512,
-    Math.min(DEFAULT_AGENT_SWITCH_PER_MESSAGE_MAX_CHARS, maxChars)
-  );
-  const toolCaptureCap = Math.min(perMessageMaxChars, Math.max(toolEvidenceMaxChars, 1024));
-  const prosePass: GenerationPass = {
-    includeTerminal: false,
-    includeThinking: false,
-    terminalTailChars: 0,
-  };
   const includeMessagesOmitted = options.includeMessagesOmitted ?? true;
 
-  type CapturedEntry = {
-    seq: number;
-    role: 'user' | 'assistant';
-    proseSlot: RawTextSlot | null;
-    toolSlot: RawTextSlot | null;
-  };
-
   const rawPaths = seed ? new Map<string, PathKind>(seed.rawPaths) : new Map<string, PathKind>();
-  const recentBuffer: CapturedEntry[] = [];
-  let anchoredFirstUser: CapturedEntry | null = null;
+  const recentBuffer: CapturedAgentSwitchEntry[] = seed ? [...seed.recentBuffer] : [];
+  let anchoredFirstUser: CapturedAgentSwitchEntry | null = seed?.anchoredFirstUser ?? null;
   let totalEligibleMessages = seed?.totalEligibleMessages ?? 0;
+  let retainedChars = seed?.retainedChars ?? 0;
   let reachedExcludeBoundary = false;
   let rawToolContentOmitted = seed?.rawToolContentOmitted ?? false;
-
-  const toRawSlot = (rawText: string, cap: number): RawTextSlot =>
-    rawText.length > EAGER_SPLIT_CAPTURE_THRESHOLD
-      ? captureRawForCap(rawText, cap)
-      : { kind: 'full', text: rawText };
-
-  const extractRawParts = (
-    entry: SessionHistoryInput,
-    collectToolMeta: boolean
-  ): { rawProse: string; rawTool: string } | null => {
-    if (entry.role !== 'user' && entry.role !== 'assistant') return null;
-    const proseParts: string[] = [];
-    const toolParts: string[] = [];
-
-    for (const item of (entry.items ?? []) as MessageContent[]) {
-      if (item.type === 'tool_call') {
-        if (collectToolMeta) {
-          for (const collected of collectPathsFromToolCall(item)) {
-            recordCollectedPath(rawPaths, collected.path, collected.kind);
-          }
-        }
-        const structuredParts: string[] = [];
-        const toolLabel = item.toolName || item.kind;
-        if (toolLabel) {
-          structuredParts.push(
-            `[Tool: ${toolLabel}${item.status === 'failed' ? ' (failed)' : ''}]`
-          );
-        }
-        if (collectToolMeta && item.title) rawToolContentOmitted = true;
-        for (const block of item.content ?? []) {
-          if (block.type === 'diff' && block.path) {
-            structuredParts.push(`[Diff: ${block.path}]`);
-          } else if (
-            collectToolMeta &&
-            (block.type === 'terminal_output' ||
-              block.type === 'terminal_command' ||
-              extractToolBlockText(block) !== null)
-          ) {
-            rawToolContentOmitted = true;
-          }
-        }
-        if (structuredParts.length > 0) toolParts.push(structuredParts.join('\n'));
-        continue;
-      }
-
-      if (item.type === 'proposed_plan') {
-        if (item.status !== 'cleared' && item.markdown?.trim()) {
-          proseParts.push(`[Proposed Plan]\n${item.markdown.trim()}`);
-        }
-        continue;
-      }
-
-      const text = extractTextFromItem(item, prosePass);
-      if (text && text.trim().length > 0) proseParts.push(text);
-    }
-
-    const rawProse = proseParts.join('\n\n');
-    const rawTool = toolParts.join('\n\n');
-    if (!rawProse && !rawTool) return null;
-    return { rawProse, rawTool };
-  };
-
-  const toCapturedEntry = (
-    entry: SessionHistoryInput,
-    seq: number,
-    built: { rawProse: string; rawTool: string }
-  ): CapturedEntry => ({
-    seq,
-    role: entry.role as 'user' | 'assistant',
-    proseSlot: built.rawProse ? toRawSlot(built.rawProse, perMessageMaxChars) : null,
-    toolSlot: built.rawTool ? toRawSlot(built.rawTool, toolCaptureCap) : null,
-  });
-
-  if (seed) {
-    for (const rec of seed.recentEntries) {
-      const built = extractRawParts(rec.entry, false);
-      if (!built) continue;
-      const captured = toCapturedEntry(rec.entry, rec.seq, built);
-      if (seed.anchoredFirstUser && rec.seq === seed.anchoredFirstUser.seq) {
-        anchoredFirstUser = captured;
-      }
-      recentBuffer.push(captured);
-    }
-    if (seed.anchoredFirstUser && !anchoredFirstUser) {
-      const built = extractRawParts(seed.anchoredFirstUser.entry, false);
-      if (built) {
-        anchoredFirstUser = toCapturedEntry(seed.anchoredFirstUser.entry, seed.anchoredFirstUser.seq, built);
-      }
-    }
-  }
 
   return {
     add(entry: SessionHistoryInput): void {
@@ -675,14 +646,30 @@ function createAgentSwitchReplayBuilder(
         reachedExcludeBoundary = true;
         return;
       }
-      const built = extractRawParts(entry, true);
+      const built = extractAgentSwitchRawParts(entry, caps.prosePass, rawPaths);
       if (!built) return;
+      if (built.rawToolContentOmitted) rawToolContentOmitted = true;
+      if (!built.rawProse && !built.rawTool) return;
 
       totalEligibleMessages += 1;
-      const captured = toCapturedEntry(entry, totalEligibleMessages, built);
+      const captured: CapturedAgentSwitchEntry = {
+        seq: totalEligibleMessages,
+        role: entry.role as 'user' | 'assistant',
+        proseSlot: built.rawProse
+          ? captureRawForCap(built.rawProse, caps.perMessageMaxChars)
+          : null,
+        toolSlot: built.rawTool ? captureRawForCap(built.rawTool, caps.toolCaptureCap) : null,
+      };
       if (!anchoredFirstUser && entry.role === 'user') anchoredFirstUser = captured;
+      retainedChars += entryRetainedChars(captured);
       recentBuffer.push(captured);
-      if (recentBuffer.length > maxSourceMessages) recentBuffer.shift();
+      while (
+        recentBuffer.length > 1 &&
+        (recentBuffer.length > caps.maxSourceMessages || retainedChars > caps.maxRetainedChars)
+      ) {
+        const removed = recentBuffer.shift()!;
+        retainedChars -= entryRetainedChars(removed);
+      }
     },
 
     finish(): ReplayPromptResult {
@@ -692,17 +679,17 @@ function createAgentSwitchReplayBuilder(
       }
 
       const firstInBuffer = recentBuffer[0];
-      const rawRetained: CapturedEntry[] =
+      const rawRetained: CapturedAgentSwitchEntry[] =
         anchoredFirstUser && (!firstInBuffer || anchoredFirstUser.seq < firstInBuffer.seq)
           ? [anchoredFirstUser, ...recentBuffer]
           : [...recentBuffer];
 
       const retained: SanitizedEntry[] = rawRetained.map((entry) => {
         const prose = entry.proseSlot
-          ? sanitizeBoundedCrossProviderBody(entry.proseSlot, perMessageMaxChars)
+          ? sanitizeBoundedCrossProviderBody(entry.proseSlot, caps.perMessageMaxChars)
           : { text: EMPTY_SANITIZED_TEXT, wasMiddleTruncated: false };
         const tool = entry.toolSlot
-          ? sanitizeBoundedCrossProviderBody(entry.toolSlot, toolCaptureCap)
+          ? sanitizeBoundedCrossProviderBody(entry.toolSlot, caps.toolCaptureCap)
           : { text: EMPTY_SANITIZED_TEXT, wasMiddleTruncated: false };
         return {
           seq: entry.seq,
@@ -715,7 +702,7 @@ function createAgentSwitchReplayBuilder(
 
       const { budgetedToolByIndex, toolBudgetClipped } = allocateToolEvidenceBudget(
         retained,
-        toolEvidenceMaxChars
+        caps.toolEvidenceMaxChars
       );
 
       const blocks: RenderedBlock[] = [];
@@ -739,7 +726,7 @@ function createAgentSwitchReplayBuilder(
         toolBudgetClipped,
         retainedToolsEmpty: budgetedToolByIndex.every((tool) => !tool),
         paths,
-        maxChars,
+        maxChars: caps.maxChars,
         sessionId: options.sessionId,
         includeMessagesOmitted,
       });
@@ -758,13 +745,15 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
     return createAgentSwitchReplayBuilder(options);
   }
 
+  const preSwitchCaps = resolveAgentSwitchCaps(options.maxChars);
   let sanitizedBuilder: ReturnType<typeof createAgentSwitchReplayBuilder> | null = null;
   let sawAgentSwitch = false;
   let reachedExclude = false;
   let preSwitchEligibleCount = 0;
   let preSwitchRawToolOmitted = false;
-  let preSwitchAnchoredFirstUser: { seq: number; entry: SessionHistoryInput } | null = null;
-  const preSwitchRecent: Array<{ seq: number; entry: SessionHistoryInput }> = [];
+  let preSwitchRetainedChars = 0;
+  let preSwitchAnchoredFirstUser: CapturedAgentSwitchEntry | null = null;
+  const preSwitchRecent: CapturedAgentSwitchEntry[] = [];
 
   const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
   const terminalTailChars = options.terminalTailChars ?? DEFAULT_TERMINAL_TAIL_CHARS;
@@ -818,36 +807,48 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
               totalEligibleMessages: preSwitchEligibleCount,
               rawToolContentOmitted: preSwitchRawToolOmitted,
               anchoredFirstUser: preSwitchAnchoredFirstUser,
-              recentEntries: preSwitchRecent,
+              recentBuffer: preSwitchRecent,
+              retainedChars: preSwitchRetainedChars,
             }
           );
           candidates.length = 0;
           paths.clear();
           preSwitchRecent.length = 0;
           preSwitchAnchoredFirstUser = null;
+          preSwitchRetainedChars = 0;
         }
         return;
       }
       if (entry.role === 'system') return;
       if (entry.role === 'user' || entry.role === 'assistant') {
-        const info = inspectPreSwitchEntry(entry);
-        if (info.rawToolContentOmitted) preSwitchRawToolOmitted = true;
-        if (info.eligible) {
-          preSwitchEligibleCount += 1;
-          const item = { seq: preSwitchEligibleCount, entry };
-          if (!preSwitchAnchoredFirstUser && entry.role === 'user') {
-            preSwitchAnchoredFirstUser = item;
-          }
-          preSwitchRecent.push(item);
-          if (preSwitchRecent.length > DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES) {
-            preSwitchRecent.shift();
-          }
-        }
-      }
-      for (const item of entry.items ?? []) {
-        if (item.type === 'tool_call') {
-          for (const collected of collectPathsFromToolCall(item)) {
-            recordCollectedPath(paths, collected.path, collected.kind);
+        const built = extractAgentSwitchRawParts(entry, preSwitchCaps.prosePass, paths);
+        if (built) {
+          if (built.rawToolContentOmitted) preSwitchRawToolOmitted = true;
+          if (built.rawProse || built.rawTool) {
+            preSwitchEligibleCount += 1;
+            const captured: CapturedAgentSwitchEntry = {
+              seq: preSwitchEligibleCount,
+              role: entry.role,
+              proseSlot: built.rawProse
+                ? captureRawForCap(built.rawProse, preSwitchCaps.perMessageMaxChars)
+                : null,
+              toolSlot: built.rawTool
+                ? captureRawForCap(built.rawTool, preSwitchCaps.toolCaptureCap)
+                : null,
+            };
+            if (!preSwitchAnchoredFirstUser && entry.role === 'user') {
+              preSwitchAnchoredFirstUser = captured;
+            }
+            preSwitchRetainedChars += entryRetainedChars(captured);
+            preSwitchRecent.push(captured);
+            while (
+              preSwitchRecent.length > 1 &&
+              (preSwitchRecent.length > preSwitchCaps.maxSourceMessages ||
+                preSwitchRetainedChars > preSwitchCaps.maxRetainedChars)
+            ) {
+              const removed = preSwitchRecent.shift()!;
+              preSwitchRetainedChars -= entryRetainedChars(removed);
+            }
           }
         }
       }

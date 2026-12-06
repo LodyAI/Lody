@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { buildReplayPromptFromHistory, type SessionHistoryInput } from '@lody/shared';
+import {
+  buildReplayPromptFromHistory,
+  createReplayPromptBuilder,
+  type SessionHistoryInput,
+} from '@lody/shared';
 
 describe('buildReplayPromptFromHistory', () => {
   it('should exclude the specified history entry', () => {
@@ -1345,6 +1349,140 @@ describe('buildReplayPromptFromHistory', () => {
       expect(resumeRes.promptText).not.toContain('earlySecret0123');
       expect(resumeRes.promptText).not.toContain('post_tok_123');
       expect(resumeRes.promptText).not.toContain('EVICTED_HEAD');
+    });
+
+    it('redacts HAR sibling brackets/braces, paren/tight fallback expressions, and YAML node properties while bounding streaming resume memory', () => {
+      const secretMarkers = [
+        'harBracketCommentSecret',
+        'harBraceCommentSecret',
+        'nestedSingleQuotedHarSecret',
+        'tight_or_secret',
+        'tight_nullish_secret',
+        'paren_or_secret',
+        'nested_paren_secret',
+        'multiline_paren_secret',
+        'py_paren_or_secret',
+        'single_paren_literal_secret',
+        'ternary_fallback_secret',
+        'ANCHOR_YAML_L1',
+        'ANCHOR_YAML_L2',
+        'TAG_YAML_L1',
+        'TAG_YAML_L2',
+        'anchored_quoted_secret',
+        'tagged_array_secret',
+        'raw_bang_secret_123456',
+      ];
+      const payload = [
+        'HAR bracket: {"value": "harBracketCommentSecret", "comment": "[HTTP recorder]", "name": "X-API-Key"}',
+        'HAR brace: {"value": "harBraceCommentSecret", "comment": "env={prod} [recorder]", "tags": ["auth"], "name": "Authorization"}',
+        'Nested HAR: {"wrapper": \'{"value": "nestedSingleQuotedHarSecret", "name": "X-API-Key"}\'}',
+        'Tight OR: apiKey = process.env.API_KEY||"tight_or_secret"',
+        "Tight nullish: apiKey = process.env.API_KEY??'tight_nullish_secret'",
+        'Paren OR: apiKey = (process.env.API_KEY || "paren_or_secret")',
+        'Nested paren: apiKey = ((process.env.API_KEY)??("nested_paren_secret"))',
+        'Multiline paren: apiKey = (\n  process.env.API_KEY ||\n  "multiline_paren_secret"\n)',
+        'Py paren: apiKey = (os.environ.get("API_KEY") or "py_paren_or_secret")',
+        'Paren literal: apiKey = ("single_paren_literal_secret")',
+        'Ternary: apiKey = process.env.API_KEY ? process.env.API_KEY : "ternary_fallback_secret"',
+        'Safe tight: apiKey = process.env.API_KEY||process.env.FALLBACK_KEY',
+        'Safe paren: apiKey = (process.env.API_KEY || process.env.FALLBACK_KEY)',
+        'Safe note: apiKey: (see docs)',
+        'Safe iface: interface Cfg2 { apiKey: string | undefined; password: string | null; }',
+        'api_key: &prod |- # production\n  ANCHOR_YAML_L1\n  ANCHOR_YAML_L2\nsafe_after_anchor: ok',
+        '"private_key": !!str &prod >2- # tagged anchored\n  TAG_YAML_L1\n  TAG_YAML_L2\nsafe_after_tag: ok',
+        'api_key: &prod "anchored_quoted_secret"',
+        'api_key: !!str ["$SAFE", "tagged_array_secret"]',
+        'password: !raw_bang_secret_123456',
+      ].join('\n');
+
+      for (const res of runBothCrossProviderModes([msg('u-r16-edge', 'user', payload)])) {
+        for (const marker of secretMarkers) {
+          expect(res.promptText).not.toContain(marker);
+        }
+        expect(res.promptText).toContain('apiKey = process.env.API_KEY||process.env.FALLBACK_KEY');
+        expect(res.promptText).toContain(
+          'apiKey = (process.env.API_KEY || process.env.FALLBACK_KEY)'
+        );
+        expect(res.promptText).toContain('apiKey: (see docs)');
+        expect(res.promptText).toContain(
+          'interface Cfg2 { apiKey: string | undefined; password: string | null; }'
+        );
+        expect(res.promptText).toContain('safe_after_anchor: ok');
+        expect(res.promptText).toContain('safe_after_tag: ok');
+        expect(res.promptText).toContain('$SAFE');
+        expect(res.promptText).toContain(
+          'apiKey = process.env.API_KEY ? process.env.API_KEY : "***"'
+        );
+      }
+
+      const splitCases = [
+        `HEAD_TAG\n{"value": "HEAD_HAR_BRACKET_SEC\n${'x '.repeat(40_000)}\nTAIL_HAR_BRACKET_SEC", "comment": "[HTTP recorder]", "name": "X-API-Key"}\nTAIL_SAFE`,
+        `HEAD_TAG\napiKey = (process.env.API_KEY || "HEAD_PAREN_SPLIT_SEC\n${'y '.repeat(40_000)}\nTAIL_PAREN_SPLIT_SEC")\nTAIL_SAFE`,
+        `HEAD_TAG\napiKey = process.env.API_KEY||"HEAD_TIGHT_SPLIT_SEC\n${'z '.repeat(40_000)}\nTAIL_TIGHT_SPLIT_SEC"\nTAIL_SAFE`,
+        `HEAD_TAG\napi_key: &prod |- # production\n  HEAD_ANCHOR_SPLIT_SEC\n${'  LINE_ANCHOR_SEC\n'.repeat(5_000)}  TAIL_ANCHOR_SPLIT_SEC\nsafe: TAIL_SAFE`,
+      ];
+      const splitForbidden = [
+        'HEAD_HAR_BRACKET_SEC',
+        'TAIL_HAR_BRACKET_SEC',
+        'HEAD_PAREN_SPLIT_SEC',
+        'TAIL_PAREN_SPLIT_SEC',
+        'HEAD_TIGHT_SPLIT_SEC',
+        'TAIL_TIGHT_SPLIT_SEC',
+        'HEAD_ANCHOR_SPLIT_SEC',
+        'LINE_ANCHOR_SEC',
+        'TAIL_ANCHOR_SPLIT_SEC',
+      ];
+      for (const hugeCase of splitCases) {
+        for (const splitResult of runBothCrossProviderModes([
+          msg('u-r16-split', 'user', hugeCase),
+        ])) {
+          expect(splitResult.promptText).toContain('HEAD_TAG');
+          expect(splitResult.promptText).toContain('TAIL_SAFE');
+          for (const leaked of splitForbidden) {
+            expect(splitResult.promptText).not.toContain(leaked);
+          }
+          expect(splitResult.stats.truncated).toBe(true);
+        }
+      }
+
+      const resumeOnlyBuilder = createReplayPromptBuilder();
+      const switchedBuilder = createReplayPromptBuilder();
+      const bigTerminal = `TERM_PAYLOAD_${'T'.repeat(120_000)}`;
+      for (let idx = 0; idx < 128; idx += 1) {
+        const turn: SessionHistoryInput = {
+          id: `term-${idx}`,
+          role: 'assistant',
+          timestamp: '2026-10-01T00:00:00Z',
+          fileDiff: [],
+          items: [
+            { type: 'text', text: `Step ${idx}` },
+            {
+              type: 'tool_call',
+              toolCallId: `tc-term-${idx}`,
+              kind: 'execute',
+              toolName: 'Bash',
+              status: 'completed',
+              content: [{ type: 'terminal_output', output: bigTerminal }],
+            },
+          ],
+        };
+        resumeOnlyBuilder.add(turn);
+        switchedBuilder.add(turn);
+      }
+
+      const normalResume = resumeOnlyBuilder.finish();
+      expect(normalResume.stats.usedChars).toBeLessThanOrEqual(100_000);
+      expect(normalResume.stats.terminalOmitted).toBe(true);
+      expect(normalResume.promptText).toContain('Step 0');
+      expect(normalResume.promptText).toContain('Step 127');
+
+      switchedBuilder.add(switchBoundary);
+      switchedBuilder.add(msg('u-post-term', 'user', 'Follow up'));
+      const switchedResume = switchedBuilder.finish();
+      expect(switchedResume.stats.terminalOmitted).toBe(true);
+      expect(switchedResume.promptText).not.toContain('TERM_PAYLOAD_');
+      expect(switchedResume.promptText).toContain('Step 127');
+      expect(switchedResume.promptText).toContain('Follow up');
     });
   });
 });

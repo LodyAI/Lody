@@ -1112,12 +1112,48 @@ function scanHarFlatPrimitive(text: string, pos: number): number {
   return cursor;
 }
 
-function findFirstNestCode(text: string, start: number, end: number): number {
+function findFirstBrace(text: string, start: number, end: number): number {
   for (let pos = start; pos < end; pos += 1) {
-    const code = text.charCodeAt(pos);
-    if (code === 0x7b || code === 0x5b) return pos;
+    if (text.charCodeAt(pos) === 0x7b) return pos;
   }
   return -1;
+}
+
+function scanHarFlatSiblingArray(
+  text: string,
+  arrPos: number,
+  isEscaped: boolean
+): { end: number; firstBrace: number } {
+  let scan = arrPos + 1;
+  let firstBrace = -1;
+  while (scan < text.length) {
+    scan = skipWs(text, scan, true);
+    if (scan >= text.length) return { end: -1, firstBrace: arrPos };
+    if (text.charCodeAt(scan) === 0x5d) return { end: scan + 1, firstBrace };
+    const elemQ = scanQuotedValue(text, scan, isEscaped);
+    if (elemQ) {
+      if (!elemQ.closed) return { end: -1, firstBrace: scan };
+      if (firstBrace < 0) {
+        firstBrace = findFirstBrace(text, elemQ.valueStart, elemQ.valueEnd);
+      }
+      scan = skipWs(text, elemQ.closingEnd, true);
+    } else {
+      const ch = text.charCodeAt(scan);
+      if (ch === 0x7b || ch === 0x5b) return { end: -1, firstBrace: scan };
+      const primEnd = scanHarFlatPrimitive(text, scan);
+      if (primEnd <= scan) return { end: -1, firstBrace: scan };
+      scan = skipWs(text, primEnd, true);
+    }
+    if (scan < text.length && text.charCodeAt(scan) === 0x2c) {
+      scan += 1;
+      continue;
+    }
+    if (scan < text.length && text.charCodeAt(scan) === 0x5d) {
+      return { end: scan + 1, firstBrace };
+    }
+    return { end: -1, firstBrace: scan };
+  }
+  return { end: -1, firstBrace: arrPos };
 }
 
 type HarScanCursor = { normal: number; escaped: number };
@@ -1156,6 +1192,7 @@ function tryScanHarHeaderObject(
   let nameKind: SensitiveKeyKind | null = null;
   let hasUnclosedValue = false;
   let closeBrace = -1;
+  let firstBraceInSibling = -1;
   const valueEntries: Array<{
     readonly valueStart: number;
     readonly valueEnd: number;
@@ -1163,7 +1200,7 @@ function tryScanHarHeaderObject(
     readonly shouldRedact: boolean;
   }> = [];
 
-  while (fieldsScanned < 16) {
+  while (fieldsScanned < 32) {
     cursor = skipWs(text, cursor, true);
     if (cursor >= text.length) break;
     if (text.charCodeAt(cursor) === 0x7d) {
@@ -1173,11 +1210,11 @@ function tryScanHarHeaderObject(
 
     const fieldTok = readHarFieldKey(text, cursor, isEscaped);
     if (!fieldTok) {
-      markScanned(cursor);
+      markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : cursor);
       return null;
     }
     if (classifySensitiveKey(fieldTok.value) !== null) {
-      markScanned(fieldTok.end);
+      markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : fieldTok.end);
       return null;
     }
 
@@ -1187,7 +1224,7 @@ function tryScanHarHeaderObject(
       text.charCodeAt(colonPos) !== 0x3a ||
       text.charCodeAt(colonPos + 1) === 0x3a
     ) {
-      markScanned(fieldTok.end);
+      markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : fieldTok.end);
       return null;
     }
     const valPos = skipWs(text, colonPos + 1, true);
@@ -1200,7 +1237,7 @@ function tryScanHarHeaderObject(
     if (lowerField === 'name' || lowerField === 'key' || lowerField === 'header') {
       const hdr = readHarQuotedHeaderName(text, valPos, isEscaped);
       if (!hdr) {
-        markScanned(valPos);
+        markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : valPos);
         return null;
       }
       const cls = classifySensitiveKey(hdr.value);
@@ -1259,7 +1296,7 @@ function tryScanHarHeaderObject(
           } else {
             const primEnd = scanHarFlatPrimitive(text, scan);
             if (primEnd <= scan) {
-              markScanned(scan);
+              markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : scan);
               return null;
             }
             scan = skipWs(text, primEnd, true);
@@ -1279,7 +1316,7 @@ function tryScanHarHeaderObject(
             arrEnded = true;
             break;
           }
-          markScanned(scan);
+          markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : scan);
           return null;
         }
         if (!arrEnded) {
@@ -1290,7 +1327,7 @@ function tryScanHarHeaderObject(
       } else {
         const primEnd = scanHarFlatPrimitive(text, valPos);
         if (primEnd <= valPos) {
-          markScanned(valPos);
+          markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : valPos);
           return null;
         }
         cursor = primEnd;
@@ -1299,19 +1336,30 @@ function tryScanHarHeaderObject(
       const sibQ = scanQuotedValue(text, valPos, isEscaped);
       if (sibQ) {
         if (!sibQ.closed) {
-          markScanned(valPos);
+          markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : valPos);
           return null;
         }
-        const nestPos = findFirstNestCode(text, sibQ.valueStart, sibQ.valueEnd);
-        if (nestPos >= 0) {
-          markScanned(nestPos);
-          return null;
+        if (firstBraceInSibling < 0) {
+          firstBraceInSibling = findFirstBrace(text, sibQ.valueStart, sibQ.valueEnd);
         }
         cursor = sibQ.closingEnd;
+      } else if (text.charCodeAt(valPos) === 0x5b) {
+        const arrRes = scanHarFlatSiblingArray(text, valPos, isEscaped);
+        if (arrRes.end < 0) {
+          const bailPos = arrRes.firstBrace >= 0 ? arrRes.firstBrace : valPos;
+          markScanned(
+            firstBraceInSibling >= 0 ? Math.min(firstBraceInSibling, bailPos) : bailPos
+          );
+          return null;
+        }
+        if (firstBraceInSibling < 0 && arrRes.firstBrace >= 0) {
+          firstBraceInSibling = arrRes.firstBrace;
+        }
+        cursor = arrRes.end;
       } else {
         const primEnd = scanHarFlatPrimitive(text, valPos);
         if (primEnd <= valPos) {
-          markScanned(valPos);
+          markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : valPos);
           return null;
         }
         cursor = primEnd;
@@ -1330,14 +1378,17 @@ function tryScanHarHeaderObject(
       closeBrace = cursor;
       break;
     }
-    markScanned(cursor);
+    markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : cursor);
     return null;
   }
 
-  const endPos = closeBrace >= 0 ? closeBrace + 1 : cursor;
-  markScanned(endPos);
-
-  if ((closeBrace >= 0 || (cursor >= text.length && nameKind !== null)) && nameKind !== null && valueEntries.length > 0) {
+  if (
+    (closeBrace >= 0 || (cursor >= text.length && nameKind !== null)) &&
+    nameKind !== null &&
+    valueEntries.length > 0
+  ) {
+    const endPos = closeBrace >= 0 ? closeBrace + 1 : text.length;
+    markScanned(endPos);
     let anyRedacted = hasUnclosedValue;
     for (const entry of valueEntries) {
       if (entry.shouldRedact) {
@@ -1353,19 +1404,20 @@ function tryScanHarHeaderObject(
       }
     }
     if (anyRedacted) {
-      const guardEnd = closeBrace >= 0 ? closeBrace + 1 : text.length;
       splitGuards.push({
         keyStart: openBracePos,
         guardStart: openBracePos + 1,
         valueStart: openBracePos + 1,
-        valueEnd: guardEnd,
-        closingEnd: guardEnd,
+        valueEnd: endPos,
+        closingEnd: endPos,
         isQuoted: false,
       });
     }
-    return closeBrace >= 0 ? closeBrace + 1 : text.length;
+    return endPos;
   }
 
+  const endPos = closeBrace >= 0 ? closeBrace + 1 : cursor;
+  markScanned(firstBraceInSibling >= 0 ? firstBraceInSibling : endPos);
   return null;
 }
 
@@ -1432,6 +1484,8 @@ function scanUnquotedTokenEnd(text: string, start: number, lineEnd: number): num
   while (scan < lineEnd) {
     const code = text.charCodeAt(scan);
     if (isWhitespaceCode(code) || UNQUOTED_STOP_CODES.has(code)) break;
+    if (code === 0x7c && scan + 1 < lineEnd && text.charCodeAt(scan + 1) === 0x7c) break;
+    if (code === 0x3f && scan + 1 < lineEnd && text.charCodeAt(scan + 1) === 0x3f) break;
     if (code === 0x5b) {
       scan = scanBalancedDelims(text, scan, 0x5b, 0x5d, lineEnd);
       continue;
@@ -1562,6 +1616,83 @@ function isYamlBlockHeaderValid(text: string, v: number, lineEnd: number): boole
   }
   if (afterWs === lineEnd) return true;
   return afterWs > p && text.charCodeAt(afterWs) === 0x23;
+}
+
+function skipYamlNodeProperties(text: string, pos: number, lineEnd: number): number {
+  let p = pos;
+  let props = 0;
+  while (props < 2 && p < lineEnd) {
+    const ch = text.charCodeAt(p);
+    if (ch !== 0x26 && ch !== 0x21) break;
+    let q = p + 1;
+    while (q < lineEnd) {
+      const c = text.charCodeAt(q);
+      if (
+        isWhitespaceCode(c) ||
+        c === 0x2c ||
+        c === 0x5b ||
+        c === 0x5d ||
+        c === 0x7b ||
+        c === 0x7d
+      ) {
+        break;
+      }
+      q += 1;
+    }
+    if (ch === 0x26 && q - p < 2) break;
+    const afterWs = skipWs(text, q, false);
+    if (afterWs <= q || afterWs >= lineEnd) break;
+    p = afterWs;
+    props += 1;
+  }
+  return p;
+}
+
+function peekTopLevelExprOperator(
+  text: string,
+  cur: number,
+  exprStart: number,
+  allowNewlines: boolean,
+  lineEnd: number,
+  sawTernaryQuestion: boolean
+): { afterOp: number; nextSawQuestion: boolean } | null {
+  const limit = allowNewlines ? text.length : lineEnd;
+  const opPos = skipWs(text, cur, allowNewlines);
+  if (opPos >= limit) return null;
+
+  const c0 = text.charCodeAt(opPos);
+  const c1 = opPos + 1 < text.length ? text.charCodeAt(opPos + 1) : 0;
+
+  if ((c0 === 0x7c && c1 === 0x7c) || (c0 === 0x3f && c1 === 0x3f)) {
+    return { afterOp: opPos + 2, nextSawQuestion: sawTernaryQuestion };
+  }
+
+  const hasLeadBoundary =
+    opPos > cur || (opPos > exprStart && text.charCodeAt(opPos - 1) === 0x29);
+  if (!hasLeadBoundary) return null;
+
+  const isFollowedByOperandWs = (pos: number): boolean => {
+    if (pos >= text.length) return false;
+    const next = text.charCodeAt(pos);
+    if (next === 0x28) return true;
+    return allowNewlines ? isWhitespaceCode(next) : HORIZONTAL_WHITESPACE_CODES.has(next);
+  };
+
+  if (
+    (c0 === 0x6f || c0 === 0x4f) &&
+    (c1 === 0x72 || c1 === 0x52) &&
+    isFollowedByOperandWs(opPos + 2)
+  ) {
+    return { afterOp: opPos + 2, nextSawQuestion: sawTernaryQuestion };
+  }
+  if (c0 === 0x3f && c1 !== 0x3f && isFollowedByOperandWs(opPos + 1)) {
+    return { afterOp: opPos + 1, nextSawQuestion: true };
+  }
+  if (sawTernaryQuestion && c0 === 0x3a && c1 !== 0x3a && isFollowedByOperandWs(opPos + 1)) {
+    return { afterOp: opPos + 1, nextSawQuestion: true };
+  }
+
+  return null;
 }
 
 function tryScanYamlBlockScalar(
@@ -1774,28 +1905,37 @@ function findSensitiveAssignmentSpans(text: string): SensitiveScanResult {
       continue;
     }
 
+    let v = skipWs(text, sepPos + 1, keyWasQuoted);
     if (quoteStyle !== 'escaped_double' && isColonSep) {
+      const bounds = getLineBounds(keyStart);
       const vSameLine = skipWs(text, sepPos + 1, false);
-      if (vSameLine < text.length && (text.charCodeAt(vSameLine) === 0x7c || text.charCodeAt(vSameLine) === 0x3e)) {
-        const bounds = getLineBounds(keyStart);
-        const yamlBlock = tryScanYamlBlockScalar(
-          text,
-          vSameLine,
-          keyStart,
-          guardStart,
-          bounds.lineStart,
-          bounds.lineEnd,
-          bounds.nextLineStart
-        );
-        if (yamlBlock) {
-          if (yamlBlock.span) pushBoth(yamlBlock.span);
-          i = yamlBlock.nextIndex;
-          continue;
+      if (vSameLine < bounds.lineEnd) {
+        const vYaml = skipYamlNodeProperties(text, vSameLine, bounds.lineEnd);
+        if (
+          vYaml < bounds.lineEnd &&
+          (text.charCodeAt(vYaml) === 0x7c || text.charCodeAt(vYaml) === 0x3e)
+        ) {
+          const yamlBlock = tryScanYamlBlockScalar(
+            text,
+            vYaml,
+            keyStart,
+            guardStart,
+            bounds.lineStart,
+            bounds.lineEnd,
+            bounds.nextLineStart
+          );
+          if (yamlBlock) {
+            if (yamlBlock.span) pushBoth(yamlBlock.span);
+            i = yamlBlock.nextIndex;
+            continue;
+          }
+        }
+        if (vYaml > vSameLine) {
+          v = vYaml;
         }
       }
     }
 
-    const v = skipWs(text, sepPos + 1, keyWasQuoted);
     if (v >= text.length) {
       i = v;
       continue;
@@ -2002,94 +2142,130 @@ function findSensitiveAssignmentSpans(text: string): SensitiveScanResult {
     }
 
     const isHeaderField = kind === 'header_secret' || kind === 'authorization';
-    const rawEnd = scanUnquotedTokenEnd(text, v, lineEnd);
-    const { value: tok } = trimTrailingUnmatchedDelimiters(text.slice(v, rawEnd));
-    const tokEnd = v + tok.length;
+    let openParens = 0;
+    let cur = v;
+    let branchCount = 0;
+    let branchGuard = guardStart;
+    let firstRedactedGuard = guardStart;
+    let lastEnd = v;
+    let hadUnclosed = false;
+    let sawTernaryQuestion = false;
+    const exprRedactions: SensitiveValueSpan[] = [];
 
-    if (isPureCodeRef(tok)) {
-      let cur = rawEnd;
-      while (cur < lineEnd) {
-        const opPos = skipWs(text, cur, false);
-        if (opPos >= lineEnd) break;
-        const c0 = text.charCodeAt(opPos);
-        const c1 = opPos + 1 < lineEnd ? text.charCodeAt(opPos + 1) : 0;
-        let afterOp = -1;
-        if ((c0 === 0x7c && c1 === 0x7c) || (c0 === 0x3f && c1 === 0x3f)) {
-          afterOp = opPos + 2;
-        } else if (
-          (c0 === 0x6f || c0 === 0x4f) &&
-          (c1 === 0x72 || c1 === 0x52) &&
-          opPos + 2 < lineEnd &&
-          HORIZONTAL_WHITESPACE_CODES.has(text.charCodeAt(opPos + 2))
-        ) {
-          afterOp = opPos + 2;
-        }
-        if (afterOp < 0) break;
-
-        const fbPos = skipWs(text, afterOp, false);
-        if (fbPos >= lineEnd) break;
-        const fbQuoted = scanQuotedValue(text, fbPos, quoteStyle === 'escaped_double');
-        if (fbQuoted) {
-          if (
-            !fbQuoted.closed ||
-            shouldRedactQuotedValue(text.slice(fbQuoted.valueStart, fbQuoted.valueEnd))
-          ) {
-            redactions.push({
-              keyStart,
-              guardStart: afterOp,
-              valueStart: fbQuoted.valueStart,
-              valueEnd: fbQuoted.valueEnd,
-              closingEnd: fbQuoted.closingEnd,
-              isQuoted: true,
-            });
-            splitGuards.push({
-              keyStart,
-              guardStart: afterOp,
-              valueStart: fbPos,
-              valueEnd: fbQuoted.closingEnd,
-              closingEnd: fbQuoted.closingEnd,
-              isQuoted: false,
-            });
-          }
-          cur = fbQuoted.closingEnd;
-          if (!fbQuoted.closed) {
-            cur = text.length;
-            break;
-          }
+    while (cur < text.length) {
+      while (cur < text.length) {
+        cur = skipWs(text, cur, openParens > 0);
+        if (cur < text.length && text.charCodeAt(cur) === 0x28) {
+          openParens += 1;
+          cur += 1;
           continue;
         }
+        break;
+      }
+      if (cur >= text.length) break;
 
-        const fbRawEnd = scanUnquotedTokenEnd(text, fbPos, lineEnd);
-        const { value: fbTok } = trimTrailingUnmatchedDelimiters(text.slice(fbPos, fbRawEnd));
-        const fbTokEnd = fbPos + fbTok.length;
-        if (shouldRedactUnquotedToken(fbTok, isHeaderField)) {
-          pushBoth({
+      const branchLineEnd = getLineBounds(cur).lineEnd;
+      const bQuoted = scanQuotedValue(text, cur, quoteStyle === 'escaped_double');
+      if (bQuoted) {
+        if (
+          !bQuoted.closed ||
+          shouldRedactQuotedValue(text.slice(bQuoted.valueStart, bQuoted.valueEnd))
+        ) {
+          if (exprRedactions.length === 0) firstRedactedGuard = branchGuard;
+          exprRedactions.push({
             keyStart,
-            guardStart: afterOp,
-            valueStart: fbPos,
-            valueEnd: fbTokEnd,
-            closingEnd: fbTokEnd,
+            guardStart: branchGuard,
+            valueStart: bQuoted.valueStart,
+            valueEnd: bQuoted.valueEnd,
+            closingEnd: bQuoted.closingEnd,
+            isQuoted: true,
+          });
+        }
+        cur = bQuoted.closingEnd;
+        lastEnd = Math.max(lastEnd, cur);
+        branchCount += 1;
+        if (!bQuoted.closed) {
+          hadUnclosed = true;
+          lastEnd = text.length;
+          break;
+        }
+      } else {
+        if (cur >= branchLineEnd) break;
+        const rawEnd = scanUnquotedTokenEnd(text, cur, branchLineEnd);
+        const { value: tok } = trimTrailingUnmatchedDelimiters(text.slice(cur, rawEnd));
+        const tokEnd = cur + tok.length;
+        if (tok.length === 0) {
+          lastEnd = Math.max(lastEnd, rawEnd);
+          break;
+        }
+        if (shouldRedactUnquotedToken(tok, isHeaderField)) {
+          if (exprRedactions.length === 0) firstRedactedGuard = branchGuard;
+          exprRedactions.push({
+            keyStart,
+            guardStart: branchGuard,
+            valueStart: cur,
+            valueEnd: tokEnd,
+            closingEnd: tokEnd,
             isQuoted: false,
           });
         }
-        cur = Math.max(fbPos, fbRawEnd);
-        if (cur === fbPos) break;
+        cur = Math.max(cur, rawEnd);
+        lastEnd = Math.max(lastEnd, cur);
+        branchCount += 1;
       }
-      i = Math.max(v, cur);
-      continue;
+
+      while (openParens > 0) {
+        const afterWs = skipWs(text, cur, true);
+        if (afterWs < text.length && text.charCodeAt(afterWs) === 0x29) {
+          openParens -= 1;
+          cur = afterWs + 1;
+          lastEnd = Math.max(lastEnd, cur);
+          continue;
+        }
+        break;
+      }
+
+      const opLineEnd = getLineBounds(cur).lineEnd;
+      const op = peekTopLevelExprOperator(
+        text,
+        cur,
+        v,
+        openParens > 0,
+        opLineEnd,
+        sawTernaryQuestion
+      );
+      if (!op) break;
+      sawTernaryQuestion = op.nextSawQuestion;
+      branchGuard = op.afterOp;
+      const nextOperandPos = skipWs(text, op.afterOp, openParens > 0);
+      if (nextOperandPos <= cur) break;
+      cur = nextOperandPos;
     }
 
-    if (shouldRedactUnquotedToken(tok, isHeaderField)) {
-      pushBoth({
-        keyStart,
-        guardStart,
-        valueStart: v,
-        valueEnd: tokEnd,
-        closingEnd: tokEnd,
-        isQuoted: false,
-      });
+    for (const span of exprRedactions) {
+      redactions.push(span);
     }
-    i = Math.max(v, rawEnd);
+    if (exprRedactions.length > 0) {
+      if (
+        branchCount === 1 &&
+        exprRedactions.length === 1 &&
+        openParens === 0 &&
+        exprRedactions[0]!.isQuoted
+      ) {
+        splitGuards.push(exprRedactions[0]!);
+      } else {
+        const guardEnd = hadUnclosed ? text.length : lastEnd;
+        splitGuards.push({
+          keyStart,
+          guardStart: firstRedactedGuard,
+          valueStart: firstRedactedGuard,
+          valueEnd: guardEnd,
+          closingEnd: guardEnd,
+          isQuoted: false,
+        });
+      }
+    }
+    i = Math.max(v, lastEnd);
   }
 
   return { redactions, splitGuards };
