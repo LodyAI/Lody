@@ -680,8 +680,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
   it.each(['genesisHash', 'signingPublicKey'] as const)(
     'retires built-in extension registrations when native %s changes under the same workspace id',
     async (field) => {
-    store.set(developerModeEnabledAtom, true);
-    store.set(internalExtensionsBetaEnabledAtom, true);
+      store.set(developerModeEnabledAtom, true);
+      store.set(internalExtensionsBetaEnabledAtom, true);
 
       ordinaryCloud();
       listEncrypted();
@@ -898,8 +898,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
     async (code) => {
       vi.stubGlobal('indexedDB', new IDBFactory());
       vi.stubGlobal('IDBKeyRange', IDBKeyRange);
-    store.set(developerModeEnabledAtom, true);
-    store.set(internalExtensionsBetaEnabledAtom, true);
+      store.set(developerModeEnabledAtom, true);
+      store.set(internalExtensionsBetaEnabledAtom, true);
       ordinaryCloud();
       listEncrypted();
       const status = {
@@ -1671,7 +1671,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(store.get(runtimeInitializingAtom)).toBe(true);
     await advanceFirstKeyPoll(1_000);
     expect(store.get(runtimeAtom)).toBeNull();
-    await advanceFirstKeyPoll(1_999);
+    await advanceFirstKeyPoll(1_499);
     expect(counter.fullRefreshes).toBe(2);
     await advanceFirstKeyPoll(1);
     expect(store.get(runtimeAtom)).toBe(prepared);
@@ -1680,25 +1680,25 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(counter.fullRefreshes).toBe(3);
   });
 
-  it('stops after three automatic rechecks and opens through the manual check', async () => {
+  it('continues bounded backoff polling past 7s and recovers automatically when the key arrives late', async () => {
     const counter = lateKeyRuntime(Infinity);
     await render();
     for (let i = 0; i < 6; i++) await counter.ledgerHint();
     expect(counter.fullRefreshes).toBe(7);
-    for (const delay of [1_000, 2_000, 4_000, 60_000]) await advanceFirstKeyPoll(delay);
-    expect(counter.fullRefreshes).toBe(10);
+    // Walk through the entire initial backoff ramp (20.5s total) plus one steady 10s interval.
+    for (const delay of [1_000, 1_500, 2_000, 3_000, 5_000, 8_000, 10_000]) {
+      await advanceFirstKeyPoll(delay);
+    }
+    expect(counter.fullRefreshes).toBe(14);
     expect(store.get(runtimeAtom)).toBeNull();
     expect(container.querySelector('[role="status"]')).not.toBeNull();
-    const checkAgain = container.querySelector<HTMLButtonElement>(
-      '[data-testid="e2ee-waiting-key-check"]'
-    );
-    expect(checkAgain).not.toBeNull();
+    // Key arrives after >30s; the next steady 10s poll opens automatically without manual refresh.
     counter.installKey();
-    await act(async () => checkAgain!.click());
+    await advanceFirstKeyPoll(10_000);
     expect(store.get(runtimeAtom)).toBe(prepared);
     expect(container.querySelector('[role="status"]')).toBeNull();
     await advanceFirstKeyPoll(60_000);
-    expect(counter.fullRefreshes).toBe(11);
+    expect(counter.fullRefreshes).toBe(15);
   });
 
   it('tracks the real refresh promise on manual key check and surfaces transient failures inline', async () => {
@@ -1707,7 +1707,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
       refresh === 5 ? firstManual.promise : null
     );
     await render();
-    for (const delay of [1_000, 2_000, 4_000]) await advanceFirstKeyPoll(delay);
+    for (const delay of [1_000, 1_500, 2_000]) await advanceFirstKeyPoll(delay);
     expect(counter.fullRefreshes).toBe(4);
     const checkAgain = container.querySelector<HTMLButtonElement>(
       '[data-testid="e2ee-waiting-key-check"]'
