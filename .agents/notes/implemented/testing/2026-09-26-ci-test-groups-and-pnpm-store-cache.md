@@ -61,15 +61,14 @@ and costs nothing, but it is not what shortens CI.
      longest job (p50 280 s): its 145 s Vitest pass was followed in the same job by
      about 60 s of electron `node:test` suites and `test:release`.
 
-   Each group runs scope selection, the YAML fail-open override, and `--plan`
-   before `.github/actions/setup-workspace`, so unaffected groups skip store
-   restore, `pnpm install`, and adapter preparation. Missing or invalid scope
-   output still falls back to a full run. The YAML override for CI-definition
-   changes passes `--full`. Active `cli` runs prepare all CLI ACP adapters,
+   The [merge queue and test planning decision](2026-12-05-merge-queue-ci.md)
+   replaces per-runner scope selection with one validated plan before the
+   matrix. Non-PR runs and unusable planning results run all groups. Active
+   `cli` runs prepare all CLI ACP adapters,
    while the other groups build only `acp-extension-dsh` (`acp-extension-core`
    builds during `pnpm install`). Nested `acp-extension-*` submodules are excluded
    from root test and typecheck filters. A final `Tests` job `needs` the matrix and
-   succeeds only if the matrix succeeded, so the required check name is unchanged.
+   reports successful test runs and valid empty plans under the same required name.
 
 2. **`.github/actions/setup-workspace`** replaces `pnpm/action-setup` plus
    `setup-node` `cache: pnpm` in `ci.yml` and the Desktop E2E workflows. It uses
@@ -107,8 +106,7 @@ offline reuses the package. This pins the mechanism, not a CI timing improvement
 
 - Seven test runners instead of one. Active groups pay checkout, restore,
   install and adapter setup, so total runner minutes rise on full runs. Standard
-  runners are free for this public repository. Unaffected groups stop after
-  checkout and `--plan` without restoring the pnpm store or installing packages.
+  runners still consume shared concurrency. Unselected groups no longer allocate a runner.
 - **Reducing components per-file overhead** (`isolate: false`, lighter setup).
   Vitest 5 projects now reuse safe graphs and cache disk transforms while keeping
   module-mocked and long-lived owners isolated. Shared state still needs cleanup. See [components test module graph](2026-09-10-components-test-module-graph.md).

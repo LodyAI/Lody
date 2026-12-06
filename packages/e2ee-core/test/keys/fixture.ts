@@ -1,4 +1,5 @@
 import { Effect, Result } from 'effect';
+import type { DeviceKeySigner } from '../../src/internal/crypto/device-signer';
 import * as Public from '../../src/protocol';
 import * as Envelopes from '@lody/e2ee-core/protocol';
 import * as Ledger from '@lody/e2ee-core/protocol';
@@ -34,8 +35,6 @@ export function envelopeFixture(
   const secret = ok(Public.Bytes.epochKey(bytes(v.pt)));
   const dummy = ok(Public.Bytes.genesisHash(new Uint8Array(32).fill(1)));
   const commitment = ok(EpochKeys.commitEpochKey(dummy, 0, secret));
-  const tag = (name: string, body: Uint8Array) =>
-    concat([new TextEncoder().encode(`lody-e2ee/${name}\0`), body]);
   const member = new Uint8Array(16).fill(10);
   const genesisRecord = signRecord(
     owner,
@@ -96,20 +95,23 @@ export function envelopeFixture(
   const envelopeContext: Envelopes.EpochEnvelopeContext = {
     genesis,
     epoch: ok(Public.Bytes.epochNumber(0)),
-    sender: owner.publicKey,
-    recipient: phone.publicKey,
+    sender: owner.deviceId,
+    recipient: phone.deviceId,
   };
   const ledger = () => Effect.sync(view);
   const prepare = (lookup = ledger) =>
     Envelopes.prepareEpochEnvelope({
       context: envelopeContext,
       key: secret,
-      signer: owner.signer,
+      signer: owner.ledgerSigner,
       ledger: lookup,
     });
   const resign = (frame: Uint8Array) => {
-    const unsigned = frame.subarray(0, -64);
-    return concat([unsigned, owner.signBytes(tag('epoch-env/v2', unsigned))]);
+    const unsigned = frame.subarray(0, -96);
+    return concat([
+      unsigned,
+      owner.device(new TextEncoder().encode('lody-e2ee/epoch-env/v3\0'), unsigned),
+    ]);
   };
   return {
     owner,
@@ -126,3 +128,14 @@ export function envelopeFixture(
     records: () => records.map((record) => new Uint8Array(record)),
   };
 }
+
+/** `device`'s ledger signer with its device signatures replaced: a fault or hook at report signing. */
+export const withSignDevice = (
+  device: { readonly ledgerSigner: DeviceKeySigner },
+  signDevice: DeviceKeySigner['signDevice']
+): DeviceKeySigner => ({
+  deviceId: device.ledgerSigner.deviceId,
+  keyBundle: device.ledgerSigner.keyBundle,
+  signControl: device.ledgerSigner.signControl,
+  signDevice,
+});

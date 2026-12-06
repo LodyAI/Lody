@@ -98,8 +98,20 @@ it.each(['chromium', 'webkit'] as const)(
         refused: true,
         retriedExactly: true,
         length: 4,
-        invitation: true,
         access: true,
+      });
+      const race = await call(page, 'accountApproveRace');
+      expect(race.ok, JSON.stringify(race)).toBe(true);
+      expect(race.value).toEqual({ distinct: true, loser: 'lost', winner: 'committed' });
+      const original = await call(page, 'accountApproveOriginal');
+      expect(original.ok, JSON.stringify(original)).toBe(true);
+      expect(original.value).toEqual({ onLedger: true, settled: 'committed', unadmitted: null });
+      const afterRevoke = await call(page, 'accountApproveOriginalAfterSignerRevoked');
+      expect(afterRevoke.ok, JSON.stringify(afterRevoke)).toBe(true);
+      expect(afterRevoke.value).toEqual({
+        settledWithRefresh: 'committed',
+        onLedger: true,
+        settled: 'committed',
       });
     } finally {
       await context?.close();
@@ -216,7 +228,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect(sealed.ok, JSON.stringify(sealed)).toBe(true);
       expect((await call(page, 'openBody')).value).toEqual([72, 105]);
       expect((await call(page, 'events')).value).toContain('installation-report');
-      expect(record(await call(page, 'receipt')).recipient).toBe(record(prepared).signingPublicKey);
+      expect(record(await call(page, 'receipt')).transport).toBe(record(prepared).signingPublicKey);
       expect((await call(page, 'addMachine')).ok).toBe(true);
       expect((await call(page, 'refresh')).ok).toBe(true);
       const rpc = await call(page, 'rpc');

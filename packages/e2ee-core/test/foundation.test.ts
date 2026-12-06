@@ -2,9 +2,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setEd25519WasmEnabled } from '../src/internal/foundation/ed25519-wasm';
 import { Cause, Effect, Exit, Fiber, Result } from 'effect';
 import { Point } from '@noble/ed25519';
-import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
+import { createPrivateKey, sign, verify } from 'node:crypto';
 import { verifySignatureEffect } from '../src/internal/foundation/signature';
 import { signVerified } from '../src/internal/foundation/signing';
+import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
+import { testDevice } from './ledger-devices';
 import {
   accountIdFromUserId,
   accountUserId,
@@ -13,6 +15,18 @@ import {
   signDeviceCredentialBinding,
   verifyDeviceCredentialBinding,
   executionIntentBytes,
+  FORK_RESOLUTION_DOMAIN,
+  encodeForkClaimResolutionBody,
+  decodeForkClaimResolution,
+  signForkClaimResolution,
+  verifyForkClaimResolution,
+  classifyLedgerClaim,
+  verifyLedger,
+  signGenesisRecord,
+  prepareLedgerCommand,
+  signLedgerRecord,
+  hashRecordBytes,
+  makeDeviceKeySigner,
   signExecutionIntent,
   verifyExecutionIntent,
   decodeCbor,
@@ -23,7 +37,6 @@ import {
   contentKeyInfo,
   contentHkdfSalt,
   contentAad,
-  contentSigningBytes,
   inspectContentFrame,
   verifySignature,
   verifyContentSignature,
@@ -40,7 +53,13 @@ import {
 } from '../src/internal/foundation/cbor';
 
 const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
-import vector from './content-vector.json';
+import v1 from './content-v1-vector.json';
+
+const unboundDomain = new TextEncoder().encode('lody-content-aad/v1\0').length;
+const vector = {
+  publicKey: 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a',
+  context: v1.contentCases[0]!.aad.slice(2 * unboundDomain, -2 * 39),
+};
 
 const hex = (s: string) => Uint8Array.from(Buffer.from(s, 'hex'));
 const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -55,7 +74,18 @@ const scope: ContentScope = {
   purpose: 'doc-update',
 };
 const key = ok(Bytes.signingPublicKey(hex(vector.publicKey)));
-const frame = () => hex(vector.frame);
+const frame = () => hex(v1.contentCases[0]!.frame);
+const boundFrame = () => hex(v1.contentCases[1]!.frame);
+const signer = {
+  deviceId: v1.params.ownerDeviceId,
+  signingPublicKey: hex(v1.params.ownerSigningPublicKey),
+};
+const verifyContent = (
+  bytes: Uint8Array,
+  context: ContentScope,
+  expected = signer,
+  binding?: Uint8Array
+) => Effect.runPromise(Effect.result(verifyContentSignature(bytes, context, expected, binding)));
 
 // RFC 8032 section 7.1, test 1 (empty message). No generated key/signature pair.
 const rfcSig = hex(
@@ -590,26 +620,19 @@ describe('fixed native Ed25519 verification', () => {
   });
 });
 
-describe('v0 content context and signature', () => {
-  it('matches fixed context and native-signed frame bytes', () => {
+describe('v1 content context and signature', () => {
+  it('matches fixed context and independent frame bytes', async () => {
     expect(toHex(ok(encodeContentContext(scope)))).toBe(vector.context);
     expect(toHex(ok(encodeDocumentContext(scope)))).toBe(vector.context.slice(0, -2));
-    expect(ok(encodeContentHeader({ ...scope, docEpoch: 0, device: vector.publicKey }))).toEqual(
-      frame().subarray(0, 39)
-    );
-    const bytes = frame();
-    const signing = ok(contentSigningBytes(scope, bytes.subarray(0, -64)));
-    const native = createPublicKey({
-      key: Buffer.from('302a300506032b6570032100' + vector.publicKey, 'hex'),
-      format: 'der',
-      type: 'spki',
-    });
-    expect(verify(null, signing, native, bytes.subarray(-64))).toBe(true);
-    expect(ok(verifyContentSignature(bytes, scope, key))).toEqual({
-      version: 0,
+    expect(
+      ok(encodeContentHeader({ ...scope, docEpoch: 0, signerDeviceId: signer.deviceId }))
+    ).toEqual(frame().subarray(0, 39));
+    const verified = await verifyContent(frame(), scope);
+    expect(Result.isSuccess(verified) && verified.success).toEqual({
+      version: 1,
       docEpoch: 0,
       epoch: scope.epoch,
-      device: vector.publicKey,
+      signerDeviceId: signer.deviceId,
     });
   });
   it('shares document key info but separates purpose in AAD and signatures', () => {
@@ -630,10 +653,10 @@ describe('v0 content context and signature', () => {
       vector.context.slice(0, -2) + '0a'
     );
     expect(toHex(ok(contentKeyInfo(scope)))).toBe(
-      toHex(new TextEncoder().encode('lody-document-key/v0\0')) + vector.context.slice(0, -2)
+      toHex(new TextEncoder().encode('lody-document-key/v1\0')) + vector.context.slice(0, -2)
     );
     contentHkdfSalt().fill(0);
-    expect(new TextDecoder().decode(contentHkdfSalt())).toBe('lody-content-hkdf/v0\0');
+    expect(new TextDecoder().decode(contentHkdfSalt())).toBe('lody-content-hkdf/v1\0');
   });
   it.each([
     { genesis: '12'.repeat(32) },
@@ -642,40 +665,50 @@ describe('v0 content context and signature', () => {
     { purpose: 'doc-snapshot' as ContentPurpose },
     { purpose: 'roost-update' as ContentPurpose },
     { purpose: 'rpc-request' as ContentPurpose },
-  ])('rejects substituted trusted context %j', (change) => {
-    expect(Result.isFailure(verifyContentSignature(frame(), { ...scope, ...change }, key))).toBe(
-      true
-    );
+  ])('rejects substituted trusted context %j', async (change) => {
+    expect(Result.isFailure(await verifyContent(frame(), { ...scope, ...change }))).toBe(true);
   });
-  it('rejects a substituted signer and tampered payload/signature', () => {
-    const other = ok(Bytes.signingPublicKey(Point.BASE.toBytes()));
-    expect(Result.isFailure(verifyContentSignature(frame(), scope, other))).toBe(true);
-    for (const offset of [7, 39, 63, 79, 142]) {
+  it('rejects a substituted signer and tampered payload/signature', async () => {
+    const machine = {
+      deviceId: v1.params.machineDeviceId,
+      signingPublicKey: hex(v1.params.machineSigningPublicKey),
+    };
+    expect(Result.isFailure(await verifyContent(frame(), scope, machine))).toBe(true);
+    expect(
+      Result.isFailure(
+        await verifyContent(frame(), scope, {
+          ...signer,
+          signingPublicKey: machine.signingPublicKey,
+        })
+      )
+    ).toBe(true);
+    for (const offset of [7, 39, 63, 79, frame().length - 1]) {
       const bytes = frame();
       bytes[offset] ^= 1;
-      expect(Result.isFailure(verifyContentSignature(bytes, scope, key))).toBe(true);
+      expect(Result.isFailure(await verifyContent(bytes, scope))).toBe(true);
     }
   });
-  it('authenticates the independent binding and cannot retry as unbound', () => {
-    const bytes = hex(vector.boundFrame);
-    expect(Result.isSuccess(verifyContentSignature(bytes, scope, key, hex('abcd')))).toBe(true);
-    for (const binding of [undefined, hex('abce'), new Uint8Array(1025)])
-      expect(Result.isFailure(verifyContentSignature(bytes, scope, key, binding))).toBe(true);
-    expect(Result.isFailure(verifyContentSignature(frame(), scope, key, hex('abcd')))).toBe(true);
+  it('authenticates the independent binding and cannot retry as unbound', async () => {
+    const bytes = boundFrame();
+    const binding = hex(v1.contentCases[1]!.additionalData!);
+    expect(Result.isSuccess(await verifyContent(bytes, scope, signer, binding))).toBe(true);
+    for (const other of [undefined, hex('abce'), new Uint8Array(1025)])
+      expect(Result.isFailure(await verifyContent(bytes, scope, signer, other))).toBe(true);
+    expect(Result.isFailure(await verifyContent(frame(), scope, signer, binding))).toBe(true);
   });
-  it.each([1, 2, 255])('rejects unsupported content version %s', (version) => {
+  it.each([0, 2, 255])('rejects unsupported content version %s', (version) => {
     const bytes = frame();
     bytes[0] = version;
     expect(Result.isFailure(inspectContentFrame(bytes))).toBe(true);
   });
-  it('rejects nonzero docEpoch, truncation, trailing bytes and invalid context encodings', () => {
+  it('rejects nonzero docEpoch, truncation, trailing bytes and invalid context encodings', async () => {
     const bytes = frame();
     bytes[6] = 1;
     expect(Result.isFailure(inspectContentFrame(bytes))).toBe(true);
     expect(Result.isFailure(inspectContentFrame(frame().subarray(1)))).toBe(true);
-    expect(
-      Result.isFailure(verifyContentSignature(new Uint8Array([...frame(), 0]), scope, key))
-    ).toBe(true);
+    expect(Result.isFailure(await verifyContent(new Uint8Array([...frame(), 0]), scope))).toBe(
+      true
+    );
     for (const change of [
       { genesis: 'AA'.repeat(32) },
       { epoch: -1 },
@@ -775,64 +808,57 @@ it('agrees across backends on strict Ed25519 subgroup-edge vectors', async () =>
   }
 });
 
-describe('device credential binding v1', () => {
-  const publicKey = ok(
-    Bytes.signingPublicKey(hex('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'))
-  );
+describe('device credential binding v2', () => {
+  const device = testDevice(7);
   const context = {
     genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x11))),
     pairingSessionId: new Uint8Array(16).fill(0x22),
-    signingPublicKey: publicKey,
+    deviceId: device.deviceId,
     credentialHash: new Uint8Array(32).fill(0x33),
   };
-  const signatureHex =
-    '76a440ad230b54f0c97391a252aab86a6f242be095b4d017d7428a6688242d9dd6ed6379778c41e52a2b4cd9c381e00441f43a5fb885055cd12ed9325a3e310c';
-  it('matches the fixed concatenation and Ed25519 vector', async () => {
-    expect(toHex(ok(deviceCredentialBindingBytes(context)))).toBe(
-      '6c6f64792d653265652f6465766963652d63726564656e7469616c2d62696e64696e672f763100' +
-        '11'.repeat(32) +
-        '22'.repeat(16) +
-        toHex(publicKey.toBytes()) +
-        '33'.repeat(32)
-    );
-    const bindingPrivateKey = createPrivateKey({
-      format: 'der',
-      type: 'pkcs8',
-      key: Buffer.from(
-        '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-        'hex'
-      ),
-    });
-    const signature = await Effect.runPromise(
+  const domain = new TextEncoder().encode('lody-e2ee/device-credential-binding/v2\0');
+  const signed = () =>
+    Effect.runPromise(
       signDeviceCredentialBinding({
-        ...context,
-        signer: {
-          publicKey,
-          sign: (message) =>
-            Effect.succeed(ok(Bytes.signature(sign(null, message, bindingPrivateKey)))),
-        },
+        genesis: context.genesis,
+        pairingSessionId: context.pairingSessionId,
+        credentialHash: context.credentialHash,
+        signer: device.ledgerSigner,
       })
     );
-    expect(toHex(signature.toBytes())).toBe(signatureHex);
-    expect(Result.isSuccess(verifyDeviceCredentialBinding(context, hex(signatureHex)))).toBe(true);
+  it('signs the fixed 112-byte layout with the device P-384 key (formats-v1 §15)', async () => {
+    const body = ok(deviceCredentialBindingBytes(context));
+    expect(toHex(body)).toBe(
+      '11'.repeat(32) + '22'.repeat(16) + toHex(device.deviceId.toBytes()) + '33'.repeat(32)
+    );
+    const signature = await signed();
+    expect(signature.length).toBe(96);
+    expect(toHex(signature)).toBe(toHex(device.device(domain, body)));
+    expect(
+      Result.isSuccess(
+        verifyDeviceCredentialBinding(context, device.bundle.signingPublicKey, signature)
+      )
+    ).toBe(true);
   });
-  it('rejects another active session, genesis, public key or credential hash and malformed lengths', () => {
+  it('rejects another session, genesis, device, key or credential hash and malformed lengths', async () => {
+    const signature = await signed();
+    const other = testDevice(8);
     for (const altered of [
       { ...context, genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x12))) },
       { ...context, pairingSessionId: new Uint8Array(16).fill(0x23) },
       { ...context, credentialHash: new Uint8Array(32).fill(0x34) },
-      {
-        ...context,
-        signingPublicKey: ok(
-          Bytes.signingPublicKey(
-            hex('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c')
-          )
-        ),
-      },
+      { ...context, deviceId: other.deviceId },
     ])
-      expect(Result.isFailure(verifyDeviceCredentialBinding(altered, hex(signatureHex)))).toBe(
-        true
-      );
+      expect(
+        Result.isFailure(
+          verifyDeviceCredentialBinding(altered, device.bundle.signingPublicKey, signature)
+        )
+      ).toBe(true);
+    expect(
+      Result.isFailure(
+        verifyDeviceCredentialBinding(context, other.bundle.signingPublicKey, signature)
+      )
+    ).toBe(true);
     for (const [pairingSessionId, credentialHash] of [
       [new Uint8Array(15), context.credentialHash],
       [context.pairingSessionId, new Uint8Array(31)],
@@ -846,24 +872,24 @@ describe('device credential binding v1', () => {
           })
         )
       ).toBe(true);
-    const badSignature = hex(signatureHex);
-    badSignature[63] = 255;
-    expect(Result.isFailure(verifyDeviceCredentialBinding(context, badSignature))).toBe(true);
+    const bad = new Uint8Array(signature);
+    bad[95] ^= 1;
+    expect(
+      Result.isFailure(verifyDeviceCredentialBinding(context, device.bundle.signingPublicKey, bad))
+    ).toBe(true);
+    expect(
+      Result.isFailure(
+        verifyDeviceCredentialBinding(
+          context,
+          device.bundle.signingPublicKey,
+          signature.subarray(0, 64)
+        )
+      )
+    ).toBe(true);
   });
 });
 
-describe('execution intent v1', () => {
-  const publicKey = ok(
-    Bytes.signingPublicKey(hex('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'))
-  );
-  const privateKey = createPrivateKey({
-    format: 'der',
-    type: 'pkcs8',
-    key: Buffer.from(
-      '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-      'hex'
-    ),
-  });
+describe('execution intent v2', () => {
   const intent = {
     kind: 1,
     genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x11))),
@@ -872,58 +898,109 @@ describe('execution intent v1', () => {
     scope: 'session',
     messageId: 'turn',
     contentDigest: new Uint8Array(32).fill(0x44),
+    ledgerPosition: 42,
+    ledgerHead: ok(Bytes.recordHash(new Uint8Array(32).fill(0x77))),
   };
-  const signatureHex =
-    '72a84795066233dc6e7a51d99c0108fb97fa33f852b2a9aa5b00afcdbfb12306c6abd3ca9f696d039f5cdd965ff40ebb6c230d265178f6c61d40bc2a8c5bd40b';
-  it('matches the fixed encoding and Ed25519 vector', async () => {
+  const withSigner = <A>(
+    use: (
+      signer: Effect.Success<ReturnType<typeof makeDeviceKeySigner>>
+    ) => Effect.Effect<A, unknown>
+  ) =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const signer = yield* makeDeviceKeySigner({
+            signatureSeed: new Uint8Array(32).fill(0x33),
+            encryptionPublicKey: deriveXWingPublicKey(new Uint8Array(32).fill(0x55))!,
+            transportPublicKey: hex(
+              'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
+            ),
+          });
+          return yield* use(signer);
+        })
+      )
+    );
+  it('matches the fixed v2 encoding and P-384 device signature', async () => {
     const field = (text: string) =>
       Buffer.from([0, text.length]).toString('hex') + Buffer.from(text).toString('hex');
     expect(toHex(ok(executionIntentBytes(intent)))).toBe(
-      Buffer.from('lody-e2ee/execution-intent/v1\0').toString('hex') +
+      Buffer.from('lody-e2ee/execution-intent/v2\0').toString('hex') +
         '01' +
         '11'.repeat(32) +
         field('workspace') +
         field('machine') +
         field('session') +
         field('turn') +
-        '44'.repeat(32)
+        '44'.repeat(32) +
+        '000000000000002a' +
+        '77'.repeat(32)
     );
-    const signature = await Effect.runPromise(
-      signExecutionIntent({
-        ...intent,
-        signer: {
-          publicKey,
-          sign: (message) => Effect.succeed(ok(Bytes.signature(sign(null, message, privateKey)))),
-        },
+    await withSigner((signer) =>
+      Effect.gen(function* () {
+        const signature = yield* signExecutionIntent({ ...intent, signer });
+        expect(signature).toHaveLength(96);
+        expect(
+          Result.isSuccess(
+            verifyExecutionIntent(intent, signer.keyBundle.signingPublicKey, signature)
+          )
+        ).toBe(true);
       })
     );
-    expect(toHex(signature.toBytes())).toBe(signatureHex);
-    expect(
-      Result.isSuccess(verifyExecutionIntent(intent, publicKey.toBytes(), hex(signatureHex)))
-    ).toBe(true);
   });
-  it('rejects any other kind, scope, message, target, workspace, genesis or content', () => {
-    for (const altered of [
-      { ...intent, kind: 2 },
-      { ...intent, kind: 4 },
-      { ...intent, scope: 'other-session' },
-      { ...intent, messageId: 'other-turn' },
-      { ...intent, targetMachineId: 'other-machine' },
-      { ...intent, workspaceId: 'other-workspace' },
-      { ...intent, genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x12))) },
-      { ...intent, contentDigest: new Uint8Array(32).fill(0x45) },
-      // Field boundaries are length-prefixed, so moving bytes between fields changes the message.
-      { ...intent, workspaceId: 'workspacem', targetMachineId: 'achine' },
-    ])
-      expect(
-        Result.isFailure(verifyExecutionIntent(altered, publicKey.toBytes(), hex(signatureHex)))
-      ).toBe(true);
+  it('rejects any altered field, ledger claim, or malformed input (including deleted kind 4)', async () => {
+    await withSigner((signer) =>
+      Effect.gen(function* () {
+        const signature = yield* signExecutionIntent({ ...intent, signer });
+        for (const altered of [
+          { ...intent, kind: 2 },
+          { ...intent, kind: 3 },
+          { ...intent, scope: 'other-session' },
+          { ...intent, messageId: 'other-turn' },
+          { ...intent, targetMachineId: 'other-machine' },
+          { ...intent, workspaceId: 'other-workspace' },
+          { ...intent, genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x12))) },
+          { ...intent, contentDigest: new Uint8Array(32).fill(0x45) },
+          { ...intent, ledgerPosition: 43 },
+          { ...intent, ledgerHead: ok(Bytes.recordHash(new Uint8Array(32).fill(0x78))) },
+          // Field boundaries are length-prefixed, so moving bytes between fields changes the message.
+          { ...intent, workspaceId: 'workspacem', targetMachineId: 'achine' },
+        ])
+          expect(
+            Result.isFailure(
+              verifyExecutionIntent(altered, signer.keyBundle.signingPublicKey, signature)
+            )
+          ).toBe(true);
+      })
+    );
     for (const malformed of [
+      { ...intent, kind: 0 },
+      { ...intent, kind: 4 },
       { ...intent, kind: 5 },
+      { ...intent, kind: 1, targetMachineId: '' },
+      { ...intent, kind: 2, targetMachineId: '' },
       { ...intent, contentDigest: new Uint8Array(31) },
       { ...intent, messageId: 'x'.repeat(1025) },
+      { ...intent, ledgerPosition: -1 },
+      { ...intent, ledgerPosition: 1.5 },
+      { ...intent, ledgerPosition: Number.MAX_SAFE_INTEGER + 1 },
     ])
       expect(Result.isFailure(executionIntentBytes(malformed))).toBe(true);
+    await withSigner((signer) =>
+      Effect.gen(function* () {
+        const signature = yield* signExecutionIntent({ ...intent, signer });
+        for (const kind of [1, 2] as const) {
+          const emptyTarget = { ...intent, kind, targetMachineId: '' };
+          expect(
+            Result.isFailure(yield* Effect.result(signExecutionIntent({ ...emptyTarget, signer })))
+          ).toBe(true);
+          expect(
+            Result.isFailure(
+              verifyExecutionIntent(emptyTarget, signer.keyBundle.signingPublicKey, signature)
+            )
+          ).toBe(true);
+        }
+      })
+    );
   });
 });
 
@@ -1013,4 +1090,195 @@ it('rejects the complete canonical X25519 low-order set, noncanonical aliases, a
   badModulus[0] = 0x01;
   badModulus[1] = 0x0d; // 0x0d01 = 3329 >= q
   expect(Result.isFailure(Bytes.encryptionPublicKey(badModulus))).toBe(true);
+});
+
+describe('ForkClaimResolutionV1 and classifyLedgerClaim (formats-v1 §8.2, §15.1)', () => {
+  it('signs, decodes, and verifies ForkClaimResolutionV1 and rejects tampering or invalid fields', async () => {
+    const resolver = testDevice(101);
+    const other = testDevice(102);
+    const genesis = ok(Bytes.genesisHash(new Uint8Array(32).fill(0x10)));
+    const targetMachineDeviceId = ok(Bytes.deviceId(new Uint8Array(32).fill(0x20)));
+    const conflictSignerDeviceId = ok(Bytes.deviceId(new Uint8Array(32).fill(0x30)));
+    const localHead = ok(Bytes.recordHash(new Uint8Array(32).fill(0x40)));
+    const claimedHead = ok(Bytes.recordHash(new Uint8Array(32).fill(0x50)));
+    const requestId = ok(Bytes.requestId(new Uint8Array(16).fill(0x60)));
+
+    expect(FORK_RESOLUTION_DOMAIN).toBe('lody-e2ee/fork-resolution/v1\0');
+
+    const envelope = await Effect.runPromise(
+      signForkClaimResolution({
+        workspaceId: 'ws_fork_resolution_1',
+        genesis,
+        targetMachineDeviceId,
+        conflictSignerDeviceId,
+        conflictPosition: 7,
+        localHead,
+        claimedHead,
+        requestId,
+        signer: resolver.ledgerSigner,
+      })
+    );
+
+    const decoded = ok(decodeForkClaimResolution(envelope));
+    expect(decoded.body.version).toBe(1);
+    expect(decoded.body.workspaceId).toBe('ws_fork_resolution_1');
+    expect(decoded.body.genesis.equals(genesis)).toBe(true);
+    expect(decoded.body.targetMachineDeviceId.equals(targetMachineDeviceId)).toBe(true);
+    expect(decoded.body.resolverDeviceId.equals(resolver.deviceId)).toBe(true);
+    expect(decoded.body.conflictSignerDeviceId.equals(conflictSignerDeviceId)).toBe(true);
+    expect(decoded.body.conflictPosition).toBe(7);
+    expect(decoded.body.localHead.equals(localHead)).toBe(true);
+    expect(decoded.body.claimedHead.equals(claimedHead)).toBe(true);
+    expect(decoded.body.requestId.equals(requestId)).toBe(true);
+    expect(decoded.signature.byteLength).toBe(96);
+
+    const verified = ok(verifyForkClaimResolution(envelope, resolver.bundle.signingPublicKey));
+    expect(verified.workspaceId).toBe('ws_fork_resolution_1');
+    expect(verified.conflictPosition).toBe(7);
+
+    expect(
+      Result.isFailure(verifyForkClaimResolution(envelope, other.bundle.signingPublicKey))
+    ).toBe(true);
+
+    const badSig = new Uint8Array(envelope);
+    badSig[badSig.length - 1] ^= 0x01;
+    expect(
+      Result.isFailure(verifyForkClaimResolution(badSig, resolver.bundle.signingPublicKey))
+    ).toBe(true);
+
+    const alteredBody = ok(
+      encodeForkClaimResolutionBody({
+        workspaceId: 'ws_fork_resolution_1',
+        genesis,
+        targetMachineDeviceId,
+        resolverDeviceId: resolver.deviceId,
+        conflictSignerDeviceId,
+        conflictPosition: 8,
+        localHead,
+        claimedHead,
+        requestId,
+      })
+    );
+    const tamperedEnvelope = ok(encodeCbor([alteredBody, decoded.signature]));
+    expect(
+      Result.isFailure(
+        verifyForkClaimResolution(tamperedEnvelope, resolver.bundle.signingPublicKey)
+      )
+    ).toBe(true);
+
+    expect(
+      Result.isFailure(
+        encodeForkClaimResolutionBody({
+          workspaceId: '',
+          genesis,
+          targetMachineDeviceId,
+          resolverDeviceId: resolver.deviceId,
+          conflictSignerDeviceId,
+          conflictPosition: 0,
+          localHead,
+          claimedHead,
+          requestId,
+        })
+      )
+    ).toBe(true);
+    expect(
+      Result.isFailure(
+        encodeForkClaimResolutionBody({
+          workspaceId: 'a'.repeat(129),
+          genesis,
+          targetMachineDeviceId,
+          resolverDeviceId: resolver.deviceId,
+          conflictSignerDeviceId,
+          conflictPosition: 0,
+          localHead,
+          claimedHead,
+          requestId,
+        })
+      )
+    ).toBe(true);
+    const badUtf8Body = ok(
+      encodeCbor([
+        1,
+        Uint8Array.of(0xff, 0xfe),
+        genesis.toBytes(),
+        targetMachineDeviceId.toBytes(),
+        resolver.deviceId.toBytes(),
+        conflictSignerDeviceId.toBytes(),
+        0,
+        localHead.toBytes(),
+        claimedHead.toBytes(),
+        requestId.toBytes(),
+      ])
+    );
+    expect(
+      Result.isFailure(decodeForkClaimResolution(ok(encodeCbor([badUtf8Body, decoded.signature]))))
+    ).toBe(true);
+
+    const bomWorkspaceBytes = new Uint8Array([
+      0xef,
+      0xbb,
+      0xbf,
+      ...new TextEncoder().encode('ws_fork_resolution_1'),
+    ]);
+    const bomBody = ok(
+      encodeCbor([
+        1,
+        bomWorkspaceBytes,
+        genesis.toBytes(),
+        targetMachineDeviceId.toBytes(),
+        resolver.deviceId.toBytes(),
+        conflictSignerDeviceId.toBytes(),
+        0,
+        localHead.toBytes(),
+        claimedHead.toBytes(),
+        requestId.toBytes(),
+      ])
+    );
+    const decodedBom = ok(decodeForkClaimResolution(ok(encodeCbor([bomBody, decoded.signature]))));
+    expect(decodedBom.body.workspaceId).toBe('\uFEFFws_fork_resolution_1');
+    expect(decodedBom.body.workspaceId).not.toBe('ws_fork_resolution_1');
+  });
+
+  it('classifies ledger claims as match, unknown (behind), or conflict', async () => {
+    const owner = testDevice(105);
+    const { record: genesisRecord, genesis } = await Effect.runPromise(
+      signGenesisRecord({
+        signer: owner.ledgerSigner,
+        userId: ok(Bytes.userId(new Uint8Array(32).fill(3))),
+        membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(1))),
+        initialKey: ok(Bytes.epochKey(new Uint8Array(32).fill(2))),
+      })
+    );
+    const h0 = hashRecordBytes(genesisRecord);
+    const v0 = ok(
+      verifyLedger({
+        anchor: genesis,
+        records: [genesisRecord],
+        checkpoint: { length: 1, head: h0 },
+      })
+    );
+    const capPrepared = ok(
+      prepareLedgerCommand(v0, owner.deviceId, {
+        _tag: 'DeclareCapabilities',
+        capabilities: [1, 2],
+      })
+    );
+    const capRecord = await Effect.runPromise(signLedgerRecord(capPrepared, owner.ledgerSigner));
+    const h1 = hashRecordBytes(capRecord);
+    const v1 = ok(
+      verifyLedger({
+        anchor: genesis,
+        records: [genesisRecord, capRecord],
+        checkpoint: { length: 2, head: h1 },
+      })
+    );
+    const wrong = ok(Bytes.recordHash(new Uint8Array(32).fill(0xee)));
+
+    expect(ok(classifyLedgerClaim(v1, 0, h0))).toEqual({ status: 'match', localHead: h0 });
+    expect(ok(classifyLedgerClaim(v1, 1, h1))).toEqual({ status: 'match', localHead: h1 });
+    expect(ok(classifyLedgerClaim(v1, 2, wrong))).toEqual({ status: 'unknown', reason: 'behind' });
+    expect(ok(classifyLedgerClaim(v1, 0, wrong))).toEqual({ status: 'conflict', localHead: h0 });
+    expect(ok(classifyLedgerClaim(v1, 1, wrong))).toEqual({ status: 'conflict', localHead: h1 });
+    expect(Result.isFailure(classifyLedgerClaim(v1, -1, h0))).toBe(true);
+  });
 });

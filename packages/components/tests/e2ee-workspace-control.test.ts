@@ -25,12 +25,12 @@ import {
 import {
   listPendingE2eeWorkspaces,
   readE2eeGenesisPin,
-  readObservedLedgerCheckpoint,
+  readObservedLedgerTip,
   readPendingE2eeWorkspace,
   readWorkspaceModeProof,
   repairUnreadableE2eeCaches,
   resetObservedLedgerProgress,
-  retainObservedLedgerCheckpoint,
+  retainObservedLedgerTip,
   retainWorkspaceModeProof,
   saveE2eeGenesisPin,
   savePendingE2eeWorkspace,
@@ -198,11 +198,11 @@ describe('encrypted workspace history', () => {
     const fixture = historyFixture();
     const storage = new MemoryStorage();
     const prefix = appendLedgerHistory(null, fixture.firstPage, fixture.expected);
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', prefix);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(1);
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', prefix);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(1);
     const complete = appendLedgerHistory(prefix, fixture.secondPage, fixture.expected);
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', complete);
-    const observed = readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')!;
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', complete);
+    const observed = readObservedLedgerTip(storage, 'account', 'workspace-1')!;
     const expected = { ...fixture.expected, observed };
     expect(() =>
       appendLedgerHistory(
@@ -219,7 +219,7 @@ describe('encrypted workspace history', () => {
     const forkPrefix = appendLedgerHistory(null, fork.firstPage, expected);
     expect(forkPrefix.continuityPending).toBe(true);
     expect(() => appendLedgerHistory(forkPrefix, fork.secondPage, expected)).toThrow('changed');
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')).toEqual(observed);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')).toEqual(observed);
     const checkpoint = {
       headHash: bytesToHex(hashRecordBytes(fixture.third).toBytes()),
       length: 4,
@@ -229,9 +229,7 @@ describe('encrypted workspace history', () => {
       { ...fixture.firstPage, checkpoint },
       expected
     );
-    expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', refreshedPrefix)).toBe(
-      false
-    );
+    expect(retainObservedLedgerTip(storage, 'account', 'workspace-1', refreshedPrefix)).toBe(false);
     const longer = appendLedgerHistory(
       refreshedPrefix,
       {
@@ -241,12 +239,10 @@ describe('encrypted workspace history', () => {
       },
       expected
     );
-    expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', longer)).toBe(true);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
-    expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', refreshedPrefix)).toBe(
-      false
-    );
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
+    expect(retainObservedLedgerTip(storage, 'account', 'workspace-1', longer)).toBe(true);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(4);
+    expect(retainObservedLedgerTip(storage, 'account', 'workspace-1', refreshedPrefix)).toBe(false);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(4);
   });
 });
 
@@ -441,8 +437,8 @@ describe('encrypted workspace recovery classification', () => {
     expect(single.view.length).toBe(3);
     expect(single.records.map((record) => record.index)).toEqual([0, 1, 2]);
     const storage = new MemoryStorage();
-    expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', single)).toBe(true);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
+    expect(retainObservedLedgerTip(storage, 'account', 'workspace-1', single)).toBe(true);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(3);
 
     const first = appendLedgerHistory(
       null,
@@ -580,15 +576,15 @@ describe('encrypted workspace recovery classification', () => {
     const fixture = historyFixture();
     const storage = new MemoryStorage();
     const prefix = appendLedgerHistory(null, fixture.firstPage, fixture.expected);
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', prefix);
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-2', {
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', prefix);
+    retainObservedLedgerTip(storage, 'account', 'workspace-2', {
       ...prefix,
       page: { ...prefix.page, workspaceId: 'workspace-2' },
     });
     saveE2eeGenesisPin(storage, 'account', 'workspace-1', fixture.genesisHash);
     expect(resetObservedLedgerProgress(storage, 'account', 'workspace-1')).toBe(1);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')).toBeNull();
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-2')?.length).toBe(1);
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-1')).toBeNull();
+    expect(readObservedLedgerTip(storage, 'account', 'workspace-2')?.length).toBe(1);
     expect(readE2eeGenesisPin(storage, 'account', 'workspace-1')).toBe(fixture.genesisHash);
   });
 
@@ -785,7 +781,7 @@ it('checks observed checkpoints against the verified view when native originals 
   const storage = new MemoryStorage();
   const prefix = appendLedgerHistory(null, fixture.firstPage, fixture.expected);
   const before = appendLedgerHistory(prefix, fixture.secondPage, fixture.expected);
-  retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', before);
+  retainObservedLedgerTip(storage, 'account', 'workspace-1', before);
   const extended = appendLedgerHistory(
     null,
     {
@@ -803,9 +799,9 @@ it('checks observed checkpoints against the verified view when native originals 
   // Native snapshot origins intentionally omit raw records; the genuine view
   // still proves the same prefix after qualification from signed originals.
   expect(
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', { ...extended, records: [] })
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', { ...extended, records: [] })
   ).toBe(true);
-  expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
+  expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(4);
   const fork = historyFixture(8);
   const forked = appendLedgerHistory(
     null,
@@ -822,16 +818,16 @@ it('checks observed checkpoints against the verified view when native originals 
     fork.expected
   );
   expect(() =>
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', { ...forked, records: [] })
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', { ...forked, records: [] })
   ).toThrow('Ledger history changed');
   expect(() =>
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', { ...prefix, records: [] })
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', { ...prefix, records: [] })
   ).toThrow('Ledger history rolled back');
   resetObservedLedgerProgress(storage, 'account', 'workspace-1');
   expect(
-    retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', { ...extended, records: [] })
+    retainObservedLedgerTip(storage, 'account', 'workspace-1', { ...extended, records: [] })
   ).toBe(true);
-  expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
+  expect(readObservedLedgerTip(storage, 'account', 'workspace-1')?.length).toBe(4);
 });
 
 it('shows a portable continuity conflict as stopped verification rather than a network failure', () => {

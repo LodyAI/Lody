@@ -305,7 +305,7 @@ it.each(['loro', 'flock'] as const)(
                 genesis: f.anchor,
                 resource: 'native-edit-replay',
                 writeEpoch: 'current' as const,
-                signer: f.owner,
+                signer: f.owner.ledgerSigner,
                 ledger: () => Effect.succeed(f.view),
                 readEpochKey: () => Effect.die('offline edits must not read keys'),
               };

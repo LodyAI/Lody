@@ -12,6 +12,11 @@ import { LabEpochStagingError } from './epoch-staging';
 import { LabJoinError, parseLabJoin, type makeLabJoinMailbox } from './join-mailbox';
 import { LabWorkspaceError, type makeLabWorkspaceRegistry } from './workspace-registry';
 import { LabStreamReply, LabStreamReadError, type makeLabStreamReader } from './stream-read';
+import {
+  LabCheckpointSnapshotError,
+  LabSnapshotReply,
+  labSnapshotRefusal,
+} from './checkpoint-snapshots';
 import { LabWorkspaceCreationError, type makeLabWorkspaceCreation } from './workspace-creation';
 import {
   LabEpochStagingHttpError,
@@ -31,8 +36,24 @@ const hex = (value: unknown, length: number) => {
     throw reject(400);
   return new Uint8Array(Buffer.from(value, 'hex'));
 };
+const snapshotCors = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET',
+  'access-control-allow-headers': 'authorization, x-lody-e2ee-credential, x-lody-cli-token',
+  'access-control-expose-headers': 'Content-Encoding, Content-Length',
+};
 const respond = (response: ServerResponse, status: number, value: unknown) => {
   if (response.destroyed) return;
+  if (value instanceof LabSnapshotReply) {
+    response.writeHead(value.status, {
+      ...snapshotCors,
+      'content-type': value.contentType,
+      'content-length': String(value.body.length),
+      'cache-control': 'no-store, no-transform',
+    });
+    response.end(Buffer.from(value.body));
+    return;
+  }
   if (value instanceof LabStreamReply) {
     for (const [name, header] of value.headers) response.setHeader(name, header);
     response.setHeader('cache-control', 'no-store');
@@ -187,6 +208,74 @@ export function makeLabHttpHost(input: {
         const path = request.url ?? '';
         if (request.method === 'GET' && (path === '/healthz' || path === '/readyz'))
           return { ok: true };
+        const snapshotMatch =
+          /^\/e2ee\/workspaces\/([^/?#]+)\/snapshots\/([^/?#]+)\/(?:manifest|chunks\/([^/?#]+))$/.exec(
+            path
+          );
+        if (snapshotMatch)
+          return yield* Effect.gen(function* () {
+            if (request.method === 'OPTIONS')
+              return new LabSnapshotReply({
+                status: 204,
+                contentType: 'text/plain',
+                body: new Uint8Array(),
+              });
+            if (request.method !== 'GET')
+              return yield* new LabCheckpointSnapshotError({ status: 404, code: 'e2ee_not_found' });
+            const authorization = request.headers.authorization;
+            if (typeof authorization !== 'string' || !/^Bearer [0-9a-f]{64}$/.test(authorization))
+              return yield* new LabCheckpointSnapshotError({
+                status: 401,
+                code: 'e2ee_unauthenticated',
+              });
+            const credential = yield* credentials
+              .authenticate(authorization.slice(7))
+              .pipe(
+                Effect.mapError(
+                  () =>
+                    new LabCheckpointSnapshotError({ status: 401, code: 'e2ee_unauthenticated' })
+                )
+              );
+            const target = yield* Effect.try({
+              try: () => {
+                const [workspace, digest, chunk] = snapshotMatch
+                  .slice(1)
+                  .map((part) => (part === undefined ? undefined : decodeURIComponent(part)));
+                if (
+                  !/^[0-9a-f]{64}$/.test(workspace!) ||
+                  !/^[0-9a-f]{64}$/.test(digest!) ||
+                  (chunk !== undefined && !/^(0|[1-9][0-9]{0,8})$/.test(chunk))
+                )
+                  throw new Error('invalid');
+                return {
+                  genesis: Result.getOrThrow(Bytes.genesisHash(hex(workspace, 32))),
+                  digest: hex(digest, 32),
+                  chunk: chunk === undefined ? null : Number(chunk),
+                };
+              },
+              catch: () =>
+                new LabCheckpointSnapshotError({ status: 400, code: 'e2ee_invalid_request' }),
+            });
+            const gateway = control(target.genesis);
+            if (!gateway)
+              return yield* new LabCheckpointSnapshotError({ status: 404, code: 'e2ee_not_found' });
+            return yield* gateway.readSnapshot({
+              authenticatedCredential: credential,
+              requestGenesis: target.genesis,
+              stateDigest: target.digest,
+              chunk: target.chunk,
+            });
+          }).pipe(
+            Effect.catch((error) =>
+              Effect.succeed(
+                labSnapshotRefusal(
+                  error instanceof LabCheckpointSnapshotError
+                    ? error
+                    : new LabCheckpointSnapshotError({ status: 503, code: 'e2ee_unavailable' })
+                )
+              )
+            )
+          );
         const readMatch =
           /^\/ds\/([0-9a-f]{64})\/(control|loro|flock)(?:\/(snapshot|bootstrap)(?:\/([^/?#]+))?)?(?:\?([^#]*))?$/.exec(
             path
@@ -410,7 +499,8 @@ export function makeLabHttpHost(input: {
           if (!credential.genesis?.equals(anchor)) return yield* reject(403);
           const owner = mailbox?.(anchor);
           if (!owner) return yield* reject(404);
-          const remote = yield* Effect.fromResult(owner.bind(credential.device));
+          const deviceId = yield* credentials.deviceIdOf(credential.device, anchor);
+          const remote = yield* Effect.fromResult(owner.bind(deviceId));
           return yield* dispatchLabMailbox(remote, yield* json(request, 20480), mailboxMatch[1]!);
         }
         const match = /^\/ds\/([0-9a-f]{64})\/control\/append-cas$/.exec(path);
@@ -451,7 +541,8 @@ export function makeLabHttpHost(input: {
                 result.failure instanceof LabControlGatewayError
                   ? result.failure.code === 'self-service-rate-limited'
                     ? 429
-                    : result.failure.code === 'quota-storage'
+                    : result.failure.code === 'quota-storage' ||
+                        result.failure.code === 'snapshot-storage'
                       ? 500
                       : result.failure.code === 'closed'
                         ? 503

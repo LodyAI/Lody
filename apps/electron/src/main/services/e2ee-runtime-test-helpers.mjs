@@ -1,3 +1,4 @@
+import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol'
 import { openSqliteConnection } from '../../../../../packages/e2ee-core/src/adapters/node-sqlite/store.ts'
 
 import { existsSync } from 'node:fs'
@@ -310,9 +311,9 @@ async function managementFailureFixture(t, commandType) {
         for (let index = 0; index < 2; index++) {
           if (commandType === 'removeMember' && index === 1) {
             targets.push(
-              [...view.inspectState().devices].find(
-                ([, device]) => hex(device.membershipId.toBytes()) === '11'.repeat(16)
-              )[0]
+              [...view.inspectState().devices.values()]
+                .map((device) => [transportKeyHex(device), device])
+                .find(([, device]) => hex(device.membershipId.toBytes()) === '11'.repeat(16))[0]
             )
             continue
           }
@@ -460,7 +461,7 @@ async function managementFailureFixture(t, commandType) {
         if (failure === 'stage') {
           assert.equal(Result.isSuccess(revoke), true)
           assert.equal(revoke.success, 'Committed')
-          assert.equal(view.inspectState().devices.has(targets[1]), false)
+          assert.equal(deviceByTransportKey(view.inspectState(), targets[1]) !== undefined, false)
           if (commandType === 'removeMember')
             assert.equal(view.inspectState().members.has('11'.repeat(16)), false)
           assert.equal(view.inspectState().epoch.number, 0)
@@ -510,7 +511,7 @@ async function managementFailureFixture(t, commandType) {
           assert.equal(attempts.length, 1, 'pending publication resumes without staging again')
           assert.equal(Result.isFailure(revoke), true)
           assert.equal(view.head.equals(point), true)
-          assert.equal(view.inspectState().devices.has(targets[1]), true)
+          assert.equal(deviceByTransportKey(view.inspectState(), targets[1]) !== undefined, true)
           assert.deepEqual(snapshot().rows, retained.rows)
           assert.deepEqual(snapshot().pending, retained.pending)
           assert.equal(
@@ -523,7 +524,7 @@ async function managementFailureFixture(t, commandType) {
             'Committed'
           )
           assert.equal(Buffer.from(records.at(-2)).equals(original), true)
-          assert.equal(view.inspectState().devices.has(targets[1]), false)
+          assert.equal(deviceByTransportKey(view.inspectState(), targets[1]) !== undefined, false)
           if (commandType === 'removeMember') {
             const operation = Result.getOrThrow(decodeRecord(records.at(-1))).body.operation
             assert.equal(operation.type, 'removeMember')
@@ -592,9 +593,14 @@ const maintenanceFixture = (directory) =>
       keys.read(0),
       (key) =>
         prepareEpochEnvelope({
-          context: { genesis, epoch: 0, sender: device.publicKey, recipient: device.publicKey },
+          context: {
+            genesis,
+            epoch: 0,
+            sender: Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId)),
+            recipient: Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+          },
           key,
-          signer: device,
+          signer: device.ledgerSigner,
           ledger: () => Effect.succeed(view)
         }),
       (key) => Effect.sync(() => disposeEpochKey(key))
@@ -607,7 +613,12 @@ const maintenanceFixture = (directory) =>
       ledger: () => Effect.succeed(view)
     })
     const mailbox = Context.get(
-      yield* Layer.build(referenceKeyMailbox(backend, device.publicKey)),
+      yield* Layer.build(
+        referenceKeyMailbox(
+          backend,
+          Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+        )
+      ),
       KeyMailbox
     )
     yield* mailbox.put('ab'.repeat(16), frame)

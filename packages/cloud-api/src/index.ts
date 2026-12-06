@@ -15,6 +15,11 @@ import type {
   E2eeAutomaticPairingCommand,
 } from './e2ee-automatic-pairing';
 export type * from './e2ee-automatic-pairing';
+/**
+ * The remote native engine switch. `disabled: true` sends every cloud desktop
+ * back to the legacy path on its next start, over any local setting.
+ */
+export type NativeEngineRemoteSwitch = { disabled: boolean };
 export type SubscriptionPaymentStatus = {
   billingInterval: BillingInterval;
   effectiveAt: number | null;
@@ -76,12 +81,22 @@ import type {
   E2eeWorkspaceMemberProfilesRequest,
   E2eeWorkspaceMemberProfiles,
 } from './e2ee-workspaces';
+export {
+  E2EE_HISTORY_LEGACY_PAGE_RECORDS,
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
+  E2EE_HISTORY_MAX_PAGE_BYTES,
+  E2EE_SNAPSHOT_CHUNK_MAX_BYTES,
+  E2EE_SNAPSHOT_CREDENTIAL_HEADER,
+  E2EE_SNAPSHOT_CLI_TOKEN_HEADER,
+  e2eeSnapshotManifestPath,
+  e2eeSnapshotChunkPath,
+} from './e2ee-workspaces';
 export type {
   WorkspaceAdmissionDescriptor,
   WorkspaceModeDescriptor,
   E2eeWorkspaceCreateRequest,
   E2eeWorkspaceCreateResult,
-  E2eeLedgerCheckpoint,
+  E2eeLedgerTip,
   E2eeWorkspaceLedgerHead,
   E2eeDeviceProfile,
   E2eeDeviceProfileUpdate,
@@ -147,6 +162,7 @@ export type {
 import type { ModelUsage } from 'acp-extension-core';
 import type {
   MachinePairingView,
+  ScheduleTrigger,
   WorktreeCleanupScriptConfig,
   WorktreeSetupScriptConfig,
 } from '@lody/shared';
@@ -733,6 +749,9 @@ export type CloudApi = {
     >;
     revoke: Mutation<{ shareId: string; expectedRevision: number }, SessionShareView>;
   };
+  nativeEngine: {
+    getSwitch: Query<Record<string, never>, NativeEngineRemoteSwitch>;
+  };
   analytics: {
     getUsageSharing: Query<{ accountId?: string }, boolean>;
     setUsageSharing: Mutation<{ enabled: boolean; accountId?: string }, null>;
@@ -1102,6 +1121,21 @@ export type CloudApi = {
     >;
     sleep: Action<{ workspaceId: string; lodyMachineId: string }, { machine: CloudMachineSummary }>;
     remove: Action<{ workspaceId: string; lodyMachineId: string }, { removed: true }>;
+    upsertScheduleAlarm: Mutation<
+      {
+        workspaceId: string;
+        lodyMachineId: string;
+        scheduleId: string;
+        enabled: boolean;
+        trigger: ScheduleTrigger;
+        activeFrom: number;
+      },
+      { synced: false } | { synced: true; nextWakeAt: number | null }
+    >;
+    deleteScheduleAlarm: Mutation<
+      { workspaceId: string; lodyMachineId: string; scheduleId: string },
+      { deleted: boolean }
+    >;
   };
   machines: {
     /** Account-member directory of grants only; this never grants machine execution. */

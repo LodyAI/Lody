@@ -93,11 +93,22 @@ export type BootProfileSnapshot = {
   }>;
 };
 
+export type TraceMode = 'off' | 'light' | 'full';
+
 export type ElectronLaunchOptions = {
   safeMode?: boolean;
   reuseRoot?: string;
+  /** Defaults to false so non-onboarding tests boot straight to the workspace. */
   forceOnboarding?: boolean;
   remoteDebuggingPort?: number;
+  /** Enable CDP Performance + LayerTree telemetry (used by Scout/Load). */
+  telemetry?: boolean;
+  /** Override Playwright trace mode (default: full on acceptance/LODY_E2E_TRACE=1, light on CI, off locally). */
+  trace?: TraceMode;
+  /** Disable fail-fast pageerror tracking for tests that intentionally trigger renderer crashes. */
+  allowPageErrors?: boolean;
+  /** Extra environment overrides for this launch. */
+  extraEnv?: Record<string, string>;
 };
 
 const INHERITED_ENV_ALLOWLIST = [
@@ -107,6 +118,7 @@ const INHERITED_ENV_ALLOWLIST = [
   'HOME',
   'LOCALAPPDATA',
   'LODY_E2E_SHOW_WINDOW',
+  'LODY_NATIVE_WORKSPACE_META',
   'PATH',
   'PATHEXT',
   'SHELL',
@@ -159,11 +171,20 @@ function readAppConfig(): AppConfig {
   return { env, args };
 }
 
+function resolveTraceMode(explicit?: TraceMode): TraceMode {
+  if (explicit) return explicit;
+  if (process.env.LODY_E2E_TRACE === '1' || process.env.LODY_ACCEPTANCE_ROUND_ID) return 'full';
+  if (process.env.LODY_E2E_TRACE === '0') return 'off';
+  if (process.env.CI === 'true') return 'light';
+  return 'off';
+}
+
 export class ElectronHarness {
   app: ElectronApplication | null = null;
   page: Page | null = null;
   readonly logs: LogRecord[] = [];
   readonly snapshots: RuntimeSnapshot[] = [];
+  readonly fatalErrors: string[] = [];
   private tempRoot: string | null = null;
   private electronUserDataDir: string | null = null;
   private lodyDataDir: string | null = null;
@@ -173,8 +194,56 @@ export class ElectronHarness {
   private performanceSession: CDPSession | null = null;
   private rendererPaintCount = 0;
   private bootProfile: BootProfileSnapshot | null = null;
+  private closing = false;
+  private allowPageErrors = false;
+  private readonly fatalListeners = new Set<(error: Error) => void>();
 
   constructor(readonly artifacts: ScenarioArtifacts) {}
+
+  onFatalError(listener: (error: Error) => void): () => void {
+    this.fatalListeners.add(listener);
+    return () => this.fatalListeners.delete(listener);
+  }
+
+  assertHealthy(): void {
+    if (this.fatalErrors.length > 0 && !this.allowPageErrors) {
+      throw new Error(`Fail-fast renderer/runtime crash detected:\n${this.fatalErrors.join('\n')}`);
+    }
+  }
+
+  clearFatalErrors(): void {
+    this.fatalErrors.length = 0;
+  }
+
+  async resetForWarmReuse(trace?: ElectronLaunchOptions['trace']): Promise<void> {
+    this.fatalErrors.length = 0;
+    this.logs.length = 0;
+    this.snapshots.length = 0;
+    if (this.traceStarted) {
+      await this.stopTrace().catch(() => undefined);
+    }
+    if (this.app) {
+      const traceMode = resolveTraceMode(trace);
+      if (traceMode === 'full') {
+        await this.app
+          .context()
+          .tracing.start({ screenshots: true, snapshots: true, sources: true });
+        this.traceStarted = true;
+      } else if (traceMode === 'light') {
+        await this.app
+          .context()
+          .tracing.start({ screenshots: true, snapshots: false, sources: false });
+        this.traceStarted = true;
+      }
+    }
+  }
+
+  private reportFatal(message: string): void {
+    this.fatalErrors.push(message);
+    if (this.allowPageErrors) return;
+    const error = new Error(`Fail-fast E2E crash: ${message}`);
+    for (const listener of this.fatalListeners) listener(error);
+  }
 
   async launch(options: ElectronLaunchOptions = {}): Promise<void> {
     if (!existsSync(MAIN_ENTRY) || !existsSync(BUNDLED_CLI_ENTRY)) {
@@ -182,6 +251,10 @@ export class ElectronHarness {
         'Desktop E2E artifacts are missing. Run `pnpm e2e:build` before launching scenarios.'
       );
     }
+
+    this.closing = false;
+    this.allowPageErrors = options.allowPageErrors ?? false;
+    this.fatalErrors.length = 0;
 
     const tempBase = process.platform === 'win32' ? tmpdir() : '/tmp';
     this.tempRoot = options.reuseRoot
@@ -197,48 +270,48 @@ export class ElectronHarness {
       this.hostPort = await reserveTcpPort();
     }
 
+    const liveRendererUrl = process.env.LODY_E2E_RENDERER_URL?.trim();
+    const forceOnboarding = options.forceOnboarding === true && !options.reuseRoot;
     const appConfig = readAppConfig();
     const env = createIsolatedEnvironment({
       ...appConfig.env,
+      ...(options.extraEnv ?? {}),
       LANG: 'en_US.UTF-8',
       LC_ALL: 'en_US.UTF-8',
       LODY_DATA_DIR: this.lodyDataDir,
       LODY_E2E: '1',
-      LODY_E2E_BOOT_PROFILE: '1',
+      ...(options.telemetry || process.env.LODY_ACCEPTANCE_ROUND_ID
+        ? { LODY_E2E_BOOT_PROFILE: '1' }
+        : {}),
+      ...(liveRendererUrl ? { ELECTRON_RENDERER_URL: liveRendererUrl } : {}),
       ...(this.artifacts.stableId === 'LODY-FORK-001' ? { LODY_SESSION_GC_ENABLED: 'false' } : {}),
       ...(this.hostPort !== null ? { LODY_E2E_LOCAL_CLI_HOST_PORT: String(this.hostPort) } : {}),
       ...(this.hostPipe ? { LODY_E2E_LOCAL_CLI_HOST_PIPE: this.hostPipe } : {}),
       LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
       LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1',
-      // Each run owns a disposable profile. A newly downloaded Electron binary
-      // must not wait on a shared macOS Keychain approval dialog during smoke.
       LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
-      ...(options.forceOnboarding === false || options.reuseRoot
-        ? {}
-        : { LODY_ELECTRON_FORCE_ONBOARDING: '1' }),
+      ...(forceOnboarding ? { LODY_ELECTRON_FORCE_ONBOARDING: '1' } : {}),
       LODY_ELECTRON_USER_DATA_DIR: this.electronUserDataDir,
       NODE_ENV: 'test',
     });
+
     const instanceArgs = [
       ...appConfig.args,
       ...(options.safeMode ? ['--safe-mode'] : []),
-      // An external app directory is launched as an app (its package.json `main`), so
-      // app.getAppPath() is that directory and its own resources/cli is the bundled CLI.
       process.env.LODY_E2E_APP_DIR ? ELECTRON_DIR : MAIN_ENTRY,
       `--user-data-dir=${this.electronUserDataDir}`,
     ];
     this.app = await _electron.launch({
       args: [
-        '--js-flags=--expose-gc',
-        // GitHub-hosted Linux runners restrict unprivileged user namespaces,
-        // which breaks Electron's SUID sandbox from an unpacked dev tree.
+        ...(options.telemetry || process.env.LODY_ACCEPTANCE_ROUND_ID
+          ? ['--js-flags=--expose-gc']
+          : []),
         ...(process.platform === 'linux' && process.env.CI ? ['--no-sandbox'] : []),
         ...(options.remoteDebuggingPort
           ? [`--remote-debugging-port=${options.remoteDebuggingPort}`]
           : []),
         ...instanceArgs,
         '--lang=en-US',
-        // macOS system-language detection is independent of Chromium's --lang.
         ...(process.platform === 'darwin' ? ['-AppleLanguages', '(en-US)'] : []),
       ],
       cwd: ELECTRON_DIR,
@@ -253,6 +326,11 @@ export class ElectronHarness {
     childProcess.stderr?.on('data', (chunk) =>
       this.record('electron-main', 'stderr', String(chunk))
     );
+    childProcess.once('exit', (code, signal) => {
+      if (!this.closing && (code !== 0 || signal)) {
+        this.reportFatal(`Electron process exited unexpectedly (code=${code}, signal=${signal})`);
+      }
+    });
 
     const bootState = await this.app.evaluate(({ app, BrowserWindow }) => ({
       appReady: app.isReady(),
@@ -272,10 +350,18 @@ export class ElectronHarness {
     }
 
     this.page = await this.app.firstWindow({ timeout: 60_000 });
-    this.page.on('console', (message) => this.record('renderer', message.type(), message.text()));
-    this.page.on('pageerror', (error) =>
-      this.record('page', 'error', error.stack ?? error.message)
-    );
+    this.page.on('console', (message) => {
+      const text = message.text();
+      this.record('renderer', message.type(), text);
+      if (message.type() === 'error' && text.includes('Minified React error #')) {
+        this.reportFatal(`React runtime error: ${text}`);
+      }
+    });
+    this.page.on('pageerror', (error) => {
+      const text = error.stack ?? error.message;
+      this.record('page', 'error', text);
+      this.reportFatal(`Uncaught pageerror: ${text}`);
+    });
     this.page.on('requestfailed', (request) =>
       this.record(
         'request',
@@ -283,24 +369,39 @@ export class ElectronHarness {
         `${request.method()} ${request.url()} ${request.failure()?.errorText ?? 'failed'}`
       )
     );
-    await this.app.context().tracing.start({ screenshots: true, snapshots: true, sources: true });
-    this.traceStarted = true;
-    // firstWindow can still expose about:blank before Electron's loadFile commits.
-    // Wait for the application document, not the placeholder's readyState.
-    const rendererUrl = pathToFileURL(join(ELECTRON_DIR, 'out', 'renderer', 'index.html'));
-    await this.page.waitForURL(
-      (url) => url.origin === rendererUrl.origin && url.pathname === rendererUrl.pathname,
-      {
+    // Playwright's default unhandled-dialog path calls `dialog.close().then(() => {})`
+    // without catching; on Electron window teardown (`beforeunload`), Electron may
+    // close the dialog first and surface an unhandled CDP `No dialog is showing` error.
+    this.page.on('dialog', (dialog) => {
+      const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss();
+      void action.catch(() => undefined);
+    });
+
+    const traceMode = resolveTraceMode(options.trace);
+    if (traceMode === 'full') {
+      await this.app.context().tracing.start({ screenshots: true, snapshots: true, sources: true });
+      this.traceStarted = true;
+    } else if (traceMode === 'light') {
+      await this.app
+        .context()
+        .tracing.start({ screenshots: true, snapshots: false, sources: false });
+      this.traceStarted = true;
+    }
+
+    if (liveRendererUrl) {
+      const expectedOrigin = new URL(liveRendererUrl).origin;
+      await this.page.waitForURL((url) => url.origin === expectedOrigin, {
         waitUntil: 'domcontentloaded',
         timeout: 60_000,
-      }
-    );
-    this.bootProfile = await this.readBootProfile();
-    await this.markBootPoint('document-ready-observed');
-    await this.page.evaluate(
-      () => new Promise<void>((resolveFrame) => requestAnimationFrame(() => resolveFrame()))
-    );
-    await this.markBootPoint('harness-first-frame');
+      });
+    } else {
+      const rendererUrl = pathToFileURL(join(ELECTRON_DIR, 'out', 'renderer', 'index.html'));
+      await this.page.waitForURL(
+        (url) => url.origin === rendererUrl.origin && url.pathname === rendererUrl.pathname,
+        { waitUntil: 'domcontentloaded', timeout: 60_000 }
+      );
+    }
+
     const expectedWindowVisibility = env.LODY_E2E_SHOW_WINDOW === '1';
     if (expectedWindowVisibility) {
       await this.app.evaluate(async ({ BrowserWindow }) => {
@@ -325,29 +426,55 @@ export class ElectronHarness {
         `Electron E2E window policy mismatch: expected visible=${expectedWindowVisibility} and backgroundThrottling=false, received ${JSON.stringify(windowState)}`
       );
     }
-    this.performanceSession = await this.page.context().newCDPSession(this.page);
-    this.performanceSession.on('LayerTree.layerPainted', () => {
-      this.rendererPaintCount += 1;
-    });
-    await this.performanceSession.send('Performance.enable');
-    await this.performanceSession.send('LayerTree.enable');
-    await this.page.evaluate(() => {
-      if (window.__LODY_E2E_PERFORMANCE__) return;
-      window.__LODY_E2E_PERFORMANCE__ = { longTaskCount: 0, longTaskDurationMs: 0 };
-      const observer = new PerformanceObserver((list) => {
-        const summary = window.__LODY_E2E_PERFORMANCE__;
-        if (!summary) return;
-        for (const entry of list.getEntries()) {
-          summary.longTaskCount += 1;
-          summary.longTaskDurationMs += entry.duration;
+
+    if (options.telemetry || process.env.LODY_ACCEPTANCE_ROUND_ID) {
+      this.bootProfile = await this.readBootProfile();
+      await this.markBootPoint('document-ready-observed');
+      await this.page.evaluate(
+        () => new Promise<void>((resolveFrame) => requestAnimationFrame(() => resolveFrame()))
+      );
+      await this.markBootPoint('harness-first-frame');
+      this.performanceSession = await this.page.context().newCDPSession(this.page);
+      this.performanceSession.on('LayerTree.layerPainted', () => {
+        this.rendererPaintCount += 1;
+      });
+      await this.performanceSession.send('Performance.enable');
+      await this.performanceSession.send('LayerTree.enable');
+      await this.page.evaluate(() => {
+        if (window.__LODY_E2E_PERFORMANCE__) return;
+        window.__LODY_E2E_PERFORMANCE__ = { longTaskCount: 0, longTaskDurationMs: 0 };
+        const observer = new PerformanceObserver((list) => {
+          const summary = window.__LODY_E2E_PERFORMANCE__;
+          if (!summary) return;
+          for (const entry of list.getEntries()) {
+            summary.longTaskCount += 1;
+            summary.longTaskDurationMs += entry.duration;
+          }
+        });
+        try {
+          observer.observe({ type: 'longtask', buffered: true });
+        } catch {
+          observer.disconnect();
         }
       });
-      try {
-        observer.observe({ type: 'longtask', buffered: true });
-      } catch {
-        observer.disconnect();
+    }
+  }
+
+  async checkErrorBoundary(): Promise<string | null> {
+    if (!this.page || this.page.isClosed()) return null;
+    try {
+      const boundary = this.page.locator('[data-testid="error-boundary"]').first();
+      if (await boundary.isVisible()) {
+        const summary =
+          (await boundary.getAttribute('data-error-summary')) ??
+          (await boundary.textContent()) ??
+          'React ErrorBoundary rendered';
+        return summary.trim();
       }
-    });
+    } catch {
+      // Ignore while navigating/closing.
+    }
+    return null;
   }
 
   async captureSnapshot(): Promise<RuntimeSnapshot> {
@@ -392,10 +519,6 @@ export class ElectronHarness {
     return snapshot;
   }
 
-  /**
-   * Replaces the main process's `shell.openExternal` with a recorder so a scenario can
-   * drive the opened page (for example a browser sign-in) itself instead of the OS.
-   */
   async captureExternalOpens(): Promise<void> {
     if (!this.app) throw new Error('Electron application is not running');
     await this.app.evaluate(({ shell }) => {
@@ -414,12 +537,6 @@ export class ElectronHarness {
     );
   }
 
-  /**
-   * Opens a product link (for example a sign-in callback) through the event the OS
-   * raises for it: `open-url` on macOS, `second-instance` with the link in argv
-   * elsewhere. Isolated E2E runs hold no single-instance lock, so only that lock's
-   * process handoff is skipped; the product's own deep-link handling runs.
-   */
   async deliverProductLink(url: string): Promise<void> {
     if (!this.app) throw new Error('Electron application is not running');
     await this.app.evaluate(({ app }, link) => {
@@ -492,13 +609,10 @@ export class ElectronHarness {
     return { main: mainPath, renderer: rendererPath };
   }
 
-  /**
-   * Simulates a crash or power loss: SIGKILL the Electron process and every process
-   * it started (bundled CLI, agents), keep the profile, and wait until all are gone.
-   */
   async killProcessTree(): Promise<void> {
     const rootPid = this.app?.process().pid;
     if (!rootPid) throw new Error('Electron application is not running');
+    this.closing = true;
     const alive = (pid: number) => {
       try {
         process.kill(pid, 0);
@@ -519,7 +633,7 @@ export class ElectronHarness {
         children.set(ppid, [...(children.get(ppid) ?? []), pid]);
       }
       const tree: number[] = [];
-      for (const queue = [rootPid]; queue.length > 0;) {
+      for (const queue = [rootPid]; queue.length > 0; ) {
         const pid = queue.shift()!;
         tree.push(pid);
         queue.push(...(children.get(pid) ?? []));
@@ -538,12 +652,15 @@ export class ElectronHarness {
     this.performanceSession = null;
     this.traceStarted = false;
     if (this.hostPort !== null) await assertTcpPortReleased(this.hostPort);
+    if (this.hostPipe !== null) await assertNamedPipeReleased(this.hostPipe);
     this.hostPort = null;
+    this.hostPipe = null;
     this.rendererPaintCount = 0;
     this.bootProfile = null;
   }
 
   async close(options: { preserveRoot?: boolean } = {}): Promise<void> {
+    this.closing = true;
     let closeError: unknown;
     const appProcess = this.app?.process();
     try {
@@ -584,9 +701,11 @@ export class ElectronHarness {
     } catch (error) {
       closeError ??= error;
     }
-    this.tempRoot = null;
-    this.electronUserDataDir = null;
-    this.lodyDataDir = null;
+    if (!options.preserveRoot) {
+      this.tempRoot = null;
+      this.electronUserDataDir = null;
+      this.lodyDataDir = null;
+    }
     this.hostPort = null;
     this.hostPipe = null;
     this.rendererPaintCount = 0;
@@ -594,19 +713,20 @@ export class ElectronHarness {
     if (closeError) throw closeError;
   }
 
-  writeDiagnostics(): void {
+  writeDiagnostics(targetDir = this.artifacts.scenarioDir): void {
+    mkdirSync(targetDir, { recursive: true });
     writeFileSync(
-      join(this.artifacts.scenarioDir, 'console.log'),
+      join(targetDir, 'console.log'),
       this.logs.map((record) => JSON.stringify(record)).join('\n') + '\n',
       'utf8'
     );
     writeFileSync(
-      join(this.artifacts.scenarioDir, 'runtime.json'),
+      join(targetDir, 'runtime.json'),
       `${JSON.stringify({ snapshots: this.snapshots }, null, 2)}\n`,
       'utf8'
     );
     writeFileSync(
-      join(this.artifacts.scenarioDir, 'boot.json'),
+      join(targetDir, 'boot.json'),
       `${JSON.stringify(this.bootProfile ?? { points: [], frames: [] }, null, 2)}\n`,
       'utf8'
     );
@@ -628,6 +748,34 @@ declare global {
       invoke(channel: string, ...args: unknown[]): Promise<unknown>;
     };
     __LODY_ELECTRON__?: true;
+    __LODY_E2E__?: true;
+    __LODY_E2E_BRIDGE__?: {
+      getState(): {
+        workspaceId: string | null;
+        machineId: string | null;
+        runtimeReady: boolean;
+        pathname: string;
+        agentConfigs: Array<{ id: string; name: string; machineId: string; cliType: string }>;
+        localProjects: Array<{ id: string; name: string; rootPath: string; machineId: string }>;
+      };
+      seedCustomAgent(input: {
+        id?: string;
+        name: string;
+        command: string;
+        args?: string[];
+        env?: Record<string, string>;
+        prompt?: string;
+        description?: string;
+        machineId?: string;
+      }): Promise<{ id: string; machineId: string; name: string }>;
+      deleteAgentConfig(id: string): Promise<void>;
+      addLocalProject(
+        rootPath: string
+      ): Promise<{ localProjectId: string; name: string; rootPath: string; machineId: string }>;
+      navigate(to: string): Promise<void>;
+      closeOverlays(): void;
+      resetForWarmReuse(options?: { deleteAgentIds?: string[] }): Promise<void>;
+    };
     __LODY_E2E_PERFORMANCE__?: {
       longTaskCount: number;
       longTaskDurationMs: number;

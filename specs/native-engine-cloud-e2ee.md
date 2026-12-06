@@ -1,6 +1,6 @@
 # Cloud sync and encrypted workspaces on the native engine
 
-Status: approved · whitepaper 0.21 post-quantum content frame and signing-key revision ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Status: approved · §6 system backup exclusion, approved by the owner on 2026-12-05 in the coordinating session ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#encrypted-workspaces-out-of-system-backups)) · whitepaper 0.21 post-quantum content frame and signing-key revision ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021) · §9 Prompt Shortcuts, Code Collab file index and Today pages, approved by the owner on 2026-12-06 ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#native-engine-prompt-shortcuts-code-collab-and-today))
 Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
 Translation: current
 
@@ -8,7 +8,8 @@ Translation: current
 
 On the desktop and the daemon, local workspaces can already use the native
 loro-repo-rs engine for Workspace Meta, the `wf`/`mf`/`sr` Flock tables and the
-Session, `schedule-*` and Preview comment Loro documents. That path is behind a
+Session, `schedule-*` and Preview comment Loro documents. Section 9 adds Prompt
+Shortcuts, the Code Collab file index and Today pages. That path is behind a
 default-off switch. Cloud and encrypted (E2EE) workspaces still use the legacy
 JS loro-repo path.
 
@@ -45,7 +46,8 @@ Native rooms sync to the **existing Loro Streams streams in the existing
 formats**:
 
 - the same bucket, the same `<workspaceId>:meta`, `:s:`, `:schedule:`, `:pc:`,
-  `:wf:`, `:mf:` and `:sr` stream ids (the SDK's Lody route table);
+  `:wf:`, `:mf:`, `:sr`, `:shortcut-index`, `:shortcut:`, `:fi:`, `:fis:` and
+  `:td:` stream ids (the SDK's Lody route table);
 - length-prefixed update appends, the shared snapshot codec and HEAD/bootstrap
   catch-up;
 - for encrypted workspaces, LSCE v2 with provider headers `[3]`/`[4]`, the
@@ -105,8 +107,9 @@ These rooms are always live while their workspace is open:
 - Meta;
 - the `wf`, `mf` and `sr` catalogs.
 
-A Session, schedule or Preview comment room is live while a renderer view or a
-daemon replica has it open. Any other room is pulled when it is opened.
+A Session, schedule, Preview comment, Prompt Shortcut, Code Collab file index or
+Today room is live while a renderer view or a daemon replica has it open. Any
+other room is pulled when it is opened.
 
 The daemon learns of new remote input through the Meta and machine rooms it
 already watches, as it does today.
@@ -144,6 +147,66 @@ start.
 everything that was uploaded. The legacy store catches up from the cloud. The
 existing write-back hands the legacy store only the rows that were never
 uploaded, so the legacy path uploads them.
+
+For an encrypted workspace, switching off always takes effect, also while the
+engine still holds rows it could not upload. The daemon writes them back into its
+legacy store, and the legacy client uploads them. Limit, approved by the owner in
+the coordination session on 2026-12-03: this happens only when the engine is
+turned off with such a backlog. The backlog can hold rows the desktop's writer
+wrote; the daemon's legacy client then uploads them under the machine's
+signature. Both identities belong to the same member, but the signer of those
+rows becomes the machine.
+
+**Turning native on.** A legacy store can hold writes its remote never
+confirmed (written offline, or refused). They are not lost or hidden when the
+engine takes over. Each process replays its own: the daemon queues them under its
+machine writer, and the desktop hands them to main as ordinary writes, which main
+checks with its Session write rules and queues under the desktop writer. Writes
+the remote already confirmed are never re-signed. A Session's turns are replayed
+only once the engine holds the history the remote confirmed, so they land after
+it; until then they wait, and while offline such a Session can briefly show
+without them. Limit: the desktop replays its Meta edits as new metadata commands,
+stamped when they are replayed, so an offline edit can overwrite a later edit of
+the same field made on another device in between. The daemon imports its own
+with their original clocks.
+
+**Rollback controls and diagnostics.** The owner approved these in the
+coordination session on 2026-11-30, so problems after release are visible and
+reversible.
+
+- _Environment variables._ `LODY_NATIVE_WORKSPACE_META` and `LODY_NATIVE_E2EE`
+  are the only way to turn the engine on, for development and tests. Main
+  resolves the switch once per start and hands the result to its daemon. A change
+  applies after a restart; turning the engine off takes the path above.
+- _Setting, hidden._ Desktop Settings had an "Experimental: native engine"
+  switch, stored on the device. The owner decided in the coordination session on
+  2026-12-04 to show it to nobody, team members included, so users do not turn
+  the engine on out of curiosity. A value saved earlier no longer turns the
+  engine on, because nobody could see that it is on: the next start after the
+  upgrade runs legacy and takes the path above. Any user-facing way to turn the
+  engine on, this setting included, needs the owner's approval first.
+- _Remote switch (cloud builds only)._ `nativeEngine:getSwitch` returns
+  `{ disabled }`, one global flag with no permission logic. "Disabled" wins
+  over the environment variables. The desktop caches the last value, so offline
+  starts keep it; until it first receives one, the environment variables decide.
+  A running engine applies it on the next start and asks the user to restart.
+  Local builds make no product-cloud request and have no remote switch.
+- _Diagnostics._ The machine bug report gains a native engine section: the switch
+  and its source; the engine version and connection state; host launches,
+  takeovers, disconnects, reconnects, stalls, migration and write-back failures, with
+  whole minutes since the latest ones; the host's hardening records; and, for the
+  reported workspace, the live transport requested and each remote's health,
+  pending, sealed and unsealed outbox rows, blocked rooms, open failures and the
+  class of its last error (`tls_untrusted`, `network`, `auth`, `server` or
+  `other`, classified on the device; the error's text is never sent). It
+  holds only counts, minutes, states and short codes, never IDs, absolute times,
+  key material, plaintext, tokens, URLs or free-text errors. Encrypted
+  workspaces' reports carry this section alone (section 6). From the engine's
+  sync counters (0.2.0-next.2) it also reports each remote's live rooms by the
+  transport they actually use, WebSocket-to-SSE fallbacks and WebSocket
+  reconnects, whole minutes since its last successful pull and push, and the
+  workspace's open failures by reason (decryption, signature, unadmitted writer,
+  missing key, no provider). An engine without them leaves these out.
 
 ### 5. Encrypted workspaces: the engine does the crypto
 
@@ -261,6 +324,23 @@ channel.
 [Whitepaper §1.2](e2ee/whitepaper.md#12-scope-and-assumptions) keeps local
 content in existing storage, so this is not a new at-rest exposure.
 
+"Local plaintext" covers more than the database files. It includes SQLite
+write-ahead logs (`-wal`, `-shm`) and any system backup that copies them. A
+backup keeps content after it is deleted on the device, or after the device
+loses access. So an encrypted workspace's local stores are kept out of system
+backups (owner decision, approved on 2026-12-05):
+
+- **macOS.** Lody sets the sticky Time Machine exclusion on each store's
+  directory, so files created in it later are covered too.
+- **Windows and Linux.** There is no system-wide mechanism; their backup tools
+  keep their own exclusion lists.
+- **Local workspaces are never excluded.** On a device with no cloud copy, the
+  system backup is the only other copy.
+- **Stores that share a directory with other data cannot be excluded on their
+  own yet.** The renderer's IndexedDB is one example. The
+  [backup exclusion explanation](../.agents/docs/e2ee-backup-exclusion.md) lists
+  which stores are covered and the layout change that would cover the rest.
+
 The design adds two local surfaces.
 
 **Renderer remote reads.** Plaintext now reaches the renderer by paged IPC
@@ -285,6 +365,17 @@ same-user only, and writer-bound.
 
 **Logs and diagnostics.** Engine errors and diagnostics must not carry
 plaintext.
+
+**Bug report diagnostics metadata.** A bug report filed from an encrypted
+workspace on the desktop may upload native engine diagnostics: counts, whole
+minutes since events, states and each remote's last-error class from a fixed
+list, with no content, keys, tokens, IDs, absolute times or error text. The
+error class is a state field within the scope the owner approved on
+2026-11-30, added in the coordination session on 2026-12-04. The user sends it deliberately and sees the exact text first,
+included by default and removable with one click. The server accepts this
+attachment, and no other, from encrypted workspaces, under a strict shape and
+size limit (`@lody/cloud-api/native-engine-diagnostics`). The owner approved
+this on 2026-11-30.
 
 ### 7. Roost
 
@@ -311,6 +402,37 @@ identical (section 1). That is why format equality is a release gate.
 
 A WASM build of the engine is not part of this design.
 
+### 9. Prompt Shortcuts, the Code Collab file index and Today pages
+
+The owner decided on 2026-12-05, in the coordinating session, that these three
+move to the engine under the same switch, in this order. Each keeps its streams
+and formats (section 1), so Web and mobile stay on the legacy path and
+interoperate.
+
+| Data | Rooms | Shape on desktop and daemon | Why |
+| --- | --- | --- | --- |
+| Prompt Shortcuts | Flock `<ws>:shortcut-index`, documents `<ws>:shortcut:<body>`; local-only Flock `shortcut-local:*` and documents `shortcut-working:*` | A renderer replica through main, as for schedules. The engine stores and syncs; the renderer's separate shortcut repo, IndexedDB and Streams connections are not opened. | Small and edited in the renderer; one data process per device (section 2). |
+| Code Collab file index | Flock `<ws>:fi:<session>` and `<ws>:fis:<session>` | The daemon writes the engine room; a renderer reads rows through main on demand and keeps no replica. | Written only by the daemon, read when a file tree is shown. |
+| Today | documents `today-<user>-<date>`, stream `<ws>:td:<user>:<date>` | A renderer replica, as for schedules and Preview comments. The editor, cursor and undo stay in the renderer's Loro document. | Rich-text editing needs a local document; the owner accepts the JS engine in the renderer for it. |
+
+- **Visibility does not change.** Every member of a workspace reads its Prompt
+  Shortcuts and Today pages, encrypted workspaces included. A write needs the
+  existing write role, which main checks on every commit, not only the renderer.
+- **Local-only rooms stay local.** Shortcut working copies and their outbox
+  ledger never reach a remote.
+- **File index retention.** The 180-day retention is an SDK room-expiry
+  primitive: an expired room is deleted locally and stops syncing, and it is
+  never longer than the stream's own TTL. The rooms keep their Flock registry
+  entry with `expiresAt`, as today, and never enter the document catalogue
+  (`e`/`m`).
+- **Today routing.** A Today room keeps its document id, so its AAD does not
+  change. Mapping it to its stream needs a generic SDK route rule that splits a
+  fixed-length tail.
+- **Switching off** writes back as for every other room. Shortcuts live in a
+  renderer store the daemon cannot write, so the daemon leaves a handoff file
+  that the renderer merges once; the
+  [design document](../.agents/docs/native-workspace-meta.md) defines it.
+
 ## SDK primitives
 
 They are ordered by what they block. The names are drafts. The SDK stays free
@@ -326,6 +448,8 @@ of Lody domain concepts.
 | S3 | cloud, E2EE | Snapshot upload policy per remote: `{debounceMs, minBytes, maxBytes}`, a pushed `setSnapshotUpload(ns, allowed)` gate, and `uploadSnapshotNow(ns, room)` for repair requests. Snapshot bytes must match the legacy codec. |
 | S4 | cloud | Remote imports are never rejected by a local `docSchema`. Verify this first; add the primitive only if it fails. |
 | E1 | E2EE | `dropNamespace(ns)`: drain, close and durably delete a namespace's database and outbox. A durable reply confirms completion. |
+| R1 | file index | Room expiry: `setRoomExpiry(ns, room, expiresAt)`. An expired room is deleted locally and stops syncing; local expiry never outlives the stream TTL. |
+| R2 | Today | A route rule that splits a fixed-length tail of `{rest}` into `{head}` and `{tail}`. |
 | N2 | — | Streaming live transport (SSE or WebSocket) instead of long-poll. |
 
 The npm releases must contain every primitive the shipping build uses. 0.1.0
@@ -336,12 +460,12 @@ predates most of them.
 The line counts are rough Lody product-code estimates and exclude the SDK.
 Encrypted workspaces ship first (owner decision 2).
 
-| Phase | Scope | Acceptance | Rollback | Lines |
-| ----- | ----- | ---------- | -------- | ----- |
-| 0 | Prove format equality. Land K0–K2, S1–S4 and E1 in a release. | Keyring frames open in the real `@lody/e2ee-core`, and core frames open in the keyring. Coverage: Loro and Flock updates and snapshots, rotation with old-epoch reads, held sealing, authors revoked later, and tampered AAD, document or epoch. Recorded plaintext and encrypted frames from the product client and the server writers. | None needed. | ~400 (tests) |
-| 1 | **Encrypted** workspaces on desktop and daemon, behind their own switch: the sync core (remotes after admission, token provider, live interest, legacy adoption, terminal drain), the install and notification table, pending-wipe cleanup, and renderer read gating. | Private E2E with a native device: persistence, snapshots, recovery, collaboration, the canary egress audit; layer-B `skew-convex-slow` (live rotation) and `transient-503`. A mixed native desktop and JS Web device. Host kill and handoff with reinstall. Removal while the host is down. | Switch off: the legacy store re-syncs from the cloud and unuploaded rows are written back. | ~1700 |
-| 2 | Plaintext cloud workspaces on the same core. | CLOUDSYNC-001 and the cloud journeys with native on; layer-B WAN profiles; W6 clock skew; switch off and on again. | Same as phase 1. | ~500 |
-| 3 | Default on after soak, then remove the legacy desktop and daemon path. Web and mobile are unchanged. | Full `verify:release`. | Release revert. | net negative |
+| Phase | Scope                                                                                                                                                                                                                                                                 | Acceptance                                                                                                                                                                                                                                                                                                                               | Rollback                                                                                                                                                 | Lines        |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| 0     | Prove format equality. Land K0–K2, S1–S4 and E1 in a release.                                                                                                                                                                                                         | Keyring frames open in the real `@lody/e2ee-core`, and core frames open in the keyring. Coverage: Loro and Flock updates and snapshots, rotation with old-epoch reads, held sealing, authors revoked later, and tampered AAD, document or epoch. Recorded plaintext and encrypted frames from the product client and the server writers. | None needed.                                                                                                                                             | ~400 (tests) |
+| 1     | **Encrypted** workspaces on desktop and daemon, behind their own switch: the sync core (remotes after admission, token provider, live interest, legacy adoption, terminal drain), the install and notification table, pending-wipe cleanup, and renderer read gating. | Private E2E with a native device: persistence, snapshots, recovery, collaboration, the canary egress audit; layer-B `skew-convex-slow` (live rotation) and `transient-503`. A mixed native desktop and JS Web device. Host kill and handoff with reinstall. Removal while the host is down.                                              | Switch off (environment variables, or the remote switch on cloud builds): the legacy store re-syncs from the cloud and unuploaded rows are written back. | ~1700        |
+| 2     | Plaintext cloud workspaces on the same core.                                                                                                                                                                                                                          | CLOUDSYNC-001 and the cloud journeys with native on; layer-B WAN profiles; W6 clock skew; switch off and on again.                                                                                                                                                                                                                       | Same as phase 1.                                                                                                                                         | ~500         |
+| 3     | Default on after soak, then remove the legacy desktop and daemon path. Web and mobile are unchanged. `streams-crdt` stays: presence, machine-monitor and prompt-suggestions use it as ephemeral channels.                                                                                                                                                                  | Full `verify:release`.                                                                                                                                                                                                                                                                                                                   | Release revert.                                                                                                                                          | net negative |
 
 The private harness has no native device actor yet; phase 1 adds one.
 
@@ -357,6 +481,9 @@ None.
   - Owner decisions 1–4 given in the coordinating session on 2026-11-20 and
     recorded on [#2955](https://github.com/LodyAI/Lody/pull/2955).
   - The owner approved the previous revision (`f4bd8d1c0`) on 2026-11-20 ([record](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)).
+  - Section 9: owner decisions of 2026-12-05 in the coordinating session (the
+    three data kinds, their shapes and Shortcut visibility), approved by the
+    owner on 2026-12-06 ([record](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#native-engine-prompt-shortcuts-code-collab-and-today)).
 - **Inspected.**
   - The native stack: draft PRs #2902–#2942 (top `native-desktop-acceptance-fixes`
     @ `840f6d05`) and its design doc `.agents/docs/native-workspace-meta.md`.

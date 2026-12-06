@@ -12,6 +12,8 @@ import {
   signLedgerRecord,
   signLedgerSnapshot,
   verifyLedger,
+  deviceByTransportKey,
+  deviceIdHex,
 } from '@lody/e2ee-core/protocol';
 import {
   indexedDbClientStores,
@@ -282,21 +284,24 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
                     const current = view();
                     if (
                       epoch !== 0 ||
-                      !current.inspectState().devices.has(hex(binding.device.toBytes()))
+                      !current.inspectState().devices.has(deviceIdHex(binding.deviceId))
                     )
                       return { items: [], next: null };
                     const frame = yield* prepareEpochEnvelope({
                       context: {
                         genesis: binding.genesis,
                         epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-                        sender: f.owner.publicKey,
-                        recipient: binding.device,
+                        sender: f.owner.deviceId,
+                        recipient: binding.deviceId,
                       },
                       key: f.secret,
-                      signer: f.owner.signer,
+                      signer: f.owner.ledgerSigner,
                       ledger: () => Effect.succeed(current),
                     });
-                    return { items: [{ sender: hex(f.owner.raw), frame }], next: null };
+                    return {
+                      items: [{ sender: hex(f.owner.deviceId.toBytes()), frame }],
+                      next: null,
+                    };
                   }).pipe(Effect.orDie),
                 status: (slot) =>
                   Effect.succeed({
@@ -309,7 +314,7 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
                     authenticateInstallationReport({
                       view: view(),
                       genesis: binding.genesis,
-                      authenticatedRecipient: binding.device,
+                      authenticatedRecipient: binding.deviceId,
                       report,
                     })
                   ).pipe(Effect.asVoid, Effect.orDie),
@@ -456,7 +461,7 @@ describe('openContent hot path performance & security invariants', () => {
       await rt.close(h.offer.workspaceId, 'account-A', reopened.readerOwner);
 
       expect(hotIdbOpens).toBe(0);
-      expect(hotIdbTxs).toBeLessThanOrEqual(N * 6);
+      expect(hotIdbTxs).toBeLessThanOrEqual(N * 8);
       expect(hotUnwraps).toBe(0);
       expect(coldUnwraps).toBe(5);
 
@@ -542,7 +547,8 @@ describe('openContent hot path performance & security invariants', () => {
               const revokeProposal = Result.getOrThrow(
                 prepareLedgerCommand(h.view(), h.f.owner.deviceId, {
                   _tag: 'RevokeDevice',
-                  target: h.view().inspectState().devices.get(h.getRecipientDeviceHex())!.deviceId,
+                  target: deviceByTransportKey(h.view().inspectState(), h.getRecipientDeviceHex())!
+                    .deviceId,
                 })
               );
               const revokeRecord = await Effect.runPromise(

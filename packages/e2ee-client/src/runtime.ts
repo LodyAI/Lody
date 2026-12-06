@@ -10,10 +10,12 @@ import {
   Bytes,
   decodeRecord,
   exportVerifiedState,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   hashRecordBytes,
   inspectContentFrame,
   isWebAssemblyCryptoAvailable,
+  deviceIdHex,
+  deviceIdOf,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { ContentError } from '@lody/e2ee-core';
@@ -230,7 +232,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
   /** Exact loss of this device from the session's own verified ledger view. */
   const verifiedLoss = (session: Session) =>
     Effect.flatMap(session.ledger(), (view) => {
-      const loss = verifiedAccessLoss(view, toHex(session.binding.device.toBytes()));
+      const loss = verifiedAccessLoss(view, deviceIdHex(session.binding.deviceId));
       return loss ? Effect.fail(loss) : Effect.void;
     });
   /** A failed operation reports the verified loss when the ledger shows one; otherwise
@@ -298,7 +300,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       state = view.inspectState();
     const saved = yield* Effect.fromResult(exportVerifiedState(view));
     const selfKey = toHex(session.binding.device.toBytes()),
-      self = state.devices.get(selfKey);
+      self = state.devices.get(deviceIdHex(session.binding.deviceId));
     // Key-store failure is not a ledger failure. Each actual content operation still checks admission and its own key.
     const keys = yield* Effect.result(session.status());
     const available = Result.isSuccess(keys) ? keys.success.usableEpoch : null;
@@ -365,7 +367,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     const operation = decoded.success.body.operation;
     return operation.type === 'admitMember' &&
       toHex(operation.request.requestId.toBytes()) === requestId
-      ? toHex(operation.request.keyBundle.transportPublicKey)
+      ? deviceIdHex(deviceIdOf(operation.request.keyBundle))
       : undefined;
   };
   /** Whether a journaled original carries exactly this governance command. */
@@ -564,12 +566,13 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
               return yield* host.memberJoin(parsed);
             })
           ),
-        claimMemberJoin: (id, requestId) =>
+        claimMemberJoin: (id, requestId, recoveryAnchor) =>
           run(
             Effect.gen(function* () {
               const result = yield* host.claimMember(
                 yield* retainedRequest(id, requestId),
-                requestId
+                requestId,
+                recoveryAnchor
               );
               yield* guard(id);
               return { ready: result.state === 'committed', state: result.state };
@@ -749,13 +752,13 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                     const view = yield* lease.session.ledger();
                     const loss = verifiedAccessLoss(
                       view,
-                      toHex(lease.session.binding.device.toBytes())
+                      deviceIdHex(lease.session.binding.deviceId)
                     );
                     if (loss) return yield* loss;
                     if (
                       observed &&
                       !Result.getOrThrow(
-                        hasVerifiedCheckpoint(view, {
+                        hasVerifiedTip(view, {
                           length: observed.length,
                           head: Result.getOrThrow(Bytes.recordHash(fromHex(observed.headHash))),
                         })
@@ -835,10 +838,10 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             deviceId: toHex(lease.session.binding.deviceId.toBytes()),
             sign: (row: { possessionEvidence: Uint8Array }) => run(approval.sign(row)),
             settle: (record: Uint8Array, refresh = true) => run(approval.settle(record, refresh)),
+            original: (row: { possessionEvidence: Uint8Array }) => run(approval.original(row)),
             checkpoint: () => run(approval.checkpoint()),
             ingest: (page: Parameters<typeof approval.ingest>[0]) => run(approval.ingest(page)),
             prepareDelivery: (recipient: string) => run(approval.prepareDelivery(recipient)),
-            invitation: (record: Uint8Array) => run(approval.invitation(record)),
             access: () => run(approval.access()),
             // Bounded inside the session: this Promise cannot be cancelled by its caller,
             // and a hung read would hold the session's serial permit from the next round.
@@ -1118,7 +1121,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                   row.record.length > 8192 ||
                   row.position <= previous ||
                   !Result.getOrThrow(
-                    hasVerifiedCheckpoint(view, {
+                    hasVerifiedTip(view, {
                       length: row.position + 1,
                       head: hashRecordBytes(row.record),
                     })
@@ -1169,7 +1172,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                   let view = yield* session.ledger();
                   const contains = (candidate: LedgerView) =>
                     Effect.forEach(points, (point) =>
-                      Effect.fromResult(hasVerifiedCheckpoint(candidate, point))
+                      Effect.fromResult(hasVerifiedTip(candidate, point))
                     ).pipe(Effect.map((results) => results.every(Boolean)));
                   if (!(yield* contains(view))) {
                     yield* session.ingest(page);
@@ -1279,7 +1282,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             if (!/^[0-9a-f]{32}$/.test(membership)) return yield* fail('invalid-input');
             const membershipId = Result.getOrThrow(Bytes.membershipId(fromHex(membership)));
             const state = (yield* session.ledgerState()).view.inspectState();
-            const self = state.devices.get(toHex(session.binding.device.toBytes()));
+            const self = state.devices.get(deviceIdHex(session.binding.deviceId));
             // Core lets only the owner remove a member and publish the next epoch in one
             // record. An administrator removes the member plainly, as desktop does; that
             // marks the epoch for rotation, which an administrator may then publish.
@@ -1396,8 +1399,17 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     genesisHash,
     prepareAccountIdentity: (pin) => checked(requester.prepareAccountIdentity(pin)),
     pendingPersonalJoin: () => checked(requester.pendingPersonalJoin()),
-    acceptAccountInvitation: (input) => checked(requester.acceptAccountInvitation(input)),
-    acceptAccountHistory: (input) => checked(requester.acceptAccountHistory!(input)),
+    acceptAccountHistory: (input) => checked(requester.acceptAccountHistory(input)),
+    ...(requester.acceptAccountCheckpoint
+      ? {
+          acceptAccountCheckpoint: (input) => checked(requester.acceptAccountCheckpoint!(input)),
+        }
+      : {}),
+    ...(requester.deviceCredential
+      ? {
+          deviceCredential: () => checked(requester.deviceCredential!()),
+        }
+      : {}),
   };
   const exposed = Object.assign(runtime, { accountRequester });
   requesters.set(exposed, accountRequester);

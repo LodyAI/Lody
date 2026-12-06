@@ -50,7 +50,7 @@ the reasoning behind those rules.
   punctuation in prose and code while removing parsed formatting delimiters.
   [Decision and synthetic acceptance evidence](../../../../../.agents/notes/implemented/bug-fix/2026-10-07-session-search-literal-punctuation.md).
   Conversation paragraphs use start alignment during and after streaming; see
-  [conversation Markdown alignment](../../../../../specs/conversation-markdown-alignment.md).
+  [conversation Markdown alignment](../../../../../.agents/notes/implemented/simplification/2026-09-29-remove-cjk-markdown-justification.md).
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold
   sentences ending in punctuation can touch subsequent prose without exposing
   their markers; see [CJK emphasis](../../../../../specs/markdown-cjk-emphasis.md).
@@ -117,7 +117,11 @@ the reasoning behind those rules.
   directly from the same `resolveLastAssistantTurnIds` index query. The parent
   uses its existing conversation-version subscription; the stream does not copy
   this derived value into parent state through an effect. The query retains the
-  empty-entry and duplicate-id rules and does not hydrate message bodies.
+  empty-entry and duplicate-id rules and does not hydrate message bodies. Post-switch
+  fork blocking (`lastAgentSwitchedTurnIndex`) inspects both hydrated `message`
+  rows and unhydrated `placeholder` rows using `@lody/shared`'s `isAgentSwitchedEntry`,
+  and `InlineNoticeDividerRow` renders both `agent_switched` and
+  `resume_from_external_chat_history` inline dividers.
   [Decision](../../../../../.agents/notes/implemented/simplification/2026-10-13-completed-assistant-derived-state.md).
 - The scroll engine also bounds synchronous unsettled commits across transaction
   restarts. Budget exhaustion records `update-loop`, then reaches the existing
@@ -218,7 +222,7 @@ is streaming or waiting for permission. `AssistantTurnAlignment.stories.tsx`
 provides the same two states as Storybook interaction stories; its play function
 uses a synthetic upward wheel because a real scrollbar gesture is not reliable in
 the Storybook canvas.
-The [compact duration Spec](../../../../../specs/compact-duration-spacing.md)
+The [compact duration note](../../../../../.agents/notes/implemented/bug-fix/2026-09-26-compact-duration-spacing.md)
 defines locale-specific spacing for these labels.
 Turn timing is covered by `tests/assistant-turn-timing.test.ts` (rows, liveness
 states, thresholds, local-time formatting) and by `tests/agent-activity-row.test.tsx`

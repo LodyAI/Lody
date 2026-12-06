@@ -1493,7 +1493,27 @@ export type SystemNoticeName =
   | 'schedule_edit_proposal'
   | 'plugin_proposal'
   | 'agent_role_proposal'
-  | 'session_fork_origin';
+  | 'session_fork_origin'
+  | 'agent_switched';
+
+/**
+ * Metadata for the agent_switched system notice emitted when a session switches to another agent.
+ */
+export type AgentSwitchedMeta = {
+  readonly fromAgentConfigId?: AgentConfigId;
+  readonly fromCliType?: AgentConfigCliType;
+  readonly fromAgentType?: AgentType;
+  readonly fromAgentName?: string;
+  readonly toAgentConfigId?: AgentConfigId;
+  readonly toCliType: AgentConfigCliType;
+  readonly toAgentType: AgentType;
+  readonly toAgentName?: string;
+  readonly truncated?: boolean;
+  readonly messagesIncluded?: number;
+  readonly messagesOmitted?: number;
+  /** Target ACP session ids whose initial switched prompt failed before insertion. */
+  readonly notSubmittedAcpSessionIds?: string[];
+};
 
 /**
  * Metadata for the resume_from_external_chat_history system notice
@@ -1702,6 +1722,7 @@ export type SystemNoticeMeta = {
   plugin_proposal: import('./plugins/proposal').PluginProposalMeta;
   agent_role_proposal: AgentRoleProposalMeta;
   session_fork_origin: SessionForkOriginMeta;
+  agent_switched: AgentSwitchedMeta;
 };
 
 export const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;
@@ -2139,6 +2160,8 @@ export type ACPTurnConfig = {
   prompt: string;
   /** Authored input for display/editing and structured attachments for execution. */
   inputBlocks?: SessionInputBlock[];
+  /** Selected machine Agent Config id when explicitly targeting or switching an agent. */
+  agentConfigId?: AgentConfigId;
   cliType: AgentConfigCliType;
   agentType: AgentType;
   modeId?: SessionMode['id'];

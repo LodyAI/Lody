@@ -5,9 +5,15 @@ import remarkMath from 'remark-math';
 import { remarkCodexFileCitations } from '../src/lib/remark-codex-file-citations';
 import { describe, expect, it } from 'vitest';
 import {
+  getMarkdownAgentFileCopyPath,
   isMarkdownAgentFileHref,
   normalizeMarkdownAgentFilePath,
+  parseMarkdownAgentFileHref,
 } from '../src/lib/markdown-agent-file-link';
+import {
+  resolveDirectMarkdownFileOpenTarget,
+  resolveSessionFileOpenTarget,
+} from '../src/lib/session-file-open-target';
 
 describe('Codex file citations through Markdown', () => {
   const renderCitation = (text: string) =>
@@ -81,5 +87,81 @@ describe('Codex file citations through Markdown', () => {
     '```text\n:codex-file-citation{path="/tmp/a.xlsx"}\n```',
   ])('does not create a card for %s', (text) => {
     expect(renderCitation(text)).not.toContain('data-card="true"');
+  });
+});
+
+describe('local file:// URI agent file links', () => {
+  it('parses POSIX, localhost, Windows drive, and percent-encoded file:// URIs with line anchors', () => {
+    expect(parseMarkdownAgentFileHref('file:///Users/demo/notes.md#L10-L20')).toEqual({
+      filePath: '/Users/demo/notes.md',
+      startLine: 10,
+      endLine: 20,
+      lineSuffixFormat: 'github',
+    });
+    expect(parseMarkdownAgentFileHref('file://localhost/Users/demo/guide.md:14:3')).toEqual({
+      filePath: '/Users/demo/guide.md',
+      startLine: 14,
+      endLine: 3,
+      lineSuffixFormat: 'colon',
+    });
+    expect(parseMarkdownAgentFileHref('file:///C:/Users/demo/plan.md#L8')).toEqual({
+      filePath: 'C:/Users/demo/plan.md',
+      startLine: 8,
+      endLine: undefined,
+      lineSuffixFormat: 'github',
+    });
+    expect(parseMarkdownAgentFileHref('file:///c%3A/repo/notes.md:L12')).toEqual({
+      filePath: 'c:/repo/notes.md',
+      startLine: 12,
+      endLine: undefined,
+      lineSuffixFormat: 'vscode',
+    });
+    expect(
+      resolveDirectMarkdownFileOpenTarget('file:///Users/demo/my%20notes/%E6%96%87%E6%A1%A3.md#L5')
+    ).toEqual({
+      filePath: '/Users/demo/my notes/文档.md',
+      startLine: 5,
+      lineSuffixFormat: 'github',
+      fromMarkdownLink: true,
+    });
+  });
+
+  it('copies decoded host paths without file:// prefix or line anchors and normalizes workspace roots', () => {
+    expect(getMarkdownAgentFileCopyPath('file:///Users/demo/my%20notes/plan.md#L10-L20')).toBe(
+      '/Users/demo/my notes/plan.md'
+    );
+    expect(getMarkdownAgentFileCopyPath('file:///C:/repo/notes.md:12')).toBe('C:/repo/notes.md');
+    expect(
+      normalizeMarkdownAgentFilePath('file:///Users/demo/repo/docs/guide.md#L4', '/Users/demo/repo')
+    ).toBe('docs/guide.md#L4');
+    expect(
+      resolveSessionFileOpenTarget({
+        rawPath: 'file:///Users/demo/repo/docs/guide.md#L4',
+        pathKind: 'markdown-href',
+        workspacePath: '/Users/demo/repo',
+      })
+    ).toEqual({
+      filePath: 'docs/guide.md',
+      startLine: 4,
+      fromMarkdownLink: true,
+      lineSuffixFormat: 'github',
+    });
+  });
+
+  it.each([
+    'file://evil.example/etc/passwd',
+    'file:////evil.example/share/notes.md',
+    'file://',
+    'file:///',
+    'file://localhost',
+    'file://localhost/',
+    'file:/tmp/notes.md',
+    'file:///tmp/notes.md?query=1',
+    'file:///tmp/notes.md#heading',
+    'https://example.com/notes.md',
+    'javascript:alert(1)',
+  ])('rejects non-local or malformed URI %s', (href) => {
+    expect(isMarkdownAgentFileHref(href)).toBe(false);
+    expect(parseMarkdownAgentFileHref(href)).toBeNull();
   });
 });

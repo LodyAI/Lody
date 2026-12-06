@@ -3357,7 +3357,7 @@ describe('SessionDispatchWatcher', () => {
       cliType: 'builtin',
       agentType: 'codex',
     };
-    const signedIntent = 'A'.repeat(131);
+    const signedIntent = 'A'.repeat(227);
     const id = 'queue-origin' as SessionId;
     let meta = {
       id,

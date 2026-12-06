@@ -1,6 +1,6 @@
 import { Context, type Effect } from 'effect';
-import type { GenesisHash, RecordHash } from '../internal/foundation/bytes';
-import type { LedgerCheckpoint, LedgerView } from '../internal/ledger';
+import type { GenesisHash, RecordHash, StateDigest } from '../internal/foundation/bytes';
+import type { LedgerTip, LedgerView } from '../internal/ledger';
 import type {
   LedgerFeedError,
   LedgerFeedState,
@@ -44,7 +44,7 @@ export class LedgerLog extends Context.Service<
     read(anchor: GenesisHash): Effect.Effect<
       {
         readonly records: readonly Uint8Array[];
-        readonly checkpoint: LedgerCheckpoint;
+        readonly checkpoint: LedgerTip;
       },
       LedgerLogError
     >;
@@ -53,7 +53,7 @@ export class LedgerLog extends Context.Service<
       anchor: GenesisHash,
       base: LedgerView
     ): Effect.Effect<
-      { readonly records: readonly Uint8Array[]; readonly checkpoint: LedgerCheckpoint },
+      { readonly records: readonly Uint8Array[]; readonly checkpoint: LedgerTip },
       LedgerLogError
     >;
     /**
@@ -64,12 +64,46 @@ export class LedgerLog extends Context.Service<
      */
     appendCas(
       anchor: GenesisHash,
-      expected: LedgerCheckpoint,
+      expected: LedgerTip,
       record: Uint8Array,
       evidence: Uint8Array | null
     ): Effect.Effect<void, LedgerLogError>;
   }
 >()('@lody/e2ee-core/LedgerLog') {}
+
+/**
+ * Position-addressed reads for checkpoint joins and catch-up (specs/e2ee/snapshot-join.md).
+ * Everything returned is untrusted: the join workflow authenticates records against the entry
+ * path's anchor and snapshots against the checkpoint's `stateDigest`.
+ *
+ * @category Backend ports
+ */
+export class LedgerJoinSource extends Context.Service<
+  LedgerJoinSource,
+  {
+    /**
+     * Up to `limit` (1..129) contiguous original records starting at `fromIndex` (fewer at the
+     * tip), the server's advertised tip, and the {@link LedgerFeedSource} offset right after the
+     * last returned record.
+     */
+    readRecords(
+      fromIndex: number,
+      limit: number
+    ): Effect.Effect<
+      {
+        readonly records: readonly Uint8Array[];
+        readonly tip: LedgerTip;
+        readonly nextOffset: string;
+      },
+      LedgerLogError
+    >;
+    /** `SnapshotV7` bytes for `stateDigest`, received under `budget` bytes (formats-v1 §7.2). */
+    readSnapshot(
+      stateDigest: StateDigest,
+      budget: number
+    ): Effect.Effect<Uint8Array, LedgerLogError>;
+  }
+>()('@lody/e2ee-core/LedgerJoinSource') {}
 
 /**
  * Paged, offset-addressed reads of the same ledger log, used to keep a local
@@ -85,7 +119,10 @@ export class LedgerFeedSource extends Context.Service<
   LedgerFeedSource,
   {
     /** Read after the opaque offset (`'-1'` starts at genesis); return an untrusted page or LedgerFeedError. */
-    readAfter(offset: string): Effect.Effect<LedgerReadPage, LedgerFeedError>;
+    readAfter(
+      offset: string,
+      options?: { readonly maxRecords?: number }
+    ): Effect.Effect<LedgerReadPage, LedgerFeedError>;
   }
 >()('@lody/e2ee-core/LedgerFeedSource') {}
 
@@ -146,9 +183,9 @@ export class LedgerPinStore extends Context.Service<
   LedgerPinStore,
   {
     /** Read the last durable checkpoint, or `null` on first use; a read failure must not reset it. */
-    read(): Effect.Effect<LedgerCheckpoint | null, LocalStoreError>;
+    read(): Effect.Effect<LedgerTip | null, LocalStoreError>;
     /** Atomically persist and verify the checkpoint; callers have already established continuation. */
-    write(checkpoint: LedgerCheckpoint): Effect.Effect<void, LocalStoreError>;
+    write(checkpoint: LedgerTip): Effect.Effect<void, LocalStoreError>;
     /** Optional bounded local observation journal. Absence retains strict current-key writes.
      * Bytes contain timing metadata only, never keys or ledger authority. CAS must be atomic,
      * binding-checked, durable and return false without mutation on a mismatch. */
@@ -222,7 +259,7 @@ export interface SubmissionEntry {
   /** Exact possession evidence saved with an admission original; null otherwise. */
   readonly evidence: Uint8Array | null;
   readonly outcome: SubmissionOutcome | null;
-  readonly checkpoint: LedgerCheckpoint | null;
+  readonly checkpoint: LedgerTip | null;
 }
 
 /**
@@ -264,23 +301,23 @@ export class SubmissionJournal extends Context.Service<
     rejectUnsent(
       anchor: GenesisHash,
       record: Uint8Array,
-      checkpoint: LedgerCheckpoint,
+      checkpoint: LedgerTip,
       revision: number
     ): Effect.Effect<boolean, LocalStoreError>;
     /** Record the observed checkpoint and advance/return the attempt revision, even when the checkpoint is unchanged. */
     observe(
       anchor: GenesisHash,
       record: Uint8Array,
-      before: LedgerCheckpoint | null,
-      after: LedgerCheckpoint
+      before: LedgerTip | null,
+      after: LedgerTip
     ): Effect.Effect<number, LocalStoreError>;
     /** Atomically retain the terminal outcome and advance the pin only when record and `before` still match. */
     finish(
       anchor: GenesisHash,
       record: Uint8Array,
       outcome: SubmissionOutcome,
-      before: LedgerCheckpoint | null,
-      after: LedgerCheckpoint
+      before: LedgerTip | null,
+      after: LedgerTip
     ): Effect.Effect<void, LocalStoreError>;
     /** Clear only the matching terminal result, retaining its pin; unfinished or mismatched results conflict. */
     acknowledge(
@@ -309,9 +346,6 @@ export class LedgerSync extends Context.Service<
     /** Read and verify up to an independently chosen endpoint, then persist it; never trust a server-selected endpoint implicitly. */
     refresh(): Effect.Effect<LedgerFeedState, unknown>;
     /** Verify and persist an inline raw page through the existing feed owner. */
-    ingest?(
-      page: LedgerReadPage,
-      checkpoint: LedgerCheckpoint
-    ): Effect.Effect<LedgerFeedState, unknown>;
+    ingest?(page: LedgerReadPage, checkpoint: LedgerTip): Effect.Effect<LedgerFeedState, unknown>;
   }
 >()('@lody/e2ee-core/LedgerSync') {}

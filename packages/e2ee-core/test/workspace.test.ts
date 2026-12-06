@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Effect, Result } from 'effect';
 import { describe, it, expect } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
@@ -36,9 +37,7 @@ describe('independently imported workspace invitations', () => {
     const extended = ok(
       extendLedger(qualified.view, suffix, { head: after.head, length: after.length })
     );
-    expect(extended.inspectState().devices.has(Buffer.from(f.phone.raw).toString('hex'))).toBe(
-      false
-    );
+    expect(!!deviceByTransportKey(extended.inspectState(), f.phone.raw)).toBe(false);
     const corrupted = new Uint8Array(suffix[0]!);
     corrupted[0] ^= 1;
     expect(
@@ -229,6 +228,117 @@ it('an approver refuses to sign an admission whose evidence matches the digest b
       })
     ).pipe(Effect.provide(layer))
   );
+});
+
+describe('cloud machines through WorkspaceControl and the host evidence check', () => {
+  it('admits with exact possess-cloud/v1 evidence, then revokes, and the host refuses any other proof', async () => {
+    const { WorkspaceControl, LedgerSubmission } = await import('@lody/e2ee-core');
+    const { DeviceIdentity, LedgerSync } = await import('@lody/e2ee-core/services');
+    const { verifyAppendEvidence } = await import('@lody/e2ee-core/host');
+    const { Layer } = await import('effect');
+    const P = await import('@lody/e2ee-core/protocol');
+    const { testDevice } = await import('./ledger-devices');
+    const f = envelopeFixture();
+    const records: Uint8Array[] = f.records();
+    const view = () =>
+      ok(
+        P.verifyLedger({
+          anchor: f.context.genesis,
+          records,
+          checkpoint: { head: P.hashRecordBytes(records.at(-1)!), length: records.length },
+        })
+      );
+    const state = () =>
+      Effect.sync(() => ({ view: view(), bootstrap: false, offset: String(records.length) }));
+    const submitted: { record: Uint8Array; evidence: Uint8Array | null }[] = [];
+    let entry: {
+      record: Uint8Array | null;
+      outcome: 'Committed' | null;
+      checkpoint: { head: Bytes.RecordHash; length: number } | null;
+    } = { record: null, outcome: null, checkpoint: null };
+    const layer = WorkspaceControl.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(DeviceIdentity, {
+            signer: f.owner.signer,
+            ledgerSigner: f.owner.ledgerSigner,
+            encryptionKeyPair: {} as CryptoKeyPair,
+          }),
+          Layer.succeed(LedgerSync, { current: state, refresh: state }),
+          Layer.succeed(LedgerSubmission, {
+            pending: () => Effect.succeed({ ...entry, evidence: null }),
+            resume: () => Effect.succeed(null),
+            acknowledge: () =>
+              Effect.sync(() => {
+                entry = { record: null, outcome: null, checkpoint: null };
+              }),
+            submit: (record, evidence) =>
+              Effect.sync(() => {
+                ok(verifyAppendEvidence(view(), record, evidence ?? null));
+                if (evidence)
+                  expect(Result.isFailure(verifyAppendEvidence(view(), record, null))).toBe(true);
+                submitted.push({ record, evidence: evidence ?? null });
+                records.push(record);
+                entry = {
+                  record,
+                  outcome: 'Committed',
+                  checkpoint: { head: P.hashRecordBytes(record), length: records.length },
+                };
+                return { outcome: 'Committed' as const, record };
+              }),
+          })
+        )
+      )
+    );
+    const cloud = testDevice(3101);
+    const proof = await Effect.runPromise(
+      P.signCloudMachineEvidence(cloud.ledgerSigner, {
+        genesis: f.context.genesis,
+        machineId: 'cloud-runner',
+      })
+    );
+    const admit = {
+      _tag: 'AdmitCloudMachine',
+      keyBundle: cloud.bundle,
+      possessionDigest: proof.possessionDigest,
+      machineId: 'cloud-runner',
+      replaces: null,
+    } as const;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const control = yield* WorkspaceControl;
+          const other = yield* P.signCloudMachineEvidence(cloud.ledgerSigner, {
+            genesis: f.context.genesis,
+            machineId: 'cloud-other',
+          });
+          expect(
+            yield* Effect.flip(
+              control.execute(
+                { ...admit, possessionDigest: other.possessionDigest },
+                other.evidence
+              )
+            )
+          ).toMatchObject({ code: 'bad-proof' });
+          expect(yield* Effect.flip(control.execute(admit, null))).toMatchObject({
+            code: 'bad-proof',
+          });
+          yield* control
+            .execute(admit, proof.evidence)
+            .pipe(Effect.tap((result) => control.acknowledge(result)));
+          expect([...view().inspectState().cloudMachines.keys()]).toEqual([
+            P.deviceIdHex(cloud.deviceId),
+          ]);
+          yield* control
+            .execute({ _tag: 'RevokeCloudMachine', target: cloud.deviceId })
+            .pipe(Effect.tap((result) => control.acknowledge(result)));
+        })
+      ).pipe(Effect.provide(layer))
+    );
+    expect(submitted.map((row) => row.evidence)).toEqual([proof.evidence, null]);
+    expect(view().inspectState().cloudMachines.size).toBe(0);
+    expect(view().inspectState().epoch.rotationRequired).toBe(true);
+  });
 });
 
 describe('initial capability declaration', () => {

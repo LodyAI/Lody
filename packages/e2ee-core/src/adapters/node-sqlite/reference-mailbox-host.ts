@@ -6,7 +6,7 @@ import { KeyMailbox } from '../../services/keys';
 import * as Bytes from '../../internal/foundation/bytes';
 import { keyId } from '../../internal/foundation/identifiers';
 import { bytesEqual } from '../../internal/foundation/cbor';
-import { type LedgerView } from '../../internal/ledger';
+import { deviceIdHex, type DeviceIdHex, type LedgerView } from '../../internal/ledger';
 import { authenticateEpochEnvelope } from '../../internal/keys/envelope';
 import {
   envelopeRouting,
@@ -174,7 +174,7 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
   const status = (view: LedgerView, target: MailboxSlot): MailboxTarget => {
     guard();
     const state = view.inspectState();
-    if (target.genesis !== org || !state.devices.has(target.recipient))
+    if (target.genesis !== org || !state.devices.has(target.recipient as DeviceIdHex))
       return { ...target, status: 'Ineligible', revision: 0 };
     if (target.epoch !== state.epoch.number) return { ...target, status: 'Obsolete', revision: 0 };
     const row = slot(target.epoch, target.recipient);
@@ -195,13 +195,13 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
     };
   };
   return Object.freeze({
-    bind(principal: Bytes.SigningPublicKey) {
-      return Result.map(Bytes.signingPublicKey(principal.toBytes()), (device) => {
+    bind(principal: Bytes.DeviceId) {
+      return Result.map(Bytes.deviceId(principal.toBytes()), (device) => {
         const self = keyId(device.toBytes());
         const session = () =>
           Effect.gen(function* () {
             const view = yield* current();
-            if (!view.inspectState().devices.has(self))
+            if (!view.inspectState().devices.has(self as DeviceIdHex))
               return yield* new MailboxError({ code: 'unauthorized' });
             return view;
           });
@@ -223,9 +223,7 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
                   genesis: anchor,
                   epoch: yield* Effect.fromResult(Bytes.epochNumber(routing.epoch)),
                   sender: device,
-                  recipient: yield* Effect.fromResult(
-                    Bytes.signingPublicKey(raw(routing.recipient))
-                  ),
+                  recipient: yield* Effect.fromResult(Bytes.deviceId(raw(routing.recipient))),
                 };
                 const before = yield* session();
                 yield* Effect.fromResult(authenticateEpochEnvelope(before, context, frame));
@@ -360,7 +358,8 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
               const view = yield* session();
               return yield* sql(() => {
                 const state = view.inspectState();
-                const targets = [...state.devices.keys()]
+                const targets = [...state.devices.values()]
+                  .map((device) => deviceIdHex(device.deviceId))
                   .sort()
                   .map((recipient) =>
                     status(view, { genesis: org, epoch: state.epoch.number, recipient })
@@ -520,7 +519,8 @@ const backendError = (error: unknown) =>
  */
 export const referenceKeyMailbox = (
   host: Effect.Success<ReturnType<typeof makeSqliteKeyMailbox>>,
-  principal: Bytes.SigningPublicKey
+  /** The authenticated device's deviceId. */
+  principal: Bytes.DeviceId
 ) =>
   Layer.effect(
     KeyMailbox,

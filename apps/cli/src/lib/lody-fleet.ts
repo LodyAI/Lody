@@ -19,7 +19,7 @@ import type {
   LocalE2eeActivateResponse,
 } from '@lody/shared/e2ee-local-pairing';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
-import { initCliAnalytics } from '@/lib/analytics/posthog';
+import { initCliAnalytics, setCliAnalyticsUserId } from '@/lib/analytics/posthog';
 import { ensureImplicitLocalWorkspace } from '@/lib/cli-platform';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coordinator';
@@ -372,6 +372,7 @@ export class LodyFleet {
     if (this.cloudPort.usage) {
       // Start the analytics poster before any events fire (idempotent; no-op
       // without a key). Local platform: telemetry is off by contract (D-O12).
+      setCliAnalyticsUserId(this.userId);
       initCliAnalytics();
     }
     this.memoryPressure.start();
@@ -464,6 +465,15 @@ export class LodyFleet {
               },
               localOnly: this.localPlatform,
               requesterSessionId: message.requesterSessionId as SessionId | undefined,
+              authorizeMember: async ({ ownerId, machineId, localProjectId }) => {
+                const verdict = await this.cloudPort.access.verifyMachineAccess({
+                  workspaceId: runtime.workspace.id as WorkspaceId,
+                  machineId: (machineId ?? this.machineId) as MachineId,
+                  requesterUserId: ownerId,
+                  ...(localProjectId ? { localProjectId } : {}),
+                });
+                return verdict.allowed;
+              },
             },
             message.command
           );
@@ -1480,7 +1490,18 @@ export class LodyFleet {
                 machineName: this.machineName,
               },
               localOnly: this.localPlatform,
+              isEncryptedWorkspace: workspace.contentMode === 'e2ee',
+              tonboHold: this.tonboHold,
               authorize: (request) => startedLody.authorizeScheduleExecution(request),
+              authorizeMember: async ({ ownerId, localProjectId }) => {
+                const verdict = await this.cloudPort.access.verifyMachineAccess({
+                  workspaceId: workspace.id as WorkspaceId,
+                  machineId: this.machineId,
+                  requesterUserId: ownerId,
+                  ...(localProjectId ? { localProjectId } : {}),
+                });
+                return verdict.allowed;
+              },
               logger: workspaceLogger,
               hasSessionWork: (sessionId) => startedLody.hasAutomationSessionWork(sessionId),
               dispatchQuotaSchedule: async (run, prepared) => {
@@ -2708,6 +2729,7 @@ export class LodyFleet {
       genesisHash: message.genesisHash,
       pairingSessionId: message.pairingSessionId,
       approverDeviceId: message.approverDeviceId,
+      approverSigningPublicKey: message.approverSigningPublicKey,
       deviceId: message.machineDeviceId,
       checkpointPosition: message.checkpointPosition,
       checkpointHash: message.checkpointHash,
@@ -2732,6 +2754,9 @@ export class LodyFleet {
           expectedDeviceId: captured.deviceId,
           pairingSessionId: captured.pairingSessionId,
           approverDeviceId: captured.approverDeviceId,
+          approverSigningPublicKey: captured.approverSigningPublicKey,
+          checkpointPosition: captured.checkpointPosition,
+          checkpointHash: captured.checkpointHash,
           cloud: e2eeCloud,
           onUnavailable: () => this.logger.debug('e2ee_background_unavailable'),
         });

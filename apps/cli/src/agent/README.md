@@ -56,11 +56,12 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
   registry Devin, Dimcode and Kimi entries while saved configurations keep their launch
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
-  sends interactive sign-in, credential metadata, logout, Provider mutations, model refresh,
+  sends interactive sign-in, credential metadata, logout, Provider reads, model refresh,
   and model catalog reads directly through `@sorbetai/control@0.1.0-alpha.34` against the same
-  `<LodyDataDir>/sorbet` directory. Authentication prompts and progress still use the protected
-  Machine RPC interaction stream, but no temporary ACP process or duplicate management abstraction
-  sits between the handler and Sorbet. The daemon verifies the local Provider identity and ignores
+  `<LodyDataDir>/sorbet` directory. Creates, edits and removals use the shared service’s advertised
+  custom Provider extension so its live registry and stored definitions change together. Closing
+  the management connection does not stop the service. Authentication prompts and progress use
+  the protected Machine RPC interaction stream. The daemon verifies the local Provider identity and ignores
   stored launch overrides. Remote management in encrypted workspaces uses signed E2EE owned
   execution when the target advertises `sorbetCredentialsRemote`; the target verifies the signer
   belongs to its owner's membership. In ordinary shared workspaces, any workspace member can use
@@ -404,9 +405,9 @@ runs its pinned login command; registry, custom ACP, and builtin Devin and Sorbe
 temporary standard ACP connection in the same bounded lifecycle. The authentication connection
 advertises credential form version 1; forms support text, secret and single-select fields.
 Kimi runs `acp --login`; Antigravity runs `acp --login --disable-telemetry`
-and accepts a Google authorization code or callback URL through stdin. Its raw
-terminal output is not forwarded to progress; only its Google authorization URL
-is exposed.
+and waits for a Google authorization code or the final browser URL pasted in
+Lody. Only the complete Google sign-in URL is sent as progress, not device
+codes inferred from URL parameters or raw terminal output.
 Grok runs the official `login --device-auth`; Claude Code runs the official
 `auth login --claudeai` subscription flow. Codex ChatGPT runs official
 `login --device-auth`; managed API profiles use the existing secret-input interaction

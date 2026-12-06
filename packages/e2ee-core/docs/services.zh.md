@@ -20,6 +20,7 @@
 | [`DeviceIdentity`](#deviceidentity)                       | 平台         | 你的设备密钥托管（可用 `nativeDeviceSigner`）                                   | 所有密钥流程                                 |
 | [`KeyProtector`](#keyprotector--candidateprotector)       | 平台         | 系统级密钥保护；`KeyProtector.fromPromises` 封装原生调用                        | `InstalledEpochKeys`                         |
 | [`CandidateProtector`](#keyprotector--candidateprotector) | 平台         | 未发布换代密钥的保护                                                            | `EpochPublisher`                             |
+| `LocalCryptoWork`（可选）                                  | 平台         | 轮次有远程截止时间的宿主：在本地密码运算期间暂停计时                            | `EpochPublisher`                             |
 | [`RecoveryVaultStore`](#recoveryvaultstore)               | 后端         | 你的 vault 存储客户端                                                           | `RecoveryVaults`                             |
 | [`WorkspaceScope`](#workspacescope)                       | 应用         | `Layer.succeed(WorkspaceScope, { genesis })`                                    | 全部                                         |
 | [`LedgerViewSource`](#ledgerviewsource)                   | 应用         | `LedgerFeed.viewSource`，或你自己的已验证视图                                   | `VerifiedLedger`                             |
@@ -52,7 +53,7 @@
 - 可选的 `readFrom(anchor, base)` 只返回已验证视图之后的未可信后缀。提交工作流
   验证后缀与检查点；适配器未实现、父记录不匹配或保留历史不覆盖旧 pin 时，
   使用 `read`。服务端状态不能证明提交成功。
-- `appendCas(anchor, expected, record, evidence)` **仅当**日志仍以 `expected` 结尾时才追加，绝不能无条件追加。同样的字节追加两次必须是幂等的或被拒绝。`evidence` 是准入记录（tag 1 或 tag 4）的确切持有证据，其它记录一律为 null（`checkAdmissionEvidence`）；`SubmissionJournal` 把它和原件一起保存，每次重试同时重发两者。Streams 适配器用 `frameLedgerAppend` 组帧。重启后，如果已验证视图已含该原件的哈希，提交流程直接与本地 feed 在该位置保存的帧逐字节比较（`LedgerFeedStore.recordAt`），不再重读历史。
+- `appendCas(anchor, expected, record, evidence)` **仅当**日志仍以 `expected` 结尾时才追加，绝不能无条件追加。同样的字节追加两次必须是幂等的或被拒绝。`evidence` 是准入记录（tag 1、4 或 14）的确切持有证据，其它记录一律为 null（`checkAdmissionEvidence`）；`SubmissionJournal` 把它和原件一起保存，每次重试同时重发两者。Streams 适配器用 `frameLedgerAppend` 组帧。重启后，如果已验证视图已含该原件的哈希，提交流程直接与本地 feed 在该位置保存的帧逐字节比较（`LedgerFeedStore.recordAt`），不再重读历史。
 - 失败为 `LedgerLogError`。库会回读以确认不确定的结果。只有明确证明未发送的首次自助操作限流拒绝可以释放原始记录；响应丢失始终保留原始记录以供重试。
 
 ### LedgerFeedSource
@@ -145,6 +146,10 @@ CLIENT_IDENTITY_PURPOSES 列出安装进入 protected 或 ready 前必须持有�
 [test/client-custody-vector.json](../test/client-custody-vector.json)固定，使用独立 CBOR
 生成器、锁定的 DAG-CBOR 库、WebCrypto 与 noble 核对。它们是合成互通检查，不是原生
 保管或 IDB 验收。
+
+### EngineKeyringSink
+
+本机 native 引擎的连接，用引擎内的 keyring 封装和解封本工作区内容。适配器把每次调用绑定到一个引擎命名空间和本进程自己的写入者，密钥只经引擎的二进制秘密帧发送，从不保存、记录或返回。`installEpoch` 借用密钥字节，调用结束后由工作流擦除。`installSigner` 由平台从托管处复制自己的设备种子，库本身从不接触这把私钥。每个请求都是幂等的；`EngineKeyringSinkError` 表示请求被拒或丢失，整次同步可以安全重试。
 
 ## 应用端口
 

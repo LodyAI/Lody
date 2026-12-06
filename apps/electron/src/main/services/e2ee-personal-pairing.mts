@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
@@ -34,12 +35,20 @@ import {
   signDeviceCredentialBinding,
   verifyDeviceCredentialBinding,
   verifyLedgerEffect,
+  restoreVerifiedState,
+  ledgerStateDigest,
   type DeviceKeySigner,
   type DeviceSigner,
-  type LedgerView
+  type LedgerView,
+  type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
 import type { DesktopE2eeCustody } from '../e2ee-custody.mjs'
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api'
+import type { LedgerJoin } from '@lody/e2ee-core'
+import {
+  decodeCheckpointOriginBlob,
+  encodeCheckpointOriginBlob
+} from '@lody/e2ee-client/checkpoint-join'
 import { verifyMemberHistory } from './e2ee-member-join.mjs'
 
 const hex = (value: Uint8Array): string => Buffer.from(value).toString('hex')
@@ -70,6 +79,12 @@ interface PersonalJoinOrigin {
   invitation?: Result.Result.Success<ReturnType<typeof verifyWorkspaceInvitationSnapshot>>
   invitationHex?: string
   historyPages?: E2eeWorkspaceHistoryPage[]
+  checkpointOrigin?: LedgerJoin
+  retainedOrigin?: {
+    readonly state: RetainedLedgerState
+    readonly view: LedgerView
+    readonly offset: string
+  }
 }
 /** One workspace's account-pairing identity: `possess/v3` evidence naming its key bundle. */
 export interface AccountIdentity {
@@ -106,13 +121,19 @@ interface PersonalJoins {
   prepare(offer: PersonalPairingOffer): Effect.Effect<PersonalJoinPrepared, unknown>
   prepareRecovery(
     offer: PersonalPairingOffer,
-    pages: readonly E2eeWorkspaceHistoryPage[]
+    pagesOrView: readonly E2eeWorkspaceHistoryPage[] | LedgerView
   ): Effect.Effect<PersonalJoinPrepared, unknown>
   retire(workspaceId: string, pairingSessionId: string): Effect.Effect<void, unknown>
   accept(workspaceId: string, invitationHex: string): Effect.Effect<void, unknown>
   acceptHistory(
     workspaceId: string,
     pages: readonly E2eeWorkspaceHistoryPage[]
+  ): Effect.Effect<void, unknown>
+  acceptCheckpoint(workspaceId: string, joined: LedgerJoin): Effect.Effect<void, unknown>
+  acceptRetained(
+    workspaceId: string,
+    state: RetainedLedgerState,
+    offset: string
   ): Effect.Effect<void, unknown>
   origin(workspaceId: string, supplied?: string): Effect.Effect<PersonalJoinOrigin, unknown>
 }
@@ -122,6 +143,7 @@ interface PersonalPairing {
     {
       pairingSessionId: string
       signingPublicKey: string
+      deviceId: string
       encryptionPublicKey: string
       credentialHash: string
       protection: 'os-keystore' | 'web-crypto'
@@ -146,9 +168,6 @@ interface PersonalPairing {
   signAccount(row: {
     possessionEvidence: Uint8Array
   }): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>
-  /** The snapshot invitation for an admission this device signed, once it is in the
-   * verified ledger; `null` for a Member signer, which cannot endorse a snapshot. */
-  accountInvitation(record: Uint8Array): Effect.Effect<Uint8Array | null, unknown>
   retire(session: string): Effect.Effect<void, unknown>
   /** Only after the main process reconciles the service's terminal non-reservation response. */
   cancel(session: string): Effect.Effect<void, unknown>
@@ -165,7 +184,7 @@ export function makeDesktopPersonalJoins(input: {
     'CREATE TABLE IF NOT EXISTS personal_joins(workspace_id TEXT PRIMARY KEY, pin TEXT NOT NULL, request_hex TEXT, invitation_hex TEXT); CREATE TABLE IF NOT EXISTS retired_personal_joins(workspace_id TEXT NOT NULL, pin TEXT NOT NULL, request_hex TEXT, PRIMARY KEY(workspace_id,pin))'
   )
   db.exec(
-    'CREATE TABLE IF NOT EXISTS personal_join_histories(workspace_id TEXT PRIMARY KEY,history TEXT NOT NULL)'
+    'CREATE TABLE IF NOT EXISTS personal_join_histories(workspace_id TEXT PRIMARY KEY,history TEXT NOT NULL); CREATE TABLE IF NOT EXISTS personal_join_checkpoints(workspace_id TEXT PRIMARY KEY,origin BLOB NOT NULL)'
   )
   const rowFor = (workspaceId: string): PersonalJoinRow | undefined =>
     db.prepare('SELECT * FROM personal_joins WHERE workspace_id=?').get(workspaceId) as
@@ -285,9 +304,8 @@ export function makeDesktopPersonalJoins(input: {
       const bound = yield* signDeviceCredentialBinding({
         genesis,
         pairingSessionId: raw(pin.pairingSessionId),
-        signingPublicKey: device.publicKey,
         credentialHash: raw(credential.credentialHash),
-        signer: device
+        signer: device.ledgerSigner
       })
       const request: PersonalPairingRequest = {
         ...pin,
@@ -296,7 +314,7 @@ export function makeDesktopPersonalJoins(input: {
         encryptionPublicKey: hex(device.enc.toBytes()),
         credentialHash: credential.credentialHash,
         possessionEvidence: hex(admission.evidence),
-        bindingSignature: hex(bound.toBytes()),
+        bindingSignature: hex(bound),
         protection: 'os-keystore'
       }
       const requestHex = hex(new TextEncoder().encode(JSON.stringify(request)))
@@ -322,9 +340,10 @@ export function makeDesktopPersonalJoins(input: {
         {
           genesis,
           pairingSessionId: raw(pin.pairingSessionId),
-          signingPublicKey: device.publicKey,
+          deviceId: Result.getOrThrow(Bytes.deviceId(device.deviceId)),
           credentialHash: raw(request.credentialHash)
         },
+        device.ledgerSigner.keyBundle.signingPublicKey,
         raw(request.bindingSignature)
       )
     )
@@ -385,22 +404,78 @@ export function makeDesktopPersonalJoins(input: {
   })
   const origin = Effect.fnUntraced(function* (workspaceId: string, supplied?: string) {
     const row = yield* sql(() => rowFor(workspaceId))
+    const retainedCheckpoint = yield* sql(
+      () =>
+        db
+          .prepare('SELECT origin FROM personal_join_checkpoints WHERE workspace_id=?')
+          .get(workspaceId) as { origin: Uint8Array } | undefined
+    )
     const retainedHistory = yield* sql(() =>
       db
         .prepare('SELECT history FROM personal_join_histories WHERE workspace_id=?')
         .get(workspaceId)
     )
-    if (row?.request_hex && !row.invitation_hex && supplied === undefined && retainedHistory) {
+    if (
+      row?.request_hex &&
+      !row.invitation_hex &&
+      supplied === undefined &&
+      (retainedCheckpoint || retainedHistory)
+    ) {
       const pin = yield* sql(() => PersonalPairingOfferSchema.parse(JSON.parse(row.pin)))
       const request = yield* sql(() => decodeRequest(row.request_hex!))
-      const historyPages = yield* sql(
-        () => JSON.parse(String(retainedHistory.history)) as E2eeWorkspaceHistoryPage[]
-      )
-      const view = yield* verifyMemberHistory(pin, historyPages)
-      const device = yield* custody.openDevice(
-        Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash)))
-      )
-      const own = view.inspectState().devices.get(request.signingPublicKey)
+      const genesis = Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash)))
+      let view: LedgerView
+      let historyPages: E2eeWorkspaceHistoryPage[] | undefined
+      let checkpointOrigin: LedgerJoin | undefined
+      let retainedOrigin: PersonalJoinOrigin['retainedOrigin']
+      if (retainedCheckpoint) {
+        checkpointOrigin = yield* decodeCheckpointOriginBlob(
+          genesis,
+          new Uint8Array(retainedCheckpoint.origin)
+        ).pipe(Effect.mapError(() => fail('corrupt')))
+        view = checkpointOrigin.view
+      } else {
+        const parsed = yield* sql(() => JSON.parse(String(retainedHistory!.history)) as unknown)
+        const isRetained =
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          (parsed as { kind?: unknown }).kind === 'retained'
+        if (isRetained) {
+          const stored = parsed as {
+            bytesHex: string
+            headHex: string
+            length: number
+            stateDigestHex?: string
+            offset: string
+          }
+          const head = Result.getOrThrow(Bytes.recordHash(raw(stored.headHex)))
+          const expectedDigest = stored.stateDigestHex
+            ? Result.getOrThrow(Bytes.recordHash(raw(stored.stateDigestHex)))
+            : undefined
+          const bytes = raw(stored.bytesHex)
+          view = yield* Effect.fromResult(
+            restoreVerifiedState({
+              bytes,
+              genesis,
+              head,
+              length: stored.length,
+              ...(expectedDigest ? { stateDigest: expectedDigest } : {})
+            })
+          )
+          const stateDigest = expectedDigest ?? Result.getOrThrow(ledgerStateDigest(view))
+          retainedOrigin = {
+            state: { bytes, genesis, head: view.head, length: view.length, stateDigest },
+            view,
+            offset: stored.offset
+          }
+        } else {
+          historyPages = parsed as E2eeWorkspaceHistoryPage[]
+          view = yield* verifyMemberHistory(pin, historyPages)
+        }
+      }
+      const device = yield* custody.openDevice(genesis)
+      const own = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
       if (
         !own ||
         own.kind !== 'personal' ||
@@ -411,10 +486,7 @@ export function makeDesktopPersonalJoins(input: {
         !own.encryptionPublicKey.equals(device.enc)
       )
         return yield* Effect.fail(fail('invalid-ledger'))
-      const credential = yield* custody.deviceCredential(
-        Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash))),
-        device.deviceId
-      )
+      const credential = yield* custody.deviceCredential(genesis, device.deviceId)
       if (createHash('sha256').update(raw(credential)).digest('hex') !== request.credentialHash)
         return yield* Effect.fail(fail('corrupt'))
       return {
@@ -422,7 +494,9 @@ export function makeDesktopPersonalJoins(input: {
         record: raw(pin.genesisRecordHex),
         epochBlob: null,
         invitation: undefined,
-        historyPages
+        ...(historyPages ? { historyPages } : {}),
+        ...(checkpointOrigin ? { checkpointOrigin } : {}),
+        ...(retainedOrigin ? { retainedOrigin } : {})
       }
     }
     if (!row || !row.request_hex || (!row.invitation_hex && supplied === undefined))
@@ -437,7 +511,7 @@ export function makeDesktopPersonalJoins(input: {
     )
     const device = yield* custody.openDevice(checked.pin.genesis)
     const state = checked.view.inspectState()
-    const admitted = state.devices.get(hex(device.publicKey.toBytes()))
+    const admitted = deviceByTransportKey(state, device.publicKey)
     if (
       !admitted ||
       admitted.kind !== 'personal' ||
@@ -467,7 +541,12 @@ export function makeDesktopPersonalJoins(input: {
         if (
           !row ||
           row.invitation_hex ||
-          db.prepare('SELECT 1 FROM personal_join_histories WHERE workspace_id=?').get(workspaceId)
+          db
+            .prepare('SELECT 1 FROM personal_join_histories WHERE workspace_id=?')
+            .get(workspaceId) ||
+          db
+            .prepare('SELECT 1 FROM personal_join_checkpoints WHERE workspace_id=?')
+            .get(workspaceId)
         )
           return null
         const offer = PersonalPairingOfferSchema.parse(JSON.parse(row.pin))
@@ -495,13 +574,17 @@ export function makeDesktopPersonalJoins(input: {
         }
       }),
     prepare: (offer) => prepare(offer),
-    prepareRecovery: Effect.fnUntraced(function* (source, pages) {
+    prepareRecovery: Effect.fnUntraced(function* (source, pagesOrView) {
       const pin = yield* sql(() => PersonalPairingOfferSchema.parse(source))
-      const view = yield* verifyMemberHistory(pin, pages)
+      const view = Array.isArray(pagesOrView)
+        ? yield* verifyMemberHistory(pin, pagesOrView)
+        : (pagesOrView as LedgerView)
+      if (hex(view.genesis.toBytes()) !== pin.genesisHash)
+        return yield* Effect.fail(fail('invalid-ledger'))
       const device = yield* custody.openDevice(
         Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash)))
       )
-      const admitted = view.inspectState().devices.get(hex(device.publicKey.toBytes()))
+      const admitted = deviceByTransportKey(view.inspectState(), device.publicKey)
       if (
         !admitted ||
         admitted.kind !== 'personal' ||
@@ -561,7 +644,7 @@ export function makeDesktopPersonalJoins(input: {
       const pin = yield* sql(() => PersonalPairingOfferSchema.parse(JSON.parse(row.pin)))
       const request = yield* sql(() => decodeRequest(row.request_hex!))
       const view = yield* verifyMemberHistory(pin, pages)
-      const device = view.inspectState().devices.get(request.signingPublicKey)
+      const device = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
       if (
         !device ||
         device.kind !== 'personal' ||
@@ -575,6 +658,74 @@ export function makeDesktopPersonalJoins(input: {
             'INSERT OR IGNORE INTO personal_join_histories(workspace_id,history) VALUES(?,?)'
           )
           .run(workspaceId, JSON.stringify(pages))
+      )
+      yield* origin(workspaceId)
+      return undefined
+    }),
+    acceptCheckpoint: Effect.fnUntraced(function* (workspaceId: string, joined: LedgerJoin) {
+      const row = yield* sql(() => rowFor(workspaceId))
+      if (!row?.request_hex) return yield* Effect.fail(fail('missing-binding'))
+      const pin = yield* sql(() => PersonalPairingOfferSchema.parse(JSON.parse(row.pin)))
+      const request = yield* sql(() => decodeRequest(row.request_hex!))
+      const genesis = Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash)))
+      const blob = encodeCheckpointOriginBlob(joined.origin)
+      const verified = yield* decodeCheckpointOriginBlob(genesis, blob).pipe(
+        Effect.mapError(() => fail('invalid-ledger'))
+      )
+      const device = deviceByTransportKey(verified.view.inspectState(), request.signingPublicKey)
+      if (
+        !device ||
+        device.kind !== 'personal' ||
+        hex(device.membershipId.toBytes()) !== pin.membershipId ||
+        hex(device.encryptionPublicKey.toBytes()) !== request.encryptionPublicKey
+      )
+        return yield* Effect.fail(fail('invalid-ledger'))
+      yield* sql(() =>
+        db
+          .prepare(
+            'INSERT OR IGNORE INTO personal_join_checkpoints(workspace_id,origin) VALUES(?,?)'
+          )
+          .run(workspaceId, blob)
+      )
+      yield* origin(workspaceId)
+      return undefined
+    }),
+    acceptRetained: Effect.fnUntraced(function* (
+      workspaceId: string,
+      state: RetainedLedgerState,
+      offset: string
+    ) {
+      const row = yield* sql(() => rowFor(workspaceId))
+      if (!row?.request_hex) return yield* Effect.fail(fail('missing-binding'))
+      const pin = yield* sql(() => PersonalPairingOfferSchema.parse(JSON.parse(row.pin)))
+      const request = yield* sql(() => decodeRequest(row.request_hex!))
+      if (hex(state.genesis.toBytes()) !== pin.genesisHash)
+        return yield* Effect.fail(fail('invalid-ledger'))
+      const view = yield* Effect.fromResult(restoreVerifiedState(state))
+      const device = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
+      if (
+        !device ||
+        device.kind !== 'personal' ||
+        hex(device.membershipId.toBytes()) !== pin.membershipId ||
+        hex(device.encryptionPublicKey.toBytes()) !== request.encryptionPublicKey
+      )
+        return yield* Effect.fail(fail('invalid-ledger'))
+      yield* sql(() =>
+        db
+          .prepare(
+            'INSERT OR IGNORE INTO personal_join_histories(workspace_id,history) VALUES(?,?)'
+          )
+          .run(
+            workspaceId,
+            JSON.stringify({
+              kind: 'retained',
+              bytesHex: hex(state.bytes),
+              headHex: hex(state.head.toBytes()),
+              length: state.length,
+              stateDigestHex: hex(state.stateDigest.toBytes()),
+              offset
+            })
+          )
       )
       yield* origin(workspaceId)
       return undefined
@@ -612,6 +763,24 @@ export function makeDesktopPersonalPairing(input: {
       }),
       () => fail('invalid-input')
     )
+  /** The request's v2 credential binding under the device key its verified evidence carries. */
+  const verifyRequestBinding = (
+    genesis: Bytes.GenesisHash,
+    request: PersonalPairingRequest,
+    keyBundle: { readonly signingPublicKey: Uint8Array }
+  ) =>
+    Effect.fromResult(
+      verifyDeviceCredentialBinding(
+        {
+          genesis,
+          pairingSessionId: raw(request.pairingSessionId),
+          deviceId: Result.getOrThrow(Bytes.deviceId(raw(request.deviceId))),
+          credentialHash: raw(request.credentialHash)
+        },
+        keyBundle.signingPublicKey,
+        raw(request.bindingSignature)
+      )
+    )
   db.exec(
     'CREATE TABLE IF NOT EXISTS personal_pairing(session TEXT PRIMARY KEY,pin TEXT NOT NULL,request_hex TEXT,request_id TEXT,record BLOB,invitation_hex TEXT,retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN(0,1)),completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN(0,1)))'
   )
@@ -637,14 +806,14 @@ export function makeDesktopPersonalPairing(input: {
     db.prepare('SELECT * FROM personal_pairing WHERE session=?').get(sessionId) as Row | undefined
   const manager = (view: LedgerView): Bytes.MembershipId => {
     const state = view.inspectState(),
-      own = state.devices.get(hex(input.signer.publicKey.toBytes()))
+      own = deviceByTransportKey(state, input.signer.publicKey)
     const member = own && state.members.get(hex(own.membershipId.toBytes()))
     if (!own || own.kind !== 'personal' || !member) throw fail('invalid-input')
     return own.membershipId
   }
   const canEndorseSnapshot = (view: LedgerView): boolean => {
     const state = view.inspectState()
-    const own = state.devices.get(hex(input.signer.publicKey.toBytes()))
+    const own = deviceByTransportKey(state, input.signer.publicKey)
     const role = own && state.members.get(hex(own.membershipId.toBytes()))?.role
     return role === 'owner' || role === 'admin'
   }
@@ -740,24 +909,11 @@ export function makeDesktopPersonalPairing(input: {
       )
         throw fail('conflict')
     })
-    const signingPublicKey = Result.getOrThrow(
-      Bytes.signingPublicKey(raw(request.signingPublicKey))
-    )
-    yield* Effect.fromResult(
-      verifyDeviceCredentialBinding(
-        {
-          genesis: input.genesis,
-          pairingSessionId: raw(request.pairingSessionId),
-          signingPublicKey,
-          credentialHash: raw(request.credentialHash)
-        },
-        raw(request.bindingSignature)
-      )
-    )
     const possession = yield* Effect.fromResult(
       requestPossession(request, yield* sql(() => manager(view)))
     )
-    const admitted = view.inspectState().devices.get(request.signingPublicKey)
+    yield* verifyRequestBinding(input.genesis, request, possession.keyBundle)
+    const admitted = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
     if (admitted) {
       if (
         admitted.kind !== 'personal' ||
@@ -784,6 +940,8 @@ export function makeDesktopPersonalPairing(input: {
     return {
       pairingSessionId: request.pairingSessionId,
       signingPublicKey: request.signingPublicKey,
+      /** The verified request's deviceId; key delivery names the device by it. */
+      deviceId: request.deviceId,
       encryptionPublicKey: request.encryptionPublicKey,
       credentialHash: request.credentialHash,
       protection: request.protection
@@ -810,24 +968,11 @@ export function makeDesktopPersonalPairing(input: {
         throw fail('conflict')
       return stored
     })
-    const signingPublicKey = Result.getOrThrow(
-      Bytes.signingPublicKey(raw(request.signingPublicKey))
+    const possession = yield* Effect.fromResult(
+      requestPossession(request, yield* sql(() => manager(view)))
     )
-    yield* Effect.fromResult(
-      verifyDeviceCredentialBinding(
-        {
-          genesis: input.genesis,
-          pairingSessionId: raw(request.pairingSessionId),
-          signingPublicKey,
-          credentialHash: raw(request.credentialHash)
-        },
-        raw(request.bindingSignature)
-      )
-    )
+    yield* verifyRequestBinding(input.genesis, request, possession.keyBundle)
     if (!row.record) {
-      const possession = yield* Effect.fromResult(
-        requestPossession(request, yield* sql(() => manager(view)))
-      )
       const proposal = yield* Effect.fromResult(
         prepareLedgerCommand(view, selfDeviceId, {
           _tag: 'AdmitDevice',
@@ -864,7 +1009,7 @@ export function makeDesktopPersonalPairing(input: {
     yield* sql(() => {
       manager(view)
       const request = decodeRequest(row.request_hex!)
-      const admitted = view.inspectState().devices.get(request.signingPublicKey)
+      const admitted = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
       const originals = db.prepare('SELECT record FROM records WHERE position < ?').all(view.length)
       if (
         !admitted ||
@@ -934,62 +1079,12 @@ export function makeDesktopPersonalPairing(input: {
     const record = yield* signLedgerRecord(proposal, input.ledgerSigner)
     return { requestId: `account-device-${randomUUID()}`, record, evidence }
   })
-  const accountInvitation = Effect.fnUntraced(function* (record: Uint8Array) {
-    const view = yield* input.current()
-    const signed = yield* Effect.fromResult(decodeRecord(record))
-    if (
-      signed.body.type !== 'ordinary' ||
-      signed.body.operation.type !== 'admitDevice' ||
-      signed.body.operation.kind !== 'personal' ||
-      !signed.body.signer.equals(selfDeviceId)
-    )
-      return yield* Effect.fail(fail('invalid-input'))
-    const target = hex(signed.body.operation.keyBundle.transportPublicKey)
-    yield* sql(() => {
-      const membershipId = manager(view)
-      const admitted = view.inspectState().devices.get(target)
-      const originals = db.prepare('SELECT record FROM records WHERE position < ?').all(view.length)
-      if (
-        !admitted ||
-        admitted.kind !== 'personal' ||
-        !admitted.membershipId.equals(membershipId) ||
-        !originals.some(
-          (r) => r.record instanceof Uint8Array && Buffer.from(r.record).equals(Buffer.from(record))
-        )
-      )
-        throw fail('local-evidence-conflict')
-    })
-    // Same rule as the per-workspace flow: a Member admits its own device but cannot
-    // endorse a manager snapshot, so that workspace stays awaiting delivery.
-    if (!canEndorseSnapshot(view)) return null
-    const snapshot = yield* signLedgerSnapshot({ signer: input.signer, ledger: input.current })
-    const receipt = {
-      workspaceId: input.workspaceId,
-      snapshot: snapshot.snapshot,
-      head: snapshot.head,
-      length: snapshot.length,
-      headSignature: snapshot.headSignature,
-      offset: yield* input.offset()
-    }
-    yield* Effect.fromResult(
-      verifyWorkspaceInvitationSnapshot(
-        {
-          workspaceId: input.workspaceId,
-          genesis: input.genesis,
-          endorser: input.signer.publicKey
-        },
-        receipt
-      )
-    )
-    return raw(encodePersonalInvitation(receipt))
-  })
   return {
     offer,
     preview,
     approve,
     invitation,
     signAccount,
-    accountInvitation,
     retire: Effect.fnUntraced(function* (pairingSessionId: string) {
       const view = yield* input.current()
       yield* sql(() => {

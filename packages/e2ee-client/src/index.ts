@@ -44,3 +44,18 @@ export {
   type PersonalRuntimeOptions,
 } from './runtime';
 export { PersonalMachineSharing, type PersonalIrohEndpoint } from './platform';
+export {
+  SnapshotReadError,
+  readSnapshotManifest,
+  readSnapshotChunk,
+  type SnapshotRouteAccess,
+} from './snapshot-reader';
+export {
+  isSnapshotBudgetExceeded,
+  joinWorkspaceFromAnchor,
+  joinWorkspaceFromAdmission,
+  encodeCheckpointOrigin,
+  decodeCheckpointOrigin,
+  encodeCheckpointOriginBlob,
+  decodeCheckpointOriginBlob,
+} from './checkpoint-join';

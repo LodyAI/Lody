@@ -106,6 +106,7 @@ export default defineConfig((context) => {
             '@devframes/hub',
             '@devframes/json-render',
             '@lody/cli-supervisor',
+            '@lody/platform',
             '@lody/shared',
             'devframe',
             'effect'

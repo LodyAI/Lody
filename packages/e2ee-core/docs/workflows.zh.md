@@ -23,7 +23,13 @@ _需要 `WorkspaceScope`、`LedgerViewSource`、`LedgerPinStore`。_
 
 _需要 `WorkspaceScope`、`LedgerFeedStore`。选项：起点、期望检查点、预算。_
 
-本地已验证的账本副本。起点是创世记录，或经过背书的快照（每次打开都要重新提供 `trust`）。打开时重新验证所有已存字节，直到独立提供的 `expected` 检查点。`accept(page, checkpoint)` 验证一页 `LedgerFeedSource` 数据（拒绝重复、过旧或回退的页面）并原子追加；内存中的视图只在写入提交后才改变。预算超限时失败关闭，从不删除已提交历史。`LedgerFeed.viewSource` 把 feed 转为 `LedgerViewSource`。
+本地已验证的账本副本。起点是创世记录、检查点加入（见下文），或经过背书的快照（每次打开都要重新提供 `trust`）。打开时重新验证所有已存字节，直到独立提供的 `expected` 检查点。`accept(page, checkpoint)` 验证一页 `LedgerFeedSource` 数据（拒绝重复、过旧或回退的页面）并原子追加；内存中的视图只在写入提交后才改变。预算超限时失败关闭，从不删除已提交历史。`LedgerFeed.viewSource` 把 feed 转为 `LedgerViewSource`。
+
+## 检查点加入
+
+_`joinFromAnchor` 与 `rejoinFromAnchor` 需要 `LedgerJoinSource`。_
+
+新设备从入口路径在服务器之外认证的锚点加入（[检查点加入](../../../specs/e2ee/snapshot-join.zh.md)）：`genesis`；`checkpoint`（位置 `129·k` 与记录哈希）；账号配对的 `admission` 记录哈希（凭不可信的位置提示定位，用 `resolveAdmissionAnchor` 回溯到最近的检查点）；或邮件邀请的 `first-use`（按 32 MiB 首次使用预算采用服务器给出的最新检查点）。检查点的快照按 `stateDigest` 在 `B = (p + 1) * 4,096 B` 预算内读取，由 `verifyCheckpointJoin` 校验，并在恢复出的状态上验证检查点记录本身；锚点之前的位置只通过 `authenticateBackwardChain` 认证。返回的 `origin` 作为设备 `LedgerFeed` 的起点，之后从其 offset 分页追赶。视图保留加入锚点（`joinAnchorOf`）；本地存储格式变化后，`rejoinFromAnchor` 从该锚点重建，而不是从创世重放。恢复设备 R 仍从创世重放。
 
 ## LedgerSubmission
 
@@ -62,6 +68,12 @@ _需要 `WorkspaceScope`、`DeviceIdentity`、`VerifiedLedger`、`KeyProtector`�
 `InstalledEpochHistory.read(epoch)` 返回已安装的密钥。只有该密钥确实缺失时，才从最新已安装的密钥出发验证整条签名历史包链，保存恢复出的旧密钥，并返回所请求的那个。损坏、权限和存储失败从不被“恢复”。这只恢复已安装的历史，不是 vault。
 
 恢复从账本当前 Epoch 向下寻找本地已安装的最高 Epoch 密钥，因此当前信封尚未送达时仍可读取旧历史。请求的密钥缺失时，必须有更高 Epoch 的已安装密钥才能回溯。查找只跳过缺失记录，其他错误直接上抛。`recoverLedgerHistory(view, key, startEpoch?)` 使用对应 Epoch 的已验证承诺校验起始密钥，包括 Epoch 0；省略 `startEpoch` 时使用账本当前 Epoch。
+
+## EngineKeyringSync
+
+_需要 `WorkspaceScope`、`DeviceIdentity`、`VerifiedLedger`、`InstalledEpochHistory`、`EngineKeyringSink`。_
+
+`sync()` 让 native 引擎的 keyring 与本设备的已验证状态一致：已 pin 的 genesis、所有历史上准入过的设备公钥（事后被吊销的作者写的帧仍能解开）、本设备持有的所有已验证 epoch 密钥（不含已废弃的 epoch），以及封装 epoch。当前 epoch 的密钥已安装时，封装 epoch 就是当前 epoch；否则取 `VerifiedLedger` 15 分钟预算内允许的较早保留 epoch。设备不能写时（Guest、恢复设备、已被移除，或没有可封装的 epoch），在命名空间配置好之后、安装任何密钥之前，立即暂停该写入者的封装（全新的引擎会拒绝对未配置的命名空间暂停封装）；能写时，由平台装入自己的种子并恢复封装。每一步都是幂等的，所以调用方在每个触发点（准入、新 epoch、账本前进、失去权限、引擎重连）都直接调用 `sync`。这是"epoch 密钥没有公开字节导出"的唯一例外（见 `INVARIANTS.md`）：密钥字节只交给 sink，每次调用结束后擦除。返回值列出已安装和缺失的 epoch、封装 epoch，以及设备能否写入。
 
 ## KeyReceiver
 
@@ -119,7 +131,7 @@ results() / acknowledge()   已完成任务保留到确认为止
 
 _需要 `WorkspaceScope`、`DeviceIdentity`、`VerifiedLedger`、`InstalledEpochKeys`、`CandidateProtector`、`EpochStagingStore`、`LedgerSubmission`、`EpochCandidateStore`。_
 
-换代纪元密钥（`publish`），或在一条签名记录中移除成员并换代（`publishRemoving`，仅 owner）。
+换代纪元密钥（`publish`），或在一条签名记录中移除成员并换代（`publishRemoving`，仅 owner）。`publishRevokingDevice(deviceId)` 在一条 tag 12 记录中撤销签名者自己成员身份下的另一台设备并换代（owner 或 admin 的个人设备）；信封发给撤销后剩下的设备，包括发布者本身。`publishRevokingCloudMachine(cloudDeviceId)` 在一条 tag 16 记录中撤销一台在用的云机器并换代（owner 或 admin），使被撤销的机器拿不到新代钥。所有方式共用同一套持久候选、暂存回读、精确 CAS 重试和 `resume` 流程。
 
 本地候选信封列表使用独立的规范 CBOR 限制：最多 4096 个信封，编码后不超过 8 MiB。
 账本记录和背书快照仍保留数组最多 32 项的限制。背书快照没有固定的总大小上限：formats-v1 §7.2
@@ -175,7 +187,7 @@ parent 未变化时不能因此发 CAS。正常 receiver 可独立安装已提�
 
 ## 文档
 
-文档内容使用 content v0：签名头部，以由纪元密钥派生的文档密钥做 XChaCha20-Poly1305 加密，AAD 绑定用途。
+文档内容使用内容帧 v1：头部写明签名设备的 deviceId，以由纪元密钥派生的文档密钥做 XChaCha20-Poly1305 加密，AAD 绑定用途，并附设备 P-384 签名。
 
 - **Loro / streams-crdt**：`streamsDocumentBinding({ resource, model, writeEpoch })`（`@lody/e2ee-core/adapters/loro-streams`）是 `@loro-dev/streams-crdt` 文档的载荷保护绑定。它封装更新（头部 3）与快照（头部 4，续读 offset 位于签名头部内），并打开读到的内容。签名器、账本视图与密钥分别取自 `DeviceIdentity`、`VerifiedLedger` 与 `InstalledEpochHistory`。
 - **其他传输**：`sealDocument`、`openDocument` 与 `authenticateDocument`（`/protocol`）接收文档密钥、签名器和已验证视图的查询函数。新的封装要求当前写权限及不晚于当前的已验证发布纪元，加密前与签名后各检查一次；待手动换代时仍可使用保留密钥发送；每次执行都重新加密，因此重试必须重发返回的字节。
@@ -216,21 +228,25 @@ pin 和工作流日志从不清空。缺失历史、网络或存储失败、证�
 ## 执行意图
 
 `executionIntentBytes`、`signExecutionIntent` 和 `verifyExecutionIntent` 对加密输入将要执行的
-内容签名（owner 2026-11-10 决定）。签名字节依次为 UTF-8 `lody-e2ee/execution-intent/v1`、一个零字节、
+内容签名（formats-v1 §14）。签名字节依次为 UTF-8 `lody-e2ee/execution-intent/v2`、一个零字节、
 类型（1 成员输入，2 机器输入，3 定时任务声明）、已钉住的 genesis（32 字节）、四个 u16be 长度前缀的
-UTF-8 字段（工作区 ID、目标机器 ID、作用域、消息 ID，各不超过 1,024 字节），以及规范化内容的
-32 字节 SHA-256。不依赖任何文档操作、帧或 epoch。签名有效只证明作者身份；验证方仍要检查签名者
+UTF-8 字段（工作区 ID、目标机器 ID、作用域、消息 ID，各不超过 1,024 字节）、规范化内容的
+32 字节 SHA-256，以及签名者的 40 字节已验证账本声明（`ledgerPosition` u64be，范围 `0..2^53-1`，
+后接 32 字节 `ledgerHead`），由设备 ECDSA-P384/SHA-384 low-S 私钥签名（96 字节）。
+不依赖任何文档操作、帧或 epoch。签名有效只证明作者身份；验证方仍要检查签名者
 当前的成员身份和权限，执行日志仍保证每个消息 ID 只启动一次。
 
 ## 设备访问凭证绑定
 
 `deviceCredentialBindingBytes`、`signDeviceCredentialBinding` 和
 `verifyDeviceCredentialBinding` 把新设备的访问凭证哈希绑定到审批端正在处理的配对会话。
-签名字节依次为 UTF-8 `lody-e2ee/device-credential-binding/v1`、一个零字节、
-已钉住的 genesis（32 字节）、配对会话 ID（16）、新设备 Ed25519 公钥（32）、
-原始凭证的 SHA-256（32）。调用方必须传入可信的会话和 genesis；签名有效不代表设备已入账，
-也不能代替持钥证明。验证沿用严格 Ed25519 规则。创建者的第一台设备不需要这份证明。
-`test/foundation.test.ts` 保存固定签名向量，并检查所有上下文字段被替换时都拒绝。
+这是 formats-v1 §15 的绑定 v2：新设备用自己的 P-384 设备密钥签名，域为 UTF-8
+`lody-e2ee/device-credential-binding/v2` 加一个零字节，正文 112 字节依次为
+已钉住的 genesis（32 字节）、配对会话 ID（16；成员加入用 `join-evidence` 的 request ID）、
+设备 deviceId（32）、原始凭证的 SHA-256（32），签名为 96 字节 low-S。调用方必须传入可信的
+会话和 genesis，并用该设备已验证持钥证据里的 97 字节设备公钥验签；签名有效不代表设备已入账，
+也不能代替持钥证明。Ed25519 传输密钥不再签绑定，v1 绑定一律拒绝。创建者的第一台设备不需要这份证明。
+`test/foundation.test.ts` 核对字节布局与设备签名，并检查所有上下文字段被替换时都拒绝。
 
 桌面维护的错误分类、独立分页与终态消费见[收发钥可用性](../../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-key-maintenance-availability.zh.md)。`MailboxInstallError.cryptographicRejection` 仅标记信封验证阶段确定的拒绝；本地写入、报告签名和未知原生错误不能授权拒绝信封。
 

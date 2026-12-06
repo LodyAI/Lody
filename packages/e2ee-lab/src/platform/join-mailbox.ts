@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { openSqliteStore } from '@lody/e2ee-core/internal';
 import { isAbsolute } from 'node:path';
 import { Data, Effect, Result } from 'effect';
@@ -200,7 +201,7 @@ export function makeLabJoinMailbox(input: {
             const identity = yield* capture(credential),
               view = yield* current();
             const state = view.inspectState(),
-              device = state.devices.get(hex(identity.device.toBytes())),
+              device = deviceByTransportKey(state, identity.device),
               member = device && state.members.get(hex(device.membershipId.toBytes()));
             if (
               !identity.genesis ||
@@ -263,7 +264,7 @@ export function makeLabJoinMailbox(input: {
                       .prepare('SELECT signer,account FROM join_requests WHERE request_id=?')
                       .get(request) as { signer: string; account: string } | undefined;
                   if (!pending) throw fail('invalid-input');
-                  const device = view.inspectState().devices.get(hex(identity.device.toBytes()));
+                  const device = deviceByTransportKey(view.inspectState(), identity.device);
                   if (
                     !(
                       pending.signer === hex(identity.device.toBytes()) &&
@@ -294,9 +295,7 @@ export function makeLabJoinMailbox(input: {
               Effect.mapError(() => fail('invalid-input'))
             );
             const view = yield* current();
-            if (
-              view.inspectState().devices.get(hex(identity.device.toBytes()))?.kind === 'recovery'
-            )
+            if (deviceByTransportKey(view.inspectState(), identity.device)?.kind === 'recovery')
               return yield* fail('unauthorized');
             const wire = labJoinWire(join),
               signer = labJoinSigner(join),

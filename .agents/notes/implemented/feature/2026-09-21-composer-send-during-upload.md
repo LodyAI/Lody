@@ -24,7 +24,7 @@ submission on upload callbacks risks duplicates. The wait is event-driven, witho
 timers. A File identity check permits image-to-local-file conversion while rejecting
 partial or replaced selections. Run configuration and Role resolve together at
 actual dispatch; a durable outbox and keypress-time config snapshot remain outside
-scope. The existing [focus decision](../bug-fix/2026-09-12-composer-click-focus.md)
+scope. The existing focus decision
 continues to own focus interactions.
 
 Configuration controls are unavailable while submission is pending, preventing

@@ -3,11 +3,9 @@ import * as Bytes from '../foundation/bytes';
 import { bytesEqual, encodeCbor } from '../foundation/cbor';
 import { disposeEpochKey } from '../foundation/epoch-key';
 import { keyId } from '../foundation/identifiers';
-import { signVerified } from '../foundation/signing';
-import { verifySignature } from '../foundation/signature';
+import { verifyDeviceSignature } from '../crypto/p384';
 import { openEpochKeyHpke } from '../crypto/hpke';
-import { hashRecordBytes } from '../ledger';
-import { historicalContentIdentity } from '../ledger/replay';
+import { hashRecordBytes, type DeviceIdHex } from '../ledger';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeCloseGuard, own, ownIdentity } from '../lifecycle';
 import { KeyMailbox } from '../../services/keys';
@@ -17,6 +15,7 @@ import type { BackendError, LocalStoreError } from '../../services/errors';
 import {
   authenticateEpochEnvelope,
   authenticateEpochEnvelopeSignature,
+  envelopeSenderSigningKey,
   openEpochEnvelope,
 } from './envelope';
 import { commitEpochKey } from './history';
@@ -28,7 +27,7 @@ import type { EpochStagingError } from './staging';
 import { HpkePrimitiveError } from '../crypto/hpke';
 import * as Reports from './reports';
 import {
-  authenticateEpochStagedGroup,
+  authenticateEpochStagedGroupEffect,
   ownEpochStagedGroup,
   type EpochStagedGroup,
 } from './staging';
@@ -148,9 +147,9 @@ export interface ReceiveBatch {
 export class KeyReceiver extends Context.Service<
   KeyReceiver,
   {
-    /** Verify, install and report one envelope `sender` addressed to this device. */
+    /** Verify, install and report one envelope the device `sender` (deviceId) addressed to this device. */
     receive(
-      sender: Bytes.SigningPublicKey,
+      sender: Bytes.DeviceId,
       frame: Uint8Array
     ): Effect.Effect<{ readonly id: string; readonly outcome: 'Installed' }, ReceiveFailure>;
     /** Install this device's envelope from a staged group whose record the ledger committed. */
@@ -214,7 +213,8 @@ export class KeyReceiver extends Context.Service<
     Effect.gen(function* () {
       const anchor = (yield* WorkspaceScope).genesis;
       const identity = ownIdentity(yield* DeviceIdentity);
-      const signer = identity.signer;
+      const signer = identity.ledgerSigner;
+      const selfId = Result.getOrThrow(Bytes.deviceId(signer.deviceId));
       const pair = identity.encryptionKeyPair;
       const ledger = yield* VerifiedLedger;
       const keys = yield* InstalledEpochKeys;
@@ -234,7 +234,7 @@ export class KeyReceiver extends Context.Service<
             })
           )
         );
-      const self = keyId(signer.publicKey.toBytes()),
+      const self = keyId(selfId.toBytes()) as DeviceIdHex,
         org = keyId(anchor.toBytes());
 
       const current = Effect.fnUntraced(function* () {
@@ -249,7 +249,7 @@ export class KeyReceiver extends Context.Service<
         // Decode untrusted canonical context only; the placeholder is never used as signature evidence.
         const decoded = Result.getOrThrow(
           Reports.decodeInstallationReport(
-            Result.getOrThrow(encodeCbor([body, new Uint8Array(64)]))
+            Result.getOrThrow(encodeCbor([body, new Uint8Array(96)]))
           )
         );
         const context = decoded.context;
@@ -352,7 +352,7 @@ export class KeyReceiver extends Context.Service<
             Reports.authenticateInstallationReport({
               view: existingView,
               genesis: anchor,
-              authenticatedRecipient: signer.publicKey,
+              authenticatedRecipient: selfId,
               report: task.report,
             })
           );
@@ -369,13 +369,13 @@ export class KeyReceiver extends Context.Service<
         const view = yield* check(task);
         if (task.frame && task.context.source._tag === 'Envelope') {
           const sender = yield* Effect.fromResult(
-            Bytes.signingPublicKey(Reports.fromHex(task.context.source.sender))
+            Bytes.deviceId(Reports.fromHex(task.context.source.sender))
           );
           const context = {
             genesis: anchor,
             epoch: yield* Effect.fromResult(Bytes.epochNumber(task.context.epoch)),
             sender,
-            recipient: signer.publicKey,
+            recipient: selfId,
           };
           // Install is pending work, not evidence that this ciphertext has been opened.
           yield* Effect.acquireUseRelease(
@@ -406,16 +406,16 @@ export class KeyReceiver extends Context.Service<
         );
         // `latest` below asks the mailbox after signing, before the report is queued.
         yield* check(task, false);
-        const signed = yield* signVerified(signer, Reports.installationSigningBytes(task.body));
+        const signed = yield* signer.signDevice(Reports.INSTALLATION_REPORT_DOMAIN, task.body);
         const bytes = yield* Effect.fromResult(
-          Reports.encodeInstallationReport(task.context, signed.toBytes())
+          Reports.encodeInstallationReport(task.context, signed)
         );
         const latest = yield* check(task);
         yield* Effect.fromResult(
           Reports.authenticateInstallationReport({
             view: latest,
             genesis: anchor,
-            authenticatedRecipient: signer.publicKey,
+            authenticatedRecipient: selfId,
             report: bytes,
           })
         );
@@ -443,7 +443,7 @@ export class KeyReceiver extends Context.Service<
           Reports.authenticateInstallationReport({
             view,
             genesis: anchor,
-            authenticatedRecipient: signer.publicKey,
+            authenticatedRecipient: selfId,
             report: task.report,
           })
         );
@@ -472,7 +472,7 @@ export class KeyReceiver extends Context.Service<
         const phase =
           state.epoch.number !== task.context.epoch
             ? 'Obsolete'
-            : !state.devices.has(self)
+            : !state.devices.get(self)
               ? 'Revoked'
               : null;
         if (phase) {
@@ -511,20 +511,22 @@ export class KeyReceiver extends Context.Service<
       const receiveStagedGroup = Effect.fnUntraced(function* (inputGroup: EpochStagedGroup) {
         const original = yield* Effect.fromResult(ownEpochStagedGroup(inputGroup));
         const view = yield* current();
-        const { sender } = yield* Effect.fromResult(authenticateEpochStagedGroup(view, original));
+        const { sender } = yield* authenticateEpochStagedGroupEffect(view, original);
+        const senderKey = envelopeSenderSigningKey(view, sender);
+        if (!senderKey) return yield* fail('context-changed');
         const mine = original.envelopes.find((row) => row.recipient === self);
         if (!mine) return yield* fail('missing-task');
         const context = {
           genesis: anchor,
           epoch: yield* Effect.fromResult(Bytes.epochNumber(original.epoch)),
           sender,
-          recipient: signer.publicKey,
+          recipient: selfId,
         };
         const recipient = view.inspectState().devices.get(self);
         if (!recipient || !view.inspectState().members.has(keyId(recipient.membershipId.toBytes())))
           return yield* fail('context-changed');
         const sealed = yield* Effect.fromResult(
-          authenticateEpochEnvelopeSignature(context, mine.frame)
+          authenticateEpochEnvelopeSignature(context, senderKey, mine.frame)
         );
         yield* Effect.acquireUseRelease(
           openEpochKeyHpke(pair, recipient.encryptionPublicKey, context, sealed),
@@ -536,7 +538,7 @@ export class KeyReceiver extends Context.Service<
               if (keyId(commitment.toBytes()) !== original.commitment)
                 return yield* fail('corrupt');
               const after = yield* current();
-              yield* Effect.fromResult(authenticateEpochStagedGroup(after, original));
+              yield* authenticateEpochStagedGroupEffect(after, original);
               const active = after.inspectState().devices.get(self);
               if (
                 !active ||
@@ -556,20 +558,20 @@ export class KeyReceiver extends Context.Service<
       });
 
       const receive = Effect.fnUntraced(function* (
-        senderInput: Bytes.SigningPublicKey,
+        senderInput: Bytes.DeviceId,
         inputFrame: Uint8Array,
         rejected?: () => void
       ) {
         if (!bounded(inputFrame, 2048)) return yield* fail('invalid-input');
         const frame = new Uint8Array(inputFrame);
-        const sender = yield* Effect.fromResult(Bytes.signingPublicKey(senderInput.toBytes()));
+        const sender = yield* Effect.fromResult(Bytes.deviceId(senderInput.toBytes()));
         const view = yield* current(),
           epoch = view.inspectState().epoch.number;
         const context = {
           genesis: anchor,
           epoch: yield* Effect.fromResult(Bytes.epochNumber(epoch)),
           sender,
-          recipient: signer.publicKey,
+          recipient: selfId,
         };
         yield* envelopeStep(
           Effect.fromResult(authenticateEpochEnvelope(view, context, frame)),
@@ -638,10 +640,11 @@ export class KeyReceiver extends Context.Service<
                 task.body
               ) ||
               Result.isFailure(
-                verifySignature(
-                  signer.publicKey.toBytes(),
-                  signed.success.message,
-                  signed.success.signature.toBytes()
+                verifyDeviceSignature(
+                  signer.keyBundle.signingPublicKey,
+                  Reports.INSTALLATION_REPORT_DOMAIN,
+                  signed.success.body,
+                  signed.success.signature
                 )
               )
             )
@@ -681,14 +684,14 @@ export class KeyReceiver extends Context.Service<
           (count === 0 && next !== null)
         )
           return yield* fail('invalid-page');
-        const items: { sender: Bytes.SigningPublicKey; frame: Uint8Array }[] = [];
+        const items: { sender: Bytes.DeviceId; frame: Uint8Array }[] = [];
         for (let index = 0; index < count; index++) {
           const row = rows[index];
           if (!row) return yield* fail('invalid-page');
           const sender = row.sender,
             frame = row.frame;
           if (!Reports.isHash(sender) || !bounded(frame, 2048)) return yield* fail('invalid-page');
-          const key = Bytes.signingPublicKey(Reports.fromHex(sender));
+          const key = Bytes.deviceId(Reports.fromHex(sender));
           if (Result.isFailure(key)) return yield* fail('invalid-page');
           items.push({ sender: key.success, frame: new Uint8Array(frame) });
         }
@@ -720,9 +723,10 @@ export class KeyReceiver extends Context.Service<
             const view = yield* current();
             const state = view.inspectState();
             if (state.epoch.number !== epoch) return yield* fail('context-changed');
-            const sender = state.devices.get(keyId(row.sender.toBytes()));
+            const sender = state.devices.get(keyId(row.sender.toBytes()) as DeviceIdHex);
+            const retiredKey = sender ? undefined : envelopeSenderSigningKey(view, row.sender);
             if (!sender || !state.members.has(keyId(sender.membershipId.toBytes()))) {
-              if (Result.isSuccess(historicalContentIdentity(view, row.sender))) {
+              if (retiredKey || sender) {
                 // Only genuine retired identity plus exact signed routing diagnoses this digest.
                 yield* envelopeStep(
                   Effect.fromResult(
@@ -731,8 +735,9 @@ export class KeyReceiver extends Context.Service<
                         genesis: anchor,
                         epoch: yield* Effect.fromResult(Bytes.epochNumber(epoch)),
                         sender: row.sender,
-                        recipient: signer.publicKey,
+                        recipient: selfId,
                       },
+                      retiredKey ?? sender!.keyBundle.signingPublicKey,
                       row.frame
                     )
                   ),

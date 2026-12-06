@@ -997,13 +997,36 @@ export class Lody {
   async confirmEncryptedWorkspacePairing(intent: {
     pairingSessionId: string;
     approverDeviceId: string;
+    approverSigningPublicKey?: string;
     deviceId: string;
+    checkpointPosition?: number;
+    checkpointHash?: string;
   }): Promise<boolean> {
     if (!this.encryptedWorkspace) throw new Error('e2ee_workspace_unavailable');
-    const status = await this.encryptedWorkspace.status();
-    if (status.deviceId !== intent.deviceId) return false;
-    await this.encryptedWorkspace.confirmPairing(intent);
-    await this.refreshEncryptedWorkspace(status.devicePublicKey);
+    const initial = await this.encryptedWorkspace.status();
+    if (initial.deviceId !== intent.deviceId) return false;
+    if (initial.upgradeRequired !== null) throw new Error('e2ee_upgrade_required');
+    let confirmedTip = await this.encryptedWorkspace.confirmPairing(intent);
+    await this.encryptedWorkspace.refresh();
+    let finalStatus = await this.encryptedWorkspace.status();
+    if (finalStatus.deviceId !== intent.deviceId) return false;
+    if (finalStatus.upgradeRequired !== null) throw new Error('e2ee_upgrade_required');
+    if (
+      finalStatus.length !== confirmedTip.length ||
+      finalStatus.headHash !== confirmedTip.headHash
+    ) {
+      confirmedTip = await this.encryptedWorkspace.confirmPairing(intent);
+      finalStatus = await this.encryptedWorkspace.status();
+      if (finalStatus.deviceId !== intent.deviceId) return false;
+      if (finalStatus.upgradeRequired !== null) throw new Error('e2ee_upgrade_required');
+      if (
+        finalStatus.length !== confirmedTip.length ||
+        finalStatus.headHash !== confirmedTip.headHash
+      ) {
+        throw new Error('e2ee_pairing_unconfirmed');
+      }
+    }
+    if (!finalStatus.hasCurrentKey) throw new Error('e2ee_waiting_for_key');
     return true;
   }
 

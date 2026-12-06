@@ -2,13 +2,13 @@
 import { Context, Effect, Layer } from 'effect';
 import { LedgerFeed, type SnapshotFeedOrigin } from '../../index';
 import { sqliteLedgerFeedStore } from '../../adapters/node-sqlite';
-import { WorkspaceScope, type GenesisHash, type LedgerCheckpoint } from '../../services';
+import { WorkspaceScope, type GenesisHash, type LedgerTip } from '../../services';
 
 interface FeedFile {
   readonly path: string;
   readonly mode: 'create' | 'open';
   readonly genesis: GenesisHash;
-  readonly expected: LedgerCheckpoint;
+  readonly expected: LedgerTip;
   readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
 }
 const open = (input: FeedFile, origin: Parameters<typeof LedgerFeed.layer>[0]['origin']) =>

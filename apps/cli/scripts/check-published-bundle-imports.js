@@ -25,6 +25,7 @@ const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
 const workspacePackageNames = new Set();
 const requiredPublishedRuntimeDependencies = [
   '@loro-dev/roost-node',
+  '@loro-dev/loro-repo-engine',
   '@napi-rs/keyring',
   '@lody/plugin-sdk',
   'esbuild',
@@ -45,8 +46,8 @@ const requiredPublishedRuntimeDependencies = [
 const requiredExactPublishedRuntimeDependencies = ['loro-crdt'];
 const requiredPinnedPublishedRuntimeDependencies = new Map([
   ['@lydell/node-pty', '1.2.0-beta.14'],
-  ['@sorbetai/acp', '0.1.0-alpha.34'],
-  ['@sorbetai/control', '0.1.0-alpha.34'],
+  ['@sorbetai/acp', '0.1.0-alpha.41'],
+  ['@sorbetai/control', '0.1.0-alpha.41'],
   ['@loro-dev/roost-node', '0.4.0'],
 ]);
 

@@ -6,6 +6,8 @@
  *
  * Setup always writes the shared profile; per-device tweaks live in settings.
  */
+import { useTranslation } from 'react-i18next';
+import type { AgentSelection } from '@/components/shared';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -30,7 +32,7 @@ const STEPS = [
     id: 'providers',
     nav: 'Sign in to a provider',
     title: 'Connect a model provider',
-    lede: 'Sign in with a subscription or paste an API key. Add more than one to unlock fallback.',
+    lede: 'Sign in with a subscription or paste an API key.',
   },
   {
     id: 'models',
@@ -58,7 +60,12 @@ const STEPS = [
   },
 ] as const;
 
-export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
+export interface SetupProps {
+  onSkip?: () => void;
+  onFinish?: (target: AgentSelection) => Promise<void> | void;
+}
+export function Setup({ onSkip, onFinish }: SetupProps = {}) {
+  const { t } = useTranslation();
   const state = useHarness();
   const step = Number.isInteger(state.setupStep)
     ? Math.max(0, Math.min(state.setupStep, STEPS.length - 1))
@@ -79,7 +86,7 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
     current.id === 'providers'
       ? !!publishedTarget && connected && answered
       : current.id === 'review'
-        ? checked
+        ? checked && !!publishedTarget
         : true;
 
   const go = (next: number) => {
@@ -87,10 +94,25 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
     harness.step(Math.max(0, Math.min(STEPS.length - 1, next)));
   };
 
-  const advance = () => {
-    if (!canContinue) return;
-    if (current.id === 'review') harness.finish();
-    else go(step + 1);
+  const opening = useRef(false);
+  const [openError, setOpenError] = useState(false);
+  const advance = async () => {
+    if (!canContinue || opening.current) return;
+    if (current.id === 'review' && publishedTarget) {
+      opening.current = true;
+      setOpenError(false);
+      try {
+        await onFinish?.({
+          machineId: publishedTarget.machineId,
+          agentId: publishedTarget.configId,
+        });
+        harness.finish();
+      } catch {
+        setOpenError(true);
+      } finally {
+        opening.current = false;
+      }
+    } else go(step + 1);
   };
 
   useEffect(() => {
@@ -110,11 +132,6 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
 
   return (
     <div {...stylex.props(s.setup)}>
-      {/*
-       * One row: where you are, how far the whole path has gone, and the
-       * decision in front of you. The labels live in the segments' titles —
-       * five names beside a counter is a list, not a progress line.
-       */}
       <div {...stylex.props(s.meta)}>
         <div {...stylex.props(s.count)}>
           <AnimatePresence mode="popLayout" initial={false}>
@@ -177,6 +194,11 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
                   <header {...stylex.props(s.head)}>
                     <h2 {...stylex.props(s.title)}>{current.title}</h2>
                     <p {...stylex.props(s.lede)}>{current.lede}</p>
+                    {openError && (
+                      <p role="alert">
+                        {t('lodyAgentSetting.openChatFailed', 'Could not open chat. Try again.')}
+                      </p>
+                    )}
                   </header>
                   {current.id === 'providers' ? <ProvidersPanel /> : null}
                   {current.id === 'models' ? <ModelsPanel scope="profile" /> : null}
@@ -224,7 +246,7 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
               </span>
             )}
             <Button variant="primary" onClick={advance} disabled={!canContinue}>
-              {current.id === 'review' ? 'Start building' : 'Continue'}
+              {current.id === 'review' ? t('lodyAgentSetting.openChat', 'Open chat') : 'Continue'}
               {current.id === 'review' ? <ArrowRight size={14} /> : <Kbd>⌘↵</Kbd>}
             </Button>
           </footer>

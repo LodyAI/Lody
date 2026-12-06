@@ -4,11 +4,7 @@ import { isAbsolute } from 'node:path';
 import { Effect, Result } from 'effect';
 import * as Bytes from '../../internal/foundation/bytes';
 import { keyId } from '../../internal/foundation/identifiers';
-import {
-  hasVerifiedCheckpoint,
-  requireLedgerContinuation,
-  type LedgerView,
-} from '../../internal/ledger';
+import { hasVerifiedTip, requireLedgerContinuation, type LedgerView } from '../../internal/ledger';
 
 /** Location and creation mode of one dedicated SQLite file. `path` must be absolute.
  * `create` refuses an existing file, `open` refuses a missing one. */
@@ -178,7 +174,7 @@ export function makeSqliteLedgerPin<E>(input: {
           pin.count < 1
         )
           throw input.error('corrupt');
-        const accepted = hasVerifiedCheckpoint(view, {
+        const accepted = hasVerifiedTip(view, {
           head: Result.getOrThrow(Bytes.recordHash(pin.head)),
           length: pin.count,
         });

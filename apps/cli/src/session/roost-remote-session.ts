@@ -693,6 +693,7 @@ export function createRoostRemoteReadSessionServices(
       const selected = selectTranscriptHistoryPositions(rows, { limit, reverse });
       return {
         total: selected.total,
+        hasMore: selected.total > selected.positions.length,
         positions: selected.positions,
         entries: selected.positions.map((position) => entries[position]!),
       };

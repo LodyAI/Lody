@@ -8,6 +8,7 @@ import { clientPluginEvents } from '../plugins/client-events';
 import { createWorkspaceCommandExecutor } from '../commands/workspace-command-executor';
 import { useSessionOwnerAccess } from './use-session-owner-access';
 import { useSessionManagementGuard } from './use-session-management-guard';
+import { useEnsureCloudMachineAwake } from './use-ensure-cloud-machine-awake';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { useCallback, useMemo, useRef } from 'react';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -453,9 +454,7 @@ export async function touchSessionActivityMeta(
       | SessionMeta
       | undefined;
     await assertCanManage(
-      rollsUpToParent && target?.parentSessionId
-        ? [sessionId, target.parentSessionId]
-        : [sessionId]
+      rollsUpToParent && target?.parentSessionId ? [sessionId, target.parentSessionId] : [sessionId]
     );
   }
   const meta = await upsertSessionActivityPatch(runtime, sessionId, proposal, assertCanManage);
@@ -491,6 +490,7 @@ export function useSessionActions(): SessionActions {
   const recordMyWorkspaceDailyActiveUser = useCloudMutation(
     cloudOperations.activity.recordMyWorkspaceDailyActiveUser
   );
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
 
   const recordWorkspaceActivity = useCallback(
     (workspaceId: string | undefined) => {
@@ -1394,6 +1394,9 @@ export function useSessionActions(): SessionActions {
           { archiveSession, restoreSession, requestSessionCancel },
           signal
         );
+        if (command === 'sessionRespondInteraction' || command === 'sessionSend') {
+          void ensureCloudMachineAwake(machineId, { reason: 'send' });
+        }
         clientPluginEvents.publish('ui.command.invoked', {
           workspace: { workspaceId } as WorkspaceRef,
           commandId: command,

@@ -171,7 +171,7 @@ export class WorkspaceClientPlugins {
       ...next.map((entry) =>
         this.host.reconcile(
           entry,
-          entry.enabled && entry.definition
+          entry.enabled && (entry.definition || entry.sourceKey === 'workspace')
             ? {
                 ...entry,
                 invalidations: JSON.stringify(

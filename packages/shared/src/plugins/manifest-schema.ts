@@ -41,6 +41,7 @@ const contribution = {
   envKeys: keys,
 };
 const theme = {
+  styles: paths,
   id: descriptorIdSchema,
   label: text,
   appearance: z.enum(['dark', 'light']),

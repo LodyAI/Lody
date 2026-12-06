@@ -2,6 +2,14 @@ import { MachinePluginSettings } from './plugin-inspector';
 import type { ManagedDaemonUpdateStatus } from '@lody/shared';
 import type { CloudMachineShape, CloudMachineSummary } from '@lody/cloud-api';
 import { CloudMachineComputeSection } from './cloud-machine-compute-section';
+import {
+  CloudMachineSpecBadge,
+  CloudMachineStatusIndicator,
+} from '@/components/shared/cloud-machine-status';
+import {
+  buildCloudMachineDisplayInfo,
+  formatCloudMachineDisplayStateLabel,
+} from '@/lib/cloud-machines';
 import { MachineIdentityRestore } from './machine-identity-restore';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
@@ -596,6 +604,22 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
   // it so collapsing and expanding a row cannot briefly change the status dot.
   const isOnline = accordion ? accordion.meta.isOnline : monitoredOnline;
   const effectiveRpcOnline = cloudMachine ? (isRealOnline ?? false) : isOnline;
+  const cloudDisplay = cloudMachine
+    ? buildCloudMachineDisplayInfo({
+        cloudMachine,
+        isRealOnline: isRealOnline ?? false,
+        isWaking: isCloudWaking,
+      })
+    : null;
+  const activeCloudSessionCount = monitorSnapshot
+    ? monitorSnapshot.sessions.length
+    : monitorSessionMetas.filter(
+        (m) =>
+          m.machineId === machine.id &&
+          (m.status?.type === 'running' ||
+            m.status?.type === 'requestPermission' ||
+            m.status?.type === 'initializing')
+      ).length;
 
   const trackedOnPing = useMemo(
     () =>
@@ -682,22 +706,41 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
       {ownerName && !isOwn && (
         <Badge icon={<UserRound {...stylex.props(styles.iconFill)} />}>{ownerName}</Badge>
       )}
-      {isMobile && (
-        <span
-          aria-hidden
-          {...stylex.props(
-            styles.statusDot,
-            styles.statusDotSmall,
-            isOnline && styles.statusDotOnline
+      {cloudDisplay ? (
+        <>
+          {isMobile && (
+            <CloudMachineStatusIndicator
+              displayState={cloudDisplay.displayState}
+              label={formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}
+              size="sm"
+            />
           )}
-        />
+          <CloudMachineSpecBadge shape={cloudDisplay.shape} />
+          {isMobile && (
+            <Badge>{formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}</Badge>
+          )}
+          {cloudDisplay.region ? <Badge>{cloudDisplay.region}</Badge> : null}
+        </>
+      ) : (
+        <>
+          {isMobile && (
+            <span
+              aria-hidden
+              {...stylex.props(
+                styles.statusDot,
+                styles.statusDotSmall,
+                isOnline && styles.statusDotOnline
+              )}
+            />
+          )}
+          <Badge icon={<Laptop {...stylex.props(styles.iconFill)} />}>{machine.os || '-'}</Badge>
+          <Badge>
+            <span {...stylex.props(styles.mono)}>
+              {machine.cliVersion ? `v${machine.cliVersion}` : t('machines.never', 'Never')}
+            </span>
+          </Badge>
+        </>
       )}
-      <Badge icon={<Laptop {...stylex.props(styles.iconFill)} />}>{machine.os || '-'}</Badge>
-      <Badge>
-        <span {...stylex.props(styles.mono)}>
-          {machine.cliVersion ? `v${machine.cliVersion}` : t('machines.never', 'Never')}
-        </span>
-      </Badge>
     </>
   );
 
@@ -745,7 +788,34 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     </>
   ) : null;
 
-  const nestedMetaContent = (
+  const nestedMetaContent = cloudDisplay ? (
+    <>
+      <span>{formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}</span>
+      {ownerName && !isOwn ? (
+        <>
+          <span aria-hidden> · </span>
+          <span>
+            {t('workspace.machines.ownedBy', {
+              owner: ownerName,
+              defaultValue: 'Owned by {{owner}}',
+            })}
+          </span>
+        </>
+      ) : null}
+      {cloudDisplay.region ? (
+        <>
+          <span aria-hidden> · </span>
+          <span>{cloudDisplay.region}</span>
+        </>
+      ) : null}
+      {machine.cliVersion ? (
+        <>
+          <span aria-hidden> · </span>
+          <span {...stylex.props(styles.mono)}>{`v${machine.cliVersion}`}</span>
+        </>
+      ) : null}
+    </>
+  ) : (
     <>
       <span>
         {isOnline
@@ -772,7 +842,13 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     </>
   );
 
-  const nestedLeadingDot = (
+  const nestedLeadingDot = cloudDisplay ? (
+    <CloudMachineStatusIndicator
+      displayState={cloudDisplay.displayState}
+      label={formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}
+      size="md"
+    />
+  ) : (
     <span
       role="img"
       aria-label={
@@ -799,6 +875,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
         </Button>
       ) : null}
       {renameSaving ? <Spinner size="small" /> : null}
+      {cloudDisplay ? <CloudMachineSpecBadge shape={cloudDisplay.shape} /> : null}
       {isLocal ? <Badge>{t('workspace.machines.thisDevice', 'This machine')}</Badge> : null}
       {!isOwn ? <Badge>{t('settings.machines.readOnly', 'Read-only')}</Badge> : null}
     </>
@@ -964,6 +1041,22 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
               </div>
             ) : null}
 
+            {cloudMachine ? (
+              <CloudMachineComputeSection
+                cloudMachine={cloudMachine}
+                controlsEnabled={cloudMachineControlsEnabled}
+                allowedShapes={cloudAllowedShapes}
+                isRealOnline={isRealOnline ?? false}
+                isWaking={isCloudWaking}
+                activeSessionCount={activeCloudSessionCount}
+                flush
+                onWake={onWakeCloudMachine}
+                onSleep={onSleepCloudMachine}
+                onUpdateSpec={onUpdateCloudMachineSpec}
+                onRemove={onRemoveCloudMachine}
+              />
+            ) : null}
+
             <DeviceResourceMonitor
               flush
               snapshot={monitorSnapshot}
@@ -977,21 +1070,6 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
             />
 
             {accessContent ?? footer}
-
-            {cloudMachine ? (
-              <CloudMachineComputeSection
-                cloudMachine={cloudMachine}
-                controlsEnabled={cloudMachineControlsEnabled}
-                allowedShapes={cloudAllowedShapes}
-                isRealOnline={isRealOnline ?? false}
-                isWaking={isCloudWaking}
-                flush
-                onWake={onWakeCloudMachine}
-                onSleep={onSleepCloudMachine}
-                onUpdateSpec={onUpdateCloudMachineSpec}
-                onRemove={onRemoveCloudMachine}
-              />
-            ) : null}
 
             {manageableOwnMachine &&
             ((ordinarySharing && onSharedWithTeamChange) || props.onRestoreIdentity) ? (
@@ -1109,15 +1187,23 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
               <MobileSettingsDetailHeader active={isMobile}>
                 <div {...stylex.props(styles.toolbar)}>
                   {accordion && !externalAccordionHeader ? (
-                    <span
-                      role="img"
-                      aria-label={
-                        isOnline
-                          ? t('workspace.machines.online', 'Online')
-                          : t('workspace.machines.offline', 'Offline')
-                      }
-                      {...stylex.props(styles.statusDot, isOnline && styles.statusDotOnline)}
-                    />
+                    cloudDisplay ? (
+                      <CloudMachineStatusIndicator
+                        displayState={cloudDisplay.displayState}
+                        label={formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}
+                        size="md"
+                      />
+                    ) : (
+                      <span
+                        role="img"
+                        aria-label={
+                          isOnline
+                            ? t('workspace.machines.online', 'Online')
+                            : t('workspace.machines.offline', 'Offline')
+                        }
+                        {...stylex.props(styles.statusDot, isOnline && styles.statusDotOnline)}
+                      />
+                    )
                   ) : null}
                   <div {...stylex.props(isMobile ? styles.titleGroupMobile : styles.titleGroup)}>
                     {renaming ? (
@@ -1562,7 +1648,6 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
             )}
             {mode === 'devices' ? (
               <>
-                {footer}
                 {cloudMachine ? (
                   <CloudMachineComputeSection
                     cloudMachine={cloudMachine}
@@ -1570,12 +1655,14 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                     allowedShapes={cloudAllowedShapes}
                     isRealOnline={isRealOnline ?? false}
                     isWaking={isCloudWaking}
+                    activeSessionCount={activeCloudSessionCount}
                     onWake={onWakeCloudMachine}
                     onSleep={onSleepCloudMachine}
                     onUpdateSpec={onUpdateCloudMachineSpec}
                     onRemove={onRemoveCloudMachine}
                   />
                 ) : null}
+                {footer}
                 <DeviceResourceMonitor
                   snapshot={monitorSnapshot}
                   state={monitorState}

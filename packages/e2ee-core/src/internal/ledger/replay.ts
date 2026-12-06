@@ -36,6 +36,8 @@ import {
   genesisState,
   inspectState,
   type InternalState,
+  deviceIdHex,
+  type DeviceIdHex,
   type LedgerState,
   type HistoricalContentAuthor,
   type EpochHistoryPacket,
@@ -49,10 +51,11 @@ import {
   INITIAL_CAPABILITIES,
   hashRecordBody,
   CHECKPOINT_INTERVAL,
+  isEpochPublication,
 } from './records';
 
-/** Independently obtained expected endpoint. Not proof of global freshness. */
-export interface LedgerCheckpoint {
+/** A ledger tip (head at a length), independently obtained as an expected endpoint. Not a tag 13 checkpoint, nor proof of global freshness. */
+export interface LedgerTip {
   readonly head: RecordHash;
   readonly length: number;
 }
@@ -67,8 +70,10 @@ export interface LedgerView {
   /** First record position for which this view carries a verified hash. */
   readonly historyStart: number;
   inspectState(): LedgerState;
-  /** Verified current/historical classification of a signing key, for an exact local refusal. */
-  classifyDevice?: (key: string) => 'active' | 'revoked' | 'member-removed' | 'unknown';
+  /** Verified current/historical classification of a deviceId (lowercase hex), for an exact local refusal. */
+  classifyDevice?: (
+    deviceIdHex: DeviceIdHex
+  ) => 'active' | 'revoked' | 'member-removed' | 'unknown';
 }
 // Derived interval lookup is cached per immutable genuine state, so ordinary
 // history recovery does not repeatedly scan every epoch publication.
@@ -116,18 +121,13 @@ function viewOf(state: InternalState): LedgerView {
       verification: state.verification,
       historyStart: state.hashesOffset,
       inspectState: () => inspectState(state),
-      classifyDevice: (key: string) => {
-        const device = stateGet(state.devices, key);
+      classifyDevice: (deviceIdHex: DeviceIdHex) => {
+        const device = activeDevice(state, deviceIdHex);
         if (device)
           return HashMap.has(state.members, keyId(device.membershipId.toBytes()))
             ? 'active'
             : 'member-removed';
-        const historical = /^[0-9a-f]{64}$/.test(key)
-          ? historicalByTransport(
-              state,
-              Uint8Array.from(key.match(/../g)!, (b) => parseInt(b, 16))
-            )
-          : undefined;
+        const historical = stateGet(state.deviceHistory, deviceIdHex);
         if (!historical) return 'unknown';
         return HashMap.has(state.members, keyId(historical.membershipId.toBytes()))
           ? 'revoked'
@@ -150,7 +150,7 @@ function replay(
   initial: InternalState | undefined,
   anchor: GenesisHash,
   records: readonly Uint8Array[],
-  checkpoint: LedgerCheckpoint
+  checkpoint: LedgerTip
 ) {
   return Result.gen(function* () {
     if (
@@ -204,12 +204,7 @@ function replay(
             return yield* fail('state-digest-mismatch');
         }
         yield* applyAuthorizedOrdinary(state, body);
-        if (
-          body.operation.type === 'abandonEpoch' ||
-          body.operation.type === 'publishEpoch' ||
-          body.operation.type === 'removeMemberAndPublishEpoch' ||
-          body.operation.type === 'revokeDeviceAndPublishEpoch'
-        )
+        if (isEpochPublication(body.operation))
           state.epochPublications = HashMap.set(
             state.epochPublications ?? HashMap.empty(),
             body.operation.epoch,
@@ -238,7 +233,7 @@ export function applyAuthorizedOrdinary(
 export function verifyLedger(input: {
   readonly anchor: GenesisHash;
   readonly records: readonly Uint8Array[];
-  readonly checkpoint: LedgerCheckpoint;
+  readonly checkpoint: LedgerTip;
 }): Result.Result<LedgerView, LedgerError> {
   return Result.gen(function* () {
     // Revalidate/copy trusted bytes at the boundary as well.
@@ -255,7 +250,7 @@ const auditLedgerEffect = Effect.fnUntraced(function* (
   input: {
     readonly anchor: GenesisHash;
     readonly records: readonly Uint8Array[];
-    readonly checkpoint: LedgerCheckpoint;
+    readonly checkpoint: LedgerTip;
   },
   initial?: LedgerView
 ) {
@@ -331,13 +326,13 @@ const auditLedgerEffect = Effect.fnUntraced(function* (
 export const verifyLedgerEffect = (input: {
   readonly anchor: GenesisHash;
   readonly records: readonly Uint8Array[];
-  readonly checkpoint: LedgerCheckpoint;
+  readonly checkpoint: LedgerTip;
 }) => auditLedgerEffect(input);
 /** Effect form of `extendLedger` that verifies signatures cooperatively. */
 export const extendLedgerEffect = (
   view: LedgerView,
   records: readonly Uint8Array[],
-  checkpoint: LedgerCheckpoint
+  checkpoint: LedgerTip
 ) =>
   Effect.suspend(() =>
     states.has(view)
@@ -348,7 +343,7 @@ export const extendLedgerEffect = (
 export function extendLedger(
   view: LedgerView,
   records: readonly Uint8Array[],
-  checkpoint: LedgerCheckpoint
+  checkpoint: LedgerTip
 ): Result.Result<LedgerView, LedgerError> {
   const state = states.get(view);
   return state
@@ -367,11 +362,12 @@ export interface RetainedLedgerState {
 }
 /** Canonical state of a genuine view, for its holder's own storage. */
 export function exportVerifiedState(
-  view: LedgerView
+  view: LedgerView,
+  budget?: number
 ): Result.Result<RetainedLedgerState, LedgerError> {
   const state = states.get(view);
   if (!state) return fail('unauthorized');
-  return Result.map(encodeRetainedState(state), ({ bytes, stateDigest }) =>
+  return Result.map(encodeRetainedState(state, budget), ({ bytes, stateDigest }) =>
     Object.freeze({
       bytes,
       genesis: view.genesis,
@@ -396,6 +392,7 @@ export function restoreVerifiedState(input: {
   readonly head: RecordHash;
   readonly length: number;
   readonly stateDigest?: RecordHash | undefined;
+  readonly budget?: number | undefined;
 }): Result.Result<LedgerView, LedgerError> {
   return Result.map(decodeRetainedState(input.bytes, input), viewOf);
 }
@@ -690,10 +687,10 @@ export function verifiedRecordLength(
   );
 }
 
-/** Whether a genuine view contains the checkpoint (head at that length) in its verified history. */
-export function hasVerifiedCheckpoint(
+/** Whether a genuine view contains the tip (head at that length) in its verified history. */
+export function hasVerifiedTip(
   view: LedgerView,
-  point: LedgerCheckpoint
+  point: LedgerTip
 ): Result.Result<boolean, LedgerError> {
   const state = states.get(view);
   if (!state) return fail('unauthorized');
@@ -728,6 +725,22 @@ export function deviceTransportKey(
   return record?.transportPublicKey
     ? Result.succeed(record.transportPublicKey)
     : fail('unauthorized');
+}
+
+/**
+ * The deviceId of the current or historical device whose Ed25519 transport key
+ * is `key`, as lowercase hex, or `undefined` when this view never admitted it.
+ * Device objects still signed with the transport key resolve their signer here
+ * before looking it up by deviceId; this grants nothing by itself.
+ */
+export function deviceIdOfTransportKey(
+  view: LedgerView,
+  key: SigningPublicKey | Uint8Array
+): DeviceIdHex | undefined {
+  const state = states.get(view);
+  if (!state) return undefined;
+  const record = historicalByTransport(state, key instanceof Uint8Array ? key : key.toBytes());
+  return record ? deviceIdHex(record.deviceId) : undefined;
 }
 
 /**
@@ -774,6 +787,38 @@ export function historicalDeviceIdentity(
       memberInstance: record.membershipId,
     })
   );
+}
+
+/**
+ * The registered 97-byte device P-384 signing key of a device this view ever admitted,
+ * by deviceId (current or historical), for verifying its device signatures (formats-v1 §11.2).
+ * Grants nothing; `unauthorized` when the view never admitted the device.
+ */
+export function historicalDeviceSigningKey(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId
+): Result.Result<Uint8Array<ArrayBuffer>, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const record = stateGet(state.deviceHistory, keyId(deviceId.toBytes()));
+  return record ? Result.succeed(new Uint8Array(record.signingPublicKey)) : fail('unauthorized');
+}
+/** {@link contentPermissions} of the current device with this deviceId. */
+export function deviceContentPermissions(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId
+): Result.Result<ContentPermissions, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const active = activeDevice(state, keyId(deviceId.toBytes()));
+  const member = active && stateGet(state.members, keyId(active.membershipId.toBytes()));
+  const mayWriteDocument = !!(
+    active &&
+    CONTENT_WRITER_KINDS.has(active.kind) &&
+    member &&
+    member.role !== 'guest'
+  );
+  return Result.succeed(Object.freeze({ mayWriteDocument, maySealNewContent: mayWriteDocument }));
 }
 
 /**
@@ -834,4 +879,49 @@ export function checkpointDigestOfView(
 ): Result.Result<import('../foundation/bytes').StateDigest, LedgerError> {
   const state = states.get(view);
   return state ? checkpointStateDigest(state) : fail('unauthorized');
+}
+
+/** Classification of a signed `(position, claimedHead)` ledger claim against a verified view. */
+export type LedgerClaimClassification =
+  | { readonly status: 'match'; readonly localHead: RecordHash }
+  | { readonly status: 'unknown'; readonly reason: 'behind' | 'before-anchor' }
+  | { readonly status: 'conflict'; readonly localHead: RecordHash };
+
+/**
+ * Classify a peer's `(position, claimedHead)` ledger claim against this verified view:
+ * `match` if `position` is locally verified with the same hash, `unknown` if this view is
+ * behind (`position >= view.length`) or joined from a later checkpoint (`position < hashesOffset`),
+ * or `conflict` with the local hash if `position` is verified with a different hash.
+ *
+ * Callers halting on a historical `conflict` (`position < view.length - 1`) must first
+ * re-verify the `previousHash` chain over persisted records (formats-v1 §8.2).
+ */
+export function classifyLedgerClaim(
+  view: LedgerView,
+  position: number,
+  claimedHead: RecordHash
+): Result.Result<LedgerClaimClassification, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  if (typeof position !== 'number' || !Number.isSafeInteger(position) || position < 0)
+    return fail('canonical');
+  if (position >= view.length) return Result.succeed({ status: 'unknown', reason: 'behind' });
+  if (position === 0) {
+    const localHead = Result.getOrThrow(recordHash(view.genesis.toBytes()));
+    return Result.succeed(
+      localHead.equals(claimedHead)
+        ? { status: 'match', localHead }
+        : { status: 'conflict', localHead }
+    );
+  }
+  if (position < state.hashesOffset)
+    return Result.succeed({ status: 'unknown', reason: 'before-anchor' });
+  const hash = hashAt(state, position - state.hashesOffset);
+  if (!hash) return Result.succeed({ status: 'unknown', reason: 'before-anchor' });
+  const localHead = Result.getOrThrow(recordHash(hash.toBytes()));
+  return Result.succeed(
+    localHead.equals(claimedHead)
+      ? { status: 'match', localHead }
+      : { status: 'conflict', localHead }
+  );
 }

@@ -2,7 +2,12 @@ import { Effect, Result } from 'effect';
 import { z } from 'zod';
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import type { LedgerView } from '@lody/e2ee-core';
-import { Bytes, verifyLedgerEffect, contentPermissions } from '@lody/e2ee-core/protocol';
+import {
+  Bytes,
+  contentPermissions,
+  deviceIdHex,
+  verifyLedgerEffect,
+} from '@lody/e2ee-core/protocol';
 import type { ClientCustodyBinding } from '@lody/e2ee-core/services';
 import { fromHex, toHex } from './bytes';
 import { fail } from './errors';
@@ -21,7 +26,7 @@ export function captureHistoryPages(source: unknown) {
           value === null ||
           !('recordsHex' in value) ||
           !Array.isArray(value.recordsHex) ||
-          value.recordsHex.length > 64
+          value.recordsHex.length > 129
         )
           throw fail('invalid-input');
         for (const record of value.recordsHex) {
@@ -38,7 +43,7 @@ export function captureHistoryPages(source: unknown) {
               genesisHash: z.string().regex(/^[0-9a-f]{64}$/),
               checkpoint: z
                 .object({
-                  length: z.number().int().positive().max(16384),
+                  length: z.number().int().positive(),
                   headHash: z.string().regex(/^[0-9a-f]{64}$/),
                 })
                 .strict(),
@@ -50,7 +55,7 @@ export function captureHistoryPages(source: unknown) {
                     .regex(/^(?:[0-9a-f]{2})+$/)
                     .max(32768)
                 )
-                .max(64),
+                .max(129),
               position: z.string().min(1).max(1024),
               nextCursor: z.string().min(1).max(4096).nullable(),
             })
@@ -129,12 +134,12 @@ export function assertPersonalAdmission(
       return yield* Result.fail(fail('scope-mismatch'));
     yield* contentPermissions(view, binding.device);
     const state = view.inspectState(),
-      device = state.devices.get(request.signingPublicKey),
+      device = state.devices.get(deviceIdHex(binding.deviceId)),
       member = device && state.members.get(toHex(device.membershipId.toBytes()));
     if (
       device?.kind !== 'personal' ||
       !member ||
-      !device.deviceId.equals(binding.deviceId) ||
+      toHex(device.keyBundle.transportPublicKey) !== toHex(binding.device.toBytes()) ||
       toHex(device.membershipId.toBytes()) !== request.membershipId
     )
       return yield* Result.fail(fail('revoked'));

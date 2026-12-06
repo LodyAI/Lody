@@ -71,6 +71,15 @@ export {
   verifyExecutionIntent,
   type ExecutionIntent,
 } from '../internal/foundation/execution-intent';
+export {
+  FORK_RESOLUTION_DOMAIN,
+  encodeForkClaimResolutionBody,
+  decodeForkClaimResolution,
+  signForkClaimResolution,
+  verifyForkClaimResolution,
+  type ForkClaimResolutionV1,
+  type DecodedForkClaimResolutionV1,
+} from '../internal/foundation/fork-resolution';
 
 // Content format and primitives
 export {
@@ -212,7 +221,7 @@ export {
   mailboxDigest,
   slotId,
   installationBody,
-  installationSigningBytes,
+  INSTALLATION_REPORT_DOMAIN,
   encodeInstallationReport,
   decodeInstallationReport,
   envelopeRouting,
@@ -293,3 +302,13 @@ export {
   type VerifiedPasskeyRegistration,
   type VaultCiphertext,
 } from '../internal/recovery';
+export {
+  authenticateBackwardChain,
+  joinAnchorOf,
+  resolveAdmissionAnchor,
+  verifyCheckpointJoin,
+  type CheckpointJoinInput,
+  type JoinAnchor,
+  type JoinAnchorState,
+  type ResolvedAdmissionAnchor,
+} from '../internal/ledger/checkpoint-join';

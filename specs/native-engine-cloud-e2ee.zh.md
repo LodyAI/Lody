@@ -1,6 +1,6 @@
 # native 引擎上的云同步与加密工作区
 
-Status: approved · 白皮书 0.21 后量子内容帧与签名密钥修订（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
+Status: approved · 第 6 节系统备份排除，owner 2026-12-05 在协调会话中批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#加密工作区不进系统备份)） · 白皮书 0.21 后量子内容帧与签名密钥修订（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021) · 第 9 节 Prompt Shortcuts、Code Collab 文件索引与 Today 每日页，owner 2026-12-06 批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#原生引擎-prompt-shortcutscode-collab-与-today)）
 Previously approved revision: [批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
 Translation: current
 
@@ -11,6 +11,8 @@ Translation: current
 - Workspace Meta；
 - `wf`、`mf`、`sr` 三张 Flock 表；
 - Session、`schedule-*` 和 Preview comment 这几类 Loro 文档。
+
+第 9 节再加入 Prompt Shortcuts、Code Collab 文件索引和 Today 每日页。
 
 这条路径由默认关闭的开关控制。云工作区和加密（E2EE）工作区仍然走旧的 JS loro-repo 路径。
 
@@ -36,7 +38,7 @@ owner 于 2026-11-20 给出以下决定，本文不重新讨论：
 
 native 房间同步到**现有的 Loro Streams stream，使用现有格式**：
 
-- **stream**：同一个 bucket，同样的 `<workspaceId>:meta`、`:s:`、`:schedule:`、`:pc:`、`:wf:`、`:mf:`、`:sr` stream id，即 SDK 里的 Lody 路由表；
+- **stream**：同一个 bucket，同样的 `<workspaceId>:meta`、`:s:`、`:schedule:`、`:pc:`、`:wf:`、`:mf:`、`:sr`、`:shortcut-index`、`:shortcut:`、`:fi:`、`:fis:`、`:td:` stream id，即 SDK 里的 Lody 路由表；
 - **格式**：带长度前缀的 update 追加、共享的快照编码，以及 HEAD/bootstrap 追赶；
 - **加密工作区**：LSCE v2（provider header 为 `[3]`/`[4]`）、基于命名空间 `lody-e2ee:<genesis>` 的 loro-repo 房间 AAD 包装，以及当前的 E2EE 内容帧。目前是 content-v0；[白皮书 0.21](e2ee/whitepaper.zh.md#42-内容更新) 在格式冻结前把它换成内容帧 v1（签名者为 deviceId，签名为 ECDSA-P384）。
 
@@ -77,7 +79,7 @@ remote 配置可以持久化，token 只放在内存里。宿主重启后：
 
 **始终实时：** 工作区打开期间，Meta 和 `wf`/`mf`/`sr` 目录始终实时同步。
 
-**打开时实时：** Session、schedule、Preview comment 房间在 renderer 视图或 daemon 副本打开期间实时同步。
+**打开时实时：** Session、schedule、Preview comment、Prompt Shortcut、Code Collab 文件索引和 Today 房间在 renderer 视图或 daemon 副本打开期间实时同步。
 
 **按需拉取：** 其余房间在打开时才拉取。
 
@@ -109,6 +111,17 @@ daemon 仍然像现在一样，通过它已经在监听的 Meta 和机器房间�
 
 - 已上传的内容都在云上，旧存储从云端追上即可。
 - 尚未上传的行，由现有的回写交给旧存储，再由旧路径上传。
+
+对加密工作区，关闭开关总会生效，即使引擎里还有没能上传的行。daemon 把这些行回写进自己的旧存储，再由旧客户端上传。限制（owner 于 2026-12-03 在协调会话里批准）：只在"关闭原生、且有待上传积压"时发生。积压里可能有桌面写入者写的行，它们会由 daemon 的旧客户端以机器的签名上传。两个身份属于同一成员，但这些行的署名会变成机器。
+
+**打开开关：** 旧存储里可能有远端从未确认的写入（离线写的，或被拒收的）。引擎接管时它们不会丢失，也不会被隐藏。每个进程各自补传自己的写入：daemon 以它的机器写入者排进上传队列；桌面端把它们当作普通写入交给 main，main 用会话写入规则检查后，以桌面写入者排进上传队列。远端已经确认过的写入不会被重新签名。会话的对话轮次要等引擎拿到远端已确认的历史后才补写，这样它们会排在那段历史之后；在此之前先不补，离线时这类会话可能暂时看不到这些轮次。限制：桌面端把 Meta 修改作为新的元数据命令补写，时间戳是补写的时刻，所以一次离线修改可能盖过其他设备在此期间对同一字段的修改。daemon 导入自己的修改时保留原时钟。
+
+**回滚手段与诊断：** 以下由 owner 于 2026-11-30 在协调会话里批准，目的是上线后出了问题看得到、退得回。
+
+- _环境变量：_ `LODY_NATIVE_WORKSPACE_META` 和 `LODY_NATIVE_E2EE` 是打开原生引擎的唯一方式，用于开发和测试。main 每次启动只解析一次，再把结果交给 daemon。改动在重启后生效；关闭时走上面的路径。
+- _设置开关（已隐藏）：_ 桌面端设置里原有一个"实验：原生引擎"开关，存在本机。owner 在 2026-12-04 的协调会话里决定对所有人隐藏，包括团队成员，以免用户出于好奇自己打开。以前保存的值不再让原生引擎生效，因为看不到开关的人无从知道它开着：升级后的下一次启动回到旧路径，并走上面的关闭路径。以后任何面向用户的原生入口（包括这个开关）都要先经过 owner 批准。
+- _远程开关（仅 Cloud 构建）：_ `nativeEngine:getSwitch` 返回 `{ disabled }`，是一个全局标志，不带权限逻辑。"禁用"优先于环境变量。桌面端缓存最后一次拿到的值，离线启动沿用缓存；从没拿到过就由环境变量决定。正在运行的引擎在下次启动时生效，并提示用户重启。本地构建不发产品云请求，没有远程开关。
+- _诊断：_ 机器的问题报告新增原生引擎一节：开关及其来源；引擎版本和连接状态；宿主启动、接管、断开、重连、卡住、迁移失败和回写失败的次数，以及最近几次距今的整分钟数；宿主的加固记录；被报告工作区请求的实时传输方式，以及每个 remote 的健康状态、待上传、已封装和未封装的 outbox 行数、被阻塞的房间、解密失败次数，和最近一次错误的类别（`tls_untrusted`、`network`、`auth`、`server` 或 `other`，在设备上判定，错误原文不发送）。只包含计数、分钟数、状态和短代码，绝不包含 ID、绝对时间、密钥材料、明文、token、URL 或自由文本错误。加密工作区的报告只带这一节（第 6 节）。此外还根据引擎的同步计数（0.2.0-next.2 起）报告每个 remote 按实际所用传输方式统计的实时房间数、WebSocket 退回 SSE 的次数和 WebSocket 重连次数、距最近一次成功拉取和推送的整分钟数，以及工作区按原因（解密、签名、未准入的写入者、缺少密钥、没有 provider）统计的解密失败次数。引擎不提供这些计数时不报告这几项。
 
 ### 5. 加密工作区：加解密由引擎完成
 
@@ -190,6 +203,13 @@ main 和 daemon 里的 core 保留所有授权决定：账本验证、密钥接�
 
 **本地存储：** 引擎的本地存储是明文，和旧存储一样。[白皮书 §1.2](e2ee/whitepaper.zh.md) 规定本地内容沿用现有存储，所以这不是新的落盘泄露。
 
+"本地明文"不只是数据库文件本身，还包括 SQLite 的预写日志（`-wal`、`-shm`），以及把它们复制走的系统备份。备份会在设备上删除内容之后、或设备失去访问权之后继续保留这些内容。因此加密工作区的本地存储要排除出系统备份（owner 2026-12-05 决定并批准）：
+
+- **macOS**：Lody 给每个存储目录设置随目录走的 Time Machine 排除标记，之后在目录里新建的文件同样被排除。
+- **Windows 和 Linux**：没有系统级机制，备份工具各自维护排除列表。
+- **本地工作区一律不排除**：在没有云端副本的设备上，系统备份是唯一的另一份副本。
+- **和其他数据共用目录的存储，暂时无法单独排除**，例如渲染端的 IndexedDB。哪些已覆盖、剩下的要怎样调整目录结构，见[备份排除说明](../.agents/docs/e2ee-backup-exclusion.md)。
+
 新增的本地泄露面有两个。
 
 **一、renderer 远程读取。** 明文现在经分页 IPC 到达 renderer，而不是 renderer 持有副本。main 必须对每个请求做以下检查：
@@ -204,6 +224,8 @@ renderer 持有的明文比现在少，但它不能随意指定房间来读。
 **二、引擎 socket。** 由第 5 节覆盖：对密钥只写不读、只有本用户可访问、按写入者绑定连接。
 
 **日志与诊断：** 引擎的错误和诊断信息不得携带明文。
+
+**问题报告的诊断元数据：** 在桌面端从加密工作区提交问题报告时，可以上传原生引擎诊断：计数、事件距今的整分钟数、状态，以及每个 remote 最近一次错误的类别（取自固定列表），不含内容、密钥、token、ID、绝对时间或错误原文。错误类别属于状态类字段，在 owner 2026-11-30 批准的范围内，由协调会话于 2026-12-04 补充。由用户主动发送，发送前能看到实际发送的原文；默认勾选，一键即可去掉。服务端只对加密工作区接受这一种附件，并按严格的格式和大小上限校验（`@lody/cloud-api/native-engine-diagnostics`）。owner 于 2026-11-30 批准。
 
 ### 7. Roost
 
@@ -226,6 +248,22 @@ Roost 与 native 云同步**共存**。本设计里，两者都不迁移进对�
 
 把引擎编译成 WASM 不在本设计范围内。
 
+### 9. Prompt Shortcuts、Code Collab 文件索引和 Today 每日页
+
+owner 于 2026-12-05 在协调会话中决定：这三类数据在同一个开关下交给引擎，按这个顺序接入。它们的 stream 和格式都不变（第 1 节），所以 Web 和手机继续走旧路径，并且能互通。
+
+| 数据 | 房间 | 桌面和 daemon 上的接法 | 理由 |
+| --- | --- | --- | --- |
+| Prompt Shortcuts | Flock `<ws>:shortcut-index`、文档 `<ws>:shortcut:<body>`；只在本地的 Flock `shortcut-local:*` 和文档 `shortcut-working:*` | renderer 经主进程持有副本，和日程一样。引擎负责存储和同步，不再打开 renderer 那套独立的 shortcut repo、IndexedDB 和 Streams 连接。 | 数据小、在 renderer 里编辑；一台设备一个数据进程（第 2 节）。 |
+| Code Collab 文件索引 | Flock `<ws>:fi:<session>` 和 `<ws>:fis:<session>` | daemon 直接写引擎房间；renderer 按需经主进程读取行，不留副本。 | 只有 daemon 写，显示文件树时才读。 |
+| Today | 文档 `today-<user>-<date>`，stream `<ws>:td:<user>:<date>` | renderer 持有副本，和日程、预览评论一样。编辑器、光标和撤销留在 renderer 的 Loro 文档里。 | 富文本编辑需要本地文档；owner 接受 renderer 为此保留 JS 引擎。 |
+
+- **可见性不变。** 工作区所有成员都能读它的 Prompt Shortcuts 和 Today 每日页，加密工作区也一样。写入需要现有的写权限，主进程对每次提交都检查，不只依赖 renderer。
+- **本地专用房间不出本机。** Shortcut 的工作副本和发件账本不会到达任何 remote。
+- **文件索引保留期。** 180 天保留期由 SDK 的"房间过期"原语承担：过期房间在本地删除并停止同步，本地过期时间不超过 stream 自身的 TTL。这些房间照旧在 Flock 登记表里带 `expiresAt` 登记，不进文档目录（`e`/`m`）。
+- **Today 路由。** Today 房间保持文档 ID，所以 AAD 不变。把它映射到 stream 需要 SDK 提供一个通用路由规则：从尾部切出固定长度的一段。
+- **关闭开关**时和其他房间一样写回。Shortcuts 存在 daemon 写不到的 renderer 存储里，所以由 daemon 留下一个交接文件，renderer 合并一次；格式见[设计文档](../.agents/docs/native-workspace-meta.md)。
+
 ## SDK 原语
 
 按阻塞程度排序，名字是草案。SDK 中不出现 Lody 的领域概念。
@@ -240,6 +278,8 @@ Roost 与 native 云同步**共存**。本设计里，两者都不迁移进对�
 | S3 | 云同步、E2EE | 每个 remote 的快照上传策略：`{debounceMs, minBytes, maxBytes}`；由 Lody 推送的 `setSnapshotUpload(ns, allowed)` 开关；以及响应修复请求的 `uploadSnapshotNow(ns, room)`。快照字节必须与旧编码一致。 |
 | S4 | 云同步 | 远端导入永远不被本地 `docSchema` 拒绝。先验证，验证不通过才补这个原语。 |
 | E1 | E2EE | `dropNamespace(ns)`：排空、关闭，并持久删除命名空间的数据库和 outbox。删除持久完成后的回复即为完成确认。 |
+| R1 | 文件索引 | 房间过期：`setRoomExpiry(ns, room, expiresAt)`。过期房间在本地删除并停止同步；本地过期时间不超过 stream 的 TTL。 |
+| R2 | Today | 路由规则：把 `{rest}` 尾部固定长度的一段切成 `{head}` 和 `{tail}`。 |
 | N2 | — | 用流式实时传输（SSE 或 WebSocket）代替 long-poll。 |
 
 npm 发布版必须包含发布构建用到的全部原语。0.1.0 早于其中大部分原语。
@@ -248,12 +288,12 @@ npm 发布版必须包含发布构建用到的全部原语。0.1.0 早于其中�
 
 行数是 Lody 产品代码的粗略估计，不含 SDK。按 owner 决定 2，先上加密工作区。
 
-| 阶段 | 范围 | 验收 | 回滚 | 行数 |
-| ---- | ---- | ---- | ---- | ---- |
-| 0 | 证明格式一致；K0–K2、S1–S4、E1 合入并发版。 | keyring 封装的帧能在真实的 `@lody/e2ee-core` 里解封，core 封装的帧也能在 keyring 里解封。覆盖：Loro 和 Flock 的 update 与快照、轮换后读旧 epoch、暂停封装、事后被吊销的作者，以及篡改 AAD、文档或 epoch。另加产品客户端和服务端写入方录下的明文帧和加密帧。 | 不涉及。 | 约 400（测试） |
-| 1 | 桌面和 daemon 上的**加密**工作区，用独立开关控制。包括：同步核心（准入后配置 remote、token provider、实时订阅、接管旧存储、终止时排空）、安装与通知表、待清除标记的清理、renderer 读取检查。 | 私有仓库 E2E 加入 native 设备：persistence、snapshots、recovery、collaboration、canary 明文外泄审计；layer-B 的 `skew-convex-slow`（在线轮换）和 `transient-503`；native 桌面与 JS Web 设备混合；杀掉宿主和交接后重装；宿主不在线时移除成员。 | 关闭开关：旧存储从云端重新同步，未上传的行回写。 | 约 1700 |
-| 2 | 普通云工作区复用同一核心。 | 打开 native 跑 CLOUDSYNC-001 和 cloud journey；layer-B 的 WAN 配置；W6 时钟偏差；关闭后再打开开关。 | 同阶段 1。 | 约 500 |
-| 3 | 观察期后默认打开，再删除桌面和 daemon 的旧路径。Web 和手机不变。 | 完整的 `verify:release`。 | 回退发布。 | 净减少 |
+| 阶段 | 范围                                                                                                                                                                                         | 验收                                                                                                                                                                                                                                                        | 回滚                                                                                    | 行数           |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | -------------- |
+| 0    | 证明格式一致；K0–K2、S1–S4、E1 合入并发版。                                                                                                                                                  | keyring 封装的帧能在真实的 `@lody/e2ee-core` 里解封，core 封装的帧也能在 keyring 里解封。覆盖：Loro 和 Flock 的 update 与快照、轮换后读旧 epoch、暂停封装、事后被吊销的作者，以及篡改 AAD、文档或 epoch。另加产品客户端和服务端写入方录下的明文帧和加密帧。 | 不涉及。                                                                                | 约 400（测试） |
+| 1    | 桌面和 daemon 上的**加密**工作区，用独立开关控制。包括：同步核心（准入后配置 remote、token provider、实时订阅、接管旧存储、终止时排空）、安装与通知表、待清除标记的清理、renderer 读取检查。 | 私有仓库 E2E 加入 native 设备：persistence、snapshots、recovery、collaboration、canary 明文外泄审计；layer-B 的 `skew-convex-slow`（在线轮换）和 `transient-503`；native 桌面与 JS Web 设备混合；杀掉宿主和交接后重装；宿主不在线时移除成员。               | 关闭开关（环境变量，或 Cloud 构建上的远程开关）：旧存储从云端重新同步，未上传的行回写。 | 约 1700        |
+| 2    | 普通云工作区复用同一核心。                                                                                                                                                                   | 打开 native 跑 CLOUDSYNC-001 和 cloud journey；layer-B 的 WAN 配置；W6 时钟偏差；关闭后再打开开关。                                                                                                                                                         | 同阶段 1。                                                                              | 约 500         |
+| 3    | 观察期后默认打开，再删除桌面和 daemon 的旧路径。Web 和手机不变。`streams-crdt` 保留：presence、machine-monitor 和 prompt-suggestions 把它当临时通道使用。                                                                                                                             | 完整的 `verify:release`。                                                                                                                                                                                                                                   | 回退发布。                                                                              | 净减少         |
 
 私有仓库的测试工具目前还没有 native 设备角色，阶段 1 需要补上。
 
@@ -267,6 +307,7 @@ npm 发布版必须包含发布构建用到的全部原语。0.1.0 早于其中�
   - 2026-11-20 转达的 owner 方向：E2EE 优先、Roost 将成默认、权限本地验证、不改格式、可用性优先。
   - owner 于 2026-11-20 在主控会话中给出决定 1–4，记录在 [#2955](https://github.com/LodyAI/Lody/pull/2955)。
   - owner 于 2026-11-20 批准上一修订（`f4bd8d1c0`，[批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)）。
+  - 第 9 节：owner 于 2026-12-05 在协调会话中的决定（三类数据、接法和 Shortcuts 的可见性），owner 于 2026-12-06 批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#原生引擎-prompt-shortcutscode-collab-与-today)）。
 - **已检查**：
   - native 实现栈：draft PR #2902–#2942（顶层 `native-desktop-acceptance-fixes` @ `840f6d05`），以及设计文档 `.agents/docs/native-workspace-meta.md`。
   - loro-dev/loro-repo `main` @ `ad97aa3`：

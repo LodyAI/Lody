@@ -22,8 +22,9 @@ Cloud auth callbacks reject credential failures; undefined permits anonymous tra
 
 - History tolerates unknown string item types without rewriting or blocking unrelated writes.
   Keep known-type guards and input parsing; test: `tests/session-doc-forward-compat.test.ts`.
-- `createSessionMirror` owns renderer/CLI history through one `HistoryWriter`, including
+- `createSessionMirror` owns a local replica's history through one `HistoryWriter`, including
   legacy callbacks. No raw history writes or second writer; read flags never change ownership.
+  Replica-less native documents: [session-data scope](src/session-data/AGENTS.md).
 - Writer and Loro reader id lookups (`locate`, every copy for `updateCopies`, progress
   cards, `readTurn`) use the per-document index in `history-id-index.ts`. One scan
   builds it and synchronous Loro events keep it exact; it answers nothing inside a
@@ -76,6 +77,7 @@ Cloud auth callbacks reject credential failures; undefined permits anonymous tra
   exists and no storage schema or write validation depends on it.
 - Subagent events must preserve run identity and root ownership.
 - External host inputs carry `kind: "external"` `author` metadata on queue and history rows.
+- `src/session-agent-switch.ts` is the sole authority for agent identity comparison and switch boundaries (hydrated `agent_switched` notices and unhydrated `agent-switched:<turnId>` rows); `replay-prompt-builder.ts` produces bounded cross-provider replays (stripping thoughts and raw tool output without prose secret redaction), automatically downgrades `resume` replay when history crosses an `agent_switched` boundary, and `sessionAgentSwitch` in `MachineMeta.protocolCapabilities` gates per-turn `agentConfigId`.
 
 Missing-history acknowledgements are exact-ID receipts; only the serialized host watcher adds them. `isMissingHistoryUserTurn`
 reads the retained map and legacy scalar; new activation must not clear old acknowledgements.
@@ -142,3 +144,5 @@ Encrypted attachment manifests contain secret per-file keys and belong only in p
 Native `local_attachment` inputs require exact submission scope and explicit inheritance. Never backfill or silently discard them. [Contract](../../.agents/docs/cli-lib-session-files.md#native-local-references).
 
 Shortcut sync preserves handled token/auth causes through SDK refresh, rather than producing new generic exceptions; [diagnostic ownership](../../.agents/notes/implemented/bug-fix/2026-11-17-shortcut-token-retry-diagnostics.md) remains with the client operation.
+
+Session visibility rules live in `session-visibility.ts`; the renderer and Electron main share them.

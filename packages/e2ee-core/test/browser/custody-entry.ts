@@ -658,10 +658,8 @@ export async function invoke(action: string) {
                   context = {
                     genesis: Result.getOrThrow(Protocol.Bytes.genesisHash(bytes(v.genesis))),
                     epoch: Result.getOrThrow(Protocol.Bytes.epochNumber(v.epoch)),
-                    sender: Result.getOrThrow(Protocol.Bytes.signingPublicKey(bytes(v.sender))),
-                    recipient: Result.getOrThrow(
-                      Protocol.Bytes.signingPublicKey(bytes(v.recipient))
-                    ),
+                    sender: Result.getOrThrow(Protocol.Bytes.deviceId(bytes(v.sender))),
+                    recipient: Result.getOrThrow(Protocol.Bytes.deviceId(bytes(v.recipient))),
                   };
                 const key = yield* Protocol.openEpochKeyHpke(
                   device.encryption,

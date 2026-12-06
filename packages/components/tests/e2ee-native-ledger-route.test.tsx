@@ -143,10 +143,7 @@ vi.mock('@/components/pages/e2ee-ledger-audit', () => ({
   E2eeLedgerAudit: ({ workspaceId }: { workspaceId: string }) =>
     fixture.showTools ? createElement('aside', { 'data-audit': workspaceId }) : null,
 }));
-import {
-  saveE2eeGenesisPin,
-  readObservedLedgerCheckpoint,
-} from '../src/lib/e2ee-workspace-storage';
+import { saveE2eeGenesisPin, readObservedLedgerTip } from '../src/lib/e2ee-workspace-storage';
 import { Route } from '../src/routes/workspace/e2ee/$workspaceId';
 import { E2eeWorkspaceConsole } from '../src/components/pages/e2ee-workspace-console';
 import { writePreferredWorkspaceSlug } from '../src/lib/workspace';
@@ -1886,12 +1883,12 @@ it('never publishes an invalid ledger export received after a live hint', async 
   const Component = Route.options.component as () => ReturnType<typeof createElement>;
   try {
     await act(async () => root.render(createElement(Component)));
-    const checkpoint = readObservedLedgerCheckpoint(localStorage, 'account', workspaceId);
+    const checkpoint = readObservedLedgerTip(localStorage, 'account', workspaceId);
     await act(async () => f.notify(3));
     expect(renderedRoles()).toBe('owner');
     expect(fixture.management).toBeUndefined();
     expect(container.querySelector('[data-control-state]')?.textContent).toBe('failed');
-    expect(readObservedLedgerCheckpoint(localStorage, 'account', workspaceId)).toEqual(checkpoint);
+    expect(readObservedLedgerTip(localStorage, 'account', workspaceId)).toEqual(checkpoint);
     expect(f.readers()).toBe(1);
   } finally {
     await act(async () => root.unmount());
@@ -1989,7 +1986,7 @@ it.each(['unavailable', 'invalid-state'] as const)(
     const Component = Route.options.component as () => ReturnType<typeof createElement>;
     try {
       await act(async () => root.render(createElement(Component)));
-      const checkpoint = readObservedLedgerCheckpoint(localStorage, 'account', workspaceId);
+      const checkpoint = readObservedLedgerTip(localStorage, 'account', workspaceId);
       expect(checkpoint?.length).toBe(3);
       rejectRead = true;
       await act(async () => {
@@ -2001,9 +1998,7 @@ it.each(['unavailable', 'invalid-state'] as const)(
       expect(container.querySelector('[data-control-state]')?.textContent).toBe('failed');
       expect(fixture.management).toBeUndefined();
       expect(renderedRoles()).toBe('member,owner');
-      expect(readObservedLedgerCheckpoint(localStorage, 'account', workspaceId)).toEqual(
-        checkpoint
-      );
+      expect(readObservedLedgerTip(localStorage, 'account', workspaceId)).toEqual(checkpoint);
     } finally {
       await act(async () => root.unmount());
       await act(async () => f.drain.resolve());

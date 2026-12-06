@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { describe, expect, it } from 'vitest';
 import { Deferred, Effect, Fiber, Result } from 'effect';
 import * as Protocol from '@lody/e2ee-core/protocol';
@@ -164,7 +165,10 @@ describe('signed machine bindings and current-only state', () => {
       expect(before.inspectState().devices.size).toBe(1);
     }
     expect(
-      ok(extend(before, original)).inspectState().devices.get(id(oldMachine.publicKey))?.machineId
+      deviceByTransportKey(
+        ok(extend(before, original)).inspectState(),
+        oldMachine.publicKey.toBytes()
+      )?.machineId
     ).toBe('machine');
   });
 
@@ -178,15 +182,17 @@ describe('signed machine bindings and current-only state', () => {
       replaces: oldMachine,
     });
     for (const source of sources) {
-      expect(source.inspectState().devices.get(id(oldMachine.publicKey))?.machineId).toBe(
-        'machine'
-      );
+      expect(
+        deviceByTransportKey(source.inspectState(), oldMachine.publicKey.toBytes())?.machineId
+      ).toBe('machine');
       expect(Result.isFailure(extend(source, record(source, otherMachine, machine)))).toBe(true);
       const replaced = ok(extend(source, original));
-      expect(replaced.inspectState().devices.has(id(oldMachine.publicKey))).toBe(false);
-      expect(replaced.inspectState().devices.get(id(replacement.publicKey))?.machineId).toBe(
-        'machine'
+      expect(!!deviceByTransportKey(replaced.inspectState(), oldMachine.publicKey.toBytes())).toBe(
+        false
       );
+      expect(
+        deviceByTransportKey(replaced.inspectState(), replacement.publicKey.toBytes())?.machineId
+      ).toBe('machine');
       expect(
         ok(Protocol.contentPermissions(replaced, replacement.publicKey)).mayWriteDocument
       ).toBe(true);
@@ -315,9 +321,9 @@ describe('signed machine bindings and current-only state', () => {
           const admitted = ok(
             extend(before, yield* Protocol.signLedgerRecord(proposal, owner.ledgerSigner))
           );
-          expect(admitted.inspectState().devices.get(id(oldMachine.publicKey))?.machineId).toBe(
-            'original-machine'
-          );
+          expect(
+            deviceByTransportKey(admitted.inspectState(), oldMachine.publicKey.toBytes())?.machineId
+          ).toBe('original-machine');
         })
       )
     );

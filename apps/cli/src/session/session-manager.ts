@@ -40,6 +40,7 @@ import {
   ACPSessionId,
   type AcpSessionNotification,
   type AgentConfigCliType,
+  type AgentType,
   type MessageContent,
   SessionStatusFactory,
   MachineId,
@@ -253,6 +254,11 @@ export interface ISession {
   getAcpCapabilities?(): AcpCapabilitiesResult | null;
   getAcpCapabilitySourceVersion?(): string | null;
   getProviderBinding?(): import('./automation-observations').ProviderBinding | undefined;
+  getAgentIdentity?(): {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: AgentType;
+  };
   getMemoryBinding?(): SessionConfig['memory'];
   getMcpServerIds?(): Readonly<SessionConfig['mcpServerIds']>;
   getMcpMount?(): SessionMcpMount | undefined;
@@ -1136,7 +1142,6 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
                 ? {
                     runtime_version: runtimeDiagnostics.version,
                     platform_arch: runtimeDiagnostics.platformArch,
-                    runtime_base_host: runtimeDiagnostics.runtimeBaseHost,
                     proxy_env_present: runtimeDiagnostics.proxyEnvPresent,
                     proxy_configured_for_runtime_url:
                       runtimeDiagnostics.proxyConfiguredForRuntimeUrl,

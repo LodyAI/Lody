@@ -79,7 +79,9 @@ describe('authorization-state digest (formats-v1 §6)', () => {
         devicesRoot: merkleTreeHash(point.devicesLeaves.map(unhex)),
         closedJoinsRoot: merkleTreeHash(point.closedJoinsLeaves.map(unhex)),
         epochsRoot: unhex(point.epochsRoot),
+        cloudMachinesRoot: merkleTreeHash([]),
       };
+      expect(hex(roots.cloudMachinesRoot)).toBe(point.cloudMachinesRoot);
       expect(hex(roots.membershipsRoot)).toBe(point.membershipsRoot);
       expect(hex(roots.devicesRoot)).toBe(point.devicesRoot);
       expect(hex(roots.closedJoinsRoot)).toBe(point.closedJoinsRoot);
@@ -378,6 +380,7 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
             new Uint8Array(32),
             new Uint8Array(0),
             new Uint8Array(0),
+            ...Array.from({ length: 5 }, () => new Uint8Array(0)),
           ])
         )
       );

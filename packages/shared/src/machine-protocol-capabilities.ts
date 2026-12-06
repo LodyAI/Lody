@@ -46,6 +46,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectBranchListing: 'localProjectBranchListing',
   providerSetup: 'providerSetup',
   schedules: 'schedules',
+  managedCloudSchedules: 'managedCloudSchedules',
   sessionAutomations: 'sessionAutomations',
   remoteAutomationControl: 'remoteAutomationControl',
   preparedSessionInput: 'preparedSessionInput',
@@ -90,6 +91,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
   sessionTitleRegeneration: 'sessionTitleRegeneration',
+  sessionAgentSwitch: 'sessionAgentSwitch',
 } as const;
 
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
@@ -157,12 +159,16 @@ const SCHEDULED_MESSAGES_PROTOCOL_VERSION = 3;
 // v4 supports optional per-schedule `mcpServerIds` selection on `ScheduleDefinition`.
 const SCHEDULE_MCP_PROTOCOL_VERSION = 4;
 export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_MCP_PROTOCOL_VERSION;
+export const MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION = 1;
 export const PREPARED_SESSION_INPUT_PROTOCOL_VERSION = 1;
 export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION = 1;
 export const LOCAL_FILE_RESOURCES_PROTOCOL_VERSION = 1;
 export const ACP_PROTOCOL_AUTHENTICATION_VERSION = 2;
-export const PREVIEW_CONTROL_PROTOCOL_VERSION = 1;
+/** v1: dedicated preview-control handshake. v2: direct workspace Web preview create/status/revoke without handshake. */
+export const PREVIEW_CONTROL_HANDSHAKE_PROTOCOL_VERSION = 1;
+export const PREVIEW_CONTROL_DIRECT_WEB_PROTOCOL_VERSION = 2;
+export const PREVIEW_CONTROL_PROTOCOL_VERSION = PREVIEW_CONTROL_DIRECT_WEB_PROTOCOL_VERSION;
 export const IOS_SIMULATOR_PROTOCOL_VERSION = 1;
 export const IOS_SIMULATOR_CONTROLS_PROTOCOL_VERSION = 2;
 export const PI_EXTENSIONS_PROTOCOL_VERSION = 1;
@@ -192,6 +198,8 @@ export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
 /** Daemon answers `session/generate-title` to draft a title from recent session history. */
 export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
+/** Daemon supports switching to another Agent Config on the same machine for the next turn. */
+export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 
 type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -309,6 +317,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     LOCAL_PROJECT_BRANCH_LISTING_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.providerSetup]: PROVIDER_SETUP_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.schedules]: SCHEDULES_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.managedCloudSchedules]: MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAutomations]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.preparedSessionInput]: PREPARED_SESSION_INPUT_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.messageQuotes]: MESSAGE_QUOTES_PROTOCOL_VERSION,
@@ -356,6 +365,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2]: RPC_SECRET_V2_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch]: SESSION_AGENT_SWITCH_PROTOCOL_VERSION,
 };
 
 /**
@@ -510,14 +520,25 @@ export function machineSupportsSubagentEvents(
   );
 }
 
-/** Whether the daemon supports the dedicated Quick Tunnel control handshake. */
+/** Whether the daemon supports Quick Tunnel remote preview control (v1+ handshake or v2 direct Web preview). */
 export function machineSupportsPreviewControlProtocol(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.previewControl,
-    PREVIEW_CONTROL_PROTOCOL_VERSION
+    PREVIEW_CONTROL_HANDSHAKE_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon accepts Web preview create/status/revoke directly over workspace RPC without a proof handshake. */
+export function machineSupportsDirectWebPreviewControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.previewControl,
+    PREVIEW_CONTROL_DIRECT_WEB_PROTOCOL_VERSION
   );
 }
 
@@ -635,6 +656,17 @@ export function machineSupportsSchedulesProtocol(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.schedules,
     SCHEDULES_PROMPT_PROTOCOL_VERSION
+  );
+}
+
+/** Whether a managed cloud machine daemon claims and runs workspace-member schedules. */
+export function machineSupportsManagedCloudSchedules(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.managedCloudSchedules,
+    MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION
   );
 }
 
@@ -892,5 +924,15 @@ export function machineSupportsSessionTitleRegeneration(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration,
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionAgentSwitch(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
+    SESSION_AGENT_SWITCH_PROTOCOL_VERSION
   );
 }

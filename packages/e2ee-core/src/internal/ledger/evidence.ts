@@ -13,7 +13,7 @@ import type { NativeSignatureError } from '../foundation/signature';
 import { verifyCompositeSync } from '../crypto/composite-signature';
 import type { DeviceKeyBundle } from '../crypto/device-keys';
 import type { DeviceKeySigner } from '../crypto/device-signer';
-import { verifyDeviceP384Sync } from '../crypto/p384';
+import { verifyDeviceSignature } from '../crypto/p384';
 import { LedgerError } from './errors';
 import { encodeMachineId } from './machine-id';
 import {
@@ -37,6 +37,8 @@ import {
 export const JOIN_EVIDENCE_DOMAIN = domain('join-evidence/v1');
 /** Domain of device-admission evidence (tag 4). */
 export const DEVICE_EVIDENCE_DOMAIN = domain('possess/v3');
+/** Domain of cloud-machine admission evidence (tag 14). */
+export const CLOUD_MACHINE_EVIDENCE_DOMAIN = domain('possess-cloud/v1');
 const DIGEST_DOMAIN = domain('possess-evidence/v1');
 
 /** Fields of tag 1 evidence, equal field by field to the admission record. */
@@ -55,6 +57,14 @@ export interface DeviceEvidenceFields {
   readonly keyBundle: DeviceKeyBundle;
   /** Required exactly for machines. */
   readonly machineId?: string;
+}
+
+/** Fields of tag 14 evidence, equal byte for byte to the workspace and the admission record. */
+export interface CloudMachineEvidenceFields {
+  readonly genesis: Bytes.GenesisHash;
+  readonly keyBundle: DeviceKeyBundle;
+  /** Strict UTF-8, 1..256 bytes, never normalized. */
+  readonly machineId: string;
 }
 
 const lift = <A>(result: Result.Result<A, { readonly code: LedgerError['code'] }>) =>
@@ -86,6 +96,16 @@ function deviceBody(fields: DeviceEvidenceFields): Result.Result<CborValue, Ledg
       ...machine,
     ];
   });
+}
+
+function cloudMachineBody(
+  fields: CloudMachineEvidenceFields
+): Result.Result<CborValue, LedgerError> {
+  return Result.map(encodeMachineId(fields.machineId), (machineId) => [
+    fields.genesis.toBytes(),
+    keyBundleCbor(fields.keyBundle),
+    machineId,
+  ]);
 }
 
 /** `possessionDigest = SHA-256("lody-e2ee/possess-evidence/v1\0" || evidence)`. */
@@ -138,6 +158,19 @@ export const signDeviceEvidence = (
     (body) => sign(signer, DEVICE_EVIDENCE_DOMAIN, body)
   );
 
+/** The cloud machine's own tag 14 evidence (`possess-cloud/v1`) over its key bundle. */
+export const signCloudMachineEvidence = (
+  signer: DeviceKeySigner,
+  fields: Omit<CloudMachineEvidenceFields, 'keyBundle'>
+): Effect.Effect<
+  { readonly evidence: Uint8Array; readonly possessionDigest: Bytes.PossessionDigest },
+  LedgerError | ContentError
+> =>
+  Effect.flatMap(
+    Effect.fromResult(cloudMachineBody({ ...fields, keyBundle: signer.keyBundle })),
+    (body) => sign(signer, CLOUD_MACHINE_EVIDENCE_DOMAIN, body)
+  );
+
 function verify(
   evidence: unknown,
   evidenceDomain: Uint8Array,
@@ -154,7 +187,7 @@ function verify(
     const expectedBytes = yield* lift(encodeEvidenceCbor(expectedBody));
     if (!bytesEqual(bodyBytes, expectedBytes)) return yield* Result.fail(proofFailure());
     yield* Result.mapError(
-      verifyDeviceP384Sync(keyBundle.signingPublicKey, evidenceDomain, bodyBytes, root[1]),
+      verifyDeviceSignature(keyBundle.signingPublicKey, evidenceDomain, bodyBytes, root[1]),
       () => proofFailure()
     );
     yield* Result.mapError(
@@ -186,6 +219,26 @@ export function verifyDeviceEvidence(
 ): Result.Result<void, LedgerError | NativeSignatureError> {
   return Result.flatMap(deviceBody(expected), (body) =>
     verify(evidence, DEVICE_EVIDENCE_DOMAIN, body, expected.keyBundle, expected.possessionDigest)
+  );
+}
+
+/**
+ * Verifies tag 14 evidence byte for byte against the workspace genesis and the record's
+ * `keyBundle`, `machineId` and `possessionDigest`, plus both signatures. The approving
+ * Owner/Admin and the hosted backend both run it before admission.
+ */
+export function verifyCloudMachineEvidence(
+  evidence: unknown,
+  expected: CloudMachineEvidenceFields & { readonly possessionDigest: Bytes.PossessionDigest }
+): Result.Result<void, LedgerError | NativeSignatureError> {
+  return Result.flatMap(cloudMachineBody(expected), (body) =>
+    verify(
+      evidence,
+      CLOUD_MACHINE_EVIDENCE_DOMAIN,
+      body,
+      expected.keyBundle,
+      expected.possessionDigest
+    )
   );
 }
 
@@ -237,8 +290,8 @@ export function decodeMemberEvidence(evidence: unknown): Result.Result<
 }
 
 /**
- * Whether `evidence` may accompany `record` on an append: an admission (tag 1
- * or tag 4) requires the exact evidence whose digest is its `possessionDigest`;
+ * Whether `evidence` may accompany `record` on an append: an admission (tag 1,
+ * 4 or 14) requires the exact evidence whose digest is its `possessionDigest`;
  * every other record carries none. This checks the binding only; the writer
  * still verifies the evidence signatures and fields.
  */
@@ -252,7 +305,7 @@ export function checkAdmissionEvidence(
     const digest =
       op?.type === 'admitMember'
         ? op.request.possessionDigest
-        : op?.type === 'admitDevice'
+        : op?.type === 'admitDevice' || op?.type === 'admitCloudMachine'
           ? op.possessionDigest
           : undefined;
     if (!digest) return evidence === null ? undefined : yield* Result.fail(proofFailure());

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { useVisibleSessionMetas } from '../src/hooks/use-visible-session-metas';
-import { act, type ReactNode } from 'react';
+import { act, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider } from 'jotai';
 import {
@@ -30,11 +30,13 @@ import {
   TOUR_AGENT_CONFIG_ID,
   TOUR_MACHINE_ID,
   buildTourMachine,
+  buildTourAgentConfig,
 } from '../src/components/onboarding/tour/tour-fixtures';
 import { runtimeAtom } from '../src/atoms/runtime';
 import { runtimeInitializingAtom } from '../src/atoms/control-connection';
 import { localProbeAttemptedAtom, localProbeResultAtom } from '../src/atoms/local-probe';
 import {
+  agentConfigMetaCacheAtom,
   docMetaCacheReadyAtom,
   docMetaCacheScopeAtom,
   machineMetaCacheAtom,
@@ -43,6 +45,8 @@ import {
 import { LoroRepo } from 'loro-repo';
 import {
   getMachineRoomId,
+  getAgentConfigRoomId,
+  type AgentConfigId,
   getSessionRoomId,
   readSessionOperationTargets,
   isLoroRepoDocDeleted,
@@ -58,6 +62,7 @@ import { StableSessionContext } from '../src/hooks/useStableSession';
 import { initI18n } from '../src/i18n';
 import {
   buildChatLandingDraftKey,
+  firstChatIntentAtom,
   buildChatLandingSurfaceDraftKey,
   chatLandingDraftSessionIdAtomFamily,
   chatLandingPendingFilesAtomFamily,
@@ -65,7 +70,10 @@ import {
 } from '../src/atoms/chat-landing-draft';
 import { chatLandingSessionStateAtomFamily } from '../src/atoms/local-storage-cache';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
-import { writeChatLandingDefaults } from '../src/lib/chat-landing-defaults';
+import {
+  readChatLandingDefaults,
+  writeChatLandingDefaults,
+} from '../src/lib/chat-landing-defaults';
 import type { WorkspaceWriter } from '../src/providers/workspace-writer';
 
 vi.hoisted(() => {
@@ -91,6 +99,7 @@ vi.mock('../src/components/chat/chat-landing-view', () => ({
       {props.topSelector}
       <textarea
         aria-label="New chat"
+        placeholder={props.compactPlaceholderName ?? undefined}
         id={props.promptId}
         value={props.submissionPending ? '' : props.promptValue}
         onChange={(event) => props.onPromptChange(event.target.value)}
@@ -498,6 +507,157 @@ it('desktop sidebar read-only pin and unread actions reach the checked preferenc
 });
 
 const PAGE_DRAFT_KEY = buildChatLandingDraftKey(TOUR_USER_ID, TOUR_WORKSPACE_SLUG);
+function RemountableComposer() {
+  const [key, setKey] = useState(0);
+  return (
+    <>
+      <button data-remount onClick={() => setKey((k) => k + 1)}>
+        Reopen composer
+      </button>
+      <ChatLanding key={key} workspaceSlug={TOUR_WORKSPACE_SLUG} />
+    </>
+  );
+}
+it.each(['', 'Existing question'])(
+  'opens setup target without replacing workspace defaults or draft %j',
+  async (prompt) => {
+    const agentId = 'configured-sorbet' as AgentConfigId;
+    const machineId = 'configured-machine' as typeof TOUR_MACHINE_ID;
+    const { store } = await renderLanding(
+      (store) => {
+        store.set(localProbeResultAtom, {
+          ok: true,
+          machineId,
+          workspaceId: TOUR_WORKSPACE_ID,
+        });
+        const original = buildTourAgentConfig(DEFAULT_TOUR_IDENTITY);
+        store.set(agentConfigMetaCacheAtom, {
+          ...store.get(agentConfigMetaCacheAtom),
+          [getAgentConfigRoomId(agentId)]: {
+            ...original,
+            machineId,
+            id: agentId,
+            name: 'Configured Lody Agent',
+            agentType: 'sorbet',
+          },
+        });
+        store.set(machineMetaCacheAtom, {
+          [getMachineRoomId(machineId)]: {
+            ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+            id: machineId,
+            ownerUserId: TOUR_USER_ID,
+          },
+          [getMachineRoomId(TOUR_MACHINE_ID)]: {
+            ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+            ownerUserId: TOUR_USER_ID,
+          },
+        });
+        writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+          contextType: 'chat',
+          machineId: TOUR_MACHINE_ID,
+          agentId: TOUR_AGENT_CONFIG_ID,
+        });
+        store.set(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY), {
+          prompt,
+          pastedTextDrafts: [],
+          mentionRanges: [],
+        });
+      },
+      'chat',
+      <RemountableComposer />
+    );
+    await act(async () =>
+      store.set(firstChatIntentAtom, {
+        workspaceId: TOUR_WORKSPACE_ID,
+        machineId,
+        agentId,
+      })
+    );
+    expect(store.get(firstChatIntentAtom)).toBeNull();
+    expect(readChatLandingDefaults(TOUR_WORKSPACE_ID)?.agentId).toBe(TOUR_AGENT_CONFIG_ID);
+    expect(container.querySelector('textarea')?.placeholder).toBe(
+      prompt ? DEFAULT_TOUR_IDENTITY.agentName : 'Configured Lody Agent'
+    );
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-remount]')!.click());
+    expect(container.querySelector('textarea')?.placeholder).toBe(
+      prompt ? DEFAULT_TOUR_IDENTITY.agentName : 'Configured Lody Agent'
+    );
+    expect(readChatLandingDefaults(TOUR_WORKSPACE_ID)).toMatchObject({
+      agentId: TOUR_AGENT_CONFIG_ID,
+      machineId: TOUR_MACHINE_ID,
+    });
+    expect(container.querySelector('textarea')?.value).toBe(prompt);
+  }
+);
+
+it('a setup-target draft in the local context selects a project on the configured machine', async () => {
+  const agentId = 'configured-sorbet' as AgentConfigId;
+  const machineId = 'configured-machine' as typeof TOUR_MACHINE_ID;
+  const { store } = await renderLanding(
+    (store) => {
+      store.set(localProbeResultAtom, {
+        ok: true,
+        machineId,
+        workspaceId: TOUR_WORKSPACE_ID,
+      });
+      const original = buildTourAgentConfig(DEFAULT_TOUR_IDENTITY);
+      store.set(agentConfigMetaCacheAtom, {
+        ...store.get(agentConfigMetaCacheAtom),
+        [getAgentConfigRoomId(agentId)]: {
+          ...original,
+          machineId,
+          id: agentId,
+          name: 'Configured Lody Agent',
+          agentType: 'sorbet',
+        },
+      });
+      const withoutProjects = (id: string) => ({
+        ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+        id,
+        ownerUserId: TOUR_USER_ID,
+        localProjects: {},
+      });
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: withoutProjects(machineId),
+        [getMachineRoomId(TOUR_MACHINE_ID)]: withoutProjects(TOUR_MACHINE_ID),
+      });
+      writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+        contextType: 'local',
+        machineId: TOUR_MACHINE_ID,
+        agentId: TOUR_AGENT_CONFIG_ID,
+      });
+      store.set(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY), {
+        prompt: '',
+        pastedTextDrafts: [],
+        mentionRanges: [],
+      });
+    },
+    'chat'
+  );
+  await act(async () =>
+    store.set(firstChatIntentAtom, {
+      workspaceId: TOUR_WORKSPACE_ID,
+      machineId,
+      agentId,
+    })
+  );
+  for (let i = 0; i < 5; i++) await act(async () => {});
+  expect(store.get(firstChatIntentAtom)).toBeNull();
+  const machine = buildTourMachine(DEFAULT_TOUR_IDENTITY);
+  await act(async () =>
+    store.set(machineMetaCacheAtom, {
+      ...store.get(machineMetaCacheAtom),
+      [getMachineRoomId(machineId)]: {
+        ...machine,
+        id: machineId,
+        ownerUserId: TOUR_USER_ID,
+      },
+    })
+  );
+  for (let i = 0; i < 5; i++) await act(async () => {});
+  const row = container.querySelector('[data-unified-project-row]');
+  expect(row?.textContent ?? '').toContain(DEFAULT_TOUR_IDENTITY.projectName);
+});
 const SURFACE_DRAFT_KEY = buildChatLandingSurfaceDraftKey(
   TOUR_USER_ID,
   'today-convert',

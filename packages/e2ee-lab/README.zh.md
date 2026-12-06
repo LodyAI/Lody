@@ -144,7 +144,7 @@ Control 复用具体 SDK adapter 同次验证的 genuine view，不再重放同�
 ## 尚未完成的边界
 
 - 生产 checkpoint 资格的取得；当前合成宿主已持久保存验证原件／checkpoint，并能续做创建与丢 ACK 间隙。
-- 内容快照的生产资格来源及历史保留政策；当前 content v0 字段认证精确续读位置。
+- 内容快照的生产资格来源及历史保留政策；当前 content v1 字段认证精确续读位置。
 - 恢复库及生产／原生候选保护。
 - 完整对抗／持续协作探索。原输入 replay／缩减、原密文读取及后端／旧钥攻击测量各有明确覆盖；不承诺重新加密得到相同密文。
 - 比较 note 的权威、严格 freshness B、原生存钥和产品接线。
@@ -168,13 +168,22 @@ P09 日志及接收器唯一 installed 存储；文档每次从真实账本选�
 metadata 不能选择权限。重开仍需相同显式起点和独立预期终点。读取启动无需重放旧前缀；
 P09 写入仍独立验证全历史。生产资格取得和 snapshot-only P09 写入尚未完成。
 
+## 检查点快照与加入
+
+control gateway 在每个 tag 13 检查点 CAS 之前用 `buildSnapshotArchive(view)` 构建快照，
+把 manifest 和分块按 `(genesis, stateDigest)` 存进自己的 `snapshotPath` SQLite；构建或存储失败即拒绝追加。
+宿主按 cloud-api 快照路由提供读取，使用 Lab bearer 凭据（Lab 没有单独的账户会话），`workspaceId` 为 genesis hex。
+只有已提交检查点携带该摘要时才提供对应行；恢复设备一律拒绝，已撤销的绑定设备只能读取其失效记录之前的检查点。
+Lab 没有按位置分页的 `history`；`labJoinSource` 把 Durable Streams control 读取和快照路由适配为 `LedgerJoinSource`，
+`nextOffset` 由 Riverrun 字节偏移推算，再由 feed 验证。`makeLabLedgerClient({ join })` 从 `joinFromAnchor` 检查点起点打开 `LedgerFeed`。
+
 ## 当前快照与原子移除消费者
 
 文档配置显式 `snapshotUpload: true` 才开放 `uploadSnapshot(id)`。Lab 调用已发布
 SDK 标为 internal 的 `uploadSnapshotForTesting`，不是产品公开上传 API。Provider header4
-仅为 `[4]`；content v0 在签名公钥后紧接 u16be 字节长度和原样 ASCII 续读位置，
-完整字段进入签名与 AEAD。四种文档 purpose 共用文档叶，docEpoch=0；update 的 content-frame
-开销保持 143 字节，快照另加2 字节及 offset 字节数。网关核对不晚于 native head 的真实记录边界，
+仅为 `[4]`；content v1 在 32 字节 `signerDeviceId` 后紧接 u16be 字节长度和原样 ASCII 续读位置，
+完整字段进入设备 P-384 签名与 AEAD。四种文档 purpose 共用文档叶，docEpoch=0；update 的 content-frame
+开销为 175 字节（96 字节 P-384 签名），快照另加2 字节及 offset 字节数。网关核对不晚于 native head 的真实记录边界，
 不解释调用方不透明 offset；接收方解密后对比精确位置，native 文档与 cursor 原子保存。
 [三角色计划](test/plan-snapshot.test.ts) 实际消费 Loro／Flock 快照加 tail，篡改响应位置时
 不推进持久状态，再通过新的真实 bootstrap 恢复；native 保留策略与普通读取410都保持原样。

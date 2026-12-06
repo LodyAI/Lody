@@ -1,8 +1,11 @@
-import { Result, Schema } from 'effect';
+import { Effect, Result, Schema } from 'effect';
 import * as Bytes from '../internal/foundation/bytes';
 import { keyId } from '../internal/foundation/identifiers';
 import { verifyCompositeSync } from '../internal/crypto/composite-signature';
 import { deviceIdOf, type DeviceKeyBundle } from '../internal/crypto/device-keys';
+import type { DeviceKeySigner } from '../internal/crypto/device-signer';
+import { verifyP384Sync } from '../internal/crypto/p384';
+import { ContentError, ValidationError } from '../internal/foundation/errors';
 import { authenticateEpochEnvelopeSignature } from '../internal/keys/envelope';
 import { fromHex } from '../internal/keys/reports';
 import {
@@ -32,7 +35,7 @@ export const EpochStagedGroupKeyDto = Schema.Struct({
 });
 export type EpochStagedGroupKeyDto = typeof EpochStagedGroupKeyDto.Type;
 
-/** Wire form of one staged envelope. @category Staging wire contract */
+/** Wire form of one staged envelope; `recipient` is the recipient deviceId. @category Staging wire contract */
 export const EpochStagedEnvelopeDto = Schema.Struct({ recipient: Hash, frameHex: Hex(2048) });
 export type EpochStagedEnvelopeDto = typeof EpochStagedEnvelopeDto.Type;
 
@@ -49,10 +52,15 @@ export const EpochStagedGroupDto = Schema.Struct({
 });
 export type EpochStagedGroupDto = typeof EpochStagedGroupDto.Type;
 
-/** A request's device-possession proof (not an account or ledger authorization). @category Staging wire contract */
+/**
+ * A request's device-possession proof (not an account or ledger authorization):
+ * the signer's deviceId and its 96-byte P-384 signature as lowercase hex.
+ *
+ * @category Staging wire contract
+ */
 export const EpochStagingRequestProofDto = Schema.Struct({
   signer: Hash,
-  signature: Schema.String,
+  signature: Schema.String.check(Schema.isPattern(/^[0-9a-f]{192}$/)),
 });
 export type EpochStagingRequestProofDto = typeof EpochStagingRequestProofDto.Type;
 
@@ -103,30 +111,94 @@ export const decodeEpochStagedGroupKey = (
     return yield* ownEpochStagedGroupKey(dto);
   });
 
+/** A stage or delete request a device signs; see {@link epochStagingRequestSigningBytes}. @category Staging wire contract */
+export type EpochStagingRequest =
+  | {
+      readonly operation: 'stage';
+      readonly workspaceId: string;
+      readonly group: EpochStagedGroupDto;
+    }
+  | {
+      readonly operation: 'delete';
+      readonly workspaceId: string;
+      readonly key: EpochStagedGroupKeyDto;
+      readonly occupied: { readonly epoch: number; readonly commitment: string };
+    };
+
+const STAGING_REQUEST_DOMAIN = new TextEncoder().encode('lody-e2ee/epoch-staging-request/v2\0');
+
 /**
- * Exact bytes a device signs to stage or delete a group. `scope` is the
- * backend's own identifier for the workspace (for Lody Cloud, the workspace
- * id). Fixed tuples avoid property-order and separator aliases; credentials and
- * the signature itself are excluded. Stage binds every original byte.
+ * Exact bytes a device signs to stage or delete a group (formats-v1 §15):
+ * `"lody-e2ee/epoch-staging-request/v2\0" || utf8(JSON.stringify(tuple))`.
+ * `workspaceId` is the backend's own identifier for the workspace (for Lody
+ * Cloud, the workspace id). Fixed tuples avoid property-order and separator
+ * aliases; credentials and the signature itself are excluded. Stage binds every
+ * original byte, with rows sorted by recipient deviceId.
  *
  * Throws `TypeError` on malformed input.
  *
  * @category Staging wire contract
  */
-export function epochStagingRequestSigningBytes(
-  input:
-    | {
-        readonly operation: 'stage';
-        readonly workspaceId: string;
-        readonly group: EpochStagedGroupDto;
-      }
-    | {
-        readonly operation: 'delete';
-        readonly workspaceId: string;
-        readonly key: EpochStagedGroupKeyDto;
-        readonly occupied: { readonly epoch: number; readonly commitment: string };
-      }
-): Uint8Array {
+export function epochStagingRequestSigningBytes(input: EpochStagingRequest): Uint8Array {
+  const encoding = epochStagingRequestEncoding(input);
+  const out = new Uint8Array(STAGING_REQUEST_DOMAIN.length + encoding.length);
+  out.set(STAGING_REQUEST_DOMAIN);
+  out.set(encoding, STAGING_REQUEST_DOMAIN.length);
+  return out;
+}
+
+/**
+ * Sign a staging request with the device's P-384 key; the proof names the
+ * signer by deviceId. Fails `invalid-operation` on a malformed request.
+ *
+ * @category Staging wire contract
+ */
+export const signEpochStagingRequest = (signer: DeviceKeySigner, request: EpochStagingRequest) =>
+  Effect.gen(function* () {
+    const encoding = yield* Effect.try({
+      try: () => epochStagingRequestEncoding(request),
+      catch: () => new ValidationError({ code: 'invalid-operation' }),
+    });
+    const signature = yield* signer.signDevice(STAGING_REQUEST_DOMAIN, encoding);
+    return {
+      signer: keyId(signer.deviceId),
+      signature: keyId(signature),
+    } satisfies EpochStagingRequestProofDto;
+  });
+
+/**
+ * Whether `proof` is `principal`'s device signature of `request`. The host
+ * takes `principal` from its verified ledger state; the proof grants nothing else.
+ *
+ * @category Host rules
+ */
+export function verifyEpochStagingRequest(input: {
+  readonly principal: DeviceKeyBundle;
+  readonly request: EpochStagingRequest;
+  readonly proof: EpochStagingRequestProofDto;
+}): Result.Result<void, ContentError> {
+  const unauthorized = () => Result.fail(new ContentError({ code: 'unauthorized' }));
+  if (
+    !input.proof ||
+    typeof input.proof.signer !== 'string' ||
+    typeof input.proof.signature !== 'string' ||
+    !/^[0-9a-f]{192}$/.test(input.proof.signature) ||
+    input.proof.signer !== keyId(deviceIdOf(input.principal))
+  )
+    return unauthorized();
+  let bytes: Uint8Array;
+  try {
+    bytes = epochStagingRequestSigningBytes(input.request);
+  } catch {
+    return unauthorized();
+  }
+  return Result.mapError(
+    verifyP384Sync(input.principal.signingPublicKey, bytes, fromHex(input.proof.signature)),
+    () => new ContentError({ code: 'unauthorized' })
+  );
+}
+
+function epochStagingRequestEncoding(input: EpochStagingRequest): Uint8Array {
   const invalid = () => {
     throw new TypeError('invalid epoch staging request');
   };
@@ -201,7 +273,7 @@ export function epochStagingRequestSigningBytes(
       return invalid();
     tuple.push(occupied.epoch, occupied.commitment);
   }
-  return new TextEncoder().encode('lody-e2ee/epoch-staging-request/v1\0' + JSON.stringify(tuple));
+  return new TextEncoder().encode(JSON.stringify(tuple));
 }
 
 /**
@@ -209,7 +281,7 @@ export function epochStagingRequestSigningBytes(
  * authenticated device `principal`, besides confirming that `principal` is a
  * current device of the workspace: the group is well formed for `genesis`, its
  * record is an ordinary record signed by `principal`, and every envelope is
- * signed by `principal` for its recipient. None of this needs the ledger tail;
+ * signed by `principal`'s device key for its recipient deviceId. None of this needs the ledger tail;
  * a stored group stays inert until the ledger commits its exact record.
  *
  * @category Host rules
@@ -237,16 +309,16 @@ export function checkEpochStageRequest(input: {
       ),
       () => new EpochStagingError({ code: 'invalid-group' })
     );
-    const sender = yield* Bytes.signingPublicKey(input.principal.transportPublicKey);
     const epoch = yield* Bytes.epochNumber(group.epoch);
     for (const row of group.envelopes)
       yield* authenticateEpochEnvelopeSignature(
         {
           genesis: input.genesis,
           epoch,
-          sender,
-          recipient: yield* Bytes.signingPublicKey(fromHex(row.recipient)),
+          sender: principalId,
+          recipient: yield* Bytes.deviceId(fromHex(row.recipient)),
         },
+        input.principal.signingPublicKey,
         row.frame
       );
     return group;

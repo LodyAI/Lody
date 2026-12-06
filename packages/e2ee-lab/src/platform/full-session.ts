@@ -30,7 +30,7 @@ import {
 import { Bytes } from '@lody/e2ee-core';
 import { Data, Effect, Exit, Layer } from 'effect';
 import { E2eeWorkspace, WorkspacePlatform, type WorkspaceResources } from '@lody/e2ee-core';
-import type { LedgerCheckpoint } from '@lody/e2ee-core';
+import type { LedgerTip } from '@lody/e2ee-core';
 import { makeSqliteKeyDistribution } from '@lody/e2ee-core/internal';
 import { openLabExistingWorkspace } from './workspace-session';
 import { makeLabMailboxRemote } from './key-mailbox';
@@ -49,7 +49,7 @@ export class LabWorkspaceSessionError extends Data.TaggedError('LabWorkspaceSess
 type ControlInput = Parameters<typeof openLabExistingWorkspace>[0];
 type KeyInput = Omit<
   Parameters<typeof makeSqliteKeyDistribution>[0],
-  'genesis' | 'signer' | 'ledger' | 'remote'
+  'genesis' | 'signer' | 'ledgerSigner' | 'ledger' | 'remote'
 >;
 export interface LabWorkspaceSessionInput extends ControlInput {
   readonly creation?: {
@@ -332,7 +332,7 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
           const config = {
             ...doc,
             genesis,
-            signer,
+            signer: ledgerSigner,
             binding,
             writeEpoch: 'current' as const,
             ledger: () => verified.current(),
@@ -427,7 +427,7 @@ export const reauthenticateLabWorkspaceSession = Effect.fn('Lab.reauthenticateWo
   function* (
     previous: Effect.Success<ReturnType<typeof openLabWorkspaceSession>>,
     input: LabWorkspaceSessionInput,
-    expected: LedgerCheckpoint
+    expected: LedgerTip
   ) {
     const ownedExpected = { head: expected.head, length: expected.length };
     yield* previous.close();

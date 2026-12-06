@@ -75,7 +75,7 @@ describe('trusted-host encrypted dispatch originals', () => {
             const binding = yield* makeRealtimeContentBinding({
               genesis: f.ledger.context.genesis,
               resource,
-              signer: f.ledger[who].signer,
+              signer: f.ledger[who].ledgerSigner,
               ledger: f.ledger.ledger,
               readEpochKey: () =>
                 Effect.sync(() =>
@@ -152,7 +152,7 @@ describe('trusted-host encrypted dispatch originals', () => {
           const binding = yield* makeRealtimeContentBinding({
             genesis: f.ledger.context.genesis,
             resource: e2eeRpcResource(f.machineId),
-            signer: f.ledger.owner.signer,
+            signer: f.ledger.owner.ledgerSigner,
             ledger: f.ledger.ledger,
             readEpochKey: () =>
               Effect.sync(() =>
@@ -798,6 +798,7 @@ describe('trusted-host encrypted dispatch originals', () => {
         f.receiver.openDispatch(f.machineId, signed!.frameHex)
       );
       const record = decodeE2eeIntentRecord(received.e2eeIntent)!;
+      const signerP384Key = f.ledger.owner.ledgerSigner.keyBundle.signingPublicKey;
       expect(received.args.inputConfig).toMatchObject({
         prompt: confirmed,
         inputBlocks: [{ type: 'text', text: confirmed }],
@@ -821,8 +822,10 @@ describe('trusted-host encrypted dispatch originals', () => {
                 })!,
                 'hex'
               ),
+              ledgerPosition: record.ledgerPosition,
+              ledgerHead: Result.getOrThrow(Bytes.recordHash(record.ledgerHead)),
             },
-            record.signer,
+            signerP384Key,
             record.signature
           )
         );
@@ -835,10 +838,18 @@ describe('trusted-host encrypted dispatch originals', () => {
   });
   it('signs one execution intent that the receiver gets back and a retry reuses', async () => {
     const f = fixture();
+    const view = f.ledger.view();
     const original = await Effect.runPromise(f.sender.prepareDispatch(f.machineId, f.input));
     const record = decodeE2eeIntentRecord(original.e2eeIntent);
-    expect(record).toMatchObject({ kind: E2EE_INTENT_KIND.memberInput });
-    expect(Buffer.from(record!.signer).toString('hex')).toBe(original.requesterDevice);
+    expect(record).toMatchObject({
+      kind: E2EE_INTENT_KIND.memberInput,
+      ledgerPosition: view.length - 1,
+      ledgerHead: view.head.toBytes(),
+    });
+    expect(Buffer.from(record!.signerDeviceId).toString('hex')).toBe(
+      Buffer.from(f.ledger.owner.deviceId.toBytes()).toString('hex')
+    );
+    const signerP384Key = f.ledger.owner.ledgerSigner.keyBundle.signingPublicKey;
     const intent = {
       kind: E2EE_INTENT_KIND.memberInput,
       genesis: f.ledger.context.genesis,
@@ -847,17 +858,20 @@ describe('trusted-host encrypted dispatch originals', () => {
       scope: f.input.sessionId,
       messageId: f.input.userTurnId,
       contentDigest: Buffer.from(turnExecutionDigest({ inputConfig: f.input.inputConfig })!, 'hex'),
+      ledgerPosition: record!.ledgerPosition,
+      ledgerHead: Result.getOrThrow(Bytes.recordHash(record!.ledgerHead)),
     };
-    expect(Result.isSuccess(verifyExecutionIntent(intent, record!.signer, record!.signature))).toBe(
+    expect(Result.isSuccess(verifyExecutionIntent(intent, signerP384Key, record!.signature))).toBe(
       true
     );
-    // Another machine or message cannot reuse it.
+    // Another machine, message, or ledger claim cannot reuse it.
     for (const altered of [
       { ...intent, targetMachineId: 'other-machine' },
       { ...intent, messageId: 'other-turn' },
+      { ...intent, ledgerPosition: intent.ledgerPosition + 1 },
     ])
       expect(
-        Result.isFailure(verifyExecutionIntent(altered, record!.signer, record!.signature))
+        Result.isFailure(verifyExecutionIntent(altered, signerP384Key, record!.signature))
       ).toBe(true);
     const opened = await Effect.runPromise(f.receiver.openDispatch(f.machineId, original.frameHex));
     expect(opened.e2eeIntent).toBe(original.e2eeIntent);
@@ -977,7 +991,7 @@ describe('trusted-host encrypted dispatch originals', () => {
           const binding = yield* makeRealtimeContentBinding({
             genesis: f.ledger.context.genesis,
             resource: e2eeRpcResource(f.machineId),
-            signer: f.ledger.phone.signer,
+            signer: f.ledger.phone.ledgerSigner,
             ledger: f.ledger.ledger,
             readEpochKey: () =>
               Effect.sync(() =>
@@ -986,7 +1000,7 @@ describe('trusted-host encrypted dispatch originals', () => {
           });
           return (yield* binding.openResponse(
             valid,
-            Buffer.from(f.ledger.phone.raw).toString('hex'),
+            Buffer.from(f.ledger.phone.deviceId.toBytes()).toString('hex'),
             0
           )).plaintext;
         })
@@ -1006,7 +1020,7 @@ describe('trusted-host encrypted dispatch originals', () => {
             const binding = yield* makeRealtimeContentBinding({
               genesis: f.ledger.context.genesis,
               resource: e2eeRpcResource(f.machineId),
-              signer: f.ledger.phone.signer,
+              signer: f.ledger.phone.ledgerSigner,
               ledger: f.ledger.ledger,
               readEpochKey: () =>
                 Effect.sync(() =>
@@ -1604,19 +1618,20 @@ describe('cross-epoch RPC original self-healing and revocation preservation', ()
         requesterDevice: Buffer.from(f.ledger[who].publicKey.toBytes()).toString('hex'),
         originals: new E2eeRpcOriginals(join(f.directory, `${filename}.sqlite`)),
         ledger: f.ledger.ledger,
-        signIntent: (request) =>
-          Effect.sync(() =>
-            f.ledger[who].signBytes(
-              new Uint8Array(
-                Buffer.concat([Buffer.from('lody-e2ee/exec-intent/v1\0'), request.contentDigest])
-              )
-            )
-          ),
+        signIntent: () => {
+          const current = f.ledger.view();
+          return Effect.succeed({
+            signerDeviceId: f.ledger[who].deviceId.toBytes(),
+            ledgerPosition: current.length - 1,
+            ledgerHead: current.head.toBytes(),
+            signature: new Uint8Array(96).fill(1),
+          });
+        },
         binding: (resource) =>
           makeRealtimeContentBinding({
             genesis: f.ledger.context.genesis,
             resource,
-            signer: f.ledger[who].signer,
+            signer: f.ledger[who].ledgerSigner,
             ledger: f.ledger.ledger,
             readEpochKey: (epoch) =>
               Effect.sync(() =>

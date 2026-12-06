@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature'
 import {
   Bytes,
@@ -21,6 +22,7 @@ import {
   createDesktopE2eeContent,
   desktopE2eePorts,
   disposeEpochKey,
+  decodeRecord,
   encodeCbor,
   execute,
   existsSync,
@@ -383,11 +385,21 @@ void test('a second personal desktop verifies its pinned snapshot, installs thro
       const firstDevice = yield* first.custody.openDevice(genesis)
       const secondDevice = yield* second.custody.openDevice(genesis)
       const firstMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, firstDevice.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(firstDevice.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const secondMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, secondDevice.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(secondDevice.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       yield* first.host.keyRound(workspaceId, () => firstMailbox)
@@ -718,11 +730,21 @@ void test('a snapshot-joined desktop installs only the current epoch and derives
       })
       const secondSigner = yield* second.custody.openDevice(genesis)
       const firstMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const secondMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, secondSigner.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(secondSigner.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       yield* first.host.keyRound(workspaceId, () => firstMailbox)
@@ -1028,17 +1050,17 @@ for (const source of ['staging', 'temporary-io'])
             context: {
               genesis,
               epoch: Result.getOrThrow(Bytes.epochNumber(1)),
-              sender: signer.publicKey,
-              recipient: signer.publicKey
+              sender: Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId)),
+              recipient: Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
             },
             key: next,
-            signer,
+            signer: signer.ledgerSigner,
             ledger: () => Effect.succeed(view)
           })
           group = {
             ...Result.getOrThrow(getCommittedEpochStagingKey(view, 1)),
             record,
-            envelopes: [{ recipient: hex(signer.publicKey.toBytes()), frame }]
+            envelopes: [{ recipient: hex(signer.ledgerSigner.deviceId), frame }]
           }
         } finally {
           disposeEpochKey(next)
@@ -1084,7 +1106,12 @@ for (const source of ['staging', 'temporary-io'])
           ledger: () => Effect.succeed(view)
         })
         const mailbox = Context.get(
-          yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+          yield* Layer.build(
+            referenceKeyMailbox(
+              mailboxHost,
+              Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+            )
+          ),
           KeyMailbox
         )
         let unavailable = true
@@ -1195,7 +1222,12 @@ for (const damaged of [false, true, 'header'])
             ledger: () => Effect.succeed(view)
           })
           const mailbox = Context.get(
-            yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+            yield* Layer.build(
+              referenceKeyMailbox(
+                mailboxHost,
+                Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+              )
+            ),
             KeyMailbox
           )
           const ports = () => ({
@@ -1262,7 +1294,7 @@ for (const damaged of [false, true, 'header'])
             assert.equal(during.updatePending, true)
             assert.equal(during.updateInProgress, true)
             assert.equal((yield* owner.host.managementState(workspaceId)).updateInProgress, false)
-            assert.equal(view.inspectState().devices.has(target), false)
+            assert.equal(deviceByTransportKey(view.inspectState(), target) !== undefined, false)
             assert.equal(view.inspectState().epoch.rotationRequired, true)
             assert.equal(
               Result.isFailure(
@@ -1436,6 +1468,138 @@ for (const damaged of [false, true, 'header'])
       )
   })
 
+void test('a tag 16 whose reply was lost installs its new key after a restart, even when another command runs first', async (t) => {
+  const directory = await fixture(t)
+  let prepared, records, view, genesis, cloudTarget
+  const groups = new Map()
+  let loseReply = true,
+    landed
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      prepared = yield* bind(owner)
+      records = (yield* declaredRecords(owner.custody, prepared)).records
+      genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex')))
+      view = Result.getOrThrow(
+        verifyLedger({
+          anchor: genesis,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+        })
+      )
+      const signer = yield* owner.custody.openDevice(genesis)
+      const cloud = yield* owner.custody.prepareDevice()
+      const record = yield* signLedgerRecord(
+        Result.getOrThrow(
+          prepareLedgerCommand(view, ledgerId(signer), {
+            _tag: 'AdmitCloudMachine',
+            keyBundle: cloud.keyBundle,
+            possessionDigest: Result.getOrThrow(Bytes.possessionDigest(new Uint8Array(32).fill(5))),
+            machineId: 'cloud-runner',
+            replaces: null
+          })
+        ),
+        signer.ledgerSigner
+      )
+      records.push(record)
+      view = Result.getOrThrow(
+        extendLedger(view, [record], { head: hashRecordBytes(record), length: records.length })
+      )
+      cloudTarget = hex(ledgerId(cloud).toBytes())
+      yield* owner.custody.discardDevice(cloud)
+      yield* owner.host.open(workspaceId)
+      yield* owner.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 0))
+    })
+  )
+  const portsFor = (owner) =>
+    Effect.gen(function* () {
+      const signer = yield* owner.custody.openDevice(genesis)
+      const mailboxHost = yield* makeSqliteKeyMailbox({
+        path: join(directory, 'cloud-mailbox.sqlite'),
+        mode: existsSync(join(directory, 'cloud-mailbox.sqlite')) ? 'open' : 'create',
+        genesis,
+        ledger: () => Effect.succeed(view)
+      })
+      const mailbox = Context.get(
+        yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+        KeyMailbox
+      )
+      return () => ({
+        history: () => Effect.succeed(page(records, prepared.genesisHashHex, 0)),
+        mailbox: () => mailbox,
+        log: {
+          read: () =>
+            Effect.succeed({ records, checkpoint: { head: view.head, length: view.length } }),
+          appendCas: (_anchor, expected, record) =>
+            Effect.suspend(() => {
+              assert.equal(view.head.equals(expected.head), true)
+              if (loseReply) {
+                landed = record
+                return Effect.fail(new Error('reply-lost'))
+              }
+              view = Result.getOrThrow(
+                extendLedger(view, [record], {
+                  head: hashRecordBytes(record),
+                  length: view.length + 1
+                })
+              )
+              records = [...records, record]
+              return Effect.void
+            })
+        },
+        staging: () => ({
+          stageGroup: (group) => Effect.sync(() => groups.set(group.recordHash, group)),
+          readGroup: (key) => Effect.succeed(groups.get(key.recordHash) ?? null),
+          deleteGroup: () => Effect.void
+        })
+      })
+    })
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      yield* owner.host.open(workspaceId)
+      const ports = yield* portsFor(owner)
+      const lost = yield* Effect.result(
+        owner.host.manage(workspaceId, { type: 'revokeCloudMachine', target: cloudTarget }, ports)
+      )
+      assert.equal(lost._tag, 'Failure')
+      assert.equal(
+        Result.getOrThrow(decodeRecord(landed)).body.operation.type,
+        'revokeCloudMachineAndPublishEpoch'
+      )
+      assert.equal(view.inspectState().epoch.number, 0)
+    })
+  )
+  loseReply = false
+  records = [...records, landed]
+  view = Result.getOrThrow(
+    extendLedger(view, [landed], { head: hashRecordBytes(landed), length: view.length + 1 })
+  )
+  assert.equal(view.inspectState().cloudMachines.size, 0)
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      yield* owner.host.open(workspaceId)
+      const ports = yield* portsFor(owner)
+      const stranger = yield* owner.custody.prepareDevice()
+      const unknownDevice = hex(stranger.publicKey.toBytes())
+      yield* owner.custody.discardDevice(stranger)
+      assert.equal(
+        yield* owner.host.manage(workspaceId, { type: 'revoke', target: unknownDevice }, ports),
+        'Committed'
+      )
+      const status = yield* owner.host.status(workspaceId)
+      assert.equal(status.epoch, 1)
+      assert.equal(status.hasCurrentKey, true)
+      assert.equal((yield* owner.host.managementState(workspaceId)).updatePending, false)
+      assert.equal(
+        [...groups.values()][0].envelopes.every((entry) => entry.recipient !== cloudTarget),
+        true
+      )
+    })
+  )
+})
+
 void test('manual rotation retains turnSync across inline push-ingested appendCas with one exact-bytes suffix read and no post-CAS refresh', async (t) => {
   const directory = await fixture(t)
   let prepared, records, view, genesis
@@ -1505,7 +1669,12 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
         ledger: () => Effect.succeed(view)
       })
       const mailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const ports = () => ({
@@ -1569,6 +1738,128 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
       assert.equal(observeCalls, 1)
       assert.equal(readFromCalls, 1)
       assert.equal(readCalls, 0)
+    })
+  )
+})
+
+void test('revoke and update key publishes tag 12 that its publisher installs and reports, and rotates after an earlier plain revocation', async (t) => {
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      const prepared = yield* bind(owner)
+      let records = (yield* declaredRecords(owner.custody, prepared)).records
+      const genesis = Result.getOrThrow(
+        Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex'))
+      )
+      let view = Result.getOrThrow(
+        verifyLedger({
+          anchor: genesis,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+        })
+      )
+      const signer = yield* owner.custody.openDevice(genesis)
+      const append = (record) => {
+        records = [...records, record]
+        view = Result.getOrThrow(
+          extendLedger(view, [record], { head: hashRecordBytes(record), length: records.length })
+        )
+      }
+      const admitMachine = Effect.fnUntraced(function* (machineId) {
+        const machine = yield* owner.custody.prepareDevice()
+        const command = (yield* prepareDeviceAdmission({
+          genesis,
+          membershipId: view.inspectState().owner,
+          signer: machine.ledgerSigner,
+          kind: 'machine',
+          machineId
+        })).command
+        append(
+          yield* signLedgerRecord(
+            Result.getOrThrow(prepareLedgerCommand(view, ledgerId(signer), command)),
+            signer.ledgerSigner
+          )
+        )
+        const target = hex(machine.publicKey.toBytes())
+        yield* owner.custody.discardDevice(machine)
+        return target
+      })
+      const first = yield* admitMachine('synthetic-machine-a')
+      const second = yield* admitMachine('synthetic-machine-b')
+      yield* owner.host.open(workspaceId)
+      yield* owner.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 0))
+      const mailboxHost = yield* makeSqliteKeyMailbox({
+        path: join(directory, 'tag12-mailbox.sqlite'),
+        mode: 'create',
+        genesis,
+        ledger: () => Effect.succeed(view)
+      })
+      const self = Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+      const mailbox = Context.get(
+        yield* Layer.build(referenceKeyMailbox(mailboxHost, self)),
+        KeyMailbox
+      )
+      const groups = new Map()
+      const ports = () => ({
+        history: () => Effect.succeed(page(records, prepared.genesisHashHex, 0)),
+        mailbox: () => mailbox,
+        log: {
+          read: () =>
+            Effect.succeed({ records, checkpoint: { head: view.head, length: view.length } }),
+          appendCas: (_anchor, expected, record) =>
+            Effect.sync(() => {
+              assert.equal(view.head.equals(expected.head), true)
+              append(record)
+            })
+        },
+        staging: () => ({
+          stageGroup: (group) => Effect.sync(() => void groups.set(group.recordHash, group)),
+          readGroup: (key) => Effect.succeed(groups.get(key.recordHash) ?? null),
+          deleteGroup: () => Effect.void
+        })
+      })
+      const rows = (yield* owner.host.managementState(workspaceId)).devices
+      assert.deepEqual(
+        rows
+          .filter((row) => row.mayRevokeAndRotate)
+          .map((row) => row.key)
+          .sort(),
+        [first, second].sort()
+      )
+
+      assert.equal(
+        yield* owner.host.manage(workspaceId, { type: 'revokeAndRotate', target: first }, ports),
+        'Committed'
+      )
+      const tag12 = Result.getOrThrow(decodeRecord(records.at(-1))).body
+      assert.equal(tag12.operation.type, 'revokeDeviceAndPublishEpoch')
+      assert.equal(view.inspectState().epoch.number, 1)
+      assert.equal(deviceByTransportKey(view.inspectState(), first), undefined)
+      const group = groups.get(hex(hashRecordBytes(records.at(-1)).toBytes()))
+      assert.deepEqual(
+        group.envelopes.map((row) => row.recipient),
+        [...view.inspectState().devices.keys()].sort()
+      )
+      assert.ok(group.envelopes.some((row) => row.recipient === hex(self.toBytes())))
+      yield* owner.host.keyRound(workspaceId, () => mailbox)
+      const slot = (epoch) =>
+        mailbox.status({ genesis: prepared.genesisHashHex, epoch, recipient: hex(self.toBytes()) })
+      assert.equal((yield* slot(1)).status, 'InstallationReported')
+
+      assert.equal(
+        yield* owner.host.manage(workspaceId, { type: 'revoke', target: second }, ports),
+        'Committed'
+      )
+      assert.equal(view.inspectState().epoch.rotationRequired, true)
+      assert.equal(
+        yield* owner.host.manage(workspaceId, { type: 'revokeAndRotate', target: second }, ports),
+        'Committed'
+      )
+      assert.equal(view.inspectState().epoch.number, 2)
+      assert.equal(view.inspectState().epoch.rotationRequired, false)
+      yield* owner.host.keyRound(workspaceId, () => mailbox)
+      assert.equal((yield* slot(2)).status, 'InstallationReported')
     })
   )
 })

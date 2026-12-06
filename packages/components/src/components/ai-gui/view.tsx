@@ -5,8 +5,10 @@ import { saveBytesAsFile } from '@/lib/download-file';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
+  isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
   readMessageAuthor,
+  type AgentSwitchedMeta,
   type SessionLocalAttachment,
 } from '@lody/shared';
 import { AgentRoleProposalNotice } from './agent-role-proposal-notice';
@@ -135,7 +137,7 @@ import { scrollDebug } from '@/hooks/scroll-debug-log';
 import { readSessionTurnTokenUsage, type SessionTurnTokenUsage } from '@lody/shared/session-data';
 import { formatCompactNumber, formatUsdAmount } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
-import type { EngineRow } from '@/lib/conversation-scroll/types';
+import type { EngineRow, EntryAnchorRequest } from '@/lib/conversation-scroll/types';
 import { EngineConversationScroller } from './conversation-list/engine-conversation-scroller';
 import type {
   ConversationListHandle,
@@ -1902,6 +1904,12 @@ function ConversationVirtualRow({ index, ...props }: ConversationRowComponentPro
   );
 }
 
+export interface UnreadEntryAnchor {
+  token: number;
+  active: boolean;
+  synced: boolean;
+}
+
 export interface SessionChatStreamViewProps {
   /** Optional for static readers; the connected stream supplies its windowed history. */
   conversationView?: ConversationView | null;
@@ -1911,6 +1919,7 @@ export interface SessionChatStreamViewProps {
    * `display: none` passes false: its scroll engine pauses until shown.
    */
   isVisible?: boolean;
+  unreadEntry?: UnreadEntryAnchor | null;
   items: ChatStreamItem[];
   sessionId: SessionId;
   /**
@@ -2541,9 +2550,7 @@ export const buildChatVirtualRows = ({
       continue;
     if (item.message.role !== 'assistant') {
       const groupedItems = [item];
-      const progressGroup = groupCreatedSessions
-        ? getOperationProgressGroup(item.message)
-        : null;
+      const progressGroup = groupCreatedSessions ? getOperationProgressGroup(item.message) : null;
       if (progressGroup) {
         while (position + 1 < items.length) {
           const next = items[position + 1];
@@ -3086,6 +3093,7 @@ export const SessionChatStreamView = forwardRef<
       conversationView,
       initialWindowReady = true,
       isVisible = true,
+      unreadEntry = null,
       className,
       xstyle,
       leadingContent,
@@ -3280,6 +3288,18 @@ export const SessionChatStreamView = forwardRef<
       lastAssistantMessageId,
       messageFileDiffEntriesByTurn,
     ]);
+    const lastAgentSwitchedTurnIndex = useMemo(() => {
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        const item = items[i];
+        if (item?.type === 'message' && isAgentSwitchedEntry(item.message)) {
+          return item.turnIndex;
+        }
+        if (item?.type === 'placeholder' && isAgentSwitchedEntry(item.row)) {
+          return item.turnIndex;
+        }
+      }
+      return -1;
+    }, [items]);
     const queuedBehindActiveTurnKey = useMemo(() => {
       const ids = collectQueuedBehindActiveAssistantIds(items);
       return ids.size === 0 ? '' : [...ids].join('\n');
@@ -3291,6 +3311,36 @@ export const SessionChatStreamView = forwardRef<
           : EMPTY_STRING_SET,
       [queuedBehindActiveTurnKey]
     );
+    const entryAnchor = useMemo<EntryAnchorRequest | null>(() => {
+      if (!unreadEntry?.active || unreadEntry.token <= 0) return null;
+      let rowKey: string | null = null;
+      for (let i = virtualRows.length - 1; i >= 0; i -= 1) {
+        const row = virtualRows[i]!;
+        if (
+          row.type === 'standard' &&
+          row.item.type === 'message' &&
+          row.item.message.role === 'user'
+        ) {
+          if (queuedBehindActiveTurnIds.has(row.item.message.id)) {
+            continue;
+          }
+          rowKey = row.key;
+          break;
+        }
+        if (row.type === 'placeholder' && row.item.row.role === 'user') {
+          if (queuedBehindActiveTurnIds.has(row.item.row.id)) {
+            continue;
+          }
+          rowKey = row.key;
+          break;
+        }
+      }
+      return {
+        token: unreadEntry.token,
+        rowKey,
+        synced: unreadEntry.synced,
+      };
+    }, [queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
     const lastLiveAnchorRowIndex = useMemo(() => {
       let index = virtualRows.length - 1;
       while (index >= 0 && isTrailingAwaitingUserRow(virtualRows[index])) {
@@ -4111,6 +4161,7 @@ export const SessionChatStreamView = forwardRef<
 
         const canForkAssistantMessage =
           row.item.message.finished === true &&
+          row.messageIndex > lastAgentSwitchedTurnIndex &&
           (row.item.message.id === lastCompletedAssistantMessageId ||
             Boolean(row.item.message.acpTurnId));
         const fileDiffOverride =
@@ -4197,6 +4248,7 @@ export const SessionChatStreamView = forwardRef<
                     keepMounted={nativeTextSelection.keepMounted}
                     initialWindowReady={initialWindowReady}
                     hidden={!isVisible}
+                    entryAnchor={entryAnchor}
                     suppressAutoScrollRef={autoScrollSuppressedRef}
                     onAtBottomChange={onAtBottomChange}
                     onScroll={handleStreamScroll}
@@ -4906,6 +4958,27 @@ export const AgentNoticeBanner = ({
   );
 };
 
+function InlineNoticeDividerRow({
+  message,
+  isAgentSwitched = false,
+}: {
+  message: string;
+  isAgentSwitched?: boolean;
+}) {
+  return (
+    <div
+      {...stylex.props(viewStyles.noticeInlineRow)}
+      {...(isAgentSwitched ? { 'data-agent-switched-notice': '' } : {})}
+    >
+      <div {...stylex.props(viewStyles.noticeDivider)} />
+      <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
+        {message}
+      </span>
+      <div {...stylex.props(viewStyles.noticeDivider)} />
+    </div>
+  );
+}
+
 const SystemNoticeView = ({
   notice,
   entryId,
@@ -4941,6 +5014,29 @@ const SystemNoticeView = ({
       );
     case 'agent_warning':
       return <AgentWarningNoticeView notice={notice} inTurn={inTurn} />;
+    case 'agent_switched': {
+      const switchMeta = notice.meta as AgentSwitchedMeta | undefined;
+      const fromLabel = switchMeta?.fromAgentName || switchMeta?.fromAgentType;
+      const toLabel = switchMeta?.toAgentName || switchMeta?.toAgentType;
+      let switchMessage =
+        fromLabel && toLabel
+          ? t('sessions.systemNotices.agentSwitched.message', 'Switched agent: {{from}} → {{to}}', {
+              from: fromLabel,
+              to: toLabel,
+            })
+          : toLabel
+            ? t('sessions.systemNotices.agentSwitched.messageToOnly', 'Switched agent to {{to}}', {
+                to: toLabel,
+              })
+            : t('sessions.systemNotices.agentSwitched.messageFallback', 'Switched agent');
+      if (switchMeta?.truncated) {
+        switchMessage += ` ${t(
+          'sessions.systemNotices.agentSwitched.truncatedSuffix',
+          '(Earlier history summarized/truncated due to length)'
+        )}`;
+      }
+      return <InlineNoticeDividerRow message={switchMessage} isAgentSwitched />;
+    }
     case 'resume_from_external_chat_history':
       break;
     case 'session_fork_origin': {
@@ -4999,19 +5095,7 @@ const SystemNoticeView = ({
     )}`;
   }
 
-  return (
-    <div {...stylex.props(viewStyles.noticeInlineRow)}>
-      {/* Left divider line */}
-      <div {...stylex.props(viewStyles.noticeDivider)} />
-
-      <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
-        {mainMessage}
-      </span>
-
-      {/* Right divider line */}
-      <div {...stylex.props(viewStyles.noticeDivider)} />
-    </div>
-  );
+  return <InlineNoticeDividerRow message={mainMessage} />;
 };
 
 /**
@@ -5738,10 +5822,7 @@ export function UserMessageMetadataAuthor({
   if (parsedAuthor?.kind === 'external') {
     const { originLabel, originWithArtifact } = formatExternalAuthorOrigin(t, parsedAuthor);
     return (
-      <span
-        {...stylex.props(conversationSurface.metadataSenderName)}
-        title={originWithArtifact}
-      >
+      <span {...stylex.props(conversationSurface.metadataSenderName)} title={originWithArtifact}>
         {originLabel}
       </span>
     );
@@ -8677,6 +8758,7 @@ export const WorkspaceUserImageBlock = ({
 }) => {
   const { t } = useTranslation();
   const sessionImagePreview = useContext(SessionImagePreviewContext);
+  const inMessageSelection = useContext(MessageSelectionContext) !== null;
   const previewPortalAnchorRef = useRef<HTMLDivElement>(null);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
   const authToken = useAtomValue(authTokenAtom);
@@ -8855,11 +8937,13 @@ export const WorkspaceUserImageBlock = ({
           <>
             <button
               type="button"
+              data-message-selection-pass={inMessageSelection ? '' : undefined}
               {...stylex.props(
                 isThumbnail ? viewStyles.imageButtonThumbnail : viewStyles.imageButtonFull,
                 isThumbnail && thumbnailFrameStyle
               )}
               onClick={() => {
+                if (inMessageSelection) return;
                 if (onPreviewRequest) {
                   onPreviewRequest(entry.key);
                   return;

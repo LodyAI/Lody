@@ -69,6 +69,12 @@ they reach every channel; a publishing run rejects any `harness_ref` other than 
 The gate's iOS job runs only the stub-backed Simulator smoke; the authenticated
 self-host iOS smoke is not a release gate
 ([decision](../.agents/notes/implemented/testing/2026-12-02-ios-auth-smoke-out-of-release-gate.md)).
+For `cloud-nightly`, the gate skips the software-GPU Android Emulator startup smoke
+(retaining `mobile-ios-smoke` for the shared web bundle and `build-android` for APK
+compilation) and runs the self-host harness in `SELFHOST_MODE=cloud` (lockfile,
+fast Convex E2EE contract check, and Cloud Electron journeys) instead of the full
+20-shard chaos/scale E2EE matrix; `cloud-staging` and `cloud-production` retain
+the full `SELFHOST_MODE=all` matrix and Android Emulator smoke.
 `release-runner-retry.yml` reruns a failed run's jobs, at most to attempt 3, only
 when every failed job either never reached a hosted runner and ran no step, or is a
 publisher whose only failed step was waiting for that run's gate.
@@ -149,12 +155,18 @@ the wait, immediately before upload.
 
 Nightly's `compile-desktop` job runs after version reservation and compiles
 Electron `out/` and CLI `dist/` once on Linux x64. The desktop matrix waits for
-this job. Linux x64 and macOS verify and restore its immutable same-run archive,
-then stage the CLI native packages with `sync:cli` on the target runner. Windows
-and Linux arm64 compile on their own runners. The packager checks the embedded
-release profiles against the admitted SHA, version and build identity. Native
-addons, packaging, signing, notarization and Sparkle generation stay on their
-target runners.
+this job. Linux x64 and the split `mac-arm64` and `mac-x64` runners verify and
+restore its immutable same-run archive, install only the `{./apps/electron}...`
+and `{./apps/cli}...` dependency closure with `LODY_SKIP_ELECTRON_POSTINSTALL=1`,
+then stage the CLI native packages with `sync:cli` on the target runner.
+Windows and Linux arm64 compile on their own runners. Both `build` and
+`build-electron` packaging jobs set `LODY_SKIP_ELECTRON_POSTINSTALL=1` and pass
+`LODY_PASSKEY_ARCHES` matching their target architecture so unused Electron
+binaries and universal Passkey addons are not built twice; Nightly macOS jobs run
+`package:nightly:mac:arm64` / `package:nightly:mac:x64`, generate `lzfse`
+Sparkle deltas in parallel with `format: ULFO` DMGs, upload uncompressed CI
+artifacts (`compression-level: 0`), and `nightly-release.mjs publish` merges the
+verified split `nightly-mac.yml` manifests before committing feeds.
 
 The Nightly desktop jobs use a 6144 MiB Node heap.
 `.github/scripts/observe-macos-build.sh` reports memory and swap snapshots and
@@ -187,7 +199,7 @@ nightly-artifacts,release-profile,sparkle-signing}.mjs`, plus the related import
   All filesystem paths must resolve the public root, not `lody-oss/` or former
   cloud directories. Electron has `build`, `build:mac:release`,
   `build:mac:staging`, `build:win`, `build:linux`, `build:linux:arm64`, and
-  `package:nightly:{mac,win,linux,linux-arm64}`. Builds honor `LODY_PLATFORM=cloud`
+  `package:nightly:{mac,mac:arm64,mac:x64,win,linux,linux-arm64}`. Builds honor `LODY_PLATFORM=cloud`
   and `VITE_LODY_PLATFORM=cloud`; local defaults remain local.
 - The candidate format remains schema 1 for reservation/feed compatibility. The
   legacy `privateSha` and `ossSha` fields both contain the single public commit.

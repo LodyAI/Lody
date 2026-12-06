@@ -7,6 +7,16 @@
  */
 import { Provider, createStore } from 'jotai';
 import type { MachineAcpAuthenticationArgs } from '../src/hooks/use-machine-acp-authentication';
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router';
+import { WorkspaceHarness } from '../src/components/harness/workspace-harness';
+import { settingsDialogOpenAtom } from '../src/atoms/settings';
+import { firstChatIntentAtom } from '../src/atoms/chat-landing-draft';
 import { Harness } from '../src/components/harness';
 import { getAllProviderSetupsAtom } from '../src/atoms/agents';
 import type { PrimitiveAtom } from 'jotai';
@@ -80,6 +90,7 @@ const mounted = vi.hoisted(() => ({
   calls: [] as string[],
   configs: [] as unknown[],
   setups: [] as unknown[],
+  availableModels: [] as { id: string }[],
   showDevices: false,
   selected: '',
   create: async (_config: unknown) => {},
@@ -227,7 +238,7 @@ vi.mock('@/hooks/use-refresh-machine-acp-capabilities', () => ({
 vi.mock('@/components/harness/device-capabilities', () => ({
   useDeviceCapabilities: () => ({
     status: 'ready',
-    models: [],
+    models: mounted.availableModels,
     capability: undefined,
     modelOption: undefined,
     effortOption: undefined,
@@ -413,7 +424,7 @@ describe('an unreadable machine store', () => {
         await vi.advanceTimersByTimeAsync(10_000);
       });
       const finish = [...container.querySelectorAll('button')].find((button) =>
-        button.textContent?.includes('Start building')
+        button.textContent?.includes('Open chat')
       );
       expect(finish?.disabled).toBe(true);
       expect(container.textContent).toContain('Workspace MCP servers read');
@@ -422,6 +433,72 @@ describe('an unreadable machine store', () => {
     }
   });
 
+  it.each([true, false])(
+    'opens the configured chat without losing an existing chat address (already on chat: %s)',
+    async (alreadyOnChat) => {
+      vi.useFakeTimers();
+      try {
+        mounted.availableModels = [{ id: 'fixture' }];
+        mounted.showDevices = true;
+        const store = getDefaultStore();
+        store.set(activeWorkspaceRuntimeAtom, {
+          ...runtime,
+          workspaceSlug: 'acme',
+          workspaceId: 'workspace',
+        } as never);
+        store.set(localMachineIdAtom, machineId);
+        store.set(settingsDialogOpenAtom, true);
+        store.set(firstChatIntentAtom, null);
+        harness.step(4);
+        const rootRoute = createRootRoute({ component: WorkspaceHarness });
+        const chat = createRoute({ getParentRoute: () => rootRoute, path: '/$workspaceName/chat' });
+        const settings = createRoute({
+          getParentRoute: () => rootRoute,
+          path: '/$workspaceName/settings/lody-agent',
+        });
+        const initial = alreadyOnChat
+          ? '/acme/chat?context=local&machine=machine-a&project=my-project&pinSection=section-a'
+          : '/acme/settings/lody-agent';
+        const history = createMemoryHistory({ initialEntries: [initial] });
+        const router = createRouter({
+          history,
+          routeTree: rootRoute.addChildren([chat, settings]),
+        });
+        await router.load();
+        await render(<RouterProvider router={router} />);
+        for (let i = 0; i < 5; i++)
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(300);
+          });
+        const button = [...container.querySelectorAll('button')].find(
+          (el) => el.textContent?.trim() === 'Open chat'
+        )!;
+        if (!alreadyOnChat) {
+          vi.spyOn(router, 'navigate').mockRejectedValueOnce(Error('navigation failed'));
+          await act(async () => button.click());
+          expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+            'Could not open chat'
+          );
+          expect(getHarness().setupDone).toBe(false);
+          expect(store.get(firstChatIntentAtom)).toBeNull();
+          expect(store.get(settingsDialogOpenAtom)).toBe(true);
+        }
+        await act(async () => button.click());
+        expect(history.location.href).toBe(alreadyOnChat ? initial : '/acme/chat');
+        expect(store.get(firstChatIntentAtom)).toEqual({
+          workspaceId: 'workspace',
+          machineId,
+          agentId: lodyAgent.id,
+        });
+        expect(getHarness().setupDone).toBe(true);
+        expect(store.get(settingsDialogOpenAtom)).toBe(false);
+      } finally {
+        mounted.availableModels = [];
+        mounted.showDevices = false;
+        vi.useRealTimers();
+      }
+    }
+  );
   it('recovers an invalid persisted wizard step', async () => {
     harness.step(-3);
     await render(
@@ -993,9 +1070,18 @@ describe('original provider onboarding', () => {
     expect(getHarness().credentials).toEqual({});
     expect(mounted.configs).toEqual([]);
   });
-  it.each([false, true])(
-    'creates a custom endpoint on the pending identity without builtin auth (probe failure=%s)',
-    async (probeFails) => {
+  it.each([
+    'ready',
+    'catalog-unavailable',
+    'catalog-stale',
+    'create-unacknowledged',
+    'create-not-applied',
+  ])(
+    'creates a custom endpoint on the pending identity without builtin auth (recovery=%s)',
+    async (scenario) => {
+      let catalogStale = scenario === 'catalog-stale';
+      let listUnavailable = scenario === 'create-not-applied';
+      let catalogUnavailable = scenario === 'catalog-unavailable';
       const createdTasks: AgentConfigMeta[] = [];
       const saved: Array<{ machineId: string; configId: string }> = [];
       let endpoint:
@@ -1011,11 +1097,20 @@ describe('original provider onboarding', () => {
       };
       store.set(activeWorkspaceRuntimeAtom, {
         ...runtime,
-        requestLocalSorbetCredentials: async () => ({
-          type: 'sorbet/credentials-list',
-          credentials: [],
-          authenticationMethods: endpoint ? [method] : [],
-        }),
+        requestLocalSorbetCredentials: async (
+          _machine: string,
+          request: { params: { configId?: string } }
+        ) => {
+          if (endpoint && !request.params.configId && catalogUnavailable)
+            throw new Error('Directory unavailable');
+          return {
+            type: 'sorbet/credentials-list',
+            credentials: [],
+            authenticationMethods: endpoint
+              ? [catalogStale ? { ...method, providerId: 'another-gateway' } : method]
+              : [],
+          };
+        },
         requestLocalSorbetProviders: async (
           target: string,
           request: {
@@ -1028,11 +1123,18 @@ describe('original provider onboarding', () => {
         ) => {
           if (request.method === 'sorbet/providers-create') {
             saved.push({ machineId: target, configId: request.params.configId });
+            if (scenario === 'create-not-applied' && saved.length === 1)
+              throw new Error('Reply lost');
             endpoint = { id: method.providerId, ...request.params.provider!, models: [] };
+            if (scenario === 'create-unacknowledged') {
+              throw new Error('Reply lost');
+            }
             return { type: request.method, provider: endpoint };
           }
-          if (request.method === 'sorbet/providers-list')
+          if (request.method === 'sorbet/providers-list') {
+            if (saved.length && listUnavailable) throw new Error('List unavailable');
             return { type: request.method, providers: endpoint ? [endpoint] : [] };
+          }
           return { type: 'sorbet/models-list', models: [] };
         },
       } as never);
@@ -1051,10 +1153,6 @@ describe('original provider onboarding', () => {
             updatedAt: 1,
           },
         ]);
-      };
-      mounted.probe = async () => {
-        if (probeFails) throw new Error('Synthetic probe unavailable');
-        return { success: true };
       };
       harness.rerunSetup();
       await act(async () =>
@@ -1076,7 +1174,7 @@ describe('original provider onboarding', () => {
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
         for (const [input, value] of [
           [inputs[0], 'First Gateway'],
-          [inputs[inputs.length - 1], 'https://gateway.example.test/v1'],
+          [inputs[inputs.length - 1], '  https://gateway.example.test/v1/  '],
         ] as const) {
           setter.call(input, value);
           input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1086,18 +1184,54 @@ describe('original provider onboarding', () => {
       expect(saved, container.textContent ?? '').toEqual([
         { machineId, configId: createdTasks[0]!.id },
       ]);
+      if (scenario === 'create-not-applied') {
+        const check = () =>
+          act(async () =>
+            Array.from(form.querySelectorAll('button'))
+              .find((b) => b.textContent === 'Check connection list')!
+              .click()
+          );
+        await check();
+        expect(form.textContent).toContain('Could not read connections');
+        expect(form.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(true);
+        listUnavailable = false;
+        await check();
+        expect(form.textContent).toContain('No matching endpoint');
+        expect(saved).toHaveLength(1);
+        expect((inputs[0] as HTMLInputElement).value).toBe('First Gateway');
+        await act(async () => form.requestSubmit());
+      }
+      if (scenario === 'create-unacknowledged') {
+        expect(form.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(true);
+        await act(async () =>
+          Array.from(form.querySelectorAll('button'))
+            .find((b) => b.textContent === 'Check connection list')!
+            .click()
+        );
+        expect(container.querySelector('form')).toBeNull();
+      }
       expect(container.textContent).toContain('First Gateway');
       expect(mounted.configs).toEqual([]);
       expect(mounted.authTargets).toEqual([]);
-      if (probeFails) {
+      if (catalogUnavailable || catalogStale) {
         expect(container.textContent).toContain('Endpoint saved');
         expect(container.querySelector('form')).toBeNull();
-        const close = Array.from(container.querySelectorAll('button')).find(
-          (button) => button.textContent?.trim() === 'Close'
+        catalogUnavailable = false;
+        catalogStale = false;
+        const retry = Array.from(container.querySelectorAll('button')).find(
+          (button) => button.textContent?.trim() === 'Reload sign-in methods'
         );
-        await act(async () => close?.click());
-        expect(saved).toHaveLength(1);
+        await act(async () => retry!.click());
+        expect(getHarness().authenticationStatus).toBe('ready');
+        expect(container.textContent).not.toContain('Endpoint saved');
       }
+      expect(
+        Array.from(container.querySelectorAll('button')).find(
+          (b) => b.textContent?.trim() === 'Add API key'
+        )?.disabled
+      ).toBe(false);
+      expect(getHarness().authenticationMethods).toContainEqual(method);
+      expect(saved).toHaveLength(scenario === 'create-not-applied' ? 2 : 1);
       await act(async () =>
         store.set(
           setupsAtom,
@@ -1145,7 +1279,7 @@ describe('original provider onboarding', () => {
       });
       await act(async () => harness.step(4));
       const finish = Array.from(container.querySelectorAll('button')).find(
-        (button) => button.textContent?.trim() === 'Start building'
+        (button) => button.textContent?.trim() === 'Open chat'
       );
       expect(finish?.disabled).toBe(true);
     }

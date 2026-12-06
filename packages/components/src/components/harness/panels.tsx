@@ -8,7 +8,7 @@ import { Button as AuthButton } from '@lody/ui/button';
  * scope a value that differs from the profile is marked and can be reset.
  */
 import { ProviderBootstrap, useProviderBootstrap } from './bootstrap';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -228,7 +228,7 @@ function ProvidersContent() {
                       if (!managementTarget) void bootstrap?.prepare(null, null);
                     }}
                   >
-                    <Plus size={13} /> Add endpoint
+                    <Plus size={13} /> {t('harness.endpoint.add')}
                   </Button>
                 </span>
               ) : null}
@@ -468,6 +468,7 @@ const ENDPOINT_MODEL_PREVIEW = 12;
 function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }) {
   const bootstrap = useProviderBootstrap();
   const state = useHarness();
+  const { t } = useTranslation();
   const credential = state.credentials[custom.id];
   const { machine } = useHarnessMachine();
   const localMachineId = useAtomValue(localMachineIdAtom);
@@ -506,9 +507,9 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
       <div {...stylex.props(ruled && parts.listRuled)}>
         <EndpointForm
           initial={custom}
-          submitLabel="Save"
-          busyLabel="Saving"
-          hint="Models stay as discovered; refresh after changing the URL or protocol."
+          submitLabel={t('common.save')}
+          busyLabel={t('harness.endpoint.saving')}
+          hint={t('harness.endpoint.editHint')}
           onCancel={() => setEditing(false)}
           onSubmit={async (endpoint) => {
             const actions = captureSorbetActions();
@@ -516,7 +517,7 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
             setEditing(false);
             void refresh(actions);
           }}
-          failure="Could not save the endpoint on this machine."
+          failure={t('harness.endpoint.editFailed')}
         />
       </div>
     );
@@ -605,8 +606,8 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
           <button
             type="button"
             {...stylex.props(parts.iconBtn)}
-            aria-label={`Edit ${custom.name}`}
-            title="Edit"
+            aria-label={t('harness.endpoint.edit', { name: custom.name })}
+            title={t('harness.endpoint.edit', { name: custom.name })}
             onClick={() => setEditing(true)}
           >
             <Pencil size={13} />
@@ -638,25 +639,71 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
   const { t } = useTranslation();
   const bootstrap = useProviderBootstrap();
   const target = useSorbetManagementTarget();
-  const [created, setCreated] = useState(false);
-  const [refreshFailed, setRefreshFailed] = useState(false);
-  if (created)
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const [phase, setPhase] = useState<
+    'edit' | 'checking' | 'unknown' | 'checkFailed' | 'absent' | 'loading' | 'saved'
+  >('edit');
+  const operation = useRef<{
+    actions: ReturnType<typeof captureSorbetActions>;
+    providerId?: string;
+    endpoint: { name: string; protocol: EndpointProtocol; baseUrl: string };
+  } | null>(null);
+  async function reload() {
+    if (!operation.current?.providerId || !mounted.current) return;
+    setPhase('loading');
+    try {
+      await operation.current.actions.reloadMethods(operation.current.providerId);
+      if (mounted.current) onDone();
+    } catch {
+      if (mounted.current) setPhase('saved');
+    }
+  }
+  async function check() {
+    if (!operation.current) return;
+    setPhase('checking');
+    try {
+      const found = await operation.current.actions.checkEndpoint(operation.current.endpoint);
+      if (!mounted.current) return;
+      if (found) {
+        operation.current.providerId = found;
+        await reload();
+      } else setPhase('absent');
+    } catch {
+      if (mounted.current) setPhase('checkFailed');
+    }
+  }
+  if (phase === 'saved' || phase === 'loading')
     return (
-      <div>
-        <p>
-          {refreshFailed
-            ? 'Endpoint saved, but sign-in methods could not be refreshed. Refresh the provider list before signing in.'
-            : 'Endpoint saved. Refreshing sign-in methods…'}
-        </p>
-        <Button onClick={onDone}>Close</Button>
+      <div role="status">
+        <p>{t(`harness.endpoint.${phase}`)}</p>
+        {phase !== 'loading' && (
+          <Button onClick={() => void reload()}>{t('harness.endpoint.reload')}</Button>
+        )}
+        <Button onClick={onDone}>{t('common.close')}</Button>
       </div>
     );
   return (
     <EndpointForm
-      submitLabel="Add endpoint"
-      disabled={!target}
+      fieldsLocked={phase !== 'edit' && phase !== 'absent'}
+      submitLabel={t('harness.endpoint.add')}
+      disabled={!target || (phase !== 'edit' && phase !== 'absent')}
       preparation={
-        !target ? (
+        phase !== 'edit' ? (
+          <div role="status">
+            <p>{t(`harness.endpoint.${phase}`)}</p>
+            {(phase === 'unknown' || phase === 'checkFailed') && (
+              <Button type="button" onClick={() => void check()}>
+                {t('harness.endpoint.check')}
+              </Button>
+            )}
+          </div>
+        ) : !target ? (
           <p role="status" {...stylex.props(parts.footnote)}>
             {bootstrap?.failed || bootstrap?.setup?.status === 'failed' ? (
               <>
@@ -675,22 +722,22 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
           </p>
         ) : null
       }
-      busyLabel="Adding"
-      hint="The endpoint is stored on the agent; its row then takes the key."
-      failure="Could not finish adding the endpoint. Check the connection list before trying again."
+      busyLabel={t('harness.endpoint.adding')}
+      hint={t('harness.endpoint.addHint')}
+      failure={t('harness.endpoint.unknown')}
       onCancel={onDone}
       onSubmit={async (endpoint) => {
         // Sorbet assigns the endpoint's id and can discover its models; the key
         // is the sign-in the row then offers on its own.
         const actions = captureSorbetActions();
-        await actions.createEndpoint(endpoint);
-        setCreated(true);
+        operation.current = { actions, endpoint };
         try {
-          await actions.reprobe();
-          onDone();
+          operation.current.providerId = await actions.createEndpoint(endpoint);
         } catch {
-          setRefreshFailed(true);
+          if (mounted.current) setPhase('unknown');
+          return;
         }
+        await reload();
       }}
     />
   );
@@ -706,9 +753,11 @@ function EndpointForm({
   onCancel,
   onSubmit,
   disabled = false,
+  fieldsLocked = false,
   preparation,
 }: {
   disabled?: boolean;
+  fieldsLocked?: boolean;
   preparation?: ReactNode;
   initial?: { name: string; protocol: EndpointProtocol; baseUrl: string };
   submitLabel: string;
@@ -722,6 +771,7 @@ function EndpointForm({
     baseUrl: string;
   }) => Promise<void>;
 }) {
+  const { t } = useTranslation();
   const [name, setName] = useState(initial?.name ?? '');
   const [protocol, setProtocol] = useState<EndpointProtocol>(
     initial?.protocol ?? 'openai-completions'
@@ -756,18 +806,20 @@ function EndpointForm({
       {preparation}
       <div {...stylex.props(ps.endpointFields)}>
         <label {...stylex.props(ps.field)}>
-          <span {...stylex.props(ps.fieldLabel)}>Name</span>
+          <span {...stylex.props(ps.fieldLabel)}>{t('harness.endpoint.name')}</span>
           <Input
             size="small"
+            disabled={busy || fieldsLocked}
             value={name}
-            placeholder="Company gateway"
+            placeholder={t('harness.endpoint.example')}
             autoFocus
             onValueChange={(value) => setName(value)}
           />
         </label>
         <label {...stylex.props(ps.field)}>
-          <span {...stylex.props(ps.fieldLabel)}>Protocol</span>
+          <span {...stylex.props(ps.fieldLabel)}>{t('harness.endpoint.protocol')}</span>
           <Select.Root
+            disabled={busy || fieldsLocked}
             items={ENDPOINT_PROTOCOLS.map((value) => ({ value, label: PROTOCOL_LABEL[value] }))}
             value={protocol}
             onValueChange={(value) => setProtocol(String(value) as EndpointProtocol)}
@@ -785,13 +837,18 @@ function EndpointForm({
           </Select.Root>
         </label>
         <label {...stylex.props(ps.field)}>
-          <span {...stylex.props(ps.fieldLabel)}>Base URL</span>
-          <Input size="small" value={baseUrl} onValueChange={(value) => setBaseUrl(value)} />
+          <span {...stylex.props(ps.fieldLabel)}>{t('harness.endpoint.url')}</span>
+          <Input
+            size="small"
+            disabled={busy || fieldsLocked}
+            value={baseUrl}
+            onValueChange={(value) => setBaseUrl(value)}
+          />
         </label>
       </div>
 
       <div {...stylex.props(ps.endpointFoot)}>
-        <span {...stylex.props(parts.provMeta)}>{busy ? 'Saving on this machine…' : hint}</span>
+        <span {...stylex.props(parts.provMeta)}>{busy ? t('harness.endpoint.writing') : hint}</span>
         {error ? (
           <span {...stylex.props(parts.error)} role="alert">
             {error}
@@ -799,7 +856,7 @@ function EndpointForm({
         ) : null}
         <div {...stylex.props(ps.endpointActions)}>
           <Button size="sm" variant="ghost" type="button" onClick={onCancel} disabled={busy}>
-            Cancel
+            {t('common.cancel')}
           </Button>
           <Button size="sm" variant="primary" type="submit" disabled={!valid || busy || disabled}>
             {busy ? (
@@ -978,15 +1035,6 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
                     ]
               }
             />
-          </Row>
-        </div>
-        <div {...stylex.props(parts.listRuled)}>
-          <Row
-            title="Fallback"
-            hint="On rate limits or outages, retry on the next connected provider."
-            badge={<Unsupported />}
-          >
-            <Switch label="Fallback" checked={false} disabled onChange={() => {}} />
           </Row>
         </div>
       </div>

@@ -1,4 +1,5 @@
 import { Cause, Data } from 'effect';
+import type { DeviceIdHex } from '@lody/e2ee-core/protocol';
 /** Scoped personal-client failure. The opaque cause is for trusted local diagnostics only; product surfaces use code. */
 export class PersonalHostError extends Data.TaggedError('PersonalHostError')<{
   readonly code:
@@ -18,6 +19,7 @@ export class PersonalHostError extends Data.TaggedError('PersonalHostError')<{
     | 'unsupported'
     /** formats-v1 §4.5 authorization halt: a genuine record needs a newer Lody. */
     | 'upgrade-required'
+    | 'snapshot-budget-exceeded'
     | 'wasm-unavailable'
     | 'storage'
     | 'network'
@@ -49,13 +51,13 @@ export class PersonalAccessLoss extends Data.TaggedError('PersonalAccessLoss')<{
   readonly code: 'e2ee_device_revoked' | 'e2ee_member_removed';
 }> {}
 
-/** The verified classification of `selfKey` as an exact access loss, or null. `unknown`
+/** The verified classification of this device's deviceId as an exact access loss, or null. `unknown`
  * (absent from a snapshot-only view) and `active` are never a loss. */
 export const verifiedAccessLoss = (
-  view: { readonly classifyDevice?: (key: string) => string },
-  selfKey: string
+  view: { readonly classifyDevice?: (deviceId: DeviceIdHex) => string },
+  self: DeviceIdHex
 ): PersonalAccessLoss | null => {
-  const classified = view.classifyDevice?.(selfKey);
+  const classified = view.classifyDevice?.(self);
   return classified === 'revoked'
     ? new PersonalAccessLoss({ code: 'e2ee_device_revoked' })
     : classified === 'member-removed'

@@ -5,7 +5,7 @@ import { prepareLedgerCommand, type LedgerCommand } from '../ledger/admission';
 import { signLedgerRecord } from '../ledger/signing';
 import { appendDueCheckpoint, isWriterPrefixDue } from '../submission/checkpoint';
 import { verifyOperationEvidence } from '../ledger/approval-evidence';
-import { decodeRecord, hasVerifiedCheckpoint, type LedgerView } from '../ledger';
+import { decodeRecord, hasVerifiedTip, type LedgerView } from '../ledger';
 import { makeCloseGuard, own, ownIdentity } from '../lifecycle';
 import { LedgerSubmission } from '../submission';
 import { LedgerSync, type SubmissionResult } from '../../services/ledger';
@@ -103,6 +103,20 @@ function captureCommand(command: LedgerCommand) {
         });
       case 'Checkpoint':
         return Object.freeze({ _tag: command._tag });
+      case 'AdmitCloudMachine':
+        return Object.freeze({
+          _tag: command._tag,
+          keyBundle: yield* deviceKeyBundle(command.keyBundle),
+          possessionDigest: yield* Bytes.possessionDigest(command.possessionDigest.toBytes()),
+          machineId: command.machineId,
+          replaces:
+            command.replaces === null ? null : yield* Bytes.deviceId(command.replaces.toBytes()),
+        });
+      case 'RevokeCloudMachine':
+        return Object.freeze({
+          _tag: command._tag,
+          target: yield* Bytes.deviceId(command.target.toBytes()),
+        });
     }
     return yield* Result.fail(fail('invalid-command'));
   });
@@ -175,7 +189,7 @@ export class WorkspaceControl extends Context.Service<
         const entry = yield* submission.pending();
         if (
           !entry.checkpoint ||
-          !(yield* Effect.fromResult(hasVerifiedCheckpoint(current.view, entry.checkpoint)))
+          !(yield* Effect.fromResult(hasVerifiedTip(current.view, entry.checkpoint)))
         )
           return yield* fail('feed-not-persisted');
         yield* submission.acknowledge(result);
@@ -286,7 +300,15 @@ export class WorkspaceControl extends Context.Service<
                           possessionDigest: owned.possessionDigest,
                           ...('machineId' in owned ? { machineId: owned.machineId } : {}),
                         }
-                      : { type: 'declareCapabilities', capabilities: [] },
+                      : owned._tag === 'AdmitCloudMachine'
+                        ? {
+                            type: 'admitCloudMachine',
+                            keyBundle: owned.keyBundle,
+                            possessionDigest: owned.possessionDigest,
+                            machineId: owned.machineId,
+                            replaces: owned.replaces,
+                          }
+                        : { type: 'declareCapabilities', capabilities: [] },
                   evidence
                 )
               );
@@ -316,7 +338,7 @@ export class WorkspaceControl extends Context.Service<
               const current = yield* sync.current();
               if (
                 !entry.checkpoint ||
-                !(yield* Effect.fromResult(hasVerifiedCheckpoint(current.view, entry.checkpoint)))
+                !(yield* Effect.fromResult(hasVerifiedTip(current.view, entry.checkpoint)))
               )
                 return yield* fail('feed-not-persisted');
               return yield* submission.acknowledge(result);

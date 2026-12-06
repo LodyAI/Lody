@@ -37,6 +37,9 @@ and file responsibilities: [../README.md](../README.md).
 - INVARIANT: agent PATH merges keep the session's `gh` shim dir first
   ([note](../../../../../.agents/notes/implemented/bug-fix/2026-09-26-gh-shim-broker-and-path.md)).
 
+- Isolated `gh` attempts never execute a mise shim; they run the binary mise
+  resolves ([note](../../../../../.agents/notes/implemented/bug-fix/2026-12-04-gh-isolated-mise-shim.md)).
+
 - Local projects/worktrees and locally resolved Members use native Git/GitHub
   auth. Never enroll them on refresh; pin `repositoryCheckout` through archive/restore.
 

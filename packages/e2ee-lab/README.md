@@ -177,7 +177,7 @@ genuine read result rather than replaying the same history twice.
 - After [loro-streams#421](https://github.com/loro-dev/loro-streams/pull/421) is released,
   upgrade the SQLite dependency and delete `patches/@loro-dev__sqlite-riverrun@0.3.0.patch`.
 - Production checkpoint qualification acquisition; the current synthetic host now persists verified originals/checkpoints and resumes creation or lost-ACK gaps.
-- Production qualification and retention policy for content snapshots; the current content-v0 field authenticates the exact continuation position.
+- Production qualification and retention policy for content snapshots; the current content-v1 field authenticates the exact continuation position.
 - Recovery vault and production/native candidate protection.
 - Full adversarial/live collaboration exploration. Original-input replay/shrink, captured reads and measured backend/insider probes have explicit coverage; freshly resealed ciphertext equality is not promised.
 - Comparison-note authority, strict freshness B, native key custody and product wiring.
@@ -207,15 +207,29 @@ an independent expected endpoint. Read startup avoids the old control prefix;
 P09 writes still require full-history verification. Production trust acquisition,
 production snapshot qualification acquisition and snapshot-only P09 writes remain incomplete.
 
+## Checkpoint snapshots and joins
+
+The control gateway builds `buildSnapshotArchive(view)` for each tag 13 checkpoint and
+stores its manifest and chunks in its own `snapshotPath` SQLite, keyed by
+`(genesis, stateDigest)`, before the CAS; a failed build or store refuses the append.
+The host serves the cloud-api snapshot routes with the Lab bearer credential (the Lab
+has no separate account session) and `workspaceId` = genesis hex. A route serves a row
+only when the committed checkpoint carries its digest; recovery devices are refused,
+and a revoked bound device reads only checkpoints strictly before its invalidating record.
+The Lab has no position-paged `history`; `labJoinSource` adapts its Durable Streams
+control read and the snapshot routes to `LedgerJoinSource`, deriving each `nextOffset`
+from Riverrun byte offsets that the feed then verifies. `makeLabLedgerClient({ join })`
+opens a `LedgerFeed` from a `joinFromAnchor` checkpoint origin.
+
 ## Current content snapshots and atomic removal consumers
 
 Document configuration explicitly enables `snapshotUpload: true` before
 `uploadSnapshot(id)`. The Lab uses the released SDK's internal-marked
 `uploadSnapshotForTesting`, not a public production upload API. Provider header4 is
-exactly `[4]`. Content v0 carries a u16be byte length and raw ASCII continuation
-offset immediately after its signing public key; the entire field enters the
+exactly `[4]`. Content v1 carries a u16be byte length and raw ASCII continuation
+offset immediately after its 32-byte `signerDeviceId`; the entire field enters the device P-384
 signature and AEAD. All four document purposes share the same leaf key and retain
-docEpoch=0. Update content-frame overhead stays 143 bytes; snapshots add 2 bytes plus
+docEpoch=0. Update content-frame overhead is 175 bytes (96-byte P-384 signature); snapshots add 2 bytes plus
 the offset byte count. The gateway checks an actual record boundary no later than the native
 head, without interpreting opaque caller offsets. Readers compare the exact
 continuation after decryption; native document state and cursor commit together.

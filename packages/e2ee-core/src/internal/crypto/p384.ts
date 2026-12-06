@@ -238,16 +238,6 @@ export function signDeviceP384(
   return signP384(key, deviceSigningInput(domain, encoding));
 }
 
-/** Verifies a device P-384 signature over `domain || encoding` with the strict input checks. */
-export function verifyDeviceP384(
-  publicKey: unknown,
-  domain: Uint8Array,
-  encoding: Uint8Array,
-  signature: unknown
-): Effect.Effect<void, ValidationError | NativeSignatureError> {
-  return verifyP384(publicKey, deviceSigningInput(domain, encoding), signature);
-}
-
 /**
  * Synchronous strict verification for replay and hosts without WebCrypto:
  * the same pre-checks as {@link verifyP384}, then `@noble/curves` ECDSA-P384
@@ -277,12 +267,75 @@ export function verifyP384Sync(
     : Result.fail(new ValidationError({ code: 'bad-signature' }));
 }
 
-/** Synchronous device P-384 verification over `domain || encoding`. */
-export function verifyDeviceP384Sync(
+/**
+ * The device signature verifier (proposal §5): strict key and `r`/`s` checks,
+ * then low-S ECDSA-P384/SHA-384 over `domain || encoding`. Every device-signed
+ * object verifies here; devices sign through `DeviceKeySigner.signDevice`.
+ */
+export function verifyDeviceSignature(
   publicKey: unknown,
   domain: Uint8Array,
   encoding: Uint8Array,
   signature: unknown
 ): Result.Result<void, ValidationError> {
   return verifyP384Sync(publicKey, deviceSigningInput(domain, encoding), signature);
+}
+
+const DEVICE_VERIFY_KEY_CACHE_LIMIT = 256;
+const deviceVerifyKeys = new Map<string, Promise<CryptoKey>>();
+const hexOf = (bytes: Uint8Array) =>
+  Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+/** One validated, imported WebCrypto verify key per device P-384 key, most recent last. */
+function deviceVerifyKey(publicKey: Uint8Array): Promise<CryptoKey> {
+  const id = hexOf(publicKey);
+  const cached = deviceVerifyKeys.get(id);
+  if (cached) {
+    deviceVerifyKeys.delete(id);
+    deviceVerifyKeys.set(id, cached);
+    return cached;
+  }
+  const imported = subtle().importKey('raw', new Uint8Array(publicKey), ECDSA_P384, false, [
+    'verify',
+  ]);
+  if (deviceVerifyKeys.size === DEVICE_VERIFY_KEY_CACHE_LIMIT)
+    deviceVerifyKeys.delete(deviceVerifyKeys.keys().next().value!);
+  deviceVerifyKeys.set(id, imported);
+  imported.catch(() => deviceVerifyKeys.delete(id));
+  return imported;
+}
+
+/**
+ * The hot-path device signature verifier: the same strict key and `r`/`s` checks
+ * as {@link verifyDeviceSignature}, then WebCrypto ECDSA-P384/SHA-384 over
+ * `domain || encoding` with a cached imported key per device. A missing or failing
+ * WebCrypto is `native-unavailable`, never a verdict on the signature.
+ */
+export function verifyDeviceSignatureEffect(
+  publicKey: unknown,
+  domain: Uint8Array,
+  encoding: Uint8Array,
+  signature: unknown
+): Effect.Effect<void, ValidationError | NativeSignatureError> {
+  const key = publicKey instanceof Uint8Array ? new Uint8Array(publicKey) : undefined;
+  const sig = signature instanceof Uint8Array ? new Uint8Array(signature) : undefined;
+  const data =
+    domain instanceof Uint8Array && encoding instanceof Uint8Array
+      ? deviceSigningInput(domain, encoding)
+      : undefined;
+  return Effect.suspend(() => {
+    if (!key || !data || !p384SignatureValid(sig))
+      return Effect.fail(new ValidationError({ code: 'bad-signature' }));
+    if (!deviceVerifyKeys.has(hexOf(key)) && !p384PublicKeyValid(key))
+      return Effect.fail(new ValidationError({ code: 'invalid-key' }));
+    return Effect.uninterruptible(
+      Effect.tryPromise({
+        try: async () => {
+          const imported = await deviceVerifyKey(key);
+          if ((await subtle().verify(ECDSA_SHA384, imported, sig!, data)) !== true)
+            throw new ValidationError({ code: 'bad-signature' });
+        },
+        catch: nativeFailure,
+      })
+    );
+  });
 }

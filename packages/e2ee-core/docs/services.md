@@ -28,6 +28,7 @@ an older ledger.
 | [`DeviceIdentity`](#deviceidentity)                       | Platform               | your device key custody (`nativeDeviceSigner` helps)                                             | all key workflows                            |
 | [`KeyProtector`](#keyprotector--candidateprotector)       | Platform               | OS key protection; `KeyProtector.fromPromises` wraps native calls                                | `InstalledEpochKeys`                         |
 | [`CandidateProtector`](#keyprotector--candidateprotector) | Platform               | protection for unpublished rotation keys                                                         | `EpochPublisher`                             |
+| `LocalCryptoWork` (optional)                              | Platform               | a host whose rounds have a remote deadline, to pause it during local crypto                      | `EpochPublisher`                             |
 | [`RecoveryVaultStore`](#recoveryvaultstore)               | Backend                | your vault storage client                                                                        | `RecoveryVaults`                             |
 | [`WorkspaceScope`](#workspacescope)                       | Application            | `Layer.succeed(WorkspaceScope, { genesis })`                                                     | everything                                   |
 | [`LedgerViewSource`](#ledgerviewsource)                   | Application            | `LedgerFeed.viewSource`, or your own verified view                                               | `VerifiedLedger`                             |
@@ -69,7 +70,7 @@ write the protocol relies on for authority.
 - `appendCas(anchor, expected, record, evidence)` appends **only if** the log still ends
   at `expected`. It must never append unconditionally. Appending the same bytes
   twice must be idempotent or rejected. `evidence` is the exact possession evidence
-  of an admission (tag 1 or tag 4) and null for every other record
+  of an admission (tag 1, 4 or 14) and null for every other record
   (`checkAdmissionEvidence`); `SubmissionJournal` keeps it with the original and
   every retry resends both. The Streams adapter frames them with `frameLedgerAppend`.
   After a restart, when the verified view already holds the original's hash,
@@ -230,6 +231,18 @@ Shared local-wrapping v1 bytes and all CLIENT_KEY_PURPOSES are pinned by
 [test/client-custody-vector.json](../test/client-custody-vector.json), checked with
 independent CBOR generation, the pinned DAG-CBOR codec, WebCrypto and noble.
 These are synthetic compatibility checks, not native custody or IDB acceptance.
+
+### EngineKeyringSink
+
+The local native engine connection that seals and opens this workspace's
+content with an engine-resident keyring. The adapter binds every call to one
+engine namespace and this process's own writer, and sends keys only in the
+engine's binary secret frames; it never keeps, logs or returns them.
+`installEpoch` borrows the key bytes, which the workflow wipes when the call
+settles. `installSigner` copies the platform's own device seed from custody, so
+the library never sees that private key. Every request is idempotent;
+`EngineKeyringSinkError` reports a refused or lost request, and retrying the
+whole sync is safe.
 
 ## Application ports
 

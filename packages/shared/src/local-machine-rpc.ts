@@ -614,6 +614,18 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: z.object({ requestId: z.string().trim().min(1) }).strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/resolve-fork-claim'),
+    params: z
+      .object({
+        envelopeHex: z.string().regex(/^(?:[0-9a-f]{2})+$/),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/list-fork-conflicts'),
+    params: z.object({}).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/acp-binary-status'),
     params: z.object({ agentType: z.string().trim().min(1) }).strict(),
   }).strict(),
@@ -1153,6 +1165,33 @@ export const LocalMachineRpcResultSchema = z.union([
   MachineAcpBinaryInstallResponseSchema,
   MachineProviderRateLimitsRefreshResponseSchema,
   SessionWithdrawInputResponseSchema,
+  z
+    .object({
+      type: z.literal('machine/resolve-fork-claim'),
+      outcome: z.enum(['resolved', 'already-resolved', 'not-found']),
+      pendingOwnerConflicts: z.number().int().nonnegative(),
+      resumed: z.boolean(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('machine/list-fork-conflicts'),
+      workspaceId: z.string().min(1),
+      genesis: z.string().regex(/^[0-9a-f]{64}$/),
+      targetMachineDeviceId: z.string().regex(/^[0-9a-f]{64}$|^$/),
+      conflicts: z.array(
+        z
+          .object({
+            conflictSignerDeviceId: z.string().regex(/^[0-9a-f]{64}$/),
+            conflictPosition: z.number().int().nonnegative(),
+            localHead: z.string().regex(/^[0-9a-f]{64}$/),
+            claimedHead: z.string().regex(/^[0-9a-f]{64}$/),
+            recordedAt: z.number().int().nonnegative(),
+          })
+          .strict()
+      ),
+    })
+    .strict(),
 ]);
 export type SorbetCredentialsListRequest = Extract<
   LocalMachineRpcRequest,

@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { Data, Effect, Result, Schema } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { type LedgerCheckpoint } from '@lody/e2ee-core';
+import { type LedgerTip } from '@lody/e2ee-core';
 import { verifyLedgerEffect, epochHistoryPacket } from '@lody/e2ee-core/protocol';
 import { commitEpochKey } from '@lody/e2ee-core/protocol';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
-import type { DeviceSigner } from '@lody/e2ee-core';
+import type { DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import { inspectLabEvidence } from './action-executor';
 import { worstVerdict } from '../pure/judge';
 
@@ -109,8 +109,9 @@ const ErrorIdentity = Schema.Struct({ _tag: Schema.String, code: Schema.String }
 export const replayLabCapturedReads = Effect.fn('Lab.replayCapturedReads')(function* (input: {
   readonly pack: unknown;
   readonly genesis: Bytes.GenesisHash;
-  readonly checkpoint: LedgerCheckpoint;
-  readonly signer: DeviceSigner;
+  readonly checkpoint: LedgerTip;
+  /** The reading device's post-quantum signer (the binding never signs on read). */
+  readonly signer: DeviceKeySigner;
   readonly readEpochKey: (epoch: number) => Effect.Effect<Bytes.EpochKey, unknown>;
 }) {
   const pack = yield* Effect.try({
@@ -124,10 +125,7 @@ export const replayLabCapturedReads = Effect.fn('Lab.replayCapturedReads')(funct
     length: input.checkpoint.length,
   };
   const readEpochKey = input.readEpochKey;
-  const signer = Object.freeze({
-    publicKey: yield* Effect.fromResult(Bytes.signingPublicKey(input.signer.publicKey.toBytes())),
-    sign: input.signer.sign.bind(input.signer),
-  });
+  const signer = input.signer;
   if (Buffer.from(genesis.toBytes()).toString('hex') !== pack.genesis)
     return yield* new LabReproError({ code: 'context' });
   const ledger = yield* verifyLedgerEffect({

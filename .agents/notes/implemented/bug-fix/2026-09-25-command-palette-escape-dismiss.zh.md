@@ -15,7 +15,7 @@ Translation: current
 
 现在 `CommandPaletteView` 在 `Dialog.Content` 的 React 捕获阶段处理 Escape，并通过既有受控回调关闭面板。CI 截图显示焦点落在 Popup 表面，而不是 cmdk 子树中，因此 cmdk 根节点处理器收不到按键事件。Dialog 边界上的处理器无论焦点在 Popup 本身还是其后代节点都能处理关闭。共享 IME 判断函数会让组合输入期间的 Escape 保持给输入法处理；Dialog 继续负责焦点管理和其他关闭行为。
 
-该行为记录在[侧边栏搜索 Spec](../../../../specs/sidebar-search.md)中。由于本次没有人工批准，Spec 仍保持 draft。回归测试断言：组合输入期间搜索框仍在，普通 Escape 后搜索框消失。
+该行为记录在侧边栏搜索 Spec中。由于本次没有人工批准，Spec 仍保持 draft。回归测试断言：组合输入期间搜索框仍在，普通 Escape 后搜索框消失。
 
 ## 验证限制
 

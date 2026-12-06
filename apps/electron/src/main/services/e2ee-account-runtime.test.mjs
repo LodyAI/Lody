@@ -415,6 +415,7 @@ void test('quit retains a supervisor whose stop failed so recovery retries the s
     {
       electron: { app: {}, powerSaveBlocker: {} },
       '../platform': { mainPlatformKind: 'cloud' },
+      '../native-engine-switch': { nativeEngineDaemonEnv: () => ({}) },
       '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/synthetic-data' },
       '@lody/shared/node/local-cli-host-lease': {
         getLocalCliHostEndpoint: () => '/synthetic-host'
@@ -467,6 +468,7 @@ void test('local pairing timeout remains an unknown outcome and does not poison 
   const { CliService } = await load('./cli-service.ts', {
     electron: { app: {}, powerSaveBlocker: {} },
     '../platform': { mainPlatformKind: 'cloud' },
+    '../native-engine-switch': { nativeEngineDaemonEnv: () => ({}) },
     '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/synthetic-data' },
     '@lody/shared/node/local-cli-host-lease': { getLocalCliHostEndpoint: () => '/synthetic-host' },
     '@lody/shared/node/local-ipc': { getLocalDaemonRunFilePath: () => '/synthetic-run' },
@@ -837,6 +839,182 @@ void test('confirmed identity reopens offline after restart, matches bearer or c
   await bearerOnly.signOut()
   assert.deepEqual(observed, ['acc2', null])
   assert.equal(new AuthService().getCachedSessionIdentity(bearer('other-token')).userId, null)
+})
+
+void test('offline identity survives CLI cookie bootstrap and matches the signed session cookie', async () => {
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  const signedCookie = `better-auth.session_token=${encodeURIComponent('raw-token.synthetic+sig/=')}`
+  let cookie = ''
+  let offline = false
+  const { AuthService } = await load(
+    './auth-service.ts',
+    {
+      electron: { app: {}, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => cookie,
+          getSession: async () => {
+            if (offline) throw new Error('synthetic offline')
+            return { data: { user: { id: 'acc1' }, session: { token: 'raw-token' } } }
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+        }
+      },
+      '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '@lody/shared/electron-ipc': {}
+    },
+    { warn: () => {} }
+  )
+  await new AuthService().getSession()
+  offline = true
+  cookie = signedCookie
+  assert.equal(new AuthService().getCachedSessionIdentity().userId, 'acc1')
+  const restarted = new AuthService()
+  const bearer = { fetchOptions: { headers: { Authorization: 'Bearer raw-token' } } }
+  assert.equal(restarted.getCachedSessionIdentity(bearer).userId, 'acc1')
+  cookie = `better-auth.session_token=${encodeURIComponent('other-token.synthetic-sig')}`
+  assert.equal(
+    JSON.stringify(await restarted.getBootstrapSession()),
+    JSON.stringify({ token: 'other-token.synthetic-sig', userId: null })
+  )
+  cookie = ''
+  assert.equal(restarted.getCachedSessionIdentity().userId, 'acc1')
+  assert.equal(await restarted.getBootstrapSession(), null)
+  assert.equal(restarted.getCachedSessionIdentity().userId, 'acc1')
+})
+
+void test('getSessionToken forwards AbortSignal to authClient.getSession and aborts without falling back', async () => {
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  let authRequestAborted = false
+  let sessionEntered
+  const entered = new Promise((resolve) => {
+    sessionEntered = resolve
+  })
+  const { AuthService } = await load(
+    './auth-service.ts',
+    {
+      electron: { app: {}, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => 'better-auth.session_token=fallback-cookie-token',
+          getSession: async (options) => {
+            sessionEntered()
+            const sig = options?.fetchOptions?.signal
+            return await new Promise((_resolve, reject) => {
+              sig?.addEventListener(
+                'abort',
+                () => {
+                  authRequestAborted = true
+                  reject(new DOMException('Aborted', 'AbortError'))
+                },
+                { once: true }
+              )
+            })
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+        }
+      },
+      '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '@lody/shared/electron-ipc': {}
+    },
+    { warn: () => {} }
+  )
+  const service = new AuthService()
+  const controller = new AbortController()
+  const pending = service.getSessionToken(undefined, controller.signal)
+  await entered
+  controller.abort()
+  await assert.rejects(pending)
+  assert.equal(authRequestAborted, true)
+
+  let fallbackAborted = false
+  let fallbackEntered
+  const waitFallback = new Promise((resolve) => {
+    fallbackEntered = resolve
+  })
+  let calls = 0
+  const { AuthService: FallbackAuthService } = await load(
+    './auth-service.ts',
+    {
+      electron: { app: {}, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => 'better-auth.session_token=fallback-cookie-token',
+          getSession: async (options) => {
+            calls++
+            if (calls === 1) return { data: null }
+            fallbackEntered()
+            const sig = options?.fetchOptions?.signal
+            return await new Promise((_resolve, reject) => {
+              sig?.addEventListener(
+                'abort',
+                () => {
+                  fallbackAborted = true
+                  reject(new DOMException('Aborted', 'AbortError'))
+                },
+                { once: true }
+              )
+            })
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+        }
+      },
+      '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '@lody/shared/electron-ipc': {}
+    },
+    { warn: () => {} }
+  )
+  const fallbackService = new FallbackAuthService()
+  const fallbackController = new AbortController()
+  const fallbackPending = fallbackService.getSessionToken(undefined, fallbackController.signal)
+  await waitFallback
+  fallbackController.abort()
+  await assert.rejects(fallbackPending)
+  assert.equal(fallbackAborted, true)
+})
+
+void test('a masked host failure logs only its short code', async () => {
+  const { api, warnings } = await account()
+  await assert.rejects(
+    api.withDesktopE2eeAccount(() => Effect.fail(new Error('e2ee_not_open'))),
+    /^Error: e2ee_host_operation_failed$/
+  )
+  assert.equal(
+    JSON.stringify(warnings),
+    JSON.stringify([['[E2EE] masked failure', { code: 'not_open' }]])
+  )
+  await api.closeDesktopE2eeAccount()
 })
 
 void test('confirmed identity changes release old custody without waiting for another E2EE request', async () => {
@@ -1715,6 +1893,9 @@ void test('workspace-scoped cold identity IPC composes with isolated custody wit
   assert.equal(management.devices.find((entry) => entry.self).key, first.signingPublicKey)
   await ipc.updateKeys('workspace')
   await ipc.revokeDevice('workspace', sibling.signingPublicKey)
+  assert.equal(management.devices.find((entry) => entry.self).mayRevokeAndRotate, false)
+  await assert.rejects(ipc.revokeDeviceAndRotate('workspace', 'not-a-key'), /e2ee_invalid-input/)
+  await ipc.revokeDeviceAndRotate('workspace', sibling.signingPublicKey)
   await ipc.readIdentity({ accountId: 'acc1', workspaceId: 'workspace' })
   assert.equal((await ipc.status('workspace')).genesisHash, first.creation.genesisHashHex)
   await ipc.close('workspace')

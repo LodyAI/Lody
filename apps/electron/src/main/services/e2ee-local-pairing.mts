@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { Effect, Result } from 'effect'
@@ -86,7 +87,7 @@ export function makeDesktopLocalPairing(input: {
     input.db.prepare(`SELECT * FROM ${pairingTable} WHERE id=1`).get() as PairingRow | undefined
   const membership = (view: LedgerView) => {
     const state = view.inspectState()
-    const device = state.devices.get(hex(input.signer.publicKey.toBytes()))
+    const device = deviceByTransportKey(state, input.signer.publicKey)
     if (
       !device ||
       device.kind !== 'personal' ||
@@ -142,7 +143,7 @@ export function makeDesktopLocalPairing(input: {
   }
   const check = (row: PairingRow, view: LedgerView) => {
     const { value, publicKey, ownMembership, possession } = checkedMaterial(row, view)
-    const admitted = view.inspectState().devices.get(hex(publicKey.toBytes()))
+    const admitted = deviceByTransportKey(view.inspectState(), publicKey)
     if (admitted) {
       if (
         admitted.kind !== 'machine' ||
@@ -187,7 +188,7 @@ export function makeDesktopLocalPairing(input: {
     if (!row.record && !row.request_id) {
       // A real admission settles unsigned staging even if the device was later
       const { value, publicKey, possession } = checkedMaterial(row, view)
-      if (view.inspectState().devices.has(hex(publicKey.toBytes())))
+      if (deviceByTransportKey(view.inspectState(), publicKey) !== undefined)
         return check(row, view).admitted
       return originals.some((item) => {
         const body = Result.getOrThrow(decodeRecord(item.record as Uint8Array)).body

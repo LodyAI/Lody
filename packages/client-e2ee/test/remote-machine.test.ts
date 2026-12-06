@@ -15,6 +15,8 @@ import {
   openEpochEnvelope,
   commitEpochKey,
   verifyLedger,
+  deviceByTransportKey,
+  type DeviceIdHex,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
@@ -191,17 +193,18 @@ async function fixture() {
         distributionFailure
           ? Effect.fail(new Error('mailbox unavailable'))
           : Effect.gen(function* () {
-              expect(view.inspectState().devices.has(recipient)).toBe(true);
+              expect(recipient).toBe(hex(machineLedger.deviceId));
+              expect(view.inspectState().devices.has(recipient as DeviceIdHex)).toBe(true);
               const context = {
                 genesis: signed.genesis,
                 epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-                sender: approver.publicKey,
-                recipient: machine.publicKey,
+                sender: Result.getOrThrow(Bytes.deviceId(approverLedger.deviceId)),
+                recipient: Result.getOrThrow(Bytes.deviceId(machineLedger.deviceId)),
               };
               const frame = yield* prepareEpochEnvelope({
                 context,
                 key: initialKey,
-                signer: approver,
+                signer: approverLedger,
                 ledger: () => Effect.succeed(view),
               });
               const installed = yield* openEpochEnvelope({
@@ -372,8 +375,9 @@ it('runs the portable command, fingerprint, admission and key delivery lifecycle
       admitted: true,
       ready: true,
     });
-    expect(f.view.inspectState().devices.get(f.machineKey)?.kind).toBe('machine');
-    expect(f.mailbox).toEqual([{ recipient: f.machineKey, epoch: 0 }]);
+    expect(deviceByTransportKey(f.view.inspectState(), f.machineKey)?.kind).toBe('machine');
+    const machine = deviceByTransportKey(f.view.inspectState(), f.machineKey)!;
+    expect(f.mailbox).toEqual([{ recipient: hex(machine.deviceId.toBytes()), epoch: 0 }]);
     expect((await run(workflow.inspect(begin.pairingSessionId))).status).toBe('ready');
   } finally {
     await f.close();
@@ -493,9 +497,9 @@ it.each(['admin', 'member'] as const)(
         admitted: true,
         ready: true,
       });
-      expect(f.view.inspectState().devices.get(f.machineKey)?.membershipId.equals(member)).toBe(
-        true
-      );
+      expect(
+        deviceByTransportKey(f.view.inspectState(), f.machineKey)?.membershipId.equals(member)
+      ).toBe(true);
     } finally {
       await f.close();
     }

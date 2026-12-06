@@ -1,19 +1,25 @@
 import { Result } from 'effect';
 import type * as Bytes from '../foundation/bytes';
-import { keyId } from '../foundation/identifiers';
 import type { NativeSignatureError } from '../foundation/signature';
 import { LedgerError } from './errors';
 import { MAX_EVIDENCE_BYTES } from '../foundation/cbor';
-import { possessionDigestOf, verifyDeviceEvidence, verifyMemberEvidence } from './evidence';
+import {
+  possessionDigestOf,
+  verifyCloudMachineEvidence,
+  verifyDeviceEvidence,
+  verifyMemberEvidence,
+} from './evidence';
 import type { Operation } from './records';
-import { deviceTransportKey, type LedgerView } from './replay';
+import { deviceIdHex } from './policy';
+import type { LedgerView } from './replay';
 
 /**
  * The full evidence check for an ordinary operation signed by `signer` on top of
  * `view`, shared by the approving device (before it signs) and the host (before
- * it appends): an admission (tag 1 or tag 4) needs the exact evidence whose
+ * it appends): an admission (tag 1, 4 or 14) needs the exact evidence whose
  * digest is its `possessionDigest`, signed by the admitted key bundle over the
- * operation's own fields, with tag 4 bound to the signer's membership; every
+ * operation's own fields, with tag 4 bound to the signer's membership and tag 14
+ * (`possess-cloud/v1`) to the workspace genesis and machineId; every
  * other operation carries none. `bad-proof` on any mismatch;
  * `native-unavailable` gives no verdict.
  */
@@ -28,7 +34,7 @@ export function verifyOperationEvidence(
     const digest =
       operation.type === 'admitMember'
         ? operation.request.possessionDigest
-        : operation.type === 'admitDevice'
+        : operation.type === 'admitDevice' || operation.type === 'admitCloudMachine'
           ? operation.possessionDigest
           : undefined;
     if (!digest) return evidence === null ? undefined : yield* proof();
@@ -37,9 +43,15 @@ export function verifyOperationEvidence(
     if (!possessionDigestOf(evidence).equals(digest)) return yield* proof();
     if (operation.type === 'admitMember')
       return yield* verifyMemberEvidence(evidence, { genesis: view.genesis, ...operation.request });
+    if (operation.type === 'admitCloudMachine')
+      return yield* verifyCloudMachineEvidence(evidence, {
+        genesis: view.genesis,
+        keyBundle: operation.keyBundle,
+        machineId: operation.machineId,
+        possessionDigest: operation.possessionDigest,
+      });
     if (operation.type !== 'admitDevice') return undefined;
-    const transport = yield* deviceTransportKey(view, signer);
-    const approving = view.inspectState().devices.get(keyId(transport.toBytes()));
+    const approving = view.inspectState().devices.get(deviceIdHex(signer));
     if (!approving) return yield* Result.fail(new LedgerError({ code: 'unauthorized' }));
     return yield* verifyDeviceEvidence(evidence, {
       genesis: view.genesis,

@@ -48,7 +48,14 @@
   (cryptography + dilithium-py) written from the byte layouts; never regenerate it
   from this code.
 - Byte wrappers own copies. Epoch keys have no public byte export; private keys
-  stay with the platform. Every key copy and plaintext buffer is disposed with
+  stay with the platform. The single exception is `EngineKeyringSync`
+  (`installIntoEngineKeyring` in the native engine Spec): it copies verified epoch
+  keys and admitted public keys only into the local native engine connection of
+  the same installation, through `EngineKeyringSink` and its binary install
+  frames, and wipes every copy on every exit. The platform installs its own
+  writer seed; the library never sees it. The engine exposes content sealing and
+  opening only: it never signs ledger or governance records, never returns key
+  material and never becomes ledger authority. Every key copy and plaintext buffer is disposed with
   `acquireUseRelease`; native calls are uninterruptible.
 - Ledger authority starts only at caller-pinned genesis plus expected head/count,
   or a module-created view. `VerifiedLedger` is the only source of ledger state
@@ -72,18 +79,19 @@
   in the authorized integration; never expand `sealDocument` for these purposes.
 - Machine-sharing policies remain independent of ledger records. Execution requires
   the current machine owner's historically admitted personal-device signature on the latest
-  service-accepted v3 policy; revocation prompts review without withdrawing its grants.
+  service-accepted v4 policy (composite-signed with signer key bundle); revocation prompts review without withdrawing its grants.
   New seals/commits still require an active owner device. Local high-water pins reject rollback and
-  same-revision forks; parent digests order server CAS writes, not client history proofs. Generation evidence must qualify
-  the current machine through ledger-included initial/replacement admissions; removal
+  same-revision forks; parent digests order server CAS writes, not client history proofs. Generation evidence qualifies
+  the current machine from its verified ledger state (`generationId`); removal
   starts a new signed resource, while atomic replacement preserves its root.
   Hosts own latest-head freshness,
   resource-bound durable pins and actual local-project resolution. See the
   [sharing proposal](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
 - An epoch key leaves a device only as an epoch envelope from `prepareEpochEnvelope`:
-  rotation staging (tags 7, 8, 11, 12), redistribution, join and account-pairing
+  rotation staging (tags 7, 8, 11, 12, 16), redistribution, join and account-pairing
   deliveries all reach it, and its recipient must be a current device of a genuine
-  `LedgerView` at the current epoch. No genuine view (replay, snapshot or retained
+  `LedgerView` at the current epoch. Cloud machines (tags 14–16) are never devices:
+  they receive no epoch key and sign no record, including tag 13. No genuine view (replay, snapshot or retained
   restore) contains or passes an unsupported capability declaration: each stops with
   `upgrade-required`. Therefore a device admitted after such a declaration (for
   example a future capability 3 kind) never receives an epoch key from this code, and

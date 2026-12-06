@@ -56,7 +56,7 @@ Each value is HKDF-SHA256 over `S` with salt `"lody-e2ee/pair/v1\0"` and its own
 credential hash)` row.
 - `approvalKey`: label `"approval-mac"`. `approvalTag` is
   `HMAC-SHA256(approvalKey, requestDigest || A's signing key || per-workspace
-(genesis, admission record hash, invitation digest))`.
+(genesis, admission record hash))` (approval v2, formats-v1 §17.2; the earlier invitation digest is retired).
 
 ### Flow
 
@@ -209,13 +209,13 @@ connects it to the per-workspace hosts, and `E2eeIpc` exposes it to the #2196 po
 - **New device.** It proves possession for the membership that verified history assigns
   to the account's crypto user. On accept it finds the admission record by its
   tag-authenticated ledger hash, takes that record's signer as the endorser, and installs
-  the invitation through the existing per-workspace join journal.
-- **Member approvers.** A Member's invitation port returns `null`, so its row carries
-  an all-zero invitation digest (the relay body is a one-byte placeholder). The new
-  device then verifies the full signed history from the tag-authenticated genesis,
-  finds its admission by the authenticated record hash, takes its signer as endorser
-  and installs through the per-workspace history path. Rows with an invitation keep the
-  snapshot path. No wire or relay format changes.
+  from verified history through the existing per-workspace join journal.
+- **History only (approval v2).** Every approval row is `[genesis, admissionRecordHash]`
+  and no snapshot invitation is signed or relayed, whatever the approver's role. The new
+  device verifies the full signed history from the tag-authenticated genesis, finds its
+  admission by the authenticated record hash, takes its signer as endorser and installs
+  through the per-workspace history path. Relay entries keep only delivery hints
+  (`admissionRecordHex`, mailbox preview).
 - **After install.** The new device opens the workspace, refreshes it and runs one key
   round with its own credential, as the per-workspace claim does. This is best effort:
   opening the workspace later repeats it.
@@ -242,9 +242,9 @@ connects it to the per-workspace hosts, and `E2eeIpc` exposes it to the #2196 po
   - An approval is published only after this device has verified its own approval tag.
     Its `approverSigningPublicKey` is the signer of the first row, sorted by genesis; each
     row's record hash binds that workspace's actual signer.
-- **New device.** It installs an invitation only after the approval tag verifies, the
-  approval binds its own request digest, its own expiry still holds and the invitation
-  digest matches. Anything else from the relay is ignored.
+- **New device.** It installs only after the approval tag verifies, the approval binds
+  its own request digest, its own expiry still holds and its verified history contains
+  the approved admission record. Anything else from the relay is ignored.
 - **Decoding.** Relayed bytes are decoded by core's strict `decodePairingRequest` and
   `decodePairingApproval`, which accept only canonical encodings.
 
@@ -283,7 +283,7 @@ The real coordinator/HMAC workflow tests and native-host fixture cover admission
 
 Running desktop apps can show one generic OS notification per locally verified request while backgrounded; only clicking it focuses Lody. Discovery uses a live query subscription, with scoped polling on subscription failure and while waiting for native progress. No new APNs/FCM path wakes a suspended mobile app.
 
-Approvals and their inbox hold [private telemetry surface leases](../../implemented/bug-fix/2026-10-29-workspace-telemetry-privacy.md) even above an ordinary workspace. Disposal occurs once admission is verified; waiting for a delayed content key does not retain the temporary pairing secret.
+Approvals and their inbox hold [private telemetry surface leases](../../implemented/simplification/2026-12-05-remove-telemetry-allowlist.md) even above an ordinary workspace. Disposal occurs once admission is verified; waiting for a delayed content key does not retain the temporary pairing secret.
 
 ## Instant QR join (2026-11-12)
 

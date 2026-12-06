@@ -1,9 +1,11 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from './keys/fixture';
 import * as Envelopes from '@lody/e2ee-core/protocol';
 import * as EpochKeys from '@lody/e2ee-core/protocol';
 import * as KeyMaterial from '../src/internal/foundation/epoch-key';
 import { concat } from '../src/internal/foundation/concat';
-import type { DeviceSigner } from '@lody/e2ee-core/protocol';
+import type { DeviceKeySigner } from '../src/internal/crypto/device-signer';
+import { verifyDeviceSignature } from '../src/internal/crypto/p384';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import * as Public from '../src/protocol';
@@ -23,8 +25,8 @@ const v = vector.epoch;
 const context: Public.EpochHpkeContext = {
   genesis: ok(Public.Bytes.genesisHash(bytes(v.genesis))),
   epoch: ok(Public.Bytes.epochNumber(v.epoch)),
-  sender: ok(Public.Bytes.signingPublicKey(bytes(v.sender))),
-  recipient: ok(Public.Bytes.signingPublicKey(bytes(v.recipient))),
+  sender: ok(Public.Bytes.deviceId(bytes(v.sender))),
+  recipient: ok(Public.Bytes.deviceId(bytes(v.recipient))),
 };
 const recipient = ok(Public.Bytes.encryptionPublicKey(bytes(v.pkR)));
 const key = ok(Public.Bytes.epochKey(bytes(v.pt)));
@@ -364,8 +366,8 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
     for (const checkedContext of [
       { ...f.context, genesis: ok(Public.Bytes.genesisHash(new Uint8Array(32).fill(99))) },
       { ...f.context, epoch: ok(Public.Bytes.epochNumber(1)) },
-      { ...f.context, recipient: f.owner.publicKey },
-      { ...f.context, sender: f.phone.publicKey },
+      { ...f.context, recipient: f.owner.deviceId },
+      { ...f.context, sender: f.phone.deviceId },
     ])
       expect(
         Result.isFailure(Envelopes.authenticateEpochEnvelope(view, checkedContext, frame))
@@ -380,8 +382,10 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
           key: f.secret,
           ledger: f.ledger,
           signer: {
-            publicKey: f.owner.publicKey,
-            sign: () => Effect.succeed(ok(Public.Bytes.signature(new Uint8Array(64)))),
+            deviceId: f.owner.ledgerSigner.deviceId,
+            keyBundle: f.owner.ledgerSigner.keyBundle,
+            signControl: f.owner.ledgerSigner.signControl,
+            signDevice: () => Effect.succeed(new Uint8Array(96)),
           },
         })
       )
@@ -392,7 +396,7 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
           context: f.context,
           key: ok(Public.Bytes.epochKey(new Uint8Array(32).fill(99))),
           ledger: f.ledger,
-          signer: f.owner.signer,
+          signer: f.owner.ledgerSigner,
         })
       )
     ).toMatchObject({ code: 'commitment-mismatch' });
@@ -401,7 +405,7 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
     const f = envelopeFixture(),
       frame = await Effect.runPromise(f.prepare());
     const bad = new Uint8Array(frame);
-    bad[bad.length - 65] ^= 1;
+    bad[bad.length - 97] ^= 1;
     const resigned = f.resign(bad);
     expect(
       Result.isSuccess(Envelopes.authenticateEpochEnvelope(f.view(), f.context, resigned))
@@ -427,7 +431,7 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
       ok(Public.epochHpkeAad(f.context)),
       wrong.enc,
       wrong.ct,
-      new Uint8Array(64),
+      new Uint8Array(96),
     ]);
     const signed = f.resign(unsigned);
     let owned: Public.Bytes.EpochKey | undefined;
@@ -471,12 +475,14 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
       })
     );
     expect(hex(copyEpochKeyBytes(opened))).toBe(v.pt);
-    const signer: DeviceSigner = {
-      publicKey: f.owner.publicKey,
-      sign: (message) =>
+    const signer: DeviceKeySigner = {
+      deviceId: f.owner.ledgerSigner.deviceId,
+      keyBundle: f.owner.ledgerSigner.keyBundle,
+      signControl: f.owner.ledgerSigner.signControl,
+      signDevice: (domain, encoding) =>
         Effect.sync(() => {
           f.append([5, f.phone.deviceId.toBytes()]);
-          return ok(Public.Bytes.signature(f.owner.signBytes(message)));
+          return new Uint8Array(f.owner.device(domain, encoding));
         }),
     };
     expect(
@@ -489,22 +495,77 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
         })
       )
     ).toMatchObject({ code: 'unauthorized' });
-    expect(f.view().inspectState().devices.has(hex(f.phone.raw))).toBe(false);
+    expect(!!deviceByTransportKey(f.view().inspectState(), f.phone.raw)).toBe(false);
+  });
+  it('public envelope and staged-group checks verify every signature before succeeding', async () => {
+    const f = envelopeFixture(),
+      frame = await Effect.runPromise(f.prepare()),
+      senderKey = f.owner.ledgerSigner.keyBundle.signingPublicKey,
+      forged = new Uint8Array(frame);
+    forged[forged.length - 1] ^= 1;
+    const loose = (fn: unknown, ...args: unknown[]) =>
+      (fn as (...input: unknown[]) => Result.Result<unknown, unknown>)(...args, []);
+    expect(
+      Result.isFailure(
+        loose(Envelopes.authenticateEpochEnvelopeSignature, f.context, senderKey, forged)
+      )
+    ).toBe(true);
+    expect(
+      Result.isFailure(loose(Envelopes.authenticateEpochEnvelope, f.view(), f.context, forged))
+    ).toBe(true);
+  });
+  it('caches and returns only the exact frame whose signature it verified', async () => {
+    const f = envelopeFixture();
+    const signer: DeviceKeySigner = {
+      deviceId: f.owner.ledgerSigner.deviceId,
+      keyBundle: f.owner.ledgerSigner.keyBundle,
+      signControl: f.owner.ledgerSigner.signControl,
+      signDevice: (domain, encoding) =>
+        Effect.sync(() => {
+          const signature = new Uint8Array(f.owner.device(domain, encoding));
+          queueMicrotask(() => {
+            signature[95] ^= 1;
+          });
+          return signature;
+        }),
+    };
+    const result = await Effect.runPromise(
+      Effect.result(
+        Envelopes.prepareEpochEnvelope({
+          context: f.context,
+          key: f.secret,
+          signer,
+          ledger: f.ledger,
+        })
+      )
+    );
+    if (Result.isFailure(result)) return;
+    const frame = result.success;
+    const fresh = verifyDeviceSignature(
+      f.owner.ledgerSigner.keyBundle.signingPublicKey,
+      new TextEncoder().encode('lody-e2ee/epoch-env/v3\0'),
+      frame.subarray(0, -96),
+      frame.subarray(-96)
+    );
+    expect(Result.isSuccess(fresh)).toBe(true);
+    expect(Result.isSuccess(Envelopes.authenticateEpochEnvelope(f.view(), f.context, frame))).toBe(
+      true
+    );
   });
   it('permits machine key forwarding but rejects Recovery as a sender', async () => {
     for (const kind of [1, 2] as const) {
       const f = envelopeFixture(kind);
       const forwardingContext = {
         ...f.context,
-        sender: f.phone.publicKey,
-        recipient: f.owner.publicKey,
+        sender: f.phone.deviceId,
+        recipient: f.owner.deviceId,
       };
       const result = await Effect.runPromise(
         Effect.result(
           Envelopes.prepareEpochEnvelope({
             context: forwardingContext,
             key: f.secret,
-            signer: f.phone.signer,
+            signer: f.phone.ledgerSigner,
             ledger: f.ledger,
           })
         )

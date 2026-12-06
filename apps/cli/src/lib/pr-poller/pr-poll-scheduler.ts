@@ -526,7 +526,12 @@ export class PrPollScheduler {
       const workflowOwners = runtime.handle.workflowObservationOwners?.();
       const deliveryOwners = runtime.handle.deliveryObservationOwners?.();
       for (const entry of runtime.entries) {
-        const deliveryDemand = deliveryOwners?.has(entry.ownerSessionId) ?? false;
+        // Policies bind one Session, possibly a Tab; member demand folds into its owner entry.
+        const memberIds = new Set(
+          entry.memberSessionIds.length > 0 ? entry.memberSessionIds : [entry.ownerSessionId]
+        );
+        const deliveryDemand =
+          deliveryOwners !== undefined && [...memberIds].some((id) => deliveryOwners.has(id));
         const lane = deliveryDemand || highOwners.has(entry.ownerSessionId) ? 'high' : 'low';
         const workflowDemand = workflowOwners?.has(entry.ownerSessionId) ?? false;
         const ownerMeta = runtime.sessionMetas.get(entry.ownerSessionId)?.meta;
@@ -1503,11 +1508,22 @@ export class PrPollScheduler {
         }
       }
 
+      // Owner facts scope per member Session, owner first.
+      const memberMetas = [
+        freshMeta,
+        ...Array.from(runtime.sessionMetas.values())
+          .filter(
+            (alive) =>
+              alive.sessionId !== ownerSessionId && alive.meta.parentSessionId === ownerSessionId
+          )
+          .map((alive) => alive.meta),
+      ];
       await runtime.handle.recordObservations?.(
         freshMeta,
         repoFullName,
         [...args.observations, ...discovered],
-        this.nowMs()
+        this.nowMs(),
+        memberMetas
       );
       const plan = planPullRequestMetaWrite({
         meta: freshMeta,

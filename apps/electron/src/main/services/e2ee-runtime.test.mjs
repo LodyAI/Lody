@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature'
 import {
   BackendError,
@@ -309,7 +310,7 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       )
       const memberKey = decodeMemberKeyPackage(original.keyPackageHex).request.keyBundle
         .transportPublicKey
-      const memberState = view.inspectState().devices.get(hex(memberKey))
+      const memberState = deviceByTransportKey(view.inspectState(), hex(memberKey))
       assert.equal(
         view.inspectState().members.get(hex(memberState.membershipId.toBytes())).role,
         'member'
@@ -322,18 +323,21 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       })
       const ownerDevice = yield* owner.custody.openDevice(genesis)
       const ownerPort = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailbox, ownerDevice.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailbox,
+            Result.getOrThrow(Bytes.deviceId(ownerDevice.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const memberPort = Context.get(
-        yield* Layer.build(
-          referenceKeyMailbox(mailbox, Result.getOrThrow(Bytes.signingPublicKey(memberKey)))
-        ),
+        yield* Layer.build(referenceKeyMailbox(mailbox, memberState.deviceId)),
         KeyMailbox
       )
       // A blocked target is not delivered: the round still succeeds, so only the
       // mailbox's envelope for that recipient is positive evidence.
-      const memberDevice = hex(memberKey)
+      const memberDevice = hex(memberState.deviceId.toBytes())
       // The host builds its delivery layer from the first round's port, so one port
       // refuses envelope storage only while `refusing` is set.
       let refusing = true
@@ -473,7 +477,12 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       )
       const additionalDevice = yield* additional.custody.openDevice(genesis)
       const additionalPort = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailbox, additionalDevice.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailbox,
+            Result.getOrThrow(Bytes.deviceId(additionalDevice.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       yield* member.host.keyRound(workspaceId, () => memberPort)
@@ -900,11 +909,21 @@ for (const installation of ['member', 'personal-history', 'personal-snapshot']) 
         const ownerDevice = yield* owner.custody.openDevice(genesis)
         const freshDevice = yield* removed.custody.openDevice(genesis)
         const ownerPort = Context.get(
-          yield* Layer.build(referenceKeyMailbox(mailbox, ownerDevice.publicKey)),
+          yield* Layer.build(
+            referenceKeyMailbox(
+              mailbox,
+              Result.getOrThrow(Bytes.deviceId(ownerDevice.ledgerSigner.deviceId))
+            )
+          ),
           KeyMailbox
         )
         const freshPort = Context.get(
-          yield* Layer.build(referenceKeyMailbox(mailbox, freshDevice.publicKey)),
+          yield* Layer.build(
+            referenceKeyMailbox(
+              mailbox,
+              Result.getOrThrow(Bytes.deviceId(freshDevice.ledgerSigner.deviceId))
+            )
+          ),
           KeyMailbox
         )
         yield* owner.host.keyRound(workspaceId, () => ownerPort)
@@ -1540,7 +1559,9 @@ void test('a slow mailbox round does not hold the local workspace lock and repor
         genesis,
         ledger: () => Effect.succeed(view)
       })
-      const context = yield* Layer.build(referenceKeyMailbox(host, device.publicKey))
+      const context = yield* Layer.build(
+        referenceKeyMailbox(host, Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId)))
+      )
       const mailbox = Context.get(context, KeyMailbox)
       const entered = Promise.withResolvers()
       const release = Promise.withResolvers()
@@ -1562,7 +1583,7 @@ void test('a slow mailbox round does not hold the local workspace lock and repor
         (yield* mailbox.status({
           genesis: prepared.genesisHashHex,
           epoch: 0,
-          recipient: hex(device.publicKey.toBytes())
+          recipient: hex(device.ledgerSigner.deviceId)
         })).status,
         'InstallationReported'
       )
@@ -1607,7 +1628,12 @@ void test('workspace close fences and drains a held key round without blocking a
         ledger: () => Effect.succeed(view)
       })
       const mailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, device.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const entered = Promise.withResolvers(),
@@ -1936,6 +1962,66 @@ void test('after workspace creation (verified length 1, no prior cursor), ingest
   )
 })
 
+void test('the host installs verified keys and the derived P-384 device key into the native engine keyring, then wipes them', async (t) => {
+  const { createPrivateKey, createPublicKey } = await import('node:crypto')
+  const directory = await fixture(t)
+  const calls = []
+  let deviceId, signingKey, borrowed, epochKey
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      const prepared = yield* bind(owner)
+      yield* owner.host.open(workspaceId)
+      const report = yield* owner.host.syncEngineKeyring(workspaceId, {
+        configure: (genesis) => Effect.sync(() => calls.push(['configure', hex(genesis)])),
+        admit: (devices) =>
+          Effect.sync(() =>
+            calls.push([
+              'admit',
+              devices.map((d) => ({ deviceId: hex(d.deviceId), publicKey: hex(d.publicKey) }))
+            ])
+          ),
+        installEpoch: (epoch, key) =>
+          Effect.sync(() => {
+            epochKey = key
+            calls.push(['installEpoch', epoch, key.length])
+          }),
+        setSealEpoch: (epoch) => Effect.sync(() => calls.push(['seal', epoch])),
+        holdSealing: () => Effect.sync(() => calls.push(['hold'])),
+        releaseSealing: () => Effect.sync(() => calls.push(['release'])),
+        installDeviceSigner: async (id, key) => {
+          deviceId = new Uint8Array(id)
+          borrowed = key
+          signingKey = new Uint8Array(key)
+          calls.push(['deviceSigner'])
+        }
+      })
+      assert.deepEqual(report, {
+        installedEpochs: [0],
+        missingEpochs: [],
+        sealEpoch: 0,
+        mayWrite: true,
+        admittedDevices: 1
+      })
+      const publicKey = createPublicKey(
+        createPrivateKey({ key: Buffer.from(signingKey), format: 'der', type: 'pkcs8' })
+      )
+        .export({ format: 'der', type: 'spki' })
+        .subarray(-97)
+      assert.deepEqual(calls.slice(0, 5), [
+        ['configure', prepared.genesisHashHex],
+        ['admit', [{ deviceId: hex(deviceId), publicKey: hex(publicKey) }]],
+        ['installEpoch', 0, 32],
+        ['seal', 0],
+        ['deviceSigner']
+      ])
+      assert.equal(calls[5][0], 'release')
+      assert.ok(epochKey.every((byte) => byte === 0))
+      assert.ok(borrowed.every((byte) => byte === 0))
+    })
+  )
+})
+
 void test('manage preserves management_pending and self_service_rate_limited retryAt', async (t) => {
   const { Fiber } = await import('effect')
   const { LedgerLogError } = await import('@lody/e2ee-core/services')
@@ -1993,6 +2079,71 @@ void test('manage preserves management_pending and self_service_rate_limited ret
       assert.equal(Result.isFailure(firstResult), true)
       assert.equal(firstResult.failure.code, 'self_service_rate_limited')
       assert.equal(firstResult.failure.retryAt, 1_800_000_000_000)
+    })
+  )
+})
+
+void test('5D P1-1 & P1-4: desktop runtime pins round head during management history refresh and accepts 129-record ingest pages', async (t) => {
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      const prepared = yield* bind(owner)
+      yield* owner.host.open(workspaceId)
+
+      const genesisHex = prepared.genesisRecordHex
+      const largePage = {
+        workspaceId,
+        genesisHash: prepared.genesisHashHex,
+        checkpoint: { headHash: prepared.genesisHashHex, length: 129 },
+        startIndex: 0,
+        recordsHex: Array.from({ length: 129 }, () => genesisHex),
+        position: `p1:${workspaceId}:129:tail:0`,
+        nextCursor: null
+      }
+      const largeResult = yield* Effect.result(
+        owner.host.ingestLedgerRecords(workspaceId, largePage)
+      )
+      assert.equal(Result.isFailure(largeResult), true)
+      assert.notEqual(largeResult.failure.code, 'invalid-input')
+
+      let call = 0
+      const shifted = yield* Effect.result(
+        owner.host.manage(workspaceId, { type: 'rotate' }, () => ({
+          log: {
+            read: () => Effect.die('unused'),
+            appendCas: () => Effect.die('unused')
+          },
+          staging: () => ({}),
+          mailbox: () => ({}),
+          history: () =>
+            Effect.sync(() => {
+              call++
+              if (call === 1) {
+                return {
+                  workspaceId,
+                  genesisHash: prepared.genesisHashHex,
+                  checkpoint: { headHash: '11'.repeat(32), length: 2 },
+                  startIndex: 0,
+                  recordsHex: [genesisHex],
+                  position: `p1:${workspaceId}:1:p1:0`,
+                  nextCursor: 'cur-1'
+                }
+              }
+              return {
+                workspaceId,
+                genesisHash: prepared.genesisHashHex,
+                checkpoint: { headHash: '22'.repeat(32), length: 2 },
+                startIndex: 1,
+                recordsHex: [genesisHex],
+                position: `p1:${workspaceId}:2:p2:0`,
+                nextCursor: null
+              }
+            })
+        }))
+      )
+      assert.equal(Result.isFailure(shifted), true)
+      assert.equal(shifted.failure.code, 'invalid-ledger')
     })
   )
 })

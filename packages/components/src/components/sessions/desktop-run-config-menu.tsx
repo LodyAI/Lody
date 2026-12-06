@@ -4,6 +4,7 @@ import { useAtomValue } from 'jotai';
 import {
   Bot,
   Check,
+  Cloud,
   ListChecks,
   LockKeyhole,
   Monitor,
@@ -33,6 +34,10 @@ import { AgentIcon } from '@/components/icons/agent-icon';
 import { StackedZapIcon } from '@/components/icons/stacked-zap-icon';
 import { ComposerAgentRolePanel } from '@/components/sessions/composer-agent-role-panel';
 import {
+  resolveRunConfigAgentLock,
+  type AgentLockMode,
+} from '@/lib/session-agent-switch';
+import {
   RecentRunConfigMenuGroup,
   type RecentRunConfigItem,
 } from '@/components/sessions/recent-run-config-menu-group';
@@ -49,8 +54,16 @@ import {
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import type { AgentSelection } from '@/components/shared/agent-selector';
 import { composerSurface as surface } from '@/components/shared/composer-surface';
+import {
+  CloudMachineSpecBadge,
+  CloudMachineStatusIndicator,
+} from '@/components/shared/cloud-machine-status';
 import { MachineResourceSummary } from '@/components/shared/machine-resource-summary';
 import { MenuOptionSearchList } from '@/components/shared/menu-option-search-list';
+import {
+  formatCloudMachineDisplayStateShortLabel,
+  type CloudMachineDisplayInfo,
+} from '@/lib/cloud-machines';
 import { orderAcpConfigOptionSelectors } from '@/lib/acp-selector-order';
 import { shouldOfferOptionSearch } from '@/lib/fuzzy-option-filter';
 import { permissionModeControlLabel, resolvePermissionModeFace } from '@/lib/permission-mode-face';
@@ -252,15 +265,17 @@ function ValueSubTrigger({
   value,
   icon,
   disabled = false,
+  testId,
 }: {
   label: string;
   value: string | null;
   /** Rides beside the value, for a row whose value has a mark of its own. */
   icon?: ReactNode;
   disabled?: boolean;
+  testId?: string;
 }) {
   return (
-    <Menu.SubmenuTrigger disabled={disabled}>
+    <Menu.SubmenuTrigger data-testid={testId} disabled={disabled}>
       {label}
       <span {...stylex.props(styles.rowValue)}>
         {icon}
@@ -325,6 +340,7 @@ export type DesktopMachineMenuOption = {
   disabled?: boolean;
   isPrivate?: boolean;
   resources?: LodyMachinePresenceResources;
+  cloud?: CloudMachineDisplayInfo | null;
 };
 
 export function DesktopMachineMenu({
@@ -366,12 +382,24 @@ export function DesktopMachineMenu({
         aria-label={t('chat.machineSelector.placeholder', 'Machine')}
         render={<Button type="button" variant="secondary" size="mini" />}
       >
-        <Monitor {...stylex.props(surface.glyph14)} aria-hidden="true" />
+        {selectedOption?.cloud ? (
+          <Cloud {...stylex.props(surface.glyph14)} aria-hidden="true" />
+        ) : (
+          <Monitor {...stylex.props(surface.glyph14)} aria-hidden="true" />
+        )}
+        {selectedOption?.cloud ? (
+          <CloudMachineStatusIndicator displayState={selectedOption.cloud.displayState} size="sm" />
+        ) : null}
         <span {...stylex.props(surface.contextLabel, surface.truncate, styles.machineName)}>
           {label}
         </span>
+        {selectedOption?.cloud ? (
+          <CloudMachineSpecBadge shape={selectedOption.cloud.shape} />
+        ) : null}
         {selectedIsLocal ? <Badge>{t('chat.machineSelector.local', 'Local')}</Badge> : null}
-        {offline ? <Badge>{t('chat.machineSelector.offline', 'Offline')}</Badge> : null}
+        {offline && !selectedOption?.cloud ? (
+          <Badge>{t('chat.machineSelector.offline', 'Offline')}</Badge>
+        ) : null}
         {selectedOption?.isPrivate ? (
           <LockKeyhole {...stylex.props(surface.glyph12, surface.hint)} aria-hidden="true" />
         ) : null}
@@ -388,6 +416,21 @@ export function DesktopMachineMenu({
           const hasResources = option.resources != null;
           const badges = (
             <>
+              {option.cloud ? (
+                <>
+                  <CloudMachineSpecBadge shape={option.cloud.shape} />
+                  <CloudMachineStatusIndicator
+                    displayState={option.cloud.displayState}
+                    label={formatCloudMachineDisplayStateShortLabel(option.cloud.displayState, t)}
+                    size="sm"
+                  />
+                  {option.cloud.displayState !== 'awake' ? (
+                    <Badge>
+                      {formatCloudMachineDisplayStateShortLabel(option.cloud.displayState, t)}
+                    </Badge>
+                  ) : null}
+                </>
+              ) : null}
               {option.value === visibleLocalMachineId ? (
                 <Badge>{t('chat.machineSelector.local', 'Local')}</Badge>
               ) : null}
@@ -414,6 +457,7 @@ export function DesktopMachineMenu({
               ) : null}
             </>
           );
+          const ItemIcon = option.cloud ? Cloud : Monitor;
           return (
             <Menu.Item
               key={option.value}
@@ -422,7 +466,7 @@ export function DesktopMachineMenu({
               disabled={option.disabled}
               onClick={() => onChange(option.value)}
               xstyle={hasResources ? styles.machineMenuItemWithResources : undefined}
-              icon={hasResources ? undefined : Monitor}
+              icon={hasResources ? undefined : ItemIcon}
               endContent={
                 !hasResources && option.value === value ? (
                   <Check {...stylex.props(surface.glyph14)} aria-hidden="true" />
@@ -433,7 +477,7 @@ export function DesktopMachineMenu({
                 <span {...stylex.props(styles.machineItemStack)}>
                   <span {...stylex.props(styles.machineItemHeader)}>
                     <span {...stylex.props(styles.machineItemIconBox)}>
-                      <Monitor {...stylex.props(styles.machineItemIconGlyph)} aria-hidden="true" />
+                      <ItemIcon {...stylex.props(styles.machineItemIconGlyph)} aria-hidden="true" />
                     </span>
                     <span {...stylex.props(styles.machineItemTitleGroup)}>
                       <span {...stylex.props(styles.machineItemLabel)}>{option.label}</span>
@@ -500,7 +544,7 @@ export type DesktopRunConfigMenuProps = {
   emptyAgentLabel?: string;
   /** Keep the whole run-config menu inert and explain why on hover/focus. */
   disabledReason?: string;
-  agentLocked?: boolean;
+  agentLockMode?: AgentLockMode;
   fallbackAgent?: {
     cliType?: AgentConfigCliType | null;
     agentType?: string | null;
@@ -560,7 +604,7 @@ export function DesktopRunConfigMenu({
   showAgentNameInTrigger = false,
   emptyAgentLabel,
   disabledReason,
-  agentLocked = false,
+  agentLockMode = 'unlocked',
   fallbackAgent,
   onAgentConfigChange,
   modelOptions,
@@ -632,7 +676,11 @@ export function DesktopRunConfigMenu({
         : null,
     [agentSelection, selectableAgentConfigs]
   );
-  const isAgentLocked = agentLocked || onAgentConfigChange == null || agentOptions.length === 0;
+  const { agentLocked: isAgentLocked, presetLocked } = resolveRunConfigAgentLock({
+    agentLockMode,
+    hasChangeHandler: onAgentConfigChange != null,
+    optionCount: agentOptions.length,
+  });
 
   /* Model (free-standing modelOptions first, else the model config selector). */
   const modelConfigSelector: AcpSelectConfigOptionSelector | undefined = modelSelectors[0];
@@ -874,6 +922,7 @@ export function DesktopRunConfigMenu({
                 type="button"
                 aria-label={runConfigButtonAriaLabel}
                 aria-disabled
+                data-testid="run-config-trigger"
                 data-run-config-trigger=""
                 data-agent-config-id={selectedAgentConfig?.id}
                 data-machine-id={selectedAgentConfig?.machineId}
@@ -888,6 +937,7 @@ export function DesktopRunConfigMenu({
       ) : (
         <Menu.Trigger
           aria-label={runConfigButtonAriaLabel}
+          data-testid="run-config-trigger"
           data-run-config-trigger=""
           data-agent-config-id={selectedAgentConfig?.id}
           data-machine-id={selectedAgentConfig?.machineId}
@@ -943,6 +993,7 @@ export function DesktopRunConfigMenu({
             ) : (
               <Menu.Submenu>
                 <ValueSubTrigger
+                  testId="run-config-role-trigger"
                   label={roleLabel}
                   value={selectedRole?.name ?? t('chat.runConfig.roles.none', 'None')}
                   icon={
@@ -988,7 +1039,11 @@ export function DesktopRunConfigMenu({
               </Menu.Item>
             ) : (
               <Menu.Submenu>
-                <ValueSubTrigger label={agentLabel} value={selectedAgentConfig?.name ?? null} />
+                <ValueSubTrigger
+                  testId="run-config-agent-trigger"
+                  label={agentLabel}
+                  value={selectedAgentConfig?.name ?? null}
+                />
                 <Menu.Content
                   {...submenuPlacement}
                   {...COMPACT_OPTION_SUBMENU_BOUNDS}
@@ -1034,7 +1089,7 @@ export function DesktopRunConfigMenu({
             const selectedLabel =
               selector.options.find((option) => option.value === selectedValue)?.label ??
               selectedValue;
-            const locked = selector.configId === 'agent_preset' && agentLocked;
+            const locked = selector.configId === 'agent_preset' && presetLocked;
             return (
               <Menu.Submenu key={selector.configId}>
                 <ValueSubTrigger label={selector.label} value={selectedLabel} disabled={locked} />

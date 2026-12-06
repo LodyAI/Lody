@@ -4,8 +4,6 @@ import { openDeviceKeySigner, type DeviceKeySigner } from '../crypto/device-sign
 import { deriveXWingPublicKey } from '../crypto/xwing';
 import * as Bytes from '../foundation/bytes';
 import { createEncryptionHandle } from '../foundation/encryption-handle';
-import { nativeDeviceSigner, type DeviceSigner } from '../foundation/signing';
-import { ContentError } from '../foundation/errors';
 import { attempt, random, RecoveryVaultError, vaultError } from './crypto';
 import type { RecoveryPrivatePackage } from './vault';
 
@@ -19,8 +17,10 @@ const native = <A>(work: () => Promise<A>) =>
   );
 const closers = new WeakMap<RecoveryIdentity, Effect.Effect<void>>();
 
-/** The recovery device's signer and encryption key pair, imported from a private package. */
-export interface RecoveryIdentity extends DeviceSigner {
+/** The recovery device's transport identity, encryption key pair and ledger signer, imported from a private package. It holds no Ed25519 signing capability: R signs only through `ledgerSigner`. */
+export interface RecoveryIdentity {
+  /** R's Ed25519 transport public key: its iroh and mailbox identity. */
+  readonly publicKey: Bytes.SigningPublicKey;
   readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
   readonly encryption: CryptoKeyPair;
   /** R's post-quantum key bundle, derived from the package seeds (formats-v1 §3.1). */
@@ -52,7 +52,7 @@ const keySetOf = (
   return set.success;
 };
 
-/** Revoke the identity's Ed25519 and ledger signers (later signing fails `closed`), then drain and wipe its temporary X-Wing seed. */
+/** Revoke the identity's ledger signer (later signing fails `closed`), then drain and wipe its temporary X-Wing seed. */
 export function disposeRecoveryIdentity(identity: RecoveryIdentity): Effect.Effect<void> {
   return closers.get(identity) ?? Effect.void;
 }
@@ -142,15 +142,7 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
       await managed.success.closeAsync();
       throw vaultError('authentication');
     }
-    const pkcs8 = new Uint8Array(value.transportPrivate);
     try {
-      const signing = await crypto.subtle.importKey('pkcs8', pkcs8, 'Ed25519', false, ['sign']);
-      const signer = Result.getOrThrow(
-        nativeDeviceSigner(
-          Result.getOrThrow(Bytes.signingPublicKey(value.transportPublic)),
-          signing
-        )
-      );
       const ledger = await Effect.runPromise(
         openDeviceKeySigner({
           signatureSeed: value.signatureSeed,
@@ -158,32 +150,19 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
           transportPublicKey: value.transportPublic,
         })
       );
-      let transport: DeviceSigner | undefined = signer;
       const identity: RecoveryIdentity = Object.freeze({
-        publicKey: signer.publicKey,
-        sign: (message: Uint8Array) =>
-          Effect.suspend(() =>
-            transport ? transport.sign(message) : Effect.fail(new ContentError({ code: 'closed' }))
-          ),
+        publicKey: Result.getOrThrow(Bytes.signingPublicKey(value.transportPublic)),
         encryptionPublicKey: managed.success.enc,
         encryption: managed.success.encryption,
         keyBundle: set.bundle,
         deviceId: set.deviceId,
         ledgerSigner: ledger.signer,
       });
-      const revoke = Effect.sync(() => {
-        transport = undefined;
-      });
-      closers.set(
-        identity,
-        revoke.pipe(Effect.andThen(ledger.close), Effect.andThen(managed.success.close))
-      );
+      closers.set(identity, ledger.close.pipe(Effect.andThen(managed.success.close)));
       return identity;
     } catch (cause) {
       await managed.success.closeAsync();
       throw cause;
-    } finally {
-      pkcs8.fill(0);
     }
   });
 });

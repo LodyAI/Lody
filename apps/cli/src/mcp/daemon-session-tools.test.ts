@@ -99,12 +99,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     vi.spyOn(cloudCliPort, 'canReadSessionForCliRequester').mockResolvedValue(true);
     presenceApplication = bindTestPresenceApplication(createSilentLogger());
     originalEnv = { ...process.env };
-    // This cloud fixture explicitly supplies its control-plane endpoint.
+    process.env.LODY_PLATFORM = 'cloud';
     process.env.LODY_AUTH_URL = 'https://daemon-fixture.convex.cloud';
+    delete process.env.LODY_NATIVE_WORKSPACE_META;
     loadEnv();
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-daemon-tools-'));
     process.env.LODY_DATA_DIR = path.join(tempDir, '.lody');
-    delete process.env.LODY_PLATFORM;
     manager = await LoroDocumentManager.create(workspaceId, ownerUserId, createSilentLogger(), {
       keepWorkspaceCatalogJoined: true,
     });

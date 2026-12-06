@@ -36,6 +36,11 @@ sends, after an origin line, through the ordinary automation queue and Session
 admission. A request waits until the target Session and its contained Tabs are idle.
 It is dropped if the pull request has moved on. The agent performs every provider
 change, including the merge, with its own CLI/auth access; the daemon only observes.
+The setting binds the Session it is turned on in, including a child Tab: its
+requests return to that Session and wait only on its own contained Tabs. Because
+pull requests describe the group's shared checkout, a Tab reads linkage and
+workspace publication through its owner Session while the enablement, progress
+and delivery target stay its own.
 
 ## Guarantees
 

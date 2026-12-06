@@ -1,4 +1,5 @@
 import * as EpochKeys from '@lody/e2ee-core/protocol';
+import { deviceIdHex } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../keys/fixture';
 import * as Snapshots from '@lody/e2ee-core/protocol';
 import {
@@ -42,6 +43,15 @@ import { encodeCbor, type CborValue } from '../../src/internal/foundation/cbor';
 import { keyId } from '../../src/internal/foundation/identifiers';
 import * as Ledger from '@lody/e2ee-core/protocol';
 import { keyBundleCbor, kindTag } from '../../src/internal/ledger/records';
+import { internalViewState } from '../../src/internal/ledger/replay';
+import { tablesOf } from '../../src/internal/ledger/snapshot-codec';
+import type { InternalState } from '../../src/internal/ledger/policy';
+import {
+  decodeSnapshotV7,
+  encodeSnapshotV7,
+  type AuthorizationTables,
+  type CloudMachineEntry,
+} from '../../src/internal/ledger/state-v7';
 import { HPKE_CT_BYTES, HPKE_ENC_BYTES, epochHpkeAad } from '../../src/internal/crypto/hpke';
 
 const ok = <A, E>(r: Result.Result<A, E>): A => Result.getOrThrow(r);
@@ -80,7 +90,7 @@ function signed(body: readonly CborValue[], signer: Keys, signature?: Uint8Array
     ? ok(encodeCbor([body as CborValue, signature]))
     : signRecord(signer, body as CborValue);
 }
-function checkpoint(records: Uint8Array[]): Ledger.LedgerCheckpoint {
+function checkpoint(records: Uint8Array[]): Ledger.LedgerTip {
   return { head: Ledger.hashRecordBytes(records[records.length - 1]!), length: records.length };
 }
 function org() {
@@ -450,6 +460,267 @@ describe('strict records and caller-pinned chain', () => {
   });
 });
 
+describe('cloud machines (tags 14–16)', () => {
+  const t0 = (tables: AuthorizationTables, device: Keys) =>
+    tables.devices.find((row) => Buffer.from(row.deviceId).equals(Buffer.from(device.pk)))!;
+  const machineId = (name: string) => new TextEncoder().encode(name);
+  /** A ledger extended one record at a time, inserting due checkpoints; returns each record's verdict. */
+  function cloudOrg() {
+    const o = org();
+    let view = ok(o.verify());
+    const apply = (signer: Keys, op: readonly CborValue[]) => {
+      if (Ledger.isCheckpointPosition(view.length)) {
+        const proposal = ok(
+          Admission.prepareLedgerCommand(view, owner.deviceId, { _tag: 'Checkpoint' })
+        );
+        const mark = new Uint8Array(
+          Effect.runSync(Commands.signLedgerRecord(proposal, owner.ledgerSigner))
+        );
+        o.records.push(mark);
+        view = ok(Ledger.extendLedger(view, [mark], checkpoint(o.records)));
+      }
+      const record = o.append(signer, op);
+      const result = Ledger.extendLedger(view, [record], checkpoint(o.records));
+      if (Result.isSuccess(result)) view = result.success;
+      else o.records.pop();
+      return code(result);
+    };
+    return { o, apply, view: () => view };
+  }
+  const admit = (cloud: Keys, name: string, replaces: Keys | null = null): CborValue[] => [
+    14,
+    keyBundleCbor(cloud.bundle),
+    filled(cloud.seed & 0xff, 32),
+    machineId(name),
+    replaces ? replaces.pk : null,
+  ];
+
+  it('admits, rekeys and revokes cloud machines outside the device set and key recipients', () => {
+    const c = cloudOrg();
+    const first = keys(301),
+      rekeyed = keys(302),
+      second = keys(303);
+    expect(c.apply(owner, admit(first, 'cm-1'))).toBe('accepted');
+    let state = c.view().inspectState();
+    expect([...state.cloudMachines.keys()]).toEqual([hex(first.deviceId)]);
+    expect(state.devices.has(hex(first.deviceId) as never)).toBe(false);
+    expect(state.devices.size).toBe(1);
+    expect(c.apply(first, [15, first.pk])).toBe('unauthorized');
+    expect(c.apply(owner, admit(rekeyed, 'cm-1', first))).toBe('accepted');
+    state = c.view().inspectState();
+    expect([...state.cloudMachines.keys()]).toEqual([hex(rekeyed.deviceId)]);
+    expect(state.cloudMachines.get(hex(rekeyed.deviceId) as never)?.generationId.toBytes()).toEqual(
+      first.pk
+    );
+    expect(state.epoch.rotationRequired).toBe(false);
+    expect(c.apply(owner, admit(first, 'cm-1', rekeyed))).toBe('replay');
+    expect(c.apply(owner, admit(rekeyed, 'cm-2'))).toBe('replay');
+    expect(c.apply(owner, c.o.device(first, 0))).toBe('replay');
+    expect(c.apply(owner, admit(second, 'cm-2'))).toBe('accepted');
+    expect(c.apply(owner, [15, second.pk])).toBe('accepted');
+    expect(c.view().inspectState().epoch.rotationRequired).toBe(true);
+    expect(c.apply(owner, [15, second.pk])).toBe('invalid-operation');
+    expect(c.apply(owner, [15, keys(304).pk])).toBe('invalid-operation');
+    expect(c.apply(owner, [16, first.pk, 1, filled(81), filled(82, 72)])).toBe('invalid-operation');
+    expect(c.apply(owner, [16, rekeyed.pk, 1, filled(81), filled(82, 72)])).toBe('accepted');
+    state = c.view().inspectState();
+    expect(state.cloudMachines.size).toBe(0);
+    expect(state.epoch).toMatchObject({ number: 1, rotationRequired: false });
+    expect(c.view().inspectState().devices.size).toBe(1);
+  });
+
+  it('only owners and admins on personal devices govern cloud machines', () => {
+    const c = cloudOrg();
+    expect(c.apply(owner, c.o.join(bob, 2))).toBe('accepted');
+    const cloud = keys(311);
+    expect(c.apply(bob, admit(cloud, 'cm-1'))).toBe('unauthorized');
+    expect(c.apply(owner, [3, id(2), 1])).toBe('accepted');
+    expect(c.apply(bob, admit(cloud, 'cm-1'))).toBe('accepted');
+    expect(c.apply(owner, c.o.device(recovery, 2))).toBe('accepted');
+    expect(c.apply(recovery, [15, cloud.pk])).toBe('unauthorized');
+    expect(c.apply(bob, [15, cloud.pk])).toBe('accepted');
+  });
+
+  it('keeps an active machineId unique across device machines and cloud machines', () => {
+    const c = cloudOrg();
+    const deviceMachine = keys(321),
+      cloud = keys(322);
+    expect(c.apply(owner, c.o.device(deviceMachine, 1))).toBe('accepted');
+    const deviceMachineId = c
+      .view()
+      .inspectState()
+      .devices.get(hex(deviceMachine.deviceId) as never)!.machineId!;
+    expect(c.apply(owner, admit(cloud, deviceMachineId))).toBe('invalid-operation');
+    expect(c.apply(owner, admit(cloud, 'cm-shared'))).toBe('accepted');
+    const other = keys(323);
+    expect(
+      c.apply(owner, [4, 1, keyBundleCbor(other.bundle), filled(9), machineId('cm-shared'), null])
+    ).toBe('invalid-operation');
+    expect(c.apply(owner, admit(keys(324), 'cm-other', cloud))).toBe('invalid-operation');
+  });
+
+  it('caps 64 active and 512 lifetime cloud machines per workspace; a rekey uses no active slot', () => {
+    const c = cloudOrg();
+    const active: Keys[] = [];
+    for (let i = 0; i < 64; i++) {
+      active.push(keys(1000 + i));
+      expect(c.apply(owner, admit(active[i]!, `cm-${i}`))).toBe('accepted');
+    }
+    expect(c.apply(owner, admit(keys(1064), 'cm-64'))).toBe('device-quota-exceeded');
+    let current = active[0]!;
+    for (let n = 64; n < 512; n++) {
+      const next = keys(1100 + n);
+      expect(c.apply(owner, admit(next, 'cm-0', current))).toBe('accepted');
+      current = next;
+    }
+    expect(c.view().inspectState().cloudMachines.size).toBe(64);
+    expect(c.apply(owner, admit(keys(1700), 'cm-0', current))).toBe('device-quota-exceeded');
+    expect(c.apply(owner, [15, current.pk])).toBe('accepted');
+    expect(c.apply(owner, admit(keys(1701), 'cm-0'))).toBe('device-quota-exceeded');
+  }, 120_000);
+
+  it('binds possess-cloud/v1 evidence byte for byte to the workspace, key bundle and machineId', () => {
+    const o = org();
+    const cloud = keys(351);
+    const signedEvidence = Effect.runSync(
+      Ledger.signCloudMachineEvidence(cloud.ledgerSigner, { genesis: o.anchor, machineId: 'cm-a' })
+    );
+    const fields = {
+      genesis: o.anchor,
+      keyBundle: cloud.bundle,
+      machineId: 'cm-a',
+      possessionDigest: signedEvidence.possessionDigest,
+    };
+    ok(Ledger.verifyCloudMachineEvidence(signedEvidence.evidence, fields));
+    const record = signed(
+      [
+        o.records.at(-1) ? checkpoint(o.records).head.toBytes() : filled(0),
+        owner.pk,
+        [
+          14,
+          keyBundleCbor(cloud.bundle),
+          signedEvidence.possessionDigest.toBytes(),
+          machineId('cm-a'),
+          null,
+        ],
+      ],
+      owner
+    );
+    ok(Ledger.checkAdmissionEvidence(record, signedEvidence.evidence));
+    expect(code(Ledger.checkAdmissionEvidence(record, null))).toBe('bad-proof');
+    const otherWorkspace = ok(Bytes.genesisHash(filled(99)));
+    for (const expected of [
+      { ...fields, genesis: otherWorkspace },
+      { ...fields, keyBundle: carol.bundle },
+      { ...fields, machineId: 'cm-b' },
+      { ...fields, possessionDigest: ok(Bytes.possessionDigest(filled(5))) },
+    ])
+      expect(code(Ledger.verifyCloudMachineEvidence(signedEvidence.evidence, expected))).toBe(
+        'bad-proof'
+      );
+    const device = deviceEvidence(cloud, {
+      genesis: o.anchor.toBytes(),
+      membershipId: id(10),
+      kind: 'personal',
+    });
+    expect(
+      code(
+        Ledger.verifyCloudMachineEvidence(device.evidence, {
+          ...fields,
+          possessionDigest: device.possessionDigest,
+        })
+      )
+    ).toBe('bad-proof');
+  });
+
+  it('decodes snapshot cloud-machine fields only with every binding, cap and uniqueness rule', () => {
+    const c = cloudOrg();
+    const deviceMachine = keys(341),
+      cloud = keys(342),
+      retired = keys(343);
+    expect(c.apply(owner, c.o.device(deviceMachine, 1))).toBe('accepted');
+    expect(c.apply(owner, admit(retired, 'cm-r'))).toBe('accepted');
+    expect(c.apply(owner, [15, retired.pk])).toBe('accepted');
+    expect(c.apply(owner, admit(cloud, 'cm-a'))).toBe('accepted');
+    const tables = ok(tablesOf(internalViewState(c.view()) as InternalState));
+    const decodeEdited = (edit: (t: AuthorizationTables) => AuthorizationTables) =>
+      code(decodeSnapshotV7(ok(encodeSnapshotV7(edit(tables)))));
+    const decoded = ok(decodeSnapshotV7(ok(encodeSnapshotV7(tables))));
+    expect(decoded.stateDigest).toEqual(ok(Ledger.checkpointDigestOfView(c.view())).toBytes());
+    expect(decoded.tables.cloudMachines).toHaveLength(2);
+    const editCloud = (
+      t: AuthorizationTables,
+      active: boolean,
+      change: (row: CloudMachineEntry) => CloudMachineEntry
+    ) => ({
+      ...t,
+      cloudMachines: t.cloudMachines!.map((row) => (row.active === active ? change(row) : row)),
+    });
+    expect(
+      decodeEdited((t) =>
+        editCloud(t, true, (row) => ({ ...row, transportKeyDigest: new Uint8Array(32) }))
+      )
+    ).toBe('invalid-key');
+    expect(
+      decodeEdited((t) =>
+        editCloud(t, true, (row) => ({ ...row, cloudDeviceId: new Uint8Array(32).fill(7) }))
+      )
+    ).toBe('invalid-key');
+    const deviceRow = t0(tables, deviceMachine);
+    expect(
+      decodeEdited((t) =>
+        editCloud(t, true, (row) => ({ ...row, machineId: deviceRow.machine!.machineId }))
+      )
+    ).toBe('canonical');
+    expect(
+      decodeEdited((t) =>
+        editCloud(t, false, (row) => ({
+          ...row,
+          signingPublicKey: deviceRow.signingPublicKey,
+          signingP384KeyDigest: deviceRow.signingP384KeyDigest,
+        }))
+      )
+    ).toBe('replay');
+    const retiredRow = tables.cloudMachines!.find((row) => !row.active)!;
+    const many = (count: number, active: boolean) =>
+      Array.from({ length: count }, (_, i) => {
+        const cloudDeviceId = new Uint8Array(32);
+        new DataView(cloudDeviceId.buffer).setUint32(0, i);
+        return {
+          ...(active ? decoded.tables.cloudMachines!.find((r) => r.active)! : retiredRow),
+          cloudDeviceId,
+        };
+      });
+    expect(decodeEdited((t) => ({ ...t, cloudMachines: many(65, true) }))).toBe('canonical');
+    expect(decodeEdited((t) => ({ ...t, cloudMachines: many(513, false) }))).toBe('canonical');
+  });
+
+  it('commits cloud machines to the state digest, snapshots and retained state like replay', () => {
+    const c = cloudOrg();
+    const cloud = keys(331),
+      retired = keys(332);
+    expect(c.apply(owner, admit(retired, 'cm-r'))).toBe('accepted');
+    expect(c.apply(owner, [15, retired.pk])).toBe('accepted');
+    expect(c.apply(owner, admit(cloud, 'cm-a'))).toBe('accepted');
+    const view = c.view();
+    const digest = ok(Ledger.checkpointDigestOfView(view));
+    const restored = ok(Ledger.restoreVerifiedState(ok(Ledger.exportVerifiedState(view))));
+    expect(ok(Ledger.checkpointDigestOfView(restored)).toBytes()).toEqual(digest.toBytes());
+    expect([...restored.inspectState().cloudMachines.keys()]).toEqual([hex(cloud.deviceId)]);
+    const reuse = signed([restored.head.toBytes(), owner.pk, admit(retired, 'cm-r2')], owner);
+    expect(
+      code(
+        Ledger.extendLedger(restored, [reuse], {
+          head: Ledger.hashRecordBytes(reuse),
+          length: restored.length + 1,
+        })
+      )
+    ).toBe('replay');
+    expect(c.apply(owner, [15, cloud.pk])).toBe('accepted');
+    expect(ok(Ledger.checkpointDigestOfView(c.view())).toBytes()).not.toEqual(digest.toBytes());
+  });
+});
+
 describe('atomic member removal and epoch publication', () => {
   const publicKey = (key: Keys) => key.publicKey;
   const permissions = (view: Ledger.LedgerView, key: Keys) =>
@@ -498,15 +769,15 @@ describe('atomic member removal and epoch publication', () => {
     expect(view.inspectState().members.has(keyId(id(11)))).toBe(false);
     expect(view.inspectState().members.has(keyId(id(12)))).toBe(true);
     for (const device of [bob, phone, machine, recovery]) {
-      expect(view.inspectState().devices.has(keyId(device.raw))).toBe(false);
+      expect(view.inspectState().devices.has(deviceIdHex(device.deviceId))).toBe(false);
       expect(permissions(view, device)).toEqual({
         mayWriteDocument: false,
         maySealNewContent: false,
       });
       expect(hex(fullAuthor(view, publicKey(device)).memberInstance)).toBe(keyId(id(11)));
     }
-    expect(view.inspectState().devices.has(keyId(owner.raw))).toBe(true);
-    expect(view.inspectState().devices.has(keyId(carol.raw))).toBe(true);
+    expect(view.inspectState().devices.has(deviceIdHex(owner.deviceId))).toBe(true);
+    expect(view.inspectState().devices.has(deviceIdHex(carol.deviceId))).toBe(true);
     expect(view.inspectState().epoch).toMatchObject({ number: 1, rotationRequired: false });
     expect(ok(Ledger.epochHistoryPacket(view, 1)).packet).toEqual(filled(30, 72));
     expect(hex(ok(Ledger.epochHistoryPacket(view, 0)).commitment)).toBe(keyId(filled(20)));
@@ -623,8 +894,8 @@ describe('atomic member removal and epoch publication', () => {
       [carol, dave],
     ] as const) {
       const view = ok(extend(signer, tag12(target)));
-      expect(view.inspectState().devices.has(keyId(target.raw))).toBe(false);
-      expect(view.inspectState().devices.has(keyId(signer.raw))).toBe(true);
+      expect(view.inspectState().devices.has(deviceIdHex(target.deviceId))).toBe(false);
+      expect(view.inspectState().devices.has(deviceIdHex(signer.deviceId))).toBe(true);
       expect(view.inspectState().epoch).toMatchObject({ number: 1, rotationRequired: false });
       expect(ok(Ledger.epochHistoryPacket(view, 1)).packet).toEqual(filled(30, 72));
       expect(code(Ledger.epochPublicationRecord(view, 1))).toBe('accepted');
@@ -769,7 +1040,7 @@ describe('deterministic permissions from preceding state', () => {
     o.append(recovery, o.device(phone, 0));
     o.append(owner, [5, recovery.pk]);
     const view = ok(o.verify());
-    expect(view.inspectState().devices.has(keyId(phone.raw))).toBe(true);
+    expect(view.inspectState().devices.has(deviceIdHex(phone.deviceId))).toBe(true);
     o.append(phone, [7, 1, filled(21), filled(30, 72)]);
     expect(code(o.verify())).toBe('accepted');
     for (const kind of [1, 2]) {
@@ -865,7 +1136,7 @@ describe('verified view is a runtime boundary', () => {
     const view = ok(o.verify()),
       before = comparable(view);
     const inspection = view.inspectState();
-    (inspection.devices as Map<string, unknown>).clear();
+    (inspection.devices as unknown as Map<string, unknown>).clear();
     (inspection.members as Map<string, unknown>).clear();
     inspection.owner.toBytes().fill(99);
     expect(comparable(view)).toEqual(before);
@@ -892,10 +1163,12 @@ describe('verified view is a runtime boundary', () => {
   it('inspection returns detached keys: rewriting an inspected control key cannot let another key sign as that device', () => {
     const o = org();
     const view = ok(o.verify());
-    const inspected = view.inspectState().devices.get(keyId(owner.raw))!;
+    const inspected = view.inspectState().devices.get(deviceIdHex(owner.deviceId))!;
     inspected.keyBundle.controlPublicKey.set(attacker.bundle.controlPublicKey);
     inspected.keyBundle.transportPublicKey.fill(0);
-    expect(view.inspectState().devices.get(keyId(owner.raw))!.keyBundle).toEqual(owner.bundle);
+    expect(view.inspectState().devices.get(deviceIdHex(owner.deviceId))!.keyBundle).toEqual(
+      owner.bundle
+    );
     const op = [7, 1, filled(21), filled(30, 72)];
     const forged = signed([view.head.toBytes(), owner.pk, op], attacker);
     expect(
@@ -1178,7 +1451,7 @@ describe('authorized ordinary record preparation and signing', () => {
     const accepted = ok(
       Ledger.extendLedger(view, [original], { head: Ledger.hashRecordBytes(original), length: 3 })
     );
-    expect(accepted.inspectState().devices.has(keyId(phone.raw))).toBe(true);
+    expect(accepted.inspectState().devices.has(deviceIdHex(phone.deviceId))).toBe(true);
     o.append(owner, [7, 1, filled(21), filled(30, 72)]);
     const moved = ok(o.verify());
     expect(
@@ -1219,7 +1492,7 @@ it('submits prepared signed bytes through real SQLite and recovers without a liv
       ...remote.service,
       appendCas: (
         anchor: typeof SubmissionFixture.anchor,
-        expected: Ledger.LedgerCheckpoint,
+        expected: Ledger.LedgerTip,
         record: Uint8Array
       ) =>
         Effect.gen(function* () {
@@ -1252,7 +1525,7 @@ it('submits prepared signed bytes through real SQLite and recovers without a liv
 });
 function endorsed(view: Ledger.LedgerView, signer: TestDevice = owner) {
   const proposal = ok(Snapshots.prepareLedgerSnapshot(view, signer.publicKey));
-  const device = view.inspectState().devices.get(keyId(signer.raw))!;
+  const device = view.inspectState().devices.get(deviceIdHex(signer.deviceId))!;
   const role = view.inspectState().members.get(keyId(device.membershipId.toBytes()))!.role;
   if (role !== 'owner' && role !== 'admin') throw new Error('fixture endorser');
   const trust: Snapshots.SnapshotTrust = {
@@ -1382,8 +1655,8 @@ describe('authenticated snapshot migration reproduction', () => {
         setStateRows(snapshot, rows);
       });
     const governed = ok(Snapshots.verifyLedgerSnapshot(retire([owner])));
-    expect(governed.inspectState().devices.has(keyId(owner.raw))).toBe(false);
-    expect(governed.inspectState().devices.has(keyId(phone.raw))).toBe(true);
+    expect(governed.inspectState().devices.has(deviceIdHex(owner.deviceId))).toBe(false);
+    expect(governed.inspectState().devices.has(deviceIdHex(phone.deviceId))).toBe(true);
     expect(code(Snapshots.verifyLedgerSnapshot(retire([owner, phone])))).toBe('canonical');
     expect(comparable(view)).toEqual(comparable(ok(o.verify())));
   });
@@ -2064,9 +2337,9 @@ describe('public admission consent and ordinary intent', () => {
     );
     expect(view.inspectState().owner.toBytes()).toEqual(id(10));
     expect(view.inspectState().epoch.keyCommitment.toBytes()).toEqual(commitment);
-    expect(view.inspectState().devices.get(keyId(owner.raw))?.deviceId.equals(owner.deviceId)).toBe(
-      true
-    );
+    expect(
+      view.inspectState().devices.get(deviceIdHex(owner.deviceId))?.deviceId.equals(owner.deviceId)
+    ).toBe(true);
     expect(ok(Ledger.contentPermissions(view, owner.publicKey)).maySealNewContent).toBe(true);
     const tampered = new Uint8Array(produced.record);
     tampered[tampered.length - 1] ^= 1;
@@ -2124,9 +2397,9 @@ describe('public admission consent and ordinary intent', () => {
       Ledger.extendLedger(view, [record], { head: Ledger.hashRecordBytes(record), length: 3 })
     );
     expect(next.inspectState().members.has(keyId(id(11)))).toBe(true);
-    expect(next.inspectState().devices.get(keyId(bob.raw))?.deviceId.equals(bob.deviceId)).toBe(
-      true
-    );
+    expect(
+      next.inspectState().devices.get(deviceIdHex(bob.deviceId))?.deviceId.equals(bob.deviceId)
+    ).toBe(true);
     expect(
       Result.isFailure(
         Admission.prepareLedgerCommand(next, owner.deviceId, {
@@ -2346,7 +2619,7 @@ describe('public admission consent and ordinary intent', () => {
       const admitted = ok(
         Ledger.extendLedger(view, [record], { head: Ledger.hashRecordBytes(record), length: 3 })
       );
-      expect(admitted.inspectState().devices.get(keyId(target.raw))?.kind).toBe(kind);
+      expect(admitted.inspectState().devices.get(deviceIdHex(target.deviceId))?.kind).toBe(kind);
       const removal = await run(
         Commands.signLedgerRecord(
           ok(
@@ -2364,7 +2637,7 @@ describe('public admission consent and ordinary intent', () => {
           length: 4,
         })
       );
-      expect(revoked.inspectState().devices.has(keyId(target.raw))).toBe(false);
+      expect(revoked.inspectState().devices.has(deviceIdHex(target.deviceId))).toBe(false);
       expect(
         Result.isFailure(
           Admission.prepareLedgerCommand(revoked, target.deviceId, {
@@ -2721,12 +2994,12 @@ describe('retained verified state', () => {
         epochHpkeAad({
           genesis: live.genesis,
           epoch: ok(Bytes.epochNumber(1)),
-          sender: sender.publicKey,
-          recipient: f.owner.publicKey,
+          sender: sender.deviceId,
+          recipient: f.owner.deviceId,
         })
       );
       const unsigned = new Uint8Array([...aad, ...new Uint8Array(HPKE_ENC_BYTES + HPKE_CT_BYTES)]);
-      const signature = sender.signBytes(new Uint8Array([...domain('epoch-env/v2'), ...unsigned]));
+      const signature = sender.device(domain('epoch-env/v3'), unsigned);
       return new Uint8Array([...unsigned, ...signature]);
     };
     const group = (sender: TestDevice): EpochKeys.EpochStagedGroup => ({
@@ -2735,11 +3008,11 @@ describe('retained verified state', () => {
       commitment: keyId(filled(61)),
       recordHash: hex(Ledger.hashRecordBytes(record)),
       record,
-      envelopes: [{ recipient: keyId(f.owner.raw), frame: frame(sender) }],
+      envelopes: [{ recipient: keyId(f.owner.deviceId.toBytes()), frame: frame(sender) }],
     });
     for (const view of [live, restarted]) {
       const authenticated = ok(EpochKeys.authenticateEpochStagedGroup(view, group(f.phone)));
-      expect(keyId(authenticated.sender.toBytes())).toBe(keyId(f.phone.raw));
+      expect(keyId(authenticated.sender.toBytes())).toBe(keyId(f.phone.deviceId.toBytes()));
       expect(code(EpochKeys.authenticateEpochStagedGroup(view, group(f.owner)))).not.toBe(
         'accepted'
       );
@@ -2756,7 +3029,7 @@ describe('retained verified state', () => {
     const context = (recipient: TestDevice): EpochKeys.InstallationContext => ({
       genesis: hex(live.genesis),
       epoch: 1,
-      recipient: keyId(recipient.raw),
+      recipient: keyId(recipient.deviceId.toBytes()),
       commitment: keyId(filled(61)),
       revision: 0,
       source: { _tag: 'LocalPublication', recordHash: hex(Ledger.hashRecordBytes(record)) },
@@ -3031,7 +3304,7 @@ describe('independent member removal', () => {
       rotationRequired: true,
     });
     expect([...removed.inspectState().members.keys()]).toEqual([keyId(id(10))]);
-    expect([...removed.inspectState().devices.keys()]).toEqual([keyId(owner.raw)]);
+    expect([...removed.inspectState().devices.keys()]).toEqual([deviceIdHex(owner.deviceId)]);
     for (const view of [removed, restored(removed)]) {
       for (const key of [bob, phone, machine, recovery]) {
         expect(
@@ -3132,8 +3405,8 @@ describe('independent member removal', () => {
         .members.get(keyId(id(12)))
         ?.userId.toBytes()
     ).toEqual(filled(11));
-    expect(next.inspectState().devices.has(keyId(bob.raw))).toBe(false);
-    expect(next.inspectState().devices.has(keyId(replacement.raw))).toBe(true);
+    expect(next.inspectState().devices.has(deviceIdHex(bob.deviceId))).toBe(false);
+    expect(next.inspectState().devices.has(deviceIdHex(replacement.deviceId))).toBe(true);
   });
 });
 
@@ -3279,7 +3552,7 @@ describe('capability 2 control-plane recovery', () => {
           EpochKeys.sealDocument({
             scope,
             documentKey,
-            signer: f.owner.signer,
+            signer: f.owner.ledgerSigner,
             ledger: () => Effect.succeed(view),
             plaintext: filled(1, 1),
           })

@@ -1,24 +1,51 @@
 import { useTranslation } from 'react-i18next';
-import { useState, useRef, type FormEvent } from 'react';
+import { useState, useRef, useSyncExternalStore, type FormEvent } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Dialog } from '@/ui/dialog';
 import { pluginCapabilities } from '@lody/shared/plugins/capabilities';
-import { pluginSafeMode } from '../../plugins/safe-mode';
-import type { ClientCatalogInstallation } from '../../plugins/client-host-provider';
-import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
-import type { WorkspaceId } from '@lody/shared';
-import { WorkflowSharingSetting } from './workflow-sharing-setting';
+import type {
+  DeclaredWorkflowGrant,
+  PluginErrorStage,
+  PluginLastError,
+  PluginLifecyclePhase,
+  PluginRecoveryAction,
+  PluginRestartBlocker,
+} from '@lody/shared/plugins/machine-rpc';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
-import { useSyncExternalStore } from 'react';
-import { useWorkspaceClientPlugins } from '../../plugins/client-host-provider';
+import type { WorkspaceId } from '@lody/shared';
+import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
+import {
+  activatePluginTheme,
+  deactivatePluginTheme,
+  isPluginThemeActive,
+  subscribePluginPalette,
+} from '../../plugins/appearance';
+import { clientDiagnostics } from '../../plugins/client-diagnostics';
+import {
+  useWorkspaceClientPlugins,
+  type ClientCatalogInstallation,
+} from '../../plugins/client-host-provider';
+import { pluginSafeMode } from '../../plugins/safe-mode';
 import { PluginInstallationSettings } from '../../plugins/shell-surfaces';
+import { settingsType as type } from './type.stylex';
+import { WorkflowSharingSetting } from './workflow-sharing-setting';
+
 type Value = string | number | boolean;
+
 export interface PluginInspection {
   manifest: PluginManifest;
   lifecycle: string;
+  phase?: PluginLifecyclePhase;
   pid?: number;
   clientDigest?: string;
   registrations: readonly string[];
+  pendingWork?: readonly string[];
+  lastError?: PluginLastError;
+  restartBlocker?: PluginRestartBlocker;
+  recoveryActions?: readonly PluginRecoveryAction[];
   diagnostics: readonly string[];
   logs: readonly string[];
   /** Never include machine secrets; configured contains their names only. */
@@ -26,20 +53,233 @@ export interface PluginInspection {
   projectValues?: Readonly<Record<string, Readonly<Record<string, Value>>>>;
   configured: readonly string[];
 }
-export type InspectorAction = 'enable' | 'configure' | 'disable' | 'reload';
+
+export type InspectorAction = 'inspect' | 'enable' | 'configure' | 'disable' | 'reload';
+
+const styles = stylex.create({
+  root: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    minWidth: 0,
+    fontSize: text.bodySize,
+    color: colors.label,
+  },
+  header: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  title: {
+    margin: 0,
+    fontSize: text.headlineSize,
+    lineHeight: text.headlineLeading,
+    fontWeight: type.titleWeight,
+    color: colors.label,
+  },
+  phaseBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    paddingBlock: space[1],
+    paddingInline: space[2],
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: type.headingWeight,
+    backgroundColor: colors.trayBackground,
+    color: colors.secondaryLabel,
+  },
+  phaseRunning: {
+    backgroundColor: `color-mix(in oklab, ${colors.success} 12%, ${colors.raisedBackground})`,
+    color: colors.success,
+  },
+  phaseInProgress: {
+    backgroundColor: `color-mix(in oklab, ${colors.warning} 14%, ${colors.raisedBackground})`,
+    color: colors.warning,
+  },
+  phaseFailed: {
+    backgroundColor: `color-mix(in oklab, ${colors.destructive} 12%, ${colors.raisedBackground})`,
+    color: colors.destructive,
+  },
+  phaseDot: {
+    width: '6px',
+    height: '6px',
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: 'currentColor',
+    flexShrink: 0,
+  },
+  metaLine: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.secondaryLabel,
+  },
+  controlsFieldset: {
+    margin: 0,
+    padding: 0,
+    borderWidth: 0,
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[1.5],
+  },
+  diagnosticCard: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    padding: space[3],
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.raisedBackground,
+    boxShadow: shadow.card,
+  },
+  diagnosticCardInProgress: {
+    backgroundColor: `color-mix(in oklab, ${colors.warning} 6%, ${colors.raisedBackground})`,
+    boxShadow: `0 0 0 0.5px color-mix(in oklab, ${colors.warning} 38%, transparent), ${shadow.card}`,
+  },
+  diagnosticCardFailed: {
+    backgroundColor: `color-mix(in oklab, ${colors.destructive} 6%, ${colors.raisedBackground})`,
+    boxShadow: `0 0 0 0.5px color-mix(in oklab, ${colors.destructive} 40%, transparent), ${shadow.card}`,
+  },
+  factsList: {
+    margin: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+  },
+  factRow: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+  },
+  factTerm: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: type.headingWeight,
+    color: colors.secondaryLabel,
+  },
+  factDetail: {
+    margin: 0,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: colors.label,
+  },
+  factHint: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.secondaryLabel,
+  },
+  workTags: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: space[1],
+  },
+  workTag: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    paddingBlock: '2px',
+    paddingInline: space[1.5],
+    borderRadius: radius.mini,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+    boxShadow: shadow.inset,
+    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.label,
+  },
+  recoveryList: {
+    margin: 0,
+    paddingInlineStart: space[4],
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: colors.label,
+  },
+  alertText: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.destructive,
+  },
+  detailsGroup: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+  },
+  summaryLine: {
+    cursor: 'pointer',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: type.headingWeight,
+    color: colors.secondaryLabel,
+  },
+  logWell: {
+    margin: 0,
+    marginTop: space[1],
+    padding: space[2],
+    maxHeight: '220px',
+    overflow: 'auto',
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+    boxShadow: shadow.inset,
+    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.label,
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+  },
+  dialogForm: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+  },
+  dialogActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: space[1.5],
+  },
+});
+
+function resolvePhase(p: PluginInspection): PluginLifecyclePhase {
+  if (p.phase) return p.phase;
+  switch (p.lifecycle) {
+    case 'Disabled':
+      return 'disabled';
+    case 'PendingConfiguration':
+      return 'pending_configuration';
+    case 'Starting':
+      return 'starting';
+    case 'Running':
+      return 'running';
+    case 'Stopping':
+      return (p.pendingWork?.length ?? 0) > 0 ? 'draining' : 'closing';
+    default:
+      return 'faulted';
+  }
+}
+
 export function PluginInspector({
   inspection: p,
   projects,
   canControl,
   clientConfig,
-  chooseTheme,
   perform,
 }: {
   inspection: PluginInspection;
   projects?: readonly { id: string; name: string }[];
   canControl: boolean;
   clientConfig?: boolean;
-  chooseTheme?: (themeId: string) => void;
   perform: (
     action: InspectorAction,
     changes?: Record<string, Value>,
@@ -53,17 +293,16 @@ export function PluginInspector({
       inspection={p}
       clientConfig={clientConfig}
       canControl={canControl}
-      chooseTheme={chooseTheme}
       perform={perform}
     />
   );
 }
+
 function Inspection({
   inspection: p,
   projects,
   canControl,
   clientConfig,
-  chooseTheme,
   perform,
 }: Parameters<typeof PluginInspector>[0]) {
   const { t } = useTranslation();
@@ -72,6 +311,21 @@ function Inspection({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [projectId, setProjectId] = useState('');
+
+  const phase = resolvePhase(p);
+  const pendingWork = p.pendingWork ?? [];
+  const lastError = p.lastError;
+  const restartBlocker = p.restartBlocker;
+  const recoveryActions = p.recoveryActions ?? [];
+
+  const isInProgressPhase =
+    phase === 'starting' ||
+    phase === 'draining' ||
+    phase === 'closing' ||
+    phase === 'pending_configuration';
+  const isFailedPhase =
+    phase === 'start_failed' || phase === 'cleanup_failed' || phase === 'faulted';
+
   const activeProject = form === 'configure' ? projectId : '';
   const preferences = activeProject ? (p.projectValues?.[activeProject] ?? {}) : p.preferences;
   const configured = activeProject ? Object.keys(preferences) : p.configured;
@@ -86,6 +340,7 @@ function Inspection({
       p.manifest.onboarding?.fields.includes(k) ||
       (f.required && !configured.includes(k))
   );
+
   async function run(action: InspectorAction, changes?: Record<string, Value>) {
     setBusy(true);
     setError('');
@@ -103,6 +358,7 @@ function Inspection({
       setBusy(false);
     }
   }
+
   function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!form) return;
@@ -116,14 +372,143 @@ function Inspection({
     }
     void run(form, changes);
   }
+
+  const phaseText = (() => {
+    switch (phase) {
+      case 'disabled':
+        return t('settings.plugins.phase.disabled');
+      case 'pending_configuration':
+        return t('settings.plugins.phase.pendingConfiguration');
+      case 'starting':
+        return t('settings.plugins.phase.starting');
+      case 'running':
+        return t('settings.plugins.phase.running');
+      case 'draining':
+        return t('settings.plugins.phase.draining');
+      case 'closing':
+        return t('settings.plugins.phase.closing');
+      case 'start_failed':
+        return t('settings.plugins.phase.startFailed');
+      case 'cleanup_failed':
+        return t('settings.plugins.phase.cleanupFailed');
+      case 'faulted':
+        return t('settings.plugins.phase.faulted');
+    }
+  })();
+
+  const errorStageLabel = (stage: PluginErrorStage) => {
+    switch (stage) {
+      case 'configuration':
+        return t('settings.plugins.errorStage.configuration');
+      case 'workflow':
+        return t('settings.plugins.errorStage.workflow');
+      case 'start':
+        return t('settings.plugins.errorStage.start');
+      case 'service':
+        return t('settings.plugins.errorStage.service');
+      case 'event':
+        return t('settings.plugins.errorStage.event');
+      case 'invoke':
+        return t('settings.plugins.errorStage.invoke');
+      case 'cleanup':
+        return t('settings.plugins.errorStage.cleanup');
+      case 'catalog':
+        return t('settings.plugins.errorStage.catalog');
+    }
+  };
+
+  const blockerText = (() => {
+    if (!restartBlocker) return null;
+    switch (restartBlocker.code) {
+      case 'missing_configuration': {
+        const names = (restartBlocker.missingFields ?? []).map(
+          (k) => p.manifest.config?.[k]?.label ?? k
+        );
+        return names.length > 0
+          ? t('settings.plugins.blocker.missingConfiguration', { fields: names.join(', ') })
+          : t('settings.plugins.blocker.missingConfigurationGeneric');
+      }
+      case 'pending_work':
+        return t('settings.plugins.blocker.pendingWork', {
+          work: pendingWork.join(', ') || 'callbacks',
+        });
+      case 'closing':
+        return t('settings.plugins.blocker.closing', {
+          work: pendingWork.join(', ') || 'cleanup',
+        });
+      case 'cleanup_failed':
+        return t('settings.plugins.blocker.cleanupFailed');
+      case 'retired_cleanup_failed':
+        return t('settings.plugins.blocker.retiredCleanupFailed');
+    }
+  })();
+
+  const recoveryText = (action: PluginRecoveryAction) => {
+    const isCleanupRetry = restartBlocker?.code === 'cleanup_failed';
+    switch (action) {
+      case 'configure':
+        return t('settings.plugins.recovery.configure');
+      case 'enable':
+        return isCleanupRetry
+          ? t('settings.plugins.recovery.reloadRetryCleanup')
+          : t('settings.plugins.recovery.enable');
+      case 'reload':
+        return isCleanupRetry
+          ? t('settings.plugins.recovery.reloadRetryCleanup')
+          : t('settings.plugins.recovery.reload');
+      case 'disable':
+        return isCleanupRetry
+          ? t('settings.plugins.recovery.disableRetryCleanup')
+          : t('settings.plugins.recovery.disable');
+      case 'wait_pending_work':
+        return t('settings.plugins.recovery.waitPendingWork');
+      case 'wait_cleanup':
+        return t('settings.plugins.recovery.waitCleanup');
+      case 'restart_daemon':
+        return t('settings.plugins.recovery.restartDaemon');
+    }
+  };
+
+  const startOrReloadBlocked =
+    restartBlocker?.code === 'pending_work' ||
+    restartBlocker?.code === 'closing' ||
+    restartBlocker?.code === 'retired_cleanup_failed';
+  const disableBlocked = restartBlocker?.code === 'retired_cleanup_failed';
+  const retryableCleanupFailure = restartBlocker?.code === 'cleanup_failed';
+  const showRefreshStatus = phase === 'starting' || phase === 'draining' || phase === 'closing';
+  const showDiagnosticCard =
+    pendingWork.length > 0 ||
+    Boolean(lastError) ||
+    Boolean(restartBlocker) ||
+    recoveryActions.length > 0 ||
+    isFailedPhase ||
+    phase === 'draining' ||
+    phase === 'closing';
+
   return (
-    <section aria-label={t('settings.plugins.inspector')}>
-      <h2>{p.manifest.title}</h2>
-      <p>
-        {p.lifecycle}
-        {p.pid !== undefined && ` · PID ${p.pid}`}
-      </p>
-      <p>
+    <section
+      aria-label={t('settings.plugins.inspector')}
+      data-phase={phase}
+      data-restart-blocker={restartBlocker?.code}
+      {...stylex.props(styles.root)}
+    >
+      <div {...stylex.props(styles.header)}>
+        <h2 {...stylex.props(styles.title)}>{p.manifest.title}</h2>
+        <span
+          role="status"
+          {...stylex.props(
+            styles.phaseBadge,
+            phase === 'running' && styles.phaseRunning,
+            isInProgressPhase && styles.phaseInProgress,
+            isFailedPhase && styles.phaseFailed
+          )}
+        >
+          <span aria-hidden="true" {...stylex.props(styles.phaseDot)} />
+          {phaseText}
+          {p.pid !== undefined && ` · PID ${p.pid}`}
+        </span>
+      </div>
+      <p {...stylex.props(styles.metaLine)}>
         {t('settings.plugins.caps')}{' '}
         {pluginCapabilities(p.manifest)
           .map((cap) => {
@@ -140,27 +525,83 @@ function Inspection({
           })
           .join(', ') || t('settings.plugins.declarative')}
       </p>
-      <fieldset disabled={busy || pluginSafeMode()}>
-        {chooseTheme &&
-          p.manifest.themes?.map((theme) => (
-            <Button
-              variant="secondary"
-              key={theme.id}
-              onClick={() => {
-                try {
-                  chooseTheme(theme.id);
-                } catch {
-                  setError(t('settings.plugins.themeUnavailable'));
-                }
-              }}
-            >
-              {theme.label}
-            </Button>
-          ))}
+
+      {showDiagnosticCard && (
+        <div
+          data-text-selectable=""
+          {...stylex.props(
+            styles.diagnosticCard,
+            isInProgressPhase && !isFailedPhase && styles.diagnosticCardInProgress,
+            isFailedPhase && styles.diagnosticCardFailed
+          )}
+        >
+          <dl {...stylex.props(styles.factsList)}>
+            <div {...stylex.props(styles.factRow)}>
+              <dt {...stylex.props(styles.factTerm)}>{t('settings.plugins.phaseLabel')}</dt>
+              <dd {...stylex.props(styles.factDetail)}>{phaseText}</dd>
+            </div>
+
+            {pendingWork.length > 0 && (
+              <div {...stylex.props(styles.factRow)}>
+                <dt {...stylex.props(styles.factTerm)}>{t('settings.plugins.pendingWorkLabel')}</dt>
+                <dd {...stylex.props(styles.factDetail)}>
+                  <div {...stylex.props(styles.workTags)}>
+                    {pendingWork.map((item) => (
+                      <code key={item} {...stylex.props(styles.workTag)}>
+                        {item}
+                      </code>
+                    ))}
+                  </div>
+                  {(phase === 'draining' || phase === 'closing' || phase === 'faulted') && (
+                    <p {...stylex.props(styles.factHint)}>
+                      {t('settings.plugins.pendingWorkNote')}
+                    </p>
+                  )}
+                </dd>
+              </div>
+            )}
+
+            {blockerText && (
+              <div {...stylex.props(styles.factRow)}>
+                <dt {...stylex.props(styles.factTerm)}>
+                  {t('settings.plugins.restartBlockerLabel')}
+                </dt>
+                <dd {...stylex.props(styles.factDetail)}>{blockerText}</dd>
+              </div>
+            )}
+
+            {lastError && (
+              <div {...stylex.props(styles.factRow)}>
+                <dt {...stylex.props(styles.factTerm)}>{t('settings.plugins.lastErrorLabel')}</dt>
+                <dd {...stylex.props(styles.factDetail)}>
+                  {errorStageLabel(lastError.stage)}: {lastError.message}
+                  {lastError.code ? ` (${lastError.code})` : ''}
+                </dd>
+              </div>
+            )}
+
+            {recoveryActions.length > 0 && (
+              <div {...stylex.props(styles.factRow)}>
+                <dt {...stylex.props(styles.factTerm)}>{t('settings.plugins.recoveryLabel')}</dt>
+                <dd {...stylex.props(styles.factDetail)}>
+                  <ul {...stylex.props(styles.recoveryList)}>
+                    {recoveryActions.map((action) => (
+                      <li key={action}>{recoveryText(action)}</li>
+                    ))}
+                  </ul>
+                </dd>
+              </div>
+            )}
+          </dl>
+        </div>
+      )}
+
+      <fieldset disabled={busy || pluginSafeMode()} {...stylex.props(styles.controlsFieldset)}>
         {canControl ? (
           <>
             <Button
               variant="secondary"
+              disabled={startOrReloadBlocked || phase === 'running' || phase === 'starting'}
               onClick={() =>
                 p.manifest.onboarding ||
                 fields.some(([k, f]) => f.required && !configured.includes(k))
@@ -173,24 +614,43 @@ function Inspection({
             <Button variant="secondary" onClick={() => setForm('configure')}>
               {t('settings.plugins.configure')}
             </Button>
-            <Button variant="secondary" onClick={() => void run('reload')}>
-              {t('settings.plugins.reload')}
+            <Button
+              variant="secondary"
+              disabled={startOrReloadBlocked}
+              onClick={() => void run('reload')}
+            >
+              {retryableCleanupFailure
+                ? t('settings.plugins.retryCleanupReload')
+                : t('settings.plugins.reload')}
             </Button>
-            <Button variant="secondary" onClick={() => void run('disable')}>
-              {t('settings.plugins.disable')}
+            <Button
+              variant="secondary"
+              disabled={disableBlocked || phase === 'disabled'}
+              onClick={() => void run('disable')}
+            >
+              {retryableCleanupFailure
+                ? t('settings.plugins.retryCleanupDisable')
+                : t('settings.plugins.disable')}
             </Button>
+            {showRefreshStatus && (
+              <Button variant="secondary" onClick={() => void run('inspect')}>
+                {t('settings.plugins.refresh')}
+              </Button>
+            )}
           </>
         ) : (
           <>
-            <p>{t('settings.plugins.localControl')}</p>
-            <dl>
+            <p {...stylex.props(styles.metaLine)}>{t('settings.plugins.localControl')}</p>
+            <dl {...stylex.props(styles.factsList)}>
               {fields.flatMap(([key, field]) =>
                 field.type === 'secret' || field.scope === 'machine'
                   ? []
                   : [
-                      <div key={key}>
-                        <dt>{field.label}</dt>
-                        <dd>{String(p.preferences[key] ?? field.default ?? '—')}</dd>
+                      <div key={key} {...stylex.props(styles.factRow)}>
+                        <dt {...stylex.props(styles.factTerm)}>{field.label}</dt>
+                        <dd {...stylex.props(styles.factDetail)}>
+                          {String(p.preferences[key] ?? field.default ?? '—')}
+                        </dd>
                       </div>,
                     ]
               )}
@@ -215,6 +675,7 @@ function Inspection({
             <Dialog.Content>
               <form
                 key={JSON.stringify([form, activeProject])}
+                {...stylex.props(styles.dialogForm)}
                 onChange={(e) => {
                   const target = e.target;
                   if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement)
@@ -227,7 +688,9 @@ function Inspection({
                     ? (p.manifest.onboarding?.title ?? t('settings.plugins.setup'))
                     : t('settings.plugins.configuration')}
                 </Dialog.Title>
-                {form === 'enable' && <p>{p.manifest.onboarding?.summary}</p>}
+                {form === 'enable' && p.manifest.onboarding?.summary && (
+                  <p {...stylex.props(styles.metaLine)}>{p.manifest.onboarding.summary}</p>
+                )}
                 {form === 'configure' &&
                 projects?.length &&
                 Object.values(p.manifest.config ?? {}).some((f) => f.scope === 'project') ? (
@@ -286,38 +749,56 @@ function Inspection({
                     </label>
                   );
                 })}
-                {error && <p role="alert">{error}</p>}
-                <Button variant="secondary" type="submit" disabled={busy}>
-                  {form === 'enable'
-                    ? t('settings.plugins.saveEnable')
-                    : t('settings.plugins.save')}
-                </Button>
-                <Button
-                  variant="secondary"
-                  type="button"
-                  onClick={() => {
-                    dirty.current.clear();
-                    setForm(undefined);
-                  }}
-                >
-                  {t('settings.plugins.cancel')}
-                </Button>
+                {error && (
+                  <p role="alert" {...stylex.props(styles.alertText)}>
+                    {error}
+                  </p>
+                )}
+                <div {...stylex.props(styles.dialogActions)}>
+                  <Button variant="secondary" type="submit" disabled={busy}>
+                    {form === 'enable'
+                      ? t('settings.plugins.saveEnable')
+                      : t('settings.plugins.save')}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    type="button"
+                    onClick={() => {
+                      dirty.current.clear();
+                      setForm(undefined);
+                    }}
+                  >
+                    {t('settings.plugins.cancel')}
+                  </Button>
+                </div>
               </form>
             </Dialog.Content>
           </Dialog.Root>
         )}
       </fieldset>
-      {error && !form && <p role="alert">{error}</p>}
-      {Object.entries({
-        [t('settings.plugins.registrations')]: p.registrations,
-        [t('settings.plugins.diagnostics')]: p.diagnostics,
-        [t('settings.plugins.logs')]: p.logs.slice(-500),
-      }).map(([title, lines]) => (
-        <details key={title}>
-          <summary>{title}</summary>
-          <pre>{lines.join('\n')}</pre>
-        </details>
-      ))}
+      {error && !form && (
+        <p role="alert" data-text-selectable="" {...stylex.props(styles.alertText)}>
+          {error}
+        </p>
+      )}
+      <div {...stylex.props(styles.detailsGroup)}>
+        {(
+          [
+            [t('settings.plugins.registrations'), p.registrations],
+            [t('settings.plugins.diagnostics'), p.diagnostics],
+            [t('settings.plugins.logs'), p.logs.slice(-500)],
+          ] as const
+        ).map(([title, lines]) => (
+          <details key={title}>
+            <summary {...stylex.props(styles.summaryLine)}>
+              {lines.length > 0 ? `${title} (${lines.length})` : title}
+            </summary>
+            <pre data-text-selectable="" {...stylex.props(styles.logWell)}>
+              {lines.length > 0 ? lines.join('\n') : t('settings.plugins.emptySection')}
+            </pre>
+          </details>
+        ))}
+      </div>
     </section>
   );
 }
@@ -330,9 +811,7 @@ export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }
     [message, status] = useState(''),
     [busy, setBusy] = useState(false);
   const [role, setRole] = useState(''),
-    [op, setOp] = useState<
-      import('@lody/shared/plugins/machine-rpc').DeclaredWorkflowGrant['allowed_ops'][number]
-    >(
+    [op, setOp] = useState<DeclaredWorkflowGrant['allowed_ops'][number]>(
       entry.dev.manifest.permissions?.includes('sessions.write')
         ? 'sessions.create'
         : 'sessions.respondInteraction'
@@ -447,12 +926,56 @@ export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }
     </fieldset>
   );
 }
+
+function ExtensionThemeToggle({
+  entry,
+  theme,
+}: {
+  entry: ClientCatalogInstallation;
+  theme: NonNullable<PluginManifest['themes']>[number];
+}) {
+  const { t } = useTranslation();
+  const [failed, setFailed] = useState(false);
+  const active = useSyncExternalStore(
+    subscribePluginPalette,
+    () => isPluginThemeActive(entry, theme.id),
+    () => false
+  );
+  return (
+    <>
+      <Button
+        variant={active ? 'primary' : 'secondary'}
+        aria-pressed={active}
+        disabled={pluginSafeMode()}
+        onClick={() => {
+          try {
+            if (active) deactivatePluginTheme(entry, theme.id);
+            else activatePluginTheme(entry, theme.id);
+            setFailed(false);
+          } catch {
+            setFailed(true);
+          }
+        }}
+      >
+        {theme.label}
+      </Button>
+      {failed && <span role="alert">{t('settings.plugins.themeUnavailable')}</span>}
+    </>
+  );
+}
+
+type InspectionOverride = {
+  baseline: ClientCatalogInstallation['inspection'];
+  current: NonNullable<ClientCatalogInstallation['inspection']>;
+};
+
 type PluginsSettingsProps = { pluginId?: string; page?: string; machineId?: string };
 export function PluginsSettings(props: PluginsSettingsProps = {}) {
   const owner = useWorkspaceClientPlugins();
   if (!owner) return null;
   return <WorkspacePluginsSettings {...props} owner={owner} />;
 }
+
 function WorkspacePluginsSettings({
   pluginId,
   page,
@@ -460,7 +983,13 @@ function WorkspacePluginsSettings({
   owner,
 }: PluginsSettingsProps & { owner: NonNullable<ReturnType<typeof useWorkspaceClientPlugins>> }) {
   const { projects } = useVisibleLocalProjects();
+  const [overrides, setOverrides] = useState<Record<string, InspectionOverride>>({});
   useSyncExternalStore(owner.subscribe, owner.snapshot, owner.snapshot);
+  useSyncExternalStore(
+    clientDiagnostics.subscribe,
+    clientDiagnostics.snapshot,
+    clientDiagnostics.snapshot
+  );
   return (
     <>
       {!pluginId && !machineId && <WorkflowSharingSetting />}
@@ -471,31 +1000,69 @@ function WorkspacePluginsSettings({
             (!pluginId || entry.pluginId === pluginId) &&
             (!machineId || entry.machineId === machineId)
         )
-        .map((entry) => (
-          <section key={JSON.stringify([entry.sourceKey, entry.pluginId])}>
-            {entry.inspection ? (
-              <PluginInspector
-                inspection={{ ...entry.inspection, manifest: entry.dev.manifest }}
-                projects={[...projects.values()]
-                  .filter((project) => project.machineId === entry.machineId)
-                  .map(({ project }) => ({ id: project.id, name: project.name }))}
-                canControl={!!entry.control && entry.dev.owner}
-                perform={async (action, changes, projectId) => {
-                  if (!entry.control || !owner.installations().includes(entry) || !entry.dev.owner)
-                    throw Error('Extension control unavailable');
-                  await entry.control(action, changes, projectId);
-                }}
-              />
-            ) : (
-              <h2>{entry.dev.manifest.title}</h2>
-            )}
-            {entry.workflowApproval && <WorkflowApproval entry={entry} />}
-            <PluginInstallationSettings entry={entry} page={page} />
-          </section>
-        ))}
+        .map((entry) => {
+          const entryKey = JSON.stringify([entry.sourceKey, entry.pluginId, entry.digest]);
+          const stored = overrides[entryKey];
+          const activeInspection =
+            stored && stored.baseline === entry.inspection ? stored.current : entry.inspection;
+          const clientDiagLines = clientDiagnostics.read(entry);
+          return (
+            <section key={JSON.stringify([entry.sourceKey, entry.pluginId])}>
+              {activeInspection ? (
+                <PluginInspector
+                  inspection={{
+                    ...activeInspection,
+                    diagnostics: [
+                      ...new Set([...activeInspection.diagnostics, ...clientDiagLines]),
+                    ],
+                    projectValues: entry.projectValues ?? activeInspection.projectValues,
+                    clientDigest: entry.digest || undefined,
+                    manifest: entry.dev.manifest,
+                  }}
+                  projects={[...projects.values()]
+                    .filter((project) => project.machineId === entry.machineId)
+                    .map(({ project }) => ({ id: project.id, name: project.name }))}
+                  canControl={!!entry.control && entry.dev.owner}
+                  perform={async (action, changes, projectId) => {
+                    if (!entry.control || !owner.installations().includes(entry) || !entry.dev.owner)
+                      throw Error('Extension control unavailable');
+                    try {
+                      const next = await entry.control(action, changes, projectId);
+                      setOverrides((prev) => ({
+                        ...prev,
+                        [entryKey]: { baseline: entry.inspection, current: next },
+                      }));
+                    } catch (err) {
+                      if (action !== 'inspect') {
+                        const refreshed = await entry.control('inspect').catch(() => undefined);
+                        if (refreshed) {
+                          setOverrides((prev) => ({
+                            ...prev,
+                            [entryKey]: { baseline: entry.inspection, current: refreshed },
+                          }));
+                        }
+                      }
+                      throw err;
+                    }
+                  }}
+                />
+              ) : (
+                <h2>{entry.dev.manifest.title}</h2>
+              )}
+              {entry.enabled &&
+                entry.sourceKey === 'workspace' &&
+                entry.dev.manifest.themes?.map((theme) => (
+                  <ExtensionThemeToggle key={theme.id} entry={entry} theme={theme} />
+                ))}
+              {entry.workflowApproval && <WorkflowApproval entry={entry} />}
+              <PluginInstallationSettings entry={entry} page={page} />
+            </section>
+          );
+        })}
     </>
   );
 }
+
 export function MachinePluginSettings({ machineId }: { machineId: string }) {
   return <PluginsSettings machineId={machineId} />;
 }

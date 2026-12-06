@@ -129,6 +129,8 @@ export interface PluginThemeTokens {
  * JSON in `assets/` (`path`) or a compact seed palette (`seed`), plus optional `tokens`.
  */
 export type PluginThemeContribution = {
+  /** Packaged CSS paths, in cascade order, active only while this theme is selected. */
+  readonly styles?: readonly string[];
   readonly id: string;
   readonly label: string;
   readonly appearance: 'dark' | 'light';

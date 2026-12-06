@@ -2,9 +2,8 @@ import {
   type AnalyticsOutcome,
   type AnalyticsSamplingTier,
   isTelemetryNativePlatform,
-  isTelemetryPlatform,
+  POSTHOG_PROPERTY_DENYLIST,
   pickSampleRate,
-  projectProductTelemetryProperties,
   shouldSampleEvent,
   type TelemetryNativePlatform,
   type TelemetryPlatform,
@@ -17,53 +16,7 @@ export type { AppDeviceClass } from './device-class';
 
 const PERFORMANCE_UNAVAILABLE_VALUE = null;
 
-export const POSTHOG_PROPERTY_DENYLIST: string[] = [
-  '$current_url',
-  '$host',
-  '$initial_current_url',
-  '$initial_host',
-  '$initial_pathname',
-  '$initial_referrer',
-  '$initial_referring_domain',
-  '$pathname',
-  '$prev_pageview_pathname',
-  '$referrer',
-  '$referring_domain',
-  '$session_entry_pathname',
-  '$session_entry_referrer',
-  '$session_entry_referring_domain',
-  '$session_entry_url',
-  'access_token',
-  'api_key',
-  'auth_token',
-  'authorization',
-  'authorizationCode',
-  'blockers',
-  'branch',
-  'branch_name',
-  'branchName',
-  'cookie',
-  'email',
-  'error',
-  'error_message',
-  'file_path',
-  'full_name',
-  'githubRepoFullName',
-  'href',
-  'message',
-  'name',
-  'password',
-  'path',
-  'repoFullName',
-  'repo_full_name',
-  'refresh_token',
-  'secret',
-  'sessionRepoFullName',
-  'stack',
-  'token',
-  'url',
-  'workspace_slug',
-];
+export { POSTHOG_PROPERTY_DENYLIST };
 
 // PostHog carries the project API key as the reserved `token` event property
 // (`properties.token = config.token`) and applies `property_denylist` *after*
@@ -209,26 +162,16 @@ export function detectTelemetryPlatform(): {
   return { platform: 'web' };
 }
 
+const POSTHOG_PROPERTY_DENYLIST_KEYS = new Set<string>(POSTHOG_PROPERTY_DENYLIST);
+
 export function sanitizePostHogProperties(
-  properties: PostHogAnalyticsProperties | null | undefined,
-  eventName?: string
+  properties: PostHogAnalyticsProperties | null | undefined
 ): PostHogAnalyticsProperties {
   if (!properties) return {};
-  const safe: PostHogAnalyticsProperties = eventName
-    ? projectProductTelemetryProperties(eventName, properties)
-    : {
-        ...projectProductTelemetryProperties('session/chat', properties),
-        ...projectProductTelemetryProperties('auth/oauth_returned', properties),
-      };
-  const userId = properties.user_id;
-  if (typeof userId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(userId)) {
-    safe.user_id = userId;
-  }
-  if (isTelemetryPlatform(properties.platform)) {
-    safe.platform = properties.platform;
-  }
-  if (isTelemetryNativePlatform(properties.native_platform)) {
-    safe.native_platform = properties.native_platform;
+  const safe: PostHogAnalyticsProperties = {};
+  for (const [key, value] of Object.entries(properties)) {
+    if (value === undefined || POSTHOG_PROPERTY_DENYLIST_KEYS.has(key)) continue;
+    safe[key] = value;
   }
   return safe;
 }
@@ -243,7 +186,7 @@ export function capturePostHogEvent(
     return;
   }
 
-  const safe = sanitizePostHogProperties(properties, eventName);
+  const safe = sanitizePostHogProperties(properties);
   return options ? postHog.capture(eventName, safe, options) : postHog.capture(eventName, safe);
 }
 
@@ -263,7 +206,7 @@ export function capturePostHogSampled(
 
   const sampleRate = pickSampleRate(opts.tier, opts.sampleRate);
   postHog.capture(eventName, {
-    ...sanitizePostHogProperties(properties, eventName),
+    ...sanitizePostHogProperties(properties),
     sample_rate: sampleRate,
   });
 }
@@ -280,7 +223,7 @@ export function capturePostHogOutcome(
 
   postHog.capture(eventName, {
     outcome,
-    ...sanitizePostHogProperties({ ...properties, outcome }, eventName),
+    ...sanitizePostHogProperties({ ...properties, outcome }),
   });
 }
 

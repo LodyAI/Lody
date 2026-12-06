@@ -5,6 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MachineId } from '@lody/shared';
 import { getInstallationProfile, getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
+  assertInsideTestDirectory,
+  useDefaultTestInstallation,
+  useTestDataDirectory,
+} from '../../tests/temporary-installation';
+import {
   createMachineIdentityStore,
   deriveDeterministicMachineId,
   getOrCreateMachineId,
@@ -26,8 +31,8 @@ function makeTempDir(prefix: string): string {
 }
 
 function useIsolatedDataDir(): string {
-  const dataDir = makeTempDir('lody-machine-id-');
-  vi.stubEnv('LODY_DATA_DIR', dataDir);
+  const dataDir = useTestDataDirectory(makeTempDir('lody-machine-id-'));
+  fs.mkdirSync(dataDir);
   return dataDir;
 }
 
@@ -39,14 +44,8 @@ function useTemporaryHome(): {
   anchorPath: string;
 } {
   const homeDir = makeTempDir('lody-home-');
-  const stateDir = path.join(homeDir, 'state');
-  vi.stubEnv('LODY_DATA_DIR', '');
-  vi.stubEnv('HOME', homeDir);
-  vi.stubEnv('USERPROFILE', homeDir);
-  vi.stubEnv('XDG_STATE_HOME', stateDir);
-  vi.stubEnv('LOCALAPPDATA', stateDir);
+  const { dataDir, stateDir } = useDefaultTestInstallation(homeDir);
   const { namespace } = getInstallationProfile();
-  const dataDir = getLodyDataDir();
   const anchorPath = path.join(stateDir, namespace, 'machine-identity.json');
   return { homeDir, dataDir, stateDir, namespace, anchorPath };
 }
@@ -74,6 +73,22 @@ afterEach(() => {
 });
 
 describe('machine identity pure helpers', () => {
+  it('refuses to use a default installation outside the temporary fixture', () => {
+    const fixture = makeTempDir('lody-machine-id-fixture-');
+    const otherHome = makeTempDir('lody-machine-id-other-home-');
+    vi.stubEnv('LODY_DATA_DIR', undefined);
+    vi.spyOn(os, 'homedir').mockReturnValue(otherHome);
+
+    expect(() => assertInsideTestDirectory(fixture, getLodyDataDir())).toThrow(
+      /outside its temporary directory/
+    );
+    const redirected = path.join(fixture, 'redirected');
+    fs.symlinkSync(otherHome, redirected, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(() => assertInsideTestDirectory(fixture, path.join(redirected, 'data'))).toThrow(
+      /traverses a symlink/
+    );
+  });
+
   it('parses macOS IOPlatformUUID and Windows MachineGuid while rejecting all-zero values', () => {
     expect(
       parseMacOsPlatformUuid('  | "IOPlatformUUID" = "B1E5F584-0936-508C-BBF3-C919C20BD0C8"\n')

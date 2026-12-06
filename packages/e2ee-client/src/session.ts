@@ -32,20 +32,28 @@ import {
   requireLedgerContinuation,
   decodeRecord,
   hashRecordBytes,
+  hasVerifiedRecordHash,
+  hasVerifiedTip,
+  historicalDeviceIdentity,
   checkLedgerCommand,
+  isCheckpointPosition,
   prepareLedgerCommand,
   signLedgerRecord,
   deviceIdOf,
   evidenceKeyBundle,
   possessionDigestOf,
   verifyDeviceEvidence,
-  signLedgerSnapshot,
   signExecutionIntent,
   verifyDeviceCredentialBinding,
   type LedgerCommand,
+  type DeviceIdHex,
   Bytes,
+  deviceByTransportKey,
+  deviceIdHex,
+  transportKeyHex,
 } from '@lody/e2ee-core/protocol';
-import { VerifiedLedgerError, verifyWorkspaceInvitationSnapshot } from '@lody/e2ee-core';
+import { VerifiedLedgerError } from '@lody/e2ee-core';
+import { originalAccountAdmission } from './account-pairing';
 import {
   makeStreamsUpdateBinding,
   makeRealtimeContentBinding,
@@ -98,7 +106,6 @@ import {
   scheduleDeclarationSubject,
 } from '@lody/shared/e2ee-execution-intent';
 import type { ScheduleDocument } from '@lody/shared';
-import { encodePersonalInvitation } from './pairing';
 import { decodeMemberKeyPackage, memberOfferCheckpoint, signMemberOffer } from './member';
 import { irohTargetDevice, makePersonalIrohRoute } from './iroh-route';
 import type { PersonalIrohEndpoint } from './platform';
@@ -175,6 +182,7 @@ function makeSessionReadCycle() {
 }
 export interface OpenPersonalSessionOptions {
   readonly recovered?: readonly (readonly [number, Bytes.EpochKey])[];
+  readonly requiredTip?: import('@lody/e2ee-core').LedgerTip;
   readonly preopened?: {
     readonly identity: Effect.Success<ReturnType<typeof openPreparedIdentity>>;
     readonly scope: Scope.Closeable;
@@ -234,7 +242,8 @@ export const openPersonalSession = Effect.fnUntraced(function* (
     const { device, ledgerSigner, credential, request } = preopened
       ? preopened.identity
       : yield* openPreparedIdentity(prepared, custody);
-    const selfDeviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
+    const selfDeviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId)),
+      selfDevice = deviceIdHex(selfDeviceId);
     yield* Effect.fromResult(assertPersonalAdmission(prepared.binding, request, approval.view));
     const identity = Layer.merge(
       Layer.succeed(DeviceIdentity, {
@@ -285,7 +294,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       readFrom: rawLog.readFrom?.bind(rawLog),
       appendCas: rawLog.appendCas.bind(rawLog),
     });
-    const refreshCheckpoint = (value: { checkpoint: import('@lody/e2ee-core').LedgerCheckpoint }) =>
+    const refreshCheckpoint = (value: { checkpoint: import('@lody/e2ee-core').LedgerTip }) =>
       Effect.gen(function* () {
         const cell = yield* TurnSyncRef;
         const local = yield* rawSync.current();
@@ -434,7 +443,16 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       if (pending.record) yield* ownRecord(pending.record);
     });
     // Readable ledger precedes lazy acquisition of every key store/backend.
-    yield* ledger();
+    let openedView = yield* ledger();
+    if (options.requiredTip) {
+      if (openedView.length < options.requiredTip.length) {
+        yield* sync.refresh();
+        openedView = yield* ledger();
+      }
+      if (!Result.getOrElse(hasVerifiedTip(openedView, options.requiredTip), () => false))
+        return yield* fail('conflict');
+      yield* Effect.fromResult(assertPersonalAdmission(prepared.binding, request, openedView));
+    }
     const fibers = yield* Scope.provide(FiberSet.make(), operationsScope),
       serial = yield* Semaphore.make(1),
       recoverySerial = yield* Semaphore.make(1);
@@ -575,10 +593,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         const group = yield* Context.get(ctx, EpochStagingStore)
           .readGroup(located.success)
           .pipe(Effect.catch(() => Effect.succeed(null)));
-        if (
-          group !== null &&
-          group.envelopes.some((row) => row.recipient === toHex(device.publicKey.toBytes()))
-        )
+        if (group !== null && group.envelopes.some((row) => row.recipient === selfDevice))
           yield* Context.get(ctx, KeyReceiver).receiveStagedGroup(group);
         return undefined;
       });
@@ -736,11 +751,11 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         Effect.gen(function* () {
           const view = yield* admitted(),
             state = view.inspectState();
-          const target = state.devices.get(recipient);
+          const target = state.devices.get(recipient as DeviceIdHex);
           if (!target || !state.members.has(toHex(target.membershipId.toBytes())))
             return 'e2ee_admission_not_ingested';
           // KeyDistributor's sender eligibility: a non-recovery device of an active member.
-          const own = state.devices.get(toHex(device.publicKey.toBytes()));
+          const own = state.devices.get(selfDevice);
           if (
             !own ||
             own.kind === 'recovery' ||
@@ -773,8 +788,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           const view = yield* admitted(),
             state = view.inspectState();
           const epoch = state.epoch.number;
-          const selfHex = toHex(device.publicKey.toBytes());
-          const own = state.devices.get(selfHex);
+          const own = state.devices.get(selfDevice);
           const selfMembership = own ? toHex(own.membershipId.toBytes()) : null;
           const ownerMembership = toHex(state.owner.toBytes());
           if (
@@ -803,8 +817,9 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             }
           }
           const candidates: { readonly recipient: string; readonly membershipId: string }[] = [];
-          for (const [recipient, entry] of state.devices.entries()) {
-            if (recipient === selfHex || entry.kind === 'recovery') continue;
+          for (const entry of state.devices.values()) {
+            const recipient = deviceIdHex(entry.deviceId);
+            if (recipient === selfDevice || entry.kind === 'recovery') continue;
             const membershipId = toHex(entry.membershipId.toBytes());
             if (membershipId === selfMembership || !state.members.has(membershipId)) continue;
             if (epoch === 0 && membershipId === ownerMembership) continue;
@@ -843,9 +858,9 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       Effect.gen(function* () {
         const view = yield* admitted(),
           state = view.inspectState();
-        const selfHex = toHex(device.publicKey.toBytes());
-        for (const [recipient, entry] of state.devices.entries()) {
-          if (recipient === selfHex || entry.kind === 'recovery') continue;
+        for (const entry of state.devices.values()) {
+          const recipient = deviceIdHex(entry.deviceId);
+          if (recipient === selfDevice || entry.kind === 'recovery') continue;
           if (toHex(entry.membershipId.toBytes()) === requestId && state.members.has(requestId))
             return recipient;
         }
@@ -862,7 +877,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       withKeys((ctx) =>
         Effect.gen(function* () {
           const state = (yield* admitted()).inspectState();
-          const own = state.devices.get(toHex(device.publicKey.toBytes()));
+          const own = state.devices.get(selfDevice);
           if (
             !Number.isSafeInteger(epoch) ||
             epoch < 0 ||
@@ -949,7 +964,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
               resource,
               model,
               writeEpoch: 'current',
-              signer: device,
+              signer: ledgerSigner,
               ledger: () =>
                 admitted().pipe(
                   Effect.flatMap((view) =>
@@ -1022,20 +1037,29 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             // Every outbound intent rechecks admission, so a halted ledger signs nothing.
             signIntent: (request) =>
               admitted().pipe(
-                Effect.andThen(
-                  signExecutionIntent({
+                Effect.flatMap((view) => {
+                  const ledgerPosition = view.length - 1;
+                  return signExecutionIntent({
                     ...request,
                     genesis: prepared.binding.genesis,
-                    signer: device,
-                  })
-                ),
-                Effect.map((signature) => signature.toBytes())
+                    ledgerPosition,
+                    ledgerHead: view.head,
+                    signer: ledgerSigner,
+                  }).pipe(
+                    Effect.map((signature) => ({
+                      signerDeviceId: ledgerSigner.deviceId,
+                      ledgerPosition,
+                      ledgerHead: view.head.toBytes(),
+                      signature,
+                    }))
+                  );
+                })
               ),
             binding: (resource) =>
               makeRealtimeContentBinding({
                 genesis: prepared.binding.genesis,
                 resource,
-                signer: device,
+                signer: ledgerSigner,
                 ledger: admitted,
                 readEpochKey: readKey,
               }),
@@ -1091,7 +1115,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       Effect.gen(function* () {
         const view = yield* ledger(),
           state = view.inspectState(),
-          self = state.devices.get(toHex(device.publicKey.toBytes()));
+          self = state.devices.get(selfDevice);
         const member = self && state.members.get(toHex(self.membershipId.toBytes()));
         const pending = yield* Effect.result(
           Effect.gen(function* () {
@@ -1117,8 +1141,8 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             self?.kind === 'personal' && (member?.role === 'owner' || member?.role === 'admin'),
           updatePending: Result.isFailure(pending) || pending.success,
           ...(Result.isFailure(pending) ? { recoveryIssue: 'candidate-unavailable' as const } : {}),
-          devices: [...state.devices].map(([key, entry]) => ({
-            key,
+          devices: [...state.devices.values()].map((entry) => ({
+            key: transportKeyHex(entry),
             kind: entry.kind,
             cryptoUserId: toHex(
               state.members.get(toHex(entry.membershipId.toBytes()))!.userId.toBytes()
@@ -1128,7 +1152,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
               entry.kind === 'personal' &&
               personalCounts.get(toHex(entry.membershipId.toBytes())) === 1,
             machineId: entry.machineId ?? null,
-            self: key === toHex(device.publicKey.toBytes()),
+            self: entry.deviceId.equals(selfDeviceId),
             mayRevoke: Result.isSuccess(
               checkLedgerCommand(view, selfDeviceId, {
                 _tag: 'RevokeDevice',
@@ -1138,22 +1162,22 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           })),
         };
       });
-    /** The admitted personal device a record from this signer admits, if the current
-     * verified ledger already contains it. Signing keys are never admitted twice. */
+    /** The admitted personal device a personal admission record admits, if the current
+     * verified ledger already contains it: this device's own original, or an admission
+     * still in force that it delivers again. Signing keys are never admitted twice. */
     const ownAdmission = (record: Uint8Array) =>
       Effect.gen(function* () {
         const signed = yield* Effect.fromResult(decodeRecord(new Uint8Array(record)));
         if (
           signed.body.type !== 'ordinary' ||
           signed.body.operation.type !== 'admitDevice' ||
-          signed.body.operation.kind !== 'personal' ||
-          !signed.body.signer.equals(selfDeviceId)
+          signed.body.operation.kind !== 'personal'
         )
           return yield* fail('invalid-input');
         const view = yield* admitted();
         const admittedDevice = view
           .inspectState()
-          .devices.get(toHex(signed.body.operation.keyBundle.transportPublicKey));
+          .devices.get(deviceIdHex(deviceIdOf(signed.body.operation.keyBundle)));
         return { view, signed: signed.body, admittedDevice };
       });
     // Account pairing, approver side. The shared workflow journals each original and
@@ -1298,7 +1322,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             Effect.gen(function* () {
               yield* control.appendDuePrefix();
               const view = yield* admitted();
-              const own = view.inspectState().devices.get(toHex(device.publicKey.toBytes()));
+              const own = view.inspectState().devices.get(selfDevice);
               if (!own) return yield* fail('unauthorized');
               const evidence = new Uint8Array(row.possessionEvidence);
               const keyBundle = yield* Effect.fromResult(evidenceKeyBundle(evidence));
@@ -1328,59 +1352,60 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             })
           )
         ),
-      /** Where a signed original stands after a refresh: in the verified ledger,
-       * displaced (its parent is no longer the head and its device is absent), or
-       * not yet decided. */
+      /** The admission still in force for the row's device, read from the ledger log and
+       * checked against the verified chain ({@link originalAccountAdmission}); `null`
+       * without a network read when the device is not admitted. */
+      original: (row: { possessionEvidence: Uint8Array }) =>
+        run(
+          serialRound(
+            Effect.gen(function* () {
+              const view = yield* admitted();
+              const keyBundle = yield* Effect.fromResult(evidenceKeyBundle(row.possessionEvidence));
+              if (!view.inspectState().devices.has(deviceIdHex(deviceIdOf(keyBundle)))) return null;
+              const read = yield* log.read(prepared.binding.genesis);
+              return yield* Effect.fromResult(
+                originalAccountAdmission({
+                  view,
+                  signer: selfDeviceId.toBytes(),
+                  possessionEvidence: row.possessionEvidence,
+                  records: read.records,
+                })
+              );
+            })
+          )
+        ),
+      /** Where a signed original stands after a refresh. `committed` only when this exact
+       * record is on the verified chain and its device is still a current personal device
+       * of the signer's membership, so an approval never names a record the new device
+       * cannot install. A record displaced by another (its parent is no longer the head),
+       * or whose device has since left, is `lost`; otherwise it is not yet decided. */
       settle: (record: Uint8Array, refresh = true) =>
         run(
           serialRound(
             Effect.gen(function* () {
               if (refresh) yield* control.refresh();
               const { view, signed, admittedDevice } = yield* ownAdmission(record);
-              if (admittedDevice) return 'committed' as const;
-              return signed.previousHash.equals(view.head)
-                ? ('unknown' as const)
+              const onChain = Result.getOrElse(
+                hasVerifiedRecordHash(view, hashRecordBytes(record)),
+                () => false
+              );
+              if (!onChain)
+                return signed.previousHash.equals(view.head)
+                  ? ('unknown' as const)
+                  : ('lost' as const);
+              const state = view.inspectState();
+              const own = state.devices.get(selfDevice);
+              const signer = historicalDeviceIdentity(view, signed.signer);
+              return admittedDevice?.kind === 'personal' &&
+                own?.kind === 'personal' &&
+                Result.isSuccess(signer) &&
+                admittedDevice.membershipId.equals(own.membershipId) &&
+                admittedDevice.membershipId.equals(signer.success.memberInstance) &&
+                state.members.has(toHex(admittedDevice.membershipId.toBytes()))
+                ? ('committed' as const)
                 : ('lost' as const);
             })
           )
-        ),
-      /** A signed snapshot invitation for an admission this device signed, once the
-       * verified ledger contains it; `null` for a Member, which cannot endorse one. */
-      invitation: (record: Uint8Array) =>
-        run(
-          Effect.gen(function* () {
-            const { view, admittedDevice } = yield* ownAdmission(record);
-            if (!admittedDevice) return yield* fail('conflict');
-            const state = view.inspectState(),
-              own = state.devices.get(toHex(device.publicKey.toBytes()));
-            const role = own && state.members.get(toHex(own.membershipId.toBytes()))?.role;
-            if (role !== 'owner' && role !== 'admin') return null;
-            // One feed position for both the snapshot and the offset it continues from.
-            const feed = yield* sync.current();
-            const snapshot = yield* signLedgerSnapshot({
-              signer: device,
-              ledger: () => Effect.succeed(feed.view),
-            });
-            const receipt = {
-              workspaceId: prepared.binding.workspaceId,
-              snapshot: snapshot.snapshot,
-              head: snapshot.head,
-              length: snapshot.length,
-              headSignature: snapshot.headSignature,
-              offset: feed.offset,
-            };
-            yield* Effect.fromResult(
-              verifyWorkspaceInvitationSnapshot(
-                {
-                  workspaceId: prepared.binding.workspaceId,
-                  genesis: prepared.binding.genesis,
-                  endorser: device.publicKey,
-                },
-                receipt
-              )
-            );
-            return fromHex(encodePersonalInvitation(receipt));
-          })
         ),
       /** Device access for the account pairing relay and its admission append. It
        * stays inside the host's account-pairing composition. */
@@ -1413,11 +1438,10 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             {
               genesis: prepared.binding.genesis,
               pairingSessionId: proof.request.requestId.toBytes(),
-              signingPublicKey: Result.getOrThrow(
-                Bytes.signingPublicKey(proof.request.keyBundle.transportPublicKey)
-              ),
+              deviceId: Result.getOrThrow(Bytes.deviceId(deviceIdOf(proof.request.keyBundle))),
               credentialHash: fromHex(proof.credentialHash),
             },
+            proof.request.keyBundle.signingPublicKey,
             fromHex(proof.bindingSignature)
           )
         ).pipe(Effect.mapError((cause) => fail('invalid-input', cause)));
@@ -1435,9 +1459,13 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         run(
           Effect.gen(function* () {
             const port = yield* membersPort();
-            const view = yield* admitted(),
-              state = view.inspectState(),
-              own = state.devices.get(toHex(device.publicKey.toBytes()));
+            let view = yield* admitted();
+            if (isCheckpointPosition(view.length)) {
+              yield* serialRound(control.appendDuePrefix());
+              view = yield* admitted();
+            }
+            const state = view.inspectState(),
+              own = state.devices.get(selfDevice);
             const role = own && state.members.get(toHex(own.membershipId.toBytes()))?.role;
             if (own?.kind !== 'personal' || (role !== 'owner' && role !== 'admin'))
               return yield* fail('unauthorized');
@@ -1496,7 +1524,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
                   if (
                     !view
                       .inspectState()
-                      .devices.has(toHex(proof.request.keyBundle.transportPublicKey))
+                      .devices.has(deviceIdHex(deviceIdOf(proof.request.keyBundle)))
                   )
                     yield* Effect.fromResult(
                       checkLedgerCommand(view, selfDeviceId, admitMember(proof.request))
@@ -1536,9 +1564,9 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             const proof = yield* memberProof(material.keyPackageHex);
             if (toHex(proof.request.requestId.toBytes()) !== requestId)
               return yield* fail('conflict');
-            const device = toHex(proof.request.keyBundle.transportPublicKey);
+            const device = deviceIdHex(deviceIdOf(proof.request.keyBundle));
             const state = (yield* admitted()).inspectState();
-            const existing = state.devices.get(device);
+            const existing = state.devices.get(deviceIdHex(deviceIdOf(proof.request.keyBundle)));
             if (existing) {
               const member = state.members.get(toHex(existing.membershipId.toBytes()));
               if (
@@ -1853,7 +1881,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       currentDeviceId: (transportKeyHex: string) =>
         run(
           Effect.gen(function* () {
-            const entry = (yield* admitted()).inspectState().devices.get(transportKeyHex);
+            const entry = deviceByTransportKey((yield* admitted()).inspectState(), transportKeyHex);
             if (!entry) return yield* fail('invalid-input');
             return entry.deviceId;
           })
@@ -1938,22 +1966,27 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       ) =>
         run(
           Effect.gen(function* () {
-            yield* admitted();
+            const view = yield* admitted();
             const subject = yield* Effect.try({
               try: () => scheduleDeclarationSubject(document, manualRunKey),
               catch: () => fail('invalid-input'),
             });
+            const ledgerPosition = view.length - 1;
             const signature = yield* signExecutionIntent({
               ...subject,
               genesis: prepared.binding.genesis,
               workspaceId: prepared.binding.workspaceId,
               contentDigest: fromHex(subject.contentDigest),
-              signer: device,
+              ledgerPosition,
+              ledgerHead: view.head,
+              signer: ledgerSigner,
             });
             return encodeE2eeIntentRecord({
               kind: subject.kind,
-              signer: device.publicKey.toBytes(),
-              signature: signature.toBytes(),
+              signerDeviceId: ledgerSigner.deviceId,
+              ledgerPosition,
+              ledgerHead: view.head.toBytes(),
+              signature,
             });
           })
         ),

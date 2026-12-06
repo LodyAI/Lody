@@ -8,6 +8,7 @@ import {
   encodeCbor,
   encodeSnapshotCbor,
   encodeRetainedCbor,
+  MAX_RETAINED_STATE_BYTES,
   type CborValue,
 } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
@@ -98,6 +99,11 @@ const ENCRYPTION_KEY = 1216;
 const TRANSPORT_KEY = 32;
 const PACKET = 72;
 const ABANDONMENT_ROW = 8;
+/** Fixed part of a `CloudMachineLeaf`; the machineId follows its u16be length. */
+const CLOUD_MACHINE_ROW = 227;
+/** Workspace-wide cloud-machine limits (formats-v1 §4.5). */
+export const MAX_ACTIVE_CLOUD_MACHINES = 64;
+export const MAX_LIFETIME_CLOUD_MACHINES = 512;
 
 /** Membership role; the index in {@link MEMBERSHIP_ROLES} is the §6.2 `roleByte`. */
 export type MembershipRole = 'removed' | 'owner' | 'admin' | 'member' | 'guest';
@@ -161,6 +167,33 @@ export interface DeviceEntry extends DeviceDigestEntry {
   /** 32 bytes; present exactly when `active`. */
   readonly transportPublicKey?: Uint8Array | undefined;
 }
+/** The digest-relevant facts of one cloud machine ever admitted (`CloudMachineLeaf`). */
+export interface CloudMachineDigestEntry {
+  /** 32 bytes. */
+  readonly cloudDeviceId: Uint8Array;
+  readonly active: boolean;
+  /** 32 bytes: cloudDeviceId of the initial admission in this rekey chain. */
+  readonly generationId: Uint8Array;
+  /** 1..256 bytes of strict UTF-8, never normalized. */
+  readonly machineId: Uint8Array;
+  /** Five 32-byte component digests (§3.3). */
+  readonly mlDsaKeyDigest: Uint8Array;
+  readonly controlP384KeyDigest: Uint8Array;
+  readonly signingP384KeyDigest: Uint8Array;
+  readonly encryptionKeyDigest: Uint8Array;
+  readonly transportKeyDigest: Uint8Array;
+}
+/** A cloud-machine row plus the raw keys snapshot v7 carries for it. */
+export interface CloudMachineEntry extends CloudMachineDigestEntry {
+  /** 97 bytes, retained for every historical cloud machine. */
+  readonly signingPublicKey: Uint8Array;
+  /** 2,049 bytes; present exactly when `active`. */
+  readonly controlPublicKey?: Uint8Array | undefined;
+  /** 1,216 bytes; present exactly when `active`. */
+  readonly encryptionPublicKey?: Uint8Array | undefined;
+  /** 32 bytes; present exactly when `active`. */
+  readonly transportPublicKey?: Uint8Array | undefined;
+}
 /** One closed member join (tag 1). */
 export interface ClosedJoinEntry {
   /** 32 bytes. */
@@ -194,10 +227,13 @@ export interface AuthorizationStateFacts {
   readonly closedJoins: readonly ClosedJoinEntry[];
   /** Exactly epochs 0..currentEpoch. */
   readonly epochs: readonly EpochEntry[];
+  /** Every cloud machine ever admitted (tags 14–16); absent means none. */
+  readonly cloudMachines?: readonly CloudMachineDigestEntry[] | undefined;
 }
 /** Authorization state with the raw keys snapshot v7 transports. */
 export interface AuthorizationTables extends AuthorizationStateFacts {
   readonly devices: readonly DeviceEntry[];
+  readonly cloudMachines?: readonly CloudMachineEntry[] | undefined;
 }
 
 const isBytes = (v: unknown, n: number): v is Uint8Array =>
@@ -373,12 +409,47 @@ export function epochLeaf(entry: EpochEntry): Res<Uint8Array<ArrayBuffer>> {
   });
 }
 
-/** The four §6.2 table roots. */
+/**
+ * `CloudMachineLeaf` (227 + len B): cloudDeviceId(32) || active(u8) || generationId(32) ||
+ * u16be(len) || machineId || the five 32-byte component digests.
+ */
+export function cloudMachineLeaf(entry: CloudMachineDigestEntry): Res<Uint8Array<ArrayBuffer>> {
+  return guarded(() =>
+    Result.gen(function* () {
+      const digests = [
+        entry.mlDsaKeyDigest,
+        entry.controlP384KeyDigest,
+        entry.signingP384KeyDigest,
+        entry.encryptionKeyDigest,
+        entry.transportKeyDigest,
+      ];
+      if (
+        !isBytes(entry.cloudDeviceId, 32) ||
+        typeof entry.active !== 'boolean' ||
+        !isBytes(entry.generationId, 32) ||
+        !digests.every((d) => isBytes(d, 32))
+      )
+        return yield* fail('canonical');
+      yield* decodeMachineId(entry.machineId);
+      return concatBytes([
+        entry.cloudDeviceId,
+        new Uint8Array([entry.active ? 1 : 0]),
+        entry.generationId,
+        u16be(entry.machineId.length),
+        entry.machineId,
+        ...digests,
+      ]) as Uint8Array<ArrayBuffer>;
+    })
+  );
+}
+
+/** The five §6.2 table roots. */
 export interface AuthorizationStateRoots {
   readonly membershipsRoot: Uint8Array;
   readonly devicesRoot: Uint8Array;
   readonly closedJoinsRoot: Uint8Array;
   readonly epochsRoot: Uint8Array;
+  readonly cloudMachinesRoot: Uint8Array;
 }
 /** Result of {@link authorizationStateDigest}: the digest plus the bytes and roots it commits to. */
 export interface AuthorizationStateDigest extends AuthorizationStateRoots {
@@ -416,6 +487,7 @@ export function stateDigestInput(
         input.devicesRoot,
         input.closedJoinsRoot,
         input.epochsRoot,
+        input.cloudMachinesRoot,
       ];
       if (
         !isBytes(input.genesis, 32) ||
@@ -468,6 +540,7 @@ export function authorizationStateDigest(
         concatBytes([j.deviceId, j.requestId])
       );
       const epochs = yield* sortedEpochs(facts.epochs);
+      const cloudMachines = yield* sortedUnique(facts.cloudMachines ?? [], (c) => c.cloudDeviceId);
       const leaves = <T>(rows: readonly T[], f: (row: T) => Res<Uint8Array>) =>
         Result.all(rows.map(f));
       const roots: AuthorizationStateRoots = {
@@ -475,6 +548,7 @@ export function authorizationStateDigest(
         devicesRoot: merkleTreeHash(yield* leaves(devices, deviceLeaf)),
         closedJoinsRoot: merkleTreeHash(yield* leaves(joins, closedJoinLeaf)),
         epochsRoot: merkleTreeHash(yield* leaves(epochs, epochLeaf)),
+        cloudMachinesRoot: merkleTreeHash(yield* leaves(cloudMachines, cloudMachineLeaf)),
       };
       const input = yield* stateDigestInput({ ...facts, ...roots });
       return { ...roots, stateDigestInput: input, stateDigest: hash(STATE_DIGEST_DOMAIN, input) };
@@ -502,7 +576,31 @@ export interface DecodedSnapshotV7 {
   readonly stateDigest: Uint8Array<ArrayBuffer>;
 }
 
-function snapshotValue(tables: AuthorizationTables): Res<CborValue[]> {
+function snapshotLowerBoundBytes(tables: AuthorizationTables): number {
+  let total = 64 + tables.memberships.length * 65 + tables.closedJoins.length * 64;
+  for (const d of tables.devices) {
+    total += 168 + d.signingPublicKey.length;
+    if (d.machine) total += 6 + d.machine.generationId.length + d.machine.machineId.length;
+    if (d.controlPublicKey) total += d.controlPublicKey.length;
+    if (d.encryptionPublicKey) total += d.encryptionPublicKey.length;
+    if (d.transportPublicKey) total += d.transportPublicKey.length;
+  }
+  for (const e of tables.epochs) {
+    total += 32;
+    if (e.packet) total += e.packet.length;
+  }
+  for (const c of tables.cloudMachines ?? []) {
+    total +=
+      96 +
+      c.signingPublicKey.length +
+      (c.controlPublicKey?.length ?? 0) +
+      (c.encryptionPublicKey?.length ?? 0) +
+      (c.transportPublicKey?.length ?? 0);
+  }
+  return total;
+}
+
+function snapshotValue(tables: AuthorizationTables, maxBytes?: number): Res<CborValue[]> {
   return Result.gen(function* () {
     const capabilities = yield* checkCapabilities(tables.capabilities);
     if (
@@ -512,6 +610,14 @@ function snapshotValue(tables: AuthorizationTables): Res<CborValue[]> {
       typeof tables.rotationRequired !== 'boolean'
     )
       return yield* fail('canonical');
+    if (maxBytes !== undefined) {
+      if (
+        !Number.isSafeInteger(maxBytes) ||
+        maxBytes < 0 ||
+        snapshotLowerBoundBytes(tables) > maxBytes
+      )
+        return yield* fail('oversize');
+    }
     const memberships = yield* sortedUnique(tables.memberships, (m) => m.membershipId);
     const devices = yield* sortedUnique(tables.devices, (d) => d.deviceId);
     const joins = yield* sortedUnique(tables.closedJoins, (j) =>
@@ -564,6 +670,30 @@ function snapshotValue(tables: AuthorizationTables): Res<CborValue[]> {
       if (e.packet) packets.push(e.packet);
       if (e.baseEpoch !== undefined) links.push(u32be(e.epoch), u32be(e.baseEpoch));
     }
+    const cloudRows: Uint8Array[] = [];
+    const cloudSigning: Uint8Array[] = [];
+    const cloudControl: Uint8Array[] = [];
+    const cloudEncryption: Uint8Array[] = [];
+    const cloudTransport: Uint8Array[] = [];
+    for (const c of yield* sortedUnique(tables.cloudMachines ?? [], (row) => row.cloudDeviceId)) {
+      cloudRows.push(yield* cloudMachineLeaf(c));
+      if (!isBytes(c.signingPublicKey, SIGNING_KEY)) return yield* fail('canonical');
+      cloudSigning.push(c.signingPublicKey);
+      const keys = [c.controlPublicKey, c.encryptionPublicKey, c.transportPublicKey];
+      if (!c.active) {
+        if (keys.some((k) => k !== undefined)) return yield* fail('canonical');
+        continue;
+      }
+      if (
+        !isBytes(c.controlPublicKey, CONTROL_KEY) ||
+        !isBytes(c.encryptionPublicKey, ENCRYPTION_KEY) ||
+        !isBytes(c.transportPublicKey, TRANSPORT_KEY)
+      )
+        return yield* fail('canonical');
+      cloudControl.push(c.controlPublicKey);
+      cloudEncryption.push(c.encryptionPublicKey);
+      cloudTransport.push(c.transportPublicKey);
+    }
     return [
       SNAPSHOT_VERSION_V7,
       tables.genesis,
@@ -583,6 +713,11 @@ function snapshotValue(tables: AuthorizationTables): Res<CborValue[]> {
       concatBytes(commitments),
       concatBytes(packets),
       concatBytes(links),
+      concatBytes(cloudRows),
+      concatBytes(cloudSigning),
+      concatBytes(cloudControl),
+      concatBytes(cloudEncryption),
+      concatBytes(cloudTransport),
     ];
   });
 }
@@ -603,7 +738,9 @@ export function encodeSnapshotV7(
   budget?: number
 ): Res<Uint8Array<ArrayBuffer>> {
   return guarded(() =>
-    Result.flatMap(snapshotValue(tables), (value) => liftCbor(encodeSnapshotCbor(value, budget)))
+    Result.flatMap(snapshotValue(tables, budget), (value) =>
+      liftCbor(encodeSnapshotCbor(value, budget))
+    )
   );
 }
 
@@ -627,7 +764,7 @@ interface DecodeValueOptions extends DecodeSnapshotV7Options {
 const snapshotVersion = (v: CborValue | undefined): Res<void> =>
   Result.flatMap(uintAt(v), (version) =>
     version > SNAPSHOT_VERSION_V7
-      ? fail('upgrade-required')
+      ? Result.fail(new LedgerError({ code: 'upgrade-required', requiredVersion: version }))
       : version === SNAPSHOT_VERSION_V7
         ? Result.succeed(undefined)
         : fail('unknown-version')
@@ -640,12 +777,16 @@ function decodeSnapshotValue(
     if (!Array.isArray(value) || value.length === 0) return yield* fail('canonical');
     const fields: readonly CborValue[] = value;
     yield* snapshotVersion(fields[0]);
-    if (fields.length !== 18) return yield* fail('canonical');
+    if (fields.length !== 23) return yield* fail('canonical');
     const capsValue = fields[6];
     if (!Array.isArray(capsValue)) return yield* fail('canonical');
     const capabilities = yield* checkCapabilities(capsValue as number[]);
     const supported = options.supportedCapabilities ?? SUPPORTED_STATE_CAPABILITIES;
-    if (capabilities.some((c) => !supported.has(c))) return yield* fail('upgrade-required');
+    const unsupported = capabilities.filter((c) => !supported.has(c));
+    if (unsupported.length > 0)
+      return yield* Result.fail(
+        new LedgerError({ code: 'upgrade-required', requiredCapabilities: unsupported })
+      );
 
     const genesis = yield* bytesAt(fields[1], 32);
     if ((yield* uintAt(fields[2])) !== SUITE_ID) return yield* fail('unknown-version');
@@ -672,10 +813,12 @@ function decodeSnapshotValue(
     const deviceTable = yield* rowsOf(fields[8], DEVICE_ROW);
     type Row = { -readonly [K in keyof DeviceEntry]: DeviceEntry[K] };
     const devices: Row[] = [];
+    let activeDeviceRows = 0;
     for (let at = 0; at < deviceTable.length; at += DEVICE_ROW) {
       const kind = AUTHORIZATION_DEVICE_KINDS[deviceTable[at + 48]!];
       const activeByte = deviceTable[at + 49]!;
-      if (!kind || activeByte > 1) return yield* fail('canonical');
+      if (!kind || activeByte > 1 || (activeByte === 1 && ++activeDeviceRows > MAX_ACTIVE_DEVICES))
+        return yield* fail('canonical');
       const deviceId = slice(deviceTable, at, 32);
       const previous = devices.at(-1);
       if (previous && compareBytes(previous.deviceId, deviceId) >= 0)
@@ -778,6 +921,67 @@ function decodeSnapshotValue(
         ...(baseEpochs.has(e) ? { baseEpoch: baseEpochs.get(e)! } : {}),
       });
 
+    const cloudTable = fields[18];
+    if (
+      !(cloudTable instanceof Uint8Array) ||
+      cloudTable.length > MAX_LIFETIME_CLOUD_MACHINES * (CLOUD_MACHINE_ROW + 256)
+    )
+      return yield* fail('canonical');
+    let activeCloudRows = 0;
+    const cloudView = view(cloudTable);
+    type CloudRow = { -readonly [K in keyof CloudMachineEntry]: CloudMachineEntry[K] };
+    const cloudMachines: CloudRow[] = [];
+    for (let at = 0; at < cloudTable.length;) {
+      if (cloudTable.length - at < CLOUD_MACHINE_ROW) return yield* fail('canonical');
+      const activeByte = cloudTable[at + 32]!;
+      const length = cloudView.getUint16(at + 65);
+      if (
+        activeByte > 1 ||
+        cloudTable.length - at < CLOUD_MACHINE_ROW + length ||
+        cloudMachines.length >= MAX_LIFETIME_CLOUD_MACHINES ||
+        (activeByte === 1 && ++activeCloudRows > MAX_ACTIVE_CLOUD_MACHINES)
+      )
+        return yield* fail('canonical');
+      const cloudDeviceId = slice(cloudTable, at, 32);
+      const previous = cloudMachines.at(-1);
+      if (previous && compareBytes(previous.cloudDeviceId, cloudDeviceId) >= 0)
+        return yield* fail('canonical');
+      const machineId = slice(cloudTable, at + 67, length);
+      yield* decodeMachineId(machineId);
+      const digest = (i: number) => slice(cloudTable, at + 67 + length + 32 * i, 32);
+      cloudMachines.push({
+        cloudDeviceId,
+        active: activeByte === 1,
+        generationId: slice(cloudTable, at + 33, 32),
+        machineId,
+        mlDsaKeyDigest: digest(0),
+        controlP384KeyDigest: digest(1),
+        signingP384KeyDigest: digest(2),
+        encryptionKeyDigest: digest(3),
+        transportKeyDigest: digest(4),
+        signingPublicKey: new Uint8Array(0),
+      });
+      at += CLOUD_MACHINE_ROW + length;
+    }
+    const activeCloud = cloudMachines.filter((c) => c.active);
+    if (
+      cloudMachines.length > MAX_LIFETIME_CLOUD_MACHINES ||
+      activeCloud.length > MAX_ACTIVE_CLOUD_MACHINES
+    )
+      return yield* fail('canonical');
+    const cloudSigningKeys = yield* bytesAt(fields[19], cloudMachines.length * SIGNING_KEY);
+    const cloudControlKeys = yield* bytesAt(fields[20], activeCloud.length * CONTROL_KEY);
+    const cloudEncryptionKeys = yield* bytesAt(fields[21], activeCloud.length * ENCRYPTION_KEY);
+    const cloudTransportKeys = yield* bytesAt(fields[22], activeCloud.length * TRANSPORT_KEY);
+    cloudMachines.forEach(
+      (c, i) => (c.signingPublicKey = slice(cloudSigningKeys, i * SIGNING_KEY, SIGNING_KEY))
+    );
+    activeCloud.forEach((c, a) => {
+      c.controlPublicKey = slice(cloudControlKeys, a * CONTROL_KEY, CONTROL_KEY);
+      c.encryptionPublicKey = slice(cloudEncryptionKeys, a * ENCRYPTION_KEY, ENCRYPTION_KEY);
+      c.transportPublicKey = slice(cloudTransportKeys, a * TRANSPORT_KEY, TRANSPORT_KEY);
+    });
+
     if (active.length > MAX_ACTIVE_DEVICES || memberships.length < 1)
       return yield* fail('canonical');
     const owners = memberships.filter((m) => m.role === 'owner');
@@ -798,6 +1002,11 @@ function decodeSnapshotValue(
     for (const d of active) {
       if (!d.machine) continue;
       const machine = keyId(d.machine.machineId);
+      if (activeMachines.has(machine)) return yield* fail('canonical');
+      activeMachines.add(machine);
+    }
+    for (const c of activeCloud) {
+      const machine = keyId(c.machineId);
       if (activeMachines.has(machine)) return yield* fail('canonical');
       activeMachines.add(machine);
     }
@@ -841,6 +1050,37 @@ function decodeSnapshotValue(
       )
         return yield* fail('invalid-key');
     }
+    for (const c of cloudMachines) {
+      if (options.revalidateKeys && !p384PublicKeyValid(c.signingPublicKey))
+        return yield* fail('invalid-key');
+      if (!bytesEqual(hash(c.signingPublicKey), c.signingP384KeyDigest))
+        return yield* fail('invalid-key');
+    }
+    for (const c of activeCloud) {
+      const control = c.controlPublicKey!;
+      const keys = [control, c.signingPublicKey, c.encryptionPublicKey!, c.transportPublicKey!];
+      let cloudDeviceId: Uint8Array;
+      if (options.revalidateKeys) {
+        const bundle = yield* Result.mapError(
+          deviceKeyBundle({
+            controlPublicKey: control,
+            signingPublicKey: c.signingPublicKey,
+            encryptionPublicKey: c.encryptionPublicKey,
+            transportPublicKey: c.transportPublicKey,
+          }),
+          () => new LedgerError({ code: 'invalid-key' })
+        );
+        cloudDeviceId = deviceIdOf(bundle);
+      } else cloudDeviceId = deviceIdFromKeys(keys);
+      if (
+        !bytesEqual(hash(control.subarray(0, MLDSA_KEY)), c.mlDsaKeyDigest) ||
+        !bytesEqual(hash(control.subarray(MLDSA_KEY)), c.controlP384KeyDigest) ||
+        !bytesEqual(hash(c.encryptionPublicKey!), c.encryptionKeyDigest) ||
+        !bytesEqual(hash(c.transportPublicKey!), c.transportKeyDigest) ||
+        !bytesEqual(cloudDeviceId, c.cloudDeviceId)
+      )
+        return yield* fail('invalid-key');
+    }
     const mlDsa = new Set<string>();
     const p384 = new Set<string>();
     const encryption = new Set<string>();
@@ -851,8 +1091,10 @@ function decodeSnapshotValue(
       set.add(k);
       return true;
     };
-    for (const d of devices)
+    const ids = new Set<string>();
+    for (const d of [...devices, ...cloudMachines])
       if (
+        !claim(ids, 'cloudDeviceId' in d ? d.cloudDeviceId : d.deviceId) ||
         !claim(mlDsa, d.mlDsaKeyDigest) ||
         !claim(p384, d.controlP384KeyDigest) ||
         !claim(p384, d.signingP384KeyDigest) ||
@@ -871,6 +1113,7 @@ function decodeSnapshotValue(
       devices,
       closedJoins,
       epochs,
+      cloudMachines,
     };
     const { stateDigest } = yield* authorizationStateDigest(tables);
     if (
@@ -992,7 +1235,11 @@ export function decodeSnapshotManifestV7(
       if (!isPosition(budget) || budget < 1) return yield* fail('canonical');
       if (!(bytes instanceof Uint8Array)) return yield* fail('canonical');
       if (bytes.length > maxSnapshotManifestBytes(budget)) return yield* fail('oversize');
-      const value = yield* liftCbor(decodeRetainedCbor(bytes));
+      const retainedLimit =
+        bytes instanceof Uint8Array
+          ? Math.max(MAX_RETAINED_STATE_BYTES, bytes.byteLength)
+          : MAX_RETAINED_STATE_BYTES;
+      const value = yield* liftCbor(decodeRetainedCbor(bytes, retainedLimit));
       if (!Array.isArray(value) || value.length === 0) return yield* fail('canonical');
       const fields: readonly CborValue[] = value;
       yield* snapshotVersion(fields[0]);
@@ -1175,10 +1422,31 @@ export function claimedRetainedHead(value: CborValue): Uint8Array | undefined {
  * checks as {@link decodeRetainedStateV7} (`canonical` / `checkpoint-mismatch`)
  * so a caller never persists bytes it could not restore.
  */
-export function encodeRetainedStateV7(state: RetainedStateV7): Res<Uint8Array<ArrayBuffer>> {
+export function encodeRetainedStateV7(
+  state: RetainedStateV7,
+  budget?: number
+): Res<Uint8Array<ArrayBuffer>> {
   return guarded(() =>
     Result.gen(function* () {
-      const snapshot = yield* snapshotValue(state.tables);
+      let pubBytes = 0;
+      for (const p of state.epochPublications) {
+        if (!(p.record instanceof Uint8Array)) return yield* fail('canonical');
+        pubBytes += 6 + p.record.length;
+      }
+      const hashesBytes = state.hashes.length * 32;
+      const retainedLimit =
+        budget ??
+        Math.max(
+          MAX_RETAINED_STATE_BYTES,
+          (state.tables.position + 2) * 4096 + hashesBytes + pubBytes + 4096
+        );
+      if (
+        !Number.isSafeInteger(retainedLimit) ||
+        retainedLimit < 0 ||
+        hashesBytes + pubBytes > retainedLimit
+      )
+        return yield* fail('oversize');
+      const snapshot = yield* snapshotValue(state.tables, retainedLimit - hashesBytes - pubBytes);
       yield* checkRetainedLocal(
         state.tables,
         state.hashesOffset,
@@ -1203,18 +1471,22 @@ export function encodeRetainedStateV7(state: RetainedStateV7): Res<Uint8Array<Ar
         anchor = [anchorPosition, anchorHead, anchorStateDigest];
       }
       const publications: Uint8Array[] = [];
-      for (const p of state.epochPublications)
+      for (const p of state.epochPublications) {
         publications.push(u32be(p.epoch), u16be(p.record.length), p.record);
+      }
       return yield* liftCbor(
-        encodeRetainedCbor([
-          RETAINED_VERSION_V7,
-          snapshot,
-          source[0]!,
-          anchor,
-          state.hashesOffset,
-          concatBytes(state.hashes),
-          concatBytes(publications),
-        ])
+        encodeRetainedCbor(
+          [
+            RETAINED_VERSION_V7,
+            snapshot,
+            source[0]!,
+            anchor,
+            state.hashesOffset,
+            concatBytes(state.hashes),
+            concatBytes(publications),
+          ],
+          retainedLimit
+        )
       );
     })
   );
@@ -1232,11 +1504,25 @@ export function encodeRetainedStateV7(state: RetainedStateV7): Res<Uint8Array<Ar
  */
 export function decodeRetainedStateV7(
   bytes: Uint8Array,
-  expected: RetainedStateExpectation
+  expected: RetainedStateExpectation,
+  budget?: number
 ): Res<RetainedStateV7> {
   return guarded(() =>
     Result.gen(function* () {
-      const value = yield* liftCbor(decodeRetainedCbor(bytes));
+      const retainedLimit =
+        budget ??
+        Math.max(
+          MAX_RETAINED_STATE_BYTES,
+          (Math.max(0, expected.position) + 2) * 4096 + 16 * 1024 * 1024
+        );
+      if (
+        !(bytes instanceof Uint8Array) ||
+        !Number.isSafeInteger(retainedLimit) ||
+        retainedLimit < 0 ||
+        bytes.byteLength > retainedLimit
+      )
+        return yield* fail('canonical');
+      const value = yield* liftCbor(decodeRetainedCbor(bytes, retainedLimit));
       if (!Array.isArray(value) || value.length === 0) return yield* fail('canonical');
       const fields: readonly CborValue[] = value;
       const retainedVersion = yield* uintAt(fields[0]);

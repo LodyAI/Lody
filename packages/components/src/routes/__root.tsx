@@ -20,7 +20,7 @@ import { RuntimeProvider } from '../providers/runtime-provider';
 import { markStartupNavigationForEagerSync } from '../providers/startup-network-idle';
 import { trackDeferredPostHogPageView } from '../lib/deferred-posthog';
 import { scheduleIdleTask } from '../lib/idle-task';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { keepAppRootOffBodyTail } from '../lib/body-tail-sentinel';
 import { BootShellBoundary } from '@/components/boot-shell-boundary';
 import { ErrorBoundary } from '@/components/error-boundary';
@@ -100,6 +100,10 @@ import { LocalPlatformAuthProvider } from '../providers/local-platform-auth-prov
 import { CloudPlatformProvider } from '../providers/cloud-platform-provider';
 import { TodayCompanionHost } from '@/components/today/today-companion-host';
 import { useOpenToday } from '@/components/today/use-open-today';
+import { NativeEngineRemoteSwitch } from '@/components/native-engine/native-engine-remote-switch';
+const LazyE2eBridgeMount = lazy(() =>
+  import('@/lib/e2e-bridge').then((module) => ({ default: module.E2eBridgeMount }))
+);
 
 const PENDING_MACHINE_PAIRING_KEY = 'lody:pending-machine-pairing-request';
 
@@ -268,8 +272,14 @@ function RootApp() {
                 <RootLocationEffects />
                 {/* Outside the runtime boundary: a full disk can be what broke the runtime. */}
                 {isElectron && <StorageFullGuard />}
+                {isElectron && <NativeEngineRemoteSwitch />}
                 <ErrorBoundary name="RootRuntime" variant="page" propagateAuthErrors={false}>
                   <RuntimeProvider>
+                    {isElectron && window.__LODY_E2E__ === true && (
+                      <Suspense fallback={null}>
+                        <LazyE2eBridgeMount />
+                      </Suspense>
+                    )}
                     <RootOutletBoundary />
                     {isElectron && isLocalAppPlatform() && <TodayCompanionHost />}
                   </RuntimeProvider>

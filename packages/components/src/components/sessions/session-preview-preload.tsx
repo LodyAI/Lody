@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { usePlatformCapability } from '@lody/platform/react';
@@ -12,6 +12,7 @@ import {
 import { activeWorkspaceRuntimeAtom, userAtom } from '@/atoms';
 import { isElectronRenderer } from '@/lib/electron';
 import { hasUsableManagedPreviewUrl } from '@/lib/managed-preview-connection';
+import { probePreviewHealthDirect } from '@/lib/preview-health-probe';
 import { buildManagedViewerUrl, samePreviewTargetOrigin } from '@/lib/session-browser-url';
 import {
   canPrepareManagedPreviewFrame,
@@ -37,8 +38,15 @@ export function SessionPreviewPreload({
     candidate?.status === 'available' && candidate.target
       ? formatPreviewTargetUrl(candidate.target)
       : null;
+  const activeConnection =
+    preview?.connection && hasUsableManagedPreviewUrl(preview.connection)
+      ? preview.connection
+      : null;
+  const activeConnectionRef = useRef(activeConnection);
+  activeConnectionRef.current = activeConnection;
   const endpointId =
     preview?.connection?.status === 'active' ? preview.connection.endpointId : null;
+  const activePublicUrl = activeConnection?.publicUrl ?? null;
 
   useEffect(() => {
     if (
@@ -57,6 +65,7 @@ export function SessionPreviewPreload({
     let disposed = false;
     let started = false;
     let release: (() => void) | undefined;
+    const probeAbort = new AbortController();
     const prepare = async () => {
       if (started || disposed || document.hidden) return;
       started = true;
@@ -69,20 +78,46 @@ export function SessionPreviewPreload({
         )
           return;
         if (disposed) return;
+        const address = parseBrowserAddress(candidateUrl);
+        if (address.engine !== 'managed-preview' || !address.target) return;
+
+        const currentActiveConnection = activeConnectionRef.current;
+        if (
+          currentActiveConnection &&
+          activePublicUrl &&
+          samePreviewTargetOrigin(currentActiveConnection.target, address.target)
+        ) {
+          const direct = await probePreviewHealthDirect(activePublicUrl, {
+            renew: false,
+            signal: probeAbort.signal,
+          });
+          if (disposed || document.hidden) return;
+          if (direct.kind === 'alive') {
+            if (!direct.endpointId || direct.endpointId === endpointId) {
+              rememberSessionRemotePreview(session.id, currentActiveConnection, direct.expiresAt);
+              release = prepareManagedPreviewFrame(
+                session.id,
+                buildManagedViewerUrl(currentActiveConnection.publicUrl, address.target),
+                title
+              );
+              return;
+            }
+          } else if (direct.kind === 'closed' || direct.kind === 'tunnel-unavailable') {
+            return;
+          }
+        }
+
         const response = await runtime.requestSessionPreviewStatus(
           session.machineId,
           session.id,
           user.id
         );
         const connection = response?.success ? response.connection : undefined;
-        const address = parseBrowserAddress(candidateUrl);
         if (
           disposed ||
           document.hidden ||
           !hasUsableManagedPreviewUrl(connection) ||
           connection.endpointId !== endpointId ||
-          address.engine !== 'managed-preview' ||
-          !address.target ||
           !samePreviewTargetOrigin(connection.target, address.target)
         )
           return;
@@ -99,6 +134,7 @@ export function SessionPreviewPreload({
     const visibilityChanged = () => {
       if (document.hidden) {
         if (started) disposed = true;
+        probeAbort.abort();
         release?.();
       } else {
         void prepare();
@@ -108,6 +144,7 @@ export function SessionPreviewPreload({
     void prepare();
     return () => {
       disposed = true;
+      probeAbort.abort();
       document.removeEventListener('visibilitychange', visibilityChanged);
       release?.();
     };
@@ -120,6 +157,7 @@ export function SessionPreviewPreload({
     session.isArchived,
     candidateUrl,
     endpointId,
+    activePublicUrl,
     title,
   ]);
 

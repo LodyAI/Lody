@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Effect, Result } from 'effect';
@@ -11,7 +12,12 @@ import {
   prepareLedgerCommand,
 } from '@lody/e2ee-core/protocol';
 import { signLedgerRecord } from '@lody/e2ee-core/protocol';
-import { decodeRecord, hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
+import {
+  decodeRecord,
+  hashRecordBytes,
+  isEpochPublication,
+  verifyLedger,
+} from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { makeSqliteKeyMailbox } from '@lody/e2ee-core/adapters/node-sqlite';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
@@ -191,7 +197,7 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
     );
     const actual = view().inspectState();
     for (const [id, device] of devices) {
-      const row = actual.devices.get(Buffer.from(device.publicKey.toBytes()).toString('hex'));
+      const row = deviceByTransportKey(actual, device.publicKey);
       if (
         !row &&
         !configuration.some((actor) => actor.id === id && actor.behavior === 'revoked-device')
@@ -267,6 +273,7 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
   );
   const control = yield* makeLabControlGateway({
     quotaPath: join(directory, 'ledger-quota.sqlite'),
+    snapshotPath: join(directory, 'checkpoint-snapshots.sqlite'),
     genesis: genesis.genesis,
     budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
     checkpoint: () => Effect.sync(() => point()),
@@ -405,9 +412,7 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
               if (
                 (epoch === 0 && decoded.body.type === 'genesis') ||
                 (decoded.body.type === 'ordinary' &&
-                  (decoded.body.operation.type === 'abandonEpoch' ||
-                    decoded.body.operation.type === 'publishEpoch' ||
-                    decoded.body.operation.type === 'removeMemberAndPublishEpoch') &&
+                  isEpochPublication(decoded.body.operation) &&
                   decoded.body.operation.epoch === epoch)
               )
                 return new Uint8Array(record);

@@ -36,7 +36,8 @@ import {
   p384SignatureValid,
   deviceSigningInput,
   signDeviceP384,
-  verifyDeviceP384,
+  verifyDeviceSignature,
+  verifyDeviceSignatureEffect,
 } from '../src/internal/crypto/p384';
 import {
   PQ_SIGNATURE_WASM_BASE64,
@@ -74,6 +75,8 @@ const TRANSPORT_SEED = fromHex('a0'.repeat(32));
 const ENCRYPTION_SEED = fromHex('5e'.repeat(32));
 const LEDGER_CTX = text('lody-e2ee/sig/v2\0');
 
+const verifyDeviceP384 = (...input: Parameters<typeof verifyDeviceSignature>) =>
+  Effect.fromResult(verifyDeviceSignature(...input));
 const failureCode = async <A, E extends { readonly code: string }>(effect: Effect.Effect<A, E>) =>
   (await Effect.runPromise(Effect.flip(effect))).code;
 
@@ -536,6 +539,25 @@ describe('device P-384 signatures and strict input checks', () => {
         'invalid-key'
       );
     }
+  });
+
+  it('verifies on the hot path against the key and bytes captured when it was called', async () => {
+    const k = await keys();
+    const signature = await Effect.runPromise(signDeviceP384(k.deviceP384Key, DOMAIN, text('x')));
+    const publicKey = new Uint8Array(k.signingPublicKey);
+    const encoding = text('x');
+    const verifying = verifyDeviceSignatureEffect(publicKey, DOMAIN, encoding, signature);
+    const other = createECDH('secp384r1');
+    other.generateKeys();
+    publicKey.set(other.getPublicKey());
+    encoding.fill(0);
+    signature.fill(1);
+    await Effect.runPromise(
+      verifyDeviceSignatureEffect(k.signingPublicKey, DOMAIN, text('x'), signature).pipe(
+        Effect.flip
+      )
+    );
+    await Effect.runPromise(verifying);
   });
 
   it('accepts exactly 1 ≤ r < n and 1 ≤ s ≤ (n − 1)/2', async () => {

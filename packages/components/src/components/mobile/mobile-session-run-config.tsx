@@ -14,6 +14,7 @@ import type { AcpSessionSelectOption } from '@/components/shared/acp-session-sel
 import type { AgentSelection } from '@/components/shared/agent-selector';
 import type { AgentConfigCliType, AgentRoleId, MachineId } from '@lody/shared';
 import type { ComposerAgentRoleItem } from '@/lib/composer-agent-roles';
+import type { AgentLockMode } from '@/lib/session-agent-switch';
 import { MobileRunConfigButton } from './mobile-run-config-button';
 import { MobileRunConfigSheet } from './mobile-run-config-sheet';
 
@@ -33,8 +34,7 @@ export type MobileSessionRunConfigProps = {
    * agents. Omit to list every cached agent config.
    */
   allowedMachineIds?: MachineId[];
-  /** When true the agent row is display-only (conversation already has turns). */
-  agentLocked?: boolean;
+  agentLockMode?: AgentLockMode;
   onAgentConfigChange?: (selection: AgentSelection) => void;
   disabled?: boolean;
   modelOptions: ReadonlyArray<AcpSessionSelectOption>;
@@ -73,7 +73,7 @@ export function MobileSessionRunConfig(props: MobileSessionRunConfigProps) {
   const {
     agentSelection,
     allowedMachineIds,
-    agentLocked = false,
+    agentLockMode = 'unlocked',
     modelOptions,
     selectedModelId,
     modeOptions,
@@ -130,7 +130,7 @@ export function MobileSessionRunConfig(props: MobileSessionRunConfigProps) {
         onOpenChange={setOpen}
         agentSelection={agentSelection}
         allowedMachineIds={allowedMachineIds}
-        agentLocked={agentLocked}
+        agentLockMode={agentLockMode}
         onAgentConfigChange={props.onAgentConfigChange}
         modelOptions={modelOptions}
         selectedModelId={selectedModelId}

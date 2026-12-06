@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -413,15 +414,15 @@ it('measures three actual members, tag8 exclusion, independent comparison and re
                 yield* owner.acknowledgeEpochRotation(removal);
                 expect(f.view().inspectState().members.size).toBe(2);
                 expect(f.view().inspectState().epoch.number).toBe(1);
-                expect(f.view().inspectState().devices.has(hex(bob.publicKey.toBytes()))).toBe(
-                  false
-                );
+                expect(
+                  deviceByTransportKey(f.view().inspectState(), bob.publicKey) !== undefined
+                ).toBe(false);
                 yield* owner.keyRound();
                 yield* owner.append('loro', ' / synthetic after exclusion');
                 const excluded = yield* bobSession.refresh();
-                expect(excluded.view.inspectState().devices.has(hex(bob.publicKey.toBytes()))).toBe(
-                  false
-                );
+                expect(
+                  deviceByTransportKey(excluded.view.inspectState(), bob.publicKey) !== undefined
+                ).toBe(false);
                 expect(Result.isFailure(yield* Effect.result(bobSession.keyRound()))).toBe(true);
                 expect(Result.isFailure(yield* Effect.result(bobSession.pull('loro')))).toBe(true);
                 const db = new Database(bobInput.keys.keyStore.path, { readonly: true });
@@ -468,9 +469,13 @@ it('measures three actual members, tag8 exclusion, independent comparison and re
                 expect(before).toBeDefined();
                 expect(after).toBeDefined();
                 const leaf = yield* scopedDocumentKey(before.scope, oldKey),
-                  plain = ok(
-                    openDocument(f.view(), before.scope, leaf, before.frame, before.additionalData)
-                  ).plaintext;
+                  plain = (yield* openDocument(
+                    f.view(),
+                    before.scope,
+                    leaf,
+                    before.frame,
+                    before.additionalData
+                  )).plaintext;
                 yield* privateTrace.recordContentWrite({
                   genesisHex: org,
                   stream: 'loro',
@@ -531,7 +536,7 @@ it('measures three actual members, tag8 exclusion, independent comparison and re
                   pack,
                   genesis: f.genesis,
                   checkpoint: f.point(),
-                  signer: f.owner,
+                  signer: f.owner.ledgerSigner,
                   readEpochKey: () =>
                     Effect.sync(() => ok(Bytes.epochKey(new Uint8Array(32).fill(117)))),
                 });

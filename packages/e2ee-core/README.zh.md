@@ -38,7 +38,7 @@ Web/移动端保管已有 [已批准合同](../../specs/e2ee/client-custody.zh.m
 
 协议入口提供 `sealPresenceContent` / `openPresenceContent`、
 `sealRpcRequestContent` / `openRpcRequestContent` 和 `sealRpcResponseContent` /
-`openRpcResponseContent`，仅将现有 content v0 密码学按用途 7/8/9 组合到不透明正文。
+`openRpcResponseContent`，仅将内容帧 v1 密码学按用途 7/8/9 组合到不透明正文。
 调用方提供可信资源上下文、已安装 epoch 钥与预期签名者；辅助函数拥有并释放派生叶钥。
 它们不验证 RPC 正文、请求／结果关联、presence TTL、机器绑定、账本权限或新鲜度。
 开放通道前须在可信宿主落实这些门槛。重试保留返回的原帧；再次运行 seal 会重新加密。
@@ -140,7 +140,7 @@ docs/                      架构、服务、流程、公开接口、后端指�
 
 **如何加密文档？** 通过 Streams 同步 Loro 时，把 `streamsDocumentBinding` 作为文档的载荷保护；其他情况使用 `sealDocument` / `openDocument`。见[流程](docs/workflows.zh.md#文档)。
 
-**如何换代密钥或移除成员？** `EpochPublisher.publish()` / `publishRemoving(membershipId)`。移除与换代在同一条签名记录中完成，被移除的成员不存在能读取新内容的时间窗口。CAS 结果未知时，会直接续用匹配的已保留提交，而不是重新 staging（[待发布恢复](../../.agents/notes/implemented/bug-fix/2026-10-28-e2ee-pending-publication-recovery.zh.md)）。
+**如何换代密钥或移除成员？** `EpochPublisher.publish()` / `publishRemoving(membershipId)`，撤销自己的另一台设备用 `publishRevokingDevice(deviceId)`。移除与换代在同一条签名记录中完成，被移除的成员或设备不存在能读取新内容的时间窗口。CAS 结果未知时，会直接续用匹配的已保留提交，而不是重新 staging（[待发布恢复](../../.agents/notes/implemented/bug-fix/2026-10-28-e2ee-pending-publication-recovery.zh.md)）。
 
 **设备在操作中途崩溃怎么办？** 每个流程在任何网络步骤之前保存原始字节。重启后调用 `resume` / `flush…`，会重试同样的字节，不会重新签名。
 

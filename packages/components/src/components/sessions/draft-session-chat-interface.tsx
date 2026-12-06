@@ -70,6 +70,7 @@ import {
   resolveSessionRepoFullName,
 } from '@/lib/session-local-file-source';
 import type { AgentSelection } from '@/components/shared/agent-selector';
+import type { ComposerAgentState } from '@/lib/session-agent-switch';
 import { buildDraftSessionAgentRolePatch, type DraftSessionTab } from '@/lib/session-draft-tabs';
 import { readAgentStartDefaults } from '@/lib/local-storage-cache';
 import {
@@ -661,6 +662,28 @@ export const DraftSessionChatInterface = memo(
         []
       );
 
+      const draftComposerAgent = useMemo<ComposerAgentState>(
+        () => ({
+          target: {
+            agentConfigId: draft.agentConfigId,
+            agentConfig: sessionAgentConfig,
+            cliType: draft.cliType,
+            agentType: draft.agentType,
+          },
+          mode: {
+            kind: 'unlocked',
+            onSelectAgent: handleAgentConfigChange,
+          },
+        }),
+        [
+          draft.agentConfigId,
+          draft.agentType,
+          draft.cliType,
+          handleAgentConfigChange,
+          sessionAgentConfig,
+        ]
+      );
+
       return (
         <div {...stylex.props(draftStyles.root)}>
           <div {...stylex.props(draftStyles.body)}>
@@ -720,7 +743,7 @@ export const DraftSessionChatInterface = memo(
             onSendMessage={handleSendMessage}
             onStop={() => {}}
             onRemoveQueueItem={async () => {}}
-            onAgentConfigChange={handleAgentConfigChange}
+            composerAgent={draftComposerAgent}
             agentRoleControl={draftAgentRoleControl}
             onAgentRoleSaved={handleAgentRoleSaved}
             initialInputText={draft.prompt}

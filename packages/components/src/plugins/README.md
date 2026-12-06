@@ -4,7 +4,9 @@
 
 Extensions are product-owned and statically compiled. `builtins/catalog.ts` imports client definitions; manifests and machine catalog responses never authorize loading code. There is no third-party package installation, npm distribution, machine package sync, dynamic module evaluator, or public SDK compatibility promise.
 
-The workspace host combines two sources: compiled client definitions (currently the Worktrees project page) and authenticated daemon catalogs for machine-owned internal workflows such as Sorbet. Machine-only entries remain visible even when disabled and never execute a client registry. Settings retains enable/disable, configuration, secrets and explicit workflow grant controls. Enabled owner-visible entries supply Role prompts and provider/MCP metadata to the existing role and workflow catalogs. Grant issuance continues through the owning machine's authorized RPC; a catalog declaration alone grants nothing.
+The workspace host combines two sources: compiled client definitions (Worktrees and Aqua) and authenticated daemon catalogs for machine-owned internal workflows such as Sorbet. Machine-only entries remain visible even when disabled and never execute a client registry. Settings retains enable/disable, configuration, secrets and explicit workflow grant controls. Enabled owner-visible entries supply Role prompts and provider/MCP metadata to the existing role and workflow catalogs. Grant issuance continues through the owning machine's authorized RPC; a catalog declaration alone grants nothing.
+
+With Developer mode and **Beta → Internal extensions** enabled, open **Settings → Plugins → Aqua** and toggle **Aqua Classic**. This light theme is a window-local preview: toggling it off, choosing a built-in appearance, or closing the workspace restores the host appearance. `themes[].styles` points to compiled CSS assets mounted only for the selected theme; top-level `styles` instead lasts for the registration. The [Aqua materials](builtins/aqua/aqua.css) adapt [Igor Duca’s Aqua registry](https://github.com/igorfelipeduca/aqua/tree/d72926188b9b7259bd513f1502ba8c75e60a09df) under its [MIT license](builtins/aqua/LICENSE); the [theme-style decision](../../../../.agents/notes/implemented/feature/2026-12-25-extension-theme-styles.md) records why a selection stays window-local.
 
 ## Module map
 
@@ -18,7 +20,7 @@ The workspace host combines two sources: compiled client definitions (currently 
 | `workspace-plugin-registry.ts` / `surface-factory.tsx` | Query, command, configuration and UI extension bindings |
 | `workspace-client.ts` / `workspace-resources.ts` | Visible workspace projections and authorized resource reads |
 | `shell-surfaces.tsx` / `plugin-route.tsx` | Sidebar, screen, project-page, settings and Session-panel surfaces |
-| `../components/settings/plugin-inspector.tsx` | Internal extension controls and portable workflow sharing entry |
+| `../components/settings/plugin-inspector.tsx` | Internal extension controls, lifecycle/fence diagnostics and portable workflow sharing entry |
 
 ## Lifetime and calls
 

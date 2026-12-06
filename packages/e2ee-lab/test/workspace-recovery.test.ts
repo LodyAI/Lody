@@ -1,3 +1,5 @@
+import { transportKeyHex } from '@lody/e2ee-core/protocol';
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { KeyDistributor } from '@lody/e2ee-core';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -20,6 +22,7 @@ import {
   prepareVaultRestore,
   type VaultRestorePorts,
 } from '@lody/e2ee-client/recovery-restore';
+import { nativeDeviceSigner } from '@lody/e2ee-core/services';
 import { makeLabRecoveryVaultStore } from '../src/platform/recovery-vault-sqlite';
 import { makeLabScenarioFixture } from '../src/platform/scenario-fixture';
 import { openLabWorkspaceSession, makeLabWorkspacePlatform } from '../src/platform/full-session';
@@ -30,6 +33,46 @@ import { generateDevice } from '../src/platform/device';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
 const ok = Result.getOrThrow;
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+
+/** R's identity holds no Ed25519 signer; the synthetic Riverrun credential challenge
+ * still authenticates its transport key, so this Lab-only signer imports it from that
+ * exact R's vault entry, including a replacement candidate not yet in the index. */
+const labTransportSigner = (
+  vault: Effect.Success<ReturnType<typeof openRecoveryVault>>,
+  vaultPath: string,
+  identity: { readonly publicKey: Bytes.SigningPublicKey }
+) =>
+  Effect.gen(function* () {
+    const sql = new Database(vaultPath, { readonly: true });
+    const ids = sql
+      .prepare('SELECT entryId FROM vault_entries')
+      .all()
+      .map((row) => (row as { entryId: string }).entryId);
+    sql.close();
+    for (const id of ids) {
+      const read = yield* Effect.option(vault.readCandidate(id));
+      if (read._tag === 'None' || !read.value) continue;
+      const bundle = read.value.value;
+      try {
+        if (!Buffer.from(bundle.transportPublic).equals(Buffer.from(identity.publicKey.toBytes())))
+          continue;
+        const key = yield* Effect.promise(() =>
+          crypto.subtle.importKey(
+            'pkcs8',
+            new Uint8Array(bundle.transportPrivate),
+            'Ed25519',
+            false,
+            ['sign']
+          )
+        );
+        return Result.getOrThrow(nativeDeviceSigner(identity.publicKey, key));
+      } finally {
+        wipeRecoveryPackage(bundle);
+      }
+    }
+    throw new Error('recovery-entry-missing');
+  });
+
 it('uses the public facade to set up/test a real R via HTTP, then restores into independent C after closing the old owner', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lab-workspace-vault-'));
   try {
@@ -67,7 +110,9 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                   baseUrl: f.host.baseUrl,
                   genesis: f.genesis,
                 });
-                const auth = yield* native.authenticate(identity);
+                const auth = yield* native.authenticate(
+                  yield* labTransportSigner(created.vault, join(root, 'vault.sqlite'), identity)
+                );
                 const mailbox = yield* makeLabMailboxRemote({ url: auth.url, fetch: auth.fetch });
                 let page = yield* mailbox.fetch(epoch, null, 100);
                 if (page.items.length === 0) {
@@ -78,11 +123,11 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                 }
                 const row = page.items[0];
                 if (!row) throw new Error('actual-R-envelope-required');
-                expect(recipient.equals(identity.publicKey)).toBe(true);
+                expect(
+                  Buffer.from(recipient.toBytes()).equals(Buffer.from(identity.deviceId))
+                ).toBe(true);
                 return {
-                  sender: ok(
-                    Bytes.signingPublicKey(new Uint8Array(Buffer.from(row.sender, 'hex')))
-                  ),
+                  sender: ok(Bytes.deviceId(new Uint8Array(Buffer.from(row.sender, 'hex')))),
                   frame: row.frame,
                 };
               })
@@ -160,9 +205,9 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
             testedEpoch: 0,
           });
           const afterSetup = f.view(),
-            recoveryRows = [...afterSetup.inspectState().devices].filter(
-              ([, device]) => device.kind === 'recovery'
-            );
+            recoveryRows = [...afterSetup.inspectState().devices.values()]
+              .filter((device) => device.kind === 'recovery')
+              .map((device) => [transportKeyHex(device), device] as const);
           expect(recoveryRows).toHaveLength(1);
           const recoveryPublic = ok(
             Bytes.signingPublicKey(new Uint8Array(Buffer.from(recoveryRows[0]![0], 'hex')))
@@ -239,7 +284,14 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                                   const r = yield* openLabExistingWorkspace({
                                     baseUrl: f.host.baseUrl,
                                     genesis,
-                                    signer: identity,
+                                    signer: {
+                                      ...(yield* labTransportSigner(
+                                        vault,
+                                        join(root, 'vault.sqlite'),
+                                        identity
+                                      )),
+                                      ledgerSigner: identity.ledgerSigner,
+                                    },
                                     path: join(root, 'temporary-R-feed.sqlite'),
                                     journalPath: join(root, 'temporary-R-journal.sqlite'),
                                     mode: 'create',
@@ -272,7 +324,7 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
           const personal = yield* adapter.adapt(restored.workspace);
           yield* personal.pull('loro');
           expect(yield* personal.text('loro')).toBe('history recovered through R');
-          const actual = f.view().inspectState().devices.get(hex(fresh.publicKey.toBytes()));
+          const actual = deviceByTransportKey(f.view().inspectState(), fresh.publicKey);
           expect(actual?.kind).toBe('personal');
           expect(actual?.membershipId.equals(membershipId)).toBe(true);
           const sql = new Database(cInput.keys.keyStore.path, { readonly: true });
@@ -347,7 +399,13 @@ it('resumes a replacement interrupted between selecting the candidate and re-poi
                         baseUrl: f.host.baseUrl,
                         genesis: f.genesis,
                       });
-                      const auth = yield* native.authenticate(identity);
+                      const auth = yield* native.authenticate(
+                        yield* labTransportSigner(
+                          created.vault,
+                          join(root, 'vault.sqlite'),
+                          identity
+                        )
+                      );
                       const mailbox = yield* makeLabMailboxRemote({
                         url: auth.url,
                         fetch: auth.fetch,
@@ -361,9 +419,7 @@ it('resumes a replacement interrupted between selecting the candidate and re-poi
                       const row = page.items[0];
                       if (!row) throw new Error('actual-R-envelope-required');
                       return {
-                        sender: ok(
-                          Bytes.signingPublicKey(new Uint8Array(Buffer.from(row.sender, 'hex')))
-                        ),
+                        sender: ok(Bytes.deviceId(new Uint8Array(Buffer.from(row.sender, 'hex')))),
                         frame: row.frame,
                       };
                     })

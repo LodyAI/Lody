@@ -16,7 +16,11 @@ import {
 } from '@lody/e2ee-core/protocol';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
 import { type LedgerView } from '@lody/e2ee-core';
-import { hashRecordBytes, requireLedgerContinuation } from '@lody/e2ee-core/protocol';
+import {
+  deviceTransportKey,
+  hashRecordBytes,
+  requireLedgerContinuation,
+} from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { makeLabHttpIdentity } from './http-identity';
 import { makeLabLedgerClient } from './ledger-client';
@@ -214,25 +218,33 @@ export const measureLabScenarioProbes = Effect.fnUntraced(function* (input: {
   }
   const content: NonNullable<LabAttackProbes['content']>[number][] = [];
   if (probes.includes('wrong-context') || probes.includes('unauthorized-writer')) {
-    const positive = [...samples].reverse().find((sample) => {
-      const principal = Bytes.signingPublicKey(sample.frame.subarray(7, 39));
-      return (
+    const transportOf = (frame: Uint8Array) =>
+      Result.flatMap(Bytes.deviceId(frame.subarray(7, 39)), (signer) =>
+        deviceTransportKey(current, signer)
+      );
+    let positive: (typeof samples)[number] | undefined;
+    for (const sample of [...samples].reverse()) {
+      const principal = transportOf(sample.frame);
+      if (
         Result.isSuccess(principal) &&
         Result.isSuccess(
-          admitDocument(
-            current,
-            sample.scope,
-            sample.frame,
-            principal.success,
-            sample.additionalData
+          yield* Effect.result(
+            admitDocument(
+              current,
+              sample.scope,
+              sample.frame,
+              principal.success,
+              sample.additionalData
+            )
           )
         )
-      );
-    });
+      ) {
+        positive = sample;
+        break;
+      }
+    }
     if (!positive) return yield* fail('missing-control');
-    const principal = yield* Effect.fromResult(
-      Bytes.signingPublicKey(positive.frame.subarray(7, 39))
-    );
+    const principal = yield* Effect.fromResult(transportOf(positive.frame));
     if (probes.includes('wrong-context'))
       content.push({
         kind: 'wrong-context',
@@ -243,19 +255,18 @@ export const measureLabScenarioProbes = Effect.fnUntraced(function* (input: {
         principal,
       });
     if (probes.includes('unauthorized-writer')) {
-      const unsigned = new Uint8Array(positive.frame.subarray(0, positive.frame.length - 64));
-      unsigned.set(device.publicKey.toBytes(), 7);
-      const signature = yield* device.sign(
+      const unsigned = new Uint8Array(positive.frame.subarray(0, positive.frame.length - 96));
+      unsigned.set(device.ledgerSigner.deviceId, 7);
+      const signature = yield* device.ledgerSigner.signDevice(
+        new Uint8Array(),
         yield* Effect.fromResult(
           contentSigningBytes(positive.scope, unsigned, positive.additionalData)
         )
       );
-      const frame = new Uint8Array(unsigned.length + 64);
+      const frame = new Uint8Array(unsigned.length + 96);
       frame.set(unsigned);
-      frame.set(signature.toBytes(), unsigned.length);
-      yield* Effect.fromResult(
-        authenticateDocument(current, positive.scope, frame, positive.additionalData)
-      );
+      frame.set(signature, unsigned.length);
+      yield* authenticateDocument(current, positive.scope, frame, positive.additionalData);
       content.push({
         kind: 'unauthorized-writer',
         scope: positive.scope,
@@ -357,9 +368,7 @@ export const measureLabScenarioProbes = Effect.fnUntraced(function* (input: {
   if (!before || !after.length) return yield* fail('missing-control');
   const leaf = yield* scopedDocumentKey(before.scope, key);
   return yield* Effect.acquireUseRelease(
-    Effect.fromResult(
-      openDocument(current, before.scope, leaf, before.frame, before.additionalData)
-    ),
+    openDocument(current, before.scope, leaf, before.frame, before.additionalData),
     ({ plaintext }) =>
       observer.observe({
         control,
