@@ -27,6 +27,7 @@ import {
   isNativeFlockDocId,
   isNativePreviewCommentDocId,
   isNativeShortcutDocId,
+  isNativeShortcutFlockDocId,
   isNativeTodayDocId,
   ownedLegacyFlockDocIds,
 } from '@lody/shared/native-workspace-meta-ipc';
@@ -388,6 +389,7 @@ async function mergeNativeRoomsIntoLegacyRepo(
   }
   const registered = (await legacyRepo.listFlockDoc()).map((row) => row.flockDocId);
   for (const id of ownedLegacyFlockDocIds(workspaceId, registered)) {
+    if (isNativeShortcutFlockDocId(workspaceId, id)) continue;
     if (options.createMissingFlockRooms)
       await client.createRoom(workspaceId, flockRoom(id), 'plaintext');
     const exported = await client.exportFlockRaw(workspaceId, flockRoom(id)).catch(missingRoom);

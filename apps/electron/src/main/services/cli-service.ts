@@ -482,7 +482,9 @@ function buildSystemProxyProbeUrls(): string[] {
     if (serverUrl) {
       urls.add(serverUrl)
     }
-    const streamsUrl = process.env.VITE_LORO_STREAMS_BASE_URL?.trim()
+    const streamsUrl = (
+      import.meta.env.VITE_LORO_STREAMS_BASE_URL ?? process.env.VITE_LORO_STREAMS_BASE_URL
+    )?.trim()
     if (streamsUrl) {
       urls.add(streamsUrl)
     }
