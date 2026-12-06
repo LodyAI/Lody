@@ -228,53 +228,61 @@ describe('LocalPreviewProxyManager', () => {
   it.each([
     ['gzip', 'text/html'],
     ['br', 'application/json'],
-  ])('decodes actual %s %s responses without stale encoding or length', async (encoding, type) => {
-    const html = type === 'text/html';
-    const original = html ? '<html><body>compressed preview</body></html>' : '{"value":"preview"}';
-    const compressed = (encoding === 'gzip' ? gzipSync : brotliCompressSync)(original);
-    let upstreamHeaders: http.IncomingHttpHeaders | undefined;
-    const endpoint = await fixture((request, response) => {
-      upstreamHeaders = request.headers;
-      response.writeHead(200, {
-        'content-type': type,
-        'content-encoding': encoding,
-        'content-length': compressed.length,
-        etag: '"before-injection"',
+  ])(
+    'decodes compressed HTML for annotation while forwarding non-HTML encodings and conditional headers zero-copy (%s %s)',
+    async (encoding, type) => {
+      const html = type === 'text/html';
+      const original = html
+        ? '<html><body>compressed preview</body></html>'
+        : '{"value":"preview"}';
+      const compressed = (encoding === 'gzip' ? gzipSync : brotliCompressSync)(original);
+      let upstreamHeaders: http.IncomingHttpHeaders | undefined;
+      const endpoint = await fixture((request, response) => {
+        upstreamHeaders = request.headers;
+        response.writeHead(200, {
+          'content-type': type,
+          'content-encoding': encoding,
+          'content-length': compressed.length,
+          etag: '"before-injection"',
+        });
+        response.end(compressed);
       });
-      response.end(compressed);
-    });
-    const response = await fetch(endpoint.viewerUrl, {
-      headers: {
-        'accept-encoding': 'gzip, br',
-        'if-none-match': '"cached"',
-        'if-modified-since': 'Tue, 05 May 2026 00:00:00 GMT',
-        referer: 'https://attacker.example/app',
-      },
-    });
-    const body = await response.text();
-    expect(response.status).toBe(200);
-    expect(upstreamHeaders?.['accept-encoding']).toBe('identity');
-    expect(upstreamHeaders?.['if-none-match']).toBeUndefined();
-    expect(upstreamHeaders?.['if-modified-since']).toBeUndefined();
-    expect(upstreamHeaders?.referer).toBeUndefined();
-    expect(response.headers.get('content-encoding')).toBeNull();
-    expect(response.headers.get('cache-control')).toBe('no-store');
-    if (html) {
-      expect(body).toContain('compressed preview');
-      expect(body).toContain('data-lody-visual-annotation-runtime="true"');
-      expect(response.headers.get('etag')).toBeNull();
-      expect(response.headers.get('content-length')).toBe(String(Buffer.byteLength(body)));
-    } else {
-      expect(body).toBe(original);
-      expect(response.headers.get('content-length')).toBeNull();
+      const response = await fetch(endpoint.viewerUrl, {
+        headers: {
+          accept: html ? 'text/html,application/xhtml+xml' : 'application/json',
+          'accept-encoding': 'gzip, br',
+          'if-none-match': '"cached"',
+          'if-modified-since': 'Tue, 05 May 2026 00:00:00 GMT',
+          referer: 'https://attacker.example/app',
+        },
+      });
+      const body = await response.text();
+      expect(response.status).toBe(200);
+      expect(upstreamHeaders?.['if-none-match']).toBe('"cached"');
+      expect(upstreamHeaders?.['if-modified-since']).toBe('Tue, 05 May 2026 00:00:00 GMT');
+      expect(upstreamHeaders?.referer).toBeUndefined();
+      if (html) {
+        expect(upstreamHeaders?.['accept-encoding']).toBe('identity');
+        expect(response.headers.get('content-encoding')).toBeNull();
+        expect(response.headers.get('cache-control')).toBe('no-store');
+        expect(body).toContain('compressed preview');
+        expect(body).toContain('data-lody-visual-annotation-runtime="true"');
+        expect(response.headers.get('etag')).toBeNull();
+        expect(response.headers.get('content-length')).toBe(String(Buffer.byteLength(body)));
+      } else {
+        expect(upstreamHeaders?.['accept-encoding']).toBe('gzip, br');
+        expect(response.headers.get('content-encoding')).toBe(encoding);
+        expect(response.headers.get('content-length')).toBe(String(compressed.length));
+        expect(body).toBe(original);
+      }
     }
-  });
+  );
 
   it.each([
     ['HEAD', 200],
     ['GET', 304],
   ] as const)(
-    'preserves bodyless %s/%s responses without injecting HTML',
+    'preserves bodyless %s/%s responses and upstream cache metadata without injecting HTML',
     async (method, status) => {
       let upstreamMethod: string | undefined;
       const endpoint = await fixture((request, response) => {
@@ -292,9 +300,165 @@ describe('LocalPreviewProxyManager', () => {
       expect(await response.text()).toBe('');
       expect(response.headers.get('x-lody-preview-runtime')).toBeNull();
       expect(response.headers.get('etag')).toBe('"unchanged"');
-      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(response.headers.get('cache-control')).toBeNull();
     }
   );
+
+  it('serves tokenless remote previews with private caching, 304 validation, on-the-fly gzip, and direct health keepalive', async () => {
+    const largeJs = `export const payload = ${JSON.stringify('preview-bundle-chunk '.repeat(400))};`;
+    let upstreamRequests = 0;
+    const server = http.createServer((request, response) => {
+      upstreamRequests += 1;
+      if (request.url === '/deps/react.js') {
+        if (request.headers['if-none-match'] === '"react-v1"') {
+          response.writeHead(304, {
+            etag: '"react-v1"',
+            'cache-control': 'public, max-age=31536000, immutable',
+          });
+          response.end();
+          return;
+        }
+        response.writeHead(200, {
+          'content-type': 'application/javascript; charset=utf-8',
+          'cache-control': 'public, max-age=31536000, immutable',
+          etag: '"react-v1"',
+          'content-length': String(Buffer.byteLength(largeJs)),
+        });
+        response.end(largeJs);
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'text/plain' });
+      response.end('ok');
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture port');
+
+    const renewals: boolean[] = [];
+    let alive = true;
+    const expiresAt = 1_900_000_000_000;
+    const manager = new LocalPreviewProxyManager({ logger: createLogger() });
+    managers.push(manager);
+    const endpoint = await manager.acquire({
+      endpointId: 'ep-fast-remote',
+      sessionId: 'session-fast-remote' as SessionId,
+      target: { protocol: 'http', host: '127.0.0.1', port: address.port },
+      remote: true,
+      requireToken: false,
+      onActivity: (renew) => {
+        renewals.push(renew);
+        return alive;
+      },
+      getExpiresAt: () => expiresAt,
+    });
+    const publicEndpoint = manager.bindViewerOrigin(
+      'session-fast-remote' as SessionId,
+      'https://fast-preview.trycloudflare.com'
+    );
+    expect(publicEndpoint.viewerUrl).toBe('https://fast-preview.trycloudflare.com/');
+    expect(endpoint.viewerUrl).not.toContain('__lody_preview_token');
+
+    // Direct access without token or cookie, with streaming gzip and private caching
+    const baseOrigin = new URL(endpoint.viewerUrl).origin;
+    const jsResponse = await fetch(`${baseOrigin}/deps/react.js`, {
+      headers: { 'accept-encoding': 'gzip, br' },
+    });
+    expect(jsResponse.status).toBe(200);
+    expect(jsResponse.headers.get('content-encoding')).toBe('gzip');
+    expect(jsResponse.headers.get('vary')).toContain('Accept-Encoding');
+    expect(jsResponse.headers.get('cache-control')).toBe('private, max-age=31536000, immutable');
+    expect(jsResponse.headers.get('set-cookie')).toBeNull();
+    expect(await jsResponse.text()).toBe(largeJs);
+
+    // Conditional revalidation returns 304 without body
+    const cachedResponse = await fetch(`${baseOrigin}/deps/react.js`, {
+      headers: { 'if-none-match': '"react-v1"' },
+    });
+    expect(cachedResponse.status).toBe(304);
+    expect(cachedResponse.headers.get('cache-control')).toBe(
+      'private, max-age=31536000, immutable'
+    );
+
+    // In-memory /__lody_preview_health never hits the upstream dev server
+    const upstreamCountBeforeHealth = upstreamRequests;
+    const healthCheck = await fetch(`${baseOrigin}/__lody_preview_health`);
+    expect(healthCheck.status).toBe(200);
+    expect(healthCheck.headers.get('access-control-allow-origin')).toBe('*');
+    expect(healthCheck.headers.get('x-lody-preview-proxy')).toBe('1');
+    expect(healthCheck.headers.get('cache-control')).toBe('no-store');
+    expect(await healthCheck.json()).toEqual({
+      ok: true,
+      endpointId: 'ep-fast-remote',
+      expiresAt,
+    });
+    expect(renewals.at(-1)).toBe(false);
+
+    const healthRenew = await fetch(`${baseOrigin}/__lody_preview_health?renew=1`);
+    expect(healthRenew.status).toBe(200);
+    expect(renewals.at(-1)).toBe(true);
+    expect(upstreamRequests).toBe(upstreamCountBeforeHealth);
+
+    // Expired endpoint responds 410 without the ready proxy marker
+    alive = false;
+    const expiredHealth = await fetch(`${baseOrigin}/__lody_preview_health`);
+    expect(expiredHealth.status).toBe(410);
+    expect(expiredHealth.headers.get('x-lody-preview-proxy')).toBeNull();
+    expect(await expiredHealth.json()).toEqual({ ok: false, reason: 'expired' });
+  });
+
+  it('destroys upstream and gzip streams cleanly on mid-stream overflow without unhandled errors', async () => {
+    let overflow: () => void = () => {
+      throw new Error('Origin has not started');
+    };
+    let originClosed: () => void = () => {};
+    const closed = new Promise<void>((resolve) => {
+      originClosed = resolve;
+    });
+    const server = http.createServer((_request, response) => {
+      response.on('close', originClosed);
+      response.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
+      response.write('x'.repeat(1200));
+      overflow = () => {
+        response.write('y'.repeat(100));
+      };
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture port');
+
+    const manager = new LocalPreviewProxyManager({ logger: createLogger() });
+    managers.push(manager);
+    const endpoint = await manager.acquire({
+      sessionId: 'session-gzip-overflow' as SessionId,
+      target: { protocol: 'http', host: '127.0.0.1', port: address.port },
+      remote: true,
+      requireToken: false,
+      resourceLimits: { ...DEFAULT_PREVIEW_RESOURCE_LIMITS, maxResponseBodyBytes: 1200 },
+    });
+
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    process.on('uncaughtException', onUncaught);
+    try {
+      const response = await fetch(endpoint.viewerUrl, {
+        headers: { 'accept-encoding': 'gzip' },
+      });
+      expect(response.headers.get('content-encoding')).toBe('gzip');
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error('Missing response stream');
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      overflow();
+      await closed;
+      await expect(reader.read()).rejects.toThrow();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(uncaught).toEqual([]);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
 
   it('forwards a binary upload at the limit and explicitly rejects an oversized upload before the origin', async () => {
     const received: Buffer[] = [];

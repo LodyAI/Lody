@@ -220,7 +220,9 @@ describe('AgentClient session startup', () => {
       const presence = bindTestPresenceApplication(logger);
       const directory = await mkdtemp(join(tmpdir(), 'lody-cold-mcp-start-'));
       const originalDataDir = process.env.LODY_DATA_DIR;
+      const originalNativeMeta = process.env.LODY_NATIVE_WORKSPACE_META;
       process.env.LODY_DATA_DIR = directory;
+      delete process.env.LODY_NATIVE_WORKSPACE_META;
       const workspaceId = 'persisted-cold-workspace' as WorkspaceId;
       const docId = getWorkspaceFlockDocId(workspaceId);
       const selectedId = 'persisted-selected-mcp' as McpServerId;
@@ -364,6 +366,8 @@ describe('AgentClient session startup', () => {
         await presence.closeLegacy();
         if (originalDataDir === undefined) delete process.env.LODY_DATA_DIR;
         else process.env.LODY_DATA_DIR = originalDataDir;
+        if (originalNativeMeta === undefined) delete process.env.LODY_NATIVE_WORKSPACE_META;
+        else process.env.LODY_NATIVE_WORKSPACE_META = originalNativeMeta;
         await rm(directory, { recursive: true, force: true });
       }
     }

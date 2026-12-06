@@ -37,6 +37,7 @@ const require = createRequire(import.meta.url)
 const CLI_RUNTIME_PACKAGE_CHAIN = [
   { name: '@loro-dev/roost-node', from: 'cli', entry: '@loro-dev/roost-node/native' },
   { name: '@napi-rs/keyring', from: 'cli' },
+  { name: '@loro-dev/loro-repo-engine', from: 'cli' },
   { name: 'better-sqlite3', from: 'cli' },
   { name: 'loro-crdt', from: 'cli' },
   { name: '@lydell/node-pty', from: 'cli' },
@@ -167,24 +168,31 @@ export function nodePtyBinaryPackageName({ platform, arch }) {
   return `@lydell/node-pty-${platform}-${arch}`
 }
 
-export function keyringBinaryPackageName({ platform, arch }) {
-  return `@napi-rs/keyring-${platform}-${arch}${platform === 'linux' ? '-gnu' : platform === 'win32' ? '-msvc' : ''}`
+const napiTargetSuffix = ({ platform, arch }) =>
+  `${platform}-${arch}${platform === 'linux' ? '-gnu' : platform === 'win32' ? '-msvc' : ''}`
+
+export function keyringBinaryPackageName(target) {
+  return `@napi-rs/keyring-${napiTargetSuffix(target)}`
 }
 
-export function installEmbeddedKeyringBinding(target) {
-  const packageName = keyringBinaryPackageName(target)
-  const wrapper = resolvePackageDir('@napi-rs/keyring', cliAppRoot)
+export function nativeRepoEngineBinaryPackageName(target) {
+  return `@loro-dev/loro-repo-engine-${napiTargetSuffix(target)}`
+}
+
+/** Stages a napi-rs wrapper's exact-version platform package for the target. */
+function installEmbeddedNapiBinding(wrapperName, packageName, target) {
+  const wrapper = resolvePackageDir(wrapperName, cliAppRoot)
   const metadata = JSON.parse(fs.readFileSync(path.join(wrapper, 'package.json'), 'utf8'))
   const version = metadata.optionalDependencies?.[packageName]
-  if (!version)
-    throw new Error(`No system credential backend for ${target.platform}-${target.arch}`)
-  const scope = path.join(stagedNodeModulesDir, '@napi-rs')
+  if (!version) throw new Error(`No ${wrapperName} binary for ${target.platform}-${target.arch}`)
+  const [scopeName, wrapperBase] = wrapperName.split('/')
+  const scope = path.join(stagedNodeModulesDir, scopeName)
   fs.mkdirSync(scope, { recursive: true })
   for (const entry of fs.readdirSync(scope)) {
-    if (entry.startsWith('keyring-'))
+    if (entry.startsWith(`${wrapperBase}-`))
       fs.rmSync(path.join(scope, entry), { recursive: true, force: true })
   }
-  const sibling = path.join(path.dirname(wrapper), packageName.slice('@napi-rs/'.length))
+  const sibling = path.join(path.dirname(wrapper), packageName.slice(scopeName.length + 1))
   const installed = fs.existsSync(path.join(sibling, 'package.json')) ? sibling : undefined
   const downloaded = installed ? undefined : fetchNativeBinaryPackage(packageName, version)
   try {
@@ -235,6 +243,18 @@ export function stageEsbuildBinary(
   } finally {
     downloaded?.cleanup()
   }
+}
+
+export function installEmbeddedKeyringBinding(target) {
+  installEmbeddedNapiBinding('@napi-rs/keyring', keyringBinaryPackageName(target), target)
+}
+
+export function installEmbeddedNativeRepoEngineBinding(target) {
+  installEmbeddedNapiBinding(
+    '@loro-dev/loro-repo-engine',
+    nativeRepoEngineBinaryPackageName(target),
+    target
+  )
 }
 
 export function stagedNodePtyBinaryDir({ platform, arch }) {
@@ -293,6 +313,54 @@ function resolvePackageDir(packageName, fromDir, entry = packageName) {
 const PRUNED_CLOSURE_FILE_PATTERN = /\.(?:d\.[cm]?ts|map)$/i
 const PRUNED_PACKAGE_FILE_PATTERN = /\.(?:md|markdown|map|d\.[cm]?ts)$/i
 
+function resolveInstalledPackageDir(packageName, fromDir) {
+  const search = createRequire(path.join(fromDir, 'package.json')).resolve.paths(packageName) ?? []
+  const manifest = search
+    .map((root) => path.join(root, packageName, 'package.json'))
+    .find((file) => fs.existsSync(file))
+  return manifest ? fs.realpathSync(path.dirname(manifest)) : undefined
+}
+
+function copyDirDereferenced(fromDir, toDir, filter) {
+  fs.cpSync(fromDir, toDir, {
+    recursive: true,
+    dereference: true,
+    ...(filter ? { filter } : {})
+  })
+}
+
+function stageMinifiedEffectDist(sourceDir, destinationDir, esbuild, rootDir = sourceDir) {
+  fs.mkdirSync(destinationDir, { recursive: true })
+  for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+    if (sourceDir === rootDir && entry.isDirectory() && entry.name === 'http-api') continue
+    const srcPath = path.join(sourceDir, entry.name)
+    const destPath = path.join(destinationDir, entry.name)
+    if (entry.isDirectory()) {
+      stageMinifiedEffectDist(srcPath, destPath, esbuild, rootDir)
+      continue
+    }
+    if (PRUNED_CLOSURE_FILE_PATTERN.test(entry.name)) continue
+    if (entry.name.endsWith('.js')) {
+      const minified = esbuild.transformSync(fs.readFileSync(srcPath, 'utf8'), {
+        minify: true,
+        loader: 'js',
+        format: 'esm',
+        target: 'node22'
+      }).code
+      fs.writeFileSync(destPath, minified)
+    } else {
+      fs.copyFileSync(srcPath, destPath)
+    }
+  }
+}
+
+function copyFileIfPresent(sourcePath, destinationPath) {
+  if (!fs.existsSync(sourcePath)) return false
+  fs.mkdirSync(path.dirname(destinationPath), { recursive: true })
+  fs.copyFileSync(sourcePath, destinationPath)
+  return true
+}
+
 function copyPackageDir(fromDir, toDir, { isTopLevel }) {
   fs.mkdirSync(toDir, { recursive: true })
   for (const entry of fs.readdirSync(fromDir, { withFileTypes: true })) {
@@ -323,95 +391,373 @@ export function stageLoroRuntimePackage(fromDir, toDir) {
   })
 }
 
-export function stageRuntimeClosure(
-  name,
-  sourceRoot,
-  destinationRoot,
-  ancestors = new Map(),
-  hoisted = new Map(),
-  root = destinationRoot
+function loadEsbuild(sourceRoot) {
+  try {
+    return createRequire(path.join(sourceRoot, 'package.json'))('esbuild')
+  } catch {
+    return createRequire(path.join(cliAppRoot, 'package.json'))('esbuild')
+  }
+}
+
+function collectSorbetEntryPoints(sorbetDir, sorbetPkg) {
+  const required = ['stdio-cli.js', 'acp-service.js', 'managed-worker.js', 'index.js']
+  const entryPoints = {}
+  for (const file of required) {
+    const fullPath = path.join(sorbetDir, 'dist', file)
+    if (!fs.existsSync(fullPath)) {
+      throw new Error(`@sorbetai/acp runtime entrypoint is missing: ${fullPath}`)
+    }
+    entryPoints[file.replace(/\.js$/u, '')] = fullPath
+  }
+
+  const addExportTarget = (target) => {
+    if (typeof target !== 'string') return
+    if (!target.startsWith('./dist/') || !target.endsWith('.js')) return
+    const relFromDist = target.slice('./dist/'.length)
+    if (relFromDist === 'filesystem-worker.js' || relFromDist.startsWith('plugin/')) return
+    const fullPath = path.join(sorbetDir, target)
+    if (fs.existsSync(fullPath)) {
+      entryPoints[relFromDist.replace(/\.js$/u, '')] = fullPath
+    }
+  }
+
+  for (const spec of Object.values(sorbetPkg.exports ?? {})) {
+    if (typeof spec === 'string') {
+      addExportTarget(spec)
+    } else if (spec && typeof spec === 'object') {
+      addExportTarget(spec.import)
+      addExportTarget(spec.default)
+    }
+  }
+
+  const picaDir = resolveInstalledPackageDir('@earendil-works/pi-coding-agent', sorbetDir)
+  const resizeWorkerPath = picaDir && path.join(picaDir, 'dist', 'utils', 'image-resize-worker.js')
+  if (resizeWorkerPath && fs.existsSync(resizeWorkerPath)) {
+    entryPoints['image-resize-worker'] = resizeWorkerPath
+  }
+
+  return { entryPoints, picaDir }
+}
+
+/**
+ * Bundles `@sorbetai/acp` entrypoints with esbuild and stages only the minimal
+ * external packages (`effect`, bundled `@anthropic-ai/sandbox-runtime`,
+ * `@silvia-odwyer/photon-node`, and `quickjs-wasi`) as dereferenced real files.
+ */
+export function stageSorbetRuntimePackage(
+  sourceRoot = cliAppRoot,
+  destinationRoot = stagedNodeModulesDir
 ) {
-  const search = createRequire(path.join(sourceRoot, 'package.json')).resolve.paths(name) ?? []
-  const manifest = search
-    .map((root) => path.join(root, name, 'package.json'))
-    .find((file) => fs.existsSync(file))
-  if (!manifest) throw new Error(`Missing runtime dependency ${name} from ${sourceRoot}`)
-  const source = fs.realpathSync(path.dirname(manifest))
-  if (ancestors.get(name) === source) return
-  if (!ancestors.has(name) && hoisted.get(name) === source) return
-  const first = hoisted.size === 0
-  const useRoot = !hoisted.has(name)
-  const destination = path.join(useRoot ? root : destinationRoot, name)
-  if (useRoot) hoisted.set(name, source)
-  fs.mkdirSync(destination, { recursive: true })
-  fs.cpSync(source, destination, {
-    recursive: true,
-    dereference: true,
-    filter: (file) =>
-      file !== path.join(source, 'node_modules') &&
-      !PRUNED_CLOSURE_FILE_PATTERN.test(path.basename(file))
+  const sorbetDir = resolveInstalledPackageDir('@sorbetai/acp', sourceRoot)
+  if (!sorbetDir) {
+    throw new Error(`Missing runtime dependency @sorbetai/acp from ${sourceRoot}`)
+  }
+  const sorbetPkg = JSON.parse(fs.readFileSync(path.join(sorbetDir, 'package.json'), 'utf8'))
+  const esbuild = loadEsbuild(sourceRoot)
+
+  const outPkgDir = path.join(destinationRoot, '@sorbetai', 'acp')
+  const outDistDir = path.join(outPkgDir, 'dist')
+  const outNmDir = path.join(outPkgDir, 'node_modules')
+  fs.rmSync(outPkgDir, { recursive: true, force: true })
+  fs.mkdirSync(outDistDir, { recursive: true })
+  fs.mkdirSync(outNmDir, { recursive: true })
+
+  fs.copyFileSync(path.join(sorbetDir, 'package.json'), path.join(outPkgDir, 'package.json'))
+  copyFileIfPresent(path.join(sorbetDir, 'agent.json'), path.join(outPkgDir, 'agent.json'))
+  copyFileIfPresent(path.join(sorbetDir, 'LICENSE'), path.join(outPkgDir, 'LICENSE'))
+
+  const srcDistDir = path.join(sorbetDir, 'dist')
+  for (const entry of fs.readdirSync(srcDistDir, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.startsWith('LICENSE')) {
+      fs.copyFileSync(path.join(srcDistDir, entry.name), path.join(outDistDir, entry.name))
+    }
+  }
+
+  // Standalone `node:*` worker with a dead `./koffi-ZW8Bi2Jc.js` dynamic import that fails bundling.
+  const fsWorkerSrc = path.join(srcDistDir, 'filesystem-worker.js')
+  if (!fs.existsSync(fsWorkerSrc)) {
+    throw new Error(`@sorbetai/acp filesystem-worker is missing: ${fsWorkerSrc}`)
+  }
+  fs.copyFileSync(fsWorkerSrc, path.join(outDistDir, 'filesystem-worker.js'))
+
+  const isolateWorkerSrc = path.join(srcDistDir, 'isolate-worker.mjs')
+  if (!fs.existsSync(isolateWorkerSrc)) {
+    throw new Error(`@sorbetai/acp isolate-worker is missing: ${isolateWorkerSrc}`)
+  }
+  const isolateWorkerMinified = esbuild.transformSync(fs.readFileSync(isolateWorkerSrc, 'utf8'), {
+    minify: true,
+    loader: 'js',
+    format: 'esm',
+    target: 'node22'
+  }).code
+  fs.writeFileSync(path.join(outDistDir, 'isolate-worker.mjs'), isolateWorkerMinified)
+
+  const pluginSrcDir = path.join(srcDistDir, 'plugin')
+  if (!fs.existsSync(pluginSrcDir)) {
+    throw new Error(`@sorbetai/acp plugin directory is missing: ${pluginSrcDir}`)
+  }
+  copyDirDereferenced(
+    pluginSrcDir,
+    path.join(outDistDir, 'plugin'),
+    (file) => !PRUNED_CLOSURE_FILE_PATTERN.test(path.basename(file))
+  )
+  if (!fs.existsSync(path.join(outDistDir, 'plugin', 'codemode.js'))) {
+    throw new Error('@sorbetai/acp staged plugin/codemode.js is missing')
+  }
+
+  const { entryPoints, picaDir } = collectSorbetEntryPoints(sorbetDir, sorbetPkg)
+  esbuild.buildSync({
+    entryPoints,
+    outdir: outDistDir,
+    bundle: true,
+    splitting: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node22',
+    minify: true,
+    define: { PI_BUNDLED_NODE: 'true' },
+    external: [
+      'effect',
+      'effect/*',
+      'typescript',
+      'esbuild',
+      '@esbuild/*',
+      '@anthropic-ai/sandbox-runtime',
+      '@silvia-odwyer/photon-node',
+      'quickjs-wasi',
+      'quickjs-wasi/*',
+      '@sorbetai/acp-*',
+      '@koromix/*',
+      'koffi',
+      'bufferutil',
+      'utf-8-validate',
+      'kerberos',
+      'fsevents'
+    ],
+    banner: {
+      js: 'import { createRequire as __sorbetCreateRequire } from "node:module"; const require = __sorbetCreateRequire(import.meta.url);'
+    },
+    logLevel: 'warning'
   })
-  if (first) root = path.join(destination, 'node_modules')
-  const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'))
-  const next = new Map(useRoot ? [] : ancestors).set(name, source)
-  const required = { ...pkg.dependencies }
-  const optional = { ...pkg.optionalDependencies }
-  for (const [dependency, version] of Object.entries(pkg.peerDependencies ?? {})) {
-    if (pkg.peerDependenciesMeta?.[dependency]?.optional) optional[dependency] = version
-    else required[dependency] = version
+
+  const codemodeWorkerSrc =
+    picaDir && path.join(picaDir, 'dist', 'extensions', 'codemode', 'worker.js')
+  if (codemodeWorkerSrc && fs.existsSync(codemodeWorkerSrc)) {
+    esbuild.buildSync({
+      entryPoints: [codemodeWorkerSrc],
+      outfile: path.join(outDistDir, 'codemode-worker.js'),
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      target: 'node22',
+      minify: true,
+      logLevel: 'warning'
+    })
   }
-  for (const dependency of Object.keys(required)) {
-    stageRuntimeClosure(
-      dependency,
-      source,
-      path.join(destination, 'node_modules'),
-      next,
-      hoisted,
-      root
-    )
+
+  // Keep `effect` external so NodePluginPackageLoader resolves one shared plugin instance.
+  const effectDir = resolveInstalledPackageDir('effect', sorbetDir)
+  const effectDistDir = effectDir && path.join(effectDir, 'dist')
+  if (!effectDir || !fs.existsSync(effectDistDir)) {
+    throw new Error(`Missing external effect dist/ for @sorbetai/acp from ${sorbetDir}`)
   }
-  for (const dependency of Object.keys(optional)) {
-    const paths = createRequire(manifest).resolve.paths(dependency) ?? []
-    if (paths.some((root) => fs.existsSync(path.join(root, dependency, 'package.json')))) {
-      stageRuntimeClosure(
-        dependency,
-        source,
-        path.join(destination, 'node_modules'),
-        next,
-        hoisted,
-        root
-      )
+  const outEffectDir = path.join(outNmDir, 'effect')
+  fs.mkdirSync(outEffectDir, { recursive: true })
+  fs.copyFileSync(path.join(effectDir, 'package.json'), path.join(outEffectDir, 'package.json'))
+  copyFileIfPresent(path.join(effectDir, 'LICENSE'), path.join(outEffectDir, 'LICENSE'))
+  stageMinifiedEffectDist(effectDistDir, path.join(outEffectDir, 'dist'), esbuild)
+
+  const srtDir = resolveInstalledPackageDir('@anthropic-ai/sandbox-runtime', sorbetDir)
+  if (!srtDir || !fs.existsSync(path.join(srtDir, 'dist', 'index.js'))) {
+    throw new Error(`Missing @anthropic-ai/sandbox-runtime for @sorbetai/acp from ${sorbetDir}`)
+  }
+  const outSrtDir = path.join(outNmDir, '@anthropic-ai', 'sandbox-runtime')
+  fs.mkdirSync(path.join(outSrtDir, 'dist', 'sandbox'), { recursive: true })
+  fs.copyFileSync(path.join(srtDir, 'package.json'), path.join(outSrtDir, 'package.json'))
+  copyFileIfPresent(path.join(srtDir, 'LICENSE'), path.join(outSrtDir, 'LICENSE'))
+  esbuild.buildSync({
+    entryPoints: [path.join(srtDir, 'dist', 'index.js')],
+    outfile: path.join(outSrtDir, 'dist', 'sandbox', 'index.js'),
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node22',
+    minify: true,
+    banner: {
+      js: 'import { createRequire as __srtCreateRequire } from "node:module"; const require = __srtCreateRequire(import.meta.url);'
+    },
+    logLevel: 'warning'
+  })
+  fs.writeFileSync(path.join(outSrtDir, 'dist', 'index.js'), "export * from './sandbox/index.js'\n")
+
+  const photonDir = resolveInstalledPackageDir('@silvia-odwyer/photon-node', sorbetDir)
+  if (
+    !photonDir ||
+    !fs.existsSync(path.join(photonDir, 'photon_rs.js')) ||
+    !fs.existsSync(path.join(photonDir, 'photon_rs_bg.wasm'))
+  ) {
+    throw new Error(`Missing @silvia-odwyer/photon-node runtime assets from ${sorbetDir}`)
+  }
+  const outPhotonDir = path.join(outNmDir, '@silvia-odwyer', 'photon-node')
+  fs.mkdirSync(outPhotonDir, { recursive: true })
+  for (const file of ['package.json', 'photon_rs.js', 'photon_rs_bg.wasm']) {
+    fs.copyFileSync(path.join(photonDir, file), path.join(outPhotonDir, file))
+  }
+  copyFileIfPresent(path.join(photonDir, 'LICENSE'), path.join(outPhotonDir, 'LICENSE'))
+
+  const qjsDir =
+    (picaDir ? resolveInstalledPackageDir('quickjs-wasi', picaDir) : undefined) ??
+    resolveInstalledPackageDir('quickjs-wasi', sorbetDir)
+  if (qjsDir) {
+    const qjsWasm = path.join(qjsDir, 'quickjs.wasm')
+    if (!fs.existsSync(qjsWasm)) {
+      throw new Error(`Missing quickjs.wasm in ${qjsDir}`)
+    }
+    const outQjsDir = path.join(outNmDir, 'quickjs-wasi')
+    fs.mkdirSync(outQjsDir, { recursive: true })
+    fs.copyFileSync(path.join(qjsDir, 'package.json'), path.join(outQjsDir, 'package.json'))
+    fs.copyFileSync(qjsWasm, path.join(outQjsDir, 'quickjs.wasm'))
+    copyFileIfPresent(path.join(qjsDir, 'LICENSE'), path.join(outQjsDir, 'LICENSE'))
+    for (const subDir of ['dist', 'extensions']) {
+      const subSrc = path.join(qjsDir, subDir)
+      if (fs.existsSync(subSrc)) {
+        copyDirDereferenced(
+          subSrc,
+          path.join(outQjsDir, subDir),
+          (file) => !PRUNED_CLOSURE_FILE_PATTERN.test(path.basename(file))
+        )
+      }
     }
   }
 }
 
-export function installSorbetEsbuildBinary(
-  { platform, arch },
-  root = path.join(stagedNodeModulesDir, '@sorbetai/acp/node_modules'),
-  fetchPackage = fetchNativeBinaryPackage
-) {
-  const wrapper = path.join(root, 'esbuild')
-  const metadata = JSON.parse(fs.readFileSync(path.join(wrapper, 'package.json'), 'utf8'))
-  const name = `@esbuild/${platform}-${arch}`
-  const version = metadata.optionalDependencies?.[name]
-  if (!version) throw new Error(`No Sorbet esbuild binary for ${platform}-${arch}`)
-  const destination = path.join(root, name)
-  if (fs.existsSync(path.join(destination, 'package.json'))) {
-    const installed = JSON.parse(fs.readFileSync(path.join(destination, 'package.json'), 'utf8'))
-    if (installed.version === version) return
+function clearStagedSorbetConnectors(scopeDir, keepName) {
+  if (!fs.existsSync(scopeDir)) return
+  for (const entry of fs.readdirSync(scopeDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith('acp-') || entry.name === keepName) continue
+    fs.rmSync(path.join(scopeDir, entry.name), { recursive: true, force: true })
   }
-  const downloaded = fetchPackage(name, version)
-  try {
-    fs.rmSync(destination, { recursive: true, force: true })
-    fs.cpSync(downloaded.packageDir, destination, { recursive: true })
-  } finally {
-    downloaded.cleanup()
+}
+
+/** Stages target Sorbet connector and sandbox-runtime vendor binaries. */
+export function installSorbetTargetBinaries(
+  { platform, arch },
+  {
+    sorbetRoot = path.join(stagedNodeModulesDir, '@sorbetai', 'acp'),
+    sourceRoot = cliAppRoot,
+    sandboxRuntimeSourceDir,
+    fetchPackage = fetchNativeBinaryPackage
+  } = {}
+) {
+  const sorbetManifestPath = path.join(sorbetRoot, 'package.json')
+  if (!fs.existsSync(sorbetManifestPath)) {
+    throw new Error(
+      `Staged @sorbetai/acp not found at ${sorbetRoot}. Run \`pnpm run sync:cli\` first.`
+    )
+  }
+  const sorbetPkg = JSON.parse(fs.readFileSync(sorbetManifestPath, 'utf8'))
+  const sorbetSourceDir = resolveInstalledPackageDir('@sorbetai/acp', sourceRoot)
+
+  const scopeDir = path.join(sorbetRoot, 'node_modules', '@sorbetai')
+  if (platform === 'win32') {
+    clearStagedSorbetConnectors(scopeDir)
+  } else {
+    const dirName = `acp-${platform}-${arch}`
+    const packageName = `@sorbetai/${dirName}`
+    const expectedVersion = sorbetPkg.optionalDependencies?.[packageName]
+    if (!expectedVersion) {
+      throw new Error(`No Sorbet connector binary for ${platform}-${arch}`)
+    }
+    const targetDir = path.join(scopeDir, dirName)
+    const binRelPath = path.join('bin', 'sorbet-acp-connector')
+    const targetManifestPath = path.join(targetDir, 'package.json')
+    const targetBinPath = path.join(targetDir, binRelPath)
+    let reused = false
+    if (fs.existsSync(targetManifestPath) && fs.existsSync(targetBinPath)) {
+      const installed = JSON.parse(fs.readFileSync(targetManifestPath, 'utf8'))
+      if (installed.name === packageName && installed.version === expectedVersion) {
+        clearStagedSorbetConnectors(scopeDir, dirName)
+        fs.chmodSync(targetBinPath, 0o755)
+        reused = true
+      }
+    }
+    if (!reused) {
+      const installedDir = sorbetSourceDir
+        ? resolveInstalledPackageDir(packageName, sorbetSourceDir)
+        : undefined
+      const downloaded = installedDir ? undefined : fetchPackage(packageName, expectedVersion)
+      try {
+        const sourceDir = downloaded?.packageDir ?? installedDir
+        const sourceManifestPath = path.join(sourceDir, 'package.json')
+        const sourceBinPath = path.join(sourceDir, binRelPath)
+        const sourcePkg = fs.existsSync(sourceManifestPath)
+          ? JSON.parse(fs.readFileSync(sourceManifestPath, 'utf8'))
+          : undefined
+        if (
+          sourcePkg?.name !== packageName ||
+          sourcePkg?.version !== expectedVersion ||
+          !fs.existsSync(sourceBinPath)
+        ) {
+          throw new Error(
+            `Invalid Sorbet connector package: expected ${packageName}@${expectedVersion}`
+          )
+        }
+        clearStagedSorbetConnectors(scopeDir)
+        fs.mkdirSync(path.join(targetDir, 'bin'), { recursive: true })
+        fs.copyFileSync(sourceManifestPath, targetManifestPath)
+        fs.copyFileSync(sourceBinPath, targetBinPath)
+        fs.chmodSync(targetBinPath, 0o755)
+      } finally {
+        downloaded?.cleanup()
+      }
+    }
+  }
+
+  const srtDestDir = path.join(sorbetRoot, 'node_modules', '@anthropic-ai', 'sandbox-runtime')
+  if (!fs.existsSync(path.join(srtDestDir, 'package.json'))) {
+    throw new Error(`Staged @anthropic-ai/sandbox-runtime not found at ${srtDestDir}`)
+  }
+  const srtSrcDir =
+    sandboxRuntimeSourceDir ??
+    (sorbetSourceDir
+      ? resolveInstalledPackageDir('@anthropic-ai/sandbox-runtime', sorbetSourceDir)
+      : undefined)
+  if (!srtSrcDir) {
+    throw new Error(`Missing @anthropic-ai/sandbox-runtime source package from ${sourceRoot}`)
+  }
+
+  const vendorFiles = []
+  const proxyAgentRel = path.join('vendor', 'java-proxy-agent', 'srt-proxy-agent.jar')
+  if (fs.existsSync(path.join(srtSrcDir, proxyAgentRel))) {
+    vendorFiles.push({ relPath: proxyAgentRel, executable: false })
+  }
+  if (platform === 'linux') {
+    const seccompRel = path.join('vendor', 'seccomp', arch, 'apply-seccomp')
+    if (!fs.existsSync(path.join(srtSrcDir, seccompRel))) {
+      throw new Error(`Missing sandbox-runtime seccomp binary: ${path.join(srtSrcDir, seccompRel)}`)
+    }
+    vendorFiles.push({ relPath: seccompRel, executable: true })
+  } else if (platform === 'win32') {
+    const srtWinRel = path.join('vendor', 'srt-win', arch, 'srt-win.exe')
+    if (!fs.existsSync(path.join(srtSrcDir, srtWinRel))) {
+      throw new Error(`Missing sandbox-runtime Windows binary: ${path.join(srtSrcDir, srtWinRel)}`)
+    }
+    vendorFiles.push({ relPath: srtWinRel, executable: false })
+  }
+
+  const srtVendorDest = path.join(srtDestDir, 'vendor')
+  fs.rmSync(srtVendorDest, { recursive: true, force: true })
+  for (const { relPath, executable } of vendorFiles) {
+    const destPath = path.join(srtDestDir, relPath)
+    fs.mkdirSync(path.dirname(destPath), { recursive: true })
+    fs.copyFileSync(path.join(srtSrcDir, relPath), destPath)
+    if (executable) fs.chmodSync(destPath, 0o755)
   }
 }
 
 export function stageCliRuntimePackages() {
   fs.rmSync(stagedNodeModulesDir, { recursive: true, force: true })
-  stageRuntimeClosure('@sorbetai/acp', cliAppRoot, stagedNodeModulesDir)
+  stageSorbetRuntimePackage(cliAppRoot, stagedNodeModulesDir)
   const resolvedDirs = { cli: cliAppRoot }
   for (const { name, from, entry } of CLI_RUNTIME_PACKAGE_CHAIN) {
     const fromDir = resolvePackageDir(name, resolvedDirs[from], entry)

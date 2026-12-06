@@ -143,13 +143,25 @@ export class SessionForkPage {
   }
 
   async verifyOriginAndCleanup(resources: SessionForkResources): Promise<void> {
+    const hideTerminal = this.page.getByRole('button', {
+      name: /^(Hide terminal panel|隐藏终端面板)$/u,
+    });
+    if (await hideTerminal.isVisible().catch(() => false)) {
+      await hideTerminal.click();
+      await expect(this.page.locator('.lody-terminal-panel')).toBeHidden();
+    }
     const originPrefix = this.page.getByText(/^(This conversation was forked from|此对话分叉自)$/u);
-    await originPrefix.locator('..').getByRole('button').click();
+    const originButton = originPrefix.locator('..').getByRole('button');
+    await originButton.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    await originButton.click();
     await expect.poll(() => this.currentSessionId()).toBe(resources.sourceSessionId);
     await expect(this.page.getByText(SOURCE_PROMPT, { exact: true })).toBeVisible();
     await expect(this.assistantResponse()).toBeVisible();
 
     await this.navigateToSession(resources.targetSessionId);
+    await expect
+      .poll(() => this.listTerminalsDuringCleanup(resources.targetSessionId))
+      .not.toEqual([]);
     await expect
       .poll(() => isFixtureProcessAlive(resources.sourceAgentPid, this.fixture.eventLogPath), {
         intervals: [1_000, 2_000],

@@ -7804,5 +7804,21 @@
   "sessions.systemNotices.agentSwitched.message": "Switched agent: {{from}} → {{to}}",
   "sessions.systemNotices.agentSwitched.messageToOnly": "Switched agent to {{to}}",
   "sessions.systemNotices.agentSwitched.messageFallback": "Switched agent",
-  "sessions.systemNotices.agentSwitched.truncatedSuffix": "(Earlier history summarized/truncated due to length)"
+  "sessions.systemNotices.agentSwitched.truncatedSuffix": "(Earlier history summarized/truncated due to length)",
+  "settings.nativeEngine.label": "Experimental: native engine",
+  "settings.nativeEngine.helperCloud": "Encrypted workspaces sync through the native engine on this computer.",
+  "settings.nativeEngine.helperLocal": "Workspace data on this computer is stored by the native engine.",
+  "settings.nativeEngine.environment": "Set by an environment variable.",
+  "settings.nativeEngine.restartPending": "Restart Lody to apply this change.",
+  "settings.nativeEngine.restartNote": "Changes apply after Lody restarts.",
+  "settings.nativeEngine.restart": "Restart now",
+  "settings.nativeEngine.remote": "Turned off by Lody for now.",
+  "nativeEngine.remoteDisabled.title": "Restart Lody to finish turning off the native engine",
+  "nativeEngine.remoteDisabled.description": "Lody turned off the experimental native engine. Your data is kept and moves back on restart.",
+  "bugReport.nativeDiagnosticsInclude": "Include native engine diagnostics",
+  "bugReport.nativeDiagnosticsHint": "Counts, minutes since events and states only: no content, keys, tokens or IDs. This is exactly what is sent.",
+  "bugReport.nativeDiagnosticsPreview": "Show what will be sent",
+  "bugReport.nativeDiagnosticsUploading": "Native engine diagnostics are uploading. You can close this window.",
+  "bugReport.nativeDiagnosticsFailed": "Your report is saved, but native engine diagnostics could not be attached. Retry to upload them.",
+  "bugReport.nativeDiagnosticsUploaded": "Native engine diagnostics were uploaded."
 }

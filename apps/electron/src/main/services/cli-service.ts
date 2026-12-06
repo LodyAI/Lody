@@ -5,8 +5,9 @@ import {
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import { totalmem } from 'node:os'
-import { basename, join, resolve as resolvePath } from 'node:path'
+import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import { app, powerSaveBlocker, type WebContents } from 'electron'
 import { Effect, Layer, Logger, LogLevel, References } from 'effect'
 import type { AutomationControlRequest } from '@lody/shared/automations'
@@ -22,6 +23,7 @@ import type {
   LocalE2eeActivateRequestV2 as LocalE2eeActivateRequest
 } from '@lody/shared/e2ee-local-pairing'
 import { isLocalSessionControlRequest } from '@lody/shared/node/local-session-control'
+import type { NativeRepoHostLauncher } from '@lody/shared/node/native-repo'
 import { isLocalProjectControlRequest } from '@lody/shared/node/local-project-control'
 import {
   CLI_EXIT_CODE_AUTH_FAILURE,
@@ -83,6 +85,7 @@ import {
 import type { BootstrapSession } from './auth-service'
 import { desktopInstallationProfile, isLocalPlatform, mainPlatformKind } from '../platform'
 import { getDesktopLog } from '../desktop-log'
+import { nativeEngineDaemonEnv } from '../native-engine-switch'
 import { desktopIrohConfig } from './e2ee-iroh-config'
 import { createCliProbeTrace } from '../desktop-log-core'
 import {
@@ -324,6 +327,39 @@ function resolveBundledCliEntry(): string | null {
   return null
 }
 
+/** The part of `@loro-dev/loro-repo-engine` main uses; main's bundle does not ship it. */
+interface EmbeddedEngine {
+  spawnDetachedHost(
+    command: string,
+    args: string[],
+    options: { env: Record<string, string> }
+  ): number
+}
+
+/**
+ * The embedded CLI's separate engine host entry, run as Node. The engine package
+ * that starts it is the embedded CLI's own, resolved from its entry: staged under
+ * `resources/cli/node_modules` when packaged or synced, the CLI workspace's
+ * dependency for a bare `apps/cli/dist` build.
+ */
+export async function bundledNativeRepoHostLauncher(): Promise<NativeRepoHostLauncher> {
+  const entry = resolveBundledCliEntry()
+  if (!entry) throw new Error(`Bundled CLI not found (${BUNDLED_CLI_ENTRY_FILE})`)
+  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  applyProxyEnvFallback(env, await resolveSystemProxyEnv(buildSystemProxyProbeUrls()))
+  return {
+    command: resolveBundledCliRuntime(),
+    args: [join(dirname(entry), 'native-repo-host.js')],
+    env,
+    spawn: (command, args, spawnEnv) =>
+      (createRequire(entry)('@loro-dev/loro-repo-engine') as EmbeddedEngine).spawnDetachedHost(
+        command,
+        args,
+        { env: spawnEnv }
+      )
+  }
+}
+
 function resolveBundledCliRuntime(): string {
   if (process.platform !== 'darwin' || !app.isPackaged) {
     return process.execPath
@@ -445,6 +481,12 @@ function buildSystemProxyProbeUrls(): string[] {
     const serverUrl = import.meta.env.VITE_SERVER_URL?.trim()
     if (serverUrl) {
       urls.add(serverUrl)
+    }
+    const streamsUrl = (
+      import.meta.env.VITE_LORO_STREAMS_BASE_URL ?? process.env.VITE_LORO_STREAMS_BASE_URL
+    )?.trim()
+    if (streamsUrl) {
+      urls.add(streamsUrl)
     }
   }
   return [...urls]
@@ -1254,6 +1296,7 @@ export class CliService {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...(shellEnv ?? {}),
+      ...nativeEngineDaemonEnv(),
       ...(options?.envOverrides ?? {}),
       ELECTRON_RUN_AS_NODE: '1'
     }

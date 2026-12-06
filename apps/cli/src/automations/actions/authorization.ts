@@ -24,7 +24,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Lody } from '@/lib/lody';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
-import { createSessionBackend } from '@/session/session-backend';
+import { openSessionReadPort } from '@/session/session-backend';
 import {
   providerBindingFingerprint,
   type ProviderBinding,
@@ -335,8 +335,7 @@ export async function evaluateAutomationCondition(
     case 'session.turn.finalized': {
       if (typeof parameters.sessionId !== 'string' || typeof parameters.turnId !== 'string')
         throw new Error('AUTOMATION_CONDITION_INVALID');
-      const doc = await manager.getOrCreateSessionDoc(parameters.sessionId as SessionId);
-      const backend = await createSessionBackend(doc);
+      const backend = await openSessionReadPort(manager, parameters.sessionId as SessionId);
       const read = await backend.readTurn(parameters.turnId);
       if (read.state !== 'ready') return { value: 'unknown', reason: 'turn_unavailable' };
       const ended =

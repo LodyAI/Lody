@@ -914,14 +914,15 @@ describe('LoroStreamsMachineRpcServer', () => {
   });
 
   it.each([
-    'session/preview-create',
-    'session/preview-status',
-    'session/preview-revoke',
-    'ios-simulator/control',
-  ])(
-    'rejects missing or malformed proof without dispatching %s or logging its secret',
-    async (method) => {
+    ['session/preview-create', false],
+    ['session/preview-status', false],
+    ['session/preview-revoke', false],
+    ['ios-simulator/control', true],
+  ] as const)(
+    'rejects malformed proof (and missing proof when required) without dispatching %s or logging its secret',
+    async (method, requiresProof) => {
       const fake = createFakeStreamClient();
+      const expectedWarnings = requiresProof ? 2 : 1;
       let signalLogged = () => {};
       const logged = new Promise<void>((resolve) => {
         signalLogged = resolve;
@@ -933,7 +934,7 @@ describe('LoroStreamsMachineRpcServer', () => {
           ...createSilentLogger(),
           warn: (message) => {
             warnings.push(message);
-            if (warnings.length === 2) signalLogged();
+            if (warnings.length === expectedWarnings) signalLogged();
           },
         },
         workspaceId: 'workspace-1' as WorkspaceId,
@@ -947,8 +948,11 @@ describe('LoroStreamsMachineRpcServer', () => {
         controlIosSimulator: handler,
       });
       const target = { protocol: 'http', host: '127.0.0.1', port: 5173 };
+      const invalidProofs = requiresProof
+        ? [undefined, { ...previewProof, requestId: 'invalid' }]
+        : [{ ...previewProof, requestId: 'invalid' }];
       fake.pushBatch({
-        messages: [undefined, { ...previewProof, requestId: 'invalid' }].map((proof) => ({
+        messages: invalidProofs.map((proof) => ({
           jsonrpc: '2.0',
           id: 'invalid-preview',
           method,
@@ -987,6 +991,72 @@ describe('LoroStreamsMachineRpcServer', () => {
         expect(fake.appended).toEqual([]);
         expect(warnings.join(' ')).toContain('[REDACTED PREVIEW CONTROL]');
         expect(warnings.join(' ')).not.toContain(previewProof.requestToken);
+      } finally {
+        server.stop();
+      }
+    }
+  );
+
+  it.each(['session/preview-create', 'session/preview-status', 'session/preview-revoke'] as const)(
+    'dispatches direct %s without a preview control proof',
+    async (method) => {
+      const fake = createFakeStreamClient();
+      const target = { protocol: 'http', host: '127.0.0.1', port: 5173 };
+      const handler = vi.fn(async () => ({
+        type: `${method}_response`,
+        sessionId: 'session-1',
+        success: true,
+      }));
+      const server = new LoroStreamsMachineRpcServer({
+        logger: createSilentLogger(),
+        workspaceId: 'workspace-1' as WorkspaceId,
+        machineId: 'machine-1' as MachineId,
+        streamClient: fake.streamClient,
+        getMachineStatus: vi.fn(),
+        refreshMachineAcpCapabilities: vi.fn(),
+        createSessionPreview: handler as never,
+        getSessionPreviewStatus: handler as never,
+        revokeSessionPreview: handler as never,
+      });
+      fake.pushBatch({
+        messages: [
+          {
+            jsonrpc: '2.0',
+            id: `direct-${method}`,
+            method,
+            rpcVersion: '1',
+            workspaceId: 'workspace-1',
+            machineId: 'machine-1',
+            replyTo: 'workspace-1:rpc:res:machine-1',
+            sentAt: Date.now(),
+            expiresAt: Date.now() + 5000,
+            params: {
+              sessionId: 'session-1',
+              requestedByUserId: 'user-1',
+              ...(method === 'session/preview-create'
+                ? {
+                    target,
+                    approval: {
+                      source: 'browser_address',
+                      targetClass: 'loopback',
+                      target,
+                      confirmedByUserId: 'user-1',
+                      confirmedAt: 1000,
+                    },
+                  }
+                : {}),
+            },
+          },
+        ],
+        nextOffset: '1',
+        upToDate: true,
+      });
+      await server.start();
+      try {
+        await vi.waitFor(() => {
+          expect(handler).toHaveBeenCalledTimes(1);
+          expect(fake.appended).toHaveLength(1);
+        });
       } finally {
         server.stop();
       }

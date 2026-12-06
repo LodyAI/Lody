@@ -3,11 +3,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseRequestedFeatures, planJourneys, readFeatures } from './select-pr-journeys.mjs';
 
-const features = readFeatures(fileURLToPath(new URL('../src/features', import.meta.url)));
+const features = readFeatures(fileURLToPath(new URL('../src/specs', import.meta.url)));
 const plan = (mode, requested = []) => planJourneys({ mode, requested, features });
 
-test('a PR body names features on an E2E line, tolerating backticks and the extension', () => {
-  const body = 'Summary\n\nE2E: `mcp-catalog`, session-fork.feature\ne2e: mcp-catalog lifecycle\n';
+test('a PR body names features on an E2E line, tolerating backticks and extensions', () => {
+  const body =
+    'Summary\n\nE2E: `mcp-catalog`, session-fork.spec.ts, lifecycle.feature\ne2e: mcp-catalog\n';
   assert.deepEqual(parseRequestedFeatures(body), ['mcp-catalog', 'session-fork', 'lifecycle']);
   assert.deepEqual(parseRequestedFeatures('No journeys here'), []);
 });
@@ -16,11 +17,7 @@ test('targeted runs cover the named features plus every P0 feature exactly once'
   const { paths, script } = plan('targeted', ['mcp-catalog', 'session-fork']);
   const p0 = features.filter((feature) => feature.p0).map((feature) => feature.path);
   assert.equal(new Set(paths).size, paths.length);
-  for (const path of [
-    'src/features/mcp-catalog.feature',
-    'src/features/session-fork.feature',
-    ...p0,
-  ]) {
+  for (const path of ['src/specs/mcp-catalog.spec.ts', 'src/specs/session-fork.spec.ts', ...p0]) {
     assert.ok(paths.includes(path), path);
   }
   assert.ok(paths.length < features.length);

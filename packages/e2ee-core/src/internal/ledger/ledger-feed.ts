@@ -117,8 +117,12 @@ export interface LedgerFeedOptions {
    * record). On first use it must equal the origin.
    */
   readonly expected: LedgerTip;
-  /** maxRecords bounds appended records after the verified origin; rebase resets that suffix budget. maxBytes includes the origin and retained suffix. */
-  readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
+  /** maxRecords bounds appended records after the verified origin; rebase resets that suffix budget. maxBytes bounds the suffix (or total when maxStateBytes is omitted); maxStateBytes separately caps the serialized verified state. */
+  readonly budget: {
+    readonly maxRecords: number;
+    readonly maxBytes: number;
+    readonly maxStateBytes?: number;
+  };
 }
 
 const tailOf = (state: LedgerFeedState, bytes: number): LedgerFeedTail => ({
@@ -347,15 +351,20 @@ export class LedgerFeed extends Context.Service<
         const store = own(yield* LedgerFeedStore);
         const invalidation = Option.map(yield* Effect.serviceOption(LedgerFeedInvalidation), own);
         const budget = { ...options.budget };
+        const stateMaxBytes = budget.maxStateBytes ?? budget.maxBytes;
         if (
           !Number.isSafeInteger(budget.maxRecords) ||
           budget.maxRecords < 1 ||
           budget.maxRecords > 1_000_000 ||
           !Number.isSafeInteger(budget.maxBytes) ||
           budget.maxBytes < 1 ||
-          budget.maxBytes > MAX_FEED_ORIGIN_BYTES
+          budget.maxBytes > MAX_FEED_ORIGIN_BYTES ||
+          !Number.isSafeInteger(stateMaxBytes) ||
+          stateMaxBytes < budget.maxBytes ||
+          stateMaxBytes > MAX_FEED_ORIGIN_BYTES
         )
           return yield* fail('invalid-frame');
+        const separateStateBudget = budget.maxStateBytes !== undefined;
         const originSuffixBudget =
           options.origin.kind === 'checkpoint'
             ? options.origin.checkpoint.suffixBudget
@@ -395,12 +404,7 @@ export class LedgerFeed extends Context.Service<
           }
         }
         let retained = options.origin.kind === 'retained';
-        let originResult = verifyOrigin(
-          anchor,
-          options.origin,
-          budget.maxBytes,
-          effectiveMaxRecords
-        );
+        let originResult = verifyOrigin(anchor, options.origin, stateMaxBytes, effectiveMaxRecords);
         const callerOriginResult = originResult;
         if (
           Result.isFailure(originResult) &&
@@ -418,7 +422,10 @@ export class LedgerFeed extends Context.Service<
           !(retained && originResult.failure.code === 'retained-cache-invalid')
         )
           return yield* originResult.failure;
-        const loaded = yield* Effect.result(local(store.load(budget.maxRecords, budget.maxBytes)));
+        const loadMaxBytes = separateStateBudget
+          ? Math.min(MAX_FEED_ORIGIN_BYTES, stateMaxBytes + effectiveMaxSuffixBytes)
+          : budget.maxBytes;
+        const loaded = yield* Effect.result(local(store.load(budget.maxRecords, loadMaxBytes)));
         if (Result.isFailure(loaded) && loaded.failure.code !== 'corrupt')
           return yield* loaded.failure;
         let contents = Result.isSuccess(loaded) ? loaded.success : null;
@@ -426,11 +433,11 @@ export class LedgerFeed extends Context.Service<
         // Recover that origin even if the process died before returning it to its caller.
         if (
           contents &&
-          contents.origin.length <= budget.maxBytes &&
+          contents.origin.length <= stateMaxBytes &&
           (Result.isFailure(originResult) ||
             !bytesEqual(contents.origin, originResult.success.bytes))
         ) {
-          const root = decodeRetainedCbor(contents.origin, budget.maxBytes);
+          const root = decodeRetainedCbor(contents.origin, stateMaxBytes);
           const claimedHead = Result.isSuccess(root)
             ? claimedRetainedHead(root.success)
             : undefined;
@@ -442,7 +449,7 @@ export class LedgerFeed extends Context.Service<
                 genesis: anchor,
                 head: head.success,
                 length: contents.originCount,
-                budget: budget.maxBytes,
+                budget: stateMaxBytes,
               });
               if (Result.isSuccess(restored)) {
                 originResult = Result.succeed({
@@ -591,16 +598,14 @@ export class LedgerFeed extends Context.Service<
             if (Result.isFailure(included) || !included.success)
               return yield* fail('local-evidence-conflict');
           }
-          const saved = yield* Effect.fromResult(
-            exportVerifiedState(rebuilt, budget.maxBytes)
-          ).pipe(
+          const saved = yield* Effect.fromResult(exportVerifiedState(rebuilt, stateMaxBytes)).pipe(
             Effect.mapError((error) =>
               error.code === 'oversize'
                 ? new LedgerFeedError({ code: 'read-too-large' })
                 : toLedgerError(error)
             )
           );
-          if (saved.bytes.length > budget.maxBytes) return yield* fail('read-too-large');
+          if (saved.bytes.length > stateMaxBytes) return yield* fail('read-too-large');
           const next = tailOf({ view: rebuilt, offset, bootstrap: false }, saved.bytes.length);
           yield* local(
             storedTail
@@ -624,7 +629,7 @@ export class LedgerFeed extends Context.Service<
           !expected.head.equals(origin.view.head)
         )
           return yield* fail('local-evidence-conflict');
-        if (origin.bytes.length > budget.maxBytes) return yield* fail('read-too-large');
+        if (origin.bytes.length > stateMaxBytes) return yield* fail('read-too-large');
         if (!contents) {
           if (
             !retained &&
@@ -638,6 +643,9 @@ export class LedgerFeed extends Context.Service<
         let budgetOriginCount = origin.view.length;
         const { tail, records } = contents;
         const recordBytes = records.reduce((size, record) => size + record.length, 0);
+        const maxInitialBytes = separateStateBudget
+          ? origin.bytes.length + effectiveMaxSuffixBytes
+          : budget.maxBytes;
         if (
           !bytesEqual(contents.origin, origin.bytes) ||
           contents.originCount !== origin.view.length ||
@@ -646,7 +654,7 @@ export class LedgerFeed extends Context.Service<
           records.length > budget.maxRecords ||
           !validLedgerOffset(tail.offset) ||
           tail.bytes !== origin.bytes.length + recordBytes ||
-          tail.bytes > budget.maxBytes ||
+          tail.bytes > maxInitialBytes ||
           records.some((record) => record.length < 1 || record.length > 8192) ||
           (tail.bootstrap && (!origin.bootstrap || tail.offset !== '-1' || records.length !== 0)) ||
           (!origin.bootstrap && records.length === 0 && tail.offset !== origin.offset)
@@ -740,7 +748,7 @@ export class LedgerFeed extends Context.Service<
             .ensureCurrent(state.view)
             .pipe(Effect.mapError(() => fail('local-evidence-conflict')));
           const saved = yield* Effect.fromResult(
-            exportVerifiedState(state.view, budget.maxBytes)
+            exportVerifiedState(state.view, stateMaxBytes)
           ).pipe(
             Effect.mapError((error) =>
               error.code === 'oversize'
@@ -748,7 +756,7 @@ export class LedgerFeed extends Context.Service<
                 : toLedgerError(error)
             )
           );
-          if (saved.bytes.length > budget.maxBytes) return yield* fail('read-too-large');
+          if (saved.bytes.length > stateMaxBytes) return yield* fail('read-too-large');
           // Never let interruption reverse the required durable ordering.
           yield* Effect.uninterruptible(
             Effect.gen(function* () {
@@ -782,6 +790,9 @@ export class LedgerFeed extends Context.Service<
             return yield* fail('read-too-large');
           let pageBytes = 0,
             addedBytes = 0;
+          const maxTotalBytes = separateStateBudget
+            ? totalBytes - suffixBytes + effectiveMaxSuffixBytes
+            : budget.maxBytes;
           for (let index = 0; index < count; index++) {
             const record = incoming[index];
             if (!(record instanceof Uint8Array) || record.length < 1 || record.length > 8192)
@@ -790,7 +801,7 @@ export class LedgerFeed extends Context.Service<
             if (!observed.bootstrap || index > 0) addedBytes += record.length;
             if (
               pageBytes > 16 * 1024 * 1024 ||
-              totalBytes + addedBytes > budget.maxBytes ||
+              totalBytes + addedBytes > maxTotalBytes ||
               suffixBytes + addedBytes > effectiveMaxSuffixBytes
             )
               return yield* fail('read-too-large');
@@ -816,7 +827,7 @@ export class LedgerFeed extends Context.Service<
           );
           if (
             next.view.length - budgetOriginCount > effectiveMaxRecords ||
-            bytes > budget.maxBytes ||
+            bytes > maxTotalBytes ||
             nextSuffixBytes > effectiveMaxSuffixBytes
           )
             return yield* fail('read-too-large');

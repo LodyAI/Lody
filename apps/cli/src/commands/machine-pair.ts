@@ -60,7 +60,11 @@ export const machinePairCommand = new Command('pair')
       result = await pairRemoteMachineLegacy({
         encodedOffer: args.offer,
         machineId: getOrCreateMachineId(),
-        cloud: createCloudE2eePort({ authBaseUrl: offer.deploymentUrl, logger }),
+        cloud: createCloudE2eePort({
+          authBaseUrl: offer.deploymentUrl,
+          authSiteUrl: offer.ingressUrl,
+          logger,
+        }),
         signal: controller.signal,
         claim: createCloudRemoteMachinePairingClaim({ ingressUrl: offer.ingressUrl, logger }),
         show: (value) => {

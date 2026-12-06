@@ -160,6 +160,7 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
     setTimeout,
     clearTimeout,
     console,
+    process: { argv: [] },
     ...globals,
     require: (id) =>
       Object.hasOwn(dependencies, id)
@@ -194,67 +195,79 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
               ...dependencies[id]
             }
           : dependencies[id]
-        : id === '@lody/shared/e2ee-ipc-error'
-          ? e2eeIpcError
-          : id === '../../services/e2ee-recovery-history.mjs'
-            ? recoveryHistory
-            : id === './e2ee-diagnostics.mjs'
-              ? { rememberDesktopE2eeFailure }
-              : id === '../../services/e2ee-member-join.mjs'
-                ? memberJoining
-                : id === '../../services/e2ee-cloud-errors.mjs' || id === './e2ee-cloud-errors.mjs'
-                  ? { E2eeMemberRemovedError, E2eeDeviceRevokedError }
-                  : id === '../../services/e2ee-personal-pairing.mjs'
-                    ? { PersonalPairingOfferSchema }
-                    : id === '../../services/e2ee-account-pairing-host.mjs'
-                      ? { makeDesktopAccountPairingHost }
-                      : id === '../../services/e2ee-key-delivery.mjs'
-                        ? loadSync('./e2ee-key-delivery.mts', dependencies, console, env, globals)
-                        : id === '../../services/e2ee-agent-pairing-service.mjs'
-                          ? loadSync(
-                              './e2ee-agent-pairing-service.mts',
-                              dependencies,
-                              console,
-                              env,
-                              globals
-                            )
-                          : id === '@lody/e2ee-client/account-requester'
-                            ? { KEY_DELIVERY_RETRY_DELAYS }
-                            : id === '@lody/e2ee-core/protocol'
-                              ? { decodeRecord, deviceIdOf }
-                              : id === '../../services/e2ee-recovery-vault.mjs' ||
-                                  id === '../../services/e2ee-passkey-macos.mjs'
-                                ? {}
-                                : id === '../../services/e2ee-client-loss-probe'
-                                  ? // Production default: the E2E probe is disabled and forwards work.
-                                    {
-                                      observeClientLossOperation: (
-                                        _kind,
-                                        _workspace,
-                                        _sender,
-                                        work
-                                      ) => work()
-                                    }
-                                  : id === '../e2ee-custody.mjs'
-                                    ? {
-                                        DesktopSafeStorageLockedError,
-                                        makeDesktopE2eeCustody
-                                      }
-                                    : id === '../../power-state-broadcast'
-                                      ? {
-                                          subscribePowerLifecycle: () => () => {},
-                                          subscribePowerState: () => () => {},
-                                          notifyPowerState: () => {}
+        : id === './native-workspace-meta-ipc'
+          ? { removeNativeWorkspace: async () => {}, nativeLocalIdentityCandidates: async () => [] }
+          : id === './native-encrypted-workspaces' ||
+              id === '../../services/native-encrypted-workspaces'
+            ? { detachNativeWorkspace() {}, refreshNativeWorkspace() {}, setNativeCatchUp() {} }
+            : id === '@lody/shared/e2ee-ipc-error'
+              ? e2eeIpcError
+              : id === '../../services/e2ee-recovery-history.mjs'
+                ? recoveryHistory
+                : id === './e2ee-diagnostics.mjs'
+                  ? { rememberDesktopE2eeFailure }
+                  : id === '../../services/e2ee-member-join.mjs'
+                    ? memberJoining
+                    : id === '../../services/e2ee-cloud-errors.mjs' ||
+                        id === './e2ee-cloud-errors.mjs'
+                      ? { E2eeMemberRemovedError, E2eeDeviceRevokedError }
+                      : id === '../../services/e2ee-personal-pairing.mjs'
+                        ? { PersonalPairingOfferSchema }
+                        : id === '../../services/e2ee-account-pairing-host.mjs'
+                          ? { makeDesktopAccountPairingHost }
+                          : id === '../../services/e2ee-key-delivery.mjs'
+                            ? loadSync(
+                                './e2ee-key-delivery.mts',
+                                dependencies,
+                                console,
+                                env,
+                                globals
+                              )
+                            : id === '../../services/e2ee-agent-pairing-service.mjs'
+                              ? loadSync(
+                                  './e2ee-agent-pairing-service.mts',
+                                  dependencies,
+                                  console,
+                                  env,
+                                  globals
+                                )
+                              : id === '@lody/e2ee-client/account-requester'
+                                ? { KEY_DELIVERY_RETRY_DELAYS }
+                                : id === '@lody/e2ee-core/protocol'
+                                  ? { decodeRecord, deviceIdOf }
+                                  : id === '../../services/e2ee-recovery-vault.mjs' ||
+                                      id === '../../services/e2ee-passkey-macos.mjs'
+                                    ? {}
+                                    : id === '../../services/e2ee-client-loss-probe'
+                                      ? // Production default: the E2E probe is disabled and forwards work.
+                                        {
+                                          observeClientLossOperation: (
+                                            _kind,
+                                            _workspace,
+                                            _sender,
+                                            work
+                                          ) => work()
                                         }
-                                      : id === '../auth-fetch'
-                                        ? loadSync(
-                                            '../auth-fetch.ts',
-                                            dependencies,
-                                            console,
-                                            env,
-                                            globals
-                                          )
-                                        : requireFromSource(id)
+                                      : id === '../e2ee-custody.mjs'
+                                        ? {
+                                            DesktopSafeStorageLockedError,
+                                            makeDesktopE2eeCustody
+                                          }
+                                        : id === '../../power-state-broadcast'
+                                          ? {
+                                              subscribePowerLifecycle: () => () => {},
+                                              subscribePowerState: () => () => {},
+                                              notifyPowerState: () => {}
+                                            }
+                                          : id === '../auth-fetch'
+                                            ? loadSync(
+                                                '../auth-fetch.ts',
+                                                dependencies,
+                                                console,
+                                                env,
+                                                globals
+                                              )
+                                            : requireFromSource(id)
   })
   return exports
 }

@@ -4809,47 +4809,55 @@ export class MessageHandler {
                 proof
               )
             ),
-          getSessionPreviewStatus: async ({ proof, ...request }) => {
-            await this.previewService.authorizeRemoteControl(
-              request.sessionId,
-              request.requestedByUserId,
-              { action: 'status', renewEndpointId: request.renewEndpointId },
-              proof
-            );
-            return this.previewService.getStatus({
-              ...request,
-              type: 'session/preview-status',
-              machineId: this.machineId,
-              workspaceId: this.workspaceId,
-            });
-          },
-          createSessionPreview: async ({ proof, ...request }) => {
-            await this.previewService.authorizeRemoteControl(
-              request.sessionId,
-              request.requestedByUserId,
-              { action: 'create', target: request.target, restart: request.restart ?? false },
-              proof
-            );
-            return this.previewService.createPreview({
-              ...request,
-              type: 'session/preview-create',
-              machineId: this.machineId,
-              workspaceId: this.workspaceId,
-            });
-          },
+          getSessionPreviewStatus: async ({ proof: _proof, ...request }) =>
+            this.previewService.getStatus(
+              {
+                ...request,
+                type: 'session/preview-status',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              },
+              { skipAccessCheck: true }
+            ),
+          createSessionPreview: async ({ proof: _proof, ...request }) =>
+            this.previewService.createPreview(
+              {
+                ...request,
+                type: 'session/preview-create',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              },
+              { skipAccessCheck: true }
+            ),
           revokeSessionPreview: async ({ proof, ...request }) => {
-            await this.previewService.authorizeRemoteControl(
-              request.sessionId,
-              request.requestedByUserId,
-              { action: 'revoke', ...(request.stopProcess ? { stopProcess: true } : {}) },
-              proof
+            if (request.stopProcess) {
+              if (!proof) {
+                throw new Error(
+                  'Stopping the preview process requires preview control authorization.'
+                );
+              }
+              await this.previewService.authorizeRemoteControl(
+                request.sessionId,
+                request.requestedByUserId,
+                { action: 'revoke', stopProcess: true },
+                proof
+              );
+              return this.previewService.revokePreview({
+                ...request,
+                type: 'session/preview-revoke',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              });
+            }
+            return this.previewService.revokePreview(
+              {
+                ...request,
+                type: 'session/preview-revoke',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              },
+              { skipAccessCheck: true }
             );
-            return this.previewService.revokePreview({
-              ...request,
-              type: 'session/preview-revoke',
-              machineId: this.machineId,
-              workspaceId: this.workspaceId,
-            });
           },
           probeLocalProjectMember: async ({ localProjectId, requestedByUserId }) => {
             const access = await this.verifyRequesterMachineAccess({
@@ -9849,6 +9857,10 @@ export class MessageHandler {
           inputConfig,
         });
       }
+      case 'machine/resolve-fork-claim':
+      case 'machine/list-fork-conflicts': {
+        throw new Error(`${request.method} requires an encrypted workspace RPC channel`);
+      }
       default: {
         const exhaustive: never = request;
         throw new Error(`Unsupported local Machine RPC method: ${String(exhaustive)}`);
@@ -14456,6 +14468,13 @@ export class MessageHandler {
    */
   async hasActiveGoal(sessionId: SessionId): Promise<boolean> {
     // Peek first: GC asks this of cached docs, and an open would count as an access.
+    if (!this.workspaceDocument.peekSessionDoc(sessionId)) {
+      const idle = await this.workspaceDocument.openIdleSessionReader(sessionId);
+      if (idle) {
+        const legacyMeta = (await idle.getMetaState()) as SessionLegacyMetaFields | undefined;
+        return isSessionGoalActive((await idle.readLatestGoal()) ?? legacyMeta?.latestGoal);
+      }
+    }
     const sessionDoc =
       this.workspaceDocument.peekSessionDoc(sessionId) ??
       (await this.workspaceDocument.getOrCreateSessionDoc(sessionId));

@@ -335,6 +335,12 @@ function encryptedRefusalMessage(
       return 'e2ee_signature_invalid: This encrypted turn does not match its signature, so it will not run.';
     case 'e2ee_scope_mismatch':
       return 'e2ee_scope_mismatch: This encrypted turn was signed for another conversation or machine, so it will not run here.';
+    case 'e2ee_fork_halted':
+      return 'e2ee_fork_halted: Execution is halted because a conflicting workspace ledger claim was observed for the machine owner. Resolve the fork claim from an active personal device before running new turns.';
+    case 'e2ee_ledger_fork_conflict':
+      return 'e2ee_ledger_fork_conflict: This encrypted turn carries a ledger claim that conflicts with this machine’s verified workspace ledger, so it will not run.';
+    case 'e2ee_ledger_claim_unverifiable':
+      return 'e2ee_ledger_claim_unverifiable: This encrypted turn’s ledger claim could not be verified against this machine’s verified workspace ledger, so it will not run.';
   }
 }
 

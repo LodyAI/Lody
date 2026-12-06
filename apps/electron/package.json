@@ -19,6 +19,7 @@
     "preview:local": "electron-vite preview --skipBuild --mode oss",
     "build:cli": "node scripts/build-cli.mjs",
     "build:app": "pnpm run typecheck && node scripts/build-app.mjs",
+    "build:e2e": "node scripts/build-e2e-fast.mjs",
     "build": "pnpm run build:cli && pnpm run sync:cli && pnpm run build:app",
     "postinstall": "node scripts/postinstall.mjs",
     "sync:cli": "node scripts/sync-cli-dist.mjs",
@@ -41,6 +42,8 @@
     "build:mac:staging": "node scripts/cloud-release.mjs staging --mac",
     "build:linux:arm64": "pnpm run build && node scripts/package-electron.mjs --linux AppImage deb --arm64",
     "package:nightly:mac": "node package-electron.mjs --production --mac --arm64 --x64 --publish never",
+    "package:nightly:mac:arm64": "node package-electron.mjs --production --mac --arm64 --publish never",
+    "package:nightly:mac:x64": "node package-electron.mjs --production --mac --x64 --publish never",
     "package:nightly:win": "node package-electron.mjs --production --win --x64 --publish never",
     "package:nightly:linux": "node package-electron.mjs --production --linux snap --x64 --publish never && node package-electron.mjs --production --linux AppImage deb --x64 --publish never",
     "package:nightly:linux-arm64": "node package-electron.mjs --production --linux AppImage deb --arm64 --publish never"

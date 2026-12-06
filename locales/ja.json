@@ -7807,5 +7807,21 @@
   "sessions.systemNotices.agentSwitched.message": "エージェントを切り替えました：{{from}} → {{to}}",
   "sessions.systemNotices.agentSwitched.messageToOnly": "エージェントを {{to}} に切り替えました",
   "sessions.systemNotices.agentSwitched.messageFallback": "エージェントを切り替えました",
-  "sessions.systemNotices.agentSwitched.truncatedSuffix": "（長さの都合により以前の履歴は一部省略されました）"
+  "sessions.systemNotices.agentSwitched.truncatedSuffix": "（長さの都合により以前の履歴は一部省略されました）",
+  "settings.nativeEngine.label": "実験的機能：ネイティブエンジン",
+  "settings.nativeEngine.helperCloud": "このコンピューターの暗号化ワークスペースをネイティブエンジンで同期します。",
+  "settings.nativeEngine.helperLocal": "このコンピューターのワークスペースデータをネイティブエンジンで保存します。",
+  "settings.nativeEngine.environment": "環境変数で設定されています。",
+  "settings.nativeEngine.restartPending": "変更を適用するには Lody を再起動してください。",
+  "settings.nativeEngine.restartNote": "変更は Lody の再起動後に適用されます。",
+  "settings.nativeEngine.restart": "今すぐ再起動",
+  "settings.nativeEngine.remote": "Lody により一時的にオフになっています。",
+  "nativeEngine.remoteDisabled.title": "ネイティブエンジンをオフにするには Lody を再起動してください",
+  "nativeEngine.remoteDisabled.description": "Lody が実験的なネイティブエンジンをオフにしました。データは保持され、再起動時に元の方式へ戻ります。",
+  "bugReport.nativeDiagnosticsInclude": "ネイティブエンジンの診断情報を含める",
+  "bugReport.nativeDiagnosticsHint": "件数、イベントからの経過分数、状態のみです。内容、鍵、トークン、ID は含みません。これが実際に送信される内容です。",
+  "bugReport.nativeDiagnosticsPreview": "送信内容を表示",
+  "bugReport.nativeDiagnosticsUploading": "ネイティブエンジンの診断情報をアップロード中です。このウィンドウは閉じてもかまいません。",
+  "bugReport.nativeDiagnosticsFailed": "レポートは保存されましたが、ネイティブエンジンの診断情報を添付できませんでした。再試行してください。",
+  "bugReport.nativeDiagnosticsUploaded": "ネイティブエンジンの診断情報をアップロードしました。"
 }

@@ -3118,6 +3118,7 @@ export const SessionChatInputArea = memo(
       </Button>
     ) : showStopButton ? (
       <Button
+        data-testid="composer-stop"
         onClick={() => {
           void onStop();
         }}

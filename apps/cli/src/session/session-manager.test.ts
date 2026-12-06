@@ -35,6 +35,7 @@ import {
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
 import { sessionMcpAuthRevisionsChanged } from '../agent/session-mcp-resolver';
+import { useTestDataDirectory } from '../../tests/temporary-installation';
 
 vi.mock('./worktree/worktree-setup-runner', () => ({
   runWorktreeSetup: vi.fn(async () => undefined),
@@ -815,6 +816,7 @@ describe('SessionManager child session workdir resolution', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
   });
 
   afterEach(() => {
@@ -825,7 +827,6 @@ describe('SessionManager child session workdir resolution', () => {
   it.each(['cold', 'parent'] as const)(
     'keeps requester auth through %s GitHub worktree creation',
     async (mode) => {
-      vi.stubEnv('LODY_DATA_DIR', tempHome);
       const sourceDir = createLocalRepo(tempHome);
       const repoId = `github---fixture---${mode}` as RepoId;
       const repoUrl = pathToFileURL(sourceDir).href;
@@ -1159,6 +1160,7 @@ describe('SessionManager worktree setup', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
     vi.stubEnv('LODY_LOCKS_DIR', path.join(tempHome, 'locks'));
     vi.mocked(runWorktreeSetup).mockClear();
   });
@@ -1303,6 +1305,7 @@ describe('SessionManager.requestSessionTerminate', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
   });
 
   afterEach(() => {
@@ -1675,6 +1678,7 @@ describe('SessionManager failed agent creation', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
     vi.stubEnv('LODY_LOCKS_DIR', path.join(tempHome, 'locks'));
   });
 

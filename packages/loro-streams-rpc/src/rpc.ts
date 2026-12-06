@@ -857,7 +857,7 @@ export const LoroSessionPreviewCreateRpcRequestSchema = BaseRpcRequestSchema.ext
     .object({
       sessionId: z.string().trim().min(1),
       requestedByUserId: z.string().trim().min(1),
-      proof: PreviewControlProofSchema,
+      proof: PreviewControlProofSchema.optional(),
       target: PreviewTargetSchema,
       approval: z
         .object({
@@ -895,7 +895,7 @@ export const LoroSessionPreviewStatusRpcRequestSchema = BaseRpcRequestSchema.ext
     .object({
       sessionId: z.string().trim().min(1),
       requestedByUserId: z.string().trim().min(1),
-      proof: PreviewControlProofSchema,
+      proof: PreviewControlProofSchema.optional(),
       renewEndpointId: z.string().trim().min(1).optional(),
     })
     .strict(),
@@ -907,7 +907,7 @@ export const LoroSessionPreviewRevokeRpcRequestSchema = BaseRpcRequestSchema.ext
     .object({
       sessionId: z.string().trim().min(1),
       requestedByUserId: z.string().trim().min(1),
-      proof: PreviewControlProofSchema,
+      proof: PreviewControlProofSchema.optional(),
       reason: z.string().trim().min(1).optional(),
       stopProcess: z.boolean().optional(),
     })
@@ -1287,6 +1287,8 @@ const toLoroGatewayError = (
 const TRANSIENT_APPEND_RETRY_METHODS: ReadonlySet<string> = new Set([
   'machine/status',
   'machine/ping',
+  'machine/preview-control',
+  'session/preview-status',
 ]);
 
 const unwrapStreamResult = <T>(
@@ -2750,12 +2752,17 @@ export class LoroStreamsRpcResponseDispatcher {
     const pending = this.pending.get(requestId);
     if (pending) {
       pending.appendFinishedAtMs = appendFinishedAtMs;
+      const isFastRecoveryCandidate =
+        (pending.method === 'session/history-write' &&
+          (pending.historyContext?.operation === 'accept_input_and_dispatch' ||
+            pending.historyContext?.operation === 'accept_input')) ||
+        pending.method === 'machine/preview-control' ||
+        pending.method === 'machine/automation-control' ||
+        pending.method === 'session/preview-status';
       if (
         this.liveModePolicy &&
         !this.liveModePolicy.getDiagnostics().pinned &&
-        pending.method === 'session/history-write' &&
-        (pending.historyContext?.operation === 'accept_input_and_dispatch' ||
-          pending.historyContext?.operation === 'accept_input')
+        isFastRecoveryCandidate
       ) {
         pending.responseRecoveryAtMs = appendFinishedAtMs + HISTORY_INPUT_RESPONSE_RECOVERY_MS;
         this.scheduleResponseRecovery();
@@ -2835,6 +2842,18 @@ export class LoroStreamsRpcResponseDispatcher {
       this.pending.delete(requestId);
     }
     this.scheduleResponseRecovery();
+  }
+
+  /**
+   * Renew the active live response read after a wake/online edge so a half-open
+   * SSE/long-poll/WS connection cannot stall subsequent interactive RPCs.
+   * Preserves response offsets, pending calls, and policy failure counters.
+   */
+  wake(): void {
+    if (this.stopped || !this.startedPromise) {
+      return;
+    }
+    this.currentReadController?.abort();
   }
 
   stop(): void {
@@ -4267,7 +4286,7 @@ export class LoroStreamsMachineRpcClient {
   async requestSessionPreviewCreate(options: {
     sessionId: string;
     requestedByUserId: string;
-    proof: PreviewControlProof;
+    proof?: PreviewControlProof;
     target: PreviewTarget;
     approval: PreviewTargetApproval;
     restart?: boolean;
@@ -4279,10 +4298,10 @@ export class LoroStreamsMachineRpcClient {
       params: {
         sessionId: options.sessionId,
         requestedByUserId: options.requestedByUserId,
-        proof: options.proof,
+        ...(options.proof ? { proof: options.proof } : {}),
         target: options.target,
         approval: options.approval,
-        restart: options.restart,
+        ...(options.restart === undefined ? {} : { restart: options.restart }),
       },
     })) as SessionPreviewCreateResponse | null;
   }
@@ -4346,7 +4365,7 @@ export class LoroStreamsMachineRpcClient {
   async requestSessionPreviewStatus(options: {
     sessionId: string;
     requestedByUserId: string;
-    proof: PreviewControlProof;
+    proof?: PreviewControlProof;
     renewEndpointId?: string;
     timeoutMs?: number;
   }): Promise<SessionPreviewStatusResponse | null> {
@@ -4356,8 +4375,10 @@ export class LoroStreamsMachineRpcClient {
       params: {
         sessionId: options.sessionId,
         requestedByUserId: options.requestedByUserId,
-        proof: options.proof,
-        renewEndpointId: options.renewEndpointId,
+        ...(options.proof ? { proof: options.proof } : {}),
+        ...(options.renewEndpointId === undefined
+          ? {}
+          : { renewEndpointId: options.renewEndpointId }),
       },
     })) as SessionPreviewStatusResponse | null;
   }
@@ -4365,7 +4386,7 @@ export class LoroStreamsMachineRpcClient {
   async requestSessionPreviewRevoke(options: {
     sessionId: string;
     requestedByUserId: string;
-    proof: PreviewControlProof;
+    proof?: PreviewControlProof;
     reason?: string;
     stopProcess?: boolean;
     timeoutMs?: number;
@@ -4376,8 +4397,8 @@ export class LoroStreamsMachineRpcClient {
       params: {
         sessionId: options.sessionId,
         requestedByUserId: options.requestedByUserId,
-        proof: options.proof,
-        reason: options.reason,
+        ...(options.proof ? { proof: options.proof } : {}),
+        ...(options.reason === undefined ? {} : { reason: options.reason }),
         ...(options.stopProcess ? { stopProcess: true } : {}),
       },
     })) as SessionPreviewRevokeResponse | null;
@@ -4798,7 +4819,7 @@ export class LoroStreamsMachineRpcClient {
           method: 'session/preview-create';
           timeoutMs: number;
           params: {
-            proof: PreviewControlProof;
+            proof?: PreviewControlProof;
             sessionId: string;
             requestedByUserId: string;
             target: PreviewTarget;
@@ -4826,7 +4847,7 @@ export class LoroStreamsMachineRpcClient {
           method: 'session/preview-status';
           timeoutMs: number;
           params: {
-            proof: PreviewControlProof;
+            proof?: PreviewControlProof;
             sessionId: string;
             requestedByUserId: string;
             renewEndpointId?: string;
@@ -4836,10 +4857,11 @@ export class LoroStreamsMachineRpcClient {
           method: 'session/preview-revoke';
           timeoutMs: number;
           params: {
-            proof: PreviewControlProof;
+            proof?: PreviewControlProof;
             sessionId: string;
             requestedByUserId: string;
             reason?: string;
+            stopProcess?: boolean;
           };
         }
       | {

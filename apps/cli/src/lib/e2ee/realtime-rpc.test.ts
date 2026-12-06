@@ -277,6 +277,94 @@ describe('encrypted dispatch receiver and the shared actual-start journal', () =
     await Effect.runPromise(f.receiver()({ id: next.requestId, frame: next.frameHex }));
     expect(f.offers()).toBe(2);
   });
+
+  it('atomically reserves shared pending slots across concurrent transports and frees pending responses across receivers', async () => {
+    const f = fixture();
+    const journal = f.receipts;
+    const genesis = Buffer.from(f.ledger.context.genesis.toBytes()).toString('hex');
+    const dummyReq = (id: string) => ({
+      genesis,
+      workspaceId: f.workspaceId,
+      targetMachineId: f.machineId,
+      requestId: id,
+      requester: '22'.repeat(32),
+      expiresAt: Date.now() + 60_000,
+      frame: new Uint8Array([1]),
+    });
+    for (let i = 0; i < 31; i++) {
+      expect(journal.reservePendingSlot(dummyReq(`slot-${i}`))).not.toBeNull();
+    }
+    const req32 = await Effect.runPromise(
+      f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: 'turn-32' })
+    );
+    const req33 = await Effect.runPromise(
+      f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: 'turn-33' })
+    );
+    const gate = Promise.withResolvers<void>();
+    const firstEntered = Promise.withResolvers<void>();
+    let offered = 0;
+    const makeConcurrentReceiver = () =>
+      makeEncryptedRpcReceiver({
+        workspaceId: f.workspaceId,
+        genesis,
+        machineId: f.machineId,
+        native: f.nativeReceiver,
+        journal: () => journal,
+        authorize: () => Effect.succeed({ _tag: 'Authorized' as const, isCurrent: () => true }),
+        isOpen: () => true,
+        offer: async () => {
+          offered++;
+          firstEntered.resolve();
+          await gate.promise;
+          return f.ack;
+        },
+      });
+    const rA = makeConcurrentReceiver();
+    const rB = makeConcurrentReceiver();
+    const sink = { deliver: async () => undefined };
+    const p32 = Effect.runPromise(rA({ id: req32.requestId, frame: req32.frameHex }, sink));
+    await firstEntered.promise;
+    await Effect.runPromise(rB({ id: req32.requestId, frame: req32.frameHex }, sink));
+    await Effect.runPromise(rB({ id: req33.requestId, frame: req33.frameHex }, sink));
+    gate.resolve();
+    await p32;
+    expect(offered).toBe(1);
+
+    for (let i = 0; i < 31; i++) {
+      journal.releasePendingSlot(dummyReq(`slot-${i}`));
+    }
+    const reqShared = await Effect.runPromise(
+      f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: 'turn-shared-resp' })
+    );
+    let failRetainOnce = true;
+    const origRetain = journal.retainResponse.bind(journal);
+    vi.spyOn(journal, 'retainResponse').mockImplementation((permit, entry) => {
+      if (failRetainOnce) {
+        failRetainOnce = false;
+        throw new Error('sqlite_busy');
+      }
+      return origRetain(permit, entry);
+    });
+    const r1 = makeConcurrentReceiver();
+    const r2 = makeConcurrentReceiver();
+    await expect(
+      Effect.runPromise(r1({ id: reqShared.requestId, frame: reqShared.frameHex }, sink))
+    ).rejects.toThrow('sqlite_busy');
+    let deliveredByR2 = 0;
+    await Effect.runPromise(
+      r2(
+        { id: reqShared.requestId, frame: reqShared.frameHex },
+        {
+          deliver: async () => {
+            deliveredByR2++;
+          },
+        }
+      )
+    );
+    expect(deliveredByR2).toBe(1);
+    expect(offered).toBe(2);
+    expect(journal.hasPendingAckCapacity()).toBe(true);
+  });
 });
 
 /** Deterministic stream I/O seam with explicit append/read signals; no timer or socket. */

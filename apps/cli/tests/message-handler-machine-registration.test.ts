@@ -258,7 +258,7 @@ describe('MessageHandler machine registration', () => {
               e2eeRoostHistory: 1,
             }
           : {}),
-        previewControl: 1,
+        previewControl: 2,
         previewStopProcess: 1,
         androidEmulator: 1,
         androidEmulatorQuality: 1,

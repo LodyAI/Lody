@@ -427,6 +427,7 @@ export function PermissionPrompt({
         {options.map((option) => (
           <Menu.Item
             key={option.optionId}
+            data-testid={`permission-option-${option.optionId}`}
             data-tone={resolvePermissionOptionTone(option)}
             onClick={() => onSelect(option.optionId)}
           >
@@ -468,6 +469,7 @@ export function PermissionPrompt({
           disabled={disabled}
           title={description ?? undefined}
           aria-keyshortcuts={main.optionId === dismissOptionId ? 'Escape' : undefined}
+          data-testid={`permission-option-${main.optionId}`}
           data-tone={resolvePermissionOptionTone(main)}
           onClick={() => onSelect(main.optionId)}
         >
@@ -500,6 +502,7 @@ export function PermissionPrompt({
     <div
       ref={cardRef}
       role="group"
+      data-testid="permission-request-card"
       tabIndex={-1}
       aria-label={heading}
       onKeyDown={handleKeyDown}

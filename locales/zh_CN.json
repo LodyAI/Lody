@@ -7803,5 +7803,21 @@
   "sessions.systemNotices.agentSwitched.message": "已切换 Agent：{{from}} → {{to}}",
   "sessions.systemNotices.agentSwitched.messageToOnly": "已切换 Agent 至 {{to}}",
   "sessions.systemNotices.agentSwitched.messageFallback": "已切换 Agent",
-  "sessions.systemNotices.agentSwitched.truncatedSuffix": "（较早历史因长度限制已截断）"
+  "sessions.systemNotices.agentSwitched.truncatedSuffix": "（较早历史因长度限制已截断）",
+  "settings.nativeEngine.label": "实验：原生引擎",
+  "settings.nativeEngine.helperCloud": "这台电脑上的加密工作区通过原生引擎同步。",
+  "settings.nativeEngine.helperLocal": "这台电脑上的工作区数据由原生引擎存储。",
+  "settings.nativeEngine.environment": "已由环境变量设置。",
+  "settings.nativeEngine.restartPending": "重启 Lody 后生效。",
+  "settings.nativeEngine.restartNote": "更改在重启 Lody 后生效。",
+  "settings.nativeEngine.restart": "立即重启",
+  "settings.nativeEngine.remote": "Lody 已暂时关闭。",
+  "nativeEngine.remoteDisabled.title": "重启 Lody 以完成关闭原生引擎",
+  "nativeEngine.remoteDisabled.description": "Lody 关闭了实验性原生引擎。数据都会保留，重启后切回原来的路径。",
+  "bugReport.nativeDiagnosticsInclude": "附带原生引擎诊断",
+  "bugReport.nativeDiagnosticsHint": "只有计数、事件距今的分钟数和状态，不含内容、密钥、token 或 ID。下面就是实际发送的内容。",
+  "bugReport.nativeDiagnosticsPreview": "查看将要发送的内容",
+  "bugReport.nativeDiagnosticsUploading": "原生引擎诊断正在上传，可以关闭此窗口。",
+  "bugReport.nativeDiagnosticsFailed": "报告已保存，但原生引擎诊断没能附上。请重试上传。",
+  "bugReport.nativeDiagnosticsUploaded": "原生引擎诊断已上传。"
 }

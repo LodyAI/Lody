@@ -29,6 +29,48 @@ const CacheRecord = z
   .object({ version: z.string(), archiveSha256: z.string(), executableSha256: z.string() })
   .strict();
 
+type FileStamp = {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  ino: number;
+};
+
+type VerifiedInstallEntry = {
+  version: string;
+  archiveSha256: string;
+  executable: FileStamp;
+  notices: FileStamp;
+  complete: FileStamp;
+};
+
+const verifiedInstalls = new Map<string, VerifiedInstallEntry>();
+
+async function readFileStamp(filePath: string): Promise<FileStamp | null> {
+  try {
+    const info = await lstat(filePath);
+    if (!info.isFile()) return null;
+    return {
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      ctimeMs: info.ctimeMs,
+      ino: info.ino,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sameFileStamp(left: FileStamp | null, right: FileStamp): boolean {
+  return (
+    left !== null &&
+    left.size === right.size &&
+    left.mtimeMs === right.mtimeMs &&
+    left.ctimeMs === right.ctimeMs &&
+    left.ino === right.ino
+  );
+}
+
 async function hashFile(file: string, signal: AbortSignal): Promise<string> {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(file, { signal })) hash.update(chunk);
@@ -63,6 +105,8 @@ export async function ensureCloudflaredBinary(options: {
   const installDir = join(versionRoot, platform);
   const executable = platform.startsWith('win32-') ? 'cloudflared.exe' : 'cloudflared';
   const command = join(installDir, executable);
+  const noticesPath = join(installDir, 'THIRD_PARTY_NOTICES.txt');
+  const completePath = join(installDir, 'complete.json');
   const channel = new URL(options.runtimeBaseUrl);
   if (!['https:', 'http:'].includes(channel.protocol) || channel.username || channel.password) {
     throw new Error('Invalid runtime artifact channel');
@@ -71,6 +115,27 @@ export async function ensureCloudflaredBinary(options: {
     `/api/runtimes/cloudflared/${version}/${platform}/${artifact.fileName}`,
     channel
   );
+  const cachedEntry = verifiedInstalls.get(command);
+  if (
+    cachedEntry &&
+    cachedEntry.version === version &&
+    cachedEntry.archiveSha256 === artifact.sha256
+  ) {
+    options.signal.throwIfAborted();
+    const [exeStamp, noticesStamp, completeStamp] = await Promise.all([
+      readFileStamp(command),
+      readFileStamp(noticesPath),
+      readFileStamp(completePath),
+    ]);
+    if (
+      sameFileStamp(exeStamp, cachedEntry.executable) &&
+      sameFileStamp(noticesStamp, cachedEntry.notices) &&
+      sameFileStamp(completeStamp, cachedEntry.complete)
+    ) {
+      return command;
+    }
+    verifiedInstalls.delete(command);
+  }
   return fileLocksLegacy.withLock(
     `cloudflared-${version}-${platform}`,
     async () => {
@@ -83,9 +148,7 @@ export async function ensureCloudflaredBinary(options: {
         }
       );
       if (installed) {
-        const record = CacheRecord.parse(
-          JSON.parse(await readFile(join(installDir, 'complete.json'), 'utf8'))
-        );
+        const record = CacheRecord.parse(JSON.parse(await readFile(completePath, 'utf8')));
         if (
           record.version !== version ||
           record.archiveSha256 !== artifact.sha256 ||
@@ -95,10 +158,24 @@ export async function ensureCloudflaredBinary(options: {
             'Cached cloudflared integrity check failed; remove its versioned cache and retry'
           );
         }
-        if ((await readFile(join(installDir, 'THIRD_PARTY_NOTICES.txt'), 'utf8')) !== noticeText) {
+        if ((await readFile(noticesPath, 'utf8')) !== noticeText) {
           throw new Error(
             'Cached cloudflared notices do not match the bundled release; remove its versioned cache and retry'
           );
+        }
+        const [exeStamp, noticesStamp, completeStamp] = await Promise.all([
+          readFileStamp(command),
+          readFileStamp(noticesPath),
+          readFileStamp(completePath),
+        ]);
+        if (exeStamp && noticesStamp && completeStamp) {
+          verifiedInstalls.set(command, {
+            version,
+            archiveSha256: artifact.sha256,
+            executable: exeStamp,
+            notices: noticesStamp,
+            complete: completeStamp,
+          });
         }
         return command;
       }
@@ -168,6 +245,20 @@ export async function ensureCloudflaredBinary(options: {
         signal.throwIfAborted();
         // No overwrite/repair fallback: incomplete or corrupt existing caches are explicit errors.
         await rename(unpacked, installDir);
+        const [exeStamp, noticesStamp, completeStamp] = await Promise.all([
+          readFileStamp(command),
+          readFileStamp(noticesPath),
+          readFileStamp(completePath),
+        ]);
+        if (exeStamp && noticesStamp && completeStamp) {
+          verifiedInstalls.set(command, {
+            version,
+            archiveSha256: artifact.sha256,
+            executable: exeStamp,
+            notices: noticesStamp,
+            complete: completeStamp,
+          });
+        }
         return command;
       } finally {
         await rm(scratch, { recursive: true });

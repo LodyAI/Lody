@@ -22,6 +22,7 @@ import {
   LedgerPinStore,
   SubmissionJournal,
   LedgerFeedSource,
+  LedgerJoinSource,
   LedgerLog,
   LedgerViewSource,
   DeviceIdentity,
@@ -124,6 +125,7 @@ export function personalCloudHostPorts(
         genesisRecordHex: options.offer.genesisRecordHex,
         client: options.client,
         currentAccount: options.currentAccount,
+        ...(options.snapshotRoutes ? { snapshotRoutes: options.snapshotRoutes } : {}),
         replacement: (request) =>
           Effect.gen(function* () {
             // Select proof shape from the retained installation, never an authorization verdict.
@@ -174,6 +176,7 @@ export function personalCloudHostPorts(
                       Layer.succeed(LedgerPinStore, pins),
                       Layer.succeed(SubmissionJournal, Context.get(business, SubmissionJournal)),
                       Layer.succeed(LedgerFeedSource, remote.source),
+                      Layer.succeed(LedgerJoinSource, remote.join),
                       Layer.succeed(LedgerLog, remote.log)
                     )
                   )

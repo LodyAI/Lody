@@ -304,7 +304,9 @@ jobs:
       matrix:
         include:
           - os: macos-15
-            target: mac
+            target: mac-arm64
+          - os: macos-15
+            target: mac-x64
           - os: windows-2022
             target: win
           - os: ubuntu-latest
@@ -334,7 +336,15 @@ jobs:
           # Windows hard links can make tsc resolve a package file to its store path,
           # breaking that file's relative imports; copy packages there instead.
           npm_config_package_import_method: ${{ runner.os == 'Windows' && 'copy' || 'auto' }}
-        run: corepack pnpm install --frozen-lockfile --prefer-offline
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "${TARGET}" == "win" || "${TARGET}" == "linux-arm64" ]]; then
+            corepack pnpm install --frozen-lockfile --prefer-offline
+          else
+            corepack pnpm --filter '{./apps/electron}...' --filter '{./apps/cli}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
+          fi
       - name: Export frozen identity
         id: identity
         run: |
@@ -372,13 +382,13 @@ jobs:
           bun-version: 1.4.4
         if: steps.cached.outputs.id == '0'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || matrix.target == 'mac')
+        if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || startsWith(matrix.target, 'mac'))
         with:
           artifact-ids: ${{ needs.compile-desktop.outputs.artifact-id }}
           path: desktop-compilation
           merge-multiple: true
       - name: Restore desktop bundles and stage native CLI dependencies
-        if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || matrix.target == 'mac')
+        if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || startsWith(matrix.target, 'mac'))
         run: |
           (cd desktop-compilation && shasum -a 256 -c desktop-compilation.sha256)
           tar -xzf desktop-compilation/desktop-compilation.tar.gz
@@ -387,7 +397,7 @@ jobs:
         if: steps.cached.outputs.id == '0' && (matrix.target == 'win' || matrix.target == 'linux-arm64')
         run: corepack pnpm --dir apps/electron build
       - name: Package native Windows and Linux installers
-        if: steps.cached.outputs.id == '0' && matrix.target != 'mac'
+        if: steps.cached.outputs.id == '0' && !startsWith(matrix.target, 'mac')
         env:
           TARGET: ${{ matrix.target }}
           SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
@@ -395,13 +405,14 @@ jobs:
           corepack pnpm --dir apps/electron "package:nightly:${TARGET}"
           node apps/electron/nightly-artifacts.mjs stage "$TARGET" candidate/candidate.json release-assets
       - name: Prepare macOS Passkey credentials and native addons (nightly)
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
         shell: bash
         env:
           MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64 }}
           CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           LODY_PASSKEY_EXPECTED_APP_ID: YTRMX32C99.ai.lody.desktop.nightly
+          LODY_PASSKEY_ARCHES: ${{ matrix.target == 'mac-arm64' && 'arm64' || 'x64' }}
         run: |
           set -euo pipefail
           if [[ -z "${MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64:-}" ]]; then
@@ -410,7 +421,7 @@ jobs:
           fi
           bash .github/scripts/prepare-macos-passkey.sh
       - name: Package, sign and notarize on macOS
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
         shell: bash
         env:
           SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
@@ -420,6 +431,7 @@ jobs:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          PACKAGE_SCRIPT: ${{ matrix.target == 'mac-arm64' && 'package:nightly:mac:arm64' || 'package:nightly:mac:x64' }}
         run: >
           set -euo pipefail
 
@@ -438,12 +450,13 @@ jobs:
           unset APPLE_API_KEY_P8
 
           APPLE_API_KEY="${key_file}" bash .github/scripts/observe-macos-build.sh corepack pnpm --dir
-          apps/electron package:nightly:mac
+          apps/electron run "${PACKAGE_SCRIPT}"
       - name: Verify signed and notarized macOS archives
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
         shell: bash
         env:
           NIGHTLY_VERSION: ${{ steps.identity.outputs.version }}
+          LODY_PASSKEY_ARCHES: ${{ matrix.target == 'mac-arm64' && 'arm64' || 'x64' }}
         run: |
           set -euo pipefail
           if [[ "${LODY_ENABLE_PASSKEY:-}" == "1" ]]; then
@@ -456,7 +469,7 @@ jobs:
           fi
           verify_dir="$(mktemp -d "${RUNNER_TEMP}/nightly-signature.XXXXXX")"
           trap 'rm -rf "${verify_dir}"' EXIT
-          for arch in arm64 x64; do
+          for arch in ${LODY_PASSKEY_ARCHES}; do
             archive="apps/electron/dist/Lody-${NIGHTLY_VERSION}-${arch}-nightly.zip"
             app="${verify_dir}/${arch}/Lody Nightly.app"
             ditto -x -k "${archive}" "${verify_dir}/${arch}"
@@ -465,9 +478,10 @@ jobs:
             xcrun stapler validate "${app}"
           done
       - name: Sign arm64 Sparkle feed and deltas
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && matrix.target == 'mac-arm64'
         uses: ./.github/actions/generate-sparkle-appcast
         with:
+          delta-compression: lzfse
           appcast-url: ${{ steps.identity.outputs.update-url }}/arm64/appcast.xml
           archive-dir: ${{ runner.temp }}/nightly-sparkle-arm64
           dist-dir: apps/electron/dist
@@ -480,9 +494,10 @@ jobs:
           current-version: ${{ steps.identity.outputs.version }}
           current-build-version: ${{ steps.identity.outputs.native-version }}
       - name: Sign x64 Sparkle feed and deltas
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && matrix.target == 'mac-x64'
         uses: ./.github/actions/generate-sparkle-appcast
         with:
+          delta-compression: lzfse
           appcast-url: ${{ steps.identity.outputs.update-url }}/x64/appcast.xml
           archive-dir: ${{ runner.temp }}/nightly-sparkle-x64
           dist-dir: apps/electron/dist
@@ -497,7 +512,7 @@ jobs:
       - name: Stage and verify signed macOS assets
         env:
           SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
-        if: steps.cached.outputs.id == '0' && matrix.target == 'mac'
+        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
         run: node apps/electron/nightly-artifacts.mjs stage ${{ matrix.target }} candidate/candidate.json release-assets
       - name: Verify cached release assets
         env:
@@ -507,6 +522,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.cached.outputs.id == '0'
         with:
+          compression-level: 0
           name: nightly-build-${{ github.run_id }}-${{ matrix.target }}
           path: release-assets/
           if-no-files-found: error
@@ -651,6 +667,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.cached.outputs.id == '0'
         with:
+          compression-level: 0
           name: nightly-build-${{ github.run_id }}-android
           path: release-assets/
           if-no-files-found: error
@@ -717,8 +734,12 @@ jobs:
           path: candidate
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: nightly-build-${{ github.run_id }}-mac
-          path: release-assets/mac
+          name: nightly-build-${{ github.run_id }}-mac-arm64
+          path: release-assets/mac-arm64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nightly-build-${{ github.run_id }}-mac-x64
+          path: release-assets/mac-x64
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nightly-build-${{ github.run_id }}-win

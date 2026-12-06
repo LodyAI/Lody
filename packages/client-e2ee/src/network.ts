@@ -217,6 +217,11 @@ export const accessRefusal = (error: unknown): E2eeAccessRefusal | null =>
   error.cause instanceof E2eeAccessRefusal
     ? error.cause
     : null;
+export type SnapshotRoutesConfig = {
+  readonly origin: string;
+  readonly sessionToken: () => Effect.Effect<string | null, unknown>;
+  readonly fetch?: typeof fetch;
+};
 export type PersonalCloudConnection = {
   /** Already authenticated product client. The session owner retains and retires it. */
   readonly client: {
@@ -234,6 +239,7 @@ export type PersonalCloudConnection = {
     ): Promise<FunctionReturnType<A>>;
   };
   readonly remoteMachineEndpoints?: { deploymentUrl: string; ingressUrl: string };
+  readonly snapshotRoutes?: SnapshotRoutesConfig;
   readonly currentAccount: () => Effect.Effect<string | null, unknown>;
 };
 
@@ -419,7 +425,7 @@ export function makePersonalCloudNetwork(
     let fixed: z.infer<typeof checkpoint> | undefined;
     let count = 0,
       size = 0;
-    for (let i = 0; i < 256; i++) {
+    while (true) {
       const page = yield* history({
         ...(credential ? { credential } : {}),
         ...(cursor ? { cursor } : { fromIndex: 0 }),
@@ -442,7 +448,6 @@ export function makePersonalCloudNetwork(
       if (!page.recordsHex.length || page.nextCursor === cursor) return yield* failure();
       cursor = page.nextCursor;
     }
-    return yield* failure();
   });
   const remote: PersonalHostRemote['Service'] = {
     accountId: scope.accountId,
@@ -566,7 +571,14 @@ export function makePersonalCloudNetwork(
   } => {
     let inline: z.infer<typeof historyPage> | undefined;
     let lastRead: z.infer<typeof historyPage> | undefined;
-    let pendingCursor: { position: string; cursor: string } | undefined;
+    let pendingCursor:
+      | {
+          readonly position: string;
+          readonly cursor: string;
+          readonly checkpoint: { readonly headHash: string; readonly length: number };
+          readonly expectedStart: number;
+        }
+      | undefined;
     type ActiveDownload =
       | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
           readonly exhausted: false;
@@ -601,10 +613,11 @@ export function makePersonalCloudNetwork(
             const matched =
               page &&
               (bootstrap || offset.startsWith(`p1:${scope.workspaceId}:${page.startIndex}:`));
-            const continuation =
+            const activeContinuation =
               !matched && pendingCursor && pendingCursor.position === offset
-                ? pendingCursor.cursor
+                ? pendingCursor
                 : undefined;
+            const continuation = activeContinuation?.cursor;
             const requestLimit =
               options?.maxRecords !== undefined
                 ? Math.min(E2EE_HISTORY_MAX_PAGE_RECORDS, options.maxRecords)
@@ -634,18 +647,54 @@ export function makePersonalCloudNetwork(
                 if (requestLimit !== undefined && value.recordsHex.length > requestLimit) {
                   return Effect.fail(new LedgerFeedError({ code: 'read-too-large' }));
                 }
+                const checkpointHead = Bytes.recordHash(raw(value.checkpoint.headHash));
+                const endIndex = value.startIndex + value.recordsHex.length;
+                if (
+                  Result.isFailure(checkpointHead) ||
+                  !Number.isSafeInteger(value.startIndex) ||
+                  value.startIndex < 0 ||
+                  !Number.isSafeInteger(value.checkpoint.length) ||
+                  value.checkpoint.length < endIndex
+                ) {
+                  pendingCursor = undefined;
+                  return Effect.fail(new LedgerFeedError({ code: 'invalid-frame' }));
+                }
+                if (
+                  activeContinuation &&
+                  (value.checkpoint.headHash !== activeContinuation.checkpoint.headHash ||
+                    value.checkpoint.length !== activeContinuation.checkpoint.length ||
+                    value.startIndex !== activeContinuation.expectedStart)
+                ) {
+                  pendingCursor = undefined;
+                  return Effect.fail(new LedgerFeedError({ code: 'conflict' }));
+                }
+                if ((value.nextCursor === null) !== (endIndex === value.checkpoint.length)) {
+                  pendingCursor = undefined;
+                  return Effect.fail(new LedgerFeedError({ code: 'conflict' }));
+                }
+                const decoded = bootstrap
+                  ? [verifiedGenesisRecord!.slice(), ...value.recordsHex.map(raw)]
+                  : value.recordsHex.map(raw);
                 lastRead = value;
                 pendingCursor =
                   value.nextCursor !== null
-                    ? { position: value.position, cursor: value.nextCursor }
+                    ? {
+                        position: value.position,
+                        cursor: value.nextCursor,
+                        checkpoint: value.checkpoint,
+                        expectedStart: endIndex,
+                      }
                     : undefined;
                 return Effect.succeed({
                   requestOffset: offset,
                   nextOffset: value.position,
-                  records: bootstrap
-                    ? [verifiedGenesisRecord!.slice(), ...value.recordsHex.map(raw)]
-                    : value.recordsHex.map(raw),
+                  records: decoded,
                   upToDate: value.nextCursor === null,
+                  startIndex: bootstrap ? 0 : value.startIndex,
+                  checkpoint: {
+                    head: checkpointHead.success,
+                    length: value.checkpoint.length,
+                  },
                 });
               })
             );
@@ -717,8 +766,10 @@ export function makePersonalCloudNetwork(
             let cursor: string | undefined;
             let fixed: z.infer<typeof checkpoint> | undefined;
             let size = 0;
-            for (let i = 0; i < 256; i++) {
-              const hint = i === 0 && inline?.startIndex === base.length ? inline : undefined;
+            let pageIndex = 0;
+            while (true) {
+              const hint =
+                pageIndex === 0 && inline?.startIndex === base.length ? inline : undefined;
               const page =
                 hint ??
                 (yield* history({
@@ -736,7 +787,7 @@ export function makePersonalCloudNetwork(
               if (base.length + records.length > fixed.length) return yield* failure();
               if (page.nextCursor === null) {
                 // The session's normal feed refresh consumes and verifies this page too.
-                if (i === 0) inline = page;
+                if (pageIndex === 0) inline = page;
                 return {
                   records,
                   checkpoint: {
@@ -745,9 +796,10 @@ export function makePersonalCloudNetwork(
                   },
                 };
               }
+              if (!page.recordsHex.length || page.nextCursor === cursor) return yield* failure();
               cursor = page.nextCursor;
+              pageIndex++;
             }
-            return yield* failure();
           }).pipe(Effect.mapError(() => new LedgerLogError({}))),
         read: (anchor) => {
           if (!anchor.equals(scope.genesis)) return Effect.fail(new LedgerLogError({}));

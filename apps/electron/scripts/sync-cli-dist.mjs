@@ -6,8 +6,10 @@ import {
   installEmbeddedNodePtyBinding,
   installEmbeddedKeyringBinding,
   installEmbeddedEsbuildBinary,
+  installEmbeddedNativeRepoEngineBinding,
   installEmbeddedRoostBinding,
   installEmbeddedSqliteBinding,
+  installSorbetTargetBinaries,
   stageCliRuntimePackages
 } from './cli-native-deps.mjs'
 
@@ -69,10 +71,12 @@ writeCliPackageMetadata()
 // per packaging target (mac release builds both arm64 and x64).
 fs.rmSync(path.resolve(__dirname, '../resources/roost'), { recursive: true, force: true })
 stageCliRuntimePackages()
+installSorbetTargetBinaries({ platform: process.platform, arch: process.arch })
 installEmbeddedSqliteBinding({ platform: process.platform, arch: process.arch })
 installEmbeddedNodePtyBinding({ platform: process.platform, arch: process.arch })
 installEmbeddedKeyringBinding({ platform: process.platform, arch: process.arch })
 installEmbeddedEsbuildBinary({ platform: process.platform, arch: process.arch })
+installEmbeddedNativeRepoEngineBinding({ platform: process.platform, arch: process.arch })
 installEmbeddedRoostBinding({ platform: process.platform, arch: process.arch })
 
 console.log(`Synced CLI dist to ${destDir}`)

@@ -399,6 +399,17 @@ export interface E2eeWorkspaceRuntime
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
   ): Promise<string>;
+  signForkClaimResolution?(
+    workspaceId: string,
+    input: {
+      readonly targetMachineDeviceIdHex: string;
+      readonly conflictSignerDeviceIdHex: string;
+      readonly conflictPosition: number;
+      readonly localHeadHex: string;
+      readonly claimedHeadHex: string;
+      readonly requestIdHex?: string;
+    }
+  ): Promise<{ readonly envelopeHex: string }>;
   /**
    * Optional iroh route (desktop main with relays and the native module). `irohReady`
    * reports a live connection to the machine's ledger device and starts one when

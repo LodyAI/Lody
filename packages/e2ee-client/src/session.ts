@@ -33,8 +33,10 @@ import {
   decodeRecord,
   hashRecordBytes,
   hasVerifiedRecordHash,
+  hasVerifiedTip,
   historicalDeviceIdentity,
   checkLedgerCommand,
+  isCheckpointPosition,
   prepareLedgerCommand,
   signLedgerRecord,
   deviceIdOf,
@@ -180,6 +182,7 @@ function makeSessionReadCycle() {
 }
 export interface OpenPersonalSessionOptions {
   readonly recovered?: readonly (readonly [number, Bytes.EpochKey])[];
+  readonly requiredTip?: import('@lody/e2ee-core').LedgerTip;
   readonly preopened?: {
     readonly identity: Effect.Success<ReturnType<typeof openPreparedIdentity>>;
     readonly scope: Scope.Closeable;
@@ -440,7 +443,16 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       if (pending.record) yield* ownRecord(pending.record);
     });
     // Readable ledger precedes lazy acquisition of every key store/backend.
-    yield* ledger();
+    let openedView = yield* ledger();
+    if (options.requiredTip) {
+      if (openedView.length < options.requiredTip.length) {
+        yield* sync.refresh();
+        openedView = yield* ledger();
+      }
+      if (!Result.getOrElse(hasVerifiedTip(openedView, options.requiredTip), () => false))
+        return yield* fail('conflict');
+      yield* Effect.fromResult(assertPersonalAdmission(prepared.binding, request, openedView));
+    }
     const fibers = yield* Scope.provide(FiberSet.make(), operationsScope),
       serial = yield* Semaphore.make(1),
       recoverySerial = yield* Semaphore.make(1);
@@ -1447,8 +1459,12 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         run(
           Effect.gen(function* () {
             const port = yield* membersPort();
-            const view = yield* admitted(),
-              state = view.inspectState(),
+            let view = yield* admitted();
+            if (isCheckpointPosition(view.length)) {
+              yield* serialRound(control.appendDuePrefix());
+              view = yield* admitted();
+            }
+            const state = view.inspectState(),
               own = state.devices.get(selfDevice);
             const role = own && state.members.get(toHex(own.membershipId.toBytes()))?.role;
             if (own?.kind !== 'personal' || (role !== 'owner' && role !== 'admin'))

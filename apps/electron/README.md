@@ -90,7 +90,8 @@ to opt the renderer and the bundled daemon's presence and durable rooms into
 Streams WebSocket. An unset
 flag defaults to off. For compatibility, the Cloud build still accepts
 `VITE_LORO_STREAMS_WS_ENABLED` when the primary flag is absent. For a standalone
-daemon, set `LODY_LORO_STREAMS_WS_ENABLED=1` when starting it.
+daemon, set `LODY_LORO_STREAMS_WS_ENABLED=1` when starting it. The same value moves the
+native engine's encrypted rooms to SSE when it is off.
 
 Nightly candidates freeze the `LodyAI/Lody` main commit as `sourceSha`. Exported
 build values use `LODY_SOURCE_SHA`, `LODY_NIGHTLY_BUILD_NUMBER`,

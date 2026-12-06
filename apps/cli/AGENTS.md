@@ -37,6 +37,7 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
 - The CLI defaults to local; explicit `LODY_PLATFORM=cloud` consumes caller deployment values without dotenv discovery. It must
 
   never initialize telemetry in local mode even if PostHog env vars are set.
+
 - INVARIANT: the dev output layout must match production's — `index.js` plus flat sibling
   `claude-acp.js` / `codex-acp.js` / `*-worker.js` — because worker owners resolve their child by
   FILENAME next to `import.meta.url`. Keep npm packages external by ABSOLUTE path, keep
@@ -63,6 +64,9 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
   separator — shape decides, never `process.platform` — since `dotlodyPath` crosses machines and
   two spellings of one dir never match
   ([note](../../.agents/notes/implemented/bug-fix/2026-09-14-lody-data-dir-path-root.md)).
+- Launch local CLI tests with a disposable `HOME`. Fixtures that touch installation state
+  must inject a temporary directory and reject any resolved path outside it before disk I/O.
+  For default-path behavior, mock `os.homedir()` directly instead of stubbing only `HOME`.
 
 ## Coding rules
 

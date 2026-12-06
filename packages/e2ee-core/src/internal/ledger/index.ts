@@ -76,6 +76,8 @@ export {
   verifyDeviceControlSignature,
   verifiedRecordLength,
   checkpointDigestOfView,
+  classifyLedgerClaim,
+  type LedgerClaimClassification,
 } from './replay';
 export {
   EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES,

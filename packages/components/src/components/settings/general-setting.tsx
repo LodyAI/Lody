@@ -26,6 +26,7 @@ import { usePlatformCapability } from '@lody/platform/react';
 import { CompactRow, CompactSection } from './compact-layout';
 import { settingContainerClass } from '.';
 import { DesktopAppearanceSettings } from './appearance-setting';
+import { NativeEngineSettingRow } from './native-engine-setting-row';
 import {
   getPushPermissionState,
   getPushSubscriptionOptedIn,
@@ -896,6 +897,7 @@ export function GeneralSettingsComponent() {
                     />
                   </CompactRow>
                   <CliDaemonSetting />
+                  <NativeEngineSettingRow />
                 </>
               ) : null}
               <CompactRow

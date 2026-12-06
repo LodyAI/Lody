@@ -122,7 +122,8 @@ export type SessionDocStore = {
   readonly roomId: string;
   /** Immutable history ownership selected from the session catalog. */
   readonly historyBackend: SessionHistoryBackendKind;
-  readonly doc: LoroDoc;
+  /** The local replica; absent for a remote document, which only main and the engine hold. */
+  readonly doc?: LoroDoc;
   readonly firstSynced: Promise<void>;
   acquireSync: () => () => void;
   getSyncState: () => RoomSyncState;
@@ -131,6 +132,12 @@ export type SessionDocStore = {
   subscribeHistorySync?: (listener: () => void) => () => void;
   getState: () => SessionDocState;
   setState: (updater: SessionDocUpdater) => void;
+  /**
+   * Commits a control-plane change and resolves with the document's frontiers
+   * after it. Present on remote documents, whose `setState` only schedules the
+   * commit; use `commitSessionState`, which also covers a local replica.
+   */
+  commitState?: (updater: SessionDocUpdater) => Promise<{ frontiers: unknown }>;
   subscribe: (listener: (state: SessionDocState) => void) => () => void;
   /** Windowed read access to the session's turns; see `lib/conversation-view`. */
   readonly history: ConversationView;
@@ -247,6 +254,8 @@ export type WorkspaceRuntime = {
   readonly streamsContent?: import('@lody/shared/workspace-streams-content').WorkspaceStreamsContent;
   readonly localDataScope?: import('../lib/e2ee-local-data').E2eeLocalDataScope;
   readonly shortcutRole?: { get(): 'read' | 'write'; subscribe(listener: () => void): () => void };
+  /** The runtime's rooms are owned by the native engine through main (desktop, behind its switch). */
+  readonly nativeEngine?: boolean;
   readonly cloudStreamsEnabled?: boolean;
   readonly streamsWebSocketEnabled?: boolean;
   readonly streamsWebSocketAuth?: NonNullable<
@@ -273,6 +282,11 @@ export type WorkspaceRuntime = {
    */
   isMachineRpcUnreachable?: (machineId: MachineId) => boolean;
   readonly repo: LoroRepo;
+  /**
+   * This machine's native engine owns the Machine Flock documents of this local-only
+   * workspace: a write persisted to the engine is the confirmed state, with no room to sync.
+   */
+  readonly engineOwnsMachineFlocks?: boolean;
   /** Read targets from the ready metadata source, independently of UI projection. */
   readSessionOperationTargets: (
     sessionId: SessionId,
@@ -769,6 +783,39 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     options?: { configId?: AgentConfigId }
   ) => Promise<MachinePiExtensionsResponse>;
+  requestMachineListForkConflicts?: (
+    targetMachineId: string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
+  requestMachineResolveForkClaim?: (input: {
+    readonly targetMachineId: string;
+    readonly targetMachineDeviceIdHex: string;
+    readonly conflictSignerDeviceIdHex: string;
+    readonly conflictPosition: number;
+    readonly localHeadHex: string;
+    readonly claimedHeadHex: string;
+    readonly requestIdHex?: string;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
+  resolveMachinePendingForkConflicts?: (
+    targetMachineId: string,
+    options?: {
+      readonly targetMachineDeviceIdHex?: string;
+      readonly conflicts?: ReadonlyArray<{
+        readonly conflictSignerDeviceId: string;
+        readonly conflictPosition: number;
+        readonly localHead: string;
+        readonly claimedHead: string;
+      }>;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    }
+  ) => Promise<{
+    readonly resolved: number;
+    readonly pendingOwnerConflicts: number;
+    readonly resumed: boolean;
+  }>;
   /**
    * The one `ios-simulator/control` Machine RPC. Local machines are reached
    * directly; remote ones with a preview-control proof for the exact command.

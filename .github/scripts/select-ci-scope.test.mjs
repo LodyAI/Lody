@@ -266,7 +266,7 @@ void test('16. locales seed components and electron with fan-out', () => {
 });
 
 void test('17. e2e only keeps check:quick', () => {
-  const scope = select(['e2e/src/steps/lifecycle.steps.ts']);
+  const scope = select(['e2e/src/specs/lifecycle.spec.ts']);
   assert.equal(scope.mode, 'affected');
   assert.equal(scope.runTests, false);
   assert.equal(scope.runTypecheck, false);
