@@ -1,4 +1,4 @@
-import { Effect, Exit, Result } from 'effect';
+import { Effect, Exit } from 'effect';
 import type * as Bytes from '../foundation/bytes';
 import { bytesEqual, copyBytes } from '../foundation/cbor';
 import { concat } from '../foundation/concat';

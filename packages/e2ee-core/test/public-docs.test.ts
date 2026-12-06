@@ -231,7 +231,7 @@ describe('package bundling and sideEffects', () => {
         {
           name: 'spy-providers',
           setup(builder) {
-            builder.onLoad({ filter: /(?:pq-signature|xwing-hpke)-wasm\.ts$/ }, (args) => ({
+            builder.onLoad({ filter: /(?:pq-signature|xwing-hpke)-wasm\.ts$/ }, () => ({
               contents: `
                 export const providePqSignatureWasmModule = (m) => globalThis.__provided.push('pq:' + m.__wasm);
                 export const provideXWingHpkeWasmModule = (m) => globalThis.__provided.push('xwing:' + m.__wasm);
