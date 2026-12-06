@@ -331,9 +331,16 @@ export function redactSensitiveTokens(text: string): string {
 
   output = output.replace(/\b(gh[pousr]_)([A-Za-z0-9]{20,})\b/g, '$1***');
   output = output.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, 'github_pat_***');
-  output = output.replace(/\b(xox[baprs]-|xapp-\d+-)[A-Za-z0-9_-]{10,}\b/g, '$1***');
   output = output.replace(
-    /\b(glpat-|npm_|pypi-|hf_|gsk_|lin_api_|dop_v1_|doo_v1_|rk_(?:live|test)_|whsec_)[A-Za-z0-9+/=_-]{20,}/g,
+    /\b(xox(?:[baprs]-|e(?:\.xox[bp])?-)|xapp-\d+-)[A-Za-z0-9_-]{10,}\b/g,
+    '$1***'
+  );
+  output = output.replace(
+    /\b([sr]k_(?:live|test)_|whsec_|gl(?:pat|ptt|dt|rt|oas|imt|ft|cbt|soat)-|npm_|pypi-|hf_|gsk_|xai-|pplx-|r8_|lin_api_|dop_v1_|doo_v1_|dor_v1_|sbp_|sb_secret_|pscale_(?:tkn|pw|oauth)_|vcp_|vca_|vck_|rnd_|napi_|re_|shpat_|shpca_|shppa_|shpss_|sq0atp-|sq0csp-|sntrys_|sntryu_|figd_|ntn_|dckr_pat_|rubygems_|fm2_|fo1_|GOCSPX-|ATBB|ATATT3xFfGF0)[A-Za-z0-9+/=_-]{16,}/g,
+    '$1***'
+  );
+  output = output.replace(
+    /\b(hvs\.|hvb\.|atlasv1\.|ya29\.)[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]+)*/g,
     '$1***'
   );
   output = output.replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, 'AIza***');
@@ -342,10 +349,17 @@ export function redactSensitiveTokens(text: string): string {
     /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
     '[REDACTED JWT]'
   );
+  output = output.replace(/\bPMAK-[0-9a-f]{24}-[0-9a-f]{34}\b/gi, 'PMAK-***');
+  output = output.replace(/\bAGE-SECRET-KEY-1[0-9A-Z]{40,}\b/gi, 'AGE-SECRET-KEY-***');
+  output = output.replace(/\b\d{8,12}:AA[A-Za-z0-9_-]{30,}\b/g, '[REDACTED TELEGRAM TOKEN]');
   output = output.replace(/\bBearer\s+[A-Za-z0-9\-_.~+/=]{20,}/gi, 'Bearer ***');
   output = output.replace(/\bBasic\s+[A-Za-z0-9+/=]{12,}/gi, 'Basic ***');
+  output = output.replace(
+    /\b((?:authorization\s*:\s*(?:token|api[-_]?key|bot)|x-api-key\s*:|x-auth-token\s*:|x-access-token\s*:|x-secret-key\s*:)\s*)([A-Za-z0-9\-_.~+/=]{12,})/gi,
+    '$1***'
+  );
   output = output.replace(/\bsk-[A-Za-z0-9_-]{20,}\b/g, 'sk-***');
-  output = output.replace(/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, '$1***');
+  output = output.replace(/\b(AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/g, '$1***');
   output = output.replace(
     /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]{1,16384}?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g,
     '[REDACTED PRIVATE KEY]'
@@ -365,6 +379,23 @@ export function redactSensitiveTokens(text: string): string {
       const { value, suffix } = trimTrailingUnmatchedDelimiters(rawMatch);
       const firstSlash = value.indexOf('/');
       return `${value.slice(0, firstSlash + 1)}***${suffix}`;
+    }
+  );
+  output = output.replace(
+    /(^|[\s,{;(])(["']?(?:[A-Za-z][A-Za-z0-9_-]{0,48}[_-])?(?:secret(?:_?access)?_?key|api_?key|api_?token|auth_?token|access_?token|refresh_?token|signing_?secret|client_?secret|webhook_?secret|private_?key|app_?secret|bot_?token|session_?secret|password|passwd)["']?\s*[:=]\s*["']?)([^\s'"`<>),;\]}]+)(["']?)/gi,
+    (full, lead: string, prefix: string, value: string, quote: string) => {
+      if (
+        value.length < 12 ||
+        value.includes('***') ||
+        value.includes('[REDACTED') ||
+        value.includes('://') ||
+        /^(?:\$|process\.env\.|import\.meta\.|env\.|os\.environ|config\.|vault:|op:\/\/)/i.test(
+          value
+        )
+      ) {
+        return full;
+      }
+      return `${lead}${prefix}***${quote}`;
     }
   );
 

@@ -938,6 +938,17 @@ describe('buildReplayPromptFromHistory', () => {
     });
 
     it('redacts path-bearing credential URLs (Slack, Discord, Telegram, Teams, Feishu, deploy hooks) and provider tokens without masking documentation links', () => {
+      const stripeLivePrefix = ['sk', 'live', ''].join('_');
+      const stripeTestPrefix = ['sk', 'test', ''].join('_');
+      const stripeRestrictedPrefix = ['rk', 'live', ''].join('_');
+      const stripeWebhookPrefix = ['whsec', ''].join('_');
+      const slackBotPrefix = ['xoxb', '123456789012', '123456789012', ''].join('-');
+      const slackRotatePrefix = `${['xoxe', 'xoxp'].join('.')}-1-`;
+      const gitlabPatPrefix = ['glpat', ''].join('-');
+      const gitlabTriggerPrefix = ['glptt', ''].join('-');
+      const telegramSecret = 'AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw';
+      const ageBody = '1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ';
+      const awsSecret = ['wJalrXUtnFEMI', 'K7MDENG', 'bPxRfiCYEXAMPLEKEY'].join('/');
       const secretMarkers = [
         'T00000000',
         'B00000000',
@@ -959,6 +970,16 @@ describe('buildReplayPromptFromHistory', () => {
         'GITLAB_SECRET_TOKEN_123456',
         'STRIPE_WEBHOOK_SECRET_123456',
         'abc+def/ghi=12345678901234==',
+        '51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz',
+        'SLACK_ROTATE_SECRET_123456',
+        'GITLAB_TRIGGER_SECRET_123456',
+        telegramSecret,
+        ageBody,
+        'RAW_HEADER_TOKEN_123456',
+        'RAW_X_API_KEY_123456',
+        awsSecret,
+        'cfRawTokenValue1234567890',
+        'raw_oauth_secret_0123456789',
       ];
       const text = [
         'Slack webhook: https://hooks.slack.com/services/T00000000/B00000000/SLACK_WEBHOOK_SECRET_111',
@@ -973,7 +994,13 @@ describe('buildReplayPromptFromHistory', () => {
         'Vercel hook: https://api.vercel.com/v1/integrations/deploy/prj_1/VERCEL_DEPLOY_SECRET_000',
         'IFTTT hook: https://maker.ifttt.com/trigger/evt/with/key/IFTTT_MAKER_KEY_111',
         'Mattermost hook: https://chat.company.example/hooks/8f9a1b2c3d4e5f6a7b8c9d0e1f',
-        'Tokens: xoxb-123456789012-123456789012-SLACK_BOT_TOKEN_999 glpat-GITLAB_SECRET_TOKEN_123456 whsec_STRIPE_WEBHOOK_SECRET_123456 Bearer abc+def/ghi=12345678901234==',
+        `Tokens: ${slackBotPrefix}SLACK_BOT_TOKEN_999 ${gitlabPatPrefix}GITLAB_SECRET_TOKEN_123456 ${stripeWebhookPrefix}STRIPE_WEBHOOK_SECRET_123456 Bearer abc+def/ghi=12345678901234==`,
+        `Stripe: ${stripeLivePrefix}51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz ${stripeTestPrefix}51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz ${stripeRestrictedPrefix}51NxYzAbCdEfGhIjKlMnOpQrStUvWxYz`,
+        `Other tokens: ${slackRotatePrefix}SLACK_ROTATE_SECRET_123456 ${gitlabTriggerPrefix}GITLAB_TRIGGER_SECRET_123456 ${['123456789', telegramSecret].join(':')} ${['AGE', 'SECRET', 'KEY', ageBody].join('-')}`,
+        'Headers: Authorization: Token RAW_HEADER_TOKEN_123456 X-API-Key: RAW_X_API_KEY_123456',
+        `Env: AWS_SECRET_ACCESS_KEY=${awsSecret} CLOUDFLARE_API_TOKEN="cfRawTokenValue1234567890"`,
+        'Json: {"client_secret": "raw_oauth_secret_0123456789"}',
+        'Code refs: OPENAI_API_KEY=$MY_LOCAL_ENV_VAR const key = process.env.STRIPE_SECRET_KEY',
         'Docs 1: https://api.slack.com/messaging/webhooks',
         'Docs 2: https://docs.github.com/en/webhooks/using-webhooks',
         'PR link: https://github.com/LodyAI/Lody/pull/3913',
@@ -997,20 +1024,37 @@ describe('buildReplayPromptFromHistory', () => {
         expect(res.promptText).toContain('https://maker.ifttt.com/***');
         expect(res.promptText).toContain('https://chat.company.example/***');
         expect(res.promptText).toContain('xoxb-*** glpat-*** whsec_*** Bearer ***');
+        expect(res.promptText).toContain('Stripe: sk_live_*** sk_test_*** rk_live_***');
+        expect(res.promptText).toContain('X-API-Key: ***');
+        expect(res.promptText).toContain('AWS_SECRET_ACCESS_KEY=***');
+        expect(res.promptText).toContain('CLOUDFLARE_API_TOKEN="***"');
+        expect(res.promptText).toContain('"client_secret": "***"');
+        expect(res.promptText).toContain('OPENAI_API_KEY=$MY_LOCAL_ENV_VAR');
+        expect(res.promptText).toContain('const key = process.env.STRIPE_SECRET_KEY');
         expect(res.promptText).toContain('https://api.slack.com/messaging/webhooks');
         expect(res.promptText).toContain('https://docs.github.com/en/webhooks/using-webhooks');
         expect(res.promptText).toContain('https://github.com/LodyAI/Lody/pull/3913');
         expect(res.promptText).toContain('https://registry.npmjs.org/@scope/pkg-name');
       }
 
-      const hugeWebhook = `HEAD_TAG https://hooks.slack.com/services/T00000000/B00000000/${'x'.repeat(80_000)}TAIL_WEBHOOK_SECRET`;
-      const splitResult = buildReplayPromptFromHistory({
-        mode: 'agent_switch',
-        history: [msg('u-huge-webhook', 'user', hugeWebhook)],
-      });
-      expect(splitResult.promptText).toContain('HEAD_TAG');
-      expect(splitResult.promptText).not.toContain('TAIL_WEBHOOK_SECRET');
-      expect(splitResult.stats.truncated).toBe(true);
+      const splitCases = [
+        `HEAD_TAG ${stripeLivePrefix}HEAD_STRIPE_SECRET_0123456789 ${'x '.repeat(40_000)}${stripeLivePrefix}TAIL_STRIPE_SECRET_0123456789`,
+        `HEAD_TAG ${stripeLivePrefix}${'x'.repeat(80_000)}TAIL_STRIPE_SECRET`,
+        `HEAD_TAG\nAWS_SECRET_ACCESS_KEY=${' '.repeat(60_000)}TAIL_AWS_ENV_SECRET_123456`,
+        `HEAD_TAG https://hooks.slack.com/services/T00000000/B00000000/${'x'.repeat(80_000)}TAIL_WEBHOOK_SECRET`,
+      ];
+      for (const hugeSecret of splitCases) {
+        for (const splitResult of runBothCrossProviderModes([
+          msg('u-huge-secret', 'user', hugeSecret),
+        ])) {
+          expect(splitResult.promptText).toContain('HEAD_TAG');
+          expect(splitResult.promptText).not.toContain('HEAD_STRIPE_SECRET_0123456789');
+          expect(splitResult.promptText).not.toContain('TAIL_STRIPE_SECRET');
+          expect(splitResult.promptText).not.toContain('TAIL_AWS_ENV_SECRET_123456');
+          expect(splitResult.promptText).not.toContain('TAIL_WEBHOOK_SECRET');
+          expect(splitResult.stats.truncated).toBe(true);
+        }
+      }
     });
   });
 });
