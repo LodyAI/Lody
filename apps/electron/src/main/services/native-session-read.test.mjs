@@ -97,6 +97,45 @@ void test('main admits only Sessions the session read rules make visible to this
   await read('schedule-anything')
 })
 
+void test('main applies the same session read and edit rules to plaintext cloud workspaces', async () => {
+  const cloudAccess = (visibility = {}, change = {}) => ({
+    kind: 'cloud',
+    accountId: 'me',
+    mayWrite: true,
+    readWorkspaceVisibility: async () => ({
+      visibleMachineIds: new Set(['a']),
+      ownedMachineIds: new Set(['a']),
+      visibleProjectKeys: new Set(),
+      readSharedSessions: new Map(),
+      ...visibility
+    }),
+    ...change
+  })
+  const cloudRead = (docId, visibility, change) =>
+    authorizeNativeSessionAccess(cloudAccess(visibility, change), meta, 'ws', docId, 'read')
+  const cloudWrite = (docId, visibility, change) =>
+    authorizeNativeSessionAccess(cloudAccess(visibility, change), meta, 'ws', docId, 'write')
+
+  await cloudRead('session-mine')
+  await cloudWrite('session-mine')
+  await assert.rejects(cloudRead('session-private'), denied)
+  await assert.rejects(cloudWrite('session-private'), writeDenied)
+  const withGrant = {
+    readSharedSessions: new Map([['b', { machineId: 'b', readSharedSessionIds: ['granted'] }]])
+  }
+  await cloudRead('session-granted', withGrant)
+  await cloudRead('session-side', withGrant)
+  await assert.rejects(cloudWrite('session-granted', withGrant), writeDenied)
+  const sharedProject = {
+    visibleMachineIds: new Set(['a', 'b']),
+    visibleProjectKeys: new Set(['b:p1'])
+  }
+  await cloudRead('session-project', sharedProject)
+  await cloudWrite('session-project', sharedProject)
+  await cloudRead('preview-comment-mine')
+  await assert.rejects(cloudRead('preview-comment-private'), denied)
+})
+
 void test('machine ownership comes from the verified ledger, never a Meta field', async () => {
   await read('session-mine')
   await assert.rejects(read('session-private'), denied)

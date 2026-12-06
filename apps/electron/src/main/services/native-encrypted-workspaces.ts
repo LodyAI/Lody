@@ -42,9 +42,14 @@ export function detachNativeWorkspace(workspaceId: string) {
   void entry.handle.then((handle) => handle.close()).catch(() => {})
 }
 
+/** Closes every view and cached Meta/remote-doc port of `workspaceId` in main. */
+export function emitNativeAccessLost(workspaceId: string) {
+  for (const listener of [...accessLost]) listener(workspaceId)
+}
+
 /** Removes the attachment for removal; views of the workspace close first. */
 export async function takeNativeWorkspace(workspaceId: string) {
-  for (const listener of [...accessLost]) listener(workspaceId)
+  emitNativeAccessLost(workspaceId)
   const entry = attached.get(workspaceId)
   attached.delete(workspaceId)
   return entry?.handle.catch(() => undefined)

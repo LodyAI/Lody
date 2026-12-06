@@ -188,12 +188,12 @@ Control, probe and Loro data-plane requests require the private daemon token bef
 - Device-local Prompt Shortcut rooms (`shortcut-local:`, `shortcut-working:`) never
   get a remote route, and write-back returns Shortcut rooms only through the
   member's handoff file, never the CLI's legacy store.
-- An encrypted workspace's namespace is registered (`setNativeNamespaceEncryption`)
-  before any of its rooms is created, because room encryption is fixed at creation.
-  Only `attachNativeEncryptedWorkspace` connects it to the cloud, after the caller's
-  content-open admission; a pending wipe is finished before anything else opens it.
-  Every local write to it names this process's writer (`nativeWriteOptions`), and a
-  replica's local edits import with `nativeLocalImportOptions` so they upload.
-  The attachment keeps Meta and the fixed Flock rooms live with room interest; any
-  other first read pulls its room through `syncNativeColdRooms`, bounded, so a room
-  another device wrote is never answered from an empty local copy.
+- Register encrypted namespaces (`setNativeNamespaceEncryption`) before creating
+  rooms, because room encryption is fixed at creation. Only
+  `attachNativeEncryptedWorkspace` connects encrypted workspaces (after
+  content-open admission), and only `attachNativeCloudWorkspace` connects
+  plaintext cloud workspaces (after authenticated classification, failing closed
+  if registered encrypted). Local writes to encrypted workspaces name this
+  process's writer (`nativeWriteOptions`), and cloud-synced replica edits import
+  with `nativeLocalImportOptions` so they upload. Both keep Meta and fixed Flock
+  rooms live; other first reads pull boundedly through `syncNativeColdRooms`.

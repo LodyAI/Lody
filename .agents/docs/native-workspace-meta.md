@@ -809,6 +809,36 @@ Limit: content tokens are per remote, not per writer; the gateway checks only
 the token's scope today, and per-writer tokens become an SDK gap if the host ever
 enforces submitter = signer.
 
+## Plaintext cloud workspaces
+
+Plaintext (non-encrypted) cloud workspaces run on the same native core behind
+`LODY_NATIVE_WORKSPACE_META=1` (phase 2 of the
+[native engine cloud/E2EE Spec](https://github.com/LodyAI/Lody/blob/main/specs/native-engine-cloud-e2ee.md);
+`LODY_NATIVE_E2EE=1` remains separate for encrypted workspaces).
+[`attachNativeCloudWorkspace`](../../packages/shared/src/node/native-cloud-workspace.ts)
+registers the namespace as `plaintext` (failing closed if already registered
+encrypted), marks it cloud-synced so local replica imports enqueue to the outbox
+without a keyring writer, sets the plaintext snapshot policy (5 s quiet, zstd),
+registers the in-memory Streams token provider, and configures the `cloud-streams`
+remote (`LORO_STREAMS_BUCKET_ID`, `encrypted: false`, Lody route table excluding
+local-only Prompt Shortcut prefixes) only after the first valid
+`/api/loro-streams/token` grant succeeds (retrying on a 1 s–30 s backoff when
+offline).
+
+On the daemon, `LoroDocumentManager.create` attaches plaintext cloud workspaces
+using `options.streamsTokens` and migrates legacy SQLite state split by
+`cliLegacyConfirmedVersions(..., () => LORO_STREAMS_BUCKET_ID)`; switching the
+flag off writes unuploaded native state and Prompt Shortcut handoffs back into
+the legacy SQLite replica and cloud handoff directory. On the desktop, Electron
+main admits plaintext cloud workspaces via
+[`native-cloud-access.ts`](../../apps/electron/src/main/services/native-cloud-access.ts)
+(refusing any workspace with an E2EE identity, classifying online via
+`/api/loro-streams/token`, caching the classification and Convex visibility
+snapshot for offline restarts, and revoking views on account switch or 401/403),
+enforces the same `session-visibility.ts` rules on Session and Preview comment
+reads and writes, and refuses raw renderer imports so the renderer replays its
+unconfirmed IndexedDB backlog through `replayRendererLegacyBacklog`.
+
 ## Slices and budgets
 
 | Slice    | Content                                                                                               | Product-line budget   |

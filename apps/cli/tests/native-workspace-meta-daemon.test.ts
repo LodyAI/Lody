@@ -24,6 +24,10 @@ import {
   NATIVE_CONTENT_REMOTE_ID,
   nativeLocalIdentities,
 } from '@lody/shared/node/native-encrypted-workspace';
+import {
+  attachNativeCloudWorkspace,
+  NATIVE_CLOUD_REMOTE_ID,
+} from '@lody/shared/node/native-cloud-workspace';
 import { createNativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
 import { LoroRepo, type JsonObject } from 'loro-repo';
 import { LoroDoc } from 'loro-crdt';
@@ -1167,5 +1171,123 @@ describe('native Workspace Meta in the CLI daemon', () => {
     expect(attached).toBe(false);
     known = bucketId;
     expect(await pendingFor(ws, false, () => known)).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('plaintext cloud workspace: switch semantics, unconfirmed migration, and switch-off write-back', async () => {
+    delete process.env.LODY_PLATFORM;
+    delete process.env.LODY_NATIVE_E2EE;
+    process.env.LODY_NATIVE_WORKSPACE_META = '0';
+    const ws = 'ws-cloud-plaintext-daemon' as WorkspaceId;
+    expect(await usesNativeWorkspaceMetaFor(ws, false, logger())).toBe(false);
+    expect(await usesNativeWorkspaceMetaFor(ws, true, logger())).toBe(false);
+
+    // LODY_NATIVE_WORKSPACE_META=1 enables plaintext cloud without enabling E2EE
+    process.env.LODY_NATIVE_WORKSPACE_META = '1';
+    expect(await usesNativeWorkspaceMetaFor(ws, false, logger())).toBe(true);
+    expect(await usesNativeWorkspaceMetaFor(ws, true, logger())).toBe(false);
+
+    await connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+      dataDir: nativeRepoDataDir('cloud'),
+    });
+
+    const server = await startDevServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(tempDir, 'cloud-riverrun.sqlite'),
+      protocol: 'http1',
+    });
+    try {
+      const storeDir = await fs.mkdtemp(path.join(tempDir, 'cloud-plain-'));
+      const store = await createCliSqliteRepoStore(ws, undefined, storeDir);
+      const sessionDoc = getSessionRoomId('cloud-s1' as SessionId);
+      const legacyRepo = await LoroRepo.create<JsonObject>({
+        storageAdapter: store.storageAdapter,
+        metaDebounceCommitMs: 0,
+        metaPersistDebounceMs: 0,
+      });
+      await legacyRepo.upsertDocMeta(sessionDoc, { title: 'Offline Before Native' });
+      await legacyRepo.persistMetaNow();
+      const handle = await legacyRepo.openPersistedDoc(sessionDoc);
+      handle.doc.getMap('session').set('title', 'Offline Before Native');
+      handle.doc.commit();
+      await legacyRepo.flush();
+      await legacyRepo.destroy();
+
+      const nativeStore = await createCliSqliteRepoStore(ws, undefined, storeDir);
+      let cloudHandle: Awaited<ReturnType<typeof attachNativeCloudWorkspace>> | undefined;
+      let attachedClient: RepoClient | undefined;
+      const native = await openNativeWorkspaceMeta(
+        ws,
+        nativeStore.storageAdapter,
+        nativeStore.dbPath,
+        logger(),
+        {
+          kind: 'cloud',
+          attachNativeEngine: async (client) => {
+            attachedClient = client;
+            cloudHandle = await attachNativeCloudWorkspace({
+              client,
+              workspaceId: ws,
+              streamsToken: async () => ({
+                token: 'plaintext-token',
+                expiresIn: 300,
+                gatewayBaseUrl: `http://127.0.0.1:${server.port}`,
+              }),
+            });
+          },
+          confirmed: cliLegacyConfirmedVersions(nativeStore, () => 'lody'),
+        }
+      );
+      const nativeRepo = await LoroRepo.createWithExternalMetadata<JsonObject>(
+        {
+          storageAdapter: nativeStore.storageAdapter,
+          externalFlockDocs: native.flockDocs,
+          externalDocs: native.docs,
+        },
+        native.meta
+      );
+      try {
+        expect((await nativeRepo.getDocMeta(sessionDoc))?.meta.title).toBe('Offline Before Native');
+        await nativeRepo.upsertDocMeta(sessionDoc, { title: 'Written In Native' });
+        const docHandle = await nativeRepo.openPersistedDoc(sessionDoc);
+        docHandle.doc.getMap('session').set('note', 'native-only-edit');
+        docHandle.doc.commit();
+        await nativeRepo.flush();
+        await attachedClient!.syncNamespace(ws, NATIVE_CLOUD_REMOTE_ID);
+      } finally {
+        await nativeRepo.destroy();
+        await native.meta.close();
+        cloudHandle?.close();
+      }
+
+      process.env.LODY_NATIVE_WORKSPACE_META = '0';
+      expect(await usesNativeWorkspaceMetaFor(ws, false, logger())).toBe(false);
+      const backStore = await createCliSqliteRepoStore(ws, undefined, storeDir);
+      const backRepo = await LoroRepo.create<JsonObject>({
+        storageAdapter: backStore.storageAdapter,
+        metaDebounceCommitMs: 0,
+        metaPersistDebounceMs: 0,
+      });
+      try {
+        await writeBackNativeWorkspaceMeta(
+          ws,
+          backRepo,
+          backStore.storageAdapter,
+          backStore.dbPath,
+          logger(),
+          false
+        );
+        expect((await backRepo.getDocMeta(sessionDoc))?.meta.title).toBe('Written In Native');
+        const restored = await backStore.storageAdapter.loadDoc(sessionDoc);
+        expect(restored?.toJSON()).toMatchObject({
+          session: { title: 'Offline Before Native', note: 'native-only-edit' },
+        });
+      } finally {
+        await backRepo.destroy();
+      }
+    } finally {
+      await server.close();
+    }
   }, 60_000);
 });
