@@ -1,5 +1,7 @@
 import type { PluginRuntime } from '../../plugins/plugin-runtime';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   ActivePluginBusinessKey,
@@ -743,6 +745,8 @@ export class LoroDocumentManager {
   private readonly ownerHistoryRouter?: SessionBackendFactory;
   private catalogSync?: WorkspaceCatalogSyncLegacy;
   private roostCloudHistoryMachineId?: MachineId;
+  private encryptedCommandRoostRemoteReadEnabled = false;
+  private encryptedCommandRoostRemoteReadDbPath?: string;
   private roostCloudHistoryDrainBudgetMs = 5_500;
   private roostCloudHistoryDraining?: {
     readonly promise: Promise<Error[]>;
@@ -775,7 +779,7 @@ export class LoroDocumentManager {
       settled: boolean;
       errors: Error[];
     };
-    createSync: () => RoostStreamsSyncLegacy;
+    createSync?: () => RoostStreamsSyncLegacy;
     createRemoteReadSync?: () => RoostRemoteReadSyncLegacy;
     pending: Map<SessionId, 'probe' | 'enqueue' | 'remove'>;
     pendingRemotePurges?: Set<SessionId>;
@@ -785,6 +789,29 @@ export class LoroDocumentManager {
   };
 
   getRoostRemoteReadSync(): RoostRemoteReadSyncLegacy | undefined {
+    return this.roostCloudHistory?.remoteReadSync;
+  }
+
+  async ensureRoostRemoteReadSync(): Promise<RoostRemoteReadSyncLegacy | undefined> {
+    if (this.cleaningUp) return undefined;
+    if (this.roostCloudHistory?.remoteReadSync) {
+      return this.roostCloudHistory.remoteReadSync;
+    }
+    if (!this.remoteStreamsAttached && this.streamsTokens) {
+      await this.attachRemoteStreamsTransport();
+    }
+    if (this.cleaningUp) return undefined;
+    if (this.roostCloudHistory?.remoteReadSync) {
+      return this.roostCloudHistory.remoteReadSync;
+    }
+    const pendingDrain = this.roostCloudHistory?.draining ?? this.roostCloudHistoryDraining;
+    if (pendingDrain) {
+      await pendingDrain.promise;
+    }
+    if (this.cleaningUp) return undefined;
+    if (!this.roostCloudHistory?.remoteReadSync && this.remoteStreamsAttached) {
+      this.startRoostCloudHistory();
+    }
     return this.roostCloudHistory?.remoteReadSync;
   }
 
@@ -950,12 +977,34 @@ export class LoroDocumentManager {
     }
   }
 
+  enableEncryptedCommandRoostRemoteRead(): void {
+    if (!this.encryptedWorkspace || !this.streamsTokens) return;
+    if (
+      !this.encryptedWorkspace.resolveRoostProvider ||
+      !this.encryptedWorkspace.repositoryDirectory
+    ) {
+      return;
+    }
+    if (this.roostCloudHistoryMachineId) return;
+    this.encryptedCommandRoostRemoteReadEnabled = true;
+    try {
+      this.startRoostCloudHistory();
+    } catch (error) {
+      this.logger.warn(
+        'Encrypted command Roost remote read could not start',
+        formatErrorMessage(error)
+      );
+    }
+  }
+
   private startRoostCloudHistory(): void {
     const machineId = this.roostCloudHistoryMachineId;
+    const commandRemoteReadOnly =
+      !machineId && this.encryptedCommandRoostRemoteReadEnabled && Boolean(this.encryptedWorkspace);
     const config = this.remoteStreamsConfig;
     if (
       this.cleaningUp ||
-      !machineId ||
+      (!machineId && !commandRemoteReadOnly) ||
       !this.remoteStreamsAttached ||
       !config ||
       (this.encryptedWorkspace && this.getUnresolvedEncryptedRoostHandleError())
@@ -965,7 +1014,7 @@ export class LoroDocumentManager {
     if (this.roostCloudHistory) {
       const state = this.roostCloudHistory;
       if (state.sync || state.remoteReadSync || state.draining) return;
-      const sync = state.createSync();
+      const sync = state.createSync?.();
       let remoteReadSync: RoostRemoteReadSyncLegacy | undefined;
       try {
         remoteReadSync = state.createRemoteReadSync?.();
@@ -984,13 +1033,102 @@ export class LoroDocumentManager {
         }
         this.bindRoostRemoteReadSubscriptions(remoteReadSync, true);
       }
-      for (const [sessionId, kind] of state.pending) {
-        if (kind === 'probe') this.probeRoostCloudHistory(sessionId);
-        else this.enqueueRoostCloudHistory(sessionId, kind === 'remove');
+      if (sync) {
+        for (const [sessionId, kind] of state.pending) {
+          if (kind === 'probe') this.probeRoostCloudHistory(sessionId);
+          else this.enqueueRoostCloudHistory(sessionId, kind === 'remove');
+        }
+        state.pending.clear();
       }
-      state.pending.clear();
       return;
     }
+    const resolveEncryptedRoostSyncOptions = (
+      activeConfig: NonNullable<typeof this.remoteStreamsConfig>
+    ) => {
+      if (!this.encryptedWorkspace) return undefined;
+      const bucketId = activeConfig.bucketId ?? this.encryptedWorkspace.bucketId();
+      const resolveProvider = this.encryptedWorkspace.resolveRoostProvider;
+      const repositoryDirectory = this.encryptedWorkspace.repositoryDirectory;
+      if (
+        !bucketId ||
+        bucketId === LORO_STREAMS_BUCKET_ID ||
+        !resolveProvider ||
+        !repositoryDirectory
+      ) {
+        throw new Error('Encrypted Roost Streams config is unavailable');
+      }
+      return {
+        bucketId,
+        repositoryDirectory,
+        payloadProtection: { resolveProvider },
+      };
+    };
+    if (commandRemoteReadOnly) {
+      const createRemoteReadSync = () => {
+        const activeConfig = this.remoteStreamsConfig;
+        if (!activeConfig) throw new Error('Roost Streams config is unavailable');
+        const encrypted = resolveEncryptedRoostSyncOptions(activeConfig);
+        if (!encrypted) throw new Error('Encrypted Roost Streams config is unavailable');
+        const dbPath = (this.encryptedCommandRoostRemoteReadDbPath ??= join(
+          encrypted.repositoryDirectory,
+          'roost',
+          `command-read-${randomUUID()}.sqlite3`
+        ));
+        return new RoostRemoteReadSyncLegacy({
+          workspaceId: this.workspaceId,
+          streamsBaseUrl: activeConfig.streamsBaseUrl,
+          bucketId: encrypted.bucketId,
+          payloadProtection: encrypted.payloadProtection,
+          dbPath,
+          shardHostSuffix: activeConfig.shardHostSuffix,
+          webSocketEnabled: activeConfig.webSocketEnabled,
+          auth: activeConfig.auth,
+          logger: this.logger,
+        });
+      };
+      const observation = this.repo.observeDocs(
+        (event) => {
+          if (
+            event.kind === 'doc-existence-changed' &&
+            (event.to === 'deleted' || event.to === 'missing')
+          ) {
+            const sessionId = getSessionIdFromRoomId(event.docId);
+            if (sessionId) this.purgeRoostRemoteReadCache(sessionId);
+          }
+        },
+        {
+          query: { prefix: SESSION_DOC_PREFIX },
+          filter: { kinds: ['doc-existence-changed'] },
+        }
+      );
+      const unsubscribeOnline = this.connectionRecovery.onStreamsOnline(() => {
+        this.roostCloudHistory?.remoteReadSync?.nudgeOnline();
+      });
+      const unsubscribeEpochReady = this.encryptedWorkspace?.subscribeEpochReady?.(() => {
+        this.roostCloudHistory?.remoteReadSync?.nudgeOnline();
+      });
+      let remoteReadSync: RoostRemoteReadSyncLegacy;
+      try {
+        remoteReadSync = createRemoteReadSync();
+      } catch (error) {
+        observation.unsubscribe();
+        unsubscribeOnline();
+        unsubscribeEpochReady?.();
+        throw error;
+      }
+      this.roostCloudHistory = {
+        remoteReadSync,
+        createRemoteReadSync,
+        pending: new Map(),
+        pendingRemotePurges: new Set(),
+        unsubscribe: observation.unsubscribe,
+        unsubscribeOnline,
+        ...(unsubscribeEpochReady ? { unsubscribeEpochReady } : {}),
+      };
+      this.bindRoostRemoteReadSubscriptions(remoteReadSync, true);
+      return;
+    }
+    if (!machineId) return;
     const metadata = async (sessionId: SessionId, signal: AbortSignal) => {
       signal.throwIfAborted();
       const doc = await this.repo.getDocMeta(getSessionRoomId(sessionId));
@@ -1026,27 +1164,6 @@ export class LoroDocumentManager {
     const isKnownOwned = (sessionId: SessionId): boolean => {
       const entry = knownMeta.get(sessionId);
       return entry?.machineId === machineId && entry.historyBackend === 'roost';
-    };
-    const resolveEncryptedRoostSyncOptions = (
-      activeConfig: NonNullable<typeof this.remoteStreamsConfig>
-    ) => {
-      if (!this.encryptedWorkspace) return undefined;
-      const bucketId = activeConfig.bucketId ?? this.encryptedWorkspace.bucketId();
-      const resolveProvider = this.encryptedWorkspace.resolveRoostProvider;
-      const repositoryDirectory = this.encryptedWorkspace.repositoryDirectory;
-      if (
-        !bucketId ||
-        bucketId === LORO_STREAMS_BUCKET_ID ||
-        !resolveProvider ||
-        !repositoryDirectory
-      ) {
-        throw new Error('Encrypted Roost Streams config is unavailable');
-      }
-      return {
-        bucketId,
-        repositoryDirectory,
-        payloadProtection: { resolveProvider },
-      };
     };
     const createSync = () => {
       const activeConfig = this.remoteStreamsConfig;
@@ -1307,7 +1424,7 @@ export class LoroDocumentManager {
               !this.cleaningUp &&
               !this.getUnresolvedEncryptedRoostHandleError() &&
               this.remoteStreamsAttached &&
-              this.roostCloudHistoryMachineId
+              (this.roostCloudHistoryMachineId || this.encryptedCommandRoostRemoteReadEnabled)
             ) {
               this.startRoostCloudHistory();
             }
@@ -1670,24 +1787,6 @@ export class LoroDocumentManager {
   ): Promise<string> {
     if (!this.encryptedWorkspace) throw new Error('e2ee_signature_unavailable');
     return this.encryptedWorkspace.signScheduleDeclaration(document, manualRunKey);
-  }
-
-  async verifyRoostInput(sessionId: string, entry: SessionHistoryInput, signer: string) {
-    if (!this.encryptedWorkspace || entry.role !== 'user' || !entry.e2eeIntent)
-      throw new Error('e2ee_signature_missing');
-    const result = await Effect.runPromise(
-      this.encryptedWorkspace.resolveVerifiedExecutionOriginal(
-        {
-          workspaceId: this.workspaceId,
-          sessionId,
-          userTurnId: entry.id,
-          inputConfig: entry.inputConfig,
-        },
-        { readUserTurn: async () => entry }
-      )
-    );
-    if (!result || !('requesterDevice' in result) || result.requesterDevice !== signer)
-      throw new Error('e2ee_signature_invalid');
   }
 
   /** Encrypted workspaces: the signed intent for an input this machine writes itself, to
@@ -4167,8 +4266,26 @@ export class LoroDocumentManager {
     }
   }
 
+  private async cleanupEncryptedCommandRoostRemoteReadFiles(): Promise<void> {
+    const dbPath = this.encryptedCommandRoostRemoteReadDbPath;
+    if (!dbPath) return;
+    this.encryptedCommandRoostRemoteReadDbPath = undefined;
+    const files = [
+      dbPath,
+      `${dbPath}-wal`,
+      `${dbPath}-shm`,
+      `${dbPath}.identity.sqlite3`,
+      `${dbPath}.identity.sqlite3-wal`,
+      `${dbPath}.identity.sqlite3-shm`,
+    ];
+    await Promise.allSettled(files.map((file) => rm(file, { force: true })));
+  }
+
   private async closeEncryptedWorkspace(): Promise<void> {
     if (!this.encryptedWorkspace) return;
+    if (this.encryptedCommandRoostRemoteReadDbPath) {
+      await this.cleanupEncryptedCommandRoostRemoteReadFiles();
+    }
     const close = this.encryptedWorkspace.close();
     this.encryptedWorkspaceClosed ??= close.then(
       () => true,

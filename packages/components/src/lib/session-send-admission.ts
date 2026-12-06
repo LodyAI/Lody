@@ -1,6 +1,6 @@
-import { requireEncryptedRoostOwner } from './encrypted-roost-history';
 import { authorizePlaintextAttachmentPreparation } from './attachment-workspace-access';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
+import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
 import { requireWorkspaceFeature } from './workspace-feature';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import {
@@ -105,7 +105,7 @@ export async function acceptSessionUserTurn(
         ? await runtime.repo.getDocMeta(getMachineRoomId(targetMachineId))
         : undefined;
       const owner = machine?.meta as MachineMeta | undefined;
-      if (runtime.contentMode === 'e2ee') requireEncryptedRoostOwner(owner);
+      if (runtime.contentMode === 'e2ee') requireEncryptedRoostStreamsOwner(owner);
       if (delivery.kind === 'dispatch' && !machineSupportsSessionInputDispatch(owner))
         throw new SessionInputNotSentError(i18next.t('sessions.inputOwnerNeedsUpdate'));
     }

@@ -318,15 +318,9 @@ export function resolveDeclaredWorkflow(options: {
           return { workspaceId: call.workspaceId, machineId: call.machineId, sessionId: id };
         }
         if (op === 'sessions.respondInteraction') {
-          const p = inputs.sessionRespondInteraction.parse(call.payload.input);
-          const backend = await (
-            await import('../../session/session-backend')
-          ).createSessionBackend(doc);
-          await scope();
-          check();
-          if (!(await backend.respondPermission(p.requestId, p.outcome, { turnId: p.turnId })))
-            throw Error('Interaction no longer pending');
-          return null;
+          throw Object.assign(Error('Signed interaction responses unavailable'), {
+            code: 'forbidden',
+          });
         }
         const p = inputs.sessionSend.parse(call.payload.input),
           meta = await scope();
