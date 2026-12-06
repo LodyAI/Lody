@@ -1,24 +1,37 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
-import { PanelRight, Pin, PinOff } from 'lucide-react';
+import { ArrowLeft, PanelRight, Pin, PinOff } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import { cn } from '@/lib/utils';
 import { isElectronRenderer, isMacOSElectronRenderer } from '@/lib/electron';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { PopupWindowShell, waitForPopupStylesheets } from '@/lib/popup-window-portal';
-import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
+import {
+  WINDOW_DRAG_EXEMPT_CLASS,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
+} from '@/ui/window-drag-region';
 
 export type DetachedPanelWindowPortalProps = {
   windowName?: string;
   popup: Window;
+  /** Compact title shown in the window header bar. */
   title: string;
+  /** Informative OS / Dock window title (falls back to `title`). */
+  windowTitle?: string;
+  /** Subtle secondary context shown beside the header title (e.g. session title). */
+  subtitle?: string;
   icon?: ReactNode;
   dirty?: boolean;
   saving?: boolean;
   conflict?: boolean;
   moreSlot?: ReactNode;
+  onBack?: () => void;
+  backLabel?: string;
   onDockBack: () => void;
   children: ReactNode;
 };
@@ -34,6 +47,7 @@ const styles = stylex.create({
     color: 'hsl(var(--foreground))',
   },
   header: {
+    boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
@@ -47,7 +61,8 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   headerMacInset: {
-    paddingInlineStart: '78px',
+    // Clears the macOS traffic lights (`x: 16`, trailing edge ~76px) with 16px breathing room.
+    paddingInlineStart: '92px',
   },
   titleGroup: {
     display: 'flex',
@@ -64,12 +79,24 @@ const styles = stylex.create({
   },
   title: {
     minWidth: 0,
+    flexShrink: 1,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.875rem',
+    lineHeight: '1.25rem',
     fontWeight: 500,
     color: 'hsl(var(--foreground))',
+  },
+  subtitle: {
+    minWidth: 0,
+    flexShrink: 2,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '0.78rem',
+    lineHeight: '1.25rem',
+    color: 'hsl(var(--muted-foreground))',
   },
   dirtyMark: {
     width: '6px',
@@ -138,11 +165,15 @@ export function DetachedPanelWindowPortal({
   windowName,
   popup,
   title,
+  windowTitle,
+  subtitle,
   icon,
   dirty,
   saving,
   conflict,
   moreSlot,
+  onBack,
+  backLabel,
   onDockBack,
   children,
 }: DetachedPanelWindowPortalProps) {
@@ -173,10 +204,12 @@ export function DetachedPanelWindowPortal({
   if (popup.closed) return null;
 
   return createPortal(
-    <PopupWindowShell popup={popup} windowName={windowName} title={title}>
+    <PopupWindowShell popup={popup} windowName={windowName} title={windowTitle ?? title}>
       {({ fullscreen }) => (
         <DetachedPanelFrame
           title={title}
+          windowTitle={windowTitle}
+          subtitle={subtitle}
           icon={icon}
           dirty={dirty}
           saving={saving}
@@ -191,6 +224,8 @@ export function DetachedPanelWindowPortal({
               : t('sessions.sidebar.pinWindow', 'Keep window on top')
           }
           dockLabel={t('sessions.sidebar.dockBack', 'Dock back to sidebar')}
+          onBack={onBack}
+          backLabel={backLabel ?? t('common.back', 'Back')}
           onTogglePin={() => {
             if (!windowName) return;
             void getIpcServices()
@@ -210,6 +245,8 @@ export function DetachedPanelWindowPortal({
 
 function DetachedPanelFrame({
   title,
+  windowTitle,
+  subtitle,
   icon,
   dirty,
   saving,
@@ -220,11 +257,15 @@ function DetachedPanelFrame({
   pinned,
   pinLabel,
   dockLabel,
+  onBack,
+  backLabel,
   onTogglePin,
   onDockBack,
   children,
 }: {
   title: string;
+  windowTitle?: string;
+  subtitle?: string;
   icon?: ReactNode;
   dirty?: boolean;
   saving?: boolean;
@@ -235,21 +276,40 @@ function DetachedPanelFrame({
   pinned: boolean;
   pinLabel: string;
   dockLabel: string;
+  onBack?: () => void;
+  backLabel: string;
   onTogglePin: () => void;
   onDockBack: () => void;
   children: ReactNode;
 }) {
   const windowDragStyle = useWindowDragRegionStyle();
+  const macTrafficLightPadStyle = useMacTrafficLightRowPadStyle({ bottomBorder: true });
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle({ bottomBorder: true });
   const headerProps = stylex.props(
     styles.header,
     showMacInset && styles.headerMacInset,
+    macTrafficLightPadStyle,
+    windowsCaptionRowPadStyle,
+    windowsCaptionPadStyle,
     windowDragStyle
   );
 
   return (
     <div id="root" {...stylex.props(styles.shell)}>
       <header className={headerProps.className} style={headerProps.style}>
-        <div {...stylex.props(styles.titleGroup)}>
+        {onBack ? (
+          <button
+            type="button"
+            aria-label={backLabel}
+            title={backLabel}
+            className={cn(stylex.props(styles.actionButton).className, WINDOW_DRAG_EXEMPT_CLASS)}
+            onClick={onBack}
+          >
+            <ArrowLeft {...stylex.props(styles.actionIcon)} />
+          </button>
+        ) : null}
+        <div {...stylex.props(styles.titleGroup)} title={windowTitle ?? title}>
           {icon ? <span {...stylex.props(styles.iconSlot)}>{icon}</span> : null}
           {saving || conflict || dirty ? (
             <span
@@ -264,9 +324,8 @@ function DetachedPanelFrame({
               aria-hidden="true"
             />
           ) : null}
-          <span {...stylex.props(styles.title)} title={title}>
-            {title}
-          </span>
+          <span {...stylex.props(styles.title)}>{title}</span>
+          {subtitle ? <span {...stylex.props(styles.subtitle)}>{subtitle}</span> : null}
         </div>
         <div className={cn(stylex.props(styles.actions).className, WINDOW_DRAG_EXEMPT_CLASS)}>
           {moreSlot}

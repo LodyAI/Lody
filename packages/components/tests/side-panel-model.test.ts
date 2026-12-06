@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   alignSplitPairInTabOrder,
+  formatDetachedPanelWindowTitle,
   getEffectiveSidePanelTabSplit,
   orderSidePanelTabs,
   parseSidePanelTabId,
@@ -225,5 +226,34 @@ describe('side-panel pure model invariants', () => {
         pointerY: 20,
       })
     ).toEqual({ kind: 'unsplit', tabId: 'ios-simulator:17', targetSlotIndex: 0 });
+  });
+
+  it('builds informative deduplicated OS window titles for detached panels', () => {
+    expect(
+      formatDetachedPanelWindowTitle({
+        panelTitle: 'PR',
+        detail: '#3789',
+        sessionTitle: 'Fix sidebar drag',
+        repoName: 'LodyAI/Lody',
+      })
+    ).toBe('#3789 · PR — Fix sidebar drag · LodyAI/Lody');
+
+    expect(
+      formatDetachedPanelWindowTitle({
+        panelTitle: 'All Changes',
+        detail: 'session-detail.tsx',
+        sessionTitle: 'Fix sidebar drag',
+        repoName: 'LodyAI/Lody',
+      })
+    ).toBe('session-detail.tsx · All Changes — Fix sidebar drag · LodyAI/Lody');
+
+    expect(
+      formatDetachedPanelWindowTitle({
+        panelTitle: 'Fix sidebar drag',
+        detail: 'Fix sidebar drag',
+        sessionTitle: 'Fix sidebar drag',
+        repoName: null,
+      })
+    ).toBe('Fix sidebar drag');
   });
 });

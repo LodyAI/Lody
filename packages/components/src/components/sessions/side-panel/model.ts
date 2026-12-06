@@ -310,3 +310,38 @@ export function isSameDropIntent(a: SidePanelTabDropIntent, b: SidePanelTabDropI
       return b.kind === 'split' && a.split[0] === b.split[0] && a.split[1] === b.split[1];
   }
 }
+
+export function formatDetachedPanelWindowTitle(params: {
+  panelTitle: string;
+  detail?: string | null;
+  sessionTitle?: string | null;
+  repoName?: string | null;
+}): string {
+  const clean = (value?: string | null): string => value?.trim() ?? '';
+  const panelTitle = clean(params.panelTitle) || 'Lody';
+  const detail = clean(params.detail);
+  const sessionTitle = clean(params.sessionTitle);
+  const repoName = clean(params.repoName);
+
+  const primaryParts: string[] = [];
+  if (detail && detail !== panelTitle) {
+    primaryParts.push(detail);
+  }
+  primaryParts.push(panelTitle);
+
+  const contextParts: string[] = [];
+  if (sessionTitle && !primaryParts.includes(sessionTitle)) {
+    contextParts.push(sessionTitle);
+  }
+  if (
+    repoName &&
+    !primaryParts.some((part) => part.includes(repoName)) &&
+    !contextParts.some((part) => part.includes(repoName))
+  ) {
+    contextParts.push(repoName);
+  }
+
+  const primary = primaryParts.join(' · ');
+  if (contextParts.length === 0) return primary;
+  return `${primary} — ${contextParts.join(' · ')}`;
+}
