@@ -31,6 +31,40 @@ export type NormalizeStandardDiffEvidenceInput = {
   readonly readCurrentText?: (absolutePath: string) => Promise<string | null>;
 };
 
+export type NormalizeStandardDiffEvidenceGroupInput = {
+  readonly workspaceRoot: string;
+  readonly fileRoots?: readonly SessionFileRoot[];
+  readonly diffs: readonly AcpStandardDiffBlockEvidence[];
+  readonly readCurrentText?: (absolutePath: string) => Promise<string | null>;
+};
+
+type StandardDiffReplacement = {
+  readonly oldText: string;
+  readonly newText: string;
+};
+
+export async function pendingEventsFromStandardDiffEvidence(
+  input: NormalizeStandardDiffEvidenceGroupInput
+): Promise<CodeCollabV2PendingDiffStoreEvent[]> {
+  const groups = new Map<string, AcpStandardDiffBlockEvidence[]>();
+  for (const diff of input.diffs) {
+    const group = groups.get(diff.path) ?? [];
+    group.push(diff);
+    groups.set(diff.path, group);
+  }
+
+  const events: CodeCollabV2PendingDiffStoreEvent[] = [];
+  for (const [path, diffs] of groups) {
+    const single = diffs[0];
+    const event =
+      diffs.length === 1 && single
+        ? await pendingEventFromStandardDiffEvidence({ ...input, diff: single })
+        : await pendingEventFromStandardDiffGroup({ ...input, path, diffs });
+    if (event) events.push(event);
+  }
+  return events;
+}
+
 export function pendingEventFromWriteTextFileEvidence(
   evidence: CodeCollabV2WriteTextFileEvidence
 ): CodeCollabV2PendingDiffStoreEvent {
@@ -89,6 +123,67 @@ export async function pendingEventFromStandardDiffEvidence(
   });
   if (reconstructedOldText === null) {
     return null;
+  }
+
+  return {
+    path: resolved.absolutePath,
+    oldText: reconstructedOldText,
+    newText: currentText,
+    oldTextEvidence: 'strong',
+  };
+}
+
+type StandardDiffEvidenceGroupInput = Omit<NormalizeStandardDiffEvidenceGroupInput, 'diffs'> & {
+  readonly path: string;
+  readonly diffs: readonly AcpStandardDiffBlockEvidence[];
+};
+
+async function pendingEventFromStandardDiffGroup(
+  input: StandardDiffEvidenceGroupInput
+): Promise<CodeCollabV2PendingDiffStoreEvent | null> {
+  const resolved = resolveCodeCollabV2EvidencePath(
+    input.workspaceRoot,
+    input.path,
+    input.fileRoots
+  );
+  if (!resolved) return null;
+
+  const unique: StandardDiffReplacement[] = [];
+  for (const diff of input.diffs) {
+    if (diff.oldText === null) return null;
+    if (
+      diff.oldText === diff.newText ||
+      unique.some((item) => item.oldText === diff.oldText && item.newText === diff.newText)
+    ) {
+      continue;
+    }
+    unique.push({ oldText: diff.oldText, newText: diff.newText });
+  }
+  if (unique.length === 0) return null;
+
+  const readCurrentText = input.readCurrentText ?? readUtf8TextIfExists;
+  const currentText = await readCurrentText(resolved.absolutePath);
+  if (currentText === null) return null;
+
+  const wholeFile = unique.find((replacement) => replacement.newText === currentText);
+  if (wholeFile) {
+    return {
+      path: resolved.absolutePath,
+      oldText: wholeFile.oldText,
+      newText: currentText,
+      oldTextEvidence: 'strong',
+    };
+  }
+
+  let reconstructedOldText: string = currentText;
+  for (const replacement of [...unique].reverse()) {
+    const reconstructed = reconstructOldTextFromSingleReplacement({
+      currentText: reconstructedOldText,
+      oldFragment: replacement.oldText,
+      newFragment: replacement.newText,
+    });
+    if (reconstructed === null) return null;
+    reconstructedOldText = reconstructed;
   }
 
   return {

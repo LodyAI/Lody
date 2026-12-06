@@ -288,6 +288,66 @@ describe('session history storage (integration)', () => {
       await repo.destroy();
     }
   });
+  it('keeps every diff block for one path in a completed tool update', async () => {
+    const repo = await LoroRepo.create({});
+    const doc = new SessionDocument(repo, uuidv4() as SessionId);
+    await doc.initOffline();
+    const diffs: AcpStandardDiffBlockEvidence[][] = [];
+    try {
+      await updateTestHistory(doc, () => [
+        {
+          id: 'parent-turn',
+          role: 'assistant',
+          items: [],
+          timestamp: '2026-12-06T00:00:00.000Z',
+          fileDiff: [],
+        },
+      ]);
+      await appendACPNotificationsToAssistantEntry(
+        doc,
+        [
+          {
+            sessionId: 'root-acp',
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'multi-hunk-edit',
+              title: 'Edit file',
+              kind: 'edit',
+              status: 'completed',
+              content: [
+                {
+                  type: 'diff',
+                  path: '/synthetic/a.ts',
+                  oldText: 'first old',
+                  newText: 'first new',
+                },
+                {
+                  type: 'diff',
+                  path: '/synthetic/a.ts',
+                  oldText: 'second old',
+                  newText: 'second new',
+                },
+              ],
+            },
+          },
+        ],
+        'parent-turn',
+        {
+          standardDiffCallback: (captured) => {
+            diffs.push([...captured]);
+          },
+        }
+      );
+      expect(diffs).toEqual([
+        [
+          { path: '/synthetic/a.ts', oldText: 'first old', newText: 'first new' },
+          { path: '/synthetic/a.ts', oldText: 'second old', newText: 'second new' },
+        ],
+      ]);
+    } finally {
+      await repo.destroy();
+    }
+  });
   it('persists negotiated child output through ingress and filtering without polluting the root', async () => {
     const repo = await LoroRepo.create({});
     const doc = new SessionDocument(repo, uuidv4() as SessionId);

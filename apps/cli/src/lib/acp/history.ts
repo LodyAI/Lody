@@ -83,12 +83,12 @@ type ToolCallAccumulator = {
   /** Tool kind derived from title heuristic. */
   kind?: EnrichmentToolKind;
   /**
-   * Diff content blocks from in-progress updates, latest per path. Claude Code puts ALL edit
+   * Diff content blocks from in-progress updates, latest list per path. Claude Code puts ALL edit
    * evidence (rawInput replacement pair, fragment diff, then a fuller whole-file diff) on
    * non-terminal updates and sends a bare `status: completed` — the terminal update alone
    * carries nothing to reconstruct from.
    */
-  editDiffsByPath?: Map<string, { oldText?: string; newText: string; isCreate: boolean }>;
+  editDiffsByPath?: Map<string, Array<{ oldText?: string; newText: string; isCreate: boolean }>>;
   /** Edit-tool `old_string`/`new_string` from an in-progress update's rawInput. */
   editReplacement?: { oldString: string; newString: string };
 };
@@ -854,11 +854,13 @@ const enrichNotificationBatch = (
         for (const diff of diffs) {
           if (typeof diff.path !== 'string' || typeof diff.newText !== 'string') continue;
           acc.editDiffsByPath ??= new Map();
-          acc.editDiffsByPath.set(diff.path, {
+          const pathDiffs = acc.editDiffsByPath.get(diff.path) ?? [];
+          pathDiffs.push({
             ...(typeof diff.oldText === 'string' ? { oldText: diff.oldText } : {}),
             newText: diff.newText,
             isCreate: diff.oldText === null || diff.oldText === undefined,
           });
+          acc.editDiffsByPath.set(diff.path, pathDiffs);
         }
       }
     }
@@ -1385,23 +1387,29 @@ const triggerEditCallbacksFromNotifications = async (
         : acc?.editReplacement;
 
     // Only omission reuses the earlier list; an explicit list replaces it wholly.
-    const diffBlocks = new Map<string, { oldText?: string; newText: string; isCreate: boolean }>(
-      update.content == null ? (acc?.editDiffsByPath ?? []) : []
-    );
+    const diffBlocks = new Map<
+      string,
+      Array<{ oldText?: string; newText: string; isCreate: boolean }>
+    >(update.content == null ? (acc?.editDiffsByPath ?? []) : []);
     for (const content of contents) {
       if (content.type !== 'diff') continue;
       // The ACP content schema defines these fields, but the overall `content` array is still
       // unstructured by spec; keep this defensive.
       if (typeof content.path !== 'string' || typeof content.newText !== 'string') continue;
-      diffBlocks.set(content.path, {
+      const pathDiffs = diffBlocks.get(content.path) ?? [];
+      pathDiffs.push({
         ...(typeof content.oldText === 'string' ? { oldText: content.oldText } : {}),
         newText: content.newText,
         isCreate: content.oldText === null || content.oldText === undefined,
       });
+      diffBlocks.set(content.path, pathDiffs);
     }
 
-    for (const [path, { oldText, newText, isCreate }] of diffBlocks) {
+    for (const [path, pathDiffs] of diffBlocks) {
       const existing = evidenceByPath.get(path);
+      const latest = pathDiffs.at(-1);
+      if (!latest) continue;
+      const { oldText, newText, isCreate } = latest;
       if (existing) {
         // unified_diff evidence wins; a created-file content block can still contribute the
         // proven full new text.
@@ -1450,42 +1458,46 @@ const triggerStandardDiffCallbacksFromNotifications = async (
     }
 
     const acc = state.get(update.toolCallId);
-    const diffBlocks = new Map<string, AcpStandardDiffBlockEvidence>();
-    if (includeAccumulatedDiffs) {
-      for (const [path, diff] of acc?.editDiffsByPath ?? []) {
-        if (diff.oldText === undefined && !diff.isCreate) {
+    const diffBlocks: AcpStandardDiffBlockEvidence[] = [];
+    if (includeAccumulatedDiffs && !Array.isArray(update.content)) {
+      for (const [path, pathDiffs] of acc?.editDiffsByPath ?? []) {
+        for (const diff of pathDiffs) {
+          if (diff.oldText === undefined && !diff.isCreate) {
+            continue;
+          }
+          diffBlocks.push({
+            path,
+            oldText: diff.isCreate ? null : (diff.oldText ?? null),
+            newText: diff.newText,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(update.content)) {
+      for (const content of update.content) {
+        if (content.type !== 'diff') {
           continue;
         }
-        diffBlocks.set(path, {
-          path,
-          oldText: diff.isCreate ? null : (diff.oldText ?? null),
-          newText: diff.newText,
+        if (typeof content.path !== 'string' || typeof content.newText !== 'string') {
+          continue;
+        }
+        if (content.oldText !== null && typeof content.oldText !== 'string') {
+          continue;
+        }
+        diffBlocks.push({
+          path: content.path,
+          oldText: content.oldText,
+          newText: content.newText,
         });
       }
     }
 
-    for (const content of contents) {
-      if (content.type !== 'diff') {
-        continue;
-      }
-      if (typeof content.path !== 'string' || typeof content.newText !== 'string') {
-        continue;
-      }
-      if (content.oldText !== null && typeof content.oldText !== 'string') {
-        continue;
-      }
-      diffBlocks.set(content.path, {
-        path: content.path,
-        oldText: content.oldText,
-        newText: content.newText,
-      });
-    }
-
-    if (diffBlocks.size === 0) {
+    if (diffBlocks.length === 0) {
       continue;
     }
     try {
-      await diffCallback([...diffBlocks.values()]);
+      await diffCallback(diffBlocks);
     } catch (error) {
       if (isRetryableEvidenceCallbackError(error)) {
         throw error;

@@ -481,7 +481,7 @@ import { systemBackupExcluder, type BackupExcluder } from '@lody/shared/node/bac
 import {
   mergePendingDiffStoreEvents,
   pendingEventFromAgentEditEvidence,
-  pendingEventFromStandardDiffEvidence,
+  pendingEventsFromStandardDiffEvidence,
   pendingEventFromWriteTextFileEvidence,
   resolveCodeCollabV2EvidencePath,
   type AgentEditLatestText,
@@ -6914,16 +6914,12 @@ export class MessageHandler {
     }
     const key = this.codeCollabTurnDiffKey(sessionId, turnId);
     const existing = this.codeCollabV2TurnDiffs.get(key) ?? [];
-    for (const diff of diffs) {
-      const event = await pendingEventFromStandardDiffEvidence({
-        workspaceRoot: resolved.workspaceRoot,
-        fileRoots: resolved.fileRoots,
-        diff,
-      });
-      if (event) {
-        existing.push(event);
-      }
-    }
+    const events = await pendingEventsFromStandardDiffEvidence({
+      workspaceRoot: resolved.workspaceRoot,
+      fileRoots: resolved.fileRoots,
+      diffs,
+    });
+    existing.push(...events);
     if (existing.length > 0) {
       this.codeCollabV2TurnDiffs.set(key, existing);
     }
