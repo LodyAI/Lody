@@ -492,24 +492,19 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         return point
       })
       const openingObservation = observed ? yield* readObservation(observed) : undefined
-      const invitation = creation.invitation
       const checkpointOrigin =
         'checkpointOrigin' in creation ? creation.checkpointOrigin : undefined
       const retainedOrigin = 'retainedOrigin' in creation ? creation.retainedOrigin : undefined
       const initialOrigin: Parameters<typeof LedgerFeed.layer>[0]['origin'] = checkpointOrigin
         ? checkpointOrigin.origin
-        : invitation
-          ? { kind: 'snapshot', snapshot: invitation.snapshot }
-          : retainedOrigin
-            ? { kind: 'retained', state: retainedOrigin.state, offset: retainedOrigin.offset }
-            : { kind: 'genesis', record: creation.record }
+        : retainedOrigin
+          ? { kind: 'retained', state: retainedOrigin.state, offset: retainedOrigin.offset }
+          : { kind: 'genesis', record: creation.record }
       const initialPoint = checkpointOrigin
         ? { head: checkpointOrigin.view.head, length: checkpointOrigin.view.length }
-        : invitation
-          ? { head: invitation.view.head, length: invitation.view.length }
-          : retainedOrigin
-            ? { head: retainedOrigin.view.head, length: retainedOrigin.view.length }
-            : { head: hashRecordBytes(creation.record), length: 1 }
+        : retainedOrigin
+          ? { head: retainedOrigin.view.head, length: retainedOrigin.view.length }
+          : { head: hashRecordBytes(creation.record), length: 1 }
       const initialCount = initialPoint.length
       const directory = join(options.directory, 'workspaces', workspaceId)
       yield* Effect.tryPromise({
@@ -681,20 +676,17 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         const endpoint = suffix.length
           ? { head: hashRecordBytes(suffix.at(-1)!.record), length: suffix.at(-1)!.position + 1 }
           : initialPoint
-        // A compact invitation cannot prove any checkpoint before its origin. Fetching
-        // history belongs to IPC outside the account lock; authenticate and retain it here.
         let prefixProof: import('@lody/e2ee-core/protocol').LedgerView | undefined
-        const proveSnapshotPrefix = Effect.fnUntraced(function* (
+        const proveCheckpointPrefix = Effect.fnUntraced(function* (
           point: { head: ReturnType<typeof hashRecordBytes>; length: number },
           pages?: readonly E2eeWorkspaceHistoryPage[],
           additionalPoint?: typeof point
         ) {
-          if (!invitation) return yield* fail('local-evidence-conflict')
+          if (!checkpointOrigin) return yield* fail('local-evidence-conflict')
           if (!prefixProof) {
             let prefix = (yield* sql(rows)).filter((row) => row.position < initialCount)
             if (prefix.length !== initialCount || prefix.some((row, i) => row.position !== i)) {
               if (!pages) return yield* fail('snapshot-history-required')
-              // Validate the entire paginated response, including any newer suffix.
               yield* verifyMemberHistory(
                 {
                   workspaceId,
@@ -724,15 +716,12 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             )
             if (
               !Result.getOrThrow(ledgerStateDigest(replayed)).equals(
-                Result.getOrThrow(ledgerStateDigest(invitation.view))
+                Result.getOrThrow(ledgerStateDigest(checkpointOrigin.view))
               )
             )
               return yield* fail('local-evidence-conflict')
             if (!Result.getOrThrow(hasVerifiedTip(replayed, point)))
               return yield* fail('local-evidence-conflict')
-            // Validate the caller's observation as well as the original native pin before
-            // committing anything. A newer observation beyond local history remains a
-            // pending restriction, as in observe(); it grants no current authority.
             if (additionalPoint && additionalPoint.length <= endpoint.length) {
               const evidence =
                 additionalPoint.length <= replayed.length
@@ -745,7 +734,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               if (!Result.getOrThrow(hasVerifiedTip(evidence, additionalPoint)))
                 return yield* fail('local-evidence-conflict')
             }
-            // No proof or conflicting evidence may mutate originals or the durable pin.
             yield* sql(() => {
               db.exec('BEGIN IMMEDIATE')
               try {
@@ -777,8 +765,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           return undefined
         })
         if (pin && pin.length < initialCount) {
-          yield* proveSnapshotPrefix(pin, proof, openingObservation)
-          // Originals are durable before the guard advances across the proved prefix.
+          yield* proveCheckpointPrefix(pin, proof, openingObservation)
           yield* pins.write(initialPoint)
           pin = minimumPin = initialPoint
         }
@@ -794,27 +781,19 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                   .map((row) => row.record),
                 endpoint
               )
-            : invitation
+            : retainedOrigin
               ? extendLedgerEffect(
-                  invitation.view,
+                  retainedOrigin.view,
                   rows()
                     .filter((row) => row.position >= initialCount)
                     .map((row) => row.record),
                   endpoint
                 )
-              : retainedOrigin
-                ? extendLedgerEffect(
-                    retainedOrigin.view,
-                    rows()
-                      .filter((row) => row.position >= initialCount)
-                      .map((row) => row.record),
-                    endpoint
-                  )
-                : verifyLedgerEffect({
-                    anchor: genesis,
-                    records: rows().map((row) => row.record),
-                    checkpoint: endpoint
-                  })
+              : verifyLedgerEffect({
+                  anchor: genesis,
+                  records: rows().map((row) => row.record),
+                  checkpoint: endpoint
+                })
         const checkpointOffset =
           checkpointOrigin?.origin.kind === 'checkpoint'
             ? (checkpointOrigin.origin.checkpoint.suffix?.offset ??
@@ -830,7 +809,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             .get()
           return typeof row?.locator === 'string'
             ? row.locator
-            : (checkpointOffset ?? invitation?.snapshot.offset ?? retainedOrigin?.offset ?? null)
+            : (checkpointOffset ?? retainedOrigin?.offset ?? null)
         }
         // Core calls append only after authenticating the complete page. Persist
         // its originals first so a crash can never leave the pin ahead of them.
@@ -1010,7 +989,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           const opened = yield* openFeed(name, initialOrigin, initialPoint)
           feed = opened.feed
           let chunk: Uint8Array[] = []
-          for (const row of invitation ? suffix : originals) {
+          const hasCompactOrigin = checkpointOrigin !== undefined || retainedOrigin !== undefined
+          for (const row of hasCompactOrigin ? suffix : originals) {
             chunk.push(row.record)
             if (row.locator !== null) {
               const before = yield* feed.current()
@@ -1026,7 +1006,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               chunk = []
             }
           }
-          if (chunk.length > 0 && (invitation || originals.length !== 1))
+          if (chunk.length > 0 && (hasCompactOrigin || originals.length !== 1))
             return yield* fail('corrupt')
           yield* sql(() => db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name))
           // Only the replaced, verified-disposable feed is collected. Originals and pins remain.
@@ -1060,15 +1040,15 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           const current = (yield* feed.current()).view
           if (current.length >= point.length) {
             let contains = Result.getOrThrow(hasVerifiedTip(current, point))
-            if (!contains && invitation && point.length < initialCount) {
-              yield* proveSnapshotPrefix(point, pages)
+            if (!contains && checkpointOrigin && point.length < initialCount) {
+              yield* proveCheckpointPrefix(point, pages)
               contains = true
             }
             if (!contains) {
               const proofRecords = yield* sql(rows)
-              const replayed = yield* invitation
+              const replayed = yield* checkpointOrigin
                 ? extendLedgerEffect(
-                    invitation.view,
+                    checkpointOrigin.view,
                     proofRecords
                       .filter((row) => row.position >= initialCount)
                       .map((row) => row.record),
@@ -1085,7 +1065,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           }
           // This is a prior local verifier's restriction, never a source of permission.
           if (!minimumPin || minimumPin.length < point.length) {
-            const nextPin = invitation && point.length < initialCount ? initialPoint : point
+            const nextPin = checkpointOrigin && point.length < initialCount ? initialPoint : point
             yield* pins.write(nextPin)
             minimumPin = nextPin
           }
@@ -1779,7 +1759,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           const start = state.bootstrap ? 0 : state.view.length
           const bootstrapGenesisSuffix =
             state.bootstrap &&
-            invitation === undefined &&
             state.view.length === 1 &&
             page?.startIndex === 1 &&
             Array.isArray(page?.recordsHex) &&
@@ -1791,8 +1770,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             !Number.isSafeInteger(page.startIndex) ||
             page.startIndex < 0 ||
             (!bootstrapGenesisSuffix && page.startIndex > start) ||
-            ((invitation !== undefined || retainedOrigin !== undefined) &&
-              page.startIndex < initialCount) ||
+            (retainedOrigin !== undefined && page.startIndex < initialCount) ||
             !Array.isArray(page.recordsHex) ||
             page.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS ||
             !Number.isSafeInteger(page.checkpoint?.length) ||
@@ -1992,7 +1970,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.gen(function* () {
             const after = (yield* status()).position ?? undefined
             let cursor: string | undefined
-            let pinned: { readonly headHash: string; readonly length: number } | undefined
             let expectedStart: number | undefined
             while (true) {
               if (closing) return yield* fail('closed')
@@ -2005,16 +1982,13 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                       ...(after ? { after } : { fromIndex: 0 })
                     })
               })
-              if (!pinned) {
-                pinned = page.checkpoint
-              } else if (
-                page.checkpoint.length !== pinned.length ||
-                page.checkpoint.headHash !== pinned.headHash ||
-                (expectedStart !== undefined && page.startIndex !== expectedStart)
-              ) {
+              if (expectedStart !== undefined && page.startIndex !== expectedStart) {
                 return yield* fail('invalid-ledger')
               }
               expectedStart = page.startIndex + page.recordsHex.length
+              if (expectedStart > page.checkpoint.length) {
+                return yield* fail('invalid-ledger')
+              }
               const stateAfter = yield* serial.withPermit(
                 Effect.suspend(() =>
                   closing
@@ -2024,9 +1998,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               )
               if (!page.nextCursor) {
                 if (
-                  expectedStart !== pinned.length ||
-                  stateAfter.view.length !== pinned.length ||
-                  hex(stateAfter.view.head.toBytes()) !== pinned.headHash
+                  expectedStart !== page.checkpoint.length ||
+                  stateAfter.view.length !== page.checkpoint.length ||
+                  hex(stateAfter.view.head.toBytes()) !== page.checkpoint.headHash
                 )
                   return yield* fail('invalid-ledger')
                 return undefined

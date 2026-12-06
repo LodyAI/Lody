@@ -18,6 +18,8 @@ import { toHex } from './bytes';
 import { fail, PersonalHostError } from './errors';
 
 const LATEST_CHECKPOINT = (length: number) => Math.floor((length - 1) / 129) * 129;
+const MAX_FIRST_USE_REANCHORS = 2;
+const MAX_ADMISSION_FORWARD_WINDOWS = 16;
 const MAX_ADMISSION_SEARCH_WINDOWS = 16_384;
 const MAX_AUTHENTICATED_SUFFIX_PAGES = 16_384;
 const CHUNK_PAGE_MAX = 1_500_000;
@@ -151,99 +153,132 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
   readonly anchor: JoinAnchor;
   readonly admissionPositionHint?: number;
 }): Effect.fn.Return<LedgerJoin, PersonalHostError, LedgerJoinSource> {
-  const joined = yield* joinFromAnchor(
-    input.anchor,
-    input.admissionPositionHint === undefined
-      ? {}
-      : { admissionPositionHint: input.admissionPositionHint }
-  ).pipe(Effect.mapError(mapJoinFailure));
-
   const source = yield* LedgerJoinSource;
-  const suffixBudget = joined.suffixBudget;
-  const initialSuffix =
-    joined.origin.kind === 'checkpoint'
-      ? (joined.origin.checkpoint.suffix?.records ?? [])
-      : (joined.origin.suffix?.records ?? []);
-  let view = joined.view;
-  let totalRecords = initialSuffix.length;
-  let totalBytes = initialSuffix.reduce((sum, rec) => sum + rec.byteLength, 0);
-  const appended: Uint8Array[] = [];
-  let lastOffset =
-    joined.origin.kind === 'checkpoint'
-      ? (joined.origin.checkpoint.suffix?.offset ?? joined.origin.checkpoint.offset)
-      : (joined.origin.suffix?.offset ?? '');
-  let lastTipLength = view.length;
-  let caughtUp = false;
+  const maxAttempts = input.anchor.kind === 'first-use' ? MAX_FIRST_USE_REANCHORS + 1 : 1;
 
-  const maxPages = suffixBudget ? 129 : MAX_AUTHENTICATED_SUFFIX_PAGES;
-  for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
-    let requestLimit = 129;
-    if (suffixBudget) {
-      const remaining = suffixBudget.maxRecords - totalRecords;
-      if (remaining <= 0) {
-        if (lastTipLength > view.length) return yield* fail('snapshot-budget-exceeded');
-        const probe = yield* source
-          .readRecords(view.length, 1)
-          .pipe(Effect.mapError(mapJoinFailure));
-        if (probe.records.length > 0 || probe.tip.length > view.length)
-          return yield* fail('snapshot-budget-exceeded');
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const joined = yield* joinFromAnchor(
+      input.anchor,
+      input.admissionPositionHint === undefined
+        ? {}
+        : { admissionPositionHint: input.admissionPositionHint }
+    ).pipe(Effect.mapError(mapJoinFailure));
+
+    const suffixBudget = joined.suffixBudget;
+    const initialCheckpoint = LATEST_CHECKPOINT(joined.view.length);
+    const initialSuffix =
+      joined.origin.kind === 'checkpoint'
+        ? (joined.origin.checkpoint.suffix?.records ?? [])
+        : (joined.origin.suffix?.records ?? []);
+    let view = joined.view;
+    let totalRecords = initialSuffix.length;
+    let totalBytes = initialSuffix.reduce((sum, rec) => sum + rec.byteLength, 0);
+    const appended: Uint8Array[] = [];
+    let lastOffset =
+      joined.origin.kind === 'checkpoint'
+        ? (joined.origin.checkpoint.suffix?.offset ?? joined.origin.checkpoint.offset)
+        : (joined.origin.suffix?.offset ?? '');
+    let lastTipLength = view.length;
+    let caughtUp = false;
+    let shouldReanchor = false;
+    const canReanchor = (tipLength: number) =>
+      input.anchor.kind === 'first-use' &&
+      attempt + 1 < maxAttempts &&
+      LATEST_CHECKPOINT(tipLength) > initialCheckpoint;
+
+    const maxPages = suffixBudget ? 129 : MAX_AUTHENTICATED_SUFFIX_PAGES;
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+      let requestLimit = 129;
+      if (suffixBudget) {
+        const remaining = suffixBudget.maxRecords - totalRecords;
+        if (remaining <= 0) {
+          if (lastTipLength > view.length) {
+            if (canReanchor(lastTipLength)) {
+              shouldReanchor = true;
+              break;
+            }
+            return yield* fail('snapshot-budget-exceeded');
+          }
+          const probe = yield* source
+            .readRecords(view.length, 1)
+            .pipe(Effect.mapError(mapJoinFailure));
+          if (probe.records.length > 0 || probe.tip.length > view.length) {
+            if (canReanchor(probe.tip.length)) {
+              shouldReanchor = true;
+              break;
+            }
+            return yield* fail('snapshot-budget-exceeded');
+          }
+          caughtUp = true;
+          break;
+        }
+        requestLimit = Math.min(129, remaining);
+      }
+      const page = yield* source
+        .readRecords(view.length, requestLimit)
+        .pipe(Effect.mapError(mapJoinFailure));
+      if (page.records.length > requestLimit)
+        return yield* fail(suffixBudget ? 'snapshot-budget-exceeded' : 'conflict');
+      lastTipLength = Math.max(lastTipLength, page.tip.length);
+      if (page.records.length === 0) {
+        if (page.tip.length !== view.length || !page.tip.head.equals(view.head))
+          return yield* fail('conflict');
         caughtUp = true;
         break;
       }
-      requestLimit = Math.min(129, remaining);
+      const pageBytes = page.records.reduce((sum, rec) => sum + rec.byteLength, 0);
+      if (
+        suffixBudget &&
+        (totalRecords + page.records.length > suffixBudget.maxRecords ||
+          totalBytes + pageBytes > suffixBudget.maxBytes ||
+          totalRecords + (page.tip.length - view.length) > suffixBudget.maxRecords)
+      ) {
+        if (canReanchor(lastTipLength)) {
+          shouldReanchor = true;
+          break;
+        }
+        return yield* fail('snapshot-budget-exceeded');
+      }
+      const nextLength = view.length + page.records.length;
+      const last = page.records.at(-1)!;
+      view = yield* extendLedgerEffect(view, page.records, {
+        head: hashRecordBytes(last),
+        length: nextLength,
+      }).pipe(Effect.mapError(mapJoinFailure));
+      for (const rec of page.records) appended.push(new Uint8Array(rec));
+      totalRecords += page.records.length;
+      totalBytes += pageBytes;
+      lastOffset = page.nextOffset;
+      if (view.length >= page.tip.length) {
+        if (page.tip.length === view.length && !page.tip.head.equals(view.head))
+          return yield* fail('conflict');
+        caughtUp = true;
+        break;
+      }
+      if (suffixBudget && totalRecords >= suffixBudget.maxRecords) {
+        if (canReanchor(lastTipLength)) {
+          shouldReanchor = true;
+          break;
+        }
+        return yield* fail('snapshot-budget-exceeded');
+      }
     }
-    const page = yield* source
-      .readRecords(view.length, requestLimit)
-      .pipe(Effect.mapError(mapJoinFailure));
-    if (page.records.length > requestLimit)
-      return yield* fail(suffixBudget ? 'snapshot-budget-exceeded' : 'conflict');
-    lastTipLength = Math.max(lastTipLength, page.tip.length);
-    if (page.records.length === 0) {
-      if (page.tip.length !== view.length || !page.tip.head.equals(view.head))
-        return yield* fail('conflict');
-      caughtUp = true;
-      break;
+
+    if (shouldReanchor) continue;
+
+    if (!caughtUp || view.length < lastTipLength) {
+      return yield* fail(suffixBudget ? 'snapshot-budget-exceeded' : 'invalid-input');
     }
-    const pageBytes = page.records.reduce((sum, rec) => sum + rec.byteLength, 0);
-    if (
-      suffixBudget &&
-      (totalRecords + page.records.length > suffixBudget.maxRecords ||
-        totalBytes + pageBytes > suffixBudget.maxBytes ||
-        totalRecords + (page.tip.length - view.length) > suffixBudget.maxRecords)
-    ) {
-      return yield* fail('snapshot-budget-exceeded');
-    }
-    const nextLength = view.length + page.records.length;
-    const last = page.records.at(-1)!;
-    view = yield* extendLedgerEffect(view, page.records, {
-      head: hashRecordBytes(last),
-      length: nextLength,
-    }).pipe(Effect.mapError(mapJoinFailure));
-    for (const rec of page.records) appended.push(new Uint8Array(rec));
-    totalRecords += page.records.length;
-    totalBytes += pageBytes;
-    lastOffset = page.nextOffset;
-    if (view.length >= page.tip.length) {
-      if (page.tip.length === view.length && !page.tip.head.equals(view.head))
-        return yield* fail('conflict');
-      caughtUp = true;
-      break;
-    }
-    if (suffixBudget && totalRecords >= suffixBudget.maxRecords) {
-      return yield* fail('snapshot-budget-exceeded');
-    }
+
+    const origin = attachSuffix(joined.origin, appended, lastOffset);
+    return {
+      origin,
+      view,
+      ...(joined.suffixBudget ? { suffixBudget: joined.suffixBudget } : {}),
+    };
   }
 
-  if (!caughtUp || view.length < lastTipLength) {
-    return yield* fail(suffixBudget ? 'snapshot-budget-exceeded' : 'invalid-input');
-  }
-
-  const origin = attachSuffix(joined.origin, appended, lastOffset);
-  return {
-    origin,
-    view,
-    ...(joined.suffixBudget ? { suffixBudget: joined.suffixBudget } : {}),
-  };
+  return yield* fail('snapshot-budget-exceeded');
 });
 
 /**
@@ -272,27 +307,52 @@ export const joinWorkspaceFromAdmission = Effect.fnUntraced(function* (input: {
 
   let admissionPositionHint: number | undefined;
   let admissionRecord: Uint8Array | undefined;
-  let windowStart = LATEST_CHECKPOINT(first.tip.length);
-  for (let w = 0; w < MAX_ADMISSION_SEARCH_WINDOWS && windowStart >= 0; w++) {
-    const windowLimit = Math.min(129, first.tip.length - windowStart);
-    if (windowLimit < 1) break;
-    let offset = 0;
-    while (offset < windowLimit) {
-      const page = yield* source
-        .readRecords(windowStart + offset, windowLimit - offset)
-        .pipe(Effect.mapError(mapJoinFailure));
-      if (page.records.length === 0) break;
-      for (let i = 0; i < page.records.length; i++) {
-        const record = page.records[i]!;
-        if (hashRecordBytes(record).equals(input.admissionRecordHash)) {
-          admissionPositionHint = windowStart + offset + i;
-          admissionRecord = new Uint8Array(record);
-          break;
+  let knownTipLength = first.tip.length;
+  const scanRange = (rangeStart: number, rangeEnd: number) =>
+    Effect.gen(function* () {
+      let cursor = rangeStart;
+      while (cursor < rangeEnd) {
+        const page = yield* source
+          .readRecords(cursor, Math.min(129, rangeEnd - cursor))
+          .pipe(Effect.mapError(mapJoinFailure));
+        if (page.tip.length > knownTipLength) knownTipLength = page.tip.length;
+        if (page.records.length === 0) break;
+        for (let i = 0; i < page.records.length; i++) {
+          const record = page.records[i]!;
+          if (hashRecordBytes(record).equals(input.admissionRecordHash)) {
+            admissionPositionHint = cursor + i;
+            admissionRecord = new Uint8Array(record);
+            return;
+          }
         }
+        cursor += page.records.length;
       }
-      if (admissionPositionHint !== undefined) break;
-      offset += page.records.length;
-    }
+    });
+
+  const initialWindowStart = LATEST_CHECKPOINT(first.tip.length);
+  yield* scanRange(initialWindowStart, first.tip.length);
+
+  // If the ledger grew concurrently after `first`, probe forward before scanning back to genesis.
+  let forwardCursor = first.tip.length;
+  for (
+    let fw = 0;
+    admissionPositionHint === undefined &&
+    fw < MAX_ADMISSION_FORWARD_WINDOWS &&
+    forwardCursor < knownTipLength;
+    fw++
+  ) {
+    const nextEnd = Math.min(knownTipLength, forwardCursor + 129);
+    yield* scanRange(forwardCursor, nextEnd);
+    forwardCursor = nextEnd;
+  }
+
+  let windowStart = initialWindowStart - 129;
+  for (
+    let w = 0;
+    admissionPositionHint === undefined && w < MAX_ADMISSION_SEARCH_WINDOWS && windowStart >= 0;
+    w++
+  ) {
+    yield* scanRange(windowStart, windowStart + 129);
     if (admissionPositionHint !== undefined) break;
     if (windowStart === 0) break;
     windowStart -= 129;

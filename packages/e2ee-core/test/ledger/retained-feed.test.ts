@@ -23,6 +23,7 @@ import {
   hashRecordBytes,
   latestVerifiedCheckpoint,
   ledgerStateDigest,
+  verifyLedger,
   epochPublicationRecord,
   signLedgerSnapshot,
   snapshotSigningBytes,
@@ -1193,4 +1194,94 @@ describe('retained ledger feed', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it('rebuilds incrementally across >256 pages and auto-rebases during retained catch-up when suffix exceeds budget', async () => {
+    const f = envelopeFixture();
+    while (f.records().length < 260) {
+      f.append([9, [1, 2]]);
+    }
+    const allRecords = f.records();
+    const finalView = f.view();
+    const directory = mkdtempSync(join(tmpdir(), 'retained-ha-260-'));
+    const workspace = Layer.succeed(WorkspaceScope, { genesis: f.context.genesis });
+    const stores = Layer.mergeAll(
+      sqliteLedgerFeedStore({ path: join(directory, 'feed.sqlite'), mode: 'create-or-open' }),
+      sqliteLedgerPinStore({ path: join(directory, 'pin.sqlite'), mode: 'create-or-open' })
+    ).pipe(Layer.provideMerge(workspace));
+    let servedPages = 0;
+    const singleRecordSource = Layer.succeed(LedgerFeedSource, {
+      readAfter: (offset) =>
+        Effect.sync(() => {
+          servedPages++;
+          const start = offset === '-1' ? 0 : Number(offset.slice('after:'.length));
+          const slice = allRecords.slice(start, start + 1);
+          const end = start + slice.length;
+          return {
+            requestOffset: offset,
+            nextOffset: `after:${end}`,
+            records: slice,
+            upToDate: end === allRecords.length,
+          };
+        }),
+    });
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ctx = yield* Layer.build(
+              LedgerFeed.layer({
+                origin: { kind: 'genesis', record: f.genesisRecord },
+                expected: { head: finalView.head, length: finalView.length },
+                budget: { maxRecords: 64, maxBytes: 64 * 1024, maxStateBytes: 4 * 1024 * 1024 },
+              }).pipe(Layer.provideMerge(stores), Layer.provide(singleRecordSource))
+            );
+            const current = yield* Context.get(ctx, LedgerFeed).current();
+            expect(current.view.length).toBe(allRecords.length);
+            expect(current.view.head.equals(finalView.head)).toBe(true);
+            expect(servedPages).toBeGreaterThan(256);
+          })
+        )
+      );
+
+      const dir2 = mkdtempSync(join(tmpdir(), 'retained-ha-catchup-'));
+      try {
+        const earlyView = ok(
+          verifyLedger({
+            anchor: f.context.genesis,
+            records: allRecords.slice(0, 10),
+            checkpoint: { head: hashRecordBytes(allRecords[9]!), length: 10 },
+          })
+        );
+        const earlyExport = ok(exportVerifiedState(earlyView));
+        const stores2 = Layer.mergeAll(
+          sqliteLedgerFeedStore({ path: join(dir2, 'feed.sqlite'), mode: 'create-or-open' }),
+          sqliteLedgerPinStore({ path: join(dir2, 'pin.sqlite'), mode: 'create-or-open' })
+        ).pipe(Layer.provideMerge(workspace));
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const ctx = yield* Layer.build(
+                LedgerFeed.layer({
+                  origin: { kind: 'retained', state: earlyExport, offset: 'after:10' },
+                  expected: { head: finalView.head, length: finalView.length },
+                  budget: {
+                    maxRecords: 32,
+                    maxBytes: 32 * 1024,
+                    maxStateBytes: 4 * 1024 * 1024,
+                  },
+                }).pipe(Layer.provideMerge(stores2), Layer.provide(singleRecordSource))
+              );
+              const current = yield* Context.get(ctx, LedgerFeed).current();
+              expect(current.view.length).toBe(allRecords.length);
+              expect(current.view.head.equals(finalView.head)).toBe(true);
+            })
+          )
+        );
+      } finally {
+        rmSync(dir2, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

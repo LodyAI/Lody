@@ -10,7 +10,6 @@ import {
   evidenceKeyBundle,
   possessionDigestOf,
   signLedgerRecord,
-  signLedgerSnapshot,
   verifyLedger,
   deviceByTransportKey,
   deviceIdHex,
@@ -43,7 +42,6 @@ import {
   makePersonalWorkspaceRuntime,
   personalLedgerControl,
   decodePersonalRequest,
-  encodePersonalInvitation,
   type PersonalPairingOffer,
 } from '@lody/e2ee-client';
 import { createStore, type PlatformSessionState } from '@lody/platform';
@@ -199,7 +197,6 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
     );
   };
 
-  let invitationHex = '';
   let recipientDeviceHex = '';
   const pins = personalEntryPins(`${prefix}-pins`);
   const ws = Layer.succeed(WorkspaceScope, { genesis: f.context.genesis });
@@ -349,20 +346,25 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
                 );
                 const admitted = yield* signLedgerRecord(proposal, f.owner.ledgerSigner);
                 records.push(admitted);
-                const latest = view();
-                const snap = yield* signLedgerSnapshot({
-                  signer: f.owner.signer,
-                  ledger: () => Effect.succeed(latest),
-                });
-                invitationHex = encodePersonalInvitation({
-                  workspaceId,
-                  ...snap,
-                  offset: `opaque/${records.length}`,
-                });
                 return { ...req, status: 'pending' as const };
               }
-              return { ...req, status: 'approved' as const, invitationHex };
+              return { ...req, status: 'approved' as const };
             }),
+          joinSource: () => ({
+            readRecords: (fromIndex: number, limit: number) =>
+              Effect.sync(() => {
+                const slice = records.slice(fromIndex, fromIndex + limit);
+                return {
+                  records: slice.map((r) => new Uint8Array(r)),
+                  tip: {
+                    length: records.length,
+                    head: hashRecordBytes(records.at(-1)!),
+                  },
+                  nextOffset: `opaque/${fromIndex + slice.length}`,
+                };
+              }),
+            readSnapshot: () => Effect.fail(new LedgerLogError({})),
+          }),
         };
         return yield* Layer.build(
           Layer.mergeAll(

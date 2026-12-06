@@ -36,7 +36,7 @@ const good = async (page: Page, action: string) => {
 
 it.each(
   (['chromium', 'webkit'] as const).flatMap((engine) =>
-    (['first', 'saved-snapshot', 'fork', 'rollback'] as const).map((scenario) => ({
+    (['first', 'fork', 'rollback'] as const).map((scenario) => ({
       engine,
       scenario,
     }))
@@ -70,13 +70,12 @@ it.each(
       context = await launch();
       let page = await context.newPage();
       await page.goto(pathToFileURL(file).href);
-      await page.evaluate(async (fixtureScenario) => {
+      await page.evaluate(async () => {
         localStorage.setItem('empty-local-originals', 'true');
-        if (fixtureScenario !== 'saved-snapshot')
-          localStorage.setItem('qualify-approval-history', 'true');
+        localStorage.setItem('qualify-approval-history', 'true');
         await (globalThis as Surface).HostFixture.boot();
         await (globalThis as Surface).HostFixture.bootRuntime();
-      }, scenario);
+      });
       expect((await raw(page, 'addMachine')).ok).toBe(true);
       expect(await good(page, 'observeCheckpoint')).toMatchObject({ length: 3 });
       if (scenario === 'fork') expect((await raw(page, 'forkBeforeApproval')).ok).toBe(true);
@@ -91,20 +90,6 @@ it.each(
       if (scenario === 'fork') {
         expect((await call(page, 'openObserved')).reason).toBe('history-conflict');
         return;
-      }
-      if (scenario === 'saved-snapshot') {
-        expect((await call(page, 'openObserved')).reason).toBe('history-conflict');
-        await good(page, 'close');
-        await context.close();
-        context = await launch();
-        page = await context.newPage();
-        await page.goto(pathToFileURL(file).href);
-        await page.evaluate(async () => {
-          localStorage.setItem('qualify-approval-history', 'true');
-          await (globalThis as Surface).HostFixture.boot('open-existing');
-          await (globalThis as Surface).HostFixture.bootRuntime();
-        });
-        await good(page, 'claim');
       }
       expect(await good(page, 'openObserved')).toMatchObject({ length: 4 });
       expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2, 3] });
