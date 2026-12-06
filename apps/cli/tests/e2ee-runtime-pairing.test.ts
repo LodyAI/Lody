@@ -6354,6 +6354,103 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           r14Handle.close();
           recoveredR14Handle.close();
 
+          let r17CreateCalls = 0;
+          const r17Room2Gate = Promise.withResolvers<void>();
+          const r17Room1Subbed = Promise.withResolvers<void>();
+          let r17Room1Released = 0;
+          let r17ConnListener:
+            | ((state: 'connected' | 'reconnecting' | 'closed') => void)
+            | undefined;
+          const r17SubCounts = new Map<string, number>();
+          const r17OnUpdates = new Map<string, (u: { kind: string }) => void>();
+          let r17ReleaseMode: 'ack' | 'fail' | 'disconnected' = 'ack';
+          const r17Client = {
+            connectionState: 'connected' as 'connected' | 'reconnecting' | 'closed',
+            setSnapshotPolicy: async () => undefined,
+            setLiveTransport: async () => undefined,
+            configureRemote: async () => undefined,
+            removeRemote: async () => undefined,
+            createRoom: async (_ws: string, room: { kind: string; id: string }) => {
+              if (room.id === 'lody-migrations') return;
+              r17CreateCalls++;
+              if (r17CreateCalls === 2) await r17Room2Gate.promise;
+            },
+            beginFlockChangesSubscription: (
+              _ws: string,
+              room: { kind: string; id: string },
+              _prefix: unknown,
+              onUpdate: (u: { kind: string }) => void
+            ) => {
+              const key = `${room.kind}:${room.id}`;
+              r17SubCounts.set(key, (r17SubCounts.get(key) ?? 0) + 1);
+              r17OnUpdates.set(key, onUpdate);
+              if (r17SubCounts.size === 1) r17Room1Subbed.resolve();
+              return {
+                ready: Promise.resolve(),
+                handle: {
+                  release: async () => {
+                    if (key === [...r17SubCounts.keys()][0]) r17Room1Released++;
+                    if (r17ReleaseMode === 'fail') throw new Error('release_fail_online');
+                    if (r17ReleaseMode === 'disconnected') return { status: 'disconnected' };
+                    return { status: 'acknowledged' };
+                  },
+                },
+              };
+            },
+            subscribeRemoteStatus: async () => ({ unsubscribe: async () => undefined }),
+            onConnectionStateChange: (
+              cb: (state: 'connected' | 'reconnecting' | 'closed') => void
+            ) => {
+              r17ConnListener = cb;
+              return () => undefined;
+            },
+            keyringHoldSealing: async () => undefined,
+            setAuthToken: async () => undefined,
+            registerAuthProvider: async () => undefined,
+            getRemoteStatus: async () => [],
+            flockBatch: async () => undefined,
+            subscribeAuthErrors: async () => ({ unsubscribe: async () => undefined }),
+          };
+          const r17Handle = yield* Effect.promise(() =>
+            attachNativeEncryptedWorkspace({
+              ...r14AttachOpts,
+              client: r17Client as never,
+              workspaceId: 'workspace-r17',
+              writer: 'writer-r17',
+              onOpenPending: undefined,
+            })
+          );
+          yield* Effect.promise(() => r17Room1Subbed.promise);
+          yield* Effect.promise(() => r17Handle.haltSealing());
+          expect(r17Room1Released).toBe(1);
+          expect(r17SubCounts.size).toBe(1);
+          r17Room2Gate.resolve();
+          yield* Effect.promise(() => r17Handle.refresh());
+          const countsAfterRefresh = new Map(r17SubCounts);
+          expect(countsAfterRefresh.size).toBeGreaterThan(1);
+          yield* Effect.promise(() => r17Handle.refresh());
+          expect(r17SubCounts).toEqual(countsAfterRefresh);
+          const firstRoomKey = [...r17OnUpdates.keys()][0]!;
+          r17OnUpdates.get(firstRoomKey)!({ kind: 'gap' });
+          yield* Effect.promise(() => Promise.resolve());
+          yield* Effect.promise(() => r17Handle.refresh());
+          expect(r17SubCounts.get(firstRoomKey)).toBe(
+            (countsAfterRefresh.get(firstRoomKey) ?? 0) + 1
+          );
+          for (const [k, v] of countsAfterRefresh) {
+            if (k !== firstRoomKey) expect(r17SubCounts.get(k)).toBe(v);
+          }
+          r17ReleaseMode = 'fail';
+          yield* Effect.promise(() =>
+            expect(r17Handle.haltSealing()).rejects.toThrow('release_fail_online')
+          );
+          r17Client.connectionState = 'reconnecting';
+          r17ConnListener?.('reconnecting');
+          r17Client.connectionState = 'connected';
+          r17ReleaseMode = 'disconnected';
+          yield* Effect.promise(() => r17Handle.haltSealing());
+          r17Handle.close();
+
           let tokenGate: ReturnType<
             typeof Promise.withResolvers<{
               token: string;

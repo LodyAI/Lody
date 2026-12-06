@@ -514,44 +514,56 @@ export async function attachNativeEncryptedWorkspace(
   let everInstalled = false;
   let syncEpoch = 0;
   let myIdentityGen = bumpIdentityGeneration(client, workspaceId, options.writer);
+  type LiveRoomHandle = { release(): Promise<{ status: string } | void> };
+  type LiveRoomEntry = {
+    readonly handle: LiveRoomHandle;
+    readonly connGen: number;
+  };
+  let connectionGen = 0;
+  let liveRoomEpoch = 0;
   let slot: { source?: TokenSource } | undefined;
-  let interest: Promise<void> | undefined;
-  const activeLiveRoomHandles = new Set<{ release(): Promise<{ status: string } | void> }>();
+  const activeLiveRooms = new Map<string, LiveRoomEntry>();
+  const pendingLiveRoomReleases = new Set<LiveRoomEntry>();
+  const liveRoomKey = (room: RoomKey) => `${room.kind}\0${room.id}`;
   let pendingWatch: { unsubscribe(): Promise<void> } | undefined;
   let offState: (() => void) | undefined;
   const isCurrentIdentityGen = () =>
     myIdentityGen === currentIdentityGeneration(client, workspaceId, options.writer);
   const isEffectivelyHalted = () => halted || (options.isHalted?.() ?? false);
-  const releaseLiveRoomHandles = async () => {
-    let firstError: unknown;
-    for (const h of [...activeLiveRoomHandles]) {
-      try {
-        const result = await h.release();
-        if (
-          result &&
-          typeof result === 'object' &&
-          'status' in result &&
-          result.status !== 'acknowledged' &&
-          client.connectionState === 'connected'
-        ) {
-          throw new Error('native_repo_release_unconfirmed');
-        }
-        activeLiveRoomHandles.delete(h);
-      } catch (error) {
-        if (client.connectionState !== 'connected') {
-          activeLiveRoomHandles.delete(h);
-        } else if (firstError === undefined) {
-          firstError = error;
-        }
+  const releaseSingleLiveRoom = async (entry: LiveRoomEntry) => {
+    try {
+      const result = await entry.handle.release();
+      if (
+        result &&
+        typeof result === 'object' &&
+        'status' in result &&
+        result.status !== 'acknowledged' &&
+        !(result.status === 'disconnected' && entry.connGen !== connectionGen) &&
+        client.connectionState === 'connected'
+      ) {
+        throw new Error('native_repo_release_unconfirmed');
+      }
+      pendingLiveRoomReleases.delete(entry);
+    } catch (error) {
+      if (client.connectionState !== 'connected' || entry.connGen !== connectionGen) {
+        pendingLiveRoomReleases.delete(entry);
+      } else {
+        throw error;
       }
     }
-    if (firstError !== undefined) throw firstError;
   };
   const drainInterestReleases = async () => {
-    const opening = interest;
-    interest = undefined;
-    if (opening) await opening.catch(() => {});
-    await releaseLiveRoomHandles();
+    liveRoomEpoch += 1;
+    for (const [key, entry] of [...activeLiveRooms]) {
+      activeLiveRooms.delete(key);
+      pendingLiveRoomReleases.add(entry);
+    }
+    const results = await Promise.allSettled(
+      [...pendingLiveRoomReleases].map((entry) => releaseSingleLiveRoom(entry))
+    );
+    for (const res of results) {
+      if (res.status === 'rejected') throw res.reason;
+    }
   };
   const pauseRemoteAndSealing = async (pauseOptions: {
     preservePending: boolean;
@@ -584,17 +596,49 @@ export async function attachNativeEncryptedWorkspace(
     })();
     await trackIdentityInFlightHalt(client, workspaceId, options.writer, work);
   };
-  const holdLiveRooms = async () => {
+  const holdLiveRooms = async (myLiveEpoch: number) => {
     const rooms = nativeLiveRooms(workspaceId, options.machineId);
     for (const room of rooms) {
-      if (closed || isEffectivelyHalted()) break;
+      if (closed || isEffectivelyHalted() || myLiveEpoch !== liveRoomEpoch) return;
+      const key = liveRoomKey(room);
+      if (activeLiveRooms.has(key)) continue;
       await client.createRoom(workspaceId, room, nativeRoomEncryption(client, workspaceId));
-      if (closed || isEffectivelyHalted()) break;
-      const opening = client.beginFlockChangesSubscription(workspaceId, room, [], () => {}, {
-        snapshot: false,
-      });
-      activeLiveRoomHandles.add(opening.handle);
-      await opening.ready;
+      if (closed || isEffectivelyHalted() || myLiveEpoch !== liveRoomEpoch) return;
+      if (activeLiveRooms.has(key)) continue;
+      const connGen = connectionGen;
+      const opening = client.beginFlockChangesSubscription(
+        workspaceId,
+        room,
+        [],
+        (update) => {
+          if (update.kind !== 'gap') return;
+          const currentEntry = activeLiveRooms.get(key);
+          if (currentEntry?.handle !== opening.handle) return;
+          activeLiveRooms.delete(key);
+          pendingLiveRoomReleases.add(currentEntry);
+          void releaseSingleLiveRoom(currentEntry).catch(() => {});
+          if (!closed && !isEffectivelyHalted() && remoteConfigured) {
+            void holdLiveRooms(liveRoomEpoch).catch(() => {});
+          }
+        },
+        { snapshot: false }
+      );
+      const entry: LiveRoomEntry = { handle: opening.handle, connGen };
+      if (closed || isEffectivelyHalted() || myLiveEpoch !== liveRoomEpoch) {
+        pendingLiveRoomReleases.add(entry);
+        void releaseSingleLiveRoom(entry).catch(() => {});
+        return;
+      }
+      activeLiveRooms.set(key, entry);
+      try {
+        await opening.ready;
+      } catch {
+        if (activeLiveRooms.get(key) === entry) {
+          activeLiveRooms.delete(key);
+          pendingLiveRoomReleases.add(entry);
+          void releaseSingleLiveRoom(entry).catch(() => {});
+        }
+      }
     }
   };
   const install = async () => {
@@ -655,10 +699,10 @@ export async function attachNativeEncryptedWorkspace(
       }).catch(() => {});
       return;
     }
-    if (remoteConfigured)
-      interest ??= holdLiveRooms().catch(() => {
-        interest = undefined;
-      });
+    if (remoteConfigured) {
+      const myLiveEpoch = liveRoomEpoch;
+      void holdLiveRooms(myLiveEpoch).catch(() => {});
+    }
   };
   const stopServing = () => {
     closed = true;
@@ -781,6 +825,7 @@ export async function attachNativeEncryptedWorkspace(
   offState = client.onConnectionStateChange((state) => {
     if (closed) return;
     if (state !== 'connected') {
+      connectionGen += 1;
       setNativeWriterState(client, workspaceId, 'pending');
       return;
     }
