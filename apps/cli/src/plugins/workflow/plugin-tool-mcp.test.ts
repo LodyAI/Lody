@@ -255,3 +255,156 @@ it('dispatches a shared turn through MCP and the internal host without lending i
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('fails closed on encrypted sessionRespondInteraction in both live plugin tools and declared workflows', async () => {
+  const { MessageHandler } = await import('../../lib/message-handler');
+  const { resolveDeclaredWorkflow } = await import('./declared-workflow');
+  const workspaceId = 'ws-enc-perm' as import('@lody/shared').WorkspaceId;
+  const machineId = 'machine-enc-perm' as import('@lody/shared').MachineId;
+  const sessionId = 'sess-enc-perm' as import('@lody/shared').SessionId;
+  const projectId = 'proj-enc-perm';
+  const userId = 'e2ee-member:fixture';
+  let respondPermissionCalls = 0;
+
+  const meta = {
+    id: sessionId,
+    machineId,
+    project: { kind: 'local' as const, localProjectId: projectId },
+    cliType: 'builtin',
+    agentType: 'codex',
+  };
+  const doc = {
+    getMetaState: async () => meta,
+    sessionData: {
+      commands: {
+        respondPermission: async () => {
+          respondPermissionCalls += 1;
+          return true;
+        },
+      },
+    },
+  };
+  const handler = Object.assign(Object.create(MessageHandler.prototype), {
+    workspaceId,
+    machineId,
+    resolveSessionExecutionScope: async () => [projectId],
+    encryptedExecution: {
+      authorizePluginToolRoot: () =>
+        Effect.succeed({ device: 'device', userId, isCurrent: () => true }),
+    },
+    executionService: {
+      getEncryptedControlPrincipal: () => ({
+        kind: 'member',
+        requesterDevice: 'device',
+        localProjectIds: [projectId],
+      }),
+      reserveEncryptedDerivation: () => true,
+    },
+    workspaceDocument: {
+      getOrCreateSessionDoc: async () => doc,
+      repo: { getDocMeta: async () => ({ meta }) },
+    },
+  });
+
+  await expect(
+    handler.executeLivePluginTool(
+      sessionId,
+      {
+        turnId: 'assistant-1',
+        sourceTurnId: 'user-1',
+        userId,
+        sessionId,
+        projectId,
+        isCurrent: () => true,
+      },
+      {
+        pluginId: 'fixture',
+        instanceId: 1,
+        workspaceId,
+        machineId,
+        op: 'lody.execute',
+        origin: {
+          type: 'invoke',
+          frame: {
+            kind: 'tool',
+            actorUserId: userId,
+            target: { workspaceId, machineId, projectId, sessionId },
+          },
+        },
+        payload: {
+          descriptorId: 'sessionRespondInteraction',
+          target: { workspaceId, machineId, projectId, sessionId },
+          input: {
+            requestId: 'req-1',
+            outcome: { outcome: 'selected', optionId: 'allow_once' },
+            turnId: 'assistant-1',
+          },
+        },
+      },
+      new AbortController().signal
+    )
+  ).rejects.toMatchObject({ code: 'forbidden' });
+
+  const workflow = resolveDeclaredWorkflow({
+    workspaceId,
+    machineId,
+    manager: {
+      isEncryptedWorkspace: () => true,
+      repo: { getDocMeta: async () => ({ meta }) },
+      getOrCreateSessionDoc: async () => doc,
+    } as unknown as import('../../lib/loro/doc').LoroDocumentManager,
+    identity: {
+      signingPublicKey: 'pk-self',
+      pluginAuthoritySignal: new AbortController().signal,
+      verifyDeclaredWorkflowGrant: async () => ({
+        approval: {
+          action: 'grant' as const,
+          workspace_id: workspaceId,
+          machine_id: machineId,
+          plugin_id: 'fixture',
+          machineDigest: 'aa'.repeat(32),
+          targetDevice: 'pk-self',
+          allowed_project_ids: '*',
+          allowed_ops: ['sessions.respondInteraction'],
+          allowed_role_ids: '*',
+        },
+        isCurrent: () => true,
+      }),
+      resolveVerifiedExecutionOriginal: () => Effect.succeed(undefined),
+    } as unknown as Parameters<typeof resolveDeclaredWorkflow>[0]['identity'],
+    lease: async () => ({
+      signature: {} as never,
+      installationId: 'inst-1',
+      machineDigest: 'aa'.repeat(32),
+      isCurrent: () => true,
+    }),
+    projectExists: async () => true,
+    stopSession: async () => {},
+    forkSession: async () => sessionId,
+    sessionScope: async () => [projectId],
+  });
+
+  const runner = await workflow(
+    {
+      pluginId: 'fixture',
+      instanceId: 1,
+      workspaceId,
+      machineId,
+      op: 'lody.execute',
+      origin: { type: 'event' },
+      payload: {
+        descriptorId: 'sessionRespondInteraction',
+        target: { workspaceId, machineId, projectId, sessionId },
+        input: {
+          requestId: 'req-1',
+          outcome: { outcome: 'selected', optionId: 'allow_once' },
+          turnId: 'assistant-1',
+        },
+      },
+    } as never,
+    new AbortController().signal
+  );
+  expect(runner).toBeTypeOf('function');
+  await expect(runner!()).rejects.toMatchObject({ code: 'forbidden' });
+  expect(respondPermissionCalls).toBe(0);
+});

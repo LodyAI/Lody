@@ -588,8 +588,7 @@ const createNodeServicesForLease = async (
     source: NodeLodyHistory,
     requestId: string,
     cache = true,
-    cacheCursor?: bigint,
-    onlyLocalOwner = false
+    cacheCursor?: bigint
   ): Promise<RoostPermissionResponseRecord[]> => {
     const canCache = cache && source === roostHistory && cacheCursor !== undefined;
     if (canCache) {
@@ -599,7 +598,6 @@ const createNodeServicesForLease = async (
     const promise = source.listPermissionResponses(requestId).then((messages) => {
       const parsed: RoostPermissionResponseRecord[] = [];
       for (const message of messages) {
-        if (onlyLocalOwner && !isOwnedByLocal(message)) continue;
         const recordItem = parseRoostPermissionResponse(
           requestId,
           toApplicationJson(message.content),
@@ -649,20 +647,21 @@ const createNodeServicesForLease = async (
   ): Promise<SessionEntry[]> => {
     const validVisible = visible.filter((item) => isValidPrimary(item.primary));
     const result: SessionEntry[] = [];
-    const onlyLocalOwner = Boolean(sessionDoc.encryptedRepositoryDirectory);
     const projectOne = async (item: VisibleMessageEntry): Promise<SessionEntry> => {
       let turn = projectVisibleEntryWithoutPermissions(item);
-      const pendingRequestIds = collectPendingPermissionRequestIds(turn);
-      if (pendingRequestIds.length) {
-        const responses = (
-          await Promise.all(
-            pendingRequestIds.map((requestId) =>
-              readPermissionResponses(source, requestId, cache, cacheCursor, onlyLocalOwner)
+      if (!sessionDoc.encryptedRepositoryDirectory) {
+        const pendingRequestIds = collectPendingPermissionRequestIds(turn);
+        if (pendingRequestIds.length) {
+          const responses = (
+            await Promise.all(
+              pendingRequestIds.map((requestId) =>
+                readPermissionResponses(source, requestId, cache, cacheCursor)
+              )
             )
-          )
-        ).flat();
-        if (responses.length) {
-          turn = applyRoostPermissionResponses(turn, responses);
+          ).flat();
+          if (responses.length) {
+            turn = applyRoostPermissionResponses(turn, responses);
+          }
         }
       }
       return detach ? clone(turn) : turn;

@@ -136,4 +136,4 @@ owner 于 2026-11-10 接受仅防诚实成员界面误见。直接改写同步 `
 成员仍持有内容密钥。个人授权使用 `{sessionId, audience: {userId}, level: 'read'}`，可与
 团队受众并存，只通过同样的包含根继承；两种清单均仅机器主人可管理。
 
-普通 Roost 历史支持团队及个人只读分享。加密 Roost 复用同一套精确会话读取授权和可撤销许可，客户端要求会话所在机器声明支持 `e2eeRoostHistory` 版本 1 或更高。
+普通和加密 Roost 历史均直接经 Loro Streams 同步（明文走 `lody`，加密工作区走 `lody-ec` 与 `LSCE v2` `roost-update`）；加密 Roost 历史 RPC（`e2eeRoostHistory`、`session/history-read`、`session/history-write`）已移除。

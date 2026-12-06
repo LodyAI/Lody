@@ -338,6 +338,7 @@ export type RoostRemoteReadSyncSource =
   | (() => RoostRemoteReadSyncLegacy | undefined)
   | {
       readonly getSync: () => RoostRemoteReadSyncLegacy | undefined;
+      readonly ensureSync?: () => Promise<RoostRemoteReadSyncLegacy | undefined>;
       readonly subscribe: (sessionId: SessionId, listener: SessionDataChangeListener) => () => void;
     };
 
@@ -356,6 +357,7 @@ export function createRoostRemoteReadSessionServices(
   options?: { readonly directStreamsWrites?: boolean }
 ): RoostSessionBackendServices {
   const getSync = typeof syncSource === 'function' ? syncSource : syncSource.getSync;
+  const ensureSync = typeof syncSource === 'function' ? undefined : syncSource.ensureSync;
   const subscribeSource = typeof syncSource === 'function' ? undefined : syncSource.subscribe;
   const sessionId = doc.sessionId;
   const encrypted = Boolean(doc.encryptedRepositoryDirectory);
@@ -372,11 +374,22 @@ export function createRoostRemoteReadSessionServices(
     getSync()?.noteRemoteWrite(sessionId, note);
   };
 
+  const resolveSync = async (): Promise<RoostRemoteReadSyncLegacy> => {
+    if (disposed) throw new Error('Remote Roost history reader is disposed');
+    const sync = getSync();
+    if (sync) return sync;
+    if (ensureSync) {
+      const ensured = await ensureSync();
+      if (disposed) throw new Error('Remote Roost history reader is disposed');
+      if (ensured) return ensured;
+    }
+    throw new RoostCloudHistoryTransportError();
+  };
+
   const syncAfterDirectWrite = async (): Promise<void> => {
     if (!directStreamsWrites || disposed) return;
-    await getSync()
-      ?.syncSession(sessionId)
-      .catch(() => {});
+    const sync = await resolveSync().catch(() => undefined);
+    await sync?.syncSession(sessionId).catch(() => {});
   };
 
   const readRecentWriteState = (): RecentRemoteWriteRecord | undefined =>
@@ -394,20 +407,13 @@ export function createRoostRemoteReadSessionServices(
     }
   };
 
-  const requireSync = (): RoostRemoteReadSyncLegacy => {
-    if (disposed) throw new Error('Remote Roost history reader is disposed');
-    const sync = getSync();
-    if (!sync) throw new RoostCloudHistoryTransportError();
-    return sync;
-  };
-
-  const withRoom = <A>(
+  const withRoom = async <A>(
     fn: (handle: RoostRemoteReadRoomHandle) => Promise<A>,
     options?: { readonly timeoutMs?: number; readonly sync?: boolean }
   ): Promise<A> => {
-    const sync = requireSync();
+    const sync = await resolveSync();
     const timeoutMs = options?.timeoutMs ?? readTimeoutMs;
-    return sync.withRoom(sessionId, fn, {
+    return await sync.withRoom(sessionId, fn, {
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(options?.sync !== undefined ? { sync: options.sync } : {}),
     });
@@ -863,7 +869,7 @@ export function createRoostRemoteReadSessionServices(
     readHistoryReplay: async (excludeTurnId) =>
       buildReplayPromptFromHistory({ history: await readAllInputs(), excludeTurnId }),
     waitUntilSynced: async (options) => {
-      const sync = getSync();
+      const sync = await resolveSync().catch(() => undefined);
       if (!sync) return false;
       return await sync.syncSession(sessionId, options);
     },

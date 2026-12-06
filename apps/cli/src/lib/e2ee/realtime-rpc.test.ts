@@ -1152,20 +1152,19 @@ effectIt.effect(
       expect(handled).toHaveLength(3);
       const params = {
         sessionId,
-        operation: 'accept_input',
-        payload: { entry: { role: 'user', id: 'sample' } },
+        requestedByUserId: 'member-account',
       };
-      expect(yield* call('75', 'session/history-write', params)).toMatchObject({
+      expect(yield* call('75', 'session/preview-status', params)).toMatchObject({
         error: 'SYNTHETIC_HANDLED',
       });
-      expect(yield* call('75', 'session/history-write', params, 2)).toMatchObject({
+      expect(yield* call('75', 'session/preview-status', params, 2)).toMatchObject({
         error: 'SYNTHETIC_HANDLED',
       });
       writable = false;
-      expect(yield* call('76', 'session/history-write', params)).toMatchObject({
+      expect(yield* call('76', 'session/preview-status', params)).toMatchObject({
         code: 'e2ee_machine_not_shared',
       });
-      expect(handled.slice(3)).toEqual([{ method: 'session/history-write', requester }]);
+      expect(handled.slice(3)).toEqual([{ method: 'session/preview-status', requester }]);
     })
 );
 

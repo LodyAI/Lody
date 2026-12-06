@@ -593,16 +593,27 @@ resident ACP process when the next turn changes identity. See the
 
 ## Encrypted Roost history
 
-The owner keeps SQLite history, its sidecars, and its writer identity in the retained
-device's content directory under `roost/`. Member removal and device revocation drain
-the owner and erase this directory. A durable identity receipt retries cleanup before
-reopen. Other devices and workspaces keep their own files. Roost streams stay local.
+The owner keeps SQLite history (`history.sqlite3`), its remote-read replica
+(`remote-read.sqlite3`), sidecars, and writer identity in the retained device's content
+directory under `roost/`. Owned and remote-read Roost streams sync over bucket `lody-ec`
+using `LSCE v2` (`roost-update`, purpose code `10`, update batches only — never snapshots),
+with independent Roost author signing keys. Member removal and device revocation drain the
+owner and erase `roost/`. A durable identity receipt retries cleanup before reopen. Other
+devices and workspaces keep their own files.
 
-Remote clients require `e2eeRoostHistory: 1` and use encrypted feature RPC.
-A read uses exact-session read authority. Input acceptance requires session execution
-authority and a signed user entry. The owner verifies the intent and the sender before
-writing, and verifies the stored input again at execution. Fork and edit-and-resend run
-on the owner. Attachment manifests retain their original storage session.
+Encrypted daemons advertise `e2eeRoostStreams: 1`. Remote browsers and desktops
+sync directly over `lody-ec` via `RoostHistoryReplica` and write signed user turns
+carrying `entry.e2eeIntent`. Daemon-hosted cross-machine writes sync over `lody-ec`
+from isolated ephemeral `remote-write-*.sqlite3` stores under `roost/`. Standalone
+CLI commands use local `history.sqlite3` for sessions owned by the current
+machine, including offline exports. Trusted same-machine IPC supports
+`session/history-read` for those sessions. The owner verifies stored input and
+`e2eeIntent` against the workspace ledger at execution. Fork, steer, and
+edit-and-resend remain on encrypted feature RPC. Attachment manifests retain
+their original storage session.
+
+A failed native close releases ownership once the Roost Worker has exited.
+Failures with unconfirmed release continue to fence reuse and erasure.
 
 ## Roost history paging
 

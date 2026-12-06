@@ -4870,8 +4870,7 @@ it('admits a session-only read proof without lending it to another session or wr
   }
 });
 
-it('preserves encrypted point-in-time history semantics through the real feature adapter without entering writes', async () => {
-  const observed: string[] = [];
+it('rejects removed encrypted session/history-read feature queries', async () => {
   const server = new LoroStreamsMachineRpcServer({
     workspaceId: 'workspace' as WorkspaceId,
     machineId: 'machine' as MachineId,
@@ -4879,102 +4878,27 @@ it('preserves encrypted point-in-time history semantics through the real feature
     logger: createSilentLogger(),
     getMachineStatus: vi.fn(),
     refreshMachineAcpCapabilities: vi.fn(),
-    resolveSessionHistoryOwnerSessionId: async (id) => id,
-    readSessionHistory: async ({ sessionId, query }) => {
-      observed.push(query.kind);
-      return {
-        type: 'session/history-read_response',
-        sessionId,
-        success: true,
-        historyRevision: 1,
-        historyCount: 0,
-        result: { state: 'ready', checkpoint: 'next', ids: [] },
-      };
-    },
-    writeSessionHistory: async () => {
-      throw new Error('history read started a write');
-    },
   });
   try {
-    const result = await server.readFeatureQuery(
-      {
-        method: 'session/history-read',
-        machineId: 'machine',
-        workspaceId: 'workspace',
-        params: {
-          sessionId: 'root' as SessionId,
-          query: { kind: 'readChanges', checkpoint: 'previous' },
-        },
-      },
-      {
-        requestId: 'synthetic',
-        expiresAt: 1000,
-        signal: new AbortController().signal,
-        authority: { isCurrent: () => true, signal: new AbortController().signal },
-      }
-    );
-    expect(result).toMatchObject({
-      ok: true,
-      result: {
-        type: 'session/history-read_response',
-        success: true,
-        result: { checkpoint: 'next' },
-      },
-    });
-    expect(observed).toEqual(['readChanges']);
-  } finally {
-    server.stop();
-  }
-});
-
-it('drops encrypted history when authority is withdrawn during an in-flight read', async () => {
-  let current = true;
-  const observed: string[] = [];
-  const server = new LoroStreamsMachineRpcServer({
-    workspaceId: 'workspace' as WorkspaceId,
-    machineId: 'machine' as MachineId,
-    now: () => 1,
-    logger: createSilentLogger(),
-    getMachineStatus: vi.fn(),
-    refreshMachineAcpCapabilities: vi.fn(),
-    resolveSessionHistoryOwnerSessionId: async (id) => id,
-    readSessionHistory: async ({ sessionId, query }) => {
-      observed.push(query.kind);
-      current = false;
-      return {
-        type: 'session/history-read_response',
-        sessionId,
-        success: true,
-        historyRevision: 1,
-        historyCount: 0,
-        result: { state: 'ready', checkpoint: 'next', ids: [] },
-      };
-    },
-    writeSessionHistory: async () => {
-      throw new Error('history read started a write');
-    },
-  });
-  try {
-    const result = await server.readFeatureQuery(
-      {
-        method: 'session/history-read',
-        machineId: 'machine',
-        workspaceId: 'workspace',
-        params: {
-          sessionId: 'root' as SessionId,
-          query: { kind: 'readChanges', checkpoint: 'previous' },
-        },
-      },
-      {
-        requestId: 'synthetic',
-        expiresAt: 1000,
-        signal: new AbortController().signal,
-        authority: { isCurrent: () => current, signal: new AbortController().signal },
-      }
-    );
-    expect(result).toMatchObject({ ok: false, code: 'session_history_read_denied' });
-    expect(JSON.stringify(result)).not.toContain('checkpoint');
-    expect(observed).toEqual(['readChanges']);
+    await expect(
+      server.readFeatureQuery(
+        {
+          method: 'session/history-read',
+          machineId: 'machine',
+          workspaceId: 'workspace',
+          params: {
+            sessionId: 'root' as SessionId,
+            query: { kind: 'readChanges', checkpoint: 'previous' },
+          },
+        } as never,
+        {
+          requestId: 'synthetic',
+          expiresAt: 1000,
+          signal: new AbortController().signal,
+          authority: { isCurrent: () => true, signal: new AbortController().signal },
+        }
+      )
+    ).rejects.toThrow();
   } finally {
     server.stop();
   }
