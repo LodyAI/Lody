@@ -59,7 +59,9 @@ const makeCachingJoinSource = (base: LedgerJoinSource['Service']): CachingJoinSo
           recordsByIndex.set(fromIndex + i, new Uint8Array(records[i]!));
         }
       }
-      offsetsByEnd.set(end, nextOffset);
+      if (nextOffset.length > 0) {
+        offsetsByEnd.set(end, nextOffset);
+      }
     }
   };
 
@@ -68,8 +70,8 @@ const makeCachingJoinSource = (base: LedgerJoinSource['Service']): CachingJoinSo
     readRecords: (fromIndex, limit) => {
       if (latestTip && limit > 0 && fromIndex >= 0 && fromIndex < latestTip.length) {
         const targetEnd = Math.min(fromIndex + limit, latestTip.length);
-        const canServeEnd = targetEnd === fromIndex + limit || offsetsByEnd.has(targetEnd);
-        if (canServeEnd) {
+        const cachedOffset = offsetsByEnd.get(targetEnd);
+        if (cachedOffset !== undefined && cachedOffset.length > 0) {
           const cached: Uint8Array[] = [];
           let complete = true;
           for (let i = fromIndex; i < targetEnd; i++) {
@@ -83,7 +85,7 @@ const makeCachingJoinSource = (base: LedgerJoinSource['Service']): CachingJoinSo
           if (complete) {
             return Effect.succeed({
               records: cached,
-              nextOffset: offsetsByEnd.get(targetEnd) ?? '',
+              nextOffset: cachedOffset,
               tip: latestTip,
             });
           }

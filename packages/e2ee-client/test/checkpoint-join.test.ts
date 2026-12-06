@@ -1729,9 +1729,81 @@ describe('checkpoint joins for member invitations and account pairing', () => {
 
     expect(joined.view.length).toBe(f.records.length);
     expect(joined.view.head.equals(f.view.head)).toBe(true);
+    expect(joined.origin.kind).toBe('checkpoint');
+    if (joined.origin.kind === 'checkpoint') {
+      expect(joined.origin.checkpoint.offset).toBe('offset/130');
+      expect(joined.origin.checkpoint.suffix?.offset).toBe(`offset/${f.records.length}`);
+    }
     expect(calls).toEqual([
       { fromIndex: 0, limit: 1 },
       { fromIndex: 129, limit: f.records.length - 129 },
+      { fromIndex: 129, limit: 2 },
+      { fromIndex: 129, limit: 1 },
     ]);
+
+    const { LedgerFeed } = await import('@lody/e2ee-core');
+    const { LedgerFeedSource, LedgerFeedStore, LedgerPinStore, WorkspaceScope } =
+      await import('@lody/e2ee-core/services');
+    let stored: {
+      origin: Uint8Array;
+      originCount: number;
+      tail: { head: Uint8Array; count: number; offset: string };
+      records: Uint8Array[];
+    } | null = null;
+    const feedState = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const feed = yield* LedgerFeed;
+          return yield* feed.current();
+        }).pipe(
+          Effect.provide(
+            LedgerFeed.layer({
+              origin: joined.origin,
+              expected: { head: joined.view.head, length: joined.view.length },
+              budget: { maxRecords: 1000, maxBytes: 10 * 1024 * 1024 },
+            }).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(WorkspaceScope, { genesis: f.genesis }),
+                  Layer.succeed(LedgerFeedStore, {
+                    tail: () => Effect.succeed(stored ? stored.tail : null),
+                    load: () => Effect.succeed(stored),
+                    initialize: (
+                      origin: Uint8Array,
+                      originCount: number,
+                      tail: { head: Uint8Array; count: number; offset: string }
+                    ) =>
+                      Effect.sync(() => {
+                        stored = { origin, originCount, tail, records: [] };
+                      }),
+                    append: () => Effect.void,
+                  } as never),
+                  Layer.succeed(LedgerFeedSource, {
+                    readAfter: () =>
+                      Effect.succeed({
+                        requestOffset: `offset/${f.records.length}`,
+                        nextOffset: `offset/${f.records.length}`,
+                        records: [],
+                        upToDate: true,
+                      }),
+                  }),
+                  Layer.succeed(LedgerPinStore, {
+                    read: () => Effect.succeed(null),
+                    write: () => Effect.void,
+                    upgradeRequired: {
+                      read: () => Effect.succeed(null),
+                      record: () => Effect.void,
+                      clear: () => Effect.void,
+                    },
+                  })
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+    expect(feedState.view.length).toBe(f.records.length);
+    expect(feedState.offset).toBe(`offset/${f.records.length}`);
   });
 });
