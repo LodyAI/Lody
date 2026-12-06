@@ -669,20 +669,23 @@ export function makeDesktopAccountPairingWorkspaces(
   const portableRequester = makePortableAccountPairingRequester({
     accountId: input.accountId,
     workspaces: input.workspaces,
-    history: (request) =>
+    history: (request, opts) =>
       Effect.flatMap(
         request.credential
           ? Effect.succeed(request.credential)
-          : localCredential(
-              request.workspaceId,
-              input.workspaces().find((w) => w.workspaceId === request.workspaceId)?.genesisHash
-            ),
+          : opts?.useDeviceCredential === false
+            ? Effect.succeed(undefined)
+            : localCredential(
+                request.workspaceId,
+                input.workspaces().find((w) => w.workspaceId === request.workspaceId)?.genesisHash
+              ),
         (credential) => cloud.history(credential ? { ...request, credential } : request)
       ),
     ...(cloud.historyBatch ? { historyBatch: cloud.historyBatch } : {}),
     ...(cloud.joinSource
       ? {
-          joinSource: (workspaceId, genesis) => {
+          joinSource: (workspaceId, genesis, opts) => {
+            if (opts?.useDeviceCredential === false) return cloud.joinSource!(workspaceId, genesis)
             const genesisHex = hex(genesis.toBytes())
             const resolveCredential = () =>
               localCredential(workspaceId, genesisHex).pipe(

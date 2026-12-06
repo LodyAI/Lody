@@ -1160,7 +1160,11 @@ export function personalEntry(options: PersonalEntryOptions) {
         const localRequesterCredential = (workspaceId: string) =>
           Effect.gen(function* () {
             const pin = yield* options.pins.read(owner, workspaceId);
-            if (!pin || (pin.phase !== 'ready' && pin.phase !== 'pending')) return undefined;
+            if (
+              !pin ||
+              (pin.phase !== 'ready' && pin.phase !== 'pending' && pin.phase !== 'cancelled')
+            )
+              return undefined;
             const opened = yield* Effect.tryPromise({
               try: () => get(workspaceId),
               catch: (error) => (error instanceof PersonalHostError ? error : fail('storage')),
@@ -1174,11 +1178,13 @@ export function personalEntry(options: PersonalEntryOptions) {
           ? makePortableAccountPairingRequester({
               accountId: owner,
               workspaces: () => requesterHints,
-              history: (request) =>
+              history: (request, opts) =>
                 Effect.flatMap(
                   request.credential
                     ? Effect.succeed(request.credential)
-                    : localRequesterCredential(request.workspaceId),
+                    : opts?.useDeviceCredential === false
+                      ? Effect.succeed(undefined)
+                      : localRequesterCredential(request.workspaceId),
                   (credential) =>
                     bounded(() =>
                       configured.requester!.history(
@@ -1194,7 +1200,15 @@ export function personalEntry(options: PersonalEntryOptions) {
                 : {}),
               ...(configured.requester.joinSource
                 ? {
-                    joinSource: (workspaceId: string, genesis: Bytes.GenesisHash) => {
+                    joinSource: (workspaceId: string, genesis: Bytes.GenesisHash, opts) => {
+                      if (opts?.useDeviceCredential === false) {
+                        return configured.requester!.joinSource!(
+                          owner,
+                          workspaceId,
+                          genesis,
+                          undefined
+                        );
+                      }
                       const resolveCredential = () =>
                         localRequesterCredential(workspaceId).pipe(
                           Effect.mapError((cause) =>

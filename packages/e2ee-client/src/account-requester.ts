@@ -385,14 +385,19 @@ export function makePortableAccountPairingRequester(input: {
     hint: AccountPairingWorkspaceHint
   ) => Effect.Effect<AccountPairingIdentityHost | null, unknown>;
   history: (
-    request: E2eeWorkspaceHistoryRequest
+    request: E2eeWorkspaceHistoryRequest,
+    options?: { readonly useDeviceCredential?: boolean }
   ) => Effect.Effect<E2eeWorkspaceHistoryPage, unknown>;
   /** Optional batch transport. Failed batches retain the single-history fallback. */
   historyBatch?: (
     items: E2eeWorkspaceHistoryRequest[]
   ) => Effect.Effect<E2eeWorkspaceBatchReply<E2eeWorkspaceHistoryPage>, unknown>;
   /** Positional history and streamed checkpoint snapshot routes for checkpoint-based account pairing. */
-  joinSource?: (workspaceId: string, genesis: Bytes.GenesisHash) => LedgerJoinSource['Service'];
+  joinSource?: (
+    workspaceId: string,
+    genesis: Bytes.GenesisHash,
+    options?: { readonly useDeviceCredential?: boolean }
+  ) => LedgerJoinSource['Service'];
   /** The signed-in account; its encoded user ID finds this account's ledger member. */
   accountId: string;
   diagnostics?: (tag: string, error: unknown) => void;
@@ -521,16 +526,20 @@ export function makePortableAccountPairingRequester(input: {
   });
   const pagesFrom = Effect.fnUntraced(function* (
     workspaceId: string,
-    firstPage: E2eeWorkspaceHistoryPage
+    firstPage: E2eeWorkspaceHistoryPage,
+    useDeviceCredential = true
   ) {
     const all: E2eeWorkspaceHistoryPage[] = [firstPage];
     let cursor = firstPage.nextCursor ?? undefined;
     for (let index = 1; cursor && index < 256; index++) {
-      const page = yield* input.history({
-        workspaceId,
-        cursor,
-        checkpoint: firstPage.checkpoint,
-      });
+      const page = yield* input.history(
+        {
+          workspaceId,
+          cursor,
+          checkpoint: firstPage.checkpoint,
+        },
+        { useDeviceCredential }
+      );
       all.push(page);
       if (page.nextCursor === null) return all;
       cursor = page.nextCursor;
@@ -538,16 +547,20 @@ export function makePortableAccountPairingRequester(input: {
     if (cursor) return yield* Effect.fail(fail('ledger_budget_exceeded'));
     return all;
   });
-  const pages = Effect.fnUntraced(function* (workspaceId: string) {
+  const pages = Effect.fnUntraced(function* (workspaceId: string, useDeviceCredential = true) {
     const prefetched = firstPages.get(workspaceId);
     firstPages.delete(workspaceId);
-    const firstPage = prefetched ?? (yield* input.history({ workspaceId }));
-    return yield* pagesFrom(workspaceId, firstPage);
+    const firstPage =
+      prefetched ?? (yield* input.history({ workspaceId }, { useDeviceCredential }));
+    return yield* pagesFrom(workspaceId, firstPage, useDeviceCredential);
   });
   /** The full signed history, verified from the genesis this device already trusts.
    * When `identity()` already verified a prefix, `accept()` asks only for records
    * after `position` and re-verifies or reuses the prefix without re-downloading. */
-  const verified = Effect.fnUntraced(function* (hint: AccountPairingWorkspaceHint) {
+  const verified = Effect.fnUntraced(function* (
+    hint: AccountPairingWorkspaceHint,
+    useDeviceCredential = true
+  ) {
     const cached = cachedByWorkspace.get(hint.workspaceId);
     let history: E2eeWorkspaceHistoryPage[] | undefined;
     if (cached && cached.genesisHash === hint.genesisHash && cached.position) {
@@ -555,12 +568,15 @@ export function makePortableAccountPairingRequester(input: {
       firstPages.delete(hint.workspaceId);
       const deltaFirst =
         prefetched ??
-        (yield* input.history({
-          workspaceId: hint.workspaceId,
-          after: cached.position,
-        }));
+        (yield* input.history(
+          {
+            workspaceId: hint.workspaceId,
+            after: cached.position,
+          },
+          { useDeviceCredential }
+        ));
       if (deltaFirst.startIndex === cached.length) {
-        const deltaPages = yield* pagesFrom(hint.workspaceId, deltaFirst);
+        const deltaPages = yield* pagesFrom(hint.workspaceId, deltaFirst, useDeviceCredential);
         const appended = deltaPages.some((page) => page.recordsHex.length > 0);
         if (
           !appended &&
@@ -585,10 +601,10 @@ export function makePortableAccountPairingRequester(input: {
           }));
         }
       } else if (deltaFirst.startIndex === 0) {
-        history = yield* pagesFrom(hint.workspaceId, deltaFirst);
+        history = yield* pagesFrom(hint.workspaceId, deltaFirst, useDeviceCredential);
       }
     }
-    if (!history) history = yield* pages(hint.workspaceId);
+    if (!history) history = yield* pages(hint.workspaceId, useDeviceCredential);
     const genesisRecordHex = history[0]?.recordsHex[0];
     if (!genesisRecordHex) return yield* Effect.fail(fail('invalid-ledger'));
     const view = yield* (input.verifyHistory ?? verifyPersonalHistory)(
@@ -711,7 +727,9 @@ export function makePortableAccountPairingRequester(input: {
           Effect.gen(function* () {
             if (input.joinSource) {
               const genesis = Result.getOrThrow(Bytes.genesisHash(fromHex(hint.genesisHash)));
-              const source = input.joinSource(hint.workspaceId, genesis);
+              const source = input.joinSource(hint.workspaceId, genesis, {
+                useDeviceCredential: false,
+              });
               const first = yield* source.readRecords(0, 1);
               const genesisRecord = first.records[0];
               if (
@@ -745,7 +763,7 @@ export function makePortableAccountPairingRequester(input: {
                 credentialHash: identity.credentialHash,
               };
             }
-            const checked = yield* verified(hint);
+            const checked = yield* verified(hint, false);
             const membershipId = yield* membership(checked.view);
             const identity = yield* host.prepareAccountIdentity({
               genesisRecordHex: checked.genesisRecordHex,

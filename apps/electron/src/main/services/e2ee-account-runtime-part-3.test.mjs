@@ -2716,6 +2716,49 @@ void test('desktop account pairing host recovers locally activated sibling on co
     (err) => err?.cause?.cause?.message === 'keychain locked'
   )
   assert.equal(fallbackCalls, 0)
+
+  const seenNewRequestCreds = []
+  const workspacesReapply = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [
+      { workspaceId: 'ws-pending-only', name: 'Pending', genesisHash: pendingGenesis }
+    ],
+    cloud: {
+      ...cloud,
+      joinSource: (wsId, _genesis, access) => ({
+        readRecords: () => {
+          seenNewRequestCreds.push({ wsId, credential: access?.credential })
+          if (access?.credential !== undefined)
+            return Effect.fail(new Error('e2ee_device_not_found'))
+          return Effect.fail(new Error('session-read-reached'))
+        },
+        readSnapshot: () => Effect.fail(new Error('unused'))
+      })
+    },
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: newDevice.host,
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  const [wsReapply] = await Effect.runPromise(
+    workspacesReapply.requesterWorkspaces([
+      { workspaceId: 'ws-pending-only', name: 'Pending', genesisHash: pendingGenesis }
+    ])
+  )
+  assert.ok(wsReapply)
+  await assert.rejects(
+    Effect.runPromise(wsReapply.identity()),
+    (err) => err?.message === 'session-read-reached'
+  )
+  assert.deepEqual(seenNewRequestCreds, [{ wsId: 'ws-pending-only', credential: undefined }])
 })
 
 void test('SQLite pairing store retries through brief cross-connection write lock and atomically persists upgrade halt with workspace entries', async (t) => {

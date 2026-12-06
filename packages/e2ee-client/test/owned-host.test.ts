@@ -1031,6 +1031,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
 
       const identityOriginalsByInstall = new Map<string, Map<ClientKeyPurpose, Uint8Array>>();
       const readyInstalls = new Set<string>();
+      let custodyUnavailable = false;
       const platformLayer = Layer.succeed(PersonalHostPlatform, {
         scope: scopeSpec,
         protection: 'web-crypto',
@@ -1045,10 +1046,14 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
             Layer.succeed(ClientKeyCustody, {
               binding,
               status: () =>
-                Effect.sync(() =>
-                  readyInstalls.has(binding.installationId)
-                    ? ('available' as const)
-                    : ('missing' as const)
+                Effect.suspend(() =>
+                  custodyUnavailable
+                    ? Effect.fail(new Error('PROTECTION_UNAVAILABLE') as never)
+                    : Effect.succeed(
+                        readyInstalls.has(binding.installationId)
+                          ? ('available' as const)
+                          : ('missing' as const)
+                      )
                 ),
               create: () =>
                 Effect.sync(() => {
@@ -1066,7 +1071,11 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
                   return copy;
                 }),
               unwrap: (_purpose: ClientKeyPurpose, blob: Uint8Array) =>
-                Effect.sync(() => new Uint8Array(blob)),
+                Effect.suspend(() =>
+                  custodyUnavailable
+                    ? Effect.fail(new Error('PROTECTION_UNAVAILABLE') as never)
+                    : Effect.succeed(new Uint8Array(blob))
+                ),
               delete: () =>
                 Effect.sync(() => {
                   readyInstalls.delete(binding.installationId);
@@ -1663,6 +1672,9 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
         false
       );
       expect(await Effect.runPromise(host.deviceCredential())).toMatch(/^[0-9a-f]{64}$/);
+      custodyUnavailable = true;
+      const unavailableCred = await Effect.runPromise(Effect.result(host.deviceCredential()));
+      expect(Result.isFailure(unavailableCred)).toBe(true);
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
       disposeEpochKey(f.secret);

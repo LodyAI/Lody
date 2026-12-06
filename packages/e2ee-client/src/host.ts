@@ -1604,7 +1604,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             return yield* withIdentity(prepared, (identity) =>
               Effect.succeed(toHex(identity.credential))
             );
-          }).pipe(Effect.catch(() => Effect.succeed(null)))
+          })
         )
       ),
     capabilities: Object.freeze({
