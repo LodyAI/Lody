@@ -52,8 +52,6 @@ export function computeActivityWatermarkPatch(
       }
     }
   } else if (patch.lastMessageAt !== undefined && meta?.unreadMessageAt === undefined) {
-    // Snapshot the prior human-unread watermark before advancing lastMessageAt
-    // so legacy read/unread state survives while Agent-consumed turns stay quiet.
     patch.unreadMessageAt = currentLastMessageAt;
   }
   if (options?.settleIfLatest === true) {

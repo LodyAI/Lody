@@ -247,14 +247,12 @@ describe('logical parent, quiet unread, and watermark planning', () => {
         alertUser: true,
       })
     ).toEqual({ lastMessageAt: 3_000, unreadMessageAt: 3_000 });
-    // Clock skew where settle wrote 5_000 before turn completed at 4_100 must never lower settledAt.
     expect(
       computeActivityWatermarkPatch({ lastMessageAt: 4_000, settledAt: 5_000 }, 4_100, {
         alertUser: false,
         settleIfLatest: true,
       })
     ).toEqual({ lastMessageAt: 4_100, unreadMessageAt: 4_000 });
-    // Newer activity or a future snooze blocks stale completion from re-settling or wiping snoozedUntil.
     expect(
       computeActivityWatermarkPatch({ lastMessageAt: 6_000, snoozedUntil: 9_000 }, 5_000, {
         alertUser: false,
@@ -267,7 +265,6 @@ describe('logical parent, quiet unread, and watermark planning', () => {
         settleIfLatest: true,
       })
     ).toEqual({ lastMessageAt: 5_000, unreadMessageAt: 4_000 });
-    // Explicit user Move-to-Focus (`focusRestoredAt`) also prevents stale settle from pushing back into Settled.
     expect(
       computeActivityWatermarkPatch(
         { lastMessageAt: 4_000, settledAt: 4_200, focusRestoredAt: 4_500 },

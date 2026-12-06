@@ -283,7 +283,6 @@ export function validateSetParentConversation(args: {
     };
   }
 
-  // Walk upward from the candidate parent to prevent cycles.
   const visited = new Set<SessionId>([targetParent.id]);
   let cursor: SessionId | undefined = resolveSessionLogicalParentId(targetParent);
   while (cursor) {

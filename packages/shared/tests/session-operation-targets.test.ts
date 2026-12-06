@@ -271,7 +271,6 @@ describe('Session operation target ownership', () => {
       const attached = session('attached', {
         parentConversationId: rootA.id,
       });
-      // Malformed containment + logical parent: containment always takes precedence.
       const containedTab = session('contained-tab', {
         parentSessionId: rootB.id,
         parentConversationId: rootA.id,
@@ -300,7 +299,6 @@ describe('Session operation target ownership', () => {
         ).map((s) => s.id);
         expect(new Set(archiveTreeB)).toEqual(new Set([rootB.id, reparented.id, containedTab.id]));
 
-        // Collaboration walk climbs logical parent to rootA, stops before archivedParent.
         const collabFromAttached = (
           await readSessionOperationTargets(targetRepo, attached.id, 'collaboration')
         ).map((s) => s.id);
@@ -339,7 +337,6 @@ describe('Session operation target ownership', () => {
       })
     ).toEqual({ ok: true, resolvedParentId: null });
 
-    // Attaching to a Tab canonicalizes to the Tab's root.
     expect(
       validateSetParentConversation({
         sessionId: standalone.id,
@@ -348,8 +345,6 @@ describe('Session operation target ownership', () => {
       })
     ).toEqual({ ok: true, resolvedParentId: root.id });
 
-    // Reject self-parent (direct and via own Tab), transitive cycles (including via Tab),
-    // child Tab reparenting, and archived endpoints on either side.
     expect(
       validateSetParentConversation({
         sessionId: root.id,
