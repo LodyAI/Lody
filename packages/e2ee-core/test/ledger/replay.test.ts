@@ -27,7 +27,7 @@ import {
   testDevice,
   type TestDevice,
 } from '../ledger-devices';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Effect, Result, Deferred, Fiber } from 'effect';
 import * as Admission from '@lody/e2ee-core/protocol';
 import * as Commands from '@lody/e2ee-core/protocol';
@@ -2982,6 +2982,55 @@ describe('capability 2 control-plane recovery', () => {
       const o = org();
       o.append(owner, o.join(withKey(bob), 11));
       expect(code(o.verify())).toBe('invalid-key');
+    }
+  });
+
+  it('verifyLedgerEffect warms the first batch asynchronously via WebCrypto and matches verifyLedger', async () => {
+    const freshOwner = keys(701);
+    const freshMember = keys(702);
+    const freshPhone = keys(703);
+    const g = signRecord(freshOwner, genesisBody(freshOwner, filled(71), id(71), filled(72)));
+    const anchor = ok(Bytes.genesisHash(Ledger.hashRecordBytes(g).toBytes()));
+    const records: Uint8Array[] = [g, initialDeclaration(g, freshOwner)];
+    const push = (signer: Keys, op: readonly CborValue[]) => {
+      const parent = Ledger.hashRecordBytes(records[records.length - 1]!).toBytes();
+      records.push(signed([parent, signer.pk, op as CborValue], signer));
+    };
+    push(
+      freshOwner,
+      admitMemberOperation(freshMember, {
+        genesis: anchor.toBytes(),
+        membershipId: id(72),
+        requestId: id(72),
+        userId: filled(73),
+        expiresAt: null,
+      }) as readonly CborValue[]
+    );
+    push(
+      freshOwner,
+      admitDeviceOperation(freshPhone, {
+        genesis: anchor.toBytes(),
+        membershipId: id(71),
+        kind: 'personal',
+      }) as readonly CborValue[]
+    );
+    push(freshOwner, [3, id(72), 1]);
+    push(freshMember, [7, 1, filled(74), filled(75, 72)]);
+    push(freshPhone, [7, 2, filled(76), filled(77, 72)]);
+
+    const cp = checkpoint(records);
+    const verifySpy = vi.spyOn(globalThis.crypto.subtle, 'verify');
+    try {
+      const asyncView = await Effect.runPromise(
+        Ledger.verifyLedgerEffect({ anchor, records, checkpoint: cp })
+      );
+      expect(verifySpy.mock.calls.length).toBeGreaterThanOrEqual(records.length);
+      const syncView = ok(Ledger.verifyLedger({ anchor, records, checkpoint: cp }));
+      expect(asyncView.head.equals(syncView.head)).toBe(true);
+      expect(asyncView.length).toBe(syncView.length);
+      expect(asyncView.inspectState().epoch.number).toBe(syncView.inspectState().epoch.number);
+    } finally {
+      verifySpy.mockRestore();
     }
   });
 });
