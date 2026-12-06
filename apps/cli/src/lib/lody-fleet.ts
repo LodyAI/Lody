@@ -1342,8 +1342,16 @@ export class LodyFleet {
               if (reason === 'member-removed') this.desiredWorkspaces.delete(workspace.id);
               else this.parkForPairing(workspace.id);
             }
-            if (state?.lody === owner) await this.stopWorkspace(workspace.id);
-            else await owner.cleanup();
+            if (state?.lody === owner) {
+              try {
+                await this.stopWorkspace(workspace.id);
+              } catch (cause) {
+                if (!owner.documentManager?.canDrainDeferredEncryptedCleanup?.(cause)) throw cause;
+                await owner.documentManager.waitForDeferredEncryptedCleanup(cause);
+                await this.retryWorkspaceCleanup(workspace.id);
+                this.refreshRuntimeState();
+              }
+            } else await owner.cleanup();
           },
           builtinAgentConfigCliTypes: this.builtinAgentConfigCliTypes,
           supportRegistryAgentTypes: this.supportRegistryAgentTypes,
