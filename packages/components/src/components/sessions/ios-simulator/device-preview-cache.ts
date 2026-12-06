@@ -1,30 +1,10 @@
-import type { IosSimulatorExterior } from '@lody/shared';
-
+import { createContext, useContext } from 'react';
+import * as shared from '@lody/shared';
 import { LRUCache } from '@/lib/lru-cache';
-import type { IosSimulatorQuarterTurns } from '@/lib/ios-simulator/ios-simulator-hardware';
-import type {
-  IosSimulatorPanelStatus,
-  IosSimulatorViewerDiagnostics,
-  IosSimulatorViewerState,
-} from '@/lib/ios-simulator/ios-simulator-types';
-import type { IosSimulatorViewMode } from './ios-simulator-controls';
-import type { IosSimulatorCatalogState } from './ios-simulator-panel-view';
 
-export type DevicePreviewExterior = {
-  geometry: IosSimulatorExterior;
-  imageUrl: string;
-};
-
-export type DevicePreviewSessionSnapshot = {
-  catalog: IosSimulatorCatalogState;
-  status: IosSimulatorPanelStatus;
-  viewerState: IosSimulatorViewerState | null;
-  viewerDiagnostics: IosSimulatorViewerDiagnostics | null;
-  chosenUdid: string | null;
-  turns: IosSimulatorQuarterTurns;
-  viewMode: IosSimulatorViewMode;
-};
-
+export const DevicePreviewPlatformContext = createContext<'ios' | 'android'>('ios');
+export const useDevicePreviewPlatform = () => useContext(DevicePreviewPlatformContext);
+export type DevicePreviewExterior = { geometry: shared.IosSimulatorExterior; imageUrl: string };
 export type DevicePreviewFrameEntry = {
   iframe: HTMLIFrameElement;
   viewerUrl: string;
@@ -37,225 +17,86 @@ export type DevicePreviewFrameEntry = {
   exterior?: DevicePreviewExterior;
 };
 
-type StatePreservingParent = HTMLElement & {
-  moveBefore?: (node: Node, child: Node | null) => void;
+type Movable = HTMLElement & { moveBefore?: (n: Node, c: Node | null) => void };
+const canMove = () => typeof HTMLElement !== 'undefined' && typeof (HTMLElement.prototype as Movable).moveBefore === 'function';
+
+export function parseExteriorObjectUrl(geom: unknown, png: unknown): DevicePreviewExterior | null {
+  const p = shared.IosSimulatorExteriorSchema.safeParse(geom);
+  const b = png instanceof Uint8Array ? png : png instanceof ArrayBuffer ? new Uint8Array(png) : null;
+  if (!p.success || !b || b.byteLength < 8 || b.byteLength > shared.IOS_SIMULATOR_BEZEL_MAX_BYTES || !shared.isIosSimulatorBezelPng(b, p.data))
+    return null;
+  return { geometry: p.data, imageUrl: URL.createObjectURL(new Blob([b as Uint8Array<ArrayBuffer>], { type: 'image/png' })) };
+}
+
+const destroy = (e: DevicePreviewFrameEntry) => {
+  e.parentPort?.close();
+  if (e.exterior) URL.revokeObjectURL(e.exterior.imageUrl);
+  Object.assign(e, { parentPort: null, exterior: undefined });
+  e.iframe.remove();
 };
 
-const MAX_CACHED_DEVICE_SNAPSHOTS = 20;
-const MAX_CACHED_DEVICE_FRAMES = 4;
+const snapshots = new LRUCache<string, unknown>(20);
+const frames = new LRUCache<string, DevicePreviewFrameEntry>(4, { onEvict: (_k, e) => destroy(e) });
+let parking: HTMLDivElement | null = null;
 
-export const devicePreviewCacheKey = ({
-  platform,
-  userId,
-  workspaceId,
-  sessionId,
-  machineId,
-}: {
-  platform: 'ios' | 'android';
-  userId?: string | null;
-  workspaceId?: string | null;
-  sessionId: string;
-  machineId: string;
-}): string => `${platform}:${userId ?? ''}:${workspaceId ?? ''}:${sessionId}:${machineId}`;
-
-/**
- * Only an atomic `moveBefore` preserves an iframe's browsing context, live
- * WebSocket/WebRTC stream and transferred `MessagePort` across reparenting.
- * Never fake frame caching with `appendChild`, which reloads the document.
- */
-export const supportsDevicePreviewFrameCache = (): boolean =>
-  typeof HTMLElement !== 'undefined' &&
-  typeof (HTMLElement.prototype as StatePreservingParent).moveBefore === 'function';
-
-const destroyFrameEntry = (entry: DevicePreviewFrameEntry): void => {
-  entry.parentPort?.close();
-  entry.parentPort = null;
-  if (entry.exterior) {
-    URL.revokeObjectURL(entry.exterior.imageUrl);
-    entry.exterior = undefined;
-  }
-  entry.iframe.remove();
-};
-
-const snapshots = new LRUCache<string, DevicePreviewSessionSnapshot>(MAX_CACHED_DEVICE_SNAPSHOTS);
-const frames = new LRUCache<string, DevicePreviewFrameEntry>(MAX_CACHED_DEVICE_FRAMES, {
-  onEvict: (_key, entry) => destroyFrameEntry(entry),
-});
-
-let parkingLot: HTMLDivElement | null = null;
-
-const getDevicePreviewParkingLot = (): HTMLDivElement => {
-  if (parkingLot?.isConnected) return parkingLot;
-  parkingLot = document.createElement('div');
-  // Keep non-zero off-screen dimensions rather than `hidden` (`display: none`)
-  // so the parked viewer does not emit a 0x0 resize / 1x1 stream-config.
-  Object.assign(parkingLot.style, {
-    position: 'fixed',
-    left: '-10000px',
-    top: '0',
-    width: '390px',
-    height: '844px',
-    visibility: 'hidden',
-    pointerEvents: 'none',
-  });
-  parkingLot.inert = true;
-  parkingLot.setAttribute('aria-hidden', 'true');
-  parkingLot.setAttribute('data-lody-device-preview-parking', 'true');
-  document.body.appendChild(parkingLot);
-  return parkingLot;
-};
-
-const moveFrame = (parent: HTMLElement, entry: DevicePreviewFrameEntry): boolean => {
-  const statePreservingParent = parent as StatePreservingParent;
-  if (
-    entry.iframe.isConnected &&
-    parent.isConnected &&
-    typeof statePreservingParent.moveBefore === 'function'
-  ) {
+const moveFrame = (parent: HTMLElement, e: DevicePreviewFrameEntry) => {
+  const t = parent as Movable;
+  if (e.iframe.isConnected && parent.isConnected && typeof t.moveBefore === 'function') {
     try {
-      statePreservingParent.moveBefore(entry.iframe, null);
+      t.moveBefore(e.iframe, null);
       return true;
-    } catch {
-      // Fall through if the engine rejects the atomic move.
-    }
+    } catch {}
   }
-  parent.appendChild(entry.iframe);
-  entry.loaded = false;
-  entry.parentPort?.close();
-  entry.parentPort = null;
+  parent.appendChild(e.iframe);
+  e.parentPort?.close();
+  Object.assign(e, { loaded: false, parentPort: null });
   return false;
 };
 
-const createFrameEntry = ({
-  viewerUrl,
-  viewerOrigin,
-  operationId,
-  title,
-  frameClassName,
-}: {
-  viewerUrl: string;
-  viewerOrigin: string;
-  operationId: string;
-  title: string;
-  frameClassName?: string;
-}): DevicePreviewFrameEntry => {
-  const iframe = document.createElement('iframe');
-  if (frameClassName) iframe.className = frameClassName;
-  iframe.title = title;
-  iframe.draggable = false;
-  iframe.referrerPolicy = 'no-referrer';
-  // Same explicit sandbox contract as IosSimulatorViewer.
-  iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
-  iframe.src = viewerUrl;
-  return {
-    iframe,
-    viewerUrl,
-    viewerOrigin,
-    operationId,
-    loaded: false,
-    parentPort: null,
-    sentVisible: null,
-    screenAspect: null,
-  };
+export const readDevicePreviewSnapshot = <T>(k: string) => (snapshots.get(k) as T | undefined) ?? null;
+export const rememberDevicePreviewSnapshot = (k: string, s: unknown) => void snapshots.set(k, s);
+export const clearDevicePreviewFrame = (k: string) => {
+  const e = frames.get(k);
+  if (!e) return;
+  frames.delete(k);
+  destroy(e);
 };
-
-export const readDevicePreviewSnapshot = (key: string): DevicePreviewSessionSnapshot | null =>
-  snapshots.get(key) ?? null;
-
-export const rememberDevicePreviewSnapshot = (
-  key: string,
-  snapshot: DevicePreviewSessionSnapshot
-): void => {
-  snapshots.set(key, snapshot);
-};
-
-export const acquireDevicePreviewFrame = ({
-  cacheKey,
-  viewerUrl,
-  viewerOrigin,
-  operationId,
-  title,
-  frameClassName,
-  host,
-}: {
-  cacheKey: string;
-  viewerUrl: string;
-  viewerOrigin: string;
-  operationId: string;
-  title: string;
-  frameClassName?: string;
-  host: HTMLElement;
-}): { entry: DevicePreviewFrameEntry; reused: boolean } => {
-  const existing = frames.get(cacheKey);
-  if (
-    existing &&
-    existing.viewerUrl === viewerUrl &&
-    existing.viewerOrigin === viewerOrigin &&
-    existing.operationId === operationId
-  ) {
-    existing.iframe.title = title;
-    if (frameClassName) existing.iframe.className = frameClassName;
-    frames.set(cacheKey, existing);
-    const preserved = moveFrame(host, existing);
-    return { entry: existing, reused: preserved && existing.loaded };
-  }
-
-  if (existing) {
-    frames.delete(cacheKey);
-    destroyFrameEntry(existing);
-  }
-
-  const entry = createFrameEntry({
-    viewerUrl,
-    viewerOrigin,
-    operationId,
-    title,
-    frameClassName,
-  });
-  frames.set(cacheKey, entry);
-  host.appendChild(entry.iframe);
-  return { entry, reused: false };
-};
-
-export const releaseDevicePreviewFrame = (cacheKey: string, iframe: HTMLIFrameElement): boolean => {
-  const entry = frames.get(cacheKey);
-  if (!entry || entry.iframe !== iframe) {
-    iframe.remove();
-    return false;
-  }
-  if (!supportsDevicePreviewFrameCache()) {
-    frames.delete(cacheKey);
-    destroyFrameEntry(entry);
-    return false;
-  }
-  if (entry.parentPort) {
-    entry.parentPort.onmessage = null;
-  }
-  const preserved = moveFrame(getDevicePreviewParkingLot(), entry);
-  if (!preserved) {
-    frames.delete(cacheKey);
-    destroyFrameEntry(entry);
-    return false;
-  }
-  return true;
-};
-
-export const clearDevicePreviewFrame = (cacheKey: string): void => {
-  const entry = frames.get(cacheKey);
-  if (!entry) return;
-  frames.delete(cacheKey);
-  destroyFrameEntry(entry);
-};
-
-export const clearDevicePreviewCache = (cacheKey: string): void => {
-  clearDevicePreviewFrame(cacheKey);
-  snapshots.delete(cacheKey);
-};
-
-export const clearAllDevicePreviewCaches = (): void => {
-  for (const entry of frames.values()) {
-    destroyFrameEntry(entry);
-  }
+export const clearAllDevicePreviewCaches = () => {
+  for (const e of frames.values()) destroy(e);
   frames.clear();
   snapshots.clear();
 };
+
+export function acquireDevicePreviewFrame(
+  o: { key?: string; host: HTMLElement; viewerUrl: string; viewerOrigin: string; operationId: string; title: string; cls?: string }
+) {
+  const useCache = Boolean(o.key) && canMove();
+  const prev = useCache ? frames.get(o.key!) : undefined;
+  if (prev && prev.viewerUrl === o.viewerUrl && prev.viewerOrigin === o.viewerOrigin && prev.operationId === o.operationId) {
+    prev.iframe.title = o.title;
+    if (o.cls) prev.iframe.className = o.cls;
+    frames.set(o.key!, prev);
+    return { entry: prev, reused: moveFrame(o.host, prev) && prev.loaded };
+  }
+  if (prev && o.key) clearDevicePreviewFrame(o.key);
+  const iframe = document.createElement('iframe');
+  if (o.cls) iframe.className = o.cls;
+  Object.assign(iframe, { title: o.title, draggable: false, referrerPolicy: 'no-referrer', src: o.viewerUrl });
+  iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+  const entry: DevicePreviewFrameEntry = { iframe, viewerUrl: o.viewerUrl, viewerOrigin: o.viewerOrigin, operationId: o.operationId, loaded: false, parentPort: null, sentVisible: null, screenAspect: null };
+  if (useCache) frames.set(o.key!, entry);
+  o.host.appendChild(iframe);
+  return { entry, reused: false };
+}
+
+export function releaseDevicePreviewFrame(key: string | undefined, entry: DevicePreviewFrameEntry) {
+  if (!key || !canMove() || frames.get(key) !== entry) return destroy(entry), false;
+  if (entry.parentPort) entry.parentPort.onmessage = null;
+  if (!parking?.isConnected) {
+    parking = Object.assign(document.createElement('div'), { inert: true });
+    parking.style.cssText = 'position:fixed;left:-10000px;top:0;width:390px;height:844px;visibility:hidden;pointer-events:none';
+    parking.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(parking);
+  }
+  return moveFrame(parking, entry) ? true : (clearDevicePreviewFrame(key), false);
+}

@@ -195,12 +195,15 @@ export const readRecoveryHistory = Effect.fnUntraced(function* <P extends Recove
 
 const RecoveryCheckpointSchema = Schema.Struct({ headHash: Schema.String, length: Schema.Number });
 const RECOVERY_LEDGER_CHUNK_BYTES = 200 * 1024;
+const RECOVERY_PERSIST_EVERY_PAGES = 16;
+const RECOVERY_PERSIST_INTERVAL_MS = 5_000;
 
 export interface PersistedRecoveryLedgerInput<P extends RecoveryHistoryPage, E> {
   readonly workspaceId: string;
   readonly genesis: Bytes.GenesisHash;
   readonly local: WorkspaceRecoveryInput['local'];
   readonly expectedTip?: { readonly head: Bytes.RecordHash; readonly length: number };
+  readonly persistEveryPages?: number;
   readonly readPage: (
     query: { readonly fromIndex: number; readonly limit: number } | { readonly cursor: string }
   ) => Effect.Effect<P, E>;
@@ -484,97 +487,127 @@ export const persistedRecoveryLedgerWithOffset =
         });
 
       let cursor: string | undefined;
-      let fixed: { readonly headHash: string; readonly length: number } | undefined;
-      while (true) {
-        const page = yield* cursor
-          ? input.readPage({ cursor })
-          : input.readPage({ fromIndex: view ? view.length : 0, limit: 129 });
-        const boundary = yield* Effect.try({
-          try: () =>
-            Result.getOrThrow(
-              Schema.decodeUnknownResult(RecoveryCheckpointSchema)(page.checkpoint)
-            ),
-          catch: () => new RecoveryVaultError({ code: 'authentication' }),
+      let dirty = false;
+      let pagesSincePersist = 0;
+      let lastPersistAt = Date.now();
+
+      const persistEveryPages = Math.max(
+        1,
+        input.persistEveryPages ?? RECOVERY_PERSIST_EVERY_PAGES
+      );
+      const flushProgress = (force: boolean) =>
+        Effect.gen(function* () {
+          if (!dirty || !view) return false;
+          const now = Date.now();
+          if (
+            !force &&
+            pagesSincePersist < persistEveryPages &&
+            now - lastPersistAt < RECOVERY_PERSIST_INTERVAL_MS
+          )
+            return false;
+          const beforeLength = view.length;
+          const persisted = yield* persist(view, lastOffset);
+          view = persisted.view;
+          lastOffset = persisted.offset;
+          dirty = false;
+          pagesSincePersist = 0;
+          lastPersistAt = Date.now();
+          return persisted.view.length > beforeLength;
         });
-        if (!Number.isSafeInteger(boundary.length) || boundary.length < 1)
-          return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-        fixed ??= boundary;
-        if (boundary.headHash !== fixed.headHash || boundary.length !== fixed.length)
-          return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-        const expectedStart = view ? view.length : 0;
-        const pageEnd = page.startIndex + page.recordsHex.length;
-        if (fixed.length < expectedStart)
-          return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-        if (cursor !== undefined) {
-          if (page.startIndex !== expectedStart)
-            return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-        } else if (
-          page.startIndex > expectedStart ||
-          (page.startIndex < expectedStart && pageEnd < expectedStart)
-        ) {
-          return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-        }
-        const pageOffset =
-          typeof page.position === 'string' && page.position.length > 0
-            ? page.position
-            : lastOffset;
-        if (page.recordsHex.length > 0) {
-          const allRecords = yield* Effect.try({
-            try: () => page.recordsHex.map(fromHex),
-            catch: () => new RecoveryVaultError({ code: 'authentication' }),
+
+      const scan = Effect.gen(function* () {
+        while (true) {
+          const page = yield* cursor
+            ? input.readPage({ cursor })
+            : input.readPage({ fromIndex: view ? view.length : 0, limit: 129 });
+          const boundary = yield* Effect.try({
+            try: () =>
+              Result.getOrThrow(
+                Schema.decodeUnknownResult(RecoveryCheckpointSchema)(page.checkpoint)
+              ),
+            catch: () => new RecoveryVaultError({ code: 'storage' }),
           });
-          const skip = expectedStart - page.startIndex;
-          if (skip > 0 && view) {
-            if (!hashRecordBytes(allRecords[skip - 1]!).equals(view.head))
-              return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+          if (!Number.isSafeInteger(boundary.length) || boundary.length < 1)
+            return yield* Effect.fail(new RecoveryVaultError({ code: 'storage' }));
+          const expectedStart = view ? view.length : 0;
+          const pageEnd = page.startIndex + page.recordsHex.length;
+          if (boundary.length < expectedStart)
+            return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+          if (cursor !== undefined) {
+            if (page.startIndex !== expectedStart)
+              return yield* Effect.fail(new RecoveryVaultError({ code: 'storage' }));
+          } else if (
+            page.startIndex > expectedStart ||
+            (page.startIndex < expectedStart && pageEnd < expectedStart)
+          ) {
+            return yield* Effect.fail(new RecoveryVaultError({ code: 'storage' }));
           }
-          const records = skip > 0 ? allRecords.slice(skip) : allRecords;
-          if (records.length > 0) {
-            const nextLength = expectedStart + records.length;
-            if (nextLength > fixed.length)
-              return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-            const nextCheckpoint = {
-              head: hashRecordBytes(records.at(-1)!),
-              length: nextLength,
-            };
-            const candidate = yield* Effect.fromResult(
-              view
-                ? extendLedger(view, records, nextCheckpoint)
-                : verifyLedger({ anchor: input.genesis, records, checkpoint: nextCheckpoint })
-            ).pipe(Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' })));
+          const pageOffset =
+            typeof page.position === 'string' && page.position.length > 0
+              ? page.position
+              : lastOffset;
+          if (page.recordsHex.length > 0) {
+            const allRecords = yield* Effect.try({
+              try: () => page.recordsHex.map(fromHex),
+              catch: () => new RecoveryVaultError({ code: 'authentication' }),
+            });
+            const skip = expectedStart - page.startIndex;
+            if (skip > 0 && view) {
+              if (!hashRecordBytes(allRecords[skip - 1]!).equals(view.head))
+                return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+            }
+            const records = skip > 0 ? allRecords.slice(skip) : allRecords;
+            if (records.length > 0) {
+              const nextLength = expectedStart + records.length;
+              if (nextLength > boundary.length)
+                return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+              const nextCheckpoint = {
+                head: hashRecordBytes(records.at(-1)!),
+                length: nextLength,
+              };
+              const candidate = yield* Effect.fromResult(
+                view
+                  ? extendLedger(view, records, nextCheckpoint)
+                  : verifyLedger({ anchor: input.genesis, records, checkpoint: nextCheckpoint })
+              ).pipe(Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' })));
+              if (
+                page.nextCursor === null &&
+                (candidate.length !== boundary.length ||
+                  toHex(candidate.head.toBytes()) !== boundary.headHash)
+              )
+                return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+              yield* checkRequiredTips(candidate, page.nextCursor === null);
+              view = candidate;
+              lastOffset = pageOffset;
+              dirty = true;
+              pagesSincePersist++;
+              const advancedByPeer = yield* flushProgress(page.nextCursor === null);
+              if (advancedByPeer) {
+                cursor = undefined;
+                continue;
+              }
+            }
+          } else if (pageOffset) {
+            lastOffset = pageOffset;
+          }
+          if (page.nextCursor === null) {
             if (
-              page.nextCursor === null &&
-              (candidate.length !== fixed.length ||
-                toHex(candidate.head.toBytes()) !== fixed.headHash)
+              !view ||
+              view.length !== boundary.length ||
+              toHex(view.head.toBytes()) !== boundary.headHash
             )
               return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-            yield* checkRequiredTips(candidate, page.nextCursor === null);
-            const persisted = yield* persist(candidate, pageOffset);
-            view = persisted.view;
-            lastOffset = persisted.offset;
-            if (persisted.view.length > candidate.length) {
-              cursor = undefined;
-              fixed = undefined;
-              continue;
-            }
+            yield* checkRequiredTips(view, true);
+            yield* flushProgress(true);
+            return { view, ...(lastOffset ? { offset: lastOffset } : {}) };
           }
-        } else if (pageOffset) {
-          lastOffset = pageOffset;
+          if (!page.recordsHex.length || page.nextCursor === cursor)
+            return yield* Effect.fail(new RecoveryVaultError({ code: 'storage' }));
+          cursor = page.nextCursor;
         }
-        if (page.nextCursor === null) {
-          if (
-            !view ||
-            view.length !== fixed.length ||
-            toHex(view.head.toBytes()) !== fixed.headHash
-          )
-            return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-          yield* checkRequiredTips(view, true);
-          return { view, ...(lastOffset ? { offset: lastOffset } : {}) };
-        }
-        if (!page.recordsHex.length || page.nextCursor === cursor)
-          return yield* Effect.fail(new RecoveryVaultError({ code: 'storage' }));
-        cursor = page.nextCursor;
-      }
+      });
+
+      return yield* scan.pipe(Effect.onError(() => flushProgress(true).pipe(Effect.ignore)));
     }) as Effect.Effect<{ readonly view: LedgerView; readonly offset?: string }, unknown>;
 
 export const persistedRecoveryLedger =
@@ -594,26 +627,18 @@ export const recoveryLedger =
       const pages = yield* input.pages();
       const { records, checkpoint } = yield* Effect.try({
         try: () => {
-          const first = pages[0];
+          const last = pages.at(-1);
           const point = Result.getOrThrow(
-            Schema.decodeUnknownResult(RecoveryCheckpointSchema)(first?.checkpoint)
+            Schema.decodeUnknownResult(RecoveryCheckpointSchema)(last?.checkpoint)
           );
-          if (
-            !Number.isSafeInteger(point.length) ||
-            point.length < 1 ||
-            pages.at(-1)?.nextCursor !== null
-          )
+          if (!Number.isSafeInteger(point.length) || point.length < 1 || last?.nextCursor !== null)
             throw new Error('invalid recovery checkpoint');
           const records: Uint8Array[] = [];
           for (const page of pages) {
             const boundary = Result.getOrThrow(
               Schema.decodeUnknownResult(RecoveryCheckpointSchema)(page.checkpoint)
             );
-            if (
-              page.startIndex !== records.length ||
-              boundary.headHash !== point.headHash ||
-              boundary.length !== point.length
-            )
+            if (page.startIndex !== records.length || boundary.length < records.length)
               throw new Error('inconsistent recovery page');
             records.push(...page.recordsHex.map(fromHex));
           }

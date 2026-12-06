@@ -81,7 +81,7 @@ import { constants, existsSync, mkdirSync } from 'node:fs';
 import { link, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Effect, Exit, Scope, Result, Fiber, Schedule } from 'effect';
+import { Context, Effect, Exit, Fiber, Layer, Result, Schedule, Scope } from 'effect';
 import { z } from 'zod';
 import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import type { CloudE2eePort, CloudStreamsTokenPort } from '@lody/platform';
@@ -93,80 +93,6 @@ import {
 } from '@lody/e2ee-core/services';
 import type { RepoClient } from '@loro-dev/loro-repo-client';
 import { finishPendingNativeWipe } from '../loro/native-workspace-meta';
-
-type ProcessPendingHaltEntry = {
-  readonly client: RepoClient;
-  readonly workspaceId: string;
-  readonly writer: string;
-  readonly handle: NativeEncryptedWorkspace;
-};
-const processPendingHaltEntries = new Set<ProcessPendingHaltEntry>();
-let processNativeHaltRetryTimer: ReturnType<typeof setTimeout> | undefined;
-const clearProcessNativeHaltTimerIfEmpty = () => {
-  if (processPendingHaltEntries.size === 0 && processNativeHaltRetryTimer !== undefined) {
-    clearTimeout(processNativeHaltRetryTimer);
-    processNativeHaltRetryTimer = undefined;
-  }
-};
-const runProcessHaltAttempt = (entry: ProcessPendingHaltEntry) => {
-  void entry.handle.haltSealing().then(
-    () => {
-      if (processPendingHaltEntries.delete(entry)) {
-        entry.handle.close();
-        clearProcessNativeHaltTimerIfEmpty();
-      }
-    },
-    (cause) => {
-      getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
-      if (processPendingHaltEntries.has(entry)) {
-        scheduleProcessNativeHaltRetry();
-      }
-    }
-  );
-};
-const scheduleProcessNativeHaltRetry = () => {
-  if (processNativeHaltRetryTimer !== undefined || processPendingHaltEntries.size === 0) return;
-  processNativeHaltRetryTimer = setTimeout(() => {
-    processNativeHaltRetryTimer = undefined;
-    for (const entry of [...processPendingHaltEntries]) {
-      runProcessHaltAttempt(entry);
-    }
-  }, 1_000);
-  processNativeHaltRetryTimer.unref?.();
-};
-const handOffPendingHaltHandle = (
-  client: RepoClient,
-  workspaceId: string,
-  writer: string,
-  handle: NativeEncryptedWorkspace,
-  options?: { readonly immediate?: boolean }
-) => {
-  let entry: ProcessPendingHaltEntry | undefined;
-  for (const existing of processPendingHaltEntries) {
-    if (existing.handle === handle) {
-      entry = existing;
-      break;
-    }
-  }
-  if (!entry) {
-    entry = { client, workspaceId, writer, handle };
-    processPendingHaltEntries.add(entry);
-  }
-  if (options?.immediate) {
-    runProcessHaltAttempt(entry);
-  } else {
-    scheduleProcessNativeHaltRetry();
-  }
-};
-const cancelPendingHaltForIdentity = (client: RepoClient, workspaceId: string, writer: string) => {
-  for (const entry of [...processPendingHaltEntries]) {
-    if (entry.client === client && entry.workspaceId === workspaceId && entry.writer === writer) {
-      processPendingHaltEntries.delete(entry);
-      entry.handle.close();
-    }
-  }
-  clearProcessNativeHaltTimerIfEmpty();
-};
 import {
   attachNativeEncryptedWorkspace,
   nativeLocalIdentities,
@@ -743,12 +669,10 @@ type PairingOwner = Awaited<ReturnType<typeof openWorkspace>>;
 /** Core's verified ledger must show this exact device admitted and its current key installed. */
 async function verifiedActivation(pending: PairingOwner, options: ActivationOptions) {
   const status = await pending.status();
+  if (status.upgradeRequired !== null) throw new Error('e2ee_upgrade_required');
   if (options.expectedDeviceId !== status.deviceId) throw new Error('e2ee_binding_conflict');
   pending.assertPairingConfirmed({ length: status.length, headHash: status.headHash });
   if (!status.hasCurrentKey) throw new Error('e2ee_waiting_for_key');
-  const directory = cliE2eeIdentityDirectory(options.accountId, options.workspaceId);
-  const remainingStops = readUpgradeRequiredStops(directory, options.genesisHash);
-  if (remainingStops.length > 0) throw new Error('e2ee_upgrade_required');
   return Activation.parse({
     genesisHash: options.genesisHash,
     signingPublicKey: status.devicePublicKey,
@@ -825,178 +749,34 @@ type PairingIntent = {
   checkpointHash?: string;
 };
 
-const SUPPORTED_SNAPSHOT_VERSION = 7;
-const SUPPORTED_STATE_CAPABILITIES = new Set<number>([1, 2]);
-const UPGRADE_HALTS_DB = 'upgrade-halts.sqlite';
-
-type UpgradeRequiredStopEntry = {
-  readonly genesisHash: string;
-  readonly position: number;
-  readonly headHash: string;
-  readonly requiredVersion: number;
-  readonly requiredCapabilities: readonly number[];
-};
-
-function encodeCapabilities(caps?: readonly number[]): string {
-  if (!caps || caps.length === 0) return '';
-  return [...new Set(caps)].sort((a, b) => a - b).join(',');
-}
-
-function decodeCapabilities(raw: unknown): number[] {
-  if (typeof raw !== 'string') throw new Error('e2ee_upgrade_required');
-  if (raw === '') return [];
-  const parts = raw.split(',');
-  const out: number[] = [];
-  for (const part of parts) {
-    if (!/^\d+$/.test(part)) throw new Error('e2ee_upgrade_required');
-    const num = Number(part);
-    if (!Number.isSafeInteger(num) || num < 0) throw new Error('e2ee_upgrade_required');
-    out.push(num);
-  }
-  return out;
-}
-
-function openUpgradeHaltsDb(directory: string, create: boolean): DatabaseSync | null {
-  const dbPath = join(directory, UPGRADE_HALTS_DB);
-  if (!create && !existsSync(dbPath)) return null;
-  if (create) mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(dbPath);
-  try {
-    db.exec(
-      "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS upgrade_halts(genesis_hash TEXT NOT NULL, position INTEGER NOT NULL, head_hash TEXT NOT NULL, required_version INTEGER NOT NULL DEFAULT 0, required_capabilities TEXT NOT NULL DEFAULT '', PRIMARY KEY(genesis_hash, position, head_hash, required_version, required_capabilities))"
-    );
-    const cols = db.prepare('PRAGMA table_info(upgrade_halts)').all() as Array<{ name?: string }>;
-    if (!cols.some((col) => col.name === 'required_capabilities')) {
-      db.exec(
-        "ALTER TABLE upgrade_halts ADD COLUMN required_capabilities TEXT NOT NULL DEFAULT ''"
-      );
-    }
-    return db;
-  } catch (error) {
-    try {
-      db.close();
-    } catch {
-      undefined;
-    }
-    throw error;
-  }
-}
-
-export function readUpgradeRequiredStops(
-  directory: string,
-  genesisHash: string
-): UpgradeRequiredStopEntry[] {
-  let db: DatabaseSync | null = null;
-  try {
-    db = openUpgradeHaltsDb(directory, false);
-    if (!db) return [];
-    const rows = db
-      .prepare(
-        'SELECT genesis_hash, position, head_hash, required_version, required_capabilities FROM upgrade_halts WHERE genesis_hash=? ORDER BY position ASC, required_version ASC'
-      )
-      .all(genesisHash) as Array<{
-      genesis_hash?: unknown;
-      position?: unknown;
-      head_hash?: unknown;
-      required_version?: unknown;
-      required_capabilities?: unknown;
-    }>;
-    const stops: UpgradeRequiredStopEntry[] = [];
-    for (const row of rows) {
-      if (
-        typeof row.genesis_hash !== 'string' ||
-        typeof row.position !== 'number' ||
-        !Number.isSafeInteger(row.position) ||
-        row.position < 0 ||
-        typeof row.head_hash !== 'string' ||
-        !/^[0-9a-f]{64}$/.test(row.head_hash) ||
-        typeof row.required_version !== 'number' ||
-        !Number.isSafeInteger(row.required_version) ||
-        row.required_version < 0
-      ) {
-        throw new Error('e2ee_upgrade_required');
-      }
-      stops.push({
-        genesisHash: row.genesis_hash,
-        position: row.position,
-        headHash: row.head_hash,
-        requiredVersion: row.required_version,
-        requiredCapabilities: decodeCapabilities(row.required_capabilities ?? ''),
-      });
-    }
-    return stops;
-  } catch {
-    throw new Error('e2ee_upgrade_required');
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      undefined;
-    }
-  }
-}
-
-function earliestUpgradeRequiredPosition(directory: string, genesisHash: string): number | null {
-  try {
-    const stops = readUpgradeRequiredStops(directory, genesisHash);
-    return stops.length > 0 ? stops[0]!.position : null;
-  } catch {
-    return 0;
-  }
-}
-
-function recordUpgradeRequiredStop(
-  directory: string,
-  genesisHash: string,
+const recordPinUpgradeHalt = (
+  runtimeDirectory: string,
+  genesis: import('@lody/e2ee-core/protocol').Bytes.GenesisHash,
   halt: {
     readonly position: number;
-    readonly head: { toBytes(): Uint8Array };
-    readonly requiredVersion?: number;
-    readonly requiredCapabilities?: readonly number[];
+    readonly head: import('@lody/e2ee-core/protocol').Bytes.RecordHash;
   }
-): void {
-  const db = openUpgradeHaltsDb(directory, true)!;
-  try {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.prepare(
-        'INSERT OR IGNORE INTO upgrade_halts(genesis_hash, position, head_hash, required_version, required_capabilities) VALUES(?,?,?,?,?)'
-      ).run(
-        genesisHash,
-        halt.position,
-        hex(halt.head.toBytes()),
-        halt.requiredVersion ?? 0,
-        encodeCapabilities(halt.requiredCapabilities)
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* Effect.tryPromise({
+        try: () => mkdir(runtimeDirectory, { recursive: true, mode: 0o700 }),
+        catch: () => new Error('e2ee_upgrade_required'),
+      });
+      const { sqliteLedgerPinStore } = yield* Effect.promise(
+        () => import('@lody/e2ee-core/adapters/node-sqlite')
       );
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
-  } finally {
-    db.close();
-  }
-}
-
-function isStopSupportedByClient(stop: UpgradeRequiredStopEntry): boolean {
-  if (stop.requiredVersion > SUPPORTED_SNAPSHOT_VERSION) return false;
-  return stop.requiredCapabilities.every((code) => SUPPORTED_STATE_CAPABILITIES.has(code));
-}
-
-function canClearUpgradeStop(
-  stop: UpgradeRequiredStopEntry,
-  view: import('@lody/e2ee-core/protocol').LedgerView,
-  hasVerifiedTipFn: typeof import('@lody/e2ee-core/protocol').hasVerifiedTip,
-  recordHashFn: typeof import('@lody/e2ee-core/protocol').Bytes.recordHash
-): boolean {
-  if (!isStopSupportedByClient(stop)) return false;
-  const head = recordHashFn(bytes(stop.headHash));
-  if (Result.isFailure(head)) return false;
-  return Result.getOrElse(
-    hasVerifiedTipFn(view, { length: stop.position + 1, head: head.success }),
-    () => false
+      const { LedgerPinStore, WorkspaceScope } = yield* Effect.promise(
+        () => import('@lody/e2ee-core/services')
+      );
+      const layer = sqliteLedgerPinStore({
+        path: join(runtimeDirectory, 'ledger-pin.sqlite'),
+        mode: 'create-or-open',
+      }).pipe(Layer.provide(Layer.succeed(WorkspaceScope, { genesis })));
+      const ctx = yield* Layer.build(layer);
+      yield* Context.get(ctx, LedgerPinStore).upgradeRequired.record(halt);
+    })
   );
-}
 
 function hasCommittedRuntimeOrigin(
   runtimeDirectory: string,
@@ -1113,7 +893,7 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
   readonly credential: string;
   readonly getHistory: CloudE2eePort['getHistory'];
   readonly ledger: () => Effect.Effect<import('@lody/e2ee-core/protocol').LedgerView, unknown>;
-  readonly forkJournal: () => import('./realtime-journal').RealtimeJournal;
+  readonly forkJournal?: () => import('./realtime-journal').RealtimeJournal;
   readonly pageLimit?: number;
   readonly signal?: AbortSignal;
 }) {
@@ -1121,17 +901,10 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
   return (position: number) =>
     Effect.gen(function* () {
       const view = yield* options.ledger();
-      const progressScope = {
-        workspaceId: options.workspaceId,
-        genesis: options.genesisHex,
-        targetPosition: position,
-      };
-      const saved = options.forkJournal().readBackfillProgress(progressScope);
-      let nextIndex = saved ? saved.nextIndex : position;
-      let cursor: string | null = saved ? saved.cursor : null;
-      const hashByPosition = new Map<number, string>(
-        saved ? Object.entries(saved.verifiedHashes).map(([k, v]) => [Number(k), v]) : []
-      );
+      let nextIndex = position;
+      let cursor: string | null = null;
+      let targetHash: string | undefined;
+      let priorHash: string | undefined;
       const { Bytes, decodeRecord, hashRecordBytes } = yield* Effect.promise(
         () => import('@lody/e2ee-core/protocol')
       );
@@ -1151,11 +924,11 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
             ),
           catch: () => null,
         });
-        if (!historyPage || historyPage.recordsHex.length === 0) {
-          return null;
-        }
-        if (historyPage.startIndex !== nextIndex) {
-          options.forkJournal().clearBackfillProgress(progressScope);
+        if (
+          !historyPage ||
+          historyPage.recordsHex.length === 0 ||
+          historyPage.startIndex !== nextIndex
+        ) {
           return null;
         }
         for (let idx = 0; idx < historyPage.recordsHex.length; idx++) {
@@ -1163,43 +936,28 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
           if (pos >= view.length) break;
           const raw = bytes(historyPage.recordsHex[idx]!);
           const actual = hex(hashRecordBytes(raw).toBytes());
-          if (pos > position) {
+          if (pos === position) {
+            targetHash = actual;
+          } else {
             const decoded = decodeRecord(raw);
-            const priorHash = hashByPosition.get(pos - 1);
             if (
               Result.isFailure(decoded) ||
               decoded.success.body.type !== 'ordinary' ||
               !priorHash ||
               hex(decoded.success.body.previousHash.toBytes()) !== priorHash
             ) {
-              options.forkJournal().clearBackfillProgress(progressScope);
               return null;
             }
           }
-          hashByPosition.set(pos, actual);
+          priorHash = actual;
         }
         nextIndex = Math.min(view.length, nextIndex + historyPage.recordsHex.length);
         cursor = historyPage.nextCursor;
-        if (nextIndex < view.length) {
-          options.forkJournal().saveBackfillProgress({
-            ...progressScope,
-            nextIndex,
-            cursor,
-            verifiedHashes: Object.fromEntries(
-              [...hashByPosition.entries()].map(([k, v]) => [String(k), v])
-            ),
-          });
-          if (!cursor) break;
-        }
+        if (nextIndex < view.length && !cursor) break;
       }
-      if (nextIndex < view.length) return null;
-      const headAtTip = hashByPosition.get(view.length - 1);
-      const targetHash = hashByPosition.get(position);
-      if (!headAtTip || !targetHash || headAtTip !== hex(view.head.toBytes())) {
-        options.forkJournal().clearBackfillProgress(progressScope);
+      if (nextIndex < view.length || !targetHash || priorHash !== hex(view.head.toBytes())) {
         return null;
       }
-      options.forkJournal().clearBackfillProgress(progressScope);
       return Result.getOrThrow(Bytes.recordHash(bytes(targetHash)));
     }).pipe(Effect.catch(() => Effect.succeed(null)));
 }
@@ -1359,10 +1117,6 @@ async function openWorkspaceOwned(
         throw new Error('e2ee_device_revoked');
       const credential = yield* custody.deviceCredential(genesis, device.deviceId);
       const runtimeDirectory = join(directory, 'runtime', hex(device.publicKey.toBytes()));
-      const pendingUpgradeStops = yield* Effect.try({
-        try: () => readUpgradeRequiredStops(directory, binding.genesisHash),
-        catch: (error) => (error instanceof Error ? error : new Error('e2ee_upgrade_required')),
-      });
       let genesisRecord: Uint8Array | undefined;
       let checkpointJoin:
         | {
@@ -1458,9 +1212,7 @@ async function openWorkspaceOwned(
             let stop:
               | {
                   readonly position: number;
-                  readonly head: { toBytes(): Uint8Array };
-                  readonly requiredVersion?: number;
-                  readonly requiredCapabilities?: readonly number[];
+                  readonly head: import('@lody/e2ee-core/protocol').Bytes.RecordHash;
                 }
               | undefined = halt ?? undefined;
             if (!stop) {
@@ -1472,55 +1224,16 @@ async function openWorkspaceOwned(
               if (isSnapshotOrManifestUpgrade) {
                 const anchorHead = Bytes.recordHash(bytes(pairingAnchor.anchor.checkpointHash));
                 if (Result.isSuccess(anchorHead)) {
-                  const rawCause =
-                    error instanceof LedgerLogError && error.cause instanceof CliSnapshotReadError
-                      ? error.cause.cause
-                      : error;
-                  const detectedVersion =
-                    rawCause &&
-                    typeof rawCause === 'object' &&
-                    'requiredVersion' in rawCause &&
-                    typeof (rawCause as { requiredVersion?: unknown }).requiredVersion ===
-                      'number' &&
-                    Number.isSafeInteger(
-                      (rawCause as { requiredVersion: number }).requiredVersion
-                    ) &&
-                    (rawCause as { requiredVersion: number }).requiredVersion >
-                      SUPPORTED_SNAPSHOT_VERSION
-                      ? (rawCause as { requiredVersion: number }).requiredVersion
-                      : undefined;
-                  const detectedCaps =
-                    rawCause &&
-                    typeof rawCause === 'object' &&
-                    'requiredCapabilities' in rawCause &&
-                    Array.isArray(
-                      (rawCause as { requiredCapabilities?: unknown }).requiredCapabilities
-                    )
-                      ? (
-                          rawCause as { requiredCapabilities: unknown[] }
-                        ).requiredCapabilities.filter(
-                          (item): item is number =>
-                            typeof item === 'number' && Number.isSafeInteger(item) && item >= 0
-                        )
-                      : undefined;
                   stop = {
                     position: pairingAnchor.anchor.checkpointPosition,
                     head: anchorHead.success,
-                    ...(detectedVersion !== undefined
-                      ? { requiredVersion: detectedVersion }
-                      : detectedCaps && detectedCaps.length > 0
-                        ? { requiredCapabilities: detectedCaps }
-                        : { requiredVersion: SUPPORTED_SNAPSHOT_VERSION + 1 }),
                   };
                 }
               }
             }
             if (!stop) return Effect.fail(error);
-            const finalStop = stop;
-            return Effect.try({
-              try: () => recordUpgradeRequiredStop(directory, binding.genesisHash, finalStop),
-              catch: () => new Error('e2ee_upgrade_required'),
-            }).pipe(
+            return recordPinUpgradeHalt(runtimeDirectory, genesis, stop).pipe(
+              Effect.catch(() => Effect.void),
               Effect.andThen(
                 Effect.sync(() => hooks.onUpgradeRequired?.()).pipe(Effect.ignoreCause)
               ),
@@ -1621,6 +1334,7 @@ async function openWorkspaceOwned(
           }
           let suffixCursor: string | undefined;
           let suffixCheckpoint: Parameters<CloudE2eePort['getHistory']>[0]['checkpoint'];
+          let suffixHeadAdvanceRetries = 0;
           do {
             const expectedNextIndex = candidateView ? candidateView.length : 0;
             const suffixPage = yield* Effect.tryPromise({
@@ -1640,12 +1354,26 @@ async function openWorkspaceOwned(
                 ),
               catch: (error) => (options.signal?.aborted ? options.signal.reason : error),
             });
+            if (
+              suffixCheckpoint &&
+              (suffixPage.checkpoint.length !== suffixCheckpoint.length ||
+                suffixPage.checkpoint.headHash !== suffixCheckpoint.headHash)
+            ) {
+              if (
+                suffixPage.checkpoint.length > suffixCheckpoint.length &&
+                suffixHeadAdvanceRetries < 5
+              ) {
+                suffixHeadAdvanceRetries += 1;
+                suffixCursor = undefined;
+                suffixCheckpoint = undefined;
+                continue;
+              }
+              return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+            }
             suffixCheckpoint ??= { ...suffixPage.checkpoint };
             if (
               suffixPage.workspaceId !== options.workspaceId ||
               suffixPage.genesisHash !== binding.genesisHash ||
-              suffixPage.checkpoint.length !== suffixCheckpoint.length ||
-              suffixPage.checkpoint.headHash !== suffixCheckpoint.headHash ||
               suffixPage.startIndex !== expectedNextIndex ||
               suffixPage.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS ||
               expectedNextIndex + suffixPage.recordsHex.length > suffixCheckpoint.length
@@ -1681,7 +1409,7 @@ async function openWorkspaceOwned(
               insertPage.run(JSON.stringify(suffixPage));
             }
             suffixCursor = suffixPage.nextCursor ?? undefined;
-          } while (suffixCursor);
+          } while (suffixCursor || !suffixCheckpoint);
           if (
             !suffixCheckpoint ||
             !candidateView ||
@@ -1689,15 +1417,6 @@ async function openWorkspaceOwned(
             hex(candidateView.head.toBytes()) !== suffixCheckpoint.headHash
           ) {
             return yield* Effect.fail(new Error('e2ee_binding_conflict'));
-          }
-          const currentStops = yield* Effect.try({
-            try: () => readUpgradeRequiredStops(directory, binding.genesisHash),
-            catch: () => new Error('e2ee_upgrade_required'),
-          });
-          for (const stop of currentStops) {
-            if (!canClearUpgradeStop(stop, candidateView, hasVerifiedTip, Bytes.recordHash)) {
-              return yield* Effect.fail(new Error('e2ee_upgrade_required'));
-            }
           }
           preConfirmedTip = yield* Effect.scoped(
             Effect.gen(function* () {
@@ -1760,8 +1479,6 @@ async function openWorkspaceOwned(
           onNativeUpgradeHalt?.();
           hooks.onUpgradeRequired?.();
         },
-        checkWorkspaceUpgradeHalt: () =>
-          earliestUpgradeRequiredPosition(directory, binding.genesisHash),
         onVerifiedLedger: (
           view: import('@lody/e2ee-core/protocol').LedgerView,
           generation: number
@@ -1849,268 +1566,6 @@ async function openWorkspaceOwned(
         );
         if (!onChain) {
           return yield* Effect.fail(new Error('e2ee_binding_conflict'));
-        }
-      }
-      const stopsAfterCommit = yield* Effect.try({
-        try: () => readUpgradeRequiredStops(directory, binding.genesisHash),
-        catch: () => new Error('e2ee_upgrade_required'),
-      });
-      const pinStopsAfterCommit = yield* runtime
-        .pendingPinUpgradeStops()
-        .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
-      if (
-        stopsAfterCommit.length > 0 ||
-        pendingUpgradeStops.length > 0 ||
-        pinStopsAfterCommit.length > 0
-      ) {
-        const { extendLedgerEffect, hasVerifiedTip } = yield* Effect.promise(
-          () => import('@lody/e2ee-core/protocol')
-        );
-        const { upgradeHaltOf } = yield* Effect.promise(() => import('@lody/e2ee-core'));
-        let formalView = yield* runtime.verifiedViewForMaintenance();
-        const maxSupportedStopPos = [
-          ...stopsAfterCommit
-            .filter((stop) => isStopSupportedByClient(stop))
-            .map((stop) => stop.position),
-          ...pinStopsAfterCommit.map((stop) => stop.position),
-        ].reduce((max, pos) => Math.max(max, pos), -1);
-        const catchupDbFile = join(
-          directory,
-          `recovery-catchup-${randomBytes(12).toString('hex')}.sqlite`
-        );
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            yield* Effect.addFinalizer(() =>
-              Effect.tryPromise({
-                try: async () => {
-                  for (const suffix of ['', '-wal', '-shm']) {
-                    await unlink(catchupDbFile + suffix).catch(() => undefined);
-                  }
-                },
-                catch: () => undefined,
-              }).pipe(Effect.ignoreCause)
-            );
-            const catchupDb = yield* Effect.acquireRelease(
-              Effect.sync(() => {
-                const connection = new DatabaseSync(catchupDbFile);
-                connection.exec(
-                  'PRAGMA journal_mode=WAL; CREATE TABLE pages(seq INTEGER PRIMARY KEY AUTOINCREMENT, page_json TEXT NOT NULL)'
-                );
-                return connection;
-              }),
-              (connection) =>
-                Effect.sync(() => {
-                  try {
-                    connection.close();
-                  } catch {
-                    undefined;
-                  }
-                })
-            );
-            const insertCatchupPage = catchupDb.prepare('INSERT INTO pages(page_json) VALUES(?)');
-            let catchupPageCount = 0;
-            if (
-              stopsAfterCommit.every((stop) => isStopSupportedByClient(stop)) &&
-              maxSupportedStopPos >= formalView.length
-            ) {
-              let candidateView = formalView;
-              let catchupCursor: string | undefined;
-              let catchupCheckpoint: Parameters<CloudE2eePort['getHistory']>[0]['checkpoint'];
-              do {
-                const expectedNextIndex = candidateView.length;
-                const nextPage = yield* Effect.tryPromise({
-                  try: () =>
-                    options.cloud.getHistory(
-                      {
-                        workspaceId: options.workspaceId,
-                        credential,
-                        ...(catchupCursor
-                          ? { cursor: catchupCursor, checkpoint: catchupCheckpoint }
-                          : {
-                              fromIndex: expectedNextIndex,
-                              limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
-                            }),
-                      },
-                      options.signal
-                    ),
-                  catch: () => new Error('e2ee_upgrade_required'),
-                });
-                catchupCheckpoint ??= { ...nextPage.checkpoint };
-                if (
-                  nextPage.workspaceId !== options.workspaceId ||
-                  nextPage.genesisHash !== binding.genesisHash ||
-                  nextPage.checkpoint.length !== catchupCheckpoint.length ||
-                  nextPage.checkpoint.headHash !== catchupCheckpoint.headHash ||
-                  nextPage.startIndex !== expectedNextIndex ||
-                  nextPage.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS ||
-                  expectedNextIndex + nextPage.recordsHex.length > catchupCheckpoint.length ||
-                  (nextPage.nextCursor !== null && nextPage.recordsHex.length === 0)
-                ) {
-                  return yield* Effect.fail(new Error('e2ee_upgrade_required'));
-                }
-                if (nextPage.recordsHex.length > 0) {
-                  const rawRecords = nextPage.recordsHex.map(bytes);
-                  candidateView = yield* extendLedgerEffect(candidateView, rawRecords, {
-                    length: candidateView.length + rawRecords.length,
-                    head: hashRecordBytes(rawRecords.at(-1)!),
-                  }).pipe(
-                    Effect.catch((error) => {
-                      const halt = upgradeHaltOf(error);
-                      if (!halt) return Effect.fail(new Error('e2ee_upgrade_required'));
-                      return Effect.try({
-                        try: () => recordUpgradeRequiredStop(directory, binding.genesisHash, halt),
-                        catch: () => new Error('e2ee_upgrade_required'),
-                      }).pipe(
-                        Effect.andThen(
-                          Effect.sync(() => hooks.onUpgradeRequired?.()).pipe(Effect.ignoreCause)
-                        ),
-                        Effect.andThen(Effect.fail(new Error('e2ee_upgrade_required')))
-                      );
-                    })
-                  );
-                  insertCatchupPage.run(JSON.stringify(nextPage));
-                  catchupPageCount += 1;
-                }
-                catchupCursor = nextPage.nextCursor ?? undefined;
-              } while (catchupCursor && candidateView.length <= maxSupportedStopPos);
-              formalView = candidateView;
-            }
-            const verifyStopsAgainstView = (
-              wsStops: readonly UpgradeRequiredStopEntry[],
-              pStops: readonly { readonly position: number; readonly headHex: string }[],
-              view: import('@lody/e2ee-core/protocol').LedgerView
-            ) =>
-              Effect.gen(function* () {
-                for (const stop of wsStops) {
-                  if (!canClearUpgradeStop(stop, view, hasVerifiedTip, Bytes.recordHash)) {
-                    return yield* Effect.fail(new Error('e2ee_upgrade_required'));
-                  }
-                }
-                for (const pinStop of pStops) {
-                  const head = Bytes.recordHash(bytes(pinStop.headHex));
-                  if (Result.isFailure(head)) {
-                    return yield* Effect.fail(new Error('e2ee_upgrade_required'));
-                  }
-                  const verifiedPast = hasVerifiedTip(view, {
-                    head: head.success,
-                    length: pinStop.position + 1,
-                  });
-                  if (Result.isFailure(verifiedPast) || !verifiedPast.success) {
-                    return yield* Effect.fail(new Error('e2ee_upgrade_required'));
-                  }
-                }
-              });
-            yield* verifyStopsAgainstView(stopsAfterCommit, pinStopsAfterCommit, formalView);
-            const commitLockDb = yield* Effect.acquireRelease(
-              Effect.try({
-                try: () => {
-                  const conn = openUpgradeHaltsDb(directory, true)!;
-                  conn.exec('BEGIN IMMEDIATE');
-                  return conn;
-                },
-                catch: () => new Error('e2ee_upgrade_required'),
-              }),
-              (conn) =>
-                Effect.sync(() => {
-                  try {
-                    conn.exec('ROLLBACK');
-                  } catch {
-                    undefined;
-                  }
-                  try {
-                    conn.close();
-                  } catch {
-                    undefined;
-                  }
-                })
-            );
-            const preCommitWorkspaceStops = yield* Effect.try({
-              try: () => {
-                const rows = commitLockDb
-                  .prepare(
-                    'SELECT genesis_hash, position, head_hash, required_version, required_capabilities FROM upgrade_halts WHERE genesis_hash=? ORDER BY position ASC, required_version ASC'
-                  )
-                  .all(binding.genesisHash) as Array<{
-                  genesis_hash?: unknown;
-                  position?: unknown;
-                  head_hash?: unknown;
-                  required_version?: unknown;
-                  required_capabilities?: unknown;
-                }>;
-                return rows.map((row): UpgradeRequiredStopEntry => {
-                  if (
-                    typeof row.genesis_hash !== 'string' ||
-                    typeof row.position !== 'number' ||
-                    !Number.isSafeInteger(row.position) ||
-                    row.position < 0 ||
-                    typeof row.head_hash !== 'string' ||
-                    !/^[0-9a-f]{64}$/.test(row.head_hash) ||
-                    typeof row.required_version !== 'number' ||
-                    !Number.isSafeInteger(row.required_version) ||
-                    row.required_version < 0
-                  ) {
-                    throw new Error('e2ee_upgrade_required');
-                  }
-                  return {
-                    genesisHash: row.genesis_hash,
-                    position: row.position,
-                    headHash: row.head_hash,
-                    requiredVersion: row.required_version,
-                    requiredCapabilities: decodeCapabilities(row.required_capabilities ?? ''),
-                  };
-                });
-              },
-              catch: () => new Error('e2ee_upgrade_required'),
-            });
-            const preCommitPinStops = yield* runtime
-              .pendingPinUpgradeStops()
-              .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
-            yield* verifyStopsAgainstView(preCommitWorkspaceStops, preCommitPinStops, formalView);
-            if (catchupPageCount > 0) {
-              const readCatchupPages = function* (): Generator<E2eeWorkspaceHistoryPage> {
-                for (const row of catchupDb
-                  .prepare('SELECT page_json FROM pages ORDER BY seq ASC')
-                  .iterate() as Iterable<{ page_json: string }>) {
-                  yield JSON.parse(row.page_json) as E2eeWorkspaceHistoryPage;
-                }
-              };
-              yield* runtime
-                .commitVerifiedRecoveryPages(readCatchupPages)
-                .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
-            } else if (preCommitPinStops.length > 0) {
-              yield* runtime
-                .reconcilePinUpgradeStops()
-                .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
-            }
-            yield* Effect.try({
-              try: () => {
-                const del = commitLockDb.prepare(
-                  'DELETE FROM upgrade_halts WHERE genesis_hash=? AND position=? AND head_hash=? AND required_version=? AND required_capabilities=?'
-                );
-                for (const stop of preCommitWorkspaceStops) {
-                  del.run(
-                    stop.genesisHash,
-                    stop.position,
-                    stop.headHash,
-                    stop.requiredVersion,
-                    encodeCapabilities(stop.requiredCapabilities)
-                  );
-                }
-                commitLockDb.exec('COMMIT');
-              },
-              catch: () => new Error('e2ee_upgrade_required'),
-            });
-          })
-        );
-        const recheckedStops = yield* Effect.try({
-          try: () => readUpgradeRequiredStops(directory, binding.genesisHash),
-          catch: () => new Error('e2ee_upgrade_required'),
-        });
-        const recheckedPinStops = yield* runtime
-          .pendingPinUpgradeStops()
-          .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
-        if (recheckedStops.length > 0 || recheckedPinStops.length > 0) {
-          return yield* Effect.fail(new Error('e2ee_upgrade_required'));
         }
       }
       let sharing: Effect.Success<ReturnType<typeof makeLazyMachineSharingHost>> | undefined;
@@ -2555,60 +2010,11 @@ async function openWorkspaceOwned(
         writer: string;
       }
     | undefined;
-  let inFlightNativeEngine:
-    | {
-        handle: NativeEncryptedWorkspace;
-        dataDir: string;
-        client: RepoClient;
-        workspaceId: string;
-        writer: string;
-      }
-    | undefined;
-  let nativeEngineHaltPending = false;
-  let nativeHaltRetryTimer: ReturnType<typeof setTimeout> | undefined;
-  const clearNativeHaltRetry = () => {
-    if (nativeHaltRetryTimer !== undefined) {
-      clearTimeout(nativeHaltRetryTimer);
-      nativeHaltRetryTimer = undefined;
-    }
-  };
-  const scheduleNativeHaltRetry = () => {
-    if (closed || nativeHaltRetryTimer !== undefined) return;
-    nativeHaltRetryTimer = setTimeout(() => {
-      nativeHaltRetryTimer = undefined;
-      if (!closed && opened.runtime.hasExternalUpgradeHalt()) {
-        enforceNativeHalt();
-      }
-    }, 1_000);
-    nativeHaltRetryTimer.unref?.();
-  };
   const enforceNativeHalt = () => {
-    clearNativeHaltRetry();
-    if (closed) return;
-    const currentEngine = nativeEngine ?? inFlightNativeEngine;
-    if (!currentEngine) return;
-    const handle = currentEngine.handle;
-    nativeEngineHaltPending = true;
-    void handle.haltSealing().then(
-      () => {
-        if ((nativeEngine ?? inFlightNativeEngine)?.handle === handle) {
-          nativeEngineHaltPending = false;
-        }
-      },
-      (cause) => {
-        getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
-        if (closed) {
-          handOffPendingHaltHandle(
-            currentEngine.client,
-            currentEngine.workspaceId,
-            currentEngine.writer,
-            handle
-          );
-        } else {
-          scheduleNativeHaltRetry();
-        }
-      }
-    );
+    if (closed || !nativeEngine) return;
+    void nativeEngine.handle.setHalted(true).catch((cause) => {
+      getLogger('e2ee').warn('[e2ee] native engine setHalted failed', { cause });
+    });
   };
   onNativeUpgradeHalt = enforceNativeHalt;
   /**
@@ -2669,54 +2075,26 @@ async function openWorkspaceOwned(
           throw cause;
         }
       },
-      syncKeyring: async () => {
-        const result = await run(opened.runtime.syncEngineKeyring(sink));
-        if (!closed && !opened.runtime.hasExternalUpgradeHalt()) {
-          cancelPendingHaltForIdentity(client, ws, nativeWriter);
-        }
-        return result;
-      },
+      syncKeyring: () => run(opened.runtime.syncEngineKeyring(sink)),
       pendingWipe: nativePendingWipeMarker(dataDir, ws),
       identities: nativeLocalIdentities(dataDir, ws),
       onOpenPending: () => contentCatchUp.pending(),
       ...(options.machineId ? { machineId: options.machineId } : {}),
       webSocket: isNativeLoroStreamsWebSocketEnabled(process.env.LODY_LORO_STREAMS_WS_ENABLED),
       isHalted: () => opened.runtime.hasExternalUpgradeHalt(),
-      onHandleCreated: (handle) => {
-        inFlightNativeEngine = { handle, dataDir, client, workspaceId: ws, writer: nativeWriter };
-      },
-    }).finally(() => {
-      inFlightNativeEngine = undefined;
     });
     if (closed) {
       if (opened.runtime.hasExternalUpgradeHalt()) {
-        try {
-          await attached.haltSealing();
-          attached.close();
-        } catch (cause) {
-          getLogger('e2ee').warn('[e2ee] native engine haltSealing failed during close; retrying', {
-            cause,
-          });
-          handOffPendingHaltHandle(client, ws, nativeWriter, attached);
-        }
-      } else {
-        attached.close();
+        await attached.setHalted(true).catch(() => {});
       }
+      attached.close();
       throw new Error('e2ee_closed');
     }
     if (opened.runtime.hasExternalUpgradeHalt()) {
-      try {
-        await attached.haltSealing();
-        attached.close();
-      } catch (cause) {
-        getLogger('e2ee').warn('[e2ee] native engine haltSealing failed during attach; retrying', {
-          cause,
-        });
-        handOffPendingHaltHandle(client, ws, nativeWriter, attached);
-      }
+      await attached.setHalted(true).catch(() => {});
+      attached.close();
       throw new Error('e2ee_upgrade_required');
     }
-    cancelPendingHaltForIdentity(client, ws, nativeWriter);
     nativeEngine = { handle: attached, dataDir, client, workspaceId: ws, writer: nativeWriter };
   };
   let memberRemoved = false;
@@ -2824,7 +2202,6 @@ async function openWorkspaceOwned(
     clearLedgerRetry();
     clearRefreshRetry();
     clearAuthorityCheck();
-    clearNativeHaltRetry();
     contentCatchUp.close();
     removalRecorded = (async (): Promise<boolean> => {
       if (!memberRemoved && !deviceRevoked) return false;
@@ -2994,6 +2371,7 @@ async function openWorkspaceOwned(
           if (status.membershipId) lastKnownMembershipId = status.membershipId;
           const trusted = status;
           let checkpoint: Parameters<CloudE2eePort['getHistory']>[0]['checkpoint'];
+          let headAdvanceRetries = 0;
           do {
             const page = await options.cloud
               .getHistory(
@@ -3026,14 +2404,21 @@ async function openWorkspaceOwned(
                 throw historyError;
               });
             if (closed) return;
-            checkpoint ??= { ...page.checkpoint };
             if (
-              page.checkpoint.length !== checkpoint.length ||
-              page.checkpoint.headHash !== checkpoint.headHash
+              checkpoint &&
+              (page.checkpoint.length !== checkpoint.length ||
+                page.checkpoint.headHash !== checkpoint.headHash)
             ) {
+              if (page.checkpoint.length > checkpoint.length && headAdvanceRetries < 5) {
+                headAdvanceRetries += 1;
+                cursor = undefined;
+                checkpoint = undefined;
+                continue;
+              }
               opened.executionAuthorization.endOutageWindow();
               throw new Error('e2ee_ledger_checkpoint_changed');
             }
+            checkpoint ??= { ...page.checkpoint };
             // Ingest accepts a known older prefix for overlapping reads; that proves nothing fresh.
             movedBack ||=
               page.checkpoint.length < trusted.length ||
@@ -3050,7 +2435,7 @@ async function openWorkspaceOwned(
             if (status.membershipId) lastKnownMembershipId = status.membershipId;
             epochTransition.observe(status);
             cursor = page.nextCursor ?? undefined;
-          } while (cursor && !isClosed());
+          } while ((cursor || !checkpoint) && !isClosed());
           refreshedTip = { length: status.length, headHash: status.headHash };
           // Later key work has its own failures; they do not undo this confirmation.
           if (movedBack) opened.executionAuthorization.endOutageWindow();
@@ -3192,21 +2577,12 @@ async function openWorkspaceOwned(
     clearLedgerRetry();
     clearRefreshRetry();
     clearAuthorityCheck();
-    clearNativeHaltRetry();
     contentCatchUp.close();
-    const closingEngine = nativeEngine ?? inFlightNativeEngine;
-    if (closingEngine?.handle) {
-      if (nativeEngineHaltPending || opened.runtime.hasExternalUpgradeHalt()) {
-        handOffPendingHaltHandle(
-          closingEngine.client,
-          closingEngine.workspaceId,
-          closingEngine.writer,
-          closingEngine.handle,
-          { immediate: true }
-        );
-      } else {
-        closingEngine.handle.close();
+    if (nativeEngine?.handle) {
+      if (opened.runtime.hasExternalUpgradeHalt()) {
+        void nativeEngine.handle.setHalted(true).catch(() => {});
       }
+      nativeEngine.handle.close();
     }
     return (closeReceipt ??= (async () => {
       await stopRpc();

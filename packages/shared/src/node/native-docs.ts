@@ -21,7 +21,6 @@ import {
 } from '../native-workspace-meta-ipc';
 import { previewVisualCommentDocSchema } from '../preview-comment-schema';
 import {
-  getNativeNamespaceReceiveHaltEpoch,
   isNativeNamespaceReceiveHalted,
   MIGRATIONS_ROOM,
   nativeLocalImportOptions,
@@ -317,41 +316,36 @@ export function createNativeRemoteHistoryPort(
   const created = createDocRoom(client, namespace, docId).then(() =>
     syncNativeColdRooms(client, namespace, [room])
   );
-  const assertNotHalted = (startEpoch: number) => {
-    if (
-      isNativeNamespaceReceiveHalted(client, namespace) ||
-      getNativeNamespaceReceiveHaltEpoch(client, namespace) !== startEpoch
-    ) {
+  const assertNotHalted = () => {
+    if (isNativeNamespaceReceiveHalted(client, namespace)) {
       throw new Error('e2ee_upgrade_required');
     }
   };
   const readPathAt = async (path: readonly (string | number)[]) => {
-    const startEpoch = getNativeNamespaceReceiveHaltEpoch(client, namespace);
-    assertNotHalted(startEpoch);
+    assertNotHalted();
     await created;
-    assertNotHalted(startEpoch);
+    assertNotHalted();
     try {
       const read = await client.readDoc(namespace, room, [...path]);
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       return { value: read.value as unknown, roomTxId: read.roomTxId };
     } catch (error) {
       if (!/path not found/.test(String(error))) throw error;
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       const { roomTxId } = await client.readDocListFields(namespace, room, ['history'], {
         start: 0,
         end: 0,
         fields: [],
       });
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       return { value: undefined, roomTxId };
     }
   };
   return {
     async readListFields(start, end, fields) {
-      const startEpoch = getNativeNamespaceReceiveHaltEpoch(client, namespace);
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       await created;
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       const page = await client.readDocListFields(namespace, room, ['history'], {
         start,
         ...(end !== undefined ? { end } : {}),
@@ -370,7 +364,7 @@ export function createNativeRemoteHistoryPort(
           ...(field.omit?.length ? { omit: field.omit.map((path) => [...path]) } : {}),
         })),
       });
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       return { len: page.len, start: page.start, rows: page.rows, roomTxId: page.roomTxId };
     },
     readPathAt,

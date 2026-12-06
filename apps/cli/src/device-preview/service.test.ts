@@ -1,330 +1,392 @@
-import { expect, it, vi } from 'vitest';
-import { DevicePreviewService } from './service';
-import { DeviceControlLeases } from './control-leases';
-import { createAndroidViewerIdleTimeout } from '../android-emulator/preview-policy';
-vi.mock('@lody/shared', () => ({ DEFAULT_PREVIEW_IDLE_TIMEOUT_MS: 3_600_000 }));
-vi.mock('@/preview/quick-tunnel-session', () => ({ QuickTunnelSession: class {} }));
-vi.mock('@/preview/local-preview-proxy', () => ({ LocalPreviewProxyManager: class {} }));
-function deferred() {
-  let resolve = () => {};
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
-it.each(['idle', 'idle-stop', 'idle-occupied', 'stop', 'switch', 'exit'] as const)(
-  'releases Android occupancy only after native cleanup (%s)',
-  async (reason) => {
-    vi.useFakeTimers();
-    const closed = deferred();
-    const cleanupStarted = deferred();
-    const cleanupAllowed = deferred();
-    const ready = deferred();
-    const idle = createAndroidViewerIdleTimeout(closed.resolve);
-    const options: unknown[] = [];
-    const service = new DevicePreviewService({
-      workspaceId: 'workspace',
-      runtimeBaseUrl: 'https://example.test',
-      logger: {
-        debug() {},
-        info() {},
-        warn() {},
-        error() {},
-        success() {},
-        setDebug() {},
-        child() {
-          return this;
-        },
-        async close() {},
-      },
-      leases: new DeviceControlLeases(),
-      authorize: async (request) => (request.sessionId === 'child' ? 'first' : undefined),
-      localProxy: {
-        acquire: async () => {
-          ready.resolve();
-          return {
-            viewerUrl: 'http://localhost:1234/viewer',
-            endpointId: 'local',
-            kind: 'local-proxy',
-            capabilities: { visualAnnotation: false, shareable: false },
-            createdAt: 0,
-          };
-        },
-        closeSession: async () => {},
-      },
-      adapter: {
-        platform: 'android',
-        normalize: (id) => id,
-        environmentMessage: 'failed',
-        list: async () => [
-          {
-            id: 'Pixel',
-            name: 'Pixel',
-            runtime: 'Android',
-            deviceType: 'AVD',
-            state: 'Booted',
-            available: true,
-            occupancy: 'available',
-          },
-        ],
-        prepare: async () => '/runtime',
-        boot: async () => {},
-        open: async (_runtime, _device, _signal, quality) => {
-          options.push(quality);
-          return {
-            closed:
-              options.length === 1
-                ? closed.promise.then(() =>
-                    reason.startsWith('idle') ? ('idle' as const) : undefined
-                  )
-                : new Promise<void>(() => {}),
-            gateway: async () => ({
-              port: 1234,
-              path: '/viewer',
-              remotePath: '/remote',
-              close: async () => {},
-            }),
-            stop: async () => {
-              cleanupStarted.resolve();
-              await cleanupAllowed.promise;
-              idle.dispose();
-            },
-          };
-        },
-      },
-    });
-    const call = (sessionId: string, command: Parameters<typeof service.control>[0]['command']) =>
-      service.control({ sessionId, requestedByUserId: 'user', command }, false);
-    try {
-      const start = await call('first', { action: 'start', id: 'Pixel', quality: 'saver' });
-      await ready.promise;
-      const child = await call('child', { action: 'status' });
-      expect(child.sessionId).toBe('child');
-      expect(child.preview?.operationId).toBe(start.preview!.operationId);
-      expect((await call('child', { action: 'list' })).devices?.[0]?.occupancy).toBe(
-        'this-session'
-      );
-      await service.closeSession('child');
-      expect((await call('first', { action: 'status' })).preview?.phase).toBe('ready');
-      expect(options).toEqual(['saver']);
-      let stopping: ReturnType<typeof call> | undefined;
-      if (reason.startsWith('idle')) await vi.advanceTimersByTimeAsync(30_000);
-      else if (reason === 'exit') closed.resolve();
-      else if (reason === 'switch')
-        stopping = call('first', { action: 'start', id: 'Pixel', quality: 'clear' });
-      else stopping = call('first', { action: 'stop', operationId: start.preview!.operationId });
-      await cleanupStarted.promise;
-      expect((await call('second', { action: 'start', id: 'Pixel' })).error).toBe('occupied');
-      const reopening = reason === 'idle-stop' ? call('first', { action: 'status' }) : undefined;
-      if (reason === 'idle-stop')
-        stopping = call('first', { action: 'stop', operationId: start.preview!.operationId });
-      cleanupAllowed.resolve();
-      if (reopening) expect((await reopening).preview?.phase).toBe('closed');
-      if (stopping) await stopping;
-      if (reason === 'switch') {
-        await vi.advanceTimersByTimeAsync(0);
-        expect(options).toEqual(['saver', 'clear']);
-        expect((await call('second', { action: 'start', id: 'Pixel' })).error).toBe('occupied');
-      }
-      if (reason.startsWith('idle') || reason === 'stop' || reason === 'exit') {
-        // Preparation polling and agent inspection never restart a closed capture.
-        await call('first', { action: 'status', operationId: start.preview!.operationId });
-        await service.controlFromAgent({
-          sessionId: 'first',
-          requestedByUserId: 'user',
-          command: { action: 'status' },
-        });
-        expect(options).toEqual(['saver']);
-        if (reason === 'idle-occupied') {
-          await call('second', { action: 'start', id: 'Pixel' });
-          const unavailable = await call('first', { action: 'status' });
-          expect(unavailable.error).toBe('occupied');
-          await service.closeSession('second');
-        }
-        const [restored, concurrent] = await Promise.all([
-          call('first', { action: 'status' }),
-          call('child', { action: 'status' }),
-        ]);
-        expect(concurrent.preview?.operationId).toBe(restored.preview?.operationId);
-        if (reason === 'idle' || reason === 'idle-occupied') {
-          expect(restored.preview?.operationId).not.toBe(start.preview!.operationId);
-          expect(restored.preview?.phase).not.toBe('closed');
-          await vi.advanceTimersByTimeAsync(0);
-          expect((await call('first', { action: 'status' })).preview?.phase).toBe('ready');
-          expect(options.at(-1)).toBe('saver');
-          await call('child', { action: 'stop', operationId: restored.preview!.operationId });
-          expect((await call('first', { action: 'status' })).preview?.phase).toBe('closed');
-        } else {
-          expect(restored.preview?.phase).toBe('closed');
-          expect(options).toEqual(['saver']);
-        }
-      }
-      await service.closeSession('first');
-      expect((await call('second', { action: 'start', id: 'Pixel' })).success).toBe(true);
-    } finally {
-      cleanupAllowed.resolve();
-      idle.dispose();
-      await service.closeAll();
-      vi.useRealTimers();
-    }
-  }
-);
-it('expires an agent start with no first viewer after boot, without opening capture', async () => {
-  vi.useFakeTimers();
-  const boot = deferred();
-  const captured = deferred();
-  const qualities: unknown[] = [];
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_PREVIEW_IDLE_TIMEOUT_MS,
+  type AndroidEmulatorQuality,
+  type PreviewTarget,
+} from '@lody/shared';
+import type { QuickTunnelClosed } from '@/preview/quick-tunnel-session';
+import type { Logger } from '@/utils/logger';
+import { DeviceControlLeases, DevicePreviewService, type DeviceCommand } from './service';
+
+const deviceId = '5519CB11-71C9-46D9-AEFF-73C96F1104E0';
+const target: PreviewTarget = { protocol: 'http', host: '127.0.0.1', port: 2, path: '/' };
+const logger = new Proxy({} as Logger, {
+  get: (_, k) => (k === 'child' ? () => logger : async () => {}),
+});
+const deferred = <T = void>() => {
+  let resolve!: (v: T) => void;
+  return { promise: new Promise<T>((r) => (resolve = r)), resolve };
+};
+const services: DevicePreviewService[] = [];
+afterEach(async () => {
+  await Promise.all(services.splice(0).map((s) => s.closeAll()));
+  vi.useRealTimers();
+});
+
+function fixture(
+  opts: {
+    workspaceId?: string;
+    platform?: 'ios' | 'android';
+    leases?: DeviceControlLeases;
+    boot?: () => Promise<void>;
+    tunnelGate?: () => Promise<void>;
+    stopCapture?: () => Promise<void>;
+    shutdown?: (id: string) => Promise<void>;
+    authorize?: (req: { sessionId: string }) => Promise<void | string>;
+    viewerAttachTimeoutMs?: number;
+    closedOnStart?: () => Promise<void | 'idle'>;
+  } = {}
+) {
+  const platform = opts.platform ?? 'ios';
+  const onAgent = vi.fn(async (_s: string, _op: string) => {});
+  const ready = deferred();
+  const remoteReady = deferred();
+  const tunnelClosed = deferred<QuickTunnelClosed>();
+  const procClosed = deferred();
+  let tunnelOutcome: QuickTunnelClosed = {};
+  let starts = 0,
+    tunnels = 0,
+    localClosed = 0,
+    released = false;
+  let tunnelPath: string | undefined,
+    finishTunnel = () => {};
+  let capSig: AbortSignal | undefined, capAbortedBeforeClose: boolean | undefined;
+  const qualities: Array<AndroidEmulatorQuality | undefined> = [];
+  const epBase = {
+    target,
+    capabilities: { visualAnnotation: false, shareable: false },
+    createdAt: 0,
+  };
   const service = new DevicePreviewService({
-    workspaceId: 'workspace',
+    workspaceId: opts.workspaceId ?? 'w',
+    logger,
     runtimeBaseUrl: 'https://example.test',
-    logger: {
-      debug() {},
-      info() {},
-      warn() {},
-      error() {},
-      success() {},
-      setDebug() {},
-      child() {
-        return this;
-      },
-      async close() {},
-    },
-    leases: new DeviceControlLeases(),
-    authorize: async () => {},
-    localProxy: {
-      acquire: async () => {
-        throw Error('unexpected viewer');
-      },
-      closeSession: async () => {},
-    },
+    leases: opts.leases ?? new DeviceControlLeases(),
+    authorize: opts.authorize ?? (async () => {}),
+    onAgentPreviewStarted: onAgent,
     adapter: {
-      platform: 'android',
-      normalize: (id) => id,
-      environmentMessage: 'failed',
-      viewerAttachTimeoutMs: 30_000,
+      platform,
+      viewerAttachTimeoutMs: opts.viewerAttachTimeoutMs,
+      normalize: (id) => (platform === 'ios' ? id.toUpperCase() : id),
+      environmentMessage: 'unavailable',
       list: async () => [
         {
-          id: 'Pixel',
-          name: 'Pixel',
-          runtime: 'Android',
-          deviceType: 'AVD',
-          state: 'Booted',
+          id: deviceId,
+          name: 'Dev',
+          runtime: 'OS',
+          deviceType: 'Phone',
+          state: opts.boot ? 'Shutdown' : 'Booted',
           available: true,
           occupancy: 'available',
         },
       ],
-      prepare: async () => '/runtime',
-      boot: () => boot.promise,
-      open: async (_runtime, _device, _signal, quality) => {
-        qualities.push(quality);
-        captured.resolve();
+      prepare: async () => '/managed/runtime',
+      boot: opts.boot ?? (async () => {}),
+      shutdown: opts.shutdown,
+      open: async (_r, _d, sig, q) => {
+        starts++;
+        qualities.push(q);
+        capSig = sig;
         return {
-          closed: new Promise<void>(() => {}),
-          stop: async () => {},
+          closed: opts.closedOnStart?.() ?? procClosed.promise,
+          stop: async () => {
+            await opts.stopCapture?.();
+            procClosed.resolve();
+          },
           gateway: async () => ({
-            port: 1234,
-            path: '/viewer',
-            remotePath: '/remote',
-            close: async () => {},
+            port: 2,
+            path: '/simulator/secret/',
+            remotePath: '/simulator/secret/remote/',
+            close: async () => {
+              capAbortedBeforeClose = capSig?.aborted;
+              released = true;
+            },
           }),
         };
       },
     },
+    localProxy: {
+      acquire: async () => {
+        ready.resolve();
+        return {
+          ...epBase,
+          endpointId: 'l',
+          kind: 'local-proxy',
+          viewerUrl: 'http://127.0.0.1:2/?t=1',
+        };
+      },
+      closeSession: async () => void localClosed++,
+    },
+    tunnel: (o) => {
+      tunnels++;
+      tunnelPath = o.target.path;
+      const closed = deferred<QuickTunnelClosed>();
+      finishTunnel = () => {
+        closed.resolve(tunnelOutcome);
+        tunnelClosed.resolve(tunnelOutcome);
+      };
+      return {
+        ready: (opts.tunnelGate?.() ?? Promise.resolve()).then(() => {
+          remoteReady.resolve();
+          return {
+            ...epBase,
+            endpointId: 'r',
+            kind: 'quick-tunnel' as const,
+            viewerUrl: 'https://p.test/?t=2',
+          };
+        }),
+        closed: closed.promise,
+        cancel: finishTunnel,
+        activity: () => true,
+      };
+    },
   });
-  const request = {
-    sessionId: 'first',
-    requestedByUserId: 'user',
-    command: { action: 'start' as const, id: 'Pixel' },
+  services.push(service);
+  return {
+    service,
+    call: (command: DeviceCommand, sessionId = 's') =>
+      service.control({ sessionId, requestedByUserId: 'u', command }, false),
+    remote: (command: DeviceCommand, cur?: () => boolean) =>
+      service.control(
+        { sessionId: 's', requestedByUserId: 'u', command },
+        true,
+        async () => {},
+        cur
+      ),
+    agent: (command: DeviceCommand) =>
+      service.controlFromAgent({ sessionId: 's', requestedByUserId: 'u', command }),
+    onAgent,
+    ready: ready.promise,
+    remoteReady: remoteReady.promise,
+    tunnelClosed: tunnelClosed.promise,
+    setOutcome: (o: QuickTunnelClosed) => (tunnelOutcome = o),
+    finishTunnel: () => finishTunnel(),
+    stats: () => ({
+      starts,
+      tunnels,
+      tunnelPath,
+      localClosed,
+      released,
+      capStarted: capSig !== undefined,
+      capAbortedBeforeClose,
+    }),
+    qualities,
   };
-  try {
-    await service.controlFromAgent(request);
-    await vi.advanceTimersByTimeAsync(60_000);
-    const list = () =>
-      service.control({ ...request, sessionId: 'second', command: { action: 'list' } }, false);
-    expect((await list()).devices?.[0]?.occupancy).toBe('other-session');
-    boot.resolve();
-    await vi.advanceTimersByTimeAsync(29_999);
-    expect((await list()).devices?.[0]?.occupancy).toBe('other-session');
-    await vi.advanceTimersByTimeAsync(1);
-    expect((await list()).devices?.[0]?.occupancy).toBe('available');
-    const status = await service.controlFromAgent({ ...request, command: { action: 'status' } });
-    expect(status.preview?.phase).toBe('closed');
-    expect(qualities).toEqual([]);
-    await service.control({ ...request, command: { action: 'status' } }, false);
-    await captured.promise;
-    expect(qualities).toEqual(['clear']);
-  } finally {
-    boot.resolve();
-    await service.closeAll();
-    vi.useRealTimers();
-  }
-});
+}
 
-it.each(['ios', 'android'] as const)(
-  'refuses revoked encrypted %s control after metadata lookup, before acquiring a device',
-  async (platform) => {
-    const metadata = deferred();
+describe('device-preview lifecycle & leases', () => {
+  it('enforces case-sensitive leases, generation fencing, and dual local/remote endpoints', async () => {
+    const leases = new DeviceControlLeases();
+    expect([
+      leases.acquire('android:A', '1', 'g1'),
+      leases.acquire('android:a', '2', 'g2'),
+    ]).toEqual([true, true]);
+    leases.release('android:A', '1', 'stale');
+    expect(leases.occupancy('android:A', '2')).toBe('other-session');
+    leases.release('android:A', '1', 'g1');
+    expect(leases.acquire('android:A', '2', 'g3')).toBe(true);
+    leases.release('android:A', '1', 'g1');
+    expect(leases.occupancy('android:A', '1')).toBe('other-session');
+
+    for (const first of ['local', 'remote'] as const) {
+      const a = fixture();
+      a.service.enableRemote();
+      const start = await (first === 'local' ? a.call : a.remote)({
+        action: 'start',
+        id: deviceId,
+      });
+      await (first === 'local' ? a.ready : a.remoteReady);
+      const attach = first === 'local' ? a.remote : a.call;
+      const replies = await Promise.all([
+        attach({ action: 'status' }),
+        attach({ action: 'status' }),
+      ]);
+      expect(replies.every((r) => r.preview?.operationId === start.preview?.operationId)).toBe(
+        true
+      );
+      await Promise.all([a.ready, a.remoteReady]);
+      expect((await a.call({ action: 'status' })).preview).toMatchObject({
+        phase: 'ready',
+        transport: 'local',
+      });
+      expect((await a.remote({ action: 'status' })).preview).toMatchObject({
+        phase: 'ready',
+        transport: 'remote',
+      });
+      expect(a.stats()).toMatchObject({
+        starts: 1,
+        tunnels: 1,
+        tunnelPath: '/simulator/secret/remote/',
+      });
+      await a.remote({ action: 'stop', operationId: start.preview!.operationId });
+      expect(a.stats().capAbortedBeforeClose).toBe(false);
+      expect((await a.call({ action: 'list' })).devices?.[0]?.occupancy).toBe('available');
+    }
+  });
+
+  it('isolates tunnel failures/retries, fails op on cleanup error, and fences remote revocation', async () => {
+    let attempt = 0;
+    const a = fixture({
+      tunnelGate: () => (attempt++ === 0 ? Promise.reject(Error('offline')) : Promise.resolve()),
+    });
+    a.service.enableRemote();
+    const local = await a.call({ action: 'start', id: deviceId });
+    await a.ready;
+    await a.remote({ action: 'status' });
+    await a.tunnelClosed;
+    expect((await a.remote({ action: 'status' })).preview).toMatchObject({
+      phase: 'failed',
+      viewerUrl: undefined,
+    });
+    expect((await a.call({ action: 'status' })).preview?.phase).toBe('ready');
+    expect((await a.remote({ action: 'start', id: deviceId })).preview?.operationId).toBe(
+      local.preview?.operationId
+    );
+    await a.remoteReady;
+    expect(a.stats()).toMatchObject({ starts: 1, tunnels: 2, localClosed: 0 });
+    a.setOutcome({ cleanupFailed: true, error: Error('cleanup') });
+    a.finishTunnel();
+    const stopped = await a.call({ action: 'stop', operationId: local.preview!.operationId });
+    expect(stopped.preview).toMatchObject({
+      phase: 'failed',
+      message: 'Simulator resource cleanup failed.',
+    });
+    expect(a.stats().localClosed).toBe(1);
+
+    const proof = deferred();
     const entered = deferred();
     let current = true;
-    const leases = new DeviceControlLeases();
-    const service = new DevicePreviewService({
-      workspaceId: 'workspace',
-      runtimeBaseUrl: 'https://example.test',
-      logger: {
-        debug() {},
-        info() {},
-        warn() {},
-        error() {},
-        success() {},
-        setDebug() {},
-        child() {
-          return this;
-        },
-        async close() {},
-      },
-      leases,
-      authorize: async () => {
-        entered.resolve();
-        await metadata.promise;
-      },
-      localProxy: {
-        acquire: async () => {
-          throw new Error('unexpected local endpoint');
-        },
-        closeSession: async () => {},
-      },
-      adapter: {
-        platform,
-        normalize: (id) => id,
-        environmentMessage: 'unavailable',
-        list: async () => [],
-        prepare: async () => {
-          throw new Error('unexpected preparation');
-        },
-        boot: async () => {},
-        open: async () => {
-          throw new Error('unexpected capture');
-        },
-      },
-    });
-    service.enableRemote();
-    const control = service.control(
-      {
-        sessionId: 'session',
-        requestedByUserId: 'owner',
-        command: { action: 'start', id: 'device' },
-      },
-      true,
-      async () => {},
-      () => current
-    );
+    const b = fixture({ authorize: async () => (entered.resolve(), await proof.promise) });
+    b.service.enableRemote();
+    const pending = b.remote({ action: 'start', id: deviceId }, () => current);
     await entered.promise;
     current = false;
-    metadata.resolve();
-    expect(await control).toMatchObject({ success: false });
-    expect(leases.occupancy(`${platform}:device`, JSON.stringify(['workspace', 'session']))).toBe(
-      'available'
+    proof.resolve();
+    expect((await pending).success).toBe(false);
+    expect((await b.call({ action: 'list' })).devices?.[0]?.occupancy).toBe('available');
+  });
+
+  it('defers agent capture, serializes workspaces, retains unsafe leases, and guards user-only shutdown', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const ag = fixture();
+    const first = await ag.agent({ action: 'start', id: deviceId });
+    expect(ag.onAgent).toHaveBeenCalledWith('s', first.preview!.operationId);
+    expect(ag.stats().capStarted).toBe(false);
+    await vi.advanceTimersByTimeAsync(DEFAULT_PREVIEW_IDLE_TIMEOUT_MS);
+    expect((await ag.agent({ action: 'status' })).preview?.phase).toBe('closed');
+    ag.onAgent.mockRejectedValueOnce(Error('offline'));
+    const next = await ag.agent({ action: 'start', id: deviceId });
+    await ag.call({ action: 'status' });
+    await ag.ready;
+    await ag.agent({ action: 'stop', operationId: first.preview!.operationId });
+    expect((await ag.agent({ action: 'status' })).preview?.phase).toBe('ready');
+    await ag.agent({ action: 'stop', operationId: next.preview!.operationId });
+
+    vi.useRealTimers();
+    const leases = new DeviceControlLeases();
+    const boot = deferred();
+    const a = fixture({ workspaceId: 'a', leases, boot: () => boot.promise });
+    const b = fixture({ workspaceId: 'b', leases });
+    const [r1, r2] = await Promise.all([
+      a.call({ action: 'start', id: deviceId }),
+      b.call({ action: 'start', id: deviceId.toLowerCase() }),
+    ]);
+    expect([r1.success, r2.error]).toEqual([true, 'occupied']);
+    boot.resolve();
+    await a.ready;
+    await a.call({ action: 'stop', operationId: r1.preview!.operationId });
+    expect(a.stats().released).toBe(true);
+
+    let held = false;
+    const shutdown = vi.fn(
+      async () => void (held = leases.occupancy(`ios:${deviceId}`, 'other') === 'other-session')
     );
-    await service.closeAll();
-  }
-);
+    const c = fixture({ workspaceId: 'c', leases, shutdown });
+    const s1 = await c.agent({ action: 'start', id: deviceId });
+    expect(
+      await c.agent({ action: 'stop', operationId: s1.preview!.operationId, shutdownDevice: true })
+    ).toMatchObject({ success: false, error: 'denied' });
+    expect(
+      await c.call({ action: 'stop', operationId: s1.preview!.operationId, shutdownDevice: true })
+    ).toMatchObject({ success: true });
+    expect([
+      shutdown.mock.calls.length,
+      held,
+      leases.occupancy(`ios:${deviceId}`, 'other'),
+    ]).toEqual([1, true, 'available']);
+
+    const stuck = fixture({
+      workspaceId: 'd',
+      leases,
+      stopCapture: async () => {
+        throw Error('stuck');
+      },
+    });
+    const s2 = await stuck.call({ action: 'start', id: deviceId });
+    await stuck.ready;
+    await stuck.call({ action: 'stop', operationId: s2.preview!.operationId });
+    expect((await b.call({ action: 'start', id: deviceId })).error).toBe('occupied');
+  });
+
+  it('binds child tabs, auto-resumes viewer idle closes, and expires unattended Android agent starts', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const cleanStart = deferred();
+    const cleanAllow = deferred();
+    const closed = deferred<void | 'idle'>();
+    let opens = 0;
+    const a = fixture({
+      platform: 'android',
+      viewerAttachTimeoutMs: 30_000,
+      authorize: async (r) => (r.sessionId === 'child' ? 'first' : undefined),
+      closedOnStart: () => (++opens === 1 ? closed.promise : new Promise(() => {})),
+      stopCapture: async () => {
+        cleanStart.resolve();
+        await cleanAllow.promise;
+      },
+    });
+    const start = await a.call({ action: 'start', id: deviceId, quality: 'saver' }, 'first');
+    await a.ready;
+    expect((await a.call({ action: 'status' }, 'child')).preview?.operationId).toBe(
+      start.preview!.operationId
+    );
+    await a.service.closeSession('child');
+    expect((await a.call({ action: 'status' }, 'first')).preview?.phase).toBe('ready');
+    closed.resolve('idle');
+    await cleanStart.promise;
+    expect((await a.call({ action: 'start', id: deviceId }, 'second')).error).toBe('occupied');
+    cleanAllow.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    await a.call({ action: 'status', operationId: start.preview!.operationId }, 'first');
+    await a.service.controlFromAgent({
+      sessionId: 'first',
+      requestedByUserId: 'u',
+      command: { action: 'status' },
+    });
+    expect(a.qualities).toEqual(['saver']);
+    const [r1, r2] = await Promise.all([
+      a.call({ action: 'status' }, 'first'),
+      a.call({ action: 'status' }, 'child'),
+    ]);
+    expect(r1.preview?.operationId).toBe(r2.preview?.operationId);
+    expect(r1.preview?.operationId).not.toBe(start.preview!.operationId);
+
+    const boot = deferred();
+    const b = fixture({
+      platform: 'android',
+      viewerAttachTimeoutMs: 30_000,
+      boot: () => boot.promise,
+    });
+    await b.agent({ action: 'start', id: deviceId });
+    await vi.advanceTimersByTimeAsync(60_000);
+    boot.resolve();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect((await b.call({ action: 'list' }, 'second')).devices?.[0]?.occupancy).toBe(
+      'other-session'
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await b.call({ action: 'list' }, 'second')).devices?.[0]?.occupancy).toBe('available');
+    await b.call({ action: 'status' });
+    await b.ready;
+    expect(b.qualities).toEqual(['clear']);
+  });
+});

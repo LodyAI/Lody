@@ -89,6 +89,7 @@ it('returns the full URL and reuses the recipient when a later turn resumes', as
     url: `https://share.test/s/share#access=v1.${secret}`,
   });
   expect(first).not.toHaveProperty('delivery');
+  expect(accepted?.deliveryXWingPublicKey).toMatch(/^[a-f0-9]{2432}$/);
   expect(await requestSessionShare(port, { ...input, sourceTurnId: 'next-turn' }, 'alice')).toEqual(
     first
   );

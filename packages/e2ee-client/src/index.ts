@@ -43,8 +43,10 @@ export {
 export { PersonalMachineSharing, type PersonalIrohEndpoint } from './platform';
 export {
   SnapshotReadError,
+  createSnapshotDownloader,
   readSnapshotManifest,
   readSnapshotChunk,
+  type SnapshotDownloader,
   type SnapshotRouteAccess,
 } from './snapshot-reader';
 export {

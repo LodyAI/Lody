@@ -13,7 +13,7 @@ import { Effect } from 'effect';
 import { SessionAttachmentTransfer } from './session-attachment-transfer';
 import { getCliPlatformKind } from './cli-platform';
 import { LODY_AUTH_URL, LODY_SERVER_URL } from '@/utils/const';
-import { SimulatorIceServersSchema } from '@/ios-simulator/webrtc-protocol';
+import { SimulatorIceServersSchema } from '@/device-preview/webrtc';
 import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
 import {

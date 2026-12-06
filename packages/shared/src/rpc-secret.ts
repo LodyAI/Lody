@@ -118,13 +118,12 @@ export type AnyRpcSecretEnvelope = z.infer<typeof AnyRpcSecretEnvelopeSchema>;
 /**
  * Whether the hosted backend accepts v2 in what it validates or signs: an
  * `rpc-secret` v2 `responseKey` in automation and preview-control intents, and
- * `deliveryXWingPublicKey` / share delivery version 2. Off until the hosted
- * backend deploys those validators; a follow-up turns it on. While off, those
- * hosted-signed flows and share requests keep v1. Flows only between a client and
- * a machine (Sorbet control, ACP authentication, encrypted ACP interaction)
- * negotiate through `rpcSecretV2` regardless, and machines still accept v2.
+ * `deliveryXWingPublicKey` / share delivery version 2. Enabled by default now
+ * that the hosted backend validators (`#4591`) are deployed in production.
+ * Machines without `rpcSecretV2` and clients without X-Wing still fall back to
+ * v1; direct client-to-machine flows negotiate through `rpcSecretV2` directly.
  */
-export const HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2 = false;
+export const HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2 = true;
 
 export type RpcSecretVersion = 1 | 2;
 export const RpcSecretVersionSchema = z.union([z.literal(1), z.literal(2)]);

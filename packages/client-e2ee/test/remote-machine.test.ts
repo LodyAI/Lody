@@ -165,7 +165,7 @@ async function fixture() {
   });
   const store = remoteMachineStore('test-remote-machine');
   let unauthorized = false;
-  const make = () =>
+  const make = (overrides?: { readonly records?: () => Effect.Effect<readonly Uint8Array[]> }) =>
     makeRemoteMachinePairing({
       accountId: 'account-A',
       workspaceId: 'workspace-A',
@@ -182,7 +182,7 @@ async function fixture() {
       current: () =>
         unauthorized ? Effect.fail(new Error('e2ee_device_revoked')) : Effect.succeed(view),
       local: (work) => work,
-      records: () => Effect.succeed(records),
+      records: overrides?.records ?? (() => Effect.succeed(records)),
       appendDuePrefix: () => Effect.void,
       refresh: () =>
         Effect.sync(() => {
@@ -607,6 +607,26 @@ it('resumes the same admission after its waiting caller is interrupted during di
     });
     expect(f.sent).toEqual([original, original]);
     expect(f.view.length).toBe(3);
+  } finally {
+    await f.close();
+  }
+});
+
+it('approve and cancel succeed after LedgerFeed.rebase() when raw suffix records are empty', async () => {
+  const f = await fixture();
+  try {
+    const rebased = f.make({ records: () => Effect.succeed([]) });
+    const first = await run(rebased.begin());
+    await f.claim();
+    const preview = await run(rebased.inspect(first.pairingSessionId));
+    expect(await run(rebased.approve(first.pairingSessionId, preview.summary!))).toEqual({
+      admitted: true,
+      ready: true,
+    });
+    // Admission landed while raw suffix is empty after rebase: cancel must settle via hasVerifiedRecordHash.
+    const cancelled = await run(rebased.cancel(first.pairingSessionId));
+    expect(cancelled.status).toBe('cancelled');
+    expect((await run(f.store.read()))?.retired).toBe(true);
   } finally {
     await f.close();
   }

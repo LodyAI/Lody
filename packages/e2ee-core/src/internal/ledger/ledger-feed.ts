@@ -344,330 +344,410 @@ export class LedgerFeed extends Context.Service<
             expected = pin;
           }
         }
-        let retained = options.origin.kind === 'retained';
-        let originResult = verifyOrigin(anchor, options.origin, stateMaxBytes, effectiveMaxRecords);
-        const callerOriginResult = originResult;
-        if (
-          Result.isFailure(originResult) &&
-          originResult.failure.code === 'upgrade-required' &&
-          Option.isSome(pins)
-        )
-          yield* local(
-            pins.value.upgradeRequired.record({
-              position: expected.length - 1,
-              head: expected.head,
-            })
+        const loadOrInitOrigin = Effect.fnUntraced(function* () {
+          let retained = options.origin.kind === 'retained';
+          let originResult = verifyOrigin(
+            anchor,
+            options.origin,
+            stateMaxBytes,
+            effectiveMaxRecords
           );
-        if (
-          Result.isFailure(originResult) &&
-          !(retained && originResult.failure.code === 'retained-cache-invalid')
-        )
-          return yield* originResult.failure;
-        const loadMaxBytes = separateStateBudget
-          ? Math.min(MAX_FEED_ORIGIN_BYTES, stateMaxBytes + effectiveMaxSuffixBytes)
-          : budget.maxBytes;
-        const loaded = yield* Effect.result(local(store.load(budget.maxRecords, loadMaxBytes)));
-        if (Result.isFailure(loaded) && loaded.failure.code !== 'corrupt')
-          return yield* loaded.failure;
-        let contents = Result.isSuccess(loaded) ? loaded.success : null;
-        // A successful rebase commits its local origin and suffix in one store transaction.
-        // Recover that origin even if the process died before returning it to its caller.
-        if (
-          contents &&
-          contents.origin.length <= stateMaxBytes &&
-          (Result.isFailure(originResult) ||
-            !bytesEqual(contents.origin, originResult.success.bytes))
-        ) {
-          const root = decodeRetainedCbor(contents.origin, stateMaxBytes);
-          const claimedHead = Result.isSuccess(root)
-            ? claimedRetainedHead(root.success)
-            : undefined;
-          if (claimedHead) {
-            const head = Bytes.recordHash(claimedHead);
-            if (Result.isSuccess(head)) {
-              const restored = restoreVerifiedState({
-                bytes: contents.origin,
-                genesis: anchor,
-                head: head.success,
-                length: contents.originCount,
-                budget: stateMaxBytes,
-              });
-              if (Result.isSuccess(restored)) {
-                originResult = Result.succeed({
-                  bytes: new Uint8Array(contents.origin),
-                  view: restored.success,
-                  offset: contents.records.length === 0 ? contents.tail.offset : '-1',
-                  bootstrap: false,
+          const callerOriginResult = originResult;
+          if (
+            Result.isFailure(originResult) &&
+            originResult.failure.code === 'upgrade-required' &&
+            Option.isSome(pins)
+          )
+            yield* local(
+              pins.value.upgradeRequired.record({
+                position: expected.length - 1,
+                head: expected.head,
+              })
+            );
+          if (
+            Result.isFailure(originResult) &&
+            !(retained && originResult.failure.code === 'retained-cache-invalid')
+          )
+            return yield* originResult.failure;
+          const loadMaxBytes = separateStateBudget
+            ? Math.min(MAX_FEED_ORIGIN_BYTES, stateMaxBytes + effectiveMaxSuffixBytes)
+            : budget.maxBytes;
+          const loaded = yield* Effect.result(local(store.load(budget.maxRecords, loadMaxBytes)));
+          if (Result.isFailure(loaded) && loaded.failure.code !== 'corrupt')
+            return yield* loaded.failure;
+          let contents = Result.isSuccess(loaded) ? loaded.success : null;
+          // A successful rebase commits its local origin and suffix in one store transaction.
+          // Recover that origin even if the process died before returning it to its caller.
+          if (
+            contents &&
+            contents.origin.length <= stateMaxBytes &&
+            (Result.isFailure(originResult) ||
+              !bytesEqual(contents.origin, originResult.success.bytes))
+          ) {
+            const root = decodeRetainedCbor(contents.origin, stateMaxBytes);
+            const claimedHead = Result.isSuccess(root)
+              ? claimedRetainedHead(root.success)
+              : undefined;
+            if (claimedHead) {
+              const head = Bytes.recordHash(claimedHead);
+              if (Result.isSuccess(head)) {
+                const restored = restoreVerifiedState({
+                  bytes: contents.origin,
+                  genesis: anchor,
+                  head: head.success,
+                  length: contents.originCount,
+                  budget: stateMaxBytes,
                 });
-                retained = true;
+                if (Result.isSuccess(restored)) {
+                  originResult = Result.succeed({
+                    bytes: new Uint8Array(contents.origin),
+                    view: restored.success,
+                    offset: contents.records.length === 0 ? contents.tail.offset : '-1',
+                    bootstrap: false,
+                  });
+                  retained = true;
+                }
               }
             }
           }
-        }
-        let preverified: LedgerView | undefined;
-        let invalidSuffix = false;
-        if (contents && Result.isSuccess(originResult)) {
-          const base = originResult.success,
-            tail = contents.tail;
-          const hash = Bytes.recordHash(tail.head);
-          invalidSuffix =
-            contents.originCount !== base.view.length ||
-            tail.count !== base.view.length + contents.records.length ||
-            tail.bytes !==
-              contents.origin.length + contents.records.reduce((sum, row) => sum + row.length, 0) ||
-            !validLedgerOffset(tail.offset) ||
-            (tail.bootstrap &&
-              (!base.bootstrap || tail.offset !== '-1' || contents.records.length !== 0));
-          if (!invalidSuffix && Result.isSuccess(hash)) {
-            const checked = yield* Effect.result(
-              base.bootstrap
-                ? verifyLedgerEffect({
-                    anchor,
-                    records: [base.bytes, ...contents.records],
-                    checkpoint: { head: hash.success, length: tail.count },
-                  })
-                : extendLedgerEffect(base.view, contents.records, {
-                    head: hash.success,
-                    length: tail.count,
-                  })
-            );
-            if (Result.isSuccess(checked)) preverified = checked.success;
-            else if (
-              checked.failure.code === 'native-unavailable' ||
-              checked.failure.code === 'upgrade-required'
+          return { retained, originResult, callerOriginResult, loaded, contents };
+        });
+
+        const verifyLocalSuffix = Effect.fnUntraced(function* (
+          loadedState: Effect.Success<ReturnType<typeof loadOrInitOrigin>>
+        ) {
+          let { retained, originResult, contents } = loadedState;
+          const { callerOriginResult, loaded } = loadedState;
+          let preverified: LedgerView | undefined;
+          let invalidSuffix = false;
+          if (contents && Result.isSuccess(originResult)) {
+            const base = originResult.success,
+              tail = contents.tail;
+            const hash = Bytes.recordHash(tail.head);
+            invalidSuffix =
+              contents.originCount !== base.view.length ||
+              tail.count !== base.view.length + contents.records.length ||
+              tail.bytes !==
+                contents.origin.length +
+                  contents.records.reduce((sum, row) => sum + row.length, 0) ||
+              !validLedgerOffset(tail.offset) ||
+              (tail.bootstrap &&
+                (!base.bootstrap || tail.offset !== '-1' || contents.records.length !== 0));
+            if (!invalidSuffix && Result.isSuccess(hash)) {
+              const checked = yield* Effect.result(
+                base.bootstrap
+                  ? verifyLedgerEffect({
+                      anchor,
+                      records: [base.bytes, ...contents.records],
+                      checkpoint: { head: hash.success, length: tail.count },
+                    })
+                  : extendLedgerEffect(base.view, contents.records, {
+                      head: hash.success,
+                      length: tail.count,
+                    })
+              );
+              if (Result.isSuccess(checked)) preverified = checked.success;
+              else if (
+                checked.failure.code === 'native-unavailable' ||
+                checked.failure.code === 'upgrade-required'
+              )
+                return yield* toLedgerError(checked.failure);
+              else invalidSuffix = true;
+            } else invalidSuffix = true;
+          }
+          const missingPin =
+            preverified &&
+            preverified.length >= expected.length &&
+            !Result.getOrElse(hasVerifiedTip(preverified, expected), () => false);
+          const needsRebuild =
+            missingPin ||
+            invalidSuffix ||
+            Result.isFailure(loaded) ||
+            Result.isFailure(originResult) ||
+            (!retained &&
+              Result.isSuccess(originResult) &&
+              expected.length > (contents?.tail.count ?? originResult.success.view.length)) ||
+            (contents !== null &&
+              Result.isSuccess(originResult) &&
+              !bytesEqual(contents.origin, originResult.success.bytes)) ||
+            (Result.isSuccess(originResult) &&
+              originResult.success.view.length > expected.length &&
+              !Result.getOrElse(hasVerifiedTip(originResult.success.view, expected), () => false));
+          if (needsRebuild) {
+            const source = yield* Effect.serviceOption(LedgerFeedSource);
+            const storedTail = yield* local(store.tail());
+            if (Option.isNone(source) || (storedTail && !store.rebuild))
+              return yield* fail('retained-cache-invalid');
+            const target =
+              storedTail && storedTail.count > expected.length
+                ? {
+                    length: storedTail.count,
+                    head: yield* Effect.fromResult(Bytes.recordHash(storedTail.head)).pipe(
+                      Effect.mapError(toLedgerError)
+                    ),
+                  }
+                : expected;
+            if (
+              storedTail &&
+              storedTail.count === expected.length &&
+              !bytesEqual(storedTail.head, expected.head.toBytes())
             )
-              return yield* toLedgerError(checked.failure);
-            else invalidSuffix = true;
-          } else invalidSuffix = true;
-        }
-        const missingPin =
-          preverified &&
-          preverified.length >= expected.length &&
-          !Result.getOrElse(hasVerifiedTip(preverified, expected), () => false);
-        const needsRebuild =
-          missingPin ||
-          invalidSuffix ||
-          Result.isFailure(loaded) ||
-          Result.isFailure(originResult) ||
-          (!retained &&
-            Result.isSuccess(originResult) &&
-            expected.length > (contents?.tail.count ?? originResult.success.view.length)) ||
-          (contents !== null &&
-            Result.isSuccess(originResult) &&
-            !bytesEqual(contents.origin, originResult.success.bytes)) ||
-          (Result.isSuccess(originResult) &&
-            originResult.success.view.length > expected.length &&
-            !Result.getOrElse(hasVerifiedTip(originResult.success.view, expected), () => false));
-        if (needsRebuild) {
-          const source = yield* Effect.serviceOption(LedgerFeedSource);
-          const storedTail = yield* local(store.tail());
-          if (Option.isNone(source) || (storedTail && !store.rebuild))
-            return yield* fail('retained-cache-invalid');
-          const target =
-            storedTail && storedTail.count > expected.length
-              ? {
-                  length: storedTail.count,
-                  head: yield* Effect.fromResult(Bytes.recordHash(storedTail.head)).pipe(
-                    Effect.mapError(toLedgerError)
-                  ),
-                }
-              : expected;
+              return yield* fail('local-evidence-conflict');
+            const checkpointBase =
+              options.origin.kind === 'checkpoint' && Result.isSuccess(callerOriginResult)
+                ? callerOriginResult.success
+                : undefined;
+            let offset = checkpointBase ? checkpointBase.offset : '-1';
+            let rebuilt: LedgerView | undefined = checkpointBase?.view;
+            let rebuiltRecords = 0;
+            let rebuiltBytes = 0;
+            while ((rebuilt?.length ?? 0) < target.length) {
+              const remaining = originSuffixBudget
+                ? originSuffixBudget.maxRecords - rebuiltRecords
+                : 129;
+              if (remaining < 1) return yield* fail('read-too-large');
+              const page = yield* source.value.readAfter(offset, {
+                maxRecords: Math.min(129, remaining),
+              });
+              if (
+                page.requestOffset !== offset ||
+                !validLedgerOffset(page.nextOffset) ||
+                !Array.isArray(page.records) ||
+                page.records.length === 0 ||
+                page.records.length > 4096
+              )
+                return yield* fail('invalid-frame');
+              if (page.nextOffset === offset) return yield* fail('invalid-offset');
+              if (
+                originSuffixBudget &&
+                rebuiltRecords + page.records.length > originSuffixBudget.maxRecords
+              )
+                return yield* fail('read-too-large');
+              const incoming: Uint8Array[] = [];
+              let pageBytes = 0;
+              for (const record of page.records) {
+                if (!(record instanceof Uint8Array) || record.length < 1 || record.length > 8192)
+                  return yield* fail('invalid-frame');
+                pageBytes += record.length;
+                if (pageBytes > 16 * 1024 * 1024) return yield* fail('read-too-large');
+                rebuiltBytes += record.length;
+                if (originSuffixBudget && rebuiltBytes > originSuffixBudget.maxBytes)
+                  return yield* fail('read-too-large');
+                incoming.push(new Uint8Array(record));
+              }
+              rebuiltRecords += incoming.length;
+              const pageHead = hashRecordBytes(incoming[incoming.length - 1]!);
+              rebuilt = rebuilt
+                ? yield* extendLedgerEffect(rebuilt, incoming, {
+                    length: rebuilt.length + incoming.length,
+                    head: pageHead,
+                  }).pipe(Effect.mapError(toLedgerError))
+                : yield* verifyLedgerEffect({
+                    anchor,
+                    records: incoming,
+                    checkpoint: { length: incoming.length, head: pageHead },
+                  }).pipe(Effect.mapError(toLedgerError));
+              offset = page.nextOffset;
+            }
+            if (!rebuilt) return yield* fail('local-evidence-conflict');
+            const evidence = [expected, target];
+            if (storedTail)
+              evidence.push({
+                length: storedTail.count,
+                head: yield* Effect.fromResult(Bytes.recordHash(storedTail.head)).pipe(
+                  Effect.mapError(toLedgerError)
+                ),
+              });
+            for (const point of evidence) {
+              const included = hasVerifiedTip(rebuilt, point);
+              if (Result.isFailure(included) || !included.success)
+                return yield* fail('local-evidence-conflict');
+            }
+            const saved = yield* Effect.fromResult(
+              exportVerifiedState(rebuilt, stateMaxBytes)
+            ).pipe(
+              Effect.mapError((error) =>
+                error.code === 'oversize'
+                  ? new LedgerFeedError({ code: 'read-too-large' })
+                  : toLedgerError(error)
+              )
+            );
+            if (saved.bytes.length > stateMaxBytes) return yield* fail('read-too-large');
+            const next = tailOf({ view: rebuilt, offset, bootstrap: false }, saved.bytes.length);
+            yield* local(
+              storedTail
+                ? store.rebuild!(storedTail, saved.bytes, saved.length, next)
+                : store.initialize(saved.bytes, saved.length, next)
+            );
+            contents = { origin: saved.bytes, originCount: saved.length, tail: next, records: [] };
+            originResult = Result.succeed({
+              bytes: new Uint8Array(saved.bytes),
+              view: rebuilt,
+              offset,
+              bootstrap: false,
+            });
+            retained = true;
+            preverified = rebuilt;
+          }
+          const origin = yield* Effect.fromResult(originResult);
           if (
-            storedTail &&
-            storedTail.count === expected.length &&
-            !bytesEqual(storedTail.head, expected.head.toBytes())
+            retained &&
+            expected.length === origin.view.length &&
+            !expected.head.equals(origin.view.head)
           )
             return yield* fail('local-evidence-conflict');
-          const checkpointBase =
-            options.origin.kind === 'checkpoint' && Result.isSuccess(callerOriginResult)
-              ? callerOriginResult.success
-              : undefined;
-          let offset = checkpointBase ? checkpointBase.offset : '-1';
-          const originals: Uint8Array[] = [];
-          let bytes = 0;
-          const baseLength = checkpointBase ? checkpointBase.view.length : 0;
-          for (let pageIndex = 0; baseLength + originals.length < target.length; pageIndex++) {
-            if (pageIndex >= 256) return yield* fail('read-too-large');
-            const remaining = effectiveMaxRecords - originals.length;
-            if (remaining < 1) return yield* fail('read-too-large');
-            const page = yield* source.value.readAfter(offset, {
-              maxRecords: Math.min(129, remaining),
-            });
+          if (origin.bytes.length > stateMaxBytes) return yield* fail('read-too-large');
+          if (!contents) {
             if (
-              page.requestOffset !== offset ||
-              !validLedgerOffset(page.nextOffset) ||
-              !Array.isArray(page.records) ||
-              page.records.length === 0 ||
-              page.records.length > 4096
+              !retained &&
+              (!expected.head.equals(origin.view.head) || expected.length !== origin.view.length)
             )
-              return yield* fail('invalid-frame');
-            if (originals.length + page.records.length > effectiveMaxRecords)
-              return yield* fail('read-too-large');
-            for (const record of page.records) {
-              if (!(record instanceof Uint8Array) || record.length < 1 || record.length > 8192)
-                return yield* fail('invalid-frame');
-              bytes += record.length;
-              if (bytes > effectiveMaxSuffixBytes || originals.length >= effectiveMaxRecords)
-                return yield* fail('read-too-large');
-              originals.push(new Uint8Array(record));
-            }
-            if (page.nextOffset === offset) return yield* fail('invalid-offset');
-            offset = page.nextOffset;
+              return yield* fail('wrong-parent');
+            const tail = tailOf(origin, origin.bytes.length);
+            yield* local(store.initialize(origin.bytes, origin.view.length, tail));
+            contents = { origin: origin.bytes, originCount: origin.view.length, tail, records: [] };
           }
-          const rebuilt = checkpointBase
-            ? originals.length > 0
-              ? yield* extendLedgerEffect(checkpointBase.view, originals, {
-                  length: baseLength + originals.length,
-                  head: hashRecordBytes(originals.at(-1)!),
+          const { tail, records } = contents;
+          const recordBytes = records.reduce((size, record) => size + record.length, 0);
+          const maxInitialBytes = separateStateBudget
+            ? origin.bytes.length + effectiveMaxSuffixBytes
+            : budget.maxBytes;
+          if (
+            !bytesEqual(contents.origin, origin.bytes) ||
+            contents.originCount !== origin.view.length ||
+            !Number.isSafeInteger(tail.count) ||
+            tail.count !== origin.view.length + records.length ||
+            records.length > budget.maxRecords ||
+            !validLedgerOffset(tail.offset) ||
+            tail.bytes !== origin.bytes.length + recordBytes ||
+            tail.bytes > maxInitialBytes ||
+            records.some((record) => record.length < 1 || record.length > 8192) ||
+            (tail.bootstrap &&
+              (!origin.bootstrap || tail.offset !== '-1' || records.length !== 0)) ||
+            (!origin.bootstrap && records.length === 0 && tail.offset !== origin.offset)
+          )
+            return yield* fail('corrupt');
+          const head = Bytes.recordHash(tail.head);
+          if (Result.isFailure(head)) return yield* fail('corrupt');
+          if (!retained && (!expected.head.equals(head.success) || expected.length !== tail.count))
+            return yield* fail('wrong-parent');
+          // Authenticate the local suffix against its stored endpoint, then prove the independent pin.
+          const view: LedgerView =
+            preverified ??
+            (origin.bootstrap
+              ? yield* verifyLedgerEffect({
+                  anchor,
+                  records: [origin.bytes, ...records],
+                  checkpoint: { head: head.success, length: tail.count },
                 }).pipe(Effect.mapError(toLedgerError))
-              : checkpointBase.view
-            : yield* verifyLedgerEffect({
-                anchor,
-                records: originals,
-                checkpoint: { length: originals.length, head: hashRecordBytes(originals.at(-1)!) },
-              }).pipe(Effect.mapError(toLedgerError));
-          const evidence = [expected, target];
-          if (storedTail)
-            evidence.push({
-              length: storedTail.count,
-              head: yield* Effect.fromResult(Bytes.recordHash(storedTail.head)).pipe(
-                Effect.mapError(toLedgerError)
-              ),
-            });
-          for (const point of evidence) {
-            const included = hasVerifiedTip(rebuilt, point);
+              : yield* extendLedgerEffect(origin.view, records, {
+                  head: head.success,
+                  length: tail.count,
+                }).pipe(Effect.mapError(toLedgerError)));
+          return { retained, origin, tail, view };
+        });
+
+        const pagedCatchUpWithAutoRebase = Effect.fnUntraced(function* (
+          verifiedState: Effect.Success<ReturnType<typeof verifyLocalSuffix>>
+        ) {
+          let { origin, view } = verifiedState;
+          const { retained, tail } = verifiedState;
+          let budgetOriginCount = origin.view.length;
+          if (retained && view.length < expected.length) {
+            const source = yield* Effect.serviceOption(LedgerFeedSource);
+            if (Option.isNone(source)) return yield* fail('local-evidence-conflict');
+            let pending: LedgerFeedState = { view, offset: tail.offset, bootstrap: false };
+            const additions: Uint8Array[] = [];
+            let bytes = tail.bytes;
+            let pendingSuffixBytes = tail.bytes - origin.bytes.length;
+            let needsCompaction = false;
+            const maxCatchUpBytes = separateStateBudget ? effectiveMaxSuffixBytes : budget.maxBytes;
+            while (pending.view.length < expected.length) {
+              const page = yield* source.value.readAfter(pending.offset);
+              if (
+                !Array.isArray(page.records) ||
+                page.records.length === 0 ||
+                page.records.length > 4096
+              )
+                return yield* fail('local-evidence-conflict');
+              let pageBytes = 0;
+              for (const record of page.records) {
+                if (!(record instanceof Uint8Array) || record.length < 1 || record.length > 8192)
+                  return yield* fail('invalid-frame');
+                pageBytes += record.length;
+                if (pageBytes > 16 * 1024 * 1024) return yield* fail('read-too-large');
+              }
+              const incoming = page.records.map((record) => new Uint8Array(record));
+              const checkpoint = {
+                head: hashRecordBytes(incoming[incoming.length - 1]!),
+                length: pending.view.length + incoming.length,
+              };
+              const next = yield* prepareLedgerPageEffect(
+                pending,
+                { ...page, records: incoming },
+                checkpoint
+              );
+              const incomingBytes = incoming.reduce((sum, record) => sum + record.length, 0);
+              bytes += incomingBytes;
+              pendingSuffixBytes += incomingBytes;
+              const overRecords = next.view.length - budgetOriginCount > effectiveMaxRecords;
+              const overBytes =
+                (separateStateBudget ? pendingSuffixBytes : bytes) > maxCatchUpBytes;
+              if (overRecords || overBytes) {
+                if (originSuffixBudget) return yield* fail('read-too-large');
+                needsCompaction = true;
+                additions.length = 0;
+              } else if (!needsCompaction) {
+                additions.push(...incoming);
+              }
+              pending = next;
+            }
+            const included = hasVerifiedTip(pending.view, expected);
+            if (Result.isFailure(included) || !included.success)
+              return yield* fail('local-evidence-conflict');
+            if (needsCompaction) {
+              if (!store.rebuild) return yield* fail('read-too-large');
+              const saved = yield* Effect.fromResult(
+                exportVerifiedState(pending.view, stateMaxBytes)
+              ).pipe(
+                Effect.mapError((error) =>
+                  error.code === 'oversize'
+                    ? new LedgerFeedError({ code: 'read-too-large' })
+                    : toLedgerError(error)
+                )
+              );
+              if (saved.bytes.length > stateMaxBytes) return yield* fail('read-too-large');
+              const nextTail = tailOf(pending, saved.bytes.length);
+              yield* local(store.rebuild(tail, saved.bytes, saved.length, nextTail));
+              Object.assign(tail, nextTail);
+              origin = {
+                bytes: new Uint8Array(saved.bytes),
+                view: pending.view,
+                offset: pending.offset,
+                bootstrap: false,
+              };
+              budgetOriginCount = saved.length;
+            } else {
+              const nextTail = tailOf(pending, bytes);
+              yield* local(store.append(tail, additions, nextTail));
+              Object.assign(tail, nextTail);
+            }
+            view = pending.view;
+          }
+          if (retained) {
+            const included = hasVerifiedTip(view, expected);
             if (Result.isFailure(included) || !included.success)
               return yield* fail('local-evidence-conflict');
           }
-          const saved = yield* Effect.fromResult(exportVerifiedState(rebuilt, stateMaxBytes)).pipe(
-            Effect.mapError((error) =>
-              error.code === 'oversize'
-                ? new LedgerFeedError({ code: 'read-too-large' })
-                : toLedgerError(error)
-            )
-          );
-          if (saved.bytes.length > stateMaxBytes) return yield* fail('read-too-large');
-          const next = tailOf({ view: rebuilt, offset, bootstrap: false }, saved.bytes.length);
-          yield* local(
-            storedTail
-              ? store.rebuild!(storedTail, saved.bytes, saved.length, next)
-              : store.initialize(saved.bytes, saved.length, next)
-          );
-          contents = { origin: saved.bytes, originCount: saved.length, tail: next, records: [] };
-          originResult = Result.succeed({
-            bytes: new Uint8Array(saved.bytes),
-            view: rebuilt,
-            offset,
-            bootstrap: false,
-          });
-          retained = true;
-          preverified = rebuilt;
-        }
-        const origin = yield* Effect.fromResult(originResult);
-        if (
-          retained &&
-          expected.length === origin.view.length &&
-          !expected.head.equals(origin.view.head)
-        )
-          return yield* fail('local-evidence-conflict');
-        if (origin.bytes.length > stateMaxBytes) return yield* fail('read-too-large');
-        if (!contents) {
-          if (
-            !retained &&
-            (!expected.head.equals(origin.view.head) || expected.length !== origin.view.length)
-          )
-            return yield* fail('wrong-parent');
-          const tail = tailOf(origin, origin.bytes.length);
-          yield* local(store.initialize(origin.bytes, origin.view.length, tail));
-          contents = { origin: origin.bytes, originCount: origin.view.length, tail, records: [] };
-        }
-        let budgetOriginCount = origin.view.length;
-        const { tail, records } = contents;
-        const recordBytes = records.reduce((size, record) => size + record.length, 0);
-        const maxInitialBytes = separateStateBudget
-          ? origin.bytes.length + effectiveMaxSuffixBytes
-          : budget.maxBytes;
-        if (
-          !bytesEqual(contents.origin, origin.bytes) ||
-          contents.originCount !== origin.view.length ||
-          !Number.isSafeInteger(tail.count) ||
-          tail.count !== origin.view.length + records.length ||
-          records.length > budget.maxRecords ||
-          !validLedgerOffset(tail.offset) ||
-          tail.bytes !== origin.bytes.length + recordBytes ||
-          tail.bytes > maxInitialBytes ||
-          records.some((record) => record.length < 1 || record.length > 8192) ||
-          (tail.bootstrap && (!origin.bootstrap || tail.offset !== '-1' || records.length !== 0)) ||
-          (!origin.bootstrap && records.length === 0 && tail.offset !== origin.offset)
-        )
-          return yield* fail('corrupt');
-        const head = Bytes.recordHash(tail.head);
-        if (Result.isFailure(head)) return yield* fail('corrupt');
-        if (!retained && (!expected.head.equals(head.success) || expected.length !== tail.count))
-          return yield* fail('wrong-parent');
-        // Authenticate the local suffix against its stored endpoint, then prove the independent pin.
-        let view: LedgerView =
-          preverified ??
-          (origin.bootstrap
-            ? yield* verifyLedgerEffect({
-                anchor,
-                records: [origin.bytes, ...records],
-                checkpoint: { head: head.success, length: tail.count },
-              }).pipe(Effect.mapError(toLedgerError))
-            : yield* extendLedgerEffect(origin.view, records, {
-                head: head.success,
-                length: tail.count,
-              }).pipe(Effect.mapError(toLedgerError)));
-        if (retained && view.length < expected.length) {
-          const source = yield* Effect.serviceOption(LedgerFeedSource);
-          if (Option.isNone(source)) return yield* fail('local-evidence-conflict');
-          let pending: LedgerFeedState = { view, offset: tail.offset, bootstrap: false };
-          const additions: Uint8Array[] = [];
-          let bytes = tail.bytes;
-          while (pending.view.length < expected.length) {
-            const page = yield* source.value.readAfter(pending.offset);
-            if (
-              !Array.isArray(page.records) ||
-              page.records.length === 0 ||
-              page.records.length > 4096
-            )
-              return yield* fail('local-evidence-conflict');
-            let pageBytes = 0;
-            for (const record of page.records) {
-              if (!(record instanceof Uint8Array) || record.length < 1 || record.length > 8192)
-                return yield* fail('invalid-frame');
-              pageBytes += record.length;
-              if (pageBytes > 16 * 1024 * 1024) return yield* fail('read-too-large');
-            }
-            const incoming = page.records.map((record) => new Uint8Array(record));
-            const checkpoint = {
-              head: hashRecordBytes(incoming[incoming.length - 1]!),
-              length: pending.view.length + incoming.length,
-            };
-            const next = yield* prepareLedgerPageEffect(
-              pending,
-              { ...page, records: incoming },
-              checkpoint
-            );
-            bytes += incoming.reduce((sum, record) => sum + record.length, 0);
-            if (next.view.length - budgetOriginCount > budget.maxRecords || bytes > budget.maxBytes)
-              return yield* fail('read-too-large');
-            additions.push(...incoming);
-            pending = next;
-          }
-          const included = hasVerifiedTip(pending.view, expected);
-          if (Result.isFailure(included) || !included.success)
-            return yield* fail('local-evidence-conflict');
-          const nextTail = tailOf(pending, bytes);
-          yield* local(store.append(tail, additions, nextTail));
-          Object.assign(tail, nextTail);
-          view = pending.view;
-        }
-        if (retained) {
-          const included = hasVerifiedTip(view, expected);
-          if (Result.isFailure(included) || !included.success)
-            return yield* fail('local-evidence-conflict');
-        }
+          return { origin, tail, view, budgetOriginCount };
+        });
+
+        const initialized = yield* loadOrInitOrigin().pipe(
+          Effect.flatMap(verifyLocalSuffix),
+          Effect.flatMap(pagedCatchUpWithAutoRebase)
+        );
+        const { origin, tail, view } = initialized;
+        let budgetOriginCount = initialized.budgetOriginCount;
         let state: LedgerFeedState = { view, offset: tail.offset, bootstrap: tail.bootstrap },
           totalBytes = tail.bytes,
           suffixBytes = tail.bytes - origin.bytes.length;
