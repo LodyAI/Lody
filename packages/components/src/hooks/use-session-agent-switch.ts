@@ -7,6 +7,7 @@ import {
   type AcpCommandSummary,
   type AgentConfigId,
   type AgentConfigMeta,
+  type SessionAgentIdentity,
   type SessionConversationConfig,
   type SessionId,
   type SessionMeta,
@@ -38,6 +39,14 @@ const EMPTY_CONFIG_PREFERENCES = {
   modelId: undefined,
   configOptionValues: undefined,
 } as const;
+
+function toSessionAgentIdentity(config: AgentConfigMeta): SessionAgentIdentity {
+  return {
+    agentConfigId: config.id,
+    cliType: config.cliType,
+    agentType: config.agentType,
+  };
+}
 
 export function useSessionAgentSwitch(args: {
   session: Pick<
@@ -133,7 +142,7 @@ export function useSessionAgentSwitch(args: {
     );
     if (!target) return null;
     if (
-      areConcreteAgentIdentitiesEqual(target, {
+      areConcreteAgentIdentitiesEqual(toSessionAgentIdentity(target), {
         agentConfigId: baseAgentConfigId,
         cliType: baseCliType,
         agentType: baseAgentType,
@@ -213,7 +222,7 @@ export function useSessionAgentSwitch(args: {
       }
       if (!canSwitchAgent) return;
       if (
-        areConcreteAgentIdentitiesEqual(config, {
+        areConcreteAgentIdentitiesEqual(toSessionAgentIdentity(config), {
           agentConfigId: baseAgentConfigId,
           cliType: baseCliType,
           agentType: baseAgentType,
