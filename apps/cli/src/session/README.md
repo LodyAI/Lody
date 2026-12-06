@@ -1150,11 +1150,13 @@ In-place mid-session agent switching runs through the Effect v4 handover workflo
 - **Unified fenced prompt execution (`runPromptWithHandover`, `makeHandoverWriteFence`)**: Acquires
   a per-session `AbortController` lease (`HandoverWriteFence`) composed with each step's timeout
   and Stop signal via `AbortSignal.any([leaseSignal, stepSignal])`:
-  1. **Commit**: `writeNotice` and `commitSwitchedAgentMeta` are interruptible inside `restore(...)`
-     with 10-second timeouts; `onCommitted` flips `metaCommitted` synchronously upon
-     `upsertDocMeta` before best-effort 5-second `clearAcpRuntimeConfig` (guarded by `AbortSignal`
-     inside `acpRuntimeConfigPatchSerial`) and 10-second `persistPendingChanges`. Interruption or
-     failure before `metaCommitted` rolls back a newly written notice within 5 seconds.
+  1. **Commit**: `commitSwitchedAgentMeta` and durable `persistPendingChanges` (both interruptible inside
+     `restore(...)` with 10-second timeouts) run **first** before best-effort 5-second
+     `clearAcpRuntimeConfig` (guarded by `AbortSignal` inside `acpRuntimeConfigPatchSerial`),
+     10-second `upsertNoticeTurn`, and the post-notice `persistPendingChanges` flush, so an orphan
+     `agent_switched` notice is never written without committed switched metadata. During any window
+     where committed `pendingAgentSwitchHandover` is persisted before the notice lands, Fork and
+     Edit & Resend treat that pending switch boundary as switching too.
   2. **Prompt fence & durable non-submission revert**: Marks `stage = 'prompt_submitted'` and
      flushes (both interruptible, 10-second bounded) before `runPrompt`, disabling stale-ACP
      auto-retry on active handovers and `transport_ambiguous` outcomes. On pre-start failure or
@@ -1164,7 +1166,9 @@ In-place mid-session agent switching runs through the Effect v4 handover workflo
      `agent-switched:<turnId>`, and flush `persistPendingChanges`.
   3. **Completion**: Strictly after `runPrompt` succeeds, clears `pendingAgentSwitchHandover` in a
      bounded 5-second `Effect<void, never>` step.
-- **Symmetric runtime retirement (`shouldRetireMountedSessionForAgentIdentity`)**: Retires any
-  mounted ACP session whenever `pendingAgentSwitchHandover` is set, `mounted.acpSessionId`
-  diverges from committed `SessionMeta.acpSessionId`, mounted identity differs symmetrically
-  from committed `SessionMeta`, or incoming turn identity differs.
+- **Runtime retirement (`shouldRetireMountedSessionForAgentIdentity`)**: Retires any mounted ACP
+  session whenever `mounted.acpSessionId` diverges from committed `SessionMeta.acpSessionId`,
+  mounted identity differs symmetrically from committed `SessionMeta`, or incoming turn identity
+  differs. When identity and ACP session ID match and a stale `pendingAgentSwitchHandover`
+  classifies as `clear_stale_marker`, the live process is reused and the marker clears after the
+  completed prompt rather than retiring unnecessarily.

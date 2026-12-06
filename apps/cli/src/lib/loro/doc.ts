@@ -4583,7 +4583,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
   private async upsertMetaIfAlive(
     patch: Partial<SessionMeta>,
     label: string,
-    options?: { signal?: AbortSignal; onCommitted?: () => void }
+    options?: { signal?: AbortSignal }
   ): Promise<void> {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
@@ -4610,7 +4610,6 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       `repo.upsertDocMeta(${label})`,
       this.sessionId
     );
-    options?.onCommitted?.();
   }
 
   async commitAgentSwitch(
@@ -4620,7 +4619,6 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       agentType: AgentType;
       acpSessionId: ACPSessionId;
       pendingAgentSwitchHandover?: SessionMeta['pendingAgentSwitchHandover'];
-      onCommitted?: () => void;
     },
     signal?: AbortSignal
   ): Promise<void> {
@@ -4634,7 +4632,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
         pendingAgentSwitchHandover: args.pendingAgentSwitchHandover,
       },
       'commitAgentSwitch',
-      { signal, onCommitted: args.onCommitted }
+      { signal }
     );
   }
 

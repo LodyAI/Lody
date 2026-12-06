@@ -39,7 +39,7 @@ export const CONTEXT_FREE_RESTORE_MESSAGE =
   'conversation yet, so there was nothing to restore the context from. The turn was not ' +
   'started — retry once the session finishes syncing so the agent keeps its history.';
 
-const HANDOVER_NOTICE_ROLLBACK_TIMEOUT = '5 seconds' as const;
+const HANDOVER_BEST_EFFORT_TIMEOUT = '5 seconds' as const;
 const HANDOVER_REVERT_STEP_TIMEOUT = '2 seconds' as const;
 const HANDOVER_PERSIST_TIMEOUT = '10 seconds' as const;
 
@@ -137,7 +137,6 @@ export type TurnHandoverCommitPorts = {
     beforeTurnId: string | undefined,
     signal?: AbortSignal
   ) => Promise<void>;
-  readonly removeNotice: (turnId: string, signal?: AbortSignal) => Promise<void>;
   readonly commitSwitchedAgentMeta: (
     args: {
       agentConfigId?: AgentConfigId;
@@ -145,7 +144,6 @@ export type TurnHandoverCommitPorts = {
       agentType: AgentType;
       acpSessionId: ACPSessionId;
       pendingAgentSwitchHandover: SessionPendingAgentSwitchHandover;
-      onCommitted?: () => void;
     },
     signal?: AbortSignal
   ) => Promise<void>;
@@ -205,18 +203,12 @@ export function shouldRetireMountedSessionForAgentIdentity(args: {
   readonly mountedIdentity: SessionAgentIdentity | null | undefined;
   readonly mountedAcpSessionId?: ACPSessionId | null;
   readonly currentMeta:
-    | Pick<
-        SessionMeta,
-        'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId' | 'pendingAgentSwitchHandover'
-      >
+    | Pick<SessionMeta, 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>
     | undefined;
   readonly incomingConfig: PartialSessionAgentIdentity;
 }): boolean {
   const { mountedIdentity, mountedAcpSessionId, currentMeta, incomingConfig } = args;
   if (currentMeta !== undefined) {
-    if (currentMeta.pendingAgentSwitchHandover || resolvePendingAgentSwitchHandover(currentMeta)) {
-      return true;
-    }
     if (
       mountedAcpSessionId &&
       currentMeta.acpSessionId &&
@@ -670,7 +662,7 @@ const runBestEffortBounded = (
   label: string,
   logWarn: (message: string) => void,
   run: (signal: AbortSignal) => Promise<void>,
-  timeout: '2 seconds' | '5 seconds' = HANDOVER_NOTICE_ROLLBACK_TIMEOUT
+  timeout: '2 seconds' | '5 seconds' = HANDOVER_BEST_EFFORT_TIMEOUT
 ): Effect.Effect<void, never> =>
   Effect.suspend(() => {
     if (leaseSignal.aborted) return Effect.void;
@@ -699,7 +691,6 @@ const commitHandoverInternal = (args: {
 }): Effect.Effect<CommittedHandoverRecord, AgentSwitchCommitError> => {
   const { plan, acpSessionId, leaseSignal, ports } = args;
   const shouldWriteNotice = plan.kind === 'switch' || plan.needsNotice;
-  const noticeTurnId = formatAgentSwitchedTurnId(plan.triggerUserTurnId);
   const committedHandover: CommittedHandoverRecord = {
     triggerUserTurnId: plan.triggerUserTurnId,
     acpSessionId,
@@ -707,35 +698,8 @@ const commitHandoverInternal = (args: {
     stage: 'committed',
   };
 
-  return Effect.uninterruptibleMask((restore) => {
-    let noticeWriteStarted = false;
-    let metaCommitted = false;
-
-    return Effect.gen(function* () {
-      yield* restore(Effect.void);
-
-      if (shouldWriteNotice) {
-        const entry = buildAgentSwitchedHistoryEntry(
-          buildAgentSwitchedNoticeMeta({
-            fromMeta: plan.kind === 'switch' ? plan.fromMeta : undefined,
-            fromAgentName: plan.kind === 'switch' ? plan.fromAgentName : undefined,
-            toAgentConfigId: plan.targetAgentConfigId,
-            toCliType: plan.cliType,
-            toAgentType: plan.agentType,
-            toAgentName: plan.kind === 'switch' ? plan.toAgentName : undefined,
-            replay: plan.replay,
-          }),
-          ports.now(),
-          plan.triggerUserTurnId
-        );
-        noticeWriteStarted = true;
-        yield* restore(
-          runBoundedCommitStep(ports.sessionId, leaseSignal, 'writing agent-switched notice', (s) =>
-            ports.upsertNoticeTurn(entry, plan.triggerUserTurnId, s)
-          )
-        );
-      }
-
+  return Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
       yield* restore(Effect.void);
 
       yield* restore(
@@ -753,15 +717,22 @@ const commitHandoverInternal = (args: {
                 agentType: plan.agentType,
                 acpSessionId,
                 pendingAgentSwitchHandover: committedHandover,
-                onCommitted: () => {
-                  metaCommitted = true;
-                },
               },
               s
             )
         )
       );
-      metaCommitted = true;
+
+      yield* restore(Effect.void);
+
+      yield* restore(
+        runBoundedCommitStep(
+          ports.sessionId,
+          leaseSignal,
+          'persisting committed agent switch metadata',
+          (s) => ports.persistPendingChanges(s)
+        )
+      );
 
       if (ports.clearRuntimeConfig) {
         const clearRuntimeConfig = ports.clearRuntimeConfig;
@@ -776,33 +747,43 @@ const commitHandoverInternal = (args: {
         );
       }
 
-      yield* restore(Effect.void);
+      if (shouldWriteNotice) {
+        const entry = buildAgentSwitchedHistoryEntry(
+          buildAgentSwitchedNoticeMeta({
+            fromMeta: plan.kind === 'switch' ? plan.fromMeta : undefined,
+            fromAgentName: plan.kind === 'switch' ? plan.fromAgentName : undefined,
+            toAgentConfigId: plan.targetAgentConfigId,
+            toCliType: plan.cliType,
+            toAgentType: plan.agentType,
+            toAgentName: plan.kind === 'switch' ? plan.toAgentName : undefined,
+            replay: plan.replay,
+          }),
+          ports.now(),
+          plan.triggerUserTurnId
+        );
+        yield* restore(Effect.void);
+        yield* restore(
+          runBoundedCommitStep(ports.sessionId, leaseSignal, 'writing agent-switched notice', (s) =>
+            ports.upsertNoticeTurn(entry, plan.triggerUserTurnId, s)
+          )
+        );
+      }
 
-      yield* restore(
-        runBoundedCommitStep(
-          ports.sessionId,
-          leaseSignal,
-          'persisting pending agent switch changes',
-          (s) => ports.persistPendingChanges(s)
-        )
-      );
+      if (shouldWriteNotice || ports.clearRuntimeConfig) {
+        yield* restore(Effect.void);
+        yield* restore(
+          runBoundedCommitStep(
+            ports.sessionId,
+            leaseSignal,
+            'persisting pending agent switch changes',
+            (s) => ports.persistPendingChanges(s)
+          )
+        );
+      }
 
       return committedHandover;
-    }).pipe(
-      Effect.onExit((exit) => {
-        if (!Exit.isFailure(exit) || !noticeWriteStarted || metaCommitted) {
-          return Effect.void;
-        }
-        return runBestEffortBounded(
-          ports.sessionId,
-          leaseSignal,
-          `rolling back agent-switched notice ${noticeTurnId}`,
-          ports.logWarn,
-          (s) => ports.removeNotice(noticeTurnId, s)
-        );
-      })
-    );
-  });
+    })
+  );
 };
 
 const withPromptSubmittedFenceInternal = <A, E, R>(args: {
@@ -909,8 +890,8 @@ const withPromptSubmittedFenceInternal = <A, E, R>(args: {
 
 /**
  * Execute a turn with full mid-session handover lifecycle protection:
- * commits notice and switched agent metadata (rolling back newly written notices
- * only before meta commits), fences `stage = 'prompt_submitted'` around `runPrompt`
+ * commits and persists switched agent metadata before writing the
+ * `agent_switched` notice, fences `stage = 'prompt_submitted'` around `runPrompt`
  * (reverting with durable `notSubmittedAcpSessionIds` proof on provable
  * non-submission), and performs bounded non-fatal completion cleanup on success.
  */

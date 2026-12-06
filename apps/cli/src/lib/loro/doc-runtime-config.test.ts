@@ -317,23 +317,19 @@ describe('SessionDocument.appendUserTurn', () => {
 
     const aborted = new AbortController();
     aborted.abort();
-    const skippedCommit = vi.fn();
     await doc.commitAgentSwitch(
       {
         agentConfigId: 'cfg-new' as never,
         cliType: 'builtin',
         agentType: 'claude',
         acpSessionId: 'acp-new' as never,
-        onCommitted: skippedCommit,
       },
       aborted.signal
     );
     await doc.clearAcpRuntimeConfig('acp-new' as never, aborted.signal);
     expect(upsertDocMeta).not.toHaveBeenCalled();
-    expect(skippedCommit).not.toHaveBeenCalled();
     expect(doc.mirror?.getState().acpRuntimeConfig?.modelId).toBe('model-old');
 
-    const committed = vi.fn();
     await doc.commitAgentSwitch({
       agentConfigId: 'cfg-new' as never,
       cliType: 'builtin',
@@ -344,9 +340,7 @@ describe('SessionDocument.appendUserTurn', () => {
         acpSessionId: 'acp-new' as never,
         stage: 'committed',
       },
-      onCommitted: committed,
     });
-    expect(committed).toHaveBeenCalledTimes(1);
     expect(upsertDocMeta).toHaveBeenCalledWith(
       getSessionRoomId('session-runtime-config' as SessionId),
       expect.objectContaining({

@@ -157,7 +157,7 @@ const makePreparePorts = (options: {
 
 function makeCommitHarness(overrides: Partial<TurnHandoverCommitPorts> = {}) {
   const notices = new Map<string, SessionHistoryInput>();
-  const removedNotices: string[] = [];
+  const events: string[] = [];
   const handoverStages: Array<SessionMeta['pendingAgentSwitchHandover'] | 'cleared'> = [];
   const warnings: string[] = [];
   let currentHandover: SessionMeta['pendingAgentSwitchHandover'];
@@ -175,30 +175,31 @@ function makeCommitHarness(overrides: Partial<TurnHandoverCommitPorts> = {}) {
         : ({ state: 'missing' } as SessionTurnRead);
     },
     async upsertNoticeTurn(entry) {
+      events.push('upsertNotice');
       notices.set(entry.id, entry);
     },
-    async removeNotice(turnId) {
-      removedNotices.push(turnId);
-      notices.delete(turnId);
-    },
     async commitSwitchedAgentMeta(args) {
+      events.push('commitMeta');
       committedMeta = args;
       currentHandover = args.pendingAgentSwitchHandover;
       handoverStages.push(args.pendingAgentSwitchHandover);
-      args.onCommitted?.();
     },
     async updatePendingHandover(handover) {
+      events.push(`updatePendingHandover(${handover.stage ?? 'unknown'})`);
       currentHandover = handover;
       handoverStages.push(handover);
     },
     async clearPendingHandover() {
+      events.push('clearPendingHandover');
       currentHandover = undefined;
       handoverStages.push('cleared');
     },
     async clearRuntimeConfig() {
+      events.push('clearRuntimeConfig');
       clearRuntimeConfigCalls += 1;
     },
     async persistPendingChanges() {
+      events.push('persist');
       persistCalls += 1;
     },
     logWarn(message) {
@@ -210,7 +211,7 @@ function makeCommitHarness(overrides: Partial<TurnHandoverCommitPorts> = {}) {
   return {
     ports,
     notices,
-    removedNotices,
+    events,
     handoverStages,
     warnings,
     get currentHandover() {
@@ -415,7 +416,14 @@ describe('session-agent-switch', () => {
       shouldRetireMountedSessionForAgentIdentity({
         mountedIdentity: { agentConfigId: codexConfigId, cliType: 'builtin', agentType: 'codex' },
         mountedAcpSessionId: baseMeta.acpSessionId,
-        currentMeta: baseMeta,
+        currentMeta: {
+          ...baseMeta,
+          pendingAgentSwitchHandover: {
+            triggerUserTurnId: 'u-1',
+            acpSessionId: baseMeta.acpSessionId!,
+            stage: 'committed',
+          },
+        },
         incomingConfig: { agentConfigId: codexConfigId, cliType: 'builtin', agentType: 'codex' },
       })
     ).toBe(false);
@@ -466,7 +474,7 @@ describe('session-agent-switch', () => {
   );
 
   it.effect(
-    'runPromptWithHandover covers happy path, pre-commit rollback, and post-commit retention',
+    'runPromptWithHandover persists switched meta before notice write and refuses orphan notices',
     () =>
       Effect.gen(function* () {
         const acpId = 'acp-claude-1' as ACPSessionId;
@@ -508,52 +516,63 @@ describe('session-agent-switch', () => {
           acpSessionId: acpId,
           promptState: { hasPromptStarted: () => true },
           ports: happyHarness.ports,
-          runPrompt: Effect.void,
+          runPrompt: Effect.sync(() => {
+            happyHarness.events.push('prompt');
+          }),
         });
         expect(happyHarness.notices.has('agent-switched:u-2')).toBe(true);
         expect(happyHarness.committedMeta?.agentConfigId).toBe(claudeConfigId);
         expect(happyHarness.clearRuntimeConfigCalls).toBe(1);
-        expect(happyHarness.persistCalls).toBe(2);
+        expect(happyHarness.persistCalls).toBe(3);
+        expect(happyHarness.events).toEqual([
+          'commitMeta',
+          'persist',
+          'clearRuntimeConfig',
+          'upsertNotice',
+          'persist',
+          'updatePendingHandover(prompt_submitted)',
+          'persist',
+          'prompt',
+        ]);
         expect(happyHarness.handoverStages.map((s) => (s === 'cleared' ? s : s?.stage))).toEqual([
           'committed',
           'prompt_submitted',
         ]);
         expect(happyHarness.warnings.some((w) => w.includes('non-fatal clear failure'))).toBe(true);
 
-        const rollbackHarness = makeCommitHarness({
+        const metaFailHarness = makeCommitHarness({
           async commitSwitchedAgentMeta() {
             throw new Error('meta commit failed');
           },
         });
-        const rollbackExit = yield* Effect.exit(
+        const metaFailExit = yield* Effect.exit(
           runPromptWithHandover({
             plan: makeSwitchPlan(),
             acpSessionId: acpId,
             promptState: { hasPromptStarted: () => false },
-            ports: rollbackHarness.ports,
+            ports: metaFailHarness.ports,
             runPrompt: Effect.void,
           })
         );
-        expect(Exit.isFailure(rollbackExit)).toBe(true);
-        expect(rollbackHarness.removedNotices).toEqual(['agent-switched:u-2']);
+        expect(Exit.isFailure(metaFailExit)).toBe(true);
+        expect(metaFailHarness.notices.size).toBe(0);
 
-        const postCommitHarness = makeCommitHarness({
-          async commitSwitchedAgentMeta(args) {
-            args.onCommitted?.();
-            throw new Error('post-commit ack failure');
+        const flushFailHarness = makeCommitHarness({
+          async persistPendingChanges() {
+            throw new Error('meta persist failed');
           },
         });
-        const postCommitExit = yield* Effect.exit(
+        const flushFailExit = yield* Effect.exit(
           runPromptWithHandover({
             plan: makeSwitchPlan(),
             acpSessionId: acpId,
             promptState: { hasPromptStarted: () => false },
-            ports: postCommitHarness.ports,
+            ports: flushFailHarness.ports,
             runPrompt: Effect.void,
           })
         );
-        expect(Exit.isFailure(postCommitExit)).toBe(true);
-        expect(postCommitHarness.removedNotices).toEqual([]);
+        expect(Exit.isFailure(flushFailExit)).toBe(true);
+        expect(flushFailHarness.notices.size).toBe(0);
       })
   );
 
@@ -634,7 +653,7 @@ describe('session-agent-switch', () => {
         const failedForwardPersistHarness = makeCommitHarness({
           async persistPendingChanges() {
             forwardPersistCalls += 1;
-            if (forwardPersistCalls === 2) {
+            if (forwardPersistCalls === 3) {
               throw new Error('SQLite busy on prompt_submitted flush');
             }
           },
@@ -652,7 +671,7 @@ describe('session-agent-switch', () => {
         expect(Cause.squash(exitAfterFailedPersist.cause)).toBeInstanceOf(AgentSwitchCommitError);
         expect(failedForwardPersistHarness.currentHandover?.stage).toBe('committed');
         expect(failedForwardPersistHarness.persistCalls).toBe(0);
-        expect(forwardPersistCalls).toBe(3);
+        expect(forwardPersistCalls).toBe(4);
 
         let hungForwardPersist = 0;
         let resolveHungForwardEntered!: () => void;
@@ -662,7 +681,7 @@ describe('session-agent-switch', () => {
         const interruptedPersistHarness = makeCommitHarness({
           async persistPendingChanges() {
             hungForwardPersist += 1;
-            if (hungForwardPersist === 2) {
+            if (hungForwardPersist === 3) {
               resolveHungForwardEntered();
               await new Promise<void>(() => {});
             }
@@ -682,7 +701,7 @@ describe('session-agent-switch', () => {
         const interruptedForwardExit = yield* Fiber.await(hungForwardFiber);
         expect(Exit.isFailure(interruptedForwardExit)).toBe(true);
         expect(interruptedPersistHarness.currentHandover?.stage).toBe('committed');
-        expect(hungForwardPersist).toBe(3);
+        expect(hungForwardPersist).toBe(4);
 
         let resolveHungStep1Entered!: () => void;
         const hungStep1Entered = new Promise<void>((resolve) => {
@@ -719,7 +738,7 @@ describe('session-agent-switch', () => {
         yield* TestClock.adjust('2 seconds');
         const boundedExit = yield* Fiber.await(boundedRevertFiber);
         expect(Exit.isFailure(boundedExit)).toBe(true);
-        expect(revertPersistAfterHungStep1).toBe(3);
+        expect(revertPersistAfterHungStep1).toBe(4);
       })
   );
 

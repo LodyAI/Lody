@@ -7,6 +7,7 @@ import {
   isSessionGoalActive,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
+  resolvePendingAgentSwitchHandover,
   resolveSessionMcpSelection,
   sessionEditAndResendFailure,
   SessionStatusFactory,
@@ -157,6 +158,19 @@ export class SessionEditAndResendService {
         'STALE_USER_TURN',
         'The last user message changed before the edit was applied.'
       );
+    }
+    const pendingHandover = resolvePendingAgentSwitchHandover(meta);
+    if (pendingHandover) {
+      const pendingTriggerIndex = history.findIndex(
+        (entry) => entry.id === pendingHandover.triggerUserTurnId
+      );
+      if (pendingTriggerIndex < 0 || pendingTriggerIndex >= lastUser) {
+        return sessionEditAndResendFailure(
+          spec,
+          'USER_TURN_NOT_EDITABLE',
+          'The last user message has no safe provider turn boundary.'
+        );
+      }
     }
     const editable = resolveEditableTail<EditableTailTurn>(
       editableTurns ?? history,

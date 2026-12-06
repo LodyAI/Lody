@@ -3,6 +3,7 @@ import {
   getServerNow,
   isAgentSwitchedEntry,
   resolveForkableAcpOrigin,
+  resolvePendingAgentSwitchHandover,
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
   getSessionRoomId,
@@ -650,9 +651,18 @@ export class SessionForkService {
     const sourceTurnIndex = sourceSnapshot.history.findIndex(
       (entry) => entry.id === spec.sourceTurnId
     );
-    const hasAgentSwitchAfterTurn =
+    const pendingHandover = resolvePendingAgentSwitchHandover(source);
+    const pendingSwitchTurnIndex = pendingHandover
+      ? sourceSnapshot.history.findIndex((entry) => entry.id === pendingHandover.triggerUserTurnId)
+      : -1;
+    const hasPendingSwitchAfterTurn =
+      pendingHandover !== undefined &&
       sourceTurnIndex >= 0 &&
-      sourceSnapshot.history.slice(sourceTurnIndex + 1).some(isAgentSwitchedEntry);
+      (pendingSwitchTurnIndex < 0 || pendingSwitchTurnIndex > sourceTurnIndex);
+    const hasAgentSwitchAfterTurn =
+      (sourceTurnIndex >= 0 &&
+        sourceSnapshot.history.slice(sourceTurnIndex + 1).some(isAgentSwitchedEntry)) ||
+      hasPendingSwitchAfterTurn;
     if (hasAgentSwitchAfterTurn) {
       return sessionForkFailure(
         spec,

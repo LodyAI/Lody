@@ -3,6 +3,7 @@ import { AgentPromptTransportAmbiguousError } from '@/agent/runtime/session-runt
 import { type ContentBlock } from '@agentclientprotocol/sdk';
 import {
   getMachineRoomId,
+  getSessionRoomId,
   SessionStatusFactory,
   type ACPSessionId,
   type AgentConfigId,
@@ -1603,6 +1604,184 @@ describe('SessionExecutionService', () => {
           expect.stringContaining('AUTOMATION_NATIVE_SESSION_CHANGED')
         );
       }
+    }
+  );
+
+  it.each(['ordinary', 'automation_native_lock'] as const)(
+    'reuses matching mounted agent and clears stale pendingAgentSwitchHandover (%s)',
+    async (mode) => {
+      const machineId = 'machine-1' as MachineId;
+      const codexConfigId = 'cfg-codex' as AgentConfigId;
+      const codexAcpId = 'acp-codex-1' as ACPSessionId;
+      const sessionId = `session-stale-marker-${mode}` as SessionId;
+      const isLockMode = mode === 'automation_native_lock';
+      const meta: SessionMeta = {
+        id: sessionId,
+        machineId,
+        userId: 'user-1',
+        createdAt: '2026-10-01T00:00:00Z',
+        isArchived: false,
+        agentConfigId: codexConfigId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        acpSessionId: codexAcpId,
+        pendingAgentSwitchHandover: {
+          triggerUserTurnId: 'u-1',
+          acpSessionId: codexAcpId,
+          stage: 'committed' as const,
+        },
+      };
+      let history: Array<Record<string, unknown>> = [
+        {
+          id: 'u-1',
+          role: 'user',
+          status: 'handled',
+          read: true,
+          timestamp: '2026-10-01T00:00:00Z',
+          fileDiff: [],
+          items: [{ type: 'text', text: 'Prior turn' }],
+        },
+        {
+          id: 'u-2',
+          role: 'user',
+          status: 'pending',
+          read: false,
+          timestamp: '2026-10-01T00:01:00Z',
+          fileDiff: [],
+          items: [{ type: 'text', text: 'Follow-up turn' }],
+        },
+      ];
+      const promptCalls: ACPSessionId[] = [];
+      const liveSession = {
+        sessionId,
+        acpSessionId: codexAcpId,
+        agentClient: {
+          isCreated: vi.fn(() => true),
+          getProtocolVersion: () => 2,
+          cancel: vi.fn(async () => {}),
+          prompt: vi.fn(async (targetAcpId: ACPSessionId) => {
+            promptCalls.push(targetAcpId);
+            return { stopReason: 'end_turn' as const };
+          }),
+          currentModel: undefined,
+        },
+        getAgentIdentity: () => ({
+          agentConfigId: codexConfigId,
+          cliType: 'builtin',
+          agentType: 'codex',
+        }),
+        getMemoryBinding: () => undefined,
+        getMcpServerIds: () => [],
+        terminalManager: {} as unknown,
+        getWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
+        getHostWorkdir: () => '/tmp',
+        getParentSessionId: () => undefined,
+        exec: vi.fn(async () => ''),
+        terminate: vi.fn(async () => {}),
+        updateGitIdentity: vi.fn(),
+        createAgent: vi.fn(async () => codexAcpId),
+        applyExecutionPlaneLimits: vi.fn(async () => {}),
+      };
+      const sessionDoc = withHistoryPort({
+        getMetaState: vi.fn(async () => meta),
+        setStatus: vi.fn(async () => {}),
+        waitUntilSynced: vi.fn(async () => {}),
+        getHistory: vi.fn(() => history),
+        updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
+          history = updater(history);
+        }),
+      });
+      const upsertDocMeta = vi.fn(async () => {});
+      const deps = createBaseDeps({
+        machineId,
+        hasPromptEventsForTurn: true,
+        workspaceDocument: {
+          repo: {
+            openFlockDoc: vi.fn(async () => ({ flock: { scan: () => [] } })),
+            getDocMeta: vi.fn(async () => ({ meta })),
+            upsertDocMeta,
+          },
+          getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+          getAgentConfigById: vi.fn(async () => null),
+          getAcpCapabilities: vi.fn(async () => undefined),
+          updateAcpCapabilities: vi.fn(async () => {}),
+          persistPendingChanges: vi.fn(async () => {}),
+        } as unknown as LoroDocumentManager,
+      });
+      (
+        deps.sessionManager as unknown as { getSession: ReturnType<typeof vi.fn> }
+      ).getSession.mockReturnValue(liveSession);
+
+      const service = new SessionExecutionService(deps);
+      let inboxCleanup: (() => Promise<void>) | undefined;
+      if (isLockMode) {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-startup-reuse-'));
+        const store = new LodyOperationStore(path.join(root, 'operations.sqlite'));
+        store.inbox.activate('workspace-1', 'owner');
+        const bridge = operationInboxLegacy({
+          workspaceId: 'workspace-1',
+          owner: 'owner',
+          sql: store.inbox,
+          ready: () => false,
+          admit: () => true,
+          launch: async () => {},
+          report: () => {},
+        });
+        service.setOperationInbox(bridge);
+        service.setAutomationAdmission(
+          async () => true,
+          () => true,
+          async () => true
+        );
+        inboxCleanup = async () => {
+          await service.drainInboxExecutions();
+          await bridge.close();
+          store.close();
+          fs.rmSync(root, { recursive: true, force: true });
+        };
+      }
+      try {
+        await service.continueSession({
+          type: 'session/chat',
+          sessionId,
+          machineId,
+          workspaceId: 'workspace-1' as WorkspaceId,
+          project: undefined,
+          acpSessionConfig: {
+            prompt: 'Follow-up turn',
+            agentConfigId: codexConfigId,
+            cliType: 'builtin',
+            agentType: 'codex',
+            ...(isLockMode
+              ? {
+                  _lodyAutomation: {
+                    invocationId: 'inv-reuse-1',
+                    ruleId: 'rule-1',
+                    ruleRevision: 1,
+                    eventRef: 'evt-1',
+                    authorizationUserId: 'user-1',
+                    workIntentId: 'work-1',
+                    nativeSessionId: codexAcpId,
+                  },
+                }
+              : {}),
+          },
+          userTurnId: 'u-2',
+          userId: 'user-1',
+          userName: 'User',
+          userEmail: 'user@example.com',
+        });
+      } finally {
+        if (inboxCleanup) await inboxCleanup();
+      }
+
+      expect(deps.sessionManager.retireSessionForReconfiguration).not.toHaveBeenCalled();
+      expect(liveSession.terminate).not.toHaveBeenCalled();
+      expect(promptCalls).toEqual([codexAcpId]);
+      expect(upsertDocMeta).toHaveBeenCalledWith(getSessionRoomId(sessionId), {
+        pendingAgentSwitchHandover: undefined,
+      });
     }
   );
 

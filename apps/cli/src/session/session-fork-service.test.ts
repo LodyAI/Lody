@@ -1545,3 +1545,43 @@ it.each([
     });
   }
 );
+
+it('guards pendingAgentSwitchHandover before notice write without blocking later turns on a stale marker', async () => {
+  const preNoticeBlocked = createForkHarness(undefined, {
+    sourceMeta: {
+      pendingAgentSwitchHandover: {
+        triggerUserTurnId: 'user-2',
+        acpSessionId: 'acp-switched',
+        stage: 'committed',
+      },
+    },
+    sourceHistory: [
+      ...sourceHistory,
+      {
+        id: 'user-2',
+        timestamp: '2026-07-27T00:00:02.000Z',
+        role: 'user',
+        items: [{ type: 'text', text: 'Switched turn' }],
+        fileDiff: [],
+        finished: true,
+        read: true,
+        status: 'pending',
+      },
+    ],
+  });
+  expect(await preNoticeBlocked.service.fork(forkSpec)).toMatchObject({
+    success: false,
+    error: { code: 'SOURCE_TURN_NOT_FORKABLE' },
+  });
+
+  const staleAllowed = createForkHarness(undefined, {
+    sourceMeta: {
+      pendingAgentSwitchHandover: {
+        triggerUserTurnId: 'user-1',
+        acpSessionId: 'acp-source',
+        stage: 'committed',
+      },
+    },
+  });
+  expect(await staleAllowed.service.fork(forkSpec)).toMatchObject({ success: true });
+});

@@ -156,6 +156,7 @@ import {
   type ReplayPromptResult,
   resolveActiveAssistantTurnId,
   resolveBaseBranchPreference,
+  resolvePendingAgentSwitchHandover,
   resolveProjectGitHubRepo,
   resolveSessionAcpIdentity,
   resolveSessionAuthoredText,
@@ -3437,12 +3438,6 @@ export class SessionExecutionService {
           ...(beforeTurnId !== undefined ? { beforeTurnId } : {}),
         });
       },
-      removeNotice: async (turnId, signal) => {
-        if (signal?.aborted) return;
-        const backend = await this.getSessionBackend(sessionDoc, sessionId);
-        if (signal?.aborted) return;
-        await backend.applyHistoryAction({ kind: 'remove-turn', turnId });
-      },
       commitSwitchedAgentMeta: async (metaArgs, signal) => {
         if (signal?.aborted) return;
         if (typeof sessionDoc.commitAgentSwitch === 'function') {
@@ -3459,7 +3454,6 @@ export class SessionExecutionService {
           pendingAcpFork: undefined,
           pendingAgentSwitchHandover: metaArgs.pendingAgentSwitchHandover,
         });
-        metaArgs.onCommitted?.();
       },
       updatePendingHandover: async (handover, signal) => {
         if (signal?.aborted) return;
@@ -8229,7 +8223,7 @@ export class SessionExecutionService {
         unknown,
         never
       > {
-        if (handoverPlan.kind !== 'none') {
+        if (isActiveHandoverPlan(handoverPlan)) {
           return undefined;
         }
         if (!usedHistoryReplay || !replayPromptResult) {
@@ -8653,23 +8647,29 @@ export class SessionExecutionService {
             Effect.gen(function* () {
               const currentMeta =
                 scopedMeta ?? (yield* self.tryPromise(() => sessionDoc.getMetaState()));
-              const metaIdentityMismatch = shouldRetireMountedSessionForAgentIdentity({
+              const identityMismatch = shouldRetireMountedSessionForAgentIdentity({
                 mountedIdentity: mounted.getAgentIdentity?.(),
                 mountedAcpSessionId: mounted.acpSessionId,
                 currentMeta,
                 incomingConfig: acpSessionConfig,
               });
-              const reconfigure =
-                metaIdentityMismatch ||
+              const hasPendingHandover = Boolean(
+                currentMeta?.pendingAgentSwitchHandover ||
+                resolvePendingAgentSwitchHandover(currentMeta)
+              );
+              const nonIdentityReconfigure = Boolean(
                 self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
                 JSON.stringify(mounted.getMemoryBinding?.() ?? null) !==
                   JSON.stringify(acpSessionConfig.memory ?? null) ||
                 (yield* self.tryPromise(() =>
                   self.hasMcpConfigurationChanged(mounted, acpSessionConfig, userId)
-                ));
-              if (!reconfigure) return { retired: false as const };
+                ))
+              );
+              if (!identityMismatch && !hasPendingHandover && !nonIdentityReconfigure) {
+                return { retired: false as const };
+              }
               let candidatePlan: TurnHandoverPlan = { kind: 'none' };
-              if (metaIdentityMismatch) {
+              if (identityMismatch || hasPendingHandover) {
                 if (
                   requiredNativeSessionId &&
                   isAgentIdentityDifferent({ base: currentMeta, candidate: acpSessionConfig })
@@ -8686,6 +8686,14 @@ export class SessionExecutionService {
                   failureUserTurnId: executionUserTurnId,
                 });
               }
+              const needsRetire =
+                identityMismatch || nonIdentityReconfigure || isActiveHandoverPlan(candidatePlan);
+              if (!needsRetire) {
+                return {
+                  retired: false as const,
+                  ...(candidatePlan.kind !== 'none' ? { reusablePlan: candidatePlan } : {}),
+                };
+              }
               if (
                 !canRestorePreserveRequiredNativeSession({
                   meta: currentMeta,
@@ -8700,7 +8708,9 @@ export class SessionExecutionService {
               );
               return {
                 retired: true as const,
-                ...(metaIdentityMismatch ? { precomputedPlan: candidatePlan } : {}),
+                ...(identityMismatch || hasPendingHandover
+                  ? { precomputedPlan: candidatePlan }
+                  : {}),
               };
             });
           if (readySession) {
@@ -8709,6 +8719,8 @@ export class SessionExecutionService {
               readySession = null;
               session = null;
               initialRetirePlan = retire.precomputedPlan;
+            } else if (retire.reusablePlan) {
+              handoverPlan = retire.reusablePlan;
             }
           }
           if (
@@ -8759,6 +8771,8 @@ export class SessionExecutionService {
                 readySession = null;
                 session = null;
                 initialRetirePlan = retire.precomputedPlan;
+              } else if (retire.reusablePlan) {
+                handoverPlan = retire.reusablePlan;
               }
             }
           }
