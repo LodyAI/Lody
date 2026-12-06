@@ -2211,7 +2211,7 @@ const formatConfigValue = (value: AcpConfigOptionValue): string => {
 const humanizeModeId = (modeId: string): string => {
   if (modeId === 'default') return 'Default';
   if (modeId === 'plan') return 'Plan';
-  if (modeId === 'acceptEdits') return 'Accept edits';
+  if (modeId === 'acceptEdits' || modeId === 'accept-edits') return 'Accept edits';
   return humanizeConfigKey(modeId);
 };
 

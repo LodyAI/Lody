@@ -1056,6 +1056,7 @@ export function classifyPermissionModeFace(modeId: string | null | undefined): P
       return { kind: 'auto', tone: 'neutral', render: 'auto-label' };
     case 'default':
       return { kind: 'hidden' };
+    case 'accept-edits':
     case 'acceptEdits':
       return { kind: 'accept-edits', tone: 'neutral', render: 'icon' };
     case 'plan':
