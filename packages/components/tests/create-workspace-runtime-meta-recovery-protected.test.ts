@@ -2327,8 +2327,10 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     Object.assign(window, {
       __LODY_ELECTRON__: true,
       ipc: {
+        nativeWorkspaceMeta: true,
         invoke: vi.fn(async (channel: string) => {
           if (channel === 'nativeWorkspaceMeta.available') return true;
+          if (channel === 'nativeWorkspaceMeta.ownsTodayPages') return false;
           if (channel === 'loro.isConnected') return false;
           return undefined;
         }),
