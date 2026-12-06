@@ -35,7 +35,8 @@ import type {
  * `running` outside a turn (a model turn it started itself) is never cleaned. One whose agent is
  * only waiting on live background tasks (a `run_in_background` shell, a Monitor) is spared by the
  * idle sweep for up to `nativeBackgroundMaxIdleMs`, because cleaning it kills those tasks before
- * they can wake the model; memory pressure may still evict it.
+ * they can wake the model. Memory pressure evicts it only after every other candidate, and only
+ * once pressure would refuse a turn (`block`): unlike other reclamation, the user notices it.
  *
  * ## Memory Pressure Eviction
  *
@@ -128,7 +129,12 @@ export interface MemoryPressureVerdict {
 /** Native agent work outside Lody's turns; see `AgentClient.getNativeWork`. */
 export type SessionNativeWork = 'running' | 'background' | null;
 
-type CleanupPurpose = 'idle' | 'memory_pressure';
+/**
+ * `memory_pressure` reclaims only what the user cannot notice. `memory_pressure_blocking` is the
+ * last resort once pressure would refuse a turn: it may also take sessions waiting on background
+ * tasks, whose results are lost with their agent.
+ */
+type CleanupPurpose = 'idle' | 'memory_pressure' | 'memory_pressure_blocking';
 
 export interface SessionGCDeps {
   getSessionLastActivity: (sessionId: SessionId) => number | undefined;
@@ -513,7 +519,8 @@ export class SessionGCManager {
    * Call this before starting a turn. Evicts the longest-idle sessions one at a time (bounded by
    * `maxEvictionsPerCall`) while the platform signal still asks for reclamation, then reports
    * `stillUnderPressure` — which is the REFUSE verdict, not the reclaim one. On macOS those two
-   * differ: WARNING reclaims silently, only CRITICAL refuses.
+   * differ: WARNING reclaims silently, only CRITICAL refuses. Sessions waiting on background
+   * tasks are reclaimed last and only under the REFUSE verdict.
    *
    * @param excludeSessionId - Session to exclude from eviction (e.g. the session being started)
    */
@@ -626,24 +633,10 @@ export class SessionGCManager {
     sessions.sort((a, b) => b.idleMs - a.idleMs);
 
     const evictedSessionIds: SessionId[] = [];
-    for (const { sessionId, idleMs } of sessions) {
-      if (!verdict.evict || evictedSessionIds.length >= this.config.maxEvictionsPerCall) {
-        break;
+    const evict = async (sessionId: SessionId, idleMs: number, purpose: CleanupPurpose) => {
+      if (!(await this.isEligibleForCleanup(sessionId, purpose, idleMs))) {
+        return;
       }
-
-      if (excludeSessionId && sessionId === excludeSessionId) {
-        continue;
-      }
-
-      // Skip sessions with no idle time (just created)
-      if (idleMs === 0) {
-        continue;
-      }
-
-      if (!(await this.isEligibleForCleanup(sessionId, 'memory_pressure', idleMs))) {
-        continue;
-      }
-
       try {
         this.deps.logger.debug(
           `[GC] Evicting session ${sessionId} (idle ${Math.round(idleMs / 1000)}s) due to memory pressure`
@@ -658,6 +651,46 @@ export class SessionGCManager {
           `[GC] Failed to evict session ${sessionId}: ${formatErrorMessage(error)}`
         );
       }
+    };
+
+    // Evicting a session whose agent waits on background tasks is not invisible: the agent
+    // that would report the tasks' results is gone, and the Turn ends as interrupted.
+    // Reclaim everything else first, and take those only once pressure would refuse a turn.
+    const waitingOnBackground: Array<{ sessionId: SessionId; idleMs: number }> = [];
+    for (const session of sessions) {
+      if (!verdict.evict || evictedSessionIds.length >= this.config.maxEvictionsPerCall) {
+        break;
+      }
+
+      if (excludeSessionId && session.sessionId === excludeSessionId) {
+        continue;
+      }
+
+      // Skip sessions with no idle time (just created)
+      if (session.idleMs === 0) {
+        continue;
+      }
+
+      if (this.readNativeWorkForOrdering(session.sessionId) === 'background') {
+        waitingOnBackground.push(session);
+        continue;
+      }
+
+      await evict(session.sessionId, session.idleMs, 'memory_pressure');
+    }
+    for (const { sessionId, idleMs } of waitingOnBackground) {
+      if (!verdict.block || evictedSessionIds.length >= this.config.maxEvictionsPerCall) {
+        break;
+      }
+      await evict(sessionId, idleMs, 'memory_pressure_blocking');
+    }
+    const spared = waitingOnBackground.filter(
+      ({ sessionId }) => !evictedSessionIds.includes(sessionId)
+    ).length;
+    if (spared > 0) {
+      this.deps.logger.debug(
+        `[GC] Left ${spared} session(s) waiting on background tasks unevicted (pressure: ${verdict.reason ?? 'cleared'})`
+      );
     }
 
     // Last chance before failing a user's turn. Reclaimable cache comes back in milliseconds, so
@@ -881,6 +914,19 @@ export class SessionGCManager {
     }
   }
 
+  /**
+   * Native work read only to order reclamation. A failed read falls through to the eligibility
+   * check, which reads it again inside its own guard: a failure there retains just that session,
+   * and a successful read applies the usual rules.
+   */
+  private readNativeWorkForOrdering(sessionId: SessionId): SessionNativeWork {
+    try {
+      return this.deps.getNativeWork(sessionId);
+    } catch {
+      return null;
+    }
+  }
+
   private async checkCleanupEligibility(
     sessionId: SessionId,
     purpose: CleanupPurpose,
@@ -895,12 +941,9 @@ export class SessionGCManager {
     if (nativeWork === 'running') {
       return false;
     }
-    if (
-      nativeWork === 'background' &&
-      purpose === 'idle' &&
-      idleMs < this.config.nativeBackgroundMaxIdleMs
-    ) {
-      return false;
+    if (nativeWork === 'background') {
+      if (purpose === 'memory_pressure') return false;
+      if (purpose === 'idle' && idleMs < this.config.nativeBackgroundMaxIdleMs) return false;
     }
 
     if (await this.deps.hasActiveGoal(sessionId)) {
@@ -922,6 +965,7 @@ export class SessionGCManager {
     if (this.deps.hasActiveTurn(sessionId)) return false;
     const currentWork = this.deps.getNativeWork(sessionId);
     if (currentWork === 'running') return false;
+    if (currentWork === 'background' && purpose === 'memory_pressure') return false;
     if (purpose === 'idle') {
       const lastActivity = this.deps.getSessionLastActivity(sessionId);
       if (lastActivity === undefined) return false;
