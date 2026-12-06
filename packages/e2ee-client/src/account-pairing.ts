@@ -402,6 +402,11 @@ export interface AccountPairingStore {
   ): Effect.Effect<void, unknown>;
   isUpgradeHalted?(lookupId: string): Effect.Effect<boolean, unknown>;
   recordUpgradeHalt?(lookupId: string, at: number): Effect.Effect<void, unknown>;
+  recordUpgradeHaltWithEntries?(
+    lookupId: string,
+    at: number,
+    entries: readonly { lookupId: string; workspaceId: string }[]
+  ): Effect.Effect<void, unknown>;
   /** This device's most recently created request. */
   latestRequest(): Effect.Effect<AccountPairingRequestRecord | null, unknown>;
   hasRequest(lookupId: string): Effect.Effect<boolean, unknown>;
@@ -603,6 +608,30 @@ export function makeAccountPairing(input: {
     permanentlyFailed.delete(lookupId);
     verifiedSigners.delete(lookupId);
   };
+  const haltEntriesFor = (lookupId: string, pending: ReadonlyMap<string, string>) => [
+    ...[...pending.entries()].map(([genesisHex, wsId]) => ({
+      lookupId: WORKSPACE_HALT_SCOPE,
+      workspaceId: `halt:${genesisHex}:${wsId}`,
+    })),
+    ...[...pending.entries()].map(([genesisHex, wsId]) => ({
+      lookupId,
+      workspaceId: `halt:${genesisHex}:${wsId}`,
+    })),
+  ];
+  const writeHaltAtomically = (lookupId: string, pending: ReadonlyMap<string, string>) =>
+    Effect.gen(function* () {
+      const entries = haltEntriesFor(lookupId, pending);
+      if (store.recordUpgradeHaltWithEntries) {
+        yield* sql(store.recordUpgradeHaltWithEntries(lookupId, now(), entries));
+        return;
+      }
+      const haltFlagResult = yield* Effect.result(
+        store.recordUpgradeHalt ? sql(store.recordUpgradeHalt(lookupId, now())) : Effect.void
+      );
+      const batchResult = yield* Effect.result(addJoinedAll(entries));
+      if (Result.isFailure(batchResult)) return yield* Effect.fail(batchResult.failure);
+      if (Result.isFailure(haltFlagResult)) return yield* Effect.fail(haltFlagResult.failure);
+    });
   const flushPendingHaltWrites = (lookupId?: string) =>
     Effect.gen(function* () {
       const targets = lookupId
@@ -611,24 +640,8 @@ export function makeAccountPairing(input: {
           : []
         : [...pendingHaltWrites.entries()];
       for (const [id, pending] of targets) {
-        const haltFlagResult = yield* Effect.result(
-          store.recordUpgradeHalt ? sql(store.recordUpgradeHalt(id, now())) : Effect.void
-        );
-        const batchResult = yield* Effect.result(
-          addJoinedAll([
-            ...[...pending.entries()].map(([genesisHex, wsId]) => ({
-              lookupId: WORKSPACE_HALT_SCOPE,
-              workspaceId: `halt:${genesisHex}:${wsId}`,
-            })),
-            ...[...pending.entries()].map(([genesisHex, wsId]) => ({
-              lookupId: id,
-              workspaceId: `halt:${genesisHex}:${wsId}`,
-            })),
-          ])
-        );
-        if (Result.isSuccess(haltFlagResult) && Result.isSuccess(batchResult)) {
-          pendingHaltWrites.delete(id);
-        }
+        const result = yield* Effect.result(writeHaltAtomically(id, pending));
+        if (Result.isSuccess(result)) pendingHaltWrites.delete(id);
       }
     });
   const persistHaltBatch = (
@@ -644,27 +657,35 @@ export function makeAccountPairing(input: {
       }
       pendingHaltWrites.set(lookupId, pending);
       markHaltedInMemory(lookupId);
-      const haltFlagResult = yield* Effect.result(
-        store.recordUpgradeHalt ? sql(store.recordUpgradeHalt(lookupId, now())) : Effect.void
-      );
-      const batchResult = yield* Effect.result(
-        addJoinedAll([
-          ...[...pending.entries()].map(([genesisHex, wsId]) => ({
-            lookupId: WORKSPACE_HALT_SCOPE,
-            workspaceId: `halt:${genesisHex}:${wsId}`,
-          })),
-          ...[...pending.entries()].map(([genesisHex, wsId]) => ({
-            lookupId,
-            workspaceId: `halt:${genesisHex}:${wsId}`,
-          })),
-        ])
-      );
-      if (Result.isSuccess(haltFlagResult) && Result.isSuccess(batchResult)) {
-        pendingHaltWrites.delete(lookupId);
-        return;
+      yield* writeHaltAtomically(lookupId, pending);
+      pendingHaltWrites.delete(lookupId);
+    });
+  const preserveHaltedWorkspacesBeforeCancel = (row: RequestRow) =>
+    Effect.gen(function* () {
+      if (!(yield* isHalted(row.lookup_id, row.request))) return;
+      const decoded = decodePairingRequest(row.request);
+      if (Result.isFailure(decoded)) return;
+      const entries = yield* sql(joinedSet(row.lookup_id));
+      if (parseHaltEntries(entries).byGenesis.size > 0) return;
+      const joinedGeneses = new Set<string>();
+      for (const entry of entries) {
+        if (entry.startsWith('genesis:') && entry.length > 73 && entry[72] === ':') {
+          joinedGeneses.add(entry.slice(8, 72));
+        }
       }
-      if (Result.isFailure(batchResult)) return yield* Effect.fail(batchResult.failure);
-      if (Result.isFailure(haltFlagResult)) return yield* Effect.fail(haltFlagResult.failure);
+      const workspaceHalts = yield* persistedWorkspaceHalts();
+      const toPersist: { lookupId: string; workspaceId: string }[] = [];
+      for (const item of decoded.success.rows) {
+        const genesisHex = hex(item.genesis);
+        if (joinedGeneses.has(genesisHex) || workspaceHalts.byGenesis.has(genesisHex)) continue;
+        const wsId = listedByGenesis.get(genesisHex)?.workspaceId ?? genesisHex;
+        inMemoryWorkspaceHalts.set(genesisHex, wsId);
+        toPersist.push({
+          lookupId: WORKSPACE_HALT_SCOPE,
+          workspaceId: `halt:${genesisHex}:${wsId}`,
+        });
+      }
+      if (toPersist.length > 0) yield* addJoinedAll(toPersist);
     });
   const isHalted = (lookupId: string, requestBytes?: Uint8Array) =>
     Effect.gen(function* () {
@@ -1030,7 +1051,10 @@ export function makeAccountPairing(input: {
     }
     if (current && open && options.preserveExisting)
       return yield* Effect.fail(fail('pairing-elsewhere'));
-    if (current && open) yield* settle(current.lookup_id, 'requester', 'cancelled');
+    if (current && open) {
+      yield* preserveHaltedWorkspacesBeforeCancel(current);
+      yield* settle(current.lookup_id, 'requester', 'cancelled');
+    }
     const secret =
       options.pairingString === undefined ? random(16) : yield* parseCode(options.pairingString);
     const prepared = yield* Effect.onExit(
@@ -1403,8 +1427,10 @@ export function makeAccountPairing(input: {
       row &&
       (!options || row.lookup_id === options.expectedLookupId) &&
       !(yield* terminal(row.lookup_id))
-    )
+    ) {
+      yield* preserveHaltedWorkspacesBeforeCancel(row);
       yield* settle(row.lookup_id, 'requester', 'cancelled');
+    }
   });
 
   // ----- Approving device -----

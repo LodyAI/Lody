@@ -191,6 +191,21 @@ export function makeIndexedDbAccountPairingStore(options: {
         };
         return () => undefined;
       }),
+    recordUpgradeHaltWithEntries: (lookupId, at, entries) =>
+      transact(['terminal', 'joined'], 'readwrite', (tx) => {
+        const terminalStore = tx.objectStore('terminal');
+        const key = `upgrade:${lookupId}`;
+        const existing = terminalStore.get(key);
+        existing.onsuccess = () => {
+          if (!existing.result)
+            terminalStore.add({ lookupId: key, role: 'requester', state: 'upgrade', at });
+        };
+        const joinedStore = tx.objectStore('joined');
+        for (const entry of entries) {
+          joinedStore.put({ lookupId: entry.lookupId, workspaceId: entry.workspaceId });
+        }
+        return () => undefined;
+      }),
     latestRequest: () =>
       transact(['requests'], 'readonly', (tx) => {
         const cursor = tx.objectStore('requests').openCursor(null, 'prev');

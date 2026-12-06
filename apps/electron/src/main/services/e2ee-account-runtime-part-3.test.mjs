@@ -2550,3 +2550,54 @@ void test('desktop account pairing host recovers locally activated sibling on co
     [{ workspaceId: f.workspaceId, genesisHex }]
   )
 })
+
+void test('SQLite pairing store retries through brief cross-connection write lock and atomically persists upgrade halt with workspace entries', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeSqliteAccountPairingStore } = await import('./e2ee-account-pairing.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-busy-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'account-pairing.sqlite')
+  const db1 = new DatabaseSync(dbPath)
+  const store1 = makeSqliteAccountPairingStore(db1)
+  const lockDb = new DatabaseSync(dbPath)
+  t.after(() => {
+    try {
+      lockDb.close()
+    } catch {}
+    try {
+      db1.close()
+    } catch {}
+  })
+
+  const lookupId = 'ab'.repeat(16)
+  const entryA = `halt:${'11'.repeat(32)}:ws-a`
+  const entryB = `halt:${'22'.repeat(32)}:ws-b`
+  lockDb.exec('BEGIN IMMEDIATE')
+  const releaseTimer = setTimeout(() => {
+    lockDb.exec('COMMIT')
+  }, 60)
+  t.after(() => clearTimeout(releaseTimer))
+
+  await Effect.runPromise(
+    store1.recordUpgradeHaltWithEntries(lookupId, 1_700_000_000_000, [
+      { lookupId: 'upgrade-halt:workspace', workspaceId: entryA },
+      { lookupId: 'upgrade-halt:workspace', workspaceId: entryB },
+      { lookupId, workspaceId: entryA },
+      { lookupId, workspaceId: entryB }
+    ])
+  )
+
+  const db2 = new DatabaseSync(dbPath)
+  t.after(() => db2.close())
+  const store2 = makeSqliteAccountPairingStore(db2)
+  assert.equal(await Effect.runPromise(store2.isUpgradeHalted(lookupId)), true)
+  const scopeEntries = await Effect.runPromise(store2.joined('upgrade-halt:workspace'))
+  assert.equal(scopeEntries.has(entryA), true)
+  assert.equal(scopeEntries.has(entryB), true)
+  const requestEntries = await Effect.runPromise(store2.joined(lookupId))
+  assert.equal(requestEntries.has(entryA), true)
+  assert.equal(requestEntries.has(entryB), true)
+})

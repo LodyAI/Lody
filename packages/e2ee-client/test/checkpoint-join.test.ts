@@ -4423,12 +4423,19 @@ describe('checkpoint joins for member invitations and account pairing', () => {
     expect(coldSelectB.lookupId).toBe(started.lookupId);
     expect(coldSubmitCalls).toBe(0);
 
+    await Effect.runPromise(
+      coldAfterRollback.cancelAccountPairing({ expectedLookupId: started.lookupId })
+    );
+    const coldSelectBAfterCancel = await Effect.runPromise(
+      coldAfterRollback.requestAccountPairing({ workspaceId: 'ws-b' })
+    );
+    expect(coldSelectBAfterCancel.status).toBe('upgrade-required');
+    expect(coldSubmitCalls).toBe(0);
+
     const immediateRetryB = await Effect.runPromise(
       pairing.requestAccountPairing({ workspaceId: 'ws-b' })
     );
     expect(immediateRetryB.status).toBe('upgrade-required');
-    expect(batchCalls).toHaveLength(2);
-    expect(batchCalls[1]).toHaveLength(4);
     expect(joinedByLookup.get('upgrade-halt:workspace')?.has(`halt:${toHex(genesisA)}:ws-a`)).toBe(
       true
     );
