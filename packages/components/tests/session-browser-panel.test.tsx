@@ -289,6 +289,10 @@ describe('SessionBrowserPanel controller', () => {
     (
       globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
     ).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(null, { status: 404 }))
+    );
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -304,6 +308,7 @@ describe('SessionBrowserPanel controller', () => {
     clearSessionBrowserResumeState(session.id);
     clearSessionBrowserResumeState(secondSession.id);
     clearManagedPreviewFrame(session.id);
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
@@ -1481,5 +1486,83 @@ describe('SessionBrowserPanel controller', () => {
       ttlMs,
     });
     expect(entries).toEqual([]);
+  });
+
+  it('verifies and renews a live Quick Tunnel directly via /__lody_preview_health with zero status RPCs', async () => {
+    vi.useFakeTimers();
+    const cleanConnection: PreviewConnection = {
+      ...remoteConnection,
+      publicUrl: 'https://fast-preview.trycloudflare.com/',
+    };
+    const healthCalls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        healthCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            endpointId: cleanConnection.endpointId,
+            expiresAt: Date.now() + 3_600_000,
+          }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }
+        );
+      })
+    );
+    const testRuntime = createRuntime({ preview: { connection: cleanConnection } });
+    const rendered = await renderPanel(testRuntime.runtime);
+
+    expect(testRuntime.requestSessionPreviewStatus).not.toHaveBeenCalled();
+    expect(healthCalls).toEqual(['https://fast-preview.trycloudflare.com/__lody_preview_health']);
+    expect(
+      rendered.querySelector('[data-testid="managed-preview"]')?.getAttribute('data-viewer-url')
+    ).toBe('https://fast-preview.trycloudflare.com/dashboard?mode=dev');
+
+    await nextStatus();
+    expect(testRuntime.requestSessionPreviewStatus).not.toHaveBeenCalled();
+    expect(healthCalls).toEqual([
+      'https://fast-preview.trycloudflare.com/__lody_preview_health',
+      'https://fast-preview.trycloudflare.com/__lody_preview_health?renew=1',
+    ]);
+  });
+
+  it('preloads an active preview directly via /__lody_preview_health without status RPC', async () => {
+    const cleanConnection: PreviewConnection = {
+      ...remoteConnection,
+      publicUrl: 'https://preload-fast.trycloudflare.com/',
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              endpointId: cleanConnection.endpointId,
+              expiresAt: Date.now() + 3_600_000,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+      )
+    );
+    const { runtime, requestSessionPreviewStatus } = createRuntime({
+      preview: { ...reportedPreview, connection: cleanConnection },
+    });
+    const mounted = await renderPreload(runtime);
+    try {
+      await mounted.render({ ...reportedPreview, connection: cleanConnection });
+      expect(requestSessionPreviewStatus).not.toHaveBeenCalled();
+      const frame = document.querySelector('[data-lody-preview-preload] iframe');
+      expect(frame?.isConnected).toBe(true);
+      expect(frame?.getAttribute('src')).toBe(
+        'https://preload-fast.trycloudflare.com/dashboard?mode=dev'
+      );
+    } finally {
+      mounted.restore();
+    }
   });
 });

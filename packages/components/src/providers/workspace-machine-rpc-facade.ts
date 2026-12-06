@@ -80,6 +80,7 @@ import {
   machineSupportsPiExtensions,
   machineSupportsSubagentCancellation,
   machineSupportsIosSimulatorProtocol,
+  machineSupportsDirectWebPreviewControl,
   machineSupportsPreviewControlProtocol,
   IosSimulatorResponseSchema,
   type IosSimulatorCommand,
@@ -1372,11 +1373,61 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       throw new Error(protectedPreviewControlDeniedMessage());
   };
 
+  const previewRuntimeNonceByMachine = new Map<MachineId, string>();
+  const previewRuntimeNonceInFlight = new Map<MachineId, Promise<string>>();
+
+  const getPreviewRuntimeNonce = async (
+    machineId: MachineId,
+    options?: { forceRefresh?: boolean }
+  ): Promise<{ runtimeNonce: string; fromCache: boolean }> => {
+    if (!options?.forceRefresh) {
+      const cached = previewRuntimeNonceByMachine.get(machineId);
+      if (cached) return { runtimeNonce: cached, fromCache: true };
+    } else {
+      previewRuntimeNonceByMachine.delete(machineId);
+    }
+    let inFlight = previewRuntimeNonceInFlight.get(machineId);
+    if (!inFlight) {
+      inFlight = (async () => {
+        const status = await (
+          await getMachineRpcClient(machineId)
+        ).requestPreviewControl({ timeoutMs: 15_000 });
+        if (!status) {
+          throw new Error('The machine did not respond to preview control authorization in time.');
+        }
+        if (!status.success || !status.runtimeNonce) {
+          throw new Error(
+            status.error ?? 'The machine did not provide preview control authorization.'
+          );
+        }
+        previewRuntimeNonceByMachine.set(machineId, status.runtimeNonce);
+        return status.runtimeNonce;
+      })().finally(() => {
+        if (previewRuntimeNonceInFlight.get(machineId) === inFlight) {
+          previewRuntimeNonceInFlight.delete(machineId);
+        }
+      });
+      previewRuntimeNonceInFlight.set(machineId, inFlight);
+    }
+    return { runtimeNonce: await inFlight, fromCache: false };
+  };
+
+  const isPreviewRuntimeChanged = (
+    response: { success?: boolean; message?: string; error?: string } | null | undefined
+  ): boolean =>
+    Boolean(
+      response &&
+      response.success === false &&
+      (response.message?.includes('Preview runtime changed') ||
+        response.error?.includes('Preview runtime changed'))
+    );
+
   const previewProof = async (
     machineId: MachineId,
     sessionId: SessionId,
     requesterUserId: string,
-    operation: PreviewControlOperation
+    operation: PreviewControlOperation,
+    options?: { forceRefresh?: boolean }
   ) => {
     if (
       !machineSupportsPreviewControlProtocol({
@@ -1385,25 +1436,39 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     ) {
       throw new Error('Update this machine to manage remote previews.');
     }
-    const status = await (
-      await getMachineRpcClient(machineId)
-    ).requestPreviewControl({ timeoutMs: 15_000 });
-    if (!status?.success || !status.runtimeNonce)
-      throw new Error(
-        status?.error ?? 'The machine did not provide preview control authorization.'
-      );
-    return mintPreviewControlProof(
+    const { runtimeNonce, fromCache } = await getPreviewRuntimeNonce(machineId, options);
+    const proof = await mintPreviewControlProof(
       {
         workspaceId,
         machineId,
         sessionId,
         requesterUserId,
         operation,
-        runtimeNonce: status.runtimeNonce,
+        runtimeNonce,
         requestId: crypto.randomUUID(),
       },
       deps.getSessionToken?.() ?? null
     );
+    return { proof, fromCache };
+  };
+
+  const runWithPreviewProof = async <
+    TResponse extends { success?: boolean; message?: string; error?: string } | null,
+  >(
+    machineId: MachineId,
+    sessionId: SessionId,
+    requesterUserId: string,
+    operation: PreviewControlOperation,
+    execute: (proof: Awaited<ReturnType<typeof mintPreviewControlProof>>) => Promise<TResponse>
+  ): Promise<TResponse> => {
+    const first = await previewProof(machineId, sessionId, requesterUserId, operation);
+    const response = await execute(first.proof);
+    if (!first.fromCache || !isPreviewRuntimeChanged(response)) return response;
+    previewRuntimeNonceByMachine.delete(machineId);
+    const refreshed = await previewProof(machineId, sessionId, requesterUserId, operation, {
+      forceRefresh: true,
+    });
+    return await execute(refreshed.proof);
   };
 
   const requestSessionAutomationControl = async (
@@ -1507,21 +1572,43 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (!response.ok) throw new Error(response.error);
         return response.result as SessionPreviewCreateResponse;
       }
-      return await (
-        await getMachineRpcClient(machineId)
-      ).requestSessionPreviewCreate({
+      const capabilities = {
+        protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId),
+      };
+      if (machineSupportsDirectWebPreviewControl(capabilities)) {
+        return await (
+          await getMachineRpcClient(machineId)
+        ).requestSessionPreviewCreate({
+          sessionId,
+          requestedByUserId,
+          target,
+          approval,
+          restart: options?.restart,
+          timeoutMs: options?.timeoutMs ?? DEFAULT_PREVIEW_CREATE_TIMEOUT_MS,
+        });
+      }
+      return await runWithPreviewProof(
+        machineId,
         sessionId,
         requestedByUserId,
-        proof: await previewProof(machineId, sessionId, requestedByUserId, {
+        {
           action: 'create',
           target,
           restart: options?.restart ?? false,
-        }),
-        target,
-        approval,
-        restart: options?.restart,
-        timeoutMs: options?.timeoutMs ?? DEFAULT_PREVIEW_CREATE_TIMEOUT_MS,
-      });
+        },
+        async (proof) =>
+          await (
+            await getMachineRpcClient(machineId)
+          ).requestSessionPreviewCreate({
+            sessionId,
+            requestedByUserId,
+            proof,
+            target,
+            approval,
+            restart: options?.restart,
+            timeoutMs: options?.timeoutMs ?? DEFAULT_PREVIEW_CREATE_TIMEOUT_MS,
+          })
+      );
     } catch (error) {
       return {
         type: 'session/preview-create_response',
@@ -1679,17 +1766,36 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (!response.ok) throw new Error(response.error);
         return response.result as SessionPreviewStatusResponse;
       }
-      return await (
-        await getMachineRpcClient(machineId)
-      ).requestSessionPreviewStatus({
+      const capabilities = {
+        protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId),
+      };
+      if (machineSupportsDirectWebPreviewControl(capabilities)) {
+        return await (
+          await getMachineRpcClient(machineId)
+        ).requestSessionPreviewStatus({
+          sessionId,
+          requestedByUserId,
+          ...options,
+        });
+      }
+      return await runWithPreviewProof(
+        machineId,
         sessionId,
         requestedByUserId,
-        ...options,
-        proof: await previewProof(machineId, sessionId, requestedByUserId, {
+        {
           action: 'status',
           renewEndpointId: options?.renewEndpointId,
-        }),
-      });
+        },
+        async (proof) =>
+          await (
+            await getMachineRpcClient(machineId)
+          ).requestSessionPreviewStatus({
+            sessionId,
+            requestedByUserId,
+            ...options,
+            proof,
+          })
+      );
     } catch (error) {
       return {
         type: 'session/preview-status_response',
@@ -1775,20 +1881,27 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       );
       let response: Awaited<ReturnType<LoroStreamsMachineRpcClient['requestIosSimulatorControl']>>;
       try {
-        response = await (
-          await getMachineRpcClient(machineId)
-        ).requestIosSimulatorControl({
+        response = await runWithPreviewProof(
+          machineId,
           sessionId,
           requestedByUserId,
-          command,
-          responseRecipient,
-          proof: await previewProof(machineId, sessionId, requestedByUserId, {
+          {
             action: 'ios-simulator',
             command,
             responseKey: responseRecipient.publicKey,
-          }),
-          timeoutMs,
-        });
+          },
+          async (proof) =>
+            await (
+              await getMachineRpcClient(machineId)
+            ).requestIosSimulatorControl({
+              sessionId,
+              requestedByUserId,
+              command,
+              responseRecipient,
+              proof,
+              timeoutMs,
+            })
+        );
       } finally {
         responseRecipient.dispose();
       }
@@ -1878,20 +1991,27 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         ReturnType<LoroStreamsMachineRpcClient['requestAndroidEmulatorControl']>
       >;
       try {
-        response = await (
-          await getMachineRpcClient(machineId)
-        ).requestAndroidEmulatorControl({
+        response = await runWithPreviewProof(
+          machineId,
           sessionId,
           requestedByUserId,
-          command,
-          responseRecipient,
-          proof: await previewProof(machineId, sessionId, requestedByUserId, {
+          {
             action: 'android-emulator',
             command,
             responseKey: responseRecipient.publicKey,
-          }),
-          timeoutMs,
-        });
+          },
+          async (proof) =>
+            await (
+              await getMachineRpcClient(machineId)
+            ).requestAndroidEmulatorControl({
+              sessionId,
+              requestedByUserId,
+              command,
+              responseRecipient,
+              proof,
+              timeoutMs,
+            })
+        );
       } finally {
         responseRecipient.dispose();
       }
@@ -1951,19 +2071,39 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         if (!response.ok) throw new Error(response.error);
         return response.result as SessionPreviewRevokeResponse;
       }
-      return await (
-        await getMachineRpcClient(machineId)
-      ).requestSessionPreviewRevoke({
+      const capabilities = {
+        protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId),
+      };
+      if (!stopProcess && machineSupportsDirectWebPreviewControl(capabilities)) {
+        return await (
+          await getMachineRpcClient(machineId)
+        ).requestSessionPreviewRevoke({
+          sessionId,
+          requestedByUserId,
+          reason: options?.reason,
+          timeoutMs: options?.timeoutMs ?? 30_000,
+        });
+      }
+      return await runWithPreviewProof(
+        machineId,
         sessionId,
         requestedByUserId,
-        proof: await previewProof(machineId, sessionId, requestedByUserId, {
+        {
           action: 'revoke',
           ...(stopProcess ? { stopProcess: true } : {}),
-        }),
-        reason: options?.reason,
-        ...(stopProcess ? { stopProcess: true } : {}),
-        timeoutMs: options?.timeoutMs ?? 30_000,
-      });
+        },
+        async (proof) =>
+          await (
+            await getMachineRpcClient(machineId)
+          ).requestSessionPreviewRevoke({
+            sessionId,
+            requestedByUserId,
+            proof,
+            reason: options?.reason,
+            ...(stopProcess ? { stopProcess: true } : {}),
+            timeoutMs: options?.timeoutMs ?? 30_000,
+          })
+      );
     } catch (error) {
       return {
         type: 'session/preview-revoke_response',

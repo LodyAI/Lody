@@ -1,4 +1,12 @@
 import { Buffer } from 'node:buffer';
+import type { IncomingHttpHeaders } from 'node:http';
+import { promisify } from 'node:util';
+import {
+  brotliDecompress as brotliDecompressCb,
+  gunzip as gunzipCb,
+  inflate as inflateCb,
+  inflateRaw as inflateRawCb,
+} from 'node:zlib';
 import {
   VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT,
   removePreviewQueryParamFromSearch,
@@ -11,10 +19,16 @@ import {
   VISUAL_ANNOTATION_RUNTIME_RESPONSE_VERSION,
 } from './preview-tunnel-readiness';
 
+const gunzipAsync = promisify(gunzipCb);
+const brotliDecompressAsync = promisify(brotliDecompressCb);
+const inflateAsync = promisify(inflateCb);
+const inflateRawAsync = promisify(inflateRawCb);
+
 type LocalPreviewRequestHeaderOptions = {
   localOrigin: URL;
   previewOrigin: URL;
   localPreviewTokenQueryParam: string;
+  visualAnnotation?: boolean;
 };
 
 const HTTP_HOP_BY_HOP_HEADERS = new Set([
@@ -46,12 +60,7 @@ const LOCAL_WEBSOCKET_HEADER_EXCLUSIONS = new Set([
   'sec-websocket-version',
 ]);
 
-const LOCAL_PREVIEW_REQUEST_HEADER_EXCLUSIONS = new Set([
-  ...HTTP_HOP_BY_HOP_HEADERS,
-  'if-modified-since',
-  'if-none-match',
-  'referer',
-]);
+const LOCAL_PREVIEW_REQUEST_HEADER_EXCLUSIONS = new Set([...HTTP_HOP_BY_HOP_HEADERS, 'referer']);
 
 const LOCAL_RESPONSE_HEADER_EXCLUSIONS = new Set([
   ...HTTP_HOP_BY_HOP_HEADERS,
@@ -61,6 +70,24 @@ const LOCAL_RESPONSE_HEADER_EXCLUSIONS = new Set([
 
 const VISUAL_ANNOTATION_INJECTED_MARKER = 'data-lody-visual-annotation-runtime';
 const LOCAL_PREVIEW_ACCEPT_ENCODING = 'identity';
+const SUPPORTED_UPSTREAM_ENCODINGS = new Set(['gzip', 'deflate', 'br']);
+
+const COMPRESSIBLE_CONTENT_TYPES = new Set([
+  'application/javascript',
+  'application/x-javascript',
+  'application/ecmascript',
+  'application/json',
+  'application/xml',
+  'application/xhtml+xml',
+  'application/wasm',
+  'application/manifest+json',
+  'image/svg+xml',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+  'font/ttf',
+  'font/otf',
+  'application/vnd.ms-fontobject',
+]);
 
 const containsControlCharacter = (value: string): boolean => {
   for (let index = 0; index < value.length; index += 1) {
@@ -159,6 +186,95 @@ function getHeaderValue(headers: HeaderEntry[], headerName: string): string | nu
   return entry?.[1] ?? null;
 }
 
+function parseAcceptedEncodings(headerValue: string | undefined | null): Map<string, number> {
+  const result = new Map<string, number>();
+  if (!headerValue) return result;
+  for (const rawPart of headerValue.split(',')) {
+    const parts = rawPart
+      .trim()
+      .toLowerCase()
+      .split(';')
+      .map((part) => part.trim());
+    const encoding = parts[0];
+    if (!encoding) continue;
+    let q = 1;
+    for (let i = 1; i < parts.length; i += 1) {
+      const param = parts[i];
+      if (param?.startsWith('q=')) {
+        const parsed = Number.parseFloat(param.slice(2));
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    result.set(encoding, q);
+  }
+  return result;
+}
+
+export function clientAcceptsGzip(acceptEncoding: string | undefined | null): boolean {
+  const parsed = parseAcceptedEncodings(acceptEncoding);
+  const gzipQ = parsed.get('gzip');
+  if (gzipQ !== undefined) return gzipQ > 0;
+  const xGzipQ = parsed.get('x-gzip');
+  if (xGzipQ !== undefined) return xGzipQ > 0;
+  const wildcardQ = parsed.get('*');
+  return wildcardQ !== undefined && wildcardQ > 0;
+}
+
+function filterUpstreamAcceptEncoding(acceptEncoding: string | null): string {
+  if (!acceptEncoding) return LOCAL_PREVIEW_ACCEPT_ENCODING;
+  const parsed = parseAcceptedEncodings(acceptEncoding);
+  const supported: string[] = [];
+  for (const [encoding, q] of parsed) {
+    if (q > 0 && SUPPORTED_UPSTREAM_ENCODINGS.has(encoding)) {
+      supported.push(encoding);
+    }
+  }
+  return supported.length > 0 ? supported.join(', ') : LOCAL_PREVIEW_ACCEPT_ENCODING;
+}
+
+export function isCompressibleContentType(contentType: string | undefined): boolean {
+  if (!contentType) return false;
+  const mime = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (!mime || mime === 'text/event-stream') return false;
+  if (mime.startsWith('text/')) return true;
+  if (COMPRESSIBLE_CONTENT_TYPES.has(mime)) return true;
+  return mime.endsWith('+json') || mime.endsWith('+xml');
+}
+
+export function normalizePreviewCacheControl(
+  value: string | undefined,
+  options: { isRemote: boolean; isInjectedHtml?: boolean }
+): string | undefined {
+  if (options.isInjectedHtml) {
+    return 'no-store';
+  }
+  const trimmed = value?.trim();
+  if (!trimmed) {
+    return options.isRemote ? 'private' : undefined;
+  }
+  if (!options.isRemote) {
+    return trimmed;
+  }
+  const directives = trimmed
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  let hasPrivateOrNoStore = false;
+  const filtered: string[] = [];
+  for (const directive of directives) {
+    const key = directive.split('=', 1)[0]?.trim().toLowerCase() ?? '';
+    if (key === 'public') continue;
+    if (key === 'private' || key === 'no-store') {
+      hasPrivateOrNoStore = true;
+    }
+    filtered.push(directive);
+  }
+  if (!hasPrivateOrNoStore) {
+    filtered.unshift('private');
+  }
+  return filtered.join(', ');
+}
+
 function rewriteLocalPreviewReferer(
   referer: string,
   options: LocalPreviewRequestHeaderOptions
@@ -202,40 +318,49 @@ function rewriteLocalRedirectLocation(value: string, requestUrl: URL, previewOri
 }
 
 function canInjectVisualAnnotationRuntime(response: Response, method: string): boolean {
-  if (method === 'HEAD' || response.body === null) {
+  if (
+    method === 'HEAD' ||
+    response.status === 204 ||
+    response.status === 205 ||
+    response.status === 304 ||
+    response.body === null
+  ) {
     return false;
   }
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
-  if (!contentType.includes('text/html')) {
-    return false;
-  }
-  return true;
+  return contentType.includes('text/html');
 }
 
-export async function maybeInjectVisualAnnotationRuntime(
-  response: Response,
-  method: string,
+export function isInjectableHtmlStatusAndHeaders(
+  statusCode: number | undefined,
+  contentType: string | undefined,
+  method: string
+): boolean {
+  if (
+    method === 'HEAD' ||
+    statusCode === 204 ||
+    statusCode === 205 ||
+    statusCode === 304 ||
+    (statusCode !== undefined && statusCode >= 100 && statusCode < 200)
+  ) {
+    return false;
+  }
+  return (contentType?.toLowerCase() ?? '').includes('text/html');
+}
+
+function injectVisualAnnotationScript(
+  decodedBody: Buffer,
   maxResponseBodyBytes: number
-): Promise<{ body: Uint8Array; runtimeInjected: boolean } | null> {
-  if (!canInjectVisualAnnotationRuntime(response, method)) {
-    return null;
-  }
-  const responseBody = await readResponseBodyBytesWithinLimit(response, maxResponseBodyBytes);
-  const html = Buffer.from(responseBody).toString('utf8');
-  // Node's fetch transparently decodes compressed responses but preserves the
-  // original content-encoding header. If a non-fetch Response still contains
-  // encoded bytes, do not append JS to binary data.
-  if (response.headers.has('content-encoding') && !looksLikeDecodedHtml(html)) {
-    throw new Error('Preview HTML response was not decoded by the HTTP client.');
-  }
+): { body: Buffer; runtimeInjected: boolean } {
+  const html = decodedBody.toString('utf8');
   if (html.includes(VISUAL_ANNOTATION_INJECTED_MARKER)) {
-    return { body: responseBody, runtimeInjected: true };
+    return { body: decodedBody, runtimeInjected: true };
   }
   const scriptTag = `<script ${VISUAL_ANNOTATION_INJECTED_MARKER}="true">\n${escapeHtmlScriptContent(
     VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT
   )}\n</script>`;
   const lowerHtml = html.toLowerCase();
-  let injectedHtml: Uint8Array;
+  let injectedHtml: Buffer;
   const bodyCloseIndex = lowerHtml.lastIndexOf('</body>');
   if (bodyCloseIndex >= 0) {
     injectedHtml = Buffer.from(
@@ -253,9 +378,98 @@ export async function maybeInjectVisualAnnotationRuntime(
   }
   if (injectedHtml.byteLength > maxResponseBodyBytes) {
     // Optional instrumentation must not reject an otherwise valid response.
-    return { body: responseBody, runtimeInjected: false };
+    return { body: decodedBody, runtimeInjected: false };
   }
   return { body: injectedHtml, runtimeInjected: true };
+}
+
+function isZlibSizeLimitError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = 'code' in error && typeof error.code === 'string' ? error.code : undefined;
+  return (
+    code === 'ERR_BUFFER_TOO_LARGE' ||
+    error instanceof RangeError ||
+    /Cannot create a Buffer larger than/i.test(error.message)
+  );
+}
+
+async function decodeEncodedHtmlBuffer(
+  rawBody: Buffer,
+  contentEncoding: string | undefined,
+  maxResponseBodyBytes: number
+): Promise<{ decoded: Buffer; supported: boolean }> {
+  const encoding = contentEncoding?.trim().toLowerCase() ?? '';
+  if (!encoding || encoding === 'identity') {
+    return { decoded: rawBody, supported: true };
+  }
+  try {
+    if (encoding === 'gzip' || encoding === 'x-gzip') {
+      const decoded = await gunzipAsync(rawBody, { maxOutputLength: maxResponseBodyBytes });
+      return { decoded, supported: true };
+    }
+    if (encoding === 'br') {
+      const decoded = await brotliDecompressAsync(rawBody, {
+        maxOutputLength: maxResponseBodyBytes,
+      });
+      return { decoded, supported: true };
+    }
+    if (encoding === 'deflate') {
+      try {
+        const decoded = await inflateAsync(rawBody, { maxOutputLength: maxResponseBodyBytes });
+        return { decoded, supported: true };
+      } catch (inflateError) {
+        if (isZlibSizeLimitError(inflateError)) throw inflateError;
+        const decoded = await inflateRawAsync(rawBody, { maxOutputLength: maxResponseBodyBytes });
+        return { decoded, supported: true };
+      }
+    }
+  } catch (error) {
+    if (isZlibSizeLimitError(error)) {
+      throw new Error(`Preview response exceeds ${maxResponseBodyBytes} byte limit`);
+    }
+    throw error;
+  }
+  return { decoded: rawBody, supported: false };
+}
+
+export async function injectVisualAnnotationIntoHtmlBuffer(
+  rawBody: Buffer,
+  contentEncoding: string | undefined,
+  maxResponseBodyBytes: number
+): Promise<{ body: Buffer; runtimeInjected: boolean; keepOriginalEncoding: boolean }> {
+  const { decoded, supported } = await decodeEncodedHtmlBuffer(
+    rawBody,
+    contentEncoding,
+    maxResponseBodyBytes
+  );
+  if (!supported) {
+    return { body: rawBody, runtimeInjected: false, keepOriginalEncoding: true };
+  }
+  if (decoded.byteLength > maxResponseBodyBytes) {
+    throw new Error(`Preview response exceeds ${maxResponseBodyBytes} byte limit`);
+  }
+  const result = injectVisualAnnotationScript(decoded, maxResponseBodyBytes);
+  return { ...result, keepOriginalEncoding: false };
+}
+
+export async function maybeInjectVisualAnnotationRuntime(
+  response: Response,
+  method: string,
+  maxResponseBodyBytes: number
+): Promise<{ body: Uint8Array; runtimeInjected: boolean } | null> {
+  if (!canInjectVisualAnnotationRuntime(response, method)) {
+    return null;
+  }
+  const responseBody = await readResponseBodyBytesWithinLimit(response, maxResponseBodyBytes);
+  const buffer = Buffer.from(responseBody.buffer, responseBody.byteOffset, responseBody.byteLength);
+  const html = buffer.toString('utf8');
+  // Node's fetch transparently decodes compressed responses but preserves the
+  // original content-encoding header. If a non-fetch Response still contains
+  // encoded bytes, do not append JS to binary data.
+  if (response.headers.has('content-encoding') && !looksLikeDecodedHtml(html)) {
+    throw new Error('Preview HTML response was not decoded by the HTTP client.');
+  }
+  return injectVisualAnnotationScript(buffer, maxResponseBodyBytes);
 }
 
 function looksLikeDecodedHtml(value: string): boolean {
@@ -268,11 +482,12 @@ export function buildLocalPreviewRequestHeaders(
 ): Headers {
   const proxyHeaders = new Headers(stripLocalPreviewRequestHeaders(headers));
   const fetchMode = proxyHeaders.get('sec-fetch-mode');
+  const fetchDest = proxyHeaders.get('sec-fetch-dest');
+  const accept = proxyHeaders.get('accept') ?? '';
   if (fetchMode === 'navigate' || fetchMode === 'nested-navigate') {
-    // Node fetch replaces navigation mode with "cors". Forwarding the browser's
-    // cross-site metadata alongside that mode makes Astro reject an otherwise
-    // permitted iframe navigation. Treat this hop as a server-side navigation
-    // fetch, while retaining metadata on subresources and cross-site Origin.
+    // Strip cross-site navigation metadata when proxying an iframe navigation so
+    // frameworks like Astro do not reject an otherwise permitted iframe load,
+    // while retaining metadata on subresources and cross-site Origin.
     for (const name of ['sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-fetch-user']) {
       proxyHeaders.delete(name);
     }
@@ -293,10 +508,20 @@ export function buildLocalPreviewRequestHeaders(
       proxyHeaders.set('referer', rewrittenReferer);
     }
   }
-  // Most local dev servers honor this and return plain HTML, which keeps the
-  // annotation runtime injectable. Node fetch also decodes gzip/br bodies for
-  // servers that ignore it, but avoiding compression is the safer fast path.
-  proxyHeaders.set('accept-encoding', LOCAL_PREVIEW_ACCEPT_ENCODING);
+  const likelyHtmlDocument =
+    fetchDest === 'document' ||
+    fetchDest === 'iframe' ||
+    accept.toLowerCase().includes('text/html');
+  if (options?.visualAnnotation !== false && likelyHtmlDocument) {
+    // Ask the local dev server for plain HTML on document navigations to skip
+    // unnecessary compression before visual annotation injection.
+    proxyHeaders.set('accept-encoding', LOCAL_PREVIEW_ACCEPT_ENCODING);
+  } else {
+    proxyHeaders.set(
+      'accept-encoding',
+      filterUpstreamAcceptEncoding(proxyHeaders.get('accept-encoding'))
+    );
+  }
   return proxyHeaders;
 }
 
@@ -396,6 +621,47 @@ export function rewritePreviewSetCookie(value: string, prefix: string): string |
     'SameSite=None',
     'Partitioned',
   ].join('; ');
+}
+
+export function incomingHeadersToResponseEntries(
+  headers: IncomingHttpHeaders,
+  options?: {
+    requestUrl: URL;
+    previewOrigin: URL;
+    stripEncodingAndLength?: boolean;
+  }
+): HeaderEntry[] {
+  const responseHeaders: HeaderEntry[] = [];
+  const stripEncoding = options?.stripEncodingAndLength ?? false;
+  for (const [name, rawValue] of Object.entries(headers)) {
+    if (rawValue === undefined) continue;
+    const lowerName = name.toLowerCase();
+    if (lowerName === 'set-cookie') {
+      const cookies = Array.isArray(rawValue) ? rawValue : [rawValue];
+      for (const cookie of cookies) {
+        responseHeaders.push(['set-cookie', cookie]);
+      }
+      continue;
+    }
+    if (
+      LOCAL_RESPONSE_HEADER_EXCLUSIONS.has(lowerName) ||
+      lowerName === PREVIEW_PROXY_RESPONSE_HEADER ||
+      (stripEncoding && (lowerName === 'content-encoding' || lowerName === 'content-length'))
+    ) {
+      continue;
+    }
+    const values = Array.isArray(rawValue) ? rawValue : [rawValue];
+    for (const value of values) {
+      responseHeaders.push([
+        lowerName,
+        options && lowerName === 'location'
+          ? rewriteLocalRedirectLocation(value, options.requestUrl, options.previewOrigin)
+          : value,
+      ]);
+    }
+  }
+  responseHeaders.push([PREVIEW_PROXY_RESPONSE_HEADER, PREVIEW_PROXY_RESPONSE_VERSION]);
+  return responseHeaders;
 }
 
 export function headersToEntries(

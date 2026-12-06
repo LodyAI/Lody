@@ -12,15 +12,16 @@ import {
 } from '../src/preview';
 
 describe('Quick Tunnel viewer URL shape', () => {
-  it('requires an HTTPS Quick origin and capability, independently of old preview domains', () => {
+  it('requires an HTTPS Quick origin (clean or with non-empty capability), independently of old preview domains', () => {
+    expect(isQuickTunnelViewerUrl('https://preview-example.trycloudflare.com/')).toBe(true);
     expect(
       isQuickTunnelViewerUrl(
         'https://preview-example.trycloudflare.com/page?__lody_preview_token=capability'
       )
     ).toBe(true);
     for (const url of [
-      'https://preview-example.trycloudflare.com/',
       'https://preview-example.trycloudflare.com/?__lody_preview_token=',
+      'http://preview-example.trycloudflare.com/',
       'http://preview-example.trycloudflare.com/?__lody_preview_token=capability',
       'https://user:pass@preview-example.trycloudflare.com/?__lody_preview_token=capability',
       'https://preview-example.trycloudflare.com:8080/?__lody_preview_token=capability',

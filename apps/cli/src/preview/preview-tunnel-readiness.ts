@@ -1,9 +1,5 @@
 import { isIP } from 'node:net';
-import {
-  buildManagedPreviewViewerUrl,
-  setPreviewQueryParamInUrl,
-  type PreviewTarget,
-} from '@lody/shared';
+import { PREVIEW_HEALTH_PATH, setPreviewQueryParamInUrl, type PreviewTarget } from '@lody/shared';
 import { formatErrorMessage } from '@/utils/format-error';
 import { waitForPreviewDns, waitForPreviewRetry } from './preview-tunnel-dns';
 
@@ -90,13 +86,14 @@ async function fetchReadyRoute(
   waitForPropagation: boolean,
   observe: (outcome: string, completed: boolean) => void
 ): Promise<Response> {
+  let attempt = 0;
   while (true) {
     signal.throwIfAborted();
     observe('request pending', false);
     try {
       const response = await fetcher(url, {
         method: 'GET',
-        headers: { accept: 'text/html', [PREVIEW_PROBE_HEADER]: '1' },
+        headers: { accept: 'application/json', [PREVIEW_PROBE_HEADER]: '1' },
         redirect: 'manual',
         signal,
       });
@@ -117,7 +114,8 @@ async function fetchReadyRoute(
       observe(networkErrorCodes(error), true);
       if (!waitForPropagation || !isTransientNetworkError(error)) throw error;
     }
-    await waitForPreviewRetry(signal);
+    await waitForPreviewRetry(signal, attempt);
+    attempt += 1;
   }
 }
 
@@ -134,8 +132,13 @@ export async function verifyPreviewTunnelRoundTrip(args: {
   onDiagnostic?: (message: string) => void;
 }): Promise<void> {
   const gateway = new URL(args.publicUrl);
-  const initialViewerUrl = buildManagedPreviewViewerUrl(gateway, args.target);
+  // Probe the proxy's built-in in-memory health endpoint rather than the user's
+  // app root so tunnel readiness never triggers cold SSR or dev-server compilation.
+  const initialViewerUrl = new URL(PREVIEW_HEALTH_PATH, gateway.origin);
   const authorizationParams = [...gateway.searchParams.entries()];
+  for (const [name, value] of authorizationParams) {
+    initialViewerUrl.searchParams.set(name, value);
+  }
   const controller = new AbortController();
   const startedAt = performance.now();
   let attempts = 0;

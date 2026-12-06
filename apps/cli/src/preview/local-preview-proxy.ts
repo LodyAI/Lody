@@ -3,10 +3,12 @@ import { Buffer } from 'buffer';
 import { createHash, randomBytes, randomUUID } from 'crypto';
 import type { Socket } from 'net';
 import type { Duplex } from 'stream';
+import { createGzip, gzipSync, constants as zlibConstants } from 'node:zlib';
 import {
   DEFAULT_PREVIEW_RESOURCE_LIMITS,
   PREVIEW_ACCESS_TOKEN_QUERY_PARAM,
   PREVIEW_ACCESS_TOKEN_COOKIE,
+  PREVIEW_HEALTH_PATH,
   applyPreviewEmbeddingHeaders,
   getServerNow,
   removePreviewQueryParamFromSearch,
@@ -21,14 +23,23 @@ import {
 import { WebSocket as LocalWebSocket, WebSocketServer, type RawData } from 'ws';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
-import { PREVIEW_PROBE_HEADER } from './preview-tunnel-readiness';
-import { createPreviewTargetTransport, fetchPreviewTarget } from './preview-target-transport';
 import {
-  buildInjectedHtmlHeaders,
+  PREVIEW_PROBE_HEADER,
+  PREVIEW_PROXY_RESPONSE_HEADER,
+  PREVIEW_PROXY_RESPONSE_VERSION,
+  VISUAL_ANNOTATION_RUNTIME_RESPONSE_HEADER,
+  VISUAL_ANNOTATION_RUNTIME_RESPONSE_VERSION,
+} from './preview-tunnel-readiness';
+import { createPreviewTargetTransport } from './preview-target-transport';
+import {
   buildLocalPreviewRequestHeaders,
   buildLocalWebSocketUrl,
-  headersToEntries,
-  maybeInjectVisualAnnotationRuntime,
+  clientAcceptsGzip,
+  incomingHeadersToResponseEntries,
+  injectVisualAnnotationIntoHtmlBuffer,
+  isCompressibleContentType,
+  isInjectableHtmlStatusAndHeaders,
+  normalizePreviewCacheControl,
   stripLocalWebSocketHeaders,
   assertRelativePreviewPath,
   rewritePreviewRequestCookies,
@@ -42,8 +53,10 @@ type LocalPreviewProxyRecord = {
   cookieScope: string;
   active: boolean;
   remote: boolean;
+  requireToken: boolean;
   visualAnnotation: boolean;
   onActivity?: (renew: boolean) => boolean;
+  getExpiresAt?: () => number | undefined;
   sockets: Set<Socket>;
   requests: Set<AbortController>;
   upstreamSockets: Set<LocalWebSocket>;
@@ -62,14 +75,17 @@ type LocalPreviewProxyManagerDeps = {
 };
 
 type AcquireLocalPreviewEndpointOptions = {
+  endpointId?: string;
   sessionId: SessionId;
   target: PreviewTarget;
   connectionAddress?: string;
   shareUrl?: string;
   resourceLimits?: PreviewResourceLimits;
   remote?: boolean;
+  requireToken?: boolean;
   visualAnnotation?: boolean;
   onActivity?: (renew: boolean) => boolean;
+  getExpiresAt?: () => number | undefined;
 };
 
 const LOCAL_PREVIEW_TOKEN_QUERY_PARAM = PREVIEW_ACCESS_TOKEN_QUERY_PARAM;
@@ -78,6 +94,10 @@ const LOCAL_PREVIEW_TOKEN_COOKIE = PREVIEW_ACCESS_TOKEN_COOKIE;
 // larger than Node's default 16 KiB before filtering it for this endpoint.
 const LOCAL_PREVIEW_MAX_HEADER_BYTES = 1024 * 1024;
 const LOCAL_PREVIEW_BIND_ATTEMPTS = 8;
+const GZIP_MIN_BYTES = 1024;
+const WS_BACKPRESSURE_HIGH_WATER_BYTES = 1024 * 1024;
+
+const ignoreStreamError = (): void => {};
 
 const listenLoopback = (
   server: http.Server,
@@ -147,12 +167,21 @@ const toUrlHost = (host: string): string => (host.includes(':') ? `[${host}]` : 
 const buildLocalOrigin = (target: PreviewTarget): URL =>
   new URL(`${target.protocol}://${toUrlHost(target.host)}:${target.port}`);
 
-const buildLocalViewerUrl = (path: string | undefined, proxyOrigin: URL, token: string): string =>
-  setPreviewQueryParamInUrl(
-    new URL(path ?? '/', proxyOrigin),
-    LOCAL_PREVIEW_TOKEN_QUERY_PARAM,
-    token
-  ).toString();
+const buildLocalViewerUrl = (
+  path: string | undefined,
+  proxyOrigin: URL,
+  token: string,
+  requireToken: boolean
+): string => {
+  const url = new URL(path ?? '/', proxyOrigin);
+  if (!requireToken) {
+    return url.toString();
+  }
+  return setPreviewQueryParamInUrl(url, LOCAL_PREVIEW_TOKEN_QUERY_PARAM, token).toString();
+};
+
+const headerString = (value: string | string[] | undefined): string | undefined =>
+  Array.isArray(value) ? value.join(', ') : value;
 
 const resolveResourceLimits = (
   limits: PreviewResourceLimits | undefined
@@ -270,21 +299,33 @@ export class LocalPreviewProxyManager {
     record.endpoint = {
       ...record.endpoint,
       kind: 'quick-tunnel',
-      viewerUrl: buildLocalViewerUrl(record.endpoint.target?.path, viewer, record.token),
+      viewerUrl: buildLocalViewerUrl(
+        record.endpoint.target?.path,
+        viewer,
+        record.token,
+        record.requireToken
+      ),
     };
     return record.endpoint;
   }
 
   async acquire(options: AcquireLocalPreviewEndpointOptions): Promise<SessionPreviewEndpoint> {
+    const requireToken = options.requireToken ?? true;
     const existing = this.records.get(options.sessionId);
     if (
       existing &&
+      existing.requireToken === requireToken &&
       existing.endpoint.target &&
       sameTargetOrigin(existing.endpoint.target, options.target)
     ) {
       existing.endpoint = {
         ...existing.endpoint,
-        viewerUrl: buildLocalViewerUrl(options.target.path, existing.proxyOrigin, existing.token),
+        viewerUrl: buildLocalViewerUrl(
+          options.target.path,
+          existing.proxyOrigin,
+          existing.token,
+          existing.requireToken
+        ),
         target: options.target,
         shareUrl: options.shareUrl ?? existing.endpoint.shareUrl,
         capabilities: {
@@ -340,8 +381,9 @@ export class LocalPreviewProxyManager {
   private async createRecord(
     options: AcquireLocalPreviewEndpointOptions
   ): Promise<LocalPreviewProxyRecord> {
-    const endpointId = randomUUID();
+    const endpointId = options.endpointId ?? randomUUID();
     const token = randomBytes(32).toString('base64url');
+    const requireToken = options.requireToken ?? true;
     const localOrigin = buildLocalOrigin(options.target);
     // Session and target origin are stable across endpoint replacement. Include
     // both to keep concurrent Sessions and distinct applications separate.
@@ -369,6 +411,7 @@ export class LocalPreviewProxyManager {
     const sockets = new Set<Socket>();
     for (const listener of servers) {
       listener.on('connection', (socket) => {
+        socket.setNoDelay(true);
         sockets.add(socket);
         socket.once('close', () => sockets.delete(socket));
       });
@@ -378,10 +421,11 @@ export class LocalPreviewProxyManager {
     const handleRequest: http.RequestListener = (request, response) => {
       for (const [name, value] of applyPreviewEmbeddingHeaders(new Headers()))
         response.setHeader(name, value);
-      response.setHeader('cache-control', 'no-store');
       const record = recordRef.current;
       if (!record) {
-        response.writeHead(503).end('Preview endpoint is not ready.');
+        response
+          .writeHead(503, { 'cache-control': 'no-store' })
+          .end('Preview endpoint is not ready.');
         return;
       }
       void this.handleHttpRequest(record, resourceLimits, request, response).catch((error) => {
@@ -389,7 +433,10 @@ export class LocalPreviewProxyManager {
           response.destroy();
           return;
         }
-        response.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
+        response.writeHead(502, {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'no-store',
+        });
         response.end(`Preview proxy error: ${formatErrorMessage(error)}`);
       });
     };
@@ -441,7 +488,7 @@ export class LocalPreviewProxyManager {
       for (const socket of sockets) socket.destroy();
       webSocketServer.close();
       const results = await Promise.allSettled([
-        transport.dispatcher.destroy(),
+        transport.destroy(),
         ...servers.map(closeListeningServer),
       ]);
       const cleanupErrors = results.flatMap((result) =>
@@ -465,7 +512,7 @@ export class LocalPreviewProxyManager {
     const endpoint: SessionPreviewEndpoint = {
       endpointId,
       kind: 'local-proxy',
-      viewerUrl: buildLocalViewerUrl(options.target.path, proxyOrigin, token),
+      viewerUrl: buildLocalViewerUrl(options.target.path, proxyOrigin, token, requireToken),
       ...(options.shareUrl ? { shareUrl: options.shareUrl } : {}),
       target: options.target,
       capabilities: {
@@ -481,8 +528,10 @@ export class LocalPreviewProxyManager {
       cookieScope,
       active: true,
       remote: options.remote ?? false,
+      requireToken,
       visualAnnotation: options.visualAnnotation ?? true,
       onActivity: options.onActivity,
+      getExpiresAt: options.getExpiresAt,
       sockets,
       requests: new Set(),
       upstreamSockets: new Set(),
@@ -495,31 +544,114 @@ export class LocalPreviewProxyManager {
     return record;
   }
 
+  private handleHealthRequest(
+    record: LocalPreviewProxyRecord,
+    request: IncomingMessage,
+    response: ServerResponse
+  ): void {
+    const baseHeaders: Record<string, string> = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+      'access-control-allow-headers': 'content-type, x-lody-preview-probe',
+      'access-control-max-age': '600',
+      'cache-control': 'no-store',
+    };
+    const method = request.method ?? 'GET';
+    if (method === 'OPTIONS') {
+      response.writeHead(204, baseHeaders).end();
+      return;
+    }
+    if (method !== 'GET' && method !== 'HEAD') {
+      response.writeHead(405, baseHeaders).end();
+      return;
+    }
+    if (!record.active) {
+      response.writeHead(410, {
+        ...baseHeaders,
+        'content-type': 'application/json; charset=utf-8',
+      });
+      response.end(JSON.stringify({ ok: false, reason: 'closed' }));
+      return;
+    }
+    if (record.requireToken && !this.isAuthorized(record, request)) {
+      response.writeHead(403, {
+        ...baseHeaders,
+        'content-type': 'text/plain; charset=utf-8',
+      });
+      response.end('Preview endpoint token is missing or invalid.');
+      return;
+    }
+    const incoming = new URL(request.url ?? PREVIEW_HEALTH_PATH, record.proxyOrigin);
+    const renew =
+      incoming.searchParams.get('renew') === '1' && request.headers[PREVIEW_PROBE_HEADER] !== '1';
+    if (record.onActivity?.(renew) === false) {
+      response.writeHead(410, {
+        ...baseHeaders,
+        'content-type': 'application/json; charset=utf-8',
+      });
+      response.end(JSON.stringify({ ok: false, reason: 'expired' }));
+      return;
+    }
+    const okHeaders: Record<string, string> = {
+      ...baseHeaders,
+      [PREVIEW_PROXY_RESPONSE_HEADER]: PREVIEW_PROXY_RESPONSE_VERSION,
+    };
+    if (method === 'HEAD') {
+      response.writeHead(200, okHeaders).end();
+      return;
+    }
+    const expiresAt = record.getExpiresAt?.();
+    response.writeHead(200, {
+      ...okHeaders,
+      'content-type': 'application/json; charset=utf-8',
+    });
+    response.end(
+      JSON.stringify({
+        ok: true,
+        endpointId: record.endpoint.endpointId,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      })
+    );
+  }
+
   private async handleHttpRequest(
     record: LocalPreviewProxyRecord,
     resourceLimits: PreviewResourceLimits,
     request: IncomingMessage,
     response: ServerResponse
   ): Promise<void> {
+    const rawUrl = request.url ?? '/';
+    const pathOnly = rawUrl.split('?', 1)[0];
+    if (pathOnly === PREVIEW_HEALTH_PATH) {
+      this.handleHealthRequest(record, request, response);
+      return;
+    }
+
     const authorizedByQuery = this.isAuthorized(record, request, { queryOnly: true });
     if (
       (!authorizedByQuery && !this.isAuthorized(record, request)) ||
       record.onActivity?.(request.headers[PREVIEW_PROBE_HEADER] !== '1') === false
     ) {
-      response.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+      response.writeHead(403, {
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'no-store',
+      });
       response.end('Preview endpoint token is missing or invalid.');
       return;
     }
 
     const requestUrl = this.resolveProxyRequestUrl(record, request);
     if (record.requests.size + record.upstreamSockets.size >= 200) {
-      response.writeHead(429).end('Preview concurrent request limit exceeded.');
+      response
+        .writeHead(429, { 'cache-control': 'no-store' })
+        .end('Preview concurrent request limit exceeded.');
       return;
     }
     const headers = buildLocalPreviewRequestHeaders(incomingHeadersToEntries(request.headers), {
       localOrigin: record.localOrigin,
       previewOrigin: record.proxyOrigin,
       localPreviewTokenQueryParam: LOCAL_PREVIEW_TOKEN_QUERY_PARAM,
+      visualAnnotation: record.visualAnnotation,
     });
     const appCookies = rewritePreviewRequestCookies(
       request.headers.cookie,
@@ -545,62 +677,139 @@ export class LocalPreviewProxyManager {
         method === 'GET' || method === 'HEAD'
           ? undefined
           : await this.readRequestBody(request, resourceLimits.maxRequestBodyBytes);
-      const requestBody = body === undefined ? undefined : Uint8Array.from(body);
-      const localResponse = await fetchPreviewTarget(requestUrl, {
+      const upstreamRes = await record.transport.request(requestUrl, {
         method,
         headers: [...headers.entries()],
-        body: requestBody,
-        redirect: 'manual',
+        body,
         signal: controller.signal,
-        dispatcher: record.transport.dispatcher,
       });
-      if (
-        record.remote &&
-        localResponse.headers.get('content-type')?.toLowerCase().includes('text/event-stream')
-      ) {
-        await localResponse.body?.cancel();
+      const upstreamContentType = headerString(upstreamRes.headers['content-type']);
+      if (record.remote && upstreamContentType?.toLowerCase().includes('text/event-stream')) {
+        upstreamRes.destroy();
         throw new Error(
           'Quick Tunnels do not support Server-Sent Events. Use local preview for this endpoint.'
         );
       }
-      const injectedHtml = record.visualAnnotation
-        ? await maybeInjectVisualAnnotationRuntime(
-            localResponse,
-            method,
-            resourceLimits.maxResponseBodyBytes
-          )
-        : null;
-      if (injectedHtml) {
-        const responseHeaders = this.buildResponseHeaders(
-          record,
-          headersToEntries(
-            buildInjectedHtmlHeaders(
-              localResponse.headers,
-              injectedHtml.body.byteLength,
-              injectedHtml.runtimeInjected
-            ),
-            {
-              requestUrl,
-              previewOrigin: record.proxyOrigin,
-            }
-          ),
-          authorizedByQuery
+
+      const statusCode = upstreamRes.statusCode ?? 502;
+      const statusMessage = upstreamRes.statusMessage;
+      const viewerAcceptsGzip = clientAcceptsGzip(headerString(request.headers['accept-encoding']));
+
+      if (
+        record.visualAnnotation &&
+        isInjectableHtmlStatusAndHeaders(statusCode, upstreamContentType, method)
+      ) {
+        const rawBody = await this.readIncomingBodyWithinLimit(
+          upstreamRes,
+          resourceLimits.maxResponseBodyBytes,
+          controller.signal
         );
-        response.writeHead(localResponse.status, localResponse.statusText, responseHeaders);
-        response.end(injectedHtml.body);
+        const upstreamEncoding = headerString(upstreamRes.headers['content-encoding']);
+        const injected = await injectVisualAnnotationIntoHtmlBuffer(
+          rawBody,
+          upstreamEncoding,
+          resourceLimits.maxResponseBodyBytes
+        );
+        const shouldGzipHtml =
+          record.remote &&
+          !injected.keepOriginalEncoding &&
+          viewerAcceptsGzip &&
+          injected.body.byteLength >= GZIP_MIN_BYTES;
+        const finalBody = shouldGzipHtml ? gzipSync(injected.body, { level: 1 }) : injected.body;
+        const entries = incomingHeadersToResponseEntries(upstreamRes.headers, {
+          requestUrl,
+          previewOrigin: record.proxyOrigin,
+          stripEncodingAndLength: !injected.keepOriginalEncoding,
+        }).filter(([name]) => {
+          const lower = name.toLowerCase();
+          if (
+            lower === 'etag' ||
+            lower === 'last-modified' ||
+            lower === VISUAL_ANNOTATION_RUNTIME_RESPONSE_HEADER
+          ) {
+            return false;
+          }
+          if (
+            injected.runtimeInjected &&
+            (lower === 'content-security-policy' || lower === 'content-security-policy-report-only')
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (!injected.keepOriginalEncoding) {
+          entries.push(['content-length', String(finalBody.byteLength)]);
+        }
+        if (shouldGzipHtml) {
+          entries.push(['content-encoding', 'gzip']);
+        }
+        if (injected.runtimeInjected) {
+          entries.push([
+            VISUAL_ANNOTATION_RUNTIME_RESPONSE_HEADER,
+            VISUAL_ANNOTATION_RUNTIME_RESPONSE_VERSION,
+          ]);
+        }
+        if (!entries.some(([name]) => name.toLowerCase() === 'content-type')) {
+          entries.push(['content-type', 'text/html; charset=utf-8']);
+        }
+        const responseHeaders = this.buildResponseHeaders(record, entries, {
+          setTokenCookie: authorizedByQuery,
+          isInjectedHtml: true,
+          addVaryAcceptEncoding: shouldGzipHtml,
+        });
+        response.writeHead(statusCode, statusMessage, responseHeaders);
+        response.end(finalBody);
         return;
       }
 
-      const responseHeaders = this.buildResponseHeaders(
-        record,
-        headersToEntries(localResponse.headers, {
-          requestUrl,
-          previewOrigin: record.proxyOrigin,
-        }),
-        authorizedByQuery
+      const bodyless =
+        method === 'HEAD' ||
+        statusCode === 204 ||
+        statusCode === 205 ||
+        statusCode === 304 ||
+        (statusCode >= 100 && statusCode < 200);
+      const upstreamEncoding = headerString(upstreamRes.headers['content-encoding']);
+      const upstreamContentLengthRaw = headerString(upstreamRes.headers['content-length']);
+      const upstreamContentLength =
+        upstreamContentLengthRaw !== undefined && /^\d+$/.test(upstreamContentLengthRaw.trim())
+          ? Number.parseInt(upstreamContentLengthRaw.trim(), 10)
+          : undefined;
+      const isRangeExchange = request.headers.range !== undefined || statusCode === 206;
+      const shouldGzipStream =
+        record.remote &&
+        !bodyless &&
+        !isRangeExchange &&
+        !upstreamEncoding &&
+        viewerAcceptsGzip &&
+        isCompressibleContentType(upstreamContentType) &&
+        (upstreamContentLength === undefined || upstreamContentLength >= GZIP_MIN_BYTES);
+
+      const entries = incomingHeadersToResponseEntries(upstreamRes.headers, {
+        requestUrl,
+        previewOrigin: record.proxyOrigin,
+        stripEncodingAndLength: shouldGzipStream,
+      });
+      if (shouldGzipStream) {
+        entries.push(['content-encoding', 'gzip']);
+      }
+      const responseHeaders = this.buildResponseHeaders(record, entries, {
+        setTokenCookie: authorizedByQuery,
+        isInjectedHtml: false,
+        addVaryAcceptEncoding: shouldGzipStream,
+      });
+      response.writeHead(statusCode, statusMessage, responseHeaders);
+      if (bodyless) {
+        upstreamRes.resume();
+        response.end();
+        return;
+      }
+      await this.streamUpstreamBody(
+        response,
+        upstreamRes,
+        resourceLimits.maxResponseBodyBytes,
+        shouldGzipStream,
+        controller.signal
       );
-      response.writeHead(localResponse.status, localResponse.statusText, responseHeaders);
-      await this.writeResponseBody(response, localResponse, resourceLimits.maxResponseBodyBytes);
     } finally {
       clearTimeout(timeout);
       record.requests.delete(controller);
@@ -629,6 +838,7 @@ export class LocalPreviewProxyManager {
       localOrigin: record.localOrigin,
       previewOrigin: record.proxyOrigin,
       localPreviewTokenQueryParam: LOCAL_PREVIEW_TOKEN_QUERY_PARAM,
+      visualAnnotation: false,
     });
     const appCookies = rewritePreviewRequestCookies(
       request.headers.cookie,
@@ -669,6 +879,7 @@ export class LocalPreviewProxyManager {
     record.webSocketServer.handleUpgrade(request, socket, head, (browser) => {
       socket.off('close', cancel);
       const forward = (source: LocalWebSocket, peer: LocalWebSocket) => {
+        let paused = false;
         source.on('message', (data, isBinary) => {
           if (record.onActivity?.(true) === false) {
             source.terminate();
@@ -676,12 +887,24 @@ export class LocalPreviewProxyManager {
             return;
           }
           if (peer.readyState !== LocalWebSocket.OPEN) return;
-          source.pause();
+          if (!paused && peer.bufferedAmount >= WS_BACKPRESSURE_HIGH_WATER_BYTES) {
+            paused = true;
+            source.pause();
+          }
           peer.send(rawDataToBuffer(data), { binary: isBinary }, (error) => {
             if (error) {
               source.terminate();
               peer.terminate();
-            } else if (source.readyState === LocalWebSocket.OPEN) source.resume();
+              return;
+            }
+            if (
+              paused &&
+              peer.bufferedAmount < WS_BACKPRESSURE_HIGH_WATER_BYTES &&
+              source.readyState === LocalWebSocket.OPEN
+            ) {
+              paused = false;
+              source.resume();
+            }
           });
         });
         source.on('close', (code, reason) => mirrorWebSocketClose(peer, code, reason));
@@ -712,6 +935,9 @@ export class LocalPreviewProxyManager {
     options?: { queryOnly?: boolean }
   ): boolean {
     if (!record.active) return false;
+    if (!record.requireToken) {
+      return !options?.queryOnly;
+    }
     const incoming = new URL(request.url ?? '/', record.proxyOrigin);
     if (incoming.searchParams.get(LOCAL_PREVIEW_TOKEN_QUERY_PARAM) === record.token) {
       return true;
@@ -751,12 +977,19 @@ export class LocalPreviewProxyManager {
   private buildResponseHeaders(
     record: LocalPreviewProxyRecord,
     headers: HeaderEntry[],
-    setTokenCookie: boolean
+    options: {
+      setTokenCookie: boolean;
+      isInjectedHtml: boolean;
+      addVaryAcceptEncoding: boolean;
+    }
   ): Record<string, string | string[]> {
     const cookies = headers
       .filter(([name]) => name.toLowerCase() === 'set-cookie')
       .map(([, value]) => rewritePreviewSetCookie(value, appCookiePrefix(record)))
       .filter((value): value is string => value !== null);
+    const upstreamCacheControl = headers.find(
+      ([name]) => name.toLowerCase() === 'cache-control'
+    )?.[1];
     const sanitized = sanitizePreviewProxyResponseHeaders(headers).filter(
       ([name]) =>
         ![
@@ -766,21 +999,57 @@ export class LocalPreviewProxyManager {
           'cross-origin-resource-policy',
         ].includes(name.toLowerCase())
     );
-    sanitized.push(['cache-control', 'no-store']);
+    const cacheControl = normalizePreviewCacheControl(upstreamCacheControl, {
+      isRemote: record.remote,
+      isInjectedHtml: options.isInjectedHtml,
+    });
+    if (cacheControl !== undefined) {
+      sanitized.push(['cache-control', cacheControl]);
+    }
+    if (options.addVaryAcceptEncoding) {
+      const existingVaryIndex = sanitized.findIndex(([name]) => name.toLowerCase() === 'vary');
+      if (existingVaryIndex >= 0) {
+        const currentVary = sanitized[existingVaryIndex]?.[1] ?? '';
+        const varyTokens = currentVary
+          .split(',')
+          .map((item) => item.trim().toLowerCase())
+          .filter(Boolean);
+        if (!varyTokens.includes('*') && !varyTokens.includes('accept-encoding')) {
+          sanitized[existingVaryIndex] = [
+            'vary',
+            currentVary ? `${currentVary}, Accept-Encoding` : 'Accept-Encoding',
+          ];
+        }
+      } else {
+        sanitized.push(['vary', 'Accept-Encoding']);
+      }
+    }
     sanitized.push(...applyPreviewEmbeddingHeaders(new Headers()).entries());
-    // Reissue the capability after app cookies: under Chromium quota pressure
-    // the app session may be evicted, but the preview can still load resources.
-    if (setTokenCookie || cookies.length > 0) {
+    // Reissue the capability after app cookies when token auth is enabled: under
+    // Chromium quota pressure the app session may be evicted while preview loads.
+    if (record.requireToken && (options.setTokenCookie || cookies.length > 0)) {
       cookies.push(
         `${tokenCookieName(record)}=${encodeURIComponent(
           record.token
         )}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned`
       );
     }
-    return {
-      ...Object.fromEntries(sanitized),
-      ...(cookies.length ? { 'set-cookie': cookies } : {}),
-    };
+    const outgoing: Record<string, string | string[]> = {};
+    for (const [rawName, value] of sanitized) {
+      const name = rawName.toLowerCase();
+      const existing = outgoing[name];
+      if (existing === undefined) {
+        outgoing[name] = value;
+      } else if (Array.isArray(existing)) {
+        existing.push(value);
+      } else {
+        outgoing[name] = [existing, value];
+      }
+    }
+    if (cookies.length > 0) {
+      outgoing['set-cookie'] = cookies;
+    }
+    return outgoing;
   }
 
   private async readRequestBody(
@@ -800,42 +1069,173 @@ export class LocalPreviewProxyManager {
     return Buffer.concat(chunks, total);
   }
 
-  private async writeResponseBody(
-    response: ServerResponse,
-    localResponse: Response,
-    maxResponseBodyBytes: number
-  ): Promise<void> {
-    const reader = localResponse.body?.getReader();
-    if (!reader) {
-      response.end();
-      return;
-    }
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        total += value.byteLength;
-        if (total > maxResponseBodyBytes) {
-          throw new Error(`Preview response exceeds ${maxResponseBodyBytes} byte limit`);
-        }
-        await new Promise<void>((resolve) => {
-          response.write(Buffer.from(value), () => {
-            resolve();
-          });
-        });
+  private async readIncomingBodyWithinLimit(
+    upstreamRes: IncomingMessage,
+    maxResponseBodyBytes: number,
+    signal: AbortSignal
+  ): Promise<Buffer> {
+    return new Promise<Buffer>((resolve, reject) => {
+      if (signal.aborted) {
+        upstreamRes.destroy();
+        reject(signal.reason ?? new Error('Preview upstream read aborted'));
+        return;
       }
-      response.end();
-    } catch (error) {
-      // Releasing the reader lock does not stop the origin. A size-limit failure
-      // must cancel the body before the outer boundary closes the viewer socket.
-      await reader.cancel(error);
-      throw error;
-    } finally {
-      reader.releaseLock();
-    }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let settled = false;
+      const finish = (error?: Error, result?: Buffer) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        upstreamRes.off('data', onData);
+        upstreamRes.off('end', onEnd);
+        upstreamRes.off('error', onError);
+        upstreamRes.off('aborted', onAborted);
+        if (error) {
+          upstreamRes.on('error', ignoreStreamError);
+          upstreamRes.destroy();
+          reject(error);
+        } else {
+          resolve(result ?? Buffer.alloc(0));
+        }
+      };
+      const onAbort = () =>
+        finish(
+          signal.reason instanceof Error ? signal.reason : new Error('Preview request aborted')
+        );
+      const onData = (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
+        if (total > maxResponseBodyBytes) {
+          finish(new Error(`Preview response exceeds ${maxResponseBodyBytes} byte limit`));
+          return;
+        }
+        chunks.push(buf);
+      };
+      const onEnd = () => {
+        if (!upstreamRes.complete) {
+          finish(new Error('Preview upstream response ended prematurely'));
+          return;
+        }
+        finish(undefined, chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total));
+      };
+      const onError = (error: Error) => finish(error);
+      const onAborted = () => finish(new Error('Preview upstream response aborted'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      upstreamRes.on('data', onData);
+      upstreamRes.on('end', onEnd);
+      upstreamRes.on('error', onError);
+      upstreamRes.on('aborted', onAborted);
+    });
+  }
+
+  private async streamUpstreamBody(
+    response: ServerResponse,
+    upstreamRes: IncomingMessage,
+    maxResponseBodyBytes: number,
+    compressGzip: boolean,
+    signal: AbortSignal
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        upstreamRes.destroy();
+        reject(signal.reason ?? new Error('Preview response stream aborted'));
+        return;
+      }
+      const gzip = compressGzip
+        ? createGzip({ level: 1, flush: zlibConstants.Z_SYNC_FLUSH })
+        : undefined;
+      if (gzip) {
+        gzip.pipe(response);
+      }
+
+      let total = 0;
+      let settled = false;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        upstreamRes.off('data', onData);
+        upstreamRes.off('end', onEnd);
+        upstreamRes.off('error', onError);
+        upstreamRes.off('aborted', onAborted);
+        if (gzip) {
+          gzip.off('drain', onDrain);
+          gzip.off('error', onError);
+        } else {
+          response.off('drain', onDrain);
+        }
+        response.off('error', onError);
+        response.off('close', onResponseClose);
+        response.off('finish', onResponseFinish);
+        if (error) {
+          upstreamRes.on('error', ignoreStreamError);
+          upstreamRes.destroy();
+          if (gzip) {
+            gzip.on('error', ignoreStreamError);
+            gzip.unpipe(response);
+            gzip.destroy();
+          }
+          reject(error);
+        } else {
+          resolve();
+        }
+      };
+
+      const onAbort = () =>
+        finish(
+          signal.reason instanceof Error ? signal.reason : new Error('Preview request aborted')
+        );
+      const onDrain = () => {
+        upstreamRes.resume();
+      };
+      const onData = (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
+        if (total > maxResponseBodyBytes) {
+          finish(new Error(`Preview response exceeds ${maxResponseBodyBytes} byte limit`));
+          return;
+        }
+        const ok = gzip ? gzip.write(buf) : response.write(buf);
+        if (!ok) {
+          upstreamRes.pause();
+        }
+      };
+      const onEnd = () => {
+        if (!upstreamRes.complete) {
+          finish(new Error('Preview upstream response ended prematurely'));
+          return;
+        }
+        if (gzip) {
+          gzip.end();
+        } else {
+          response.end();
+        }
+      };
+      const onError = (error: Error) => finish(error);
+      const onAborted = () => finish(new Error('Preview upstream response aborted'));
+      const onResponseFinish = () => finish();
+      const onResponseClose = () => {
+        if (!response.writableFinished) {
+          finish(new Error('Preview viewer disconnected'));
+        }
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (gzip) {
+        gzip.on('drain', onDrain);
+        gzip.on('error', onError);
+      } else {
+        response.on('drain', onDrain);
+      }
+      response.on('error', onError);
+      response.on('close', onResponseClose);
+      response.on('finish', onResponseFinish);
+      upstreamRes.on('data', onData);
+      upstreamRes.on('end', onEnd);
+      upstreamRes.on('error', onError);
+      upstreamRes.on('aborted', onAborted);
+    });
   }
 
   private getWebSocketProtocols(request: IncomingMessage): string[] {
@@ -865,7 +1265,7 @@ export class LocalPreviewProxyManager {
     for (const socket of record.sockets) socket.destroy();
     record.webSocketServer.close();
     const results = await Promise.allSettled([
-      record.transport.dispatcher.destroy(),
+      record.transport.destroy(),
       ...record.servers.map(closeListeningServer),
     ]);
     throwCleanupFailures(results);

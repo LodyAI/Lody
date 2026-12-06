@@ -650,22 +650,24 @@ describe('createWorkspaceMachineRpcFacade', () => {
     }
   );
 
-  it('uses the dedicated handshake nonce for remote preview proof, without machine status', async () => {
-    const runtimeNonce = '00000000-0000-4000-8000-000000000001';
-    vi.mocked(mintPreviewControlProof).mockImplementation(async (intent, token) => {
-      expect(token).toBe('test-login-token');
-      expect(intent).toMatchObject({
-        workspaceId,
-        machineId: remoteMachineId,
-        sessionId,
-        requesterUserId: 'owner',
-        runtimeNonce,
-        operation: { action: 'status', renewEndpointId: 'endpoint-1' },
-      });
+  it('sends Web preview create, status, and ordinary revoke directly on v2 daemons without handshake or proof minting', async () => {
+    const requestPreviewControl = vi.fn();
+    const requestSessionPreviewStatus = vi.fn(async (request: { proof?: unknown }) => {
+      expect(request.proof).toBeUndefined();
       return {
-        runtimeNonce: intent.runtimeNonce,
-        requestId: intent.requestId,
-        requestToken: 'test-proof',
+        type: 'session/preview-status_response',
+        sessionId,
+        success: true,
+        connection: { status: 'closed', closedReason: 'idle_timeout' },
+      };
+    });
+    const requestSessionPreviewCreate = vi.fn(async (request: { proof?: unknown }) => {
+      expect(request.proof).toBeUndefined();
+      return {
+        type: 'session/preview-create_response',
+        sessionId,
+        success: true,
+        connection: { status: 'active', publicUrl: 'https://fast.trycloudflare.com/' },
       };
     });
     const facade = createWorkspaceMachineRpcFacade({
@@ -678,14 +680,86 @@ describe('createWorkspaceMachineRpcFacade', () => {
       },
       getMachineRpcClient: async () =>
         ({
+          requestPreviewControl,
+          requestSessionPreviewStatus,
+          requestSessionPreviewCreate,
+        }) as never,
+    });
+    await expect(
+      facade.requestSessionPreviewStatus(remoteMachineId, sessionId, 'owner', {
+        renewEndpointId: 'endpoint-1',
+      })
+    ).resolves.toMatchObject({
+      success: true,
+      connection: { status: 'closed', closedReason: 'idle_timeout' },
+    });
+    const target = { protocol: 'http' as const, host: '127.0.0.1', port: 5173 };
+    await expect(
+      facade.requestSessionPreviewCreate(remoteMachineId, sessionId, 'owner', target, {
+        source: 'browser_address',
+        targetClass: 'loopback',
+        target,
+        confirmedByUserId: 'owner',
+        confirmedAt: Date.now(),
+      })
+    ).resolves.toMatchObject({
+      success: true,
+      connection: { status: 'active' },
+    });
+    expect(requestPreviewControl).not.toHaveBeenCalled();
+    expect(mintPreviewControlProof).not.toHaveBeenCalled();
+  });
+
+  it('uses the dedicated handshake nonce for legacy v1 remote preview proof and caches/retries on runtime nonce change', async () => {
+    const firstNonce = '00000000-0000-4000-8000-000000000001';
+    const secondNonce = '00000000-0000-4000-8000-000000000002';
+    let currentNonce = firstNonce;
+    const requestPreviewControl = vi.fn(async () => ({
+      success: true,
+      runtimeNonce: currentNonce,
+    }));
+    vi.mocked(mintPreviewControlProof).mockImplementation(async (intent, token) => {
+      expect(token).toBe('test-login-token');
+      return {
+        runtimeNonce: intent.runtimeNonce,
+        requestId: intent.requestId,
+        requestToken: `proof-${intent.runtimeNonce}`,
+      };
+    });
+    let statusCalls = 0;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getSessionToken: () => 'test-login-token',
+      getMachineProtocolCapabilities: async () => ({
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        previewControl: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
           requestMachineStatus: () => {
             throw new Error('Unexpected machine status');
           },
-          requestPreviewControl: async () => ({ success: true, runtimeNonce }),
+          requestPreviewControl,
           requestSessionPreviewStatus: async (request: {
-            proof: { runtimeNonce: string; requestToken: string };
+            proof?: { runtimeNonce: string; requestToken: string };
           }) => {
-            expect(request.proof).toMatchObject({ runtimeNonce, requestToken: 'test-proof' });
+            statusCalls += 1;
+            if (statusCalls === 3 && request.proof?.runtimeNonce === firstNonce) {
+              return {
+                type: 'session/preview-status_response',
+                sessionId,
+                success: false,
+                message: 'Preview runtime changed; retry.',
+              };
+            }
+            expect(request.proof).toMatchObject({
+              runtimeNonce: currentNonce,
+              requestToken: `proof-${currentNonce}`,
+            });
             return {
               type: 'session/preview-status_response',
               sessionId,
@@ -703,6 +777,16 @@ describe('createWorkspaceMachineRpcFacade', () => {
       success: true,
       connection: { status: 'closed', closedReason: 'idle_timeout' },
     });
+    await expect(
+      facade.requestSessionPreviewStatus(remoteMachineId, sessionId, 'owner')
+    ).resolves.toMatchObject({ success: true });
+    expect(requestPreviewControl).toHaveBeenCalledTimes(1);
+
+    currentNonce = secondNonce;
+    await expect(
+      facade.requestSessionPreviewStatus(remoteMachineId, sessionId, 'owner')
+    ).resolves.toMatchObject({ success: true });
+    expect(requestPreviewControl).toHaveBeenCalledTimes(2);
   });
 
   it.each([null, { success: false, error: 'handshake unavailable' }])(
@@ -710,7 +794,10 @@ describe('createWorkspaceMachineRpcFacade', () => {
     async (handshake) => {
       const facade = createWorkspaceMachineRpcFacade({
         workspaceId,
-        getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        getMachineProtocolCapabilities: async () => ({
+          ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+          previewControl: 1,
+        }),
         targetRouter: {
           getPlaneForMachine: () => 'cloud',
           resolvePlaneForMachine: async () => 'cloud',
@@ -727,7 +814,9 @@ describe('createWorkspaceMachineRpcFacade', () => {
         facade.requestSessionPreviewStatus(remoteMachineId, sessionId, 'owner')
       ).resolves.toMatchObject({
         success: false,
-        message: handshake?.error ?? 'The machine did not provide preview control authorization.',
+        message:
+          handshake?.error ??
+          'The machine did not respond to preview control authorization in time.',
       });
       expect(mintPreviewControlProof).not.toHaveBeenCalled();
     }
@@ -1973,12 +2062,9 @@ describe('encrypted file and preview routing', () => {
     await facade.requestSessionPreviewRevoke(remoteMachineId, sessionId, 'owner', {
       reason: 'user_revoked',
     });
-    expect(mintPreviewControlProof).toHaveBeenLastCalledWith(
-      expect.objectContaining({ operation: { action: 'revoke' } }),
-      'test-login-token'
-    );
+    expect(mintPreviewControlProof).not.toHaveBeenCalled();
     expect(rpcRevoke).toHaveBeenLastCalledWith(
-      expect.not.objectContaining({ stopProcess: expect.anything() })
+      expect.not.objectContaining({ stopProcess: expect.anything(), proof: expect.anything() })
     );
 
     await facade.requestSessionPreviewRevoke(remoteMachineId, sessionId, 'owner', {

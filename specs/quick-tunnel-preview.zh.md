@@ -32,15 +32,17 @@ CLI 拥有目标绑定的 HTTP/WebSocket 代理、endpoint 凭据和 cloudflared
 不保留 Worker 网关、自定义传输协议、旧链接映射或回退路径。两类入口共享转发代码，
 不共享凭据或监听端口。
 
-Share 创建或复用该 Session 唯一的远端 endpoint，并复制带 capability 的 URL。
-持有链接的人无需登录 Lody 即可访问和操作。每次 HTTP 请求与 WS upgrade 均需鉴权；
-同源 Origin 或无 token 的 Referer 不构成授权。链接持有者不能创建、恢复或改变
-隧道目标；这些控制操作仅允许已鉴权且有该 Session 操作权限的用户执行。
+Share 创建或复用该 Session 唯一的远端 endpoint，并复制干净的临时 Quick Tunnel URL
+（`https://<random>.trycloudflare.com/...`）。持有链接的人无需登录 Lody 即可直接访问和
+操作；远端 Web Quick Tunnel 不再附加单独的 URL capability token，而本机桌面代理与设备
+预览隧道仍保留端点 token 鉴权。链接持有者不能创建、恢复或改变隧道目标；工作区成员通过
+工作区 RPC 管理 Web 预览生命周期。
 
-远端控制要求机器声明 `previewControl` 协议能力 v1。独立的
-`machine/preview-control` 握手提供签名控制证明所需的 runtime nonce，
-不授予访问权限，也不创建入口。通用 `machine/status` 响应保持不变，避免
-破坏旧客户端；不支持该能力的机器明确要求升级，不回退旧 Preview。
+在 `previewControl` v2 下，常规远端 Web 预览的创建、状态查询与关闭直接走工作区 RPC，
+不再执行 `machine/preview-control` 握手或 Convex 证明签发。带 `stopProcess: true`
+的停服撤销、模拟器控制以及旧版 `previewControl` v1 daemon 仍保留 `machine/preview-control`
+握手（客户端按机器缓存 runtime nonce）与签名控制证明。通用 `machine/status` 响应保持
+不变，避免破坏旧客户端；不支持 `previewControl` v1 的机器明确要求升级，不回退旧 Preview。
 
 仅允许精确 localhost 或 literal loopback 目标，请求始终绑定已授权 origin。
 探测和实际转发使用同一 literal loopback 地址，保留已授权的 Host 与 TLS 身份；
@@ -60,12 +62,13 @@ origin allowlist。
 不自动重启，也不拥有开发服务器。关闭完成必须等待进程实际退出；清理失败
 明确报错。不承诺生命周期子进程自身被强制结束后的回收。
 
-远端状态为 `creating`、`active`、带原因的 `closed` 或 `failed`。公开 HTTP
-往返验证成功后才能 active，与可选 Annotation 独立。错误保留原因，不自动替换
-隧道或静默切换传输；同一 Session 的创建与关闭串行处理。
-前台 Browser 状态刷新以有界公网检查验证可达性，不以子进程存活代替链路健康。
-检查失败呈现失败和恢复入口；代理成功转发的应用 4xx/5xx 不是隧道故障。
-检查不能续期，也不能覆盖更新的 endpoint。
+远端状态为 `creating`、`active`、带原因的 `closed` 或 `failed`。公开访问代理内置
+`/__lody_preview_health` 往返验证成功后才能 active，与可选 Annotation 独立且不触发
+应用 SSR。错误保留原因，不自动替换隧道或静默切换传输；同一 Session 的创建与关闭串行
+处理。前台 Browser 状态刷新与每分钟保活直接通过 HTTPS 请求 `/__lody_preview_health(?renew=1)`
+验证公网可达性（旧版 daemon 回退 Machine RPC）；CLI `getStatus` 直接返回内存中的隧道
+状态，不再阻塞于公网探测。代理成功转发的应用 4xx/5xx 不是隧道故障。只读探测不能续期，
+也不能覆盖更新的 endpoint。
 
 远端闲置超时为一小时。有效 HTTP 请求、应用 WS 数据和前台远端 Browser 的低频
 控制保活可续期。探活、状态查询、无效请求、协议 ping/pong、隐藏面板及本机浏览
@@ -106,8 +109,8 @@ iframe 鉴权、Browser 恢复测试、二进制生命周期验证，以及独�
 [Annotation 契约](preview-annotation-availability.zh.md)。
 
 新分配路由的启动公网验证最多等待 90 秒，已连接路由的健康检查仍限于 5 秒。
-DNS 发布等待是最多十秒的优化，不要求本机与代理 DNS 结果一致。本机持续返回
-不存在时，在原启动总期限内回退到带鉴权的公网探测。
+DNS 发布等待是最多三秒、带渐进重试退避的优化，不要求本机与代理 DNS 结果一致。本机
+持续返回不存在时，在原启动总期限内回退到公网 `/__lody_preview_health` 探测。
 创建 RPC 的默认调用方为资源获取与启动预留 8 分钟。
 
 启动时，短暂的网络或主机不可达错误在同一总期限内重试，不替换已注册的隧道。

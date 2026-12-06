@@ -21,12 +21,14 @@ export type QuickTunnelClosed = {
 };
 
 type Options = {
+  endpointId?: string;
   sessionId: SessionId;
   target: PreviewTarget;
   connectionAddress?: string;
   runtimeBaseUrl: string;
   logger: Logger;
   now: () => number;
+  requireToken?: boolean;
   visualAnnotation?: boolean;
   /** Media owners renew explicitly; continuous frames must not extend lifetime. */
   renewOnTraffic?: boolean;
@@ -136,12 +138,15 @@ export class QuickTunnelSession {
       });
       signal.throwIfAborted();
       const local = await this.proxy.acquire({
+        endpointId: this.options.endpointId,
         sessionId: this.options.sessionId,
         target: this.options.target,
         connectionAddress: this.options.connectionAddress,
         remote: true,
+        requireToken: this.options.requireToken,
         visualAnnotation: this.options.visualAnnotation,
         onActivity: (renew) => this.activity(this.options.renewOnTraffic === false ? false : renew),
+        getExpiresAt: () => this.deadline,
       });
       signal.throwIfAborted();
       child = await (this.options.start ?? startCloudflaredProcess)({

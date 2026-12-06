@@ -7016,6 +7016,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           ? { verifyLive: true }
           : undefined
       );
+      if (hiddenDurationMs >= VISIBILITY_WAKE_VERIFY_LIVE_MIN_HIDDEN_MS) {
+        machineRpcResponseDispatcher?.wake?.();
+      }
       resumePendingInputs?.();
     }
   };
@@ -7024,6 +7027,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const handleOnline = () => {
     notifyBackgroundSyncEnvChange();
     triggerReconnect('network-online', { verifyLive: true });
+    machineRpcResponseDispatcher?.wake?.();
     resumePendingInputs?.();
   };
   const handleOffline = () => {

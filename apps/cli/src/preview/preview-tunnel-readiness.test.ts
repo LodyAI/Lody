@@ -172,7 +172,7 @@ describe('verifyPreviewTunnelRoundTrip', () => {
       });
       void result.catch(() => {});
       try {
-        await vi.advanceTimersByTimeAsync(9_999);
+        await vi.advanceTimersByTimeAsync(2_999);
         expect(ready).toBe(false);
         await vi.advanceTimersByTimeAsync(1);
         expect(ready).toBe(true);
@@ -271,9 +271,12 @@ describe('verifyPreviewTunnelRoundTrip', () => {
 
     await verifyPreviewTunnelRoundTrip({
       publicUrl: 'https://session-grant.lody.uk/?__lody_preview_token=secret',
-      target,
+      target: { ...target, path: '/heavy-ssr-route' },
     });
 
+    const initialProbeUrl = new URL(String(fetchMock.mock.calls[0]?.[0]));
+    expect(initialProbeUrl.pathname).toBe('/__lody_preview_health');
+    expect(initialProbeUrl.searchParams.get('__lody_preview_token')).toBe('secret');
     const redirectedUrl = new URL(String(fetchMock.mock.calls[1]?.[0]));
     expect(redirectedUrl.pathname).toBe('/login');
     expect(redirectedUrl.searchParams.get('next')).toBe('/docs');
