@@ -139,6 +139,11 @@ const LOCAL_CLI_HOST_ENDPOINT = getLocalCliHostEndpoint(mainPlatformKind)
 const CLI_CREDENTIALS_PATH = join(LODY_DATA_DIR, 'credentials.json')
 const ELECTRON_SETTINGS_PATH = join(LODY_DATA_DIR, 'electron-settings.json')
 const BUNDLED_CLI_ENTRY_FILE = 'index.js'
+const BUNDLED_RUST_CLI_BINARY = process.platform === 'win32' ? 'lody.exe' : 'lody'
+
+type BundledCliLaunchTarget =
+  | { kind: 'rust'; binaryPath: string }
+  | { kind: 'node'; entryPath: string }
 
 function decideEmbeddedCliExit(result: CliRunResult): SupervisorExitDecision {
   if (result.code === CLI_EXIT_CODE_AUTH_FAILURE) {
@@ -285,6 +290,85 @@ function resolveLocalProjectControlTimeoutMs(type: LocalProjectControlRequest['t
     return LOCAL_PROJECT_CONTROL_LIST_FILES_TIMEOUT_MS
   }
   return LOCAL_PROJECT_CONTROL_TIMEOUT_MS
+}
+
+function resolveBundledRustCliBinary(): string | null {
+  if (process.env.LODY_CLI_RUNTIME?.trim().toLowerCase() === 'node') {
+    return null
+  }
+  const envOverride = process.env.LODY_RUST_CLI_BIN?.trim()
+  if (envOverride && fs.existsSync(envOverride)) {
+    return envOverride
+  }
+
+  const packagedBin = join(
+    process.resourcesPath,
+    'app.asar.unpacked',
+    'resources',
+    'cli',
+    BUNDLED_RUST_CLI_BINARY
+  )
+  if (fs.existsSync(packagedBin)) {
+    return packagedBin
+  }
+
+  const repoRoot = resolveRepoRoot()
+  if (repoRoot) {
+    const repoStagedBin = join(
+      repoRoot,
+      'apps',
+      'electron',
+      'resources',
+      'cli',
+      BUNDLED_RUST_CLI_BINARY
+    )
+    if (fs.existsSync(repoStagedBin)) {
+      return repoStagedBin
+    }
+
+    const repoReleaseBin = join(
+      repoRoot,
+      'apps',
+      'cli-rs',
+      'target',
+      'release',
+      BUNDLED_RUST_CLI_BINARY
+    )
+    if (fs.existsSync(repoReleaseBin)) {
+      return repoReleaseBin
+    }
+
+    const repoDebugBin = join(
+      repoRoot,
+      'apps',
+      'cli-rs',
+      'target',
+      'debug',
+      BUNDLED_RUST_CLI_BINARY
+    )
+    if (fs.existsSync(repoDebugBin)) {
+      return repoDebugBin
+    }
+  }
+
+  const devBin = join(app.getAppPath(), 'resources', 'cli', BUNDLED_RUST_CLI_BINARY)
+  if (fs.existsSync(devBin)) {
+    return devBin
+  }
+
+  return null
+}
+
+function resolveBundledCliTarget(): BundledCliLaunchTarget | null {
+  const rustBin = resolveBundledRustCliBinary()
+  if (rustBin) {
+    return { kind: 'rust', binaryPath: rustBin }
+  }
+  const nodeEntry = resolveBundledCliEntry()
+  if (nodeEntry) {
+    return { kind: 'node', entryPath: nodeEntry }
+  }
+  return null
 }
 
 function resolveBundledCliEntry(): string | null {
@@ -1284,10 +1368,10 @@ export class CliService {
     options?: CliRunOptions
   ): Promise<PreparedLaunch> {
     throwIfAborted(options?.signal)
-    const entry = resolveBundledCliEntry()
-    if (!entry) {
+    const target = resolveBundledCliTarget()
+    if (!target) {
       throw new Error(
-        `Bundled CLI not found (${BUNDLED_CLI_ENTRY_FILE}). Build the CLI with \`pnpm --dir apps/cli run build\`, then sync it with \`pnpm --dir apps/electron run sync:cli\`.`
+        `Bundled CLI not found (${BUNDLED_RUST_CLI_BINARY} / ${BUNDLED_CLI_ENTRY_FILE}). Build the Rust CLI with \`cargo build --manifest-path apps/cli-rs/Cargo.toml --bin lody\` or build the Node CLI with \`pnpm --dir apps/cli run build\`.`
       )
     }
 
@@ -1298,11 +1382,33 @@ export class CliService {
       ...(shellEnv ?? {}),
       ...nativeEngineDaemonEnv(),
       ...(options?.envOverrides ?? {}),
-      ELECTRON_RUN_AS_NODE: '1'
+      ...(target.kind === 'node' ? { ELECTRON_RUN_AS_NODE: '1' } : {})
     }
     delete env.LODY_DAEMON_SUPERVISED
     applyProxyEnvFallback(env, await resolveSystemProxyEnv(buildSystemProxyProbeUrls()))
     throwIfAborted(options?.signal)
+
+    if (target.kind === 'rust') {
+      return {
+        spawn: () =>
+          traceEmbeddedCliProcess(
+            this.spawnCli(
+              target.binaryPath,
+              args,
+              {
+                env,
+                windowsHide: true,
+                stdio: ['ignore', 'pipe', 'pipe']
+              },
+              options
+            ),
+            {
+              subcommand: args[0] ?? '(none)',
+              argCount: args.length
+            }
+          )
+      }
+    }
 
     return {
       spawn: () =>
@@ -1313,7 +1419,7 @@ export class CliService {
               ...(options?.maxOldSpaceMiB
                 ? [`--max-old-space-size=${options.maxOldSpaceMiB}`]
                 : []),
-              entry,
+              target.entryPath,
               ...args
             ],
             {

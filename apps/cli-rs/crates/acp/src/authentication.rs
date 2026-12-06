@@ -1,0 +1,1039 @@
+use crate::launch_resolver::{resolve_acp_launch, resolve_builtin_auth_launch};
+use crate::managed_runtime::InFlightRegistry;
+use crate::protocol::{
+    ProtocolVersionCache, graceful_shutdown_child, negotiate_initialize_sync,
+    read_rpc_response_sync, write_jsonrpc_line,
+};
+use lody_ports::{
+    AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
+    AcpAuthenticationProgress, AcpBinaryProgress, AcpProtocolVersion, AgentConfigRecord, ClockPort,
+    IdGeneratorPort, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
+    SequentialIdGenerator, VirtualClock,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+enum InteractionReply {
+    Accept {
+        method_id: Option<String>,
+        content: Option<Value>,
+    },
+    Decline,
+    Cancel,
+}
+
+struct PendingInteraction {
+    id: String,
+    reply: Option<InteractionReply>,
+}
+
+struct ActiveAuthHandle {
+    agent_type: String,
+    cancelled: AtomicBool,
+    stdin: Mutex<Option<ChildStdin>>,
+    interaction: Mutex<Option<PendingInteraction>>,
+    interaction_cv: Condvar,
+}
+
+impl ActiveAuthHandle {
+    fn new(agent_type: String) -> Arc<Self> {
+        Arc::new(Self {
+            agent_type,
+            cancelled: AtomicBool::new(false),
+            stdin: Mutex::new(None),
+            interaction: Mutex::new(None),
+            interaction_cv: Condvar::new(),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        {
+            let mut slot = self.interaction.lock().expect("auth interaction lock");
+            if let Some(pending) = slot.as_mut() {
+                pending.reply = Some(InteractionReply::Cancel);
+            }
+            self.interaction_cv.notify_all();
+        }
+        let mut stdin_guard = self.stdin.lock().expect("auth stdin lock");
+        drop(stdin_guard.take());
+    }
+
+    fn submit_code(&self, code: &str) -> bool {
+        if let Some(stdin) = self.stdin.lock().expect("auth stdin lock").as_mut() {
+            let line = format!("{code}\n");
+            if stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.flush())
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        let mut slot = self.interaction.lock().expect("auth interaction lock");
+        if let Some(pending) = slot.as_mut() {
+            pending.reply = Some(InteractionReply::Accept {
+                method_id: None,
+                content: Some(json!({ "code": code })),
+            });
+            self.interaction_cv.notify_all();
+            return true;
+        }
+        false
+    }
+
+    fn submit_input(&self, interaction_id: &str, raw_input: &str) -> bool {
+        let mut slot = self.interaction.lock().expect("auth interaction lock");
+        let Some(pending) = slot.as_mut() else {
+            return false;
+        };
+        if pending.id != interaction_id {
+            return false;
+        }
+        let reply = if let Ok(parsed) = serde_json::from_str::<Value>(raw_input) {
+            match parsed.get("action").and_then(Value::as_str) {
+                Some("cancel") => InteractionReply::Cancel,
+                Some("decline") => InteractionReply::Decline,
+                Some("accept") => InteractionReply::Accept {
+                    method_id: parsed
+                        .get("methodId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    content: parsed.get("content").cloned(),
+                },
+                _ => InteractionReply::Accept {
+                    method_id: parsed
+                        .get("methodId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    content: Some(parsed),
+                },
+            }
+        } else {
+            InteractionReply::Accept {
+                method_id: Some(raw_input.trim().to_string()),
+                content: None,
+            }
+        };
+        pending.reply = Some(reply);
+        self.interaction_cv.notify_all();
+        true
+    }
+
+    fn begin_interaction(&self, interaction_id: &str) {
+        let mut slot = self.interaction.lock().expect("auth interaction lock");
+        *slot = Some(PendingInteraction {
+            id: interaction_id.to_string(),
+            reply: None,
+        });
+    }
+
+    fn wait_for_interaction(
+        &self,
+        interaction_id: &str,
+        timeout: Duration,
+        clock: &dyn ClockPort,
+    ) -> InteractionReply {
+        let mut slot = self.interaction.lock().expect("auth interaction lock");
+        let already_registered = slot
+            .as_ref()
+            .is_some_and(|pending| pending.id == interaction_id);
+        if !already_registered {
+            *slot = Some(PendingInteraction {
+                id: interaction_id.to_string(),
+                reply: None,
+            });
+        }
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let deadline = clock.now_monotonic_ms().add_ms(timeout_ms);
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                *slot = None;
+                return InteractionReply::Cancel;
+            }
+            if let Some(reply) = slot.as_mut().and_then(|p| p.reply.take()) {
+                *slot = None;
+                return reply;
+            }
+            let remaining_ms = deadline.elapsed_since(clock.now_monotonic_ms());
+            if remaining_ms == 0 {
+                *slot = None;
+                return InteractionReply::Cancel;
+            }
+            let (guard, _) = self
+                .interaction_cv
+                .wait_timeout(
+                    slot,
+                    Duration::from_millis(remaining_ms).min(Duration::from_millis(250)),
+                )
+                .expect("auth interaction cv");
+            slot = guard;
+        }
+    }
+}
+
+fn schema_to_authentication_form(schema: &Value) -> Option<Value> {
+    let props = schema.get("properties")?.as_object()?;
+    let required_set: std::collections::BTreeSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut fields = Vec::new();
+    for (id, prop) in props {
+        if id.trim().is_empty() {
+            continue;
+        }
+        let label = prop
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id.as_str());
+        let description = prop
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let enum_vals: Vec<Value> = prop
+            .get("enum")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|v| json!({ "value": v, "label": v }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let is_secret = matches!(
+            prop.get("format").and_then(Value::as_str),
+            Some("password" | "secret")
+        ) || prop.get("writeOnly").and_then(Value::as_bool) == Some(true);
+        let field_type = if !enum_vals.is_empty() {
+            "select"
+        } else if is_secret {
+            "secret"
+        } else {
+            "text"
+        };
+        let mut field = serde_json::Map::new();
+        field.insert("id".to_string(), json!(id));
+        field.insert("type".to_string(), json!(field_type));
+        field.insert("label".to_string(), json!(label));
+        if let Some(d) = description {
+            field.insert("description".to_string(), json!(d));
+        }
+        field.insert(
+            "required".to_string(),
+            json!(required_set.contains(id.as_str())),
+        );
+        if field_type != "secret"
+            && let Some(def) = prop.get("default").and_then(Value::as_str)
+        {
+            field.insert("defaultValue".to_string(), json!(def));
+        }
+        if field_type == "select" {
+            field.insert("options".to_string(), Value::Array(enum_vals));
+        }
+        fields.push(Value::Object(field));
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    let mut form = serde_json::Map::new();
+    if let Some(t) = schema
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        form.insert("title".to_string(), json!(t));
+    }
+    if let Some(d) = schema
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        form.insert("description".to_string(), json!(d));
+    }
+    form.insert("fields".to_string(), Value::Array(fields));
+    Some(Value::Object(form))
+}
+
+pub(crate) struct AcpAuthCoordinator {
+    active: Mutex<BTreeMap<String, Arc<ActiveAuthHandle>>>,
+    clock: Arc<dyn ClockPort>,
+    ids: Arc<dyn IdGeneratorPort>,
+}
+
+impl Default for AcpAuthCoordinator {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(BTreeMap::new()),
+            clock: Arc::new(VirtualClock::default()),
+            ids: Arc::new(SequentialIdGenerator::default()),
+        }
+    }
+}
+
+impl AcpAuthCoordinator {
+    pub(crate) fn with_effects(clock: Arc<dyn ClockPort>, ids: Arc<dyn IdGeneratorPort>) -> Self {
+        Self {
+            active: Mutex::new(BTreeMap::new()),
+            clock,
+            ids,
+        }
+    }
+}
+
+fn base_progress(request_id: &str, agent_type: &str, status: &str) -> AcpAuthenticationProgress {
+    AcpAuthenticationProgress {
+        request_id: request_id.to_string(),
+        agent_type: agent_type.to_string(),
+        status: status.to_string(),
+        stream: None,
+        authorization_url: None,
+        user_code: None,
+        accepts_authorization_code: None,
+        auth_methods: None,
+        interaction_id: None,
+        message: None,
+        form: None,
+        expires_in_seconds: None,
+        runtime_name: None,
+        runtime_phase: None,
+        runtime_percent: None,
+        output: None,
+        error: None,
+    }
+}
+
+fn is_allowed_auth_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://")) && url.len() <= 8192
+}
+
+fn extract_auth_url_from_line(line: &str) -> Option<String> {
+    for token in line.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | '.'
+            )
+        });
+        if is_allowed_auth_url(cleaned) {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+fn extract_user_code_from_line(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if !(lower.contains("code") || lower.contains("enter")) {
+        return None;
+    }
+    for token in line.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        if cleaned.len() >= 6
+            && cleaned.len() <= 16
+            && cleaned.contains('-')
+            && cleaned
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+fn is_agent_auth_method(method: &AcpAuthMethodSummary) -> bool {
+    matches!(method.method_type.as_deref(), None | Some("agent"))
+}
+
+impl AcpAuthCoordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle(
+        &self,
+        registry: &InFlightRegistry,
+        version_cache: &ProtocolVersionCache,
+        source: &ManagedArtifactSource,
+        install_root: &Path,
+        proxy_url: Option<&str>,
+        config: Option<&AgentConfigRecord>,
+        request: &AcpAuthenticateRequest,
+        on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<AcpAuthenticateOutcome> {
+        match &request.action {
+            AcpAuthenticateAction::Cancel {
+                authentication_request_id,
+            } => {
+                let handle = self
+                    .active
+                    .lock()
+                    .expect("auth map lock")
+                    .get(authentication_request_id)
+                    .cloned();
+                if let Some(h) = handle {
+                    h.cancel();
+                    Ok(AcpAuthenticateOutcome {
+                        request_id: request.request_id.clone(),
+                        agent_type: h.agent_type.clone(),
+                        success: true,
+                        disposition: "cancelled".to_string(),
+                        capabilities_refreshed: None,
+                        auth_required: None,
+                        auth_methods: None,
+                        error: None,
+                    })
+                } else {
+                    Ok(AcpAuthenticateOutcome {
+                        request_id: request.request_id.clone(),
+                        agent_type: "unknown".to_string(),
+                        success: true,
+                        disposition: "not-running".to_string(),
+                        capabilities_refreshed: None,
+                        auth_required: None,
+                        auth_methods: None,
+                        error: None,
+                    })
+                }
+            }
+            AcpAuthenticateAction::SubmitCode {
+                authentication_request_id,
+                authorization_code,
+            } => {
+                let handle = self
+                    .active
+                    .lock()
+                    .expect("auth map lock")
+                    .get(authentication_request_id)
+                    .cloned();
+                if let Some(h) = handle {
+                    let accepted = h.submit_code(authorization_code);
+                    Ok(AcpAuthenticateOutcome {
+                        request_id: request.request_id.clone(),
+                        agent_type: h.agent_type.clone(),
+                        success: accepted,
+                        disposition: if accepted {
+                            "input-accepted".to_string()
+                        } else {
+                            "not-running".to_string()
+                        },
+                        capabilities_refreshed: None,
+                        auth_required: None,
+                        auth_methods: None,
+                        error: (!accepted)
+                            .then(|| "No active authorization code prompt".to_string()),
+                    })
+                } else {
+                    Ok(AcpAuthenticateOutcome {
+                        request_id: request.request_id.clone(),
+                        agent_type: "unknown".to_string(),
+                        success: false,
+                        disposition: "not-running".to_string(),
+                        capabilities_refreshed: None,
+                        auth_required: None,
+                        auth_methods: None,
+                        error: Some("Authentication session is not running".to_string()),
+                    })
+                }
+            }
+            AcpAuthenticateAction::SubmitInput {
+                authentication_request_id,
+                interaction_id,
+                authentication_input,
+            } => {
+                let handle = self
+                    .active
+                    .lock()
+                    .expect("auth map lock")
+                    .get(authentication_request_id)
+                    .cloned();
+                if let Some(h) = handle {
+                    let accepted = h.submit_input(interaction_id, authentication_input);
+                    Ok(AcpAuthenticateOutcome {
+                        request_id: request.request_id.clone(),
+                        agent_type: h.agent_type.clone(),
+                        success: accepted,
+                        disposition: if accepted {
+                            "input-accepted".to_string()
+                        } else {
+                            "not-running".to_string()
+                        },
+                        capabilities_refreshed: None,
+                        auth_required: None,
+                        auth_methods: None,
+                        error: (!accepted)
+                            .then(|| "No matching authentication interaction pending".to_string()),
+                    })
+                } else {
+                    Ok(AcpAuthenticateOutcome {
+                        request_id: request.request_id.clone(),
+                        agent_type: "unknown".to_string(),
+                        success: false,
+                        disposition: "not-running".to_string(),
+                        capabilities_refreshed: None,
+                        auth_required: None,
+                        auth_methods: None,
+                        error: Some("Authentication session is not running".to_string()),
+                    })
+                }
+            }
+            AcpAuthenticateAction::Start { method_id, .. } => {
+                let Some(cfg) = config else {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "Agent configuration not found for authentication",
+                    ));
+                };
+                let handle = ActiveAuthHandle::new(cfg.agent_type.clone());
+                self.active
+                    .lock()
+                    .expect("auth map lock")
+                    .insert(request.request_id.clone(), Arc::clone(&handle));
+
+                let result = self.run_start(
+                    registry,
+                    version_cache,
+                    source,
+                    install_root,
+                    proxy_url,
+                    cfg,
+                    &request.request_id,
+                    method_id.as_deref(),
+                    &handle,
+                    on_progress,
+                );
+
+                self.active
+                    .lock()
+                    .expect("auth map lock")
+                    .remove(&request.request_id);
+                result
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_start(
+        &self,
+        registry: &InFlightRegistry,
+        version_cache: &ProtocolVersionCache,
+        source: &ManagedArtifactSource,
+        install_root: &Path,
+        proxy_url: Option<&str>,
+        config: &AgentConfigRecord,
+        request_id: &str,
+        requested_method_id: Option<&str>,
+        handle: &Arc<ActiveAuthHandle>,
+        on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<AcpAuthenticateOutcome> {
+        on_progress(base_progress(request_id, &config.agent_type, "starting"));
+
+        let bin_progress = |bp: AcpBinaryProgress| {
+            let phase = match bp.status.as_str() {
+                "downloading" => "downloading",
+                "verifying" => "verifying",
+                "extracting" => "extracting",
+                "publishing" => "publishing",
+                "installed" => "complete",
+                _ => return,
+            };
+            let mut ev = base_progress(request_id, &config.agent_type, "runtime-download");
+            ev.runtime_name = Some(bp.agent_type);
+            ev.runtime_phase = Some(phase.to_string());
+            ev.runtime_percent = bp.percent;
+            on_progress(ev);
+        };
+
+        if let Some(builtin_launch) = resolve_builtin_auth_launch(
+            registry,
+            source,
+            install_root,
+            proxy_url,
+            config,
+            &bin_progress,
+        )? {
+            return run_builtin_cli_auth(
+                &builtin_launch,
+                &config.agent_type,
+                request_id,
+                handle,
+                self.clock.as_ref(),
+                on_progress,
+            );
+        }
+
+        run_protocol_auth(
+            registry,
+            version_cache,
+            source,
+            install_root,
+            proxy_url,
+            config,
+            request_id,
+            requested_method_id,
+            handle,
+            self.clock.as_ref(),
+            self.ids.as_ref(),
+            &bin_progress,
+            on_progress,
+        )
+    }
+}
+
+fn run_builtin_cli_auth(
+    launch: &crate::launch_resolver::ResolvedBuiltinAuthLaunch,
+    agent_type: &str,
+    request_id: &str,
+    handle: &Arc<ActiveAuthHandle>,
+    clock: &dyn ClockPort,
+    on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+) -> PortResult<AcpAuthenticateOutcome> {
+    let mut cmd = Command::new(&launch.command);
+    cmd.args(&launch.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in &launch.env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("Failed to launch {agent_type} login: {e}"),
+        )
+    })?;
+    *handle.stdin.lock().expect("auth stdin lock") = child.stdin.take();
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<(String, String)>();
+
+    let t_out = stdout.map(|out| {
+        let tx = line_tx.clone();
+        std::thread::spawn(move || {
+            use lody_telemetry::ResultObserveExt as _;
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                tx.send(("stdout".to_string(), line))
+                    .log_trace_if_err("acp_auth.stdout_line_send");
+            }
+        })
+    });
+    let t_err = stderr.map(|err| {
+        let tx = line_tx.clone();
+        std::thread::spawn(move || {
+            use lody_telemetry::ResultObserveExt as _;
+            let reader = BufReader::new(err);
+            for line in reader.lines().map_while(Result::ok) {
+                tx.send(("stderr".to_string(), line))
+                    .log_trace_if_err("acp_auth.stderr_line_send");
+            }
+        })
+    });
+    drop(line_tx);
+
+    let mut last_url: Option<String> = None;
+    let mut last_code: Option<String> = None;
+    let deadline = clock.now_monotonic_ms().add_ms(285_000);
+
+    loop {
+        if handle.cancelled.load(Ordering::SeqCst) {
+            let stdin = handle.stdin.lock().expect("auth stdin lock").take();
+            graceful_shutdown_child(&mut child, stdin, Duration::from_millis(400));
+            on_progress(base_progress(request_id, agent_type, "cancelled"));
+            return Ok(AcpAuthenticateOutcome {
+                request_id: request_id.to_string(),
+                agent_type: agent_type.to_string(),
+                success: true,
+                disposition: "cancelled".to_string(),
+                capabilities_refreshed: None,
+                auth_required: None,
+                auth_methods: None,
+                error: None,
+            });
+        }
+        if clock.now_monotonic_ms() >= deadline {
+            let stdin = handle.stdin.lock().expect("auth stdin lock").take();
+            graceful_shutdown_child(&mut child, stdin, Duration::from_millis(400));
+            let err_msg = format!("{agent_type} login timed out");
+            let mut ev = base_progress(request_id, agent_type, "error");
+            ev.error = Some(err_msg.clone());
+            on_progress(ev);
+            return Ok(AcpAuthenticateOutcome {
+                request_id: request_id.to_string(),
+                agent_type: agent_type.to_string(),
+                success: false,
+                disposition: "error".to_string(),
+                capabilities_refreshed: None,
+                auth_required: None,
+                auth_methods: None,
+                error: Some(err_msg),
+            });
+        }
+
+        match line_rx.recv_timeout(Duration::from_millis(150)) {
+            Ok((_stream, line)) => {
+                if let Some(url) = extract_auth_url_from_line(&line) {
+                    last_url = Some(url.clone());
+                    let mut ev = base_progress(request_id, agent_type, "authorization");
+                    ev.authorization_url = Some(url);
+                    ev.user_code = last_code.clone();
+                    on_progress(ev);
+                } else if let Some(code) = extract_user_code_from_line(&line) {
+                    last_code = Some(code.clone());
+                    if let Some(url) = &last_url {
+                        let mut ev = base_progress(request_id, agent_type, "authorization");
+                        ev.authorization_url = Some(url.clone());
+                        ev.user_code = Some(code);
+                        on_progress(ev);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    if let Some(t) = t_out
+        && t.join().is_err()
+    {
+        lody_telemetry::tracing::warn!(op = "acp_auth.stdout_join", "auth stdout reader panicked");
+    }
+    if let Some(t) = t_err
+        && t.join().is_err()
+    {
+        lody_telemetry::tracing::warn!(op = "acp_auth.stderr_join", "auth stderr reader panicked");
+    }
+    drop(handle.stdin.lock().expect("auth stdin lock").take());
+    let status = child
+        .wait()
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+
+    if status.success() {
+        on_progress(base_progress(request_id, agent_type, "authenticated"));
+        Ok(AcpAuthenticateOutcome {
+            request_id: request_id.to_string(),
+            agent_type: agent_type.to_string(),
+            success: true,
+            disposition: "authenticated".to_string(),
+            capabilities_refreshed: None,
+            auth_required: Some(false),
+            auth_methods: None,
+            error: None,
+        })
+    } else {
+        let err_msg = format!("{agent_type} authentication exited with status {status}");
+        let mut ev = base_progress(request_id, agent_type, "error");
+        ev.error = Some(err_msg.clone());
+        on_progress(ev);
+        Ok(AcpAuthenticateOutcome {
+            request_id: request_id.to_string(),
+            agent_type: agent_type.to_string(),
+            success: false,
+            disposition: "error".to_string(),
+            capabilities_refreshed: None,
+            auth_required: Some(true),
+            auth_methods: None,
+            error: Some(err_msg),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_protocol_auth(
+    registry: &InFlightRegistry,
+    version_cache: &ProtocolVersionCache,
+    source: &ManagedArtifactSource,
+    install_root: &Path,
+    proxy_url: Option<&str>,
+    config: &AgentConfigRecord,
+    request_id: &str,
+    requested_method_id: Option<&str>,
+    handle: &Arc<ActiveAuthHandle>,
+    clock: &dyn ClockPort,
+    ids: &dyn IdGeneratorPort,
+    bin_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+) -> PortResult<AcpAuthenticateOutcome> {
+    let launch = resolve_acp_launch(
+        registry,
+        source,
+        install_root,
+        proxy_url,
+        config,
+        bin_progress,
+    )?;
+
+    let mut cmd = Command::new(&launch.command);
+    cmd.args(&launch.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in &launch.env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("Failed to launch {} ACP auth: {e}", config.agent_type),
+        )
+    })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "acp auth stdin missing"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "acp auth stdout missing"))?;
+    let mut reader = BufReader::new(stdout);
+    let mut next_id = 1u64;
+
+    let negotiated = match negotiate_initialize_sync(
+        &mut stdin,
+        &mut reader,
+        &mut next_id,
+        true,
+        Some((
+            version_cache,
+            &launch.agent_identity_key,
+            Some(&launch.source_version),
+        )),
+    ) {
+        Ok(n) => n,
+        Err(err) => {
+            graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
+            return Err(err);
+        }
+    };
+
+    let methods: Vec<AcpAuthMethodSummary> = negotiated
+        .auth_methods
+        .iter()
+        .filter(|m| is_agent_auth_method(m))
+        .cloned()
+        .collect();
+    if methods.is_empty() {
+        graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
+        let err_msg = format!(
+            "{} did not advertise a supported ACP authentication method",
+            config.agent_type
+        );
+        let mut ev = base_progress(request_id, &config.agent_type, "error");
+        ev.error = Some(err_msg.clone());
+        on_progress(ev);
+        return Ok(AcpAuthenticateOutcome {
+            request_id: request_id.to_string(),
+            agent_type: config.agent_type.clone(),
+            success: false,
+            disposition: "error".to_string(),
+            capabilities_refreshed: None,
+            auth_required: Some(true),
+            auth_methods: Some(negotiated.auth_methods),
+            error: Some(err_msg),
+        });
+    }
+
+    let selected_method_id = if let Some(req_id) = requested_method_id
+        && methods.iter().any(|m| m.id == req_id)
+    {
+        req_id.to_string()
+    } else if methods.len() == 1 {
+        methods[0].id.clone()
+    } else {
+        let int_id = ids.next_prefixed("auth-int");
+        handle.begin_interaction(&int_id);
+        let mut ev = base_progress(request_id, &config.agent_type, "auth-methods");
+        ev.interaction_id = Some(int_id.clone());
+        ev.auth_methods = Some(methods.clone());
+        on_progress(ev);
+        match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock) {
+            InteractionReply::Accept {
+                method_id: Some(mid),
+                ..
+            } if methods.iter().any(|m| m.id == mid) => mid,
+            _ => {
+                graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
+                on_progress(base_progress(request_id, &config.agent_type, "cancelled"));
+                return Ok(AcpAuthenticateOutcome {
+                    request_id: request_id.to_string(),
+                    agent_type: config.agent_type.clone(),
+                    success: true,
+                    disposition: "cancelled".to_string(),
+                    capabilities_refreshed: None,
+                    auth_required: Some(true),
+                    auth_methods: Some(methods),
+                    error: None,
+                });
+            }
+        }
+    };
+
+    let login_id = next_id;
+    let login_method = if negotiated.protocol_version == AcpProtocolVersion::V2 {
+        "auth/login"
+    } else {
+        "authenticate"
+    };
+    if let Err(err) = write_jsonrpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": login_id,
+            "method": login_method,
+            "params": { "methodId": selected_method_id },
+        }),
+    ) {
+        graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(400));
+        return Err(err);
+    }
+
+    let login_res = read_rpc_response_sync(&mut reader, login_id, |inbound| {
+        let Some(method) = inbound.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        if method != "elicitation/create" {
+            return;
+        }
+        let Some(rpc_id) = inbound.get("id").cloned() else {
+            return;
+        };
+        let params = inbound.get("params").cloned().unwrap_or_else(|| json!({}));
+        let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
+        let int_id = ids.next_prefixed("auth-int");
+
+        if mode == "url" {
+            let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+            if !is_allowed_auth_url(url) {
+                lody_telemetry::ResultObserveExt::log_warn_if_err(
+                    write_jsonrpc_line(
+                        &mut stdin,
+                        &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "decline" } }),
+                    ),
+                    "acp_auth.write_url_decline",
+                );
+                return;
+            }
+            handle.begin_interaction(&int_id);
+            let mut ev = base_progress(request_id, &config.agent_type, "authorization");
+            ev.authorization_url = Some(url.to_string());
+            ev.interaction_id = Some(int_id.clone());
+            ev.message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            on_progress(ev);
+            let reply = match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock)
+            {
+                InteractionReply::Accept { .. } => json!({ "action": "accept" }),
+                InteractionReply::Cancel => json!({ "action": "cancel" }),
+                InteractionReply::Decline => json!({ "action": "decline" }),
+            };
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                write_jsonrpc_line(
+                    &mut stdin,
+                    &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": reply }),
+                ),
+                "acp_auth.write_url_reply",
+            );
+            return;
+        }
+
+        handle.begin_interaction(&int_id);
+        let mut ev = base_progress(request_id, &config.agent_type, "input-required");
+        ev.interaction_id = Some(int_id.clone());
+        ev.message = Some(
+            params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Enter authentication credentials")
+                .to_string(),
+        );
+        ev.form = params
+            .get("requestedSchema")
+            .and_then(schema_to_authentication_form);
+        on_progress(ev);
+        let reply = match handle.wait_for_interaction(&int_id, Duration::from_secs(280), clock) {
+            InteractionReply::Accept { content, .. } => {
+                json!({ "action": "accept", "content": content.unwrap_or_else(|| json!({})) })
+            }
+            InteractionReply::Cancel => json!({ "action": "cancel" }),
+            InteractionReply::Decline => json!({ "action": "decline" }),
+        };
+        lody_telemetry::ResultObserveExt::log_warn_if_err(
+            write_jsonrpc_line(
+                &mut stdin,
+                &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": reply }),
+            ),
+            "acp_auth.write_form_reply",
+        );
+    });
+
+    graceful_shutdown_child(&mut child, Some(stdin), Duration::from_millis(500));
+
+    if handle.cancelled.load(Ordering::SeqCst) {
+        on_progress(base_progress(request_id, &config.agent_type, "cancelled"));
+        return Ok(AcpAuthenticateOutcome {
+            request_id: request_id.to_string(),
+            agent_type: config.agent_type.clone(),
+            success: true,
+            disposition: "cancelled".to_string(),
+            capabilities_refreshed: None,
+            auth_required: None,
+            auth_methods: None,
+            error: None,
+        });
+    }
+
+    match login_res {
+        Ok(_) => {
+            on_progress(base_progress(
+                request_id,
+                &config.agent_type,
+                "authenticated",
+            ));
+            Ok(AcpAuthenticateOutcome {
+                request_id: request_id.to_string(),
+                agent_type: config.agent_type.clone(),
+                success: true,
+                disposition: "authenticated".to_string(),
+                capabilities_refreshed: None,
+                auth_required: Some(false),
+                auth_methods: None,
+                error: None,
+            })
+        }
+        Err(Ok(rpc_err)) => {
+            let mut ev = base_progress(request_id, &config.agent_type, "error");
+            ev.error = Some(rpc_err.message.clone());
+            on_progress(ev);
+            Ok(AcpAuthenticateOutcome {
+                request_id: request_id.to_string(),
+                agent_type: config.agent_type.clone(),
+                success: false,
+                disposition: "error".to_string(),
+                capabilities_refreshed: None,
+                auth_required: Some(true),
+                auth_methods: Some(methods),
+                error: Some(rpc_err.message),
+            })
+        }
+        Err(Err(err)) => Err(err),
+    }
+}

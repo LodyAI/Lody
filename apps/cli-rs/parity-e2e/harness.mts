@@ -1,0 +1,1099 @@
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export const REPO_ROOT = path.resolve(__dirname, '../../..');
+export const cliReq = createRequire(path.join(REPO_ROOT, 'apps/cli/package.json'));
+export const { LoroDoc, LoroMap, LoroList, LoroText, EphemeralStore } = cliReq('loro-crdt');
+export const { Flock } = cliReq('@loro-dev/flock-wasm');
+
+export function appendSessionUserTurn(
+  doc: any,
+  sid: string,
+  turnId: string,
+  prompt: string,
+  opts: {
+    userId?: string;
+    modelId?: string;
+    modeId?: string;
+    configOptionValues?: Record<string, unknown>;
+    extraItems?: Array<Record<string, unknown>>;
+    inputBlocks?: Array<Record<string, unknown>>;
+  } = {}
+) {
+  const sessionMap = doc.getMap('session');
+  if (!sessionMap.get('id')) sessionMap.set('id', sid);
+  const history = doc.getList('history');
+  const turnMap = history.pushContainer(new LoroMap());
+  turnMap.set('id', turnId);
+  turnMap.set('role', 'user');
+  if (opts.userId) turnMap.set('userId', opts.userId);
+  turnMap.set('timestamp', new Date().toISOString());
+  turnMap.set('status', 'pending');
+  turnMap.set('finished', true);
+
+  const itemsList = turnMap.setContainer('items', new LoroList());
+  const textItem = itemsList.pushContainer(new LoroMap());
+  textItem.set('type', 'text');
+  const textContainer = textItem.setContainer('text', new LoroText());
+  textContainer.insert(0, prompt);
+
+  if (Array.isArray(opts.extraItems)) {
+    for (const extra of opts.extraItems) {
+      const m = itemsList.pushContainer(new LoroMap());
+      for (const [k, v] of Object.entries(extra)) {
+        m.set(k, v);
+      }
+    }
+  }
+
+  const inputCfg = turnMap.setContainer('inputConfig', new LoroMap());
+  inputCfg.set('prompt', prompt);
+  inputCfg.set('cliType', 'custom');
+  inputCfg.set('agentType', 'mock-parity-v2');
+  inputCfg.set('modelId', opts.modelId ?? 'v2-pro');
+  inputCfg.set('modeId', opts.modeId ?? 'agent');
+  if (opts.configOptionValues) {
+    inputCfg.set('configOptionValues', opts.configOptionValues);
+  }
+  if (opts.inputBlocks) {
+    inputCfg.set('inputBlocks', opts.inputBlocks);
+  }
+  doc.commit();
+}
+
+export const localSessionControl = await import(
+  path.join(REPO_ROOT, 'packages/shared/src/node/local-session-control.ts')
+);
+export const localProjectControl = await import(
+  path.join(REPO_ROOT, 'packages/shared/src/node/local-project-control.ts')
+);
+export const localIpc = await import(
+  path.join(REPO_ROOT, 'packages/shared/src/node/local-ipc.ts')
+);
+export const localDataPlane = await import(
+  path.join(REPO_ROOT, 'packages/shared/src/local-loro-data-plane.ts')
+);
+export const presenceShared = await import(
+  path.join(REPO_ROOT, 'packages/shared/src/presence.ts')
+);
+export const machineMonitorShared = await import(
+  path.join(REPO_ROOT, 'packages/shared/src/machine-monitor.ts')
+);
+
+export type ParityTarget = 'node' | 'rust';
+
+export function getParityTarget(): ParityTarget {
+  const raw = (process.env.LODY_PARITY_TARGET || 'node').trim().toLowerCase();
+  if (raw === 'node' || raw === 'rust') return raw;
+  throw new Error(`Invalid LODY_PARITY_TARGET=${raw}; expected 'node' or 'rust'`);
+}
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function waitUntil<T>(
+  check: () => T | null | undefined | false | Promise<T | null | undefined | false>,
+  label: string,
+  timeoutMs = 15_000,
+  intervalMs = 30
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown = null;
+  while (Date.now() < deadline) {
+    try {
+      const value = await check();
+      if (value) return value;
+    } catch (err) {
+      lastError = err;
+    }
+    await sleep(intervalMs);
+  }
+  const suffix = lastError ? ` (last error: ${String(lastError)})` : '';
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}${suffix}`);
+}
+
+export function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        server.close(() => reject(new Error('Failed to bind ephemeral port')));
+        return;
+      }
+      const port = addr.port;
+      server.close(() => resolve(port));
+    });
+    server.on('error', reject);
+  });
+}
+
+export interface DaemonRunInfo {
+  pid: number;
+  socketPath: string;
+  controlSocketPath: string;
+  dataPlaneSocketPath: string;
+  terminalSocketPath?: string;
+  version: string;
+  startedAt: string;
+  token: string;
+}
+
+export interface DataPlaneMessage {
+  type: string;
+  protocolVersion?: number;
+  workspaceId?: string;
+  peerId?: string;
+  requestId?: string;
+  room?: { scope: string; docId?: string; flockDocId?: string };
+  serverVersion?: string;
+  payload?: any;
+  dataBase64?: string;
+  code?: string;
+  message?: string;
+  status?: string;
+  [key: string]: unknown;
+}
+
+export class DataPlaneTestClient {
+  private socket: net.Socket | null = null;
+  private buf = '';
+  public readonly messages: DataPlaneMessage[] = [];
+  private closed = false;
+
+  constructor(
+    private readonly socketPath: string,
+    private readonly token: string
+  ) {}
+
+  async connect(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.createConnection(this.socketPath);
+      this.socket = sock;
+      let authed = false;
+      const timer = setTimeout(() => {
+        sock.destroy();
+        reject(new Error('DataPlane handshake timeout'));
+      }, 8_000);
+      sock.on('error', (err) => {
+        clearTimeout(timer);
+        if (!authed) reject(err);
+      });
+      sock.on('close', () => {
+        this.closed = true;
+      });
+      sock.on('connect', () => {
+        sock.write(`${JSON.stringify({ type: 'authenticate', token: this.token })}\n`);
+      });
+      sock.on('data', (chunk) => {
+        this.buf += chunk.toString('utf8');
+        let idx: number;
+        while ((idx = this.buf.indexOf('\n')) !== -1) {
+          const line = this.buf.slice(0, idx).replace(/\r$/, '');
+          this.buf = this.buf.slice(idx + 1);
+          if (!line) continue;
+          if (!authed) {
+            try {
+              const msg = JSON.parse(line);
+              if (msg.type === 'authenticated') {
+                authed = true;
+                clearTimeout(timer);
+                resolve();
+                continue;
+              }
+            } catch {}
+            clearTimeout(timer);
+            reject(new Error(`Unexpected data-plane auth reply: ${line}`));
+            return;
+          }
+          try {
+            const parsed = JSON.parse(line) as DataPlaneMessage;
+            this.messages.push(parsed);
+          } catch {}
+        }
+      });
+    });
+  }
+
+  send(frame: Record<string, unknown>): void {
+    if (!this.socket || this.closed) {
+      throw new Error('DataPlane socket is closed');
+    }
+    this.socket.write(`${JSON.stringify(frame)}\n`);
+  }
+
+  async join(
+    workspaceId: string,
+    peerId: string,
+    room: { scope: 'meta' } | { scope: 'doc'; docId: string } | { scope: 'flock-doc'; flockDocId: string }
+  ): Promise<DataPlaneMessage> {
+    const requestId = `req-${crypto.randomUUID().slice(0, 8)}`;
+    this.send({
+      type: 'join',
+      protocolVersion: localDataPlane.LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId,
+      peerId,
+      requestId,
+      room,
+    });
+    return await waitUntil(
+      () => this.messages.find((m) => m.type === 'joined' && m.requestId === requestId),
+      `joined ${JSON.stringify(room)}`
+    );
+  }
+
+  sendUpdate(
+    workspaceId: string,
+    peerId: string,
+    room: { scope: 'meta' } | { scope: 'doc'; docId: string } | { scope: 'flock-doc'; flockDocId: string },
+    payload: { kind: 'doc-update'; dataBase64: string } | { kind: 'flock-json'; bundle: unknown }
+  ): void {
+    this.send({
+      type: 'update',
+      protocolVersion: localDataPlane.LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId,
+      peerId,
+      room,
+      payload,
+    });
+  }
+
+  sendMachineMonitor(workspaceId: string, peerId: string, dataBase64: string): void {
+    this.send({
+      type: 'machine-monitor',
+      protocolVersion: localDataPlane.LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId,
+      peerId,
+      dataBase64,
+    });
+  }
+
+  leave(
+    workspaceId: string,
+    peerId: string,
+    room: { scope: 'meta' } | { scope: 'doc'; docId: string } | { scope: 'flock-doc'; flockDocId: string }
+  ): void {
+    this.send({
+      type: 'leave',
+      protocolVersion: localDataPlane.LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId,
+      peerId,
+      room,
+    });
+  }
+
+  close(): void {
+    this.closed = true;
+    this.socket?.destroy();
+    this.socket = null;
+  }
+}
+
+export interface DaemonHandle {
+  readonly target: ParityTarget;
+  readonly tmpRoot: string;
+  readonly homeDir: string;
+  readonly dataDir: string;
+  readonly hostPort: number;
+  readonly runInfo: DaemonRunInfo;
+  readonly terminalSocketPath: string;
+  readonly machineId: string;
+  readonly workspaceId: string;
+  readonly userId: string;
+  readonly child: ChildProcess;
+  stdout: () => string;
+  stderr: () => string;
+  requestUds: (
+    socketPath: string,
+    method: string,
+    reqPath: string,
+    body?: unknown,
+    headers?: Record<string, string>
+  ) => Promise<{ status: number; bodyText: string; json: any }>;
+  getHealthz: (authenticated?: boolean) => Promise<{ status: number; json: any }>;
+  getState: (authenticated?: boolean) => Promise<{ status: number; json: any }>;
+  sessionControl: (
+    payload: Record<string, unknown>,
+    options?: { stream?: boolean; onFrame?: (frame: any) => void }
+  ) => Promise<{ status: number; frames: any[]; final: any }>;
+  projectControl: (payload: Record<string, unknown>) => Promise<{ status: number; json: any }>;
+  machineRpc: (payload: Record<string, unknown>) => Promise<{ status: number; json: any }>;
+  controlPost: (reqPath: string, payload: Record<string, unknown>) => Promise<{ status: number; json: any }>;
+  connectDataPlane: () => Promise<DataPlaneTestClient>;
+  stop: (options?: { preserveTmp?: boolean }) => Promise<{ exitCode: number | null; signal: string | null }>;
+}
+
+export interface StartDaemonOptions {
+  target?: ParityTarget;
+  platform?: 'local' | 'cloud';
+  extraEnv?: Record<string, string>;
+  tmpRoot?: string;
+  homeDir?: string;
+  dataDir?: string;
+  beforeStart?: (ctx: { tmpRoot: string; homeDir: string; dataDir: string }) => void | Promise<void>;
+  waitForReady?: boolean;
+  startupTimeoutMs?: number;
+}
+
+export async function startDaemon(options: StartDaemonOptions = {}): Promise<DaemonHandle> {
+  const target = options.target ?? getParityTarget();
+  const platform = options.platform ?? 'local';
+  const tmpRoot = options.tmpRoot ?? fs.mkdtempSync('/tmp/lp-');
+  const homeDir = options.homeDir ?? path.join(tmpRoot, 'h');
+  const dataDir = options.dataDir ?? path.join(tmpRoot, 'd');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  if (options.beforeStart) {
+    await options.beforeStart({ tmpRoot, homeDir, dataDir });
+  }
+
+  const hostPort = await getFreePort();
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (k.startsWith('LODY_') || k.startsWith('VITE_')) continue;
+    env[k] = v;
+  }
+  env.HOME = homeDir;
+  env.LODY_PLATFORM = platform;
+  env.LODY_DATA_DIR = dataDir;
+  env.LODY_E2E = '1';
+  env.LODY_E2E_LOCAL_CLI_HOST_PORT = String(hostPort);
+  if (options.extraEnv) {
+    Object.assign(env, options.extraEnv);
+  }
+
+  let command: string;
+  let args: string[];
+  if (target === 'node') {
+    const entry =
+      platform === 'cloud'
+        ? path.join(REPO_ROOT, 'apps/cli/dist/index.js')
+        : path.join(REPO_ROOT, 'apps/cli/dist-dev/index.js');
+    if (!fs.existsSync(entry)) {
+      throw new Error(`Node CLI build missing at ${entry}`);
+    }
+    command = process.execPath;
+    args = [entry, 'start'];
+  } else {
+    const releaseBin = path.join(REPO_ROOT, 'apps/cli-rs/target/release/lody');
+    const debugBin = path.join(REPO_ROOT, 'apps/cli-rs/target/debug/lody');
+    const rustBin =
+      process.env.LODY_PARITY_RUST_BIN ||
+      (fs.existsSync(releaseBin) ? releaseBin : debugBin);
+    if (!fs.existsSync(rustBin)) {
+      throw new Error(`Rust CLI binary missing at ${rustBin}`);
+    }
+    command = rustBin;
+    args = ['start'];
+  }
+
+  const child = spawn(command, args, {
+    cwd: REPO_ROOT,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  let err = '';
+  child.stdout?.on('data', (d) => {
+    out += d.toString('utf8');
+  });
+  child.stderr?.on('data', (d) => {
+    err += d.toString('utf8');
+  });
+
+  const exitedPromise = new Promise<{ exitCode: number | null; signal: string | null }>((resolve) => {
+    child.once('exit', (code, signal) => resolve({ exitCode: code, signal }));
+  });
+  let exited = false;
+  void exitedPromise.then(() => {
+    exited = true;
+  });
+
+  const startupTimeoutMs = options.startupTimeoutMs ?? 20_000;
+  const runJsonPath = path.join(dataDir, 'run', 'daemon.json');
+
+  const runInfo = await waitUntil<DaemonRunInfo>(
+    () => {
+      if (exited) {
+        throw new Error(`Daemon (${target}) exited prematurely.\nSTDOUT:\n${out.slice(-2000)}\nSTDERR:\n${err.slice(-2000)}`);
+      }
+      if (!fs.existsSync(runJsonPath)) return null;
+      const parsed = JSON.parse(fs.readFileSync(runJsonPath, 'utf8')) as DaemonRunInfo;
+      if (!parsed.socketPath || !parsed.controlSocketPath || !parsed.dataPlaneSocketPath || !parsed.token) {
+        return null;
+      }
+      if (!fs.existsSync(parsed.controlSocketPath) || !fs.existsSync(parsed.dataPlaneSocketPath)) {
+        return null;
+      }
+      return parsed;
+    },
+    `daemon.json (${target})`,
+    startupTimeoutMs
+  );
+
+  const defaultAuthHeaders = (): Record<string, string> => ({
+    'x-lody-local-token': runInfo.token,
+    'x-lody-local-control': '1',
+    authorization: `Bearer ${runInfo.token}`,
+  });
+
+  const requestUds = (
+    socketPath: string,
+    method: string,
+    reqPath: string,
+    body?: unknown,
+    headers: Record<string, string> = {}
+  ): Promise<{ status: number; bodyText: string; json: any }> =>
+    new Promise((resolve, reject) => {
+      const payload = body === undefined ? undefined : JSON.stringify(body);
+      const reqHeaders: Record<string, string> = {
+        ...(payload !== undefined
+          ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
+          : {}),
+        ...headers,
+      };
+      const req = http.request({ socketPath, agent: false, method, path: reqPath, headers: reqHeaders }, (res) => {
+        let bodyText = '';
+        res.on('data', (c) => {
+          bodyText += c.toString('utf8');
+        });
+        res.on('end', () => {
+          let json: any = null;
+          try {
+            json = bodyText ? JSON.parse(bodyText) : null;
+          } catch {}
+          resolve({ status: res.statusCode ?? 0, bodyText, json });
+        });
+      });
+      req.on('error', reject);
+      if (payload !== undefined) req.write(payload);
+      req.end();
+    });
+
+  const getHealthz = async (authenticated = true) => {
+    const res = await requestUds(
+      runInfo.socketPath,
+      'GET',
+      '/healthz',
+      undefined,
+      authenticated ? defaultAuthHeaders() : {}
+    );
+    return { status: res.status, json: res.json };
+  };
+
+  const getState = async (authenticated = true) => {
+    const res = await requestUds(
+      runInfo.socketPath,
+      'GET',
+      '/state',
+      undefined,
+      authenticated ? defaultAuthHeaders() : {}
+    );
+    return { status: res.status, json: res.json };
+  };
+
+  let stateJson: any = null;
+  if (options.waitForReady !== false) {
+    stateJson = await waitUntil(
+      async () => {
+        const st = await getState(true);
+        if (st.status !== 200 || !st.json) return null;
+        const stage = st.json.startupStage ?? st.json.state?.startupStage;
+        const mid = st.json.machineId ?? st.json.state?.machineId;
+        if (!mid) return null;
+        if (stage && stage !== 'ready') return null;
+        return st.json;
+      },
+      `daemon /state ready (${target})`,
+      startupTimeoutMs
+    );
+  } else {
+    const st = await getState(true);
+    stateJson = st.json;
+  }
+
+  const machineId: string =
+    stateJson?.machineId ??
+    stateJson?.state?.machineId ??
+    fs.readFileSync(path.join(dataDir, 'machine-id'), 'utf8').trim();
+
+  let userId =
+    (typeof stateJson?.userId === 'string' && stateJson.userId) ||
+    (typeof stateJson?.state?.userId === 'string' && stateJson.state.userId) ||
+    '';
+  if (!userId) {
+    const localIdPath = path.join(dataDir, 'local-identity.json');
+    if (fs.existsSync(localIdPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(localIdPath, 'utf8'));
+        if (typeof parsed.userId === 'string') userId = parsed.userId;
+      } catch {}
+    }
+  }
+  if (!userId) userId = 'local:parity-user';
+
+  let workspaceId = 'local';
+  const catalogPath = path.join(dataDir, 'workspace-catalog.json');
+  if (fs.existsSync(catalogPath)) {
+    try {
+      const cat = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+      const activeWs = (cat.workspaces ?? []).find((w: any) => w.state !== 'archived');
+      if (activeWs?.workspaceId) workspaceId = activeWs.workspaceId;
+    } catch {}
+  }
+
+  const sessionControl = async (
+    payload: Record<string, unknown>,
+    opts: { stream?: boolean; onFrame?: (frame: any) => void } = {}
+  ): Promise<{ status: number; frames: any[]; final: any }> => {
+    const headers: Record<string, string> = {
+      ...defaultAuthHeaders(),
+      ...(opts.stream ? { accept: 'application/x-ndjson' } : {}),
+    };
+    return await new Promise((resolve, reject) => {
+      const bodyStr = JSON.stringify(payload);
+      const req = http.request(
+        {
+          socketPath: runInfo.controlSocketPath,
+          agent: false,
+          method: 'POST',
+          path: '/session-control',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(Buffer.byteLength(bodyStr)),
+            ...headers,
+          },
+        },
+        (res) => {
+          const frames: any[] = [];
+          let buf = '';
+          let raw = '';
+          res.on('data', (chunk) => {
+            const s = chunk.toString('utf8');
+            raw += s;
+            if (opts.stream) {
+              buf += s;
+              let idx: number;
+              while ((idx = buf.indexOf('\n')) !== -1) {
+                const line = buf.slice(0, idx).trim();
+                buf = buf.slice(idx + 1);
+                if (!line) continue;
+                try {
+                  const envelope = JSON.parse(line);
+                  if (envelope?.kind === 'response' && envelope.response !== undefined) {
+                    frames.push(envelope.response);
+                    opts.onFrame?.(envelope.response);
+                  } else if (envelope?.kind === 'complete') {
+                    // end of NDJSON stream
+                  } else if (envelope?.kind === 'error') {
+                    frames.push(envelope);
+                    opts.onFrame?.(envelope);
+                  } else {
+                    frames.push(envelope);
+                    opts.onFrame?.(envelope);
+                  }
+                } catch {}
+              }
+            }
+          });
+          res.on('end', () => {
+            if (opts.stream) {
+              if (buf.trim()) {
+                try {
+                  const envelope = JSON.parse(buf.trim());
+                  if (envelope?.kind === 'response' && envelope.response !== undefined) {
+                    frames.push(envelope.response);
+                    opts.onFrame?.(envelope.response);
+                  } else if (envelope?.kind !== 'complete') {
+                    frames.push(envelope);
+                    opts.onFrame?.(envelope);
+                  }
+                } catch {}
+              }
+              resolve({ status: res.statusCode ?? 0, frames, final: frames[frames.length - 1] ?? null });
+              return;
+            }
+            let parsed: any = null;
+            try {
+              parsed = raw ? JSON.parse(raw) : null;
+            } catch {}
+            const list = Array.isArray(parsed?.responses)
+              ? parsed.responses
+              : parsed !== null
+                ? [parsed]
+                : [];
+            resolve({ status: res.statusCode ?? 0, frames: list, final: list[list.length - 1] ?? parsed });
+          });
+        }
+      );
+      req.on('error', reject);
+      req.write(bodyStr);
+      req.end();
+    });
+  };
+
+  const projectControl = async (payload: Record<string, unknown>) => {
+    const res = await requestUds(
+      runInfo.controlSocketPath,
+      'POST',
+      '/project-control',
+      payload,
+      defaultAuthHeaders()
+    );
+    return { status: res.status, json: res.json };
+  };
+
+  const machineRpc = async (payload: Record<string, unknown>) => {
+    const res = await requestUds(
+      runInfo.controlSocketPath,
+      'POST',
+      '/machine-rpc',
+      payload,
+      defaultAuthHeaders()
+    );
+    return { status: res.status, json: res.json };
+  };
+
+  const controlPost = async (reqPath: string, payload: Record<string, unknown>) => {
+    const res = await requestUds(
+      runInfo.controlSocketPath,
+      'POST',
+      reqPath,
+      payload,
+      defaultAuthHeaders()
+    );
+    return { status: res.status, json: res.json };
+  };
+
+  const terminalSocketPath = path.join(
+    path.dirname(runInfo.controlSocketPath),
+    platform === 'cloud' ? 'lody-terminal.sock' : 'lody-oss-terminal.sock'
+  );
+
+  const connectDataPlane = async () => {
+    const dp = new DataPlaneTestClient(runInfo.dataPlaneSocketPath, runInfo.token);
+    await dp.connect();
+    return dp;
+  };
+
+  const stop = async (stopOpts: { preserveTmp?: boolean } = {}) => {
+    if (!exited) {
+      child.kill('SIGTERM');
+    }
+    const result = await Promise.race([
+      exitedPromise,
+      sleep(10_000).then(() => {
+        if (!exited) child.kill('SIGKILL');
+        return exitedPromise;
+      }),
+    ]);
+    if (!stopOpts.preserveTmp) {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+    return result;
+  };
+
+  return {
+    target,
+    tmpRoot,
+    homeDir,
+    dataDir,
+    hostPort,
+    runInfo,
+    terminalSocketPath,
+    machineId,
+    workspaceId,
+    userId,
+    child,
+    stdout: () => out,
+    stderr: () => err,
+    requestUds,
+    getHealthz,
+    getState,
+    sessionControl,
+    projectControl,
+    machineRpc,
+    controlPost,
+    connectDataPlane,
+    stop,
+  };
+}
+
+export function createTinyPngBuffer(): Buffer {
+  return Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64'
+  );
+}
+
+export function createGitFixtureRepo(rootDir: string): string {
+  const repoDir = path.join(rootDir, 'sample-repo');
+  fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, '.agents/skills/demo-skill'), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# Parity Fixture Repo\n');
+  fs.writeFileSync(path.join(repoDir, 'src/hello.ts'), 'export const greeting = "hello-parity";\n');
+  fs.writeFileSync(
+    path.join(repoDir, '.agents/skills/demo-skill/SKILL.md'),
+    '---\nname: demo-skill\ndescription: Parity E2E test skill\n---\nRun parity checks.\n'
+  );
+  const git = (args: string[]) =>
+    execFileSync('git', args, {
+      cwd: repoDir,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Parity Bot',
+        GIT_AUTHOR_EMAIL: 'parity@lody.test',
+        GIT_COMMITTER_NAME: 'Parity Bot',
+        GIT_COMMITTER_EMAIL: 'parity@lody.test',
+      },
+      stdio: 'ignore',
+    });
+  git(['init', '-b', 'main']);
+  git(['add', '.']);
+  git(['commit', '-m', 'initial parity commit']);
+  git(['branch', 'feature/parity']);
+  return repoDir;
+}
+
+export function createMockAcpV2Script(dir: string): string {
+  const scriptPath = path.join(dir, 'mock-acp-v2.mjs');
+  const script = `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let currentModel = 'v2-pro';
+let appliedOpts = { model: 'v2-pro', mode: 'agent', reasoning_effort: 'low', 'fast-mode': 'off', plan_mode: false };
+let pendingAuthId = null;
+let pendingPermTimer = null;
+let activeTurn = null;
+let turnCounter = 0;
+let resumed = false;
+
+function configOptionsForModel(modelId) {
+  const opts = [
+    {
+      configId: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      currentValue: appliedOpts.mode,
+      options: [
+        { value: 'read-only', name: 'Read-only' },
+        { value: 'agent', name: 'Agent' },
+      ],
+    },
+    {
+      configId: 'plan_mode',
+      name: 'Plan',
+      type: 'boolean',
+      currentValue: Boolean(appliedOpts.plan_mode),
+    },
+    {
+      configId: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: modelId,
+      options: [
+        { value: 'v2-pro', name: 'V2 Pro' },
+        { value: 'v2-mini', name: 'V2 Mini' },
+      ],
+    },
+  ];
+  if (modelId === 'v2-pro') {
+    opts.push({
+      configId: 'reasoning_effort',
+      name: 'Reasoning effort',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: appliedOpts.reasoning_effort,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High' },
+      ],
+    });
+    opts.push({
+      configId: 'fast-mode',
+      name: 'Speed',
+      category: 'model_config',
+      type: 'select',
+      currentValue: appliedOpts['fast-mode'],
+      options: [
+        { value: 'off', name: 'Standard' },
+        { value: 'fast', name: 'Fast' },
+      ],
+    });
+  }
+  return opts;
+}
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === 'elicit-auth' && msg.result) {
+    if (pendingAuthId !== null) {
+      const ok = msg.result.action === 'accept' && msg.result.content?.token === 'secret-ok';
+      if (ok) send({ jsonrpc: '2.0', id: pendingAuthId, result: {} });
+      else send({ jsonrpc: '2.0', id: pendingAuthId, error: { code: -32000, message: 'invalid token' } });
+      pendingAuthId = null;
+    }
+    return;
+  }
+  if (msg.id === 'perm-req-1' && msg.result) {
+    const outcome = msg.result?.outcome?.outcome;
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'acp-v2-sess-1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-perm-1',
+          title: 'Run shell command',
+          status: outcome === 'selected' ? 'completed' : 'failed',
+          kind: 'execute',
+        },
+      },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'acp-v2-sess-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'perm-reply-' + turnCounter,
+          content: { type: 'text', text: 'Permission outcome=' + String(outcome) },
+        },
+      },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'acp-v2-sess-1',
+        update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+      },
+    });
+    activeTurn = null;
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 2,
+        info: { name: 'mock-acp-v2', title: 'Mock V2', version: '2.0.0' },
+        capabilities: {
+          session: {
+            prompt: { image: {}, embeddedContext: {} },
+            mcp: { http: {}, stdio: {} },
+            fork: {},
+            resume: {},
+            title: {},
+            options: {},
+          },
+        },
+        authMethods: [{ methodId: 'token-v2', type: 'agent', name: 'Token Auth' }],
+        _meta: { steering: { supported: true } },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/options') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { configOptions: configOptionsForModel(currentModel), availableCommands: [] },
+    });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    if (process.env.PARITY_MCP_DUMP_PATH) {
+      fs.writeFileSync(process.env.PARITY_MCP_DUMP_PATH, JSON.stringify(msg.params?.mcpServers ?? [], null, 2), 'utf8');
+    }
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: 'acp-v2-sess-1', configOptions: configOptionsForModel(currentModel), availableCommands: [] },
+    });
+    return;
+  }
+  if (msg.method === 'session/resume') {
+    resumed = true;
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { configOptions: configOptionsForModel(currentModel), availableCommands: [] },
+    });
+    return;
+  }
+  if (msg.method === 'session/set_config_option') {
+    const cid = msg.params?.configId ?? msg.params?.id;
+    const val = msg.params?.value;
+    if (cid) appliedOpts[cid] = val;
+    if (cid === 'model' && typeof val === 'string') currentModel = val;
+    send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: configOptionsForModel(currentModel) } });
+    return;
+  }
+  if (msg.method === 'auth/login') {
+    pendingAuthId = msg.id;
+    send({
+      jsonrpc: '2.0',
+      id: 'elicit-auth',
+      method: 'elicitation/create',
+      params: {
+        mode: 'form',
+        requestId: msg.id,
+        message: 'Enter parity token',
+        requestedSchema: {
+          type: 'object',
+          title: 'Parity Auth',
+          required: ['token'],
+          properties: { token: { type: 'string', title: 'Token', format: 'password' } },
+        },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/cancel') {
+    if (pendingPermTimer) { clearTimeout(pendingPermTimer); pendingPermTimer = null; }
+    if (activeTurn) {
+      activeTurn = null;
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-v2-sess-1',
+          update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled' },
+        },
+      });
+    }
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    turnCounter += 1;
+    const blocks = Array.isArray(msg.params?.prompt) ? msg.params.prompt : [];
+    const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\\n');
+    const imageCount = blocks.filter((b) => b.type === 'image').length;
+    const msgId = 'u-msg-' + turnCounter;
+    activeTurn = msgId;
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 'acp-v2-sess-1', update: { sessionUpdate: 'state_update', state: 'running' } },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 'acp-v2-sess-1', update: { sessionUpdate: 'user_message_chunk', messageId: msgId, content: { type: 'text', text } } },
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { messageId: msgId } });
+
+    if (text.includes('HOLD_FOR_CANCEL')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-v2-sess-1',
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            messageId: 'hold-th-' + turnCounter,
+            content: { type: 'text', text: 'HOLDING_TURN' },
+          },
+        },
+      });
+      return;
+    }
+    if (text.includes('NEED_PERMISSION')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-v2-sess-1',
+          update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-perm-1', title: 'Run shell command', status: 'pending', kind: 'execute' },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        id: 'perm-req-1',
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'acp-v2-sess-1',
+          title: 'Run shell command',
+          subject: {
+            type: 'tool_call',
+            toolCall: { toolCallId: 'tc-perm-1', title: 'Run shell command', status: 'pending', kind: 'execute' },
+          },
+          options: [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+      });
+      return;
+    }
+
+    setTimeout(() => {
+      if (activeTurn !== msgId) return;
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-v2-sess-1',
+          update: { sessionUpdate: 'agent_thought_chunk', messageId: 'th-msg-' + turnCounter, content: { type: 'text', text: 'thought:' + text } },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-v2-sess-1',
+          update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-' + turnCounter, title: 'Inspect workspace', status: 'completed', kind: 'read' },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-v2-sess-1',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'a-msg-' + turnCounter,
+            content: {
+              type: 'text',
+              text: 'reply(turn=' + turnCounter + ',resumed=' + resumed + ',model=' + appliedOpts.model + ',effort=' + appliedOpts.reasoning_effort + ',fast=' + appliedOpts['fast-mode'] + ',images=' + imageCount + '): ' + text,
+            },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-v2-sess-1',
+          update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+        },
+      });
+      activeTurn = null;
+    }, 25);
+  }
+});
+`;
+  fs.writeFileSync(scriptPath, script, 'utf8');
+  return scriptPath;
+}

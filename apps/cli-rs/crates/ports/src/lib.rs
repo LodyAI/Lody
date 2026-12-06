@@ -1,0 +1,111 @@
+#![forbid(unsafe_code)]
+
+pub mod attachments;
+pub mod backend;
+pub mod data_plane;
+pub mod effects;
+pub mod error;
+pub mod execution;
+pub mod identity;
+pub mod machine_monitor;
+pub mod monitor_lease;
+pub mod session_history;
+pub mod storage;
+pub mod workspace_bundle;
+
+pub use attachments::{
+    LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    PreparedSessionImage, ResolveLocalImageRequest, SESSION_FILE_MAX_COUNT,
+    SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
+    SentLocalFileRecord, SessionAttachmentPort,
+};
+pub use backend::{
+    AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobTransferPort,
+    BlobUploadRequest, CANONICAL_LODY_CLOUD_ORIGIN, ControlPlanePort, E2eeControlPort,
+    EntitlementPort, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
+    MachineAccessDecision, NegotiatedUploadPlan, PullRequestAssociation, ScmProviderKind,
+    ScmProviderPort, ScmRepoCredential, StreamsSyncToken, TunnelProviderPort,
+    WellKnownDiscoveryDocument, derive_recovery_service_locator,
+};
+pub use data_plane::{
+    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
+    EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord,
+    LocalMachineRegistration, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
+    LoroSessionDocMutation, MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand,
+    MachineSignTurnRequest, MachineSignedTurnIntent, QueuedDraftItem, RemoteCatalogBootstrap,
+    RemoteCatalogWorkspace, RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle,
+    RoomChangedNotifier, ScheduleDestination,
+    ScheduleEditPatch, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleProposalInput,
+    ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort, ScheduleRetryPolicy,
+    SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus, TurnTerminalOutcome,
+    UnavailableScheduleRepo, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth,
+    WorkspaceRemoteSyncOutcome, validate_schedule_identifier, validate_schedule_prompt,
+    validate_schedule_rule, validate_schedule_title,
+};
+pub use effects::{
+    ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
+    encode_uri_component,
+};
+pub use error::{ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult};
+pub use execution::{
+    AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
+    AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
+    AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
+    AcpConfigOptionChoice, AcpConfigOptionSummary, AcpEventSink, AcpInboundEvent, AcpLauncherPort,
+    AcpModeSummary, AcpModelSummary, AcpNativeActivity, AcpPromptBlock, AcpProtocolVersion,
+    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec,
+    AgentConfigRecord,
+    ArtifactRegistryPort, AutomationHostOps, AutomationProgramContext, AutomationProgramEvaluation,
+    AutomationSandboxPort, BranchListPage, BranchListQuery, BrowseDirectoryEntry,
+    BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo,
+    CheckoutBranchOutcome, CustomCommandSpec, DirectoryChildEntry, DirectoryListPage,
+    FileSearchResult, GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot,
+    GithubWorkflowRunItem, GithubWorkflowRunsSnapshot, InstalledArtifact, LocalProjectGitSummary,
+    LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, ManagedArtifactSource,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision,
+    PreparedProjectAdd, PreviewCandidateRecord, ProjectFileReadResult, ProjectLocalMemberProbe,
+    ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
+    PtyPort, ScannedFileEntry,
+    ScannedFileIndex, SteerVerdict, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
+    TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec, TerminalOutboundEvent,
+    TerminalSnapshot, UnavailableAutomationSandbox, UnavailableGithubPollerClient,
+    UnavailablePtyPort, WorktreeLease, WorktreePort,
+};
+pub use identity::{
+    AnchorSyncStatus, CapabilitySet, LocalProjectId, MAX_MACHINE_ID_LENGTH, MachineId,
+    MachineIdentityPort, MachineIdentityRestoreOutcome, PlatformCapability, ProfileId, SessionId,
+    StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
+    parse_machine_id,
+};
+pub use machine_monitor::{
+    AcpSessionMonitorSnapshot, LODY_MACHINE_MONITOR_MACOS_SAMPLE_MS,
+    LODY_MACHINE_MONITOR_MAX_SESSION_ROWS, LODY_MACHINE_MONITOR_STATE_TTL_MS,
+    LODY_MACHINE_MONITOR_UNIX_SAMPLE_MS, LODY_MACHINE_MONITOR_WINDOWS_SAMPLE_MS,
+    MachineMonitorObserverState, MachineMonitorResourceUsage, MachineMonitorSampler,
+    MachineMonitorSnapshot, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
+    platform_machine_monitor_sample_ms,
+};
+pub use monitor_lease::{MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase};
+pub use session_history::{
+    SessionHistoryReadResult, SessionHistoryRpcPort, SessionHistorySubscriptionSink,
+    SessionHistoryWriteResult, SessionLiveActivity, SessionLiveStatus,
+};
+pub use storage::{
+    AdmissionVerdict, AdmittedTurnInput, AutomationActivityCursor, AutomationActivityPage,
+    AutomationEvidenceEntry, AutomationManagedRun, AutomationMatchResult,
+    AutomationReadObservation, AutomationReceiptPatch, AutomationReceiptRecord,
+    AutomationReceiptState, AutomationRegistrationInput, AutomationRunExit, AutomationRunInput,
+    AutomationRunOutcome, AutomationStorePort, AutomationWaitCompletion, AutomationWaitRecord,
+    AutomationWaitState, AutomationWorkspaceScope, DelegatedResultRecord, DiffCaptureScope,
+    DiffFileEntry, DiffStorePort, InboxCategory, InboxStorePort, LocalProjectRecord,
+    PendingInboxInputSummary, PrPollerRepoCooldown, PrPollerScopeBucket, PrPollerStorePort,
+    ProjectStorePort, ScheduleCursorRecord, ScheduleLedgerPort, ScheduleLedgerRunRecord,
+    ScheduleRunState, StorageLeaseMode, StorageLeasePort, SubmissionStage, TurnDiffCompression,
+    TurnDiffEventInput, TurnDiffSummary, UnavailableAutomationStore, UnavailablePrPollerStore,
+    UnavailableScheduleLedger,
+};
+pub use workspace_bundle::{
+    WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
+    WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
+    WorkspaceBundlePort,
+};
