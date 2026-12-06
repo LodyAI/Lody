@@ -62,6 +62,7 @@ const entryPoints = {
     sourceDirectory,
     'lib/code-collab/workspace-watch-worker.ts'
   ),
+  'native-repo-host': path.join(sourceDirectory, 'native-repo-host-entry.ts'),
 };
 
 const isBareSpecifier = (specifier) =>
