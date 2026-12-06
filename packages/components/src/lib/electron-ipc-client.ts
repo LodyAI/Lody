@@ -8,10 +8,7 @@ import {
   type IpcSendMap,
   type SendLocalSessionControlResult,
 } from '@lody/shared/electron-ipc';
-import {
-  decodeExternalObject,
-  formatBoundaryDecodeDiagnostic,
-} from '@lody/shared/boundary-decode';
+import { decodeExternalObject, formatBoundaryDecodeDiagnostic } from '@lody/shared/boundary-decode';
 import type { LocalSessionControlRequest, LocalSessionControlResponse } from '@lody/shared';
 import { LocalSessionControlResponseSchema } from '@lody/shared/message-schemas';
 import { recordClientLog } from './client-log';
@@ -70,26 +67,30 @@ const PreparedWindowTargetSchema = ElectronWindowTargetSchema.extend({
   preparationId: z.string().min(1),
 });
 
-const IPC_PUSH_SCHEMAS: Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPushMap[K]> }> = {
-  'auth.loginState': ElectronLoginStateSchema,
-  'app.deepLink': z.string(),
-  'app.menuAction': z.string(),
-  'app.fullscreen': z.boolean(),
-  'loro.status': z.boolean(),
-  'app.nativeTheme': z.enum(['light', 'dark']),
-  'app.windowTarget': ElectronWindowTargetSchema,
-  'app.prepareWindowTarget': PreparedWindowTargetSchema,
-  'app.activatePreparedWindow': PreparedWindowTargetSchema,
-  'e2ee.accessLost': z
-    .object({ workspaceId: z.string().min(1), reason: z.literal('reader-dropped').optional() })
-    .passthrough(),
+let ipcPushSchemas: Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPushMap[K]> }> | undefined;
+const getIpcPushSchemas = (): Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPushMap[K]> }> => {
+  ipcPushSchemas ??= {
+    'auth.loginState': ElectronLoginStateSchema,
+    'app.deepLink': z.string(),
+    'app.menuAction': z.string(),
+    'app.fullscreen': z.boolean(),
+    'loro.status': z.boolean(),
+    'app.nativeTheme': z.enum(['light', 'dark']),
+    'app.windowTarget': ElectronWindowTargetSchema,
+    'app.prepareWindowTarget': PreparedWindowTargetSchema,
+    'app.activatePreparedWindow': PreparedWindowTargetSchema,
+    'e2ee.accessLost': z
+      .object({ workspaceId: z.string().min(1), reason: z.literal('reader-dropped').optional() })
+      .passthrough(),
+  };
+  return ipcPushSchemas;
 };
 
 function decodeIpcPushPayload<K extends keyof IpcPushMap>(
   channel: K,
   payload: unknown
 ): { ok: true; data: IpcPushMap[K] } | { ok: false } {
-  const schema = IPC_PUSH_SCHEMAS[channel] as z.ZodType<IpcPushMap[K]> | undefined;
+  const schema = getIpcPushSchemas()[channel] as z.ZodType<IpcPushMap[K]> | undefined;
   if (!schema) {
     return { ok: true, data: payload as IpcPushMap[K] };
   }
