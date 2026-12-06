@@ -16,8 +16,8 @@ import { Bytes } from '@lody/e2ee-core/protocol';
 import { commitEpochKey, sealHistoryPacket } from '../../src/internal/keys/history';
 import { contentPermissions } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from './fixture';
-import { extendLedger } from '@lody/e2ee-core/protocol';
-import { issueWorkspaceInvitation, verifyWorkspaceInvitationSnapshot } from '@lody/e2ee-core';
+import { extendLedger, hashRecordBytes, verifyCheckpointJoin } from '@lody/e2ee-core/protocol';
+import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 const ok = Result.getOrThrow;
 const dirs: string[] = [];
 const file = () => {
@@ -588,25 +588,20 @@ it.each(['read', 'recover'] as const)(
 
 it('separates a missing pre-snapshot key from an unauthorized device on an endorsed snapshot', async () => {
   const { f, keys } = rotatedHistoryFixture();
-  const before = f.view();
-  let saved: Effect.Success<ReturnType<typeof issueWorkspaceInvitation>>['receipt'] | null = null;
-  const issued = await Effect.runPromise(
-    issueWorkspaceInvitation({
-      workspaceId: 'workspace-A',
-      signer: f.owner.signer,
-      ledger: () => Effect.succeed(before),
-      offset: () => Effect.succeed('opaque-origin'),
-      requestId: ok(Bytes.requestId(new Uint8Array(16).fill(9))),
-      mailbox: {
-        put: (_id, receipt) =>
-          Effect.sync(() => {
-            saved = { ...receipt, snapshot: new Uint8Array(receipt.snapshot) };
-          }),
-        read: () => Effect.succeed(saved),
-      },
+  while (f.records().length < 129) f.append([9, [1, 2]]);
+  const archive = ok(buildSnapshotArchive(f.view()));
+  f.append([9, [1, 2]]);
+  const checkpointRecord = f.records()[129]!;
+  const snapshot = ok(
+    verifyCheckpointJoin({
+      genesis: f.context.genesis,
+      position: 129,
+      checkpointRecord,
+      checkpointHash: hashRecordBytes(checkpointRecord),
+      snapshot: archive.snapshotBytes,
+      budget: 130 * 4096,
     })
   );
-  const snapshot = ok(verifyWorkspaceInvitationSnapshot(issued.pin, issued.receipt)).view;
   expect(snapshot.verification).toBe('endorsed-snapshot');
   let selected = snapshot;
   const ledger = () => Effect.succeed(selected);
@@ -635,7 +630,7 @@ it('separates a missing pre-snapshot key from an unauthorized device on an endor
         f.append([5, f.phone.deviceId.toBytes()]);
         const after = f.view();
         selected = ok(
-          extendLedger(snapshot, f.records().slice(before.length), {
+          extendLedger(snapshot, f.records().slice(snapshot.length), {
             head: after.head,
             length: after.length,
           })

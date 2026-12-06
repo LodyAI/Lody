@@ -33,7 +33,6 @@ export {
   type LedgerFeedOptions,
   type LedgerFeedOrigin,
   type CheckpointFeedOrigin,
-  type SnapshotFeedOrigin,
 } from './internal/ledger/ledger-feed';
 export { joinFromAnchor, rejoinFromAnchor, type LedgerJoin } from './internal/ledger/join';
 export { LedgerSubmission, SubmissionError, type SubmissionFailure } from './internal/submission';
@@ -116,14 +115,9 @@ export {
   WorkspaceKeyRoundCursors,
   WorkspaceKeyRoundError,
   WorkspaceKeyRoundFailure,
-  issueWorkspaceInvitation,
-  verifyWorkspaceInvitationSnapshot,
   verifyRetainedWorkspaceGenesis,
   type E2eeWorkspaceHandle,
   type WorkspaceDocumentState,
-  type WorkspaceInvitation,
-  type WorkspaceInvitationMailbox,
-  type WorkspaceInvitationSnapshot,
   type WorkspaceModel,
   type WorkspacePorts,
   type WorkspaceRecoveryConfiguration,
