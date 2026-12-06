@@ -484,7 +484,8 @@ export class ElectronHarness {
       this.page,
       'ambient',
       this.performanceSession ?? undefined,
-      this.rendererPaintCount
+      this.rendererPaintCount,
+      this.lodyDataDir ?? undefined
     );
     this.snapshots.push(snapshot);
     return snapshot;
@@ -513,7 +514,8 @@ export class ElectronHarness {
       this.app,
       this.page,
       this.performanceSession ?? undefined,
-      this.rendererPaintCount
+      this.rendererPaintCount,
+      this.lodyDataDir ?? undefined
     );
     this.snapshots.push(snapshot);
     return snapshot;
@@ -633,7 +635,7 @@ export class ElectronHarness {
         children.set(ppid, [...(children.get(ppid) ?? []), pid]);
       }
       const tree: number[] = [];
-      for (const queue = [rootPid]; queue.length > 0; ) {
+      for (const queue = [rootPid]; queue.length > 0;) {
         const pid = queue.shift()!;
         tree.push(pid);
         queue.push(...(children.get(pid) ?? []));
