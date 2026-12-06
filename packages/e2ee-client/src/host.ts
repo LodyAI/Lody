@@ -569,7 +569,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             yield* loadApproval(p, identity);
             return { status: 'approved' as const };
           }
-          if (response.history && (!joinSource || !p.replacing)) {
+          if (response.history) {
             const descriptor = { kind: 'history' as const };
             yield* verifyApproval(p, descriptor, response.history);
             const store = yield* evidence(p, identity);
