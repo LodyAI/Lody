@@ -8,7 +8,7 @@ import {
   makeStreamsLedgerLog,
   type LedgerSubmissionStream,
 } from '@lody/e2ee-core/adapters/loro-streams';
-import type { DeviceSigner } from '@lody/e2ee-core';
+import type { Bytes } from '@lody/e2ee-core';
 import type { DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import type { LedgerTip } from '@lody/e2ee-core';
 import type { LedgerFeedError } from '@lody/e2ee-core';
@@ -19,7 +19,7 @@ export const makeLabLedgerActor = Effect.fnUntraced(function* (
   input: Parameters<typeof makeLabLedgerClient>[0] & {
     readonly journalPath: string;
     readonly stream: LedgerSubmissionStream;
-    readonly signer: DeviceSigner;
+    readonly signer: { readonly publicKey: Bytes.SigningPublicKey };
     readonly ledgerSigner: DeviceKeySigner;
     readonly checkpoint: () => Effect.Effect<LedgerTip, LedgerFeedError>;
   }
@@ -33,7 +33,13 @@ export const makeLabLedgerActor = Effect.fnUntraced(function* (
     budget: input.budget,
   });
   const journal = Context.get(context, SubmissionJournal);
-  const control = yield* makeWorkspaceControlHandle({ ...input, client, journal, remote });
+  const control = yield* makeWorkspaceControlHandle({
+    ...input,
+    signer: { publicKey: input.signer.publicKey },
+    client,
+    journal,
+    remote,
+  });
   return Object.freeze({
     ...control,
     /** The submission journal and ledger log behind this actor, as workflow ports. */
@@ -48,7 +54,7 @@ export const makeLabLedgerActor = Effect.fnUntraced(function* (
       makeSqliteEpochRotation({
         ...config,
         genesis: input.genesis,
-        signer: input.signer,
+        signer: { publicKey: input.signer.publicKey },
         ledgerSigner: input.ledgerSigner,
         ledger: () => control.refresh().pipe(Effect.map((current) => current.view)),
       }).pipe(

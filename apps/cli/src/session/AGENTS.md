@@ -2,7 +2,7 @@
 
 `CLAUDE.md` links here; edit this file.
 
-The 1,470-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
+The 1,500-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
 and the isolation of Roost reads alongside authorization, execution, and handover boundaries.
 
 [Docs](README.md); [worktree rules](worktree/AGENTS.md).
@@ -88,6 +88,9 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Stale ACP: retry once before any event; retire, retain cleanup, keep the turn. Never retry submitted
   Inbox inputs (human-plus-batch too).
 - Completion publication follows [notification ownership](../lib/notifications/AGENTS.md).
+  `TurnHandle` (`turn-control.ts`) scopes `settleOnCompletion` to the active `turnId`
+  (cleared on `advanceTurn` steer), and `pendingCompletionSettles` bridges the
+  post-release window into atomic completion `setLastMessageAt`.
 - No content: `recordSilentTurnFailure`, not `setDispatchHandled`. Await
   `turnProducedVisibleOutput` before `finalizeTurn`; finalize, advance pointers, fail open.
 - Turn summaries and diff content share CLI-local ACP evidence. Git statistics never populate turn history.

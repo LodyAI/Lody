@@ -1,6 +1,7 @@
 import { createECDH, createHash, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { getPublicKey, Point as EdPoint } from '@noble/ed25519';
+import { ed25519 } from '@noble/curves/ed25519.js';
+const { getPublicKey, Point: EdPoint } = ed25519;
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { shake256 } from '@noble/hashes/sha3.js';

@@ -2,12 +2,8 @@ import * as EpochKeys from '@lody/e2ee-core/protocol';
 import { deviceIdHex } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../keys/fixture';
 import * as Snapshots from '@lody/e2ee-core/protocol';
-import {
-  decodeRetainedCbor,
-  decodeSnapshotCbor,
-  encodeRetainedCbor,
-  encodeSnapshotCbor,
-} from '../../src/internal/foundation/cbor';
+import { decodeRetainedCbor, encodeRetainedCbor } from '../../src/internal/foundation/cbor';
+import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,7 +13,8 @@ import { sqliteSubmissionJournal } from '@lody/e2ee-core/adapters/node-sqlite';
 import * as SubmissionFixture from '../submission/fixture';
 import { createHash } from 'node:crypto';
 import { p384 } from '@noble/curves/nist.js';
-import { Point as EdPoint } from '@noble/ed25519';
+import { ed25519 } from '@noble/curves/ed25519.js';
+const EdPoint = ed25519.Point;
 import {
   admitDeviceOperation,
   admitMemberOperation,
@@ -31,11 +28,9 @@ import {
   type TestDevice,
 } from '../ledger-devices';
 import { describe, expect, it } from 'vitest';
-import { verifyWorkspaceInvitationSnapshot } from '@lody/e2ee-core';
 import { Effect, Result, Deferred, Fiber } from 'effect';
 import * as Admission from '@lody/e2ee-core/protocol';
 import * as Commands from '@lody/e2ee-core/protocol';
-import type { DeviceSigner } from '@lody/e2ee-core/protocol';
 import * as Bytes from '../../src/internal/foundation/bytes';
 import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
 import { deviceIdOf, type DeviceKeyBundle } from '../../src/internal/crypto/device-keys';
@@ -823,20 +818,19 @@ describe('atomic member removal and epoch publication', () => {
       expect(Result.isFailure(Ledger.decodeRecord(record))).toBe(true);
     }
   });
-  it('retains retired member and device replay prevention in full replay and the single snapshot format', () => {
+  it('retains retired member and device replay prevention in full replay and retained state', () => {
     const o = populated(),
       before = ok(o.verify()),
-      priorSnapshot = ok(Snapshots.verifyLedgerSnapshot(endorsed(before)));
+      priorRetained = ok(Ledger.restoreVerifiedState(ok(Ledger.exportVerifiedState(before))));
     const record = o.append(owner, operation()),
       full = ok(o.verify());
-    const suffix = ok(Ledger.extendLedger(priorSnapshot, [record], checkpoint(o.records)));
-    const fresh = ok(Snapshots.verifyLedgerSnapshot(endorsed(full)));
+    const suffix = ok(Ledger.extendLedger(priorRetained, [record], checkpoint(o.records)));
+    const fresh = ok(Ledger.restoreVerifiedState(ok(Ledger.exportVerifiedState(full))));
     for (const view of [suffix, fresh]) {
       expect(comparable(view)).toEqual(comparable(full));
       expect(hex(ok(Snapshots.comparisonNote(view, publicKey(owner))).stateDigest)).toBe(
         hex(ok(Snapshots.comparisonNote(full, publicKey(owner))).stateDigest)
       );
-      // A reader holding no device gets the same digest as the members' notes.
       expect(hex(ok(Snapshots.ledgerStateDigest(view)))).toBe(
         hex(ok(Snapshots.comparisonNote(full, publicKey(owner))).stateDigest)
       );
@@ -855,16 +849,6 @@ describe('atomic member removal and epoch publication', () => {
     }
     for (const view of [fresh, suffix])
       expect(hex(fullAuthor(view, publicKey(bob)).memberInstance)).toBe(keyId(id(11)));
-    // The removal record is authenticated at its one exact position; old-point
-    // trust never accepts a new post-removal state merely because the signer agrees.
-    expect(
-      code(
-        Snapshots.verifyLedgerSnapshot({
-          snapshot: endorsed(full).snapshot,
-          trust: endorsed(before).trust,
-        })
-      )
-    ).toBe('checkpoint-mismatch');
   });
   it('tag 12 revokes another own device and publishes the next epoch exactly as tag 5 then tag 7', () => {
     const dave = keys(8);
@@ -1523,59 +1507,6 @@ it('submits prepared signed bytes through real SQLite and recovers without a liv
     rmSync(directory, { recursive: true, force: true });
   }
 });
-function endorsed(view: Ledger.LedgerView, signer: TestDevice = owner) {
-  const proposal = ok(Snapshots.prepareLedgerSnapshot(view, signer.publicKey));
-  const device = view.inspectState().devices.get(deviceIdHex(signer.deviceId))!;
-  const role = view.inspectState().members.get(keyId(device.membershipId.toBytes()))!.role;
-  if (role !== 'owner' && role !== 'admin') throw new Error('fixture endorser');
-  const trust: Snapshots.SnapshotTrust = {
-    source: 'external-confirmation',
-    membershipId: device.membershipId,
-    role,
-    kind: 'personal',
-    genesis: view.genesis,
-    endorser: signer.publicKey,
-    head: view.head,
-    length: view.length,
-    headSignature: ok(Bytes.signature(signer.signBytes(proposal.headAttestationSigningBytes))),
-  };
-  return {
-    snapshot: ok(
-      Snapshots.encodeSignedSnapshot(
-        proposal.bodyBytes,
-        ok(Bytes.signature(signer.signBytes(proposal.signingBytes)))
-      )
-    ),
-    trust,
-    proposal,
-  };
-}
-/**
- * Re-signs `view`'s endorsement after editing its snapshot v7 array
- * (formats-v1 §7.1) and, optionally, the endorsement envelope
- * `[version, genesis, length, head, endorser, snapshotV7]`.
- */
-function editedSnapshot(
-  view: Ledger.LedgerView,
-  signer: Keys,
-  edit: (snapshot: CborValue[], envelope: CborValue[]) => void
-) {
-  const original = endorsed(view, signer);
-  const envelope = ok(decodeSnapshotCbor(original.proposal.bodyBytes)) as CborValue[];
-  const snapshot = ok(decodeRetainedCbor(envelope[5] as Uint8Array)) as CborValue[];
-  edit(snapshot, envelope);
-  envelope[5] = ok(encodeRetainedCbor(snapshot));
-  const bytes = ok(encodeSnapshotCbor(envelope));
-  return {
-    ...original,
-    snapshot: ok(
-      Snapshots.encodeSignedSnapshot(
-        bytes,
-        ok(Bytes.signature(signer.sign(Snapshots.snapshotSigningBytes(bytes))))
-      )
-    ),
-  };
-}
 const STATE_ROWS = [
   [7, 49],
   [8, 210],
@@ -1583,9 +1514,7 @@ const STATE_ROWS = [
   [15, 32],
   [16, 72],
 ] as const;
-const DEVICE_MEMBERSHIP = 32,
-  DEVICE_KIND = 48,
-  DEVICE_ACTIVE = 49,
+const DEVICE_ACTIVE = 49,
   DEVICE_ENCRYPTION_DIGEST = 146;
 function stateRows(snapshot: CborValue[]): Uint8Array[][] {
   return STATE_ROWS.map(([field, width]) => {
@@ -1602,238 +1531,7 @@ function setStateRows(snapshot: CborValue[], rows: Uint8Array[][]) {
 }
 const deviceRow = (rows: Uint8Array[][], key: Keys) =>
   rows[1]!.find((row) => keyId(row.subarray(0, 32)) === keyId(key.pk))!;
-describe('authenticated snapshot migration reproduction', () => {
-  it('joins from independently pinned endorsement and extends the same canonical suffix', () => {
-    const o = org();
-    o.append(owner, o.join(bob, 11));
-    o.append(owner, [3, id(11), 1]);
-    const before = ok(o.verify());
-    const imported = ok(Snapshots.verifyLedgerSnapshot(endorsed(before, bob)));
-    expect(comparable(imported)).toEqual(comparable(before));
-    const suffix = o.append(bob, o.join(carol, 12));
-    const after = ok(Ledger.extendLedger(imported, [suffix], checkpoint(o.records)));
-    expect(comparable(after)).toEqual(comparable(ok(o.verify())));
-    expect(comparable(imported)).toEqual(comparable(before));
-  });
-  it('reports a newer endorsement envelope or snapshot version as upgrade-required', () => {
-    const o = org(),
-      view = ok(o.verify());
-    for (const edit of [
-      (_snapshot: CborValue[], envelope: CborValue[]) => (envelope[0] = 99),
-      (snapshot: CborValue[]) => (snapshot[0] = 8),
-    ]) {
-      const data = editedSnapshot(view, owner, edit);
-      expect(code(Snapshots.verifyLedgerSnapshot(data))).toBe('upgrade-required');
-    }
-  });
-  it('rejects an Admin-signed impossible Owner state', () => {
-    const o = org();
-    o.append(owner, o.device(phone, 0));
-    o.append(owner, o.join(bob, 11));
-    o.append(owner, [3, id(11), 1]);
-    const view = ok(o.verify());
-    const retire = (targets: readonly Keys[]) =>
-      editedSnapshot(view, bob, (snapshot) => {
-        const rows = stateRows(snapshot);
-        const indexes = targets
-          .map((key) => rows[1]!.indexOf(deviceRow(rows, key)))
-          .sort((x, y) => y - x);
-        for (const key of targets) deviceRow(rows, key)[DEVICE_ACTIVE] = 0;
-        for (const [field, width] of [
-          [11, 2049],
-          [12, 1216],
-          [13, 32],
-        ] as const) {
-          let column = snapshot[field] as Uint8Array;
-          for (const index of indexes)
-            column = Uint8Array.from([
-              ...column.subarray(0, index * width),
-              ...column.subarray((index + 1) * width),
-            ]);
-          snapshot[field] = column;
-        }
-        setStateRows(snapshot, rows);
-      });
-    const governed = ok(Snapshots.verifyLedgerSnapshot(retire([owner])));
-    expect(governed.inspectState().devices.has(deviceIdHex(owner.deviceId))).toBe(false);
-    expect(governed.inspectState().devices.has(deviceIdHex(phone.deviceId))).toBe(true);
-    expect(code(Snapshots.verifyLedgerSnapshot(retire([owner, phone])))).toBe('canonical');
-    expect(comparable(view)).toEqual(comparable(ok(o.verify())));
-  });
-  it('requires external contact trust after a journal/snapshot substitutes an attacker', () => {
-    const o = org();
-    const view = ok(o.verify());
-    const honest = endorsed(view);
-    const forged = editedSnapshot(view, owner, (snapshot, envelope) => {
-      envelope[4] = attacker.raw;
-      snapshot[13] = attacker.raw;
-    });
-    const root = ok(decodeSnapshotCbor(forged.snapshot)) as CborValue[];
-    const bodyBytes = ok(encodeSnapshotCbor(root[0]!));
-    const attack = ok(
-      Snapshots.encodeSignedSnapshot(
-        bodyBytes,
-        ok(Bytes.signature(attacker.sign(Snapshots.snapshotSigningBytes(bodyBytes))))
-      )
-    );
-    const selfClaimedJournal = {
-      endorser: attacker.publicKey,
-      headSignature: ok(
-        Bytes.signature(
-          attacker.sign(Snapshots.headAttestationSigningBytes(view.genesis, view.head))
-        )
-      ),
-    };
-    expect(
-      code(
-        Snapshots.verifyLedgerSnapshot({
-          snapshot: attack,
-          trust: honest.trust,
-          ...{ journal: selfClaimedJournal },
-        })
-      )
-    ).toBe('unauthorized');
-  });
-  it('checks real signatures even if an extra always-success verifier is supplied', () => {
-    const o = org();
-    const view = ok(o.verify());
-    const data = endorsed(view);
-    const root = ok(decodeSnapshotCbor(data.snapshot)) as CborValue[];
-    root[1] = filled(0, 64);
-    const snapshot = ok(encodeSnapshotCbor(root));
-    expect(
-      code(
-        Snapshots.verifyLedgerSnapshot({
-          ...data,
-          snapshot,
-          ...{ verifier: { verify: () => true } },
-        })
-      )
-    ).toBe('bad-signature');
-    o.append(owner, [7, 1, filled(50), filled(3, 72)], filled(0, 3405));
-    expect(
-      code(
-        Ledger.verifyLedger({
-          records: o.records,
-          anchor: o.anchor,
-          checkpoint: checkpoint(o.records),
-          ...{ verifier: { verify: () => true } },
-        })
-      )
-    ).toBe('bad-signature');
-  });
-  it('does not mint authority from reflected, structural or independently decoded state', () => {
-    const o = org();
-    const view = ok(o.verify());
-    expect((view as unknown as { constructor: unknown }).constructor).toBeUndefined();
-    const counterfeit = {
-      ...view,
-      inspectState: () => ({ ...view.inspectState(), owner: ok(Bytes.membershipId(id(99))) }),
-    };
-    expect(code(Snapshots.prepareLedgerSnapshot(counterfeit, owner.publicKey))).toBe(
-      'unauthorized'
-    );
-    expect(code(Snapshots.comparisonNote(counterfeit, owner.publicKey))).toBe('unauthorized');
-    expect(code(Snapshots.ledgerStateDigest(counterfeit))).toBe('unauthorized');
-    expect(code(Snapshots.historicalContentIdentity(counterfeit, owner.publicKey))).toBe(
-      'unauthorized'
-    );
-  });
-  it('rejects changed state, wrong head/count/genesis, signer and invalid suffix without changing the previous view', () => {
-    const o = org();
-    o.append(owner, o.join(bob, 11));
-    const view = ok(o.verify());
-    const data = endorsed(view);
-    const root = ok(decodeSnapshotCbor(data.snapshot)) as CborValue[][];
-    const state = ok(decodeRetainedCbor(root[0]![5] as Uint8Array)) as CborValue[];
-    state[5] = true;
-    root[0]![5] = ok(encodeRetainedCbor(state));
-    expect(
-      code(Snapshots.verifyLedgerSnapshot({ ...data, snapshot: ok(encodeSnapshotCbor(root)) }))
-    ).toBe('bad-signature');
-    expect((ok(decodeSnapshotCbor(data.proposal.bodyBytes)) as CborValue[])[0]).toBe(7);
-    for (const version of [1, 6, 8])
-      expect(
-        code(
-          Snapshots.verifyLedgerSnapshot(
-            editedSnapshot(view, owner, (snapshot) => {
-              snapshot[0] = version;
-            })
-          )
-        )
-      ).toBe(version > 7 ? 'upgrade-required' : 'unknown-version');
-    for (const version of [1, 2, 3, 4, 5, 6, 8])
-      expect(
-        code(
-          Snapshots.verifyLedgerSnapshot(
-            editedSnapshot(view, owner, (_, envelope) => {
-              envelope[0] = version;
-            })
-          )
-        )
-      ).toBe(version > 7 ? 'upgrade-required' : 'unknown-version');
-    expect(
-      code(
-        Snapshots.verifyLedgerSnapshot({
-          ...data,
-          trust: { ...data.trust, length: data.trust.length + 1 },
-        })
-      )
-    ).toBe('checkpoint-mismatch');
-    expect(
-      code(
-        Snapshots.verifyLedgerSnapshot({
-          ...data,
-          trust: { ...data.trust, head: ok(Bytes.recordHash(filled(99))) },
-        })
-      )
-    ).toBe('checkpoint-mismatch');
-    expect(
-      code(
-        Snapshots.verifyLedgerSnapshot({
-          ...data,
-          trust: { ...data.trust, genesis: ok(Bytes.genesisHash(filled(99))) },
-        })
-      )
-    ).toBe('wrong-anchor');
-    expect(
-      code(
-        Snapshots.verifyLedgerSnapshot({
-          ...data,
-          trust: { ...data.trust, endorser: attacker.publicKey },
-        })
-      )
-    ).toBe('unauthorized');
-    const imported = ok(Snapshots.verifyLedgerSnapshot(data));
-    const invalid = o.append(attacker, [3, id(11), 1]);
-    expect(code(Ledger.extendLedger(imported, [invalid], checkpoint(o.records)))).toBe(
-      'unauthorized'
-    );
-    expect(comparable(imported)).toEqual(comparable(view));
-  });
-  it('preserves revoked authors and their original membership, also through an endorsed snapshot', () => {
-    const o = org();
-    o.append(owner, o.join(bob, 11));
-    o.append(bob, o.device(phone, 0, id(11)));
-    o.append(bob, [5, phone.pk]);
-    const view = ok(o.verify());
-    const key = phone.publicKey;
-    const identity = ok(Snapshots.historicalContentIdentity(view, key));
-    expect(identity.kind).toBe('member');
-    if (identity.kind === 'member') {
-      expect(hex(identity.actor)).toBe(keyId(filled(11)));
-      expect(hex(identity.memberInstance)).toBe(keyId(id(11)));
-    }
-    const imported = ok(Snapshots.verifyLedgerSnapshot(endorsed(view)));
-    const fromSnapshot = ok(Snapshots.historicalContentIdentity(imported, key));
-    expect(fromSnapshot.kind).toBe('member');
-    expect(hex(fromSnapshot.actor)).toBe(keyId(filled(11)));
-    expect(hex(fromSnapshot.memberInstance)).toBe(keyId(id(11)));
-    expect(code(Snapshots.historicalContentIdentity(imported, attacker.publicKey))).toBe(
-      'unauthorized'
-    );
-  });
-
+describe('state comparison notes', () => {
   it('separates raw comparison from independently confirmed exact tuples and blocks signer relabel', () => {
     const o = org();
     o.append(owner, o.join(bob, 11));
@@ -1898,411 +1596,6 @@ describe('authenticated snapshot migration reproduction', () => {
     const earlier = ok(Snapshots.comparisonNote(ok(org().verify()), ownerKey));
     expect(ok(Snapshots.compareNotes(local, earlier))).toMatchObject({ kind: 'pending-sync' });
     expect(view.verification).toBe('full-history');
-  });
-  it('requires explicit external role facts; signature-only evidence cannot become authority', () => {
-    const o = org();
-    o.append(owner, o.join(bob, 11));
-    const view = ok(o.verify()),
-      data = endorsed(view);
-    const { source, membershipId, role, kind, ...identityOnly } = data.trust;
-    expect(source).toBe('external-confirmation');
-    expect(kind).toBe('personal');
-    expect(role).toBe('owner');
-    expect(membershipId.equals(view.inspectState().owner)).toBe(true);
-    expect(
-      Result.isFailure(
-        Snapshots.verifyLedgerSnapshot({ ...data, trust: identityOnly as Snapshots.SnapshotTrust })
-      )
-    ).toBe(true);
-    const evidence = ok(Snapshots.authenticateLedgerSnapshotEvidence(data.snapshot, identityOnly));
-    expect(evidence.stage).toBe('signature-evidence');
-    expect(
-      code(Ledger.contentPermissions(evidence as unknown as Ledger.LedgerView, owner.publicKey))
-    ).toBe('unauthorized');
-    for (const trust of [
-      { ...data.trust, membershipId: ok(Bytes.membershipId(id(11))) },
-      { ...data.trust, role: 'admin' as const },
-      { ...data.trust, kind: 'machine' as unknown as 'personal' },
-    ])
-      expect(code(Snapshots.verifyLedgerSnapshot({ ...data, trust }))).toBe('unauthorized');
-    expect(
-      code(
-        Snapshots.verifyLedgerSnapshot({
-          ...data,
-          trust: { ...data.trust, stateDigest: ok(Bytes.recordHash(filled(99))) },
-        })
-      )
-    ).toBe('checkpoint-mismatch');
-  });
-  it('derives same-position trust only from genuine management views and rejects changed full state', () => {
-    const o = org();
-    o.append(owner, o.join(bob, 11));
-    const view = ok(o.verify()),
-      data = endorsed(view);
-    const key = owner.publicKey;
-    const pin = ok(Snapshots.snapshotTrustFromView(view, key, data.trust.headSignature));
-    expect(ok(Snapshots.verifyLedgerSnapshot({ ...data, trust: pin }))).toBe(view);
-    expect(code(Snapshots.verifyLedgerSnapshot({ ...data, trust: { ...pin } }))).toBe(
-      'unauthorized'
-    );
-    expect(code(Snapshots.snapshotTrustFromView({ ...view }, key, data.trust.headSignature))).toBe(
-      'unauthorized'
-    );
-    expect(
-      code(Snapshots.snapshotTrustFromView(view, bob.publicKey, data.trust.headSignature))
-    ).toBe('unauthorized');
-    const changed = editedSnapshot(view, owner, (snapshot) => {
-      snapshot[5] = true;
-    });
-    expect(code(Snapshots.verifyLedgerSnapshot({ ...changed, trust: pin }))).toBe(
-      'checkpoint-mismatch'
-    );
-    expect(comparable(view)).toEqual(comparable(ok(o.verify())));
-  });
-  it('compares endorsed snapshots at their actual count and reports same-position state conflict', () => {
-    const o = org();
-    const compareAtPoint = (fullView: Ledger.LedgerView, endorsedView: Ledger.LedgerView) => {
-      const manager = owner.publicKey;
-      const a = ok(Snapshots.comparisonNote(endorsedView, manager));
-      const b = ok(Snapshots.comparisonNote(fullView, manager));
-      expect(a.length).toBe(fullView.length);
-      expect(b.length).toBe(fullView.length);
-      expect(a.head.equals(b.head)).toBe(true);
-      expect(a.stateDigest.equals(b.stateDigest)).toBe(true);
-      for (const [left, right] of [
-        [a, b],
-        [b, a],
-      ] as const) {
-        expect(ok(Snapshots.compareNotes(left, right))).toMatchObject({
-          kind: 'agree',
-          length: fullView.length,
-          independent: false,
-        });
-        // Independently selected tuple; bytes never prove peer authentication.
-        expect(
-          ok(
-            Snapshots.confirmIndependentComparison(left, right, manager, {
-              source: 'authenticated-channel',
-              expected: right,
-            })
-          )
-        ).toMatchObject({ kind: 'agree', length: fullView.length });
-      }
-    };
-    const conflictAtPoint = (fullView: Ledger.LedgerView) => {
-      const manager = owner.publicKey;
-      const changed = editedSnapshot(fullView, owner, (state) => {
-        // Qualified malicious endorsement changes a well-formed commitment,
-        // retaining OwnerGov and genesis-count constraints, not proving a preimage.
-        const rows = stateRows(state);
-        rows[3]![rows[3]!.length - 1] = filled(66);
-        setStateRows(state, rows);
-      });
-      const importedView = ok(Snapshots.verifyLedgerSnapshot(changed));
-      const a = ok(Snapshots.comparisonNote(fullView, manager));
-      const b = ok(Snapshots.comparisonNote(importedView, manager));
-      expect(a.head.equals(b.head)).toBe(true);
-      expect(a.length).toBe(b.length);
-      expect(a.stateDigest.equals(b.stateDigest)).toBe(false);
-      for (const [left, right] of [
-        [a, b],
-        [b, a],
-      ] as const) {
-        expect(ok(Snapshots.compareNotes(left, right))).toMatchObject({
-          kind: 'conflict',
-          length: fullView.length,
-        });
-        expect(
-          ok(
-            Snapshots.confirmIndependentComparison(left, right, manager, {
-              source: 'manual',
-              expected: right,
-            })
-          )
-        ).toMatchObject({ kind: 'conflict', length: fullView.length });
-      }
-    };
-    const genesisOnly = o.records.slice(0, 1);
-    const zero = ok(
-      Ledger.verifyLedger({
-        anchor: o.anchor,
-        records: genesisOnly,
-        checkpoint: checkpoint(genesisOnly),
-      })
-    );
-    const zeroImported = ok(Snapshots.verifyLedgerSnapshot(endorsed(zero)));
-    expect(zeroImported.historyStart).toBe(0);
-    compareAtPoint(zero, zeroImported);
-    conflictAtPoint(zero);
-    const zeroSuffix = [o.records[1]!, o.append(owner, o.join(bob, 11))];
-    const zeroAdvanced = ok(Ledger.extendLedger(zeroImported, zeroSuffix, checkpoint(o.records)));
-    expect(zeroAdvanced.historyStart).toBe(0);
-    compareAtPoint(ok(o.verify()), zeroAdvanced);
-    o.append(owner, [3, id(11), 1]);
-    const full = ok(o.verify()),
-      imported = ok(Snapshots.verifyLedgerSnapshot(endorsed(full)));
-    expect(imported.historyStart).toBe(3);
-    compareAtPoint(full, imported);
-    const local = ok(Snapshots.comparisonNote(imported, owner.publicKey));
-    const remote = ok(Snapshots.comparisonNote(full, bob.publicKey));
-    expect(imported.length).toBe(4);
-    expect(local.length).toBe(imported.length);
-    expect(ok(Snapshots.compareNotes(local, remote))).toMatchObject({
-      kind: 'agree',
-      independent: false,
-    });
-    expect(
-      ok(
-        Snapshots.confirmIndependentComparison(local, remote, owner.publicKey, {
-          source: 'authenticated-channel',
-          expected: remote,
-        })
-      )
-    ).toMatchObject({ kind: 'agree', independent: true });
-    const changed = editedSnapshot(full, owner, (snapshot) => {
-      snapshot[5] = true;
-    });
-    const contrary = ok(
-      Snapshots.comparisonNote(ok(Snapshots.verifyLedgerSnapshot(changed)), owner.publicKey)
-    );
-    expect(contrary.head.equals(remote.head)).toBe(true);
-    expect(contrary.length).toBe(remote.length);
-    expect(contrary.stateDigest.equals(remote.stateDigest)).toBe(false);
-    for (const [left, right] of [
-      [remote, contrary],
-      [contrary, remote],
-    ] as const) {
-      expect(ok(Snapshots.compareNotes(left, right))).toMatchObject({
-        kind: 'conflict',
-        length: full.length,
-      });
-      expect(
-        ok(
-          Snapshots.confirmIndependentComparison(left, right, owner.publicKey, {
-            source: 'authenticated-channel',
-            expected: right,
-          })
-        )
-      ).toMatchObject({ kind: 'conflict', length: full.length });
-    }
-    const suffix = o.append(owner, [7, 1, filled(21), filled(22, 72)]);
-    const extended = ok(Ledger.extendLedger(imported, [suffix], checkpoint(o.records)));
-    expect(ok(Snapshots.comparisonNote(extended, owner.publicKey)).length).toBe(5);
-    expect(extended.historyStart).toBe(3);
-    compareAtPoint(ok(o.verify()), extended);
-    conflictAtPoint(ok(o.verify()));
-    expect(
-      ok(Snapshots.compareNotes(local, ok(Snapshots.comparisonNote(extended, bob.publicKey))))
-    ).toMatchObject({ kind: 'pending-sync' });
-  });
-  it('tracks actual verified suffix hashes, supports large pinned counts and never invents a prefix', () => {
-    const o = org(),
-      genesis = ok(o.verify());
-    o.append(owner, o.device(phone, 0));
-    const view = ok(o.verify()),
-      data = endorsed(view),
-      imported = ok(Snapshots.verifyLedgerSnapshot(data));
-    expect(imported.verification).toBe('endorsed-snapshot');
-    expect(imported.historyStart).toBe(2);
-    expect(imported.length).toBe(3);
-    expect(Result.isFailure(Ledger.requireLedgerContinuation(genesis, imported))).toBe(true);
-    expect(Result.isSuccess(Ledger.requireLedgerContinuation(view, imported))).toBe(true);
-    const suffix = o.append(owner, [7, 1, filled(21), filled(22, 72)]);
-    const extended = ok(Ledger.extendLedger(imported, [suffix], checkpoint(o.records)));
-    expect(extended.length).toBe(4);
-    expect(extended.historyStart).toBe(2);
-    expect(Result.isSuccess(Ledger.requireLedgerContinuation(imported, extended))).toBe(true);
-    const longer = org();
-    longer.append(owner, longer.join(bob, 11));
-    longer.append(owner, [3, id(11), 1]);
-    const large = editedSnapshot(ok(longer.verify()), owner, (snapshot, envelope) => {
-      envelope[2] = 1_000_000;
-      snapshot[3] = 999_999;
-    });
-    const high = ok(
-      Snapshots.verifyLedgerSnapshot({ ...large, trust: { ...large.trust, length: 1_000_000 } })
-    );
-    expect(high.length).toBe(1_000_000);
-    expect(high.historyStart).toBe(999_999);
-    const proposed = ok(Snapshots.prepareLedgerSnapshot(high, owner.publicKey));
-    const body = ok(decodeSnapshotCbor(proposed.bodyBytes)) as CborValue[];
-    expect(body[2]).toBe(1_000_000);
-  });
-  it('bounds snapshot expansion and keeps canonical constraints independent of record budgets', () => {
-    const shared = Array.from({ length: 16384 }, () => filled(1, 256));
-    expect(Result.isFailure(encodeSnapshotCbor(shared))).toBe(true);
-    const cycle: CborValue[] = [];
-    cycle.push(cycle);
-    expect(Result.isFailure(encodeSnapshotCbor(cycle))).toBe(true);
-    expect(Result.isFailure(encodeSnapshotCbor(new Array(16385).fill(null)))).toBe(true);
-    const o = org(),
-      data = endorsed(ok(o.verify()));
-    expect(
-      code(
-        Snapshots.verifyLedgerSnapshot({
-          ...data,
-          snapshot: new Uint8Array(2 * 1024 * 1024 + 1),
-          budget: 2 * 1024 * 1024,
-        })
-      )
-    ).toBe('oversize');
-    expect(Result.isFailure(encodeCbor(Array.from({ length: 33 }, () => null)))).toBe(true);
-  });
-  it('signs an actual management snapshot via borrowed signer and rejects in-flight loss of management rights', async () => {
-    const o = org();
-    o.append(owner, o.join(bob, 11));
-    o.append(owner, [3, id(11), 1]);
-    const device: DeviceSigner = {
-      publicKey: bob.publicKey,
-      sign: (message) => Effect.sync(() => ok(Bytes.signature(bob.sign(message)))),
-    };
-    const produced = await Effect.runPromise(
-      Snapshots.signLedgerSnapshot({
-        signer: device,
-        ledger: () => Effect.sync(() => ok(o.verify())),
-      })
-    );
-    const data = endorsed(ok(o.verify()), bob);
-    expect(produced.snapshot).toEqual(data.snapshot);
-    expect(produced.headSignature.toBytes()).toEqual(data.trust.headSignature.toBytes());
-    let moved = false;
-    const revoked: DeviceSigner = {
-      ...device,
-      sign: (message) =>
-        Effect.sync(() => {
-          if (!moved) {
-            moved = true;
-            o.append(owner, [3, id(11), 2]);
-          }
-          return ok(Bytes.signature(bob.sign(message)));
-        }),
-    };
-    const failed = await Effect.runPromise(
-      Effect.result(
-        Snapshots.signLedgerSnapshot({
-          signer: revoked,
-          ledger: () => Effect.sync(() => ok(o.verify())),
-        })
-      )
-    );
-    expect(Result.isFailure(failed)).toBe(true);
-    expect(
-      ok(o.verify())
-        .inspectState()
-        .members.get(keyId(id(11)))!.role
-    ).toBe('member');
-  });
-  it('tracks current member users: a removed user may rejoin, a current one never twice, also after import', () => {
-    const o = org();
-    o.append(owner, o.join(bob, 11));
-    const rejoin = o.join(carol, 11); // same user as bob, fresh keys and request
-    const withBob = ok(o.verify());
-    const duplicate = o.append(owner, [1, id(12), rejoin[2]]);
-    expect(code(o.verify())).toBe('replay');
-    const imported = ok(Snapshots.verifyLedgerSnapshot(endorsed(withBob)));
-    expect(code(Ledger.extendLedger(imported, [duplicate], checkpoint(o.records)))).toBe('replay');
-
-    const removed = org();
-    removed.append(owner, removed.join(bob, 11));
-    removed.append(owner, [8, id(11), 1, filled(21), filled(30, 72)]);
-    removed.append(owner, [1, id(12), removed.join(carol, 11)[2]]);
-    expect(code(removed.verify())).toBe('accepted');
-  });
-
-  it('retains replay prevention after endorsement import and rejects malformed complete-state facts', () => {
-    const o = org();
-    o.append(owner, o.join(bob, 11));
-    o.append(bob, o.device(phone, 0, id(11)));
-    o.append(bob, [5, phone.pk]);
-    const before = ok(o.verify()),
-      imported = ok(Snapshots.verifyLedgerSnapshot(endorsed(before))),
-      retry = o.append(bob, o.device(phone, 0, id(11)));
-    expect(code(Ledger.extendLedger(imported, [retry], checkpoint(o.records)))).toBe('replay');
-    const retiredIdentity = ok(Snapshots.historicalContentIdentity(imported, phone.publicKey));
-    expect(hex(retiredIdentity.actor)).toBe(keyId(filled(11)));
-    expect(hex(retiredIdentity.memberInstance)).toBe(keyId(id(11)));
-    const clean = org(),
-      view = ok(clean.verify());
-    const tables = (change: (rows: Uint8Array[][]) => void) => (state: CborValue[]) => {
-      const rows = stateRows(state);
-      change(rows);
-      setStateRows(state, rows);
-    };
-    for (const edit of [
-      // Shape: field count, types and row widths.
-      (state: CborValue[]) => void state.push(new Uint8Array()),
-      (state: CborValue[]) => void (state[7] = []),
-      (state: CborValue[]) => void (state[5] = 1),
-      (state: CborValue[]) => void (state[8] = (state[8] as Uint8Array).subarray(1)),
-      // Every table must hold what the ledger grammar requires.
-      tables((rows) => void (rows[0] = [])),
-      tables((rows) => void (rows[1] = [])),
-      tables((rows) => void (rows[3] = [])),
-      tables((rows) => void rows[4]!.push(filled(9, 72))),
-      tables((rows) => void rows[2]!.push(filled(0, 48))),
-      // Order and uniqueness.
-      tables((rows) => void rows[0]!.push(rows[0]![0]!)),
-      tables((rows) => void rows[1]!.push(rows[1]![0]!)),
-      tables((rows) => void rows[3]!.push(rows[3]![0]!)),
-      // Out-of-range codes and references.
-      tables((rows) => void (rows[0]![0]![48] = 9)),
-      tables((rows) => void (rows[0]![0]![48] = 3)), // no Owner left
-      tables((rows) => void (rows[1]![0]![DEVICE_KIND] = 9)),
-      tables((rows) => void rows[1]![0]!.set(id(99), DEVICE_MEMBERSHIP)), // unknown membership
-      (state: CborValue[]) => void (state[12] = new Uint8Array(0)),
-      (state: CborValue[]) => void (state[12] = bob.enc.slice()),
-      (state: CborValue[]) => void (state[12] = new Uint8Array(1216)),
-      (state: CborValue[]) => void (state[11] = bob.bundle.controlPublicKey.slice()),
-      (state: CborValue[]) => void (state[13] = bob.raw.slice()),
-    ]) {
-      const data = editedSnapshot(view, owner, (state) => edit(state));
-      // Every edit stays signed by a qualified endorser; only the state is malformed.
-      expect(Result.isFailure(Snapshots.verifyLedgerSnapshot(data))).toBe(true);
-    }
-    expect(comparable(view)).toEqual(comparable(ok(clean.verify())));
-  });
-  it('authenticates endorsed history to real commitments and scoped installation without claiming a full audit', async () => {
-    const f = envelopeFixture(),
-      next = ok(Bytes.epochKey(filled(19))),
-      commitment = ok(EpochKeys.commitEpochKey(f.context.genesis, 1, next));
-    const packet = ok(
-      EpochKeys.sealHistoryPacket({
-        genesis: f.context.genesis,
-        epoch: 1,
-        currentKey: next,
-        previousKey: f.secret,
-      })
-    );
-    f.append([7, 1, commitment.toBytes(), packet]);
-    const packaged = await Effect.runPromise(
-      Snapshots.signLedgerSnapshot({ signer: f.owner.signer, ledger: f.ledger })
-    );
-    const view = ok(
-      Snapshots.verifyLedgerSnapshot({
-        snapshot: packaged.snapshot,
-        trust: {
-          source: 'external-confirmation',
-          genesis: f.context.genesis,
-          endorser: f.owner.publicKey,
-          membershipId: ok(Bytes.membershipId(id(10))),
-          role: 'owner',
-          kind: 'personal',
-          head: packaged.head,
-          length: packaged.length,
-          headSignature: packaged.headSignature,
-        },
-      })
-    );
-    const recovered = ok(EpochKeys.recoverLedgerHistory(view, next));
-    expect(recovered.size).toBe(2);
-    expect(view.verification).toBe('endorsed-snapshot');
-    expect(ok(EpochKeys.commitEpochKey(view.genesis, 0, recovered.get(0)!)).toBytes()).toEqual(
-      ok(Ledger.epochHistoryPacket(view, 0)).commitment.toBytes()
-    );
-    for (const [epoch, key] of recovered)
-      expect(ok(EpochKeys.commitEpochKey(view.genesis, epoch, key))).toEqual(
-        ok(Ledger.epochHistoryPacket(view, epoch)).commitment
-      );
   });
 });
 
@@ -2954,32 +2247,6 @@ describe('retained verified state', () => {
     );
     const roundtripped = ok(Ledger.restoreVerifiedState(exported));
     expect(roundtripped.inspectState().devices.size).toBe(rows.length);
-    const data = endorsed(restored);
-    expect(data.snapshot.byteLength).toBeGreaterThan(2 * 1024 * 1024);
-    const joined = ok(Snapshots.verifyLedgerSnapshot(data));
-    expect(joined.inspectState().devices.size).toBe(rows.length);
-    expect(hex(ok(Snapshots.ledgerStateDigest(joined)))).toBe(hex(exported.stateDigest));
-    expect(
-      code(Snapshots.verifyLedgerSnapshot({ ...data, budget: data.snapshot.byteLength }))
-    ).toBe('accepted');
-    expect(
-      code(Snapshots.verifyLedgerSnapshot({ ...data, budget: data.snapshot.byteLength - 1 }))
-    ).toBe('oversize');
-    // A new device joins the same large workspace through its invitation snapshot.
-    const pin = { workspaceId: 'large', genesis: restored.genesis, endorser: publicKey(owner) };
-    const receipt = {
-      workspaceId: 'large',
-      snapshot: data.snapshot,
-      head: restored.head,
-      length: restored.length,
-      headSignature: data.trust.headSignature,
-      offset: '0',
-    };
-    const invited = ok(verifyWorkspaceInvitationSnapshot(pin, receipt));
-    expect(invited.view.inspectState().devices.size).toBe(rows.length);
-    expect(
-      code(verifyWorkspaceInvitationSnapshot(pin, receipt, data.snapshot.byteLength - 1))
-    ).not.toBe('accepted');
   });
 
   it('authenticates a staged group from a since-revoked publisher identically before and after restart', () => {
@@ -3140,12 +2407,32 @@ describe('compact authorization state', () => {
       const author = ok(Snapshots.historicalContentIdentity(view, publicKey(key)));
       return [hex(author.device), hex(author.actor), hex(author.memberInstance)];
     });
-  /** Three sources at one position: full replay, qualified snapshot import, retained restore. */
+  /** Three sources at one position: full replay, checkpoint-join snapshot, retained restore. */
   function sources(o: ReturnType<typeof org>) {
+    while (o.records.length < 129) o.append(owner, [9, [1, 2]]);
+    const pre = ok(o.verify());
+    const archive = ok(buildSnapshotArchive(pre));
+    const proposal = ok(
+      Admission.prepareLedgerCommand(pre, owner.deviceId, { _tag: 'Checkpoint' })
+    );
+    const checkpointRecord = new Uint8Array(
+      Effect.runSync(Commands.signLedgerRecord(proposal, owner.ledgerSigner))
+    );
+    o.records.push(checkpointRecord);
     const full = ok(o.verify());
+    const snapshot = ok(
+      Ledger.verifyCheckpointJoin({
+        genesis: o.anchor,
+        position: 129,
+        checkpointRecord,
+        checkpointHash: Ledger.hashRecordBytes(checkpointRecord),
+        snapshot: archive.snapshotBytes,
+        budget: 130 * 4096,
+      })
+    );
     return {
       full,
-      snapshot: ok(Snapshots.verifyLedgerSnapshot(endorsed(full))),
+      snapshot,
       retained: restored(full),
     };
   }
@@ -3244,7 +2531,7 @@ describe('compact authorization state', () => {
     expect(restored(snapshot).verification).toBe('endorsed-snapshot');
     expect([full.historyStart, snapshot.historyStart, retained.historyStart]).toEqual([
       0,
-      full.length - 1,
+      full.length - 2,
       0,
     ]);
     expect(ok(Ledger.hasVerifiedRecordHash(full, older))).toBe(true);
@@ -3365,12 +2652,11 @@ describe('independent member removal', () => {
     }
   });
 
-  it('preserves capability gating in retained state and endorsed snapshots', () => {
+  it('preserves capability gating in retained state', () => {
     const o = removable();
     const view = ok(o.verify());
-    const fromSnapshot = ok(Snapshots.verifyLedgerSnapshot(endorsed(view)));
     const record = o.append(owner, [10, id(11)]);
-    for (const base of [view, restored(view), fromSnapshot]) {
+    for (const base of [view, restored(view)]) {
       const next = ok(Ledger.extendLedger(base, [record], checkpoint(o.records)));
       expect(comparable(next)).toEqual(comparable(ok(o.verify())));
     }
@@ -3458,10 +2744,6 @@ describe('independent removal command and state integrity', () => {
           })
         )
       ).toBe(expected);
-      const snapshot = editedSnapshot(view, owner, (state) => {
-        state[6] = [...caps];
-      });
-      expect(code(Snapshots.verifyLedgerSnapshot(snapshot))).toBe(expected);
     }
   });
 });
@@ -3563,11 +2845,7 @@ describe('capability 2 control-plane recovery', () => {
       EpochKeys.disposeDocumentKey(documentKey);
     }
     const restored = ok(Ledger.restoreVerifiedState(ok(Ledger.exportVerifiedState(view))));
-    for (const candidate of [
-      view,
-      restored,
-      ok(Snapshots.verifyLedgerSnapshot(endorsed(view, f.owner))),
-    ]) {
+    for (const candidate of [view, restored]) {
       expect(ok(Ledger.epochHistoryPacket(candidate, 1)).abandoned).toBe(true);
       expect(ok(Ledger.epochHistoryPacket(candidate, 2)).abandoned).toBe(true);
       expect(ok(Ledger.epochHistoryPacket(candidate, 3)).baseEpoch).toBe(0);
@@ -3647,7 +2925,7 @@ describe('capability 2 control-plane recovery', () => {
     });
   });
 
-  it('keeps more than 32 abandonment links in current-only snapshot and retained byte tables', () => {
+  it('keeps more than 32 abandonment links in retained byte tables', () => {
     const f = envelopeFixture();
     f.append([9, [2]]);
     for (let i = 0; i < 40; i++) {
@@ -3655,9 +2933,8 @@ describe('capability 2 control-plane recovery', () => {
       f.append([11, 2 * i + 2, filled(101 + 2 * i), 2 * i, filled(2, 72)]);
     }
     const view = f.view();
-    const snapshot = ok(Snapshots.verifyLedgerSnapshot(endorsed(view, f.owner)));
     const retained = ok(Ledger.restoreVerifiedState(ok(Ledger.exportVerifiedState(view))));
-    for (const candidate of [snapshot, retained]) {
+    for (const candidate of [view, retained]) {
       expect(ok(Ledger.epochHistoryPacket(candidate, 80)).baseEpoch).toBe(78);
       for (let epoch = 0; epoch <= 80; epoch++)
         expect(ok(Ledger.epochHistoryPacket(candidate, epoch)).abandoned).toBe(epoch % 2 === 1);

@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { Context, Effect, Layer, Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { Bytes, LedgerFeed, VerifiedLedger, type LedgerView } from '@lody/e2ee-core';
-import { encodeCbor, signLedgerSnapshot, type SnapshotTrust } from '@lody/e2ee-core/protocol';
+import { encodeCbor } from '@lody/e2ee-core/protocol';
+import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 import {
   E2eePasskeyCancelled,
   enrollVaultPasskey,
@@ -181,9 +182,39 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
       return compactView;
     });
   const advance = Effect.fnUntraced(function* () {
-    // 65 genuine, authorized records move the pending position outside the
-    // retained hash window without changing the recovery devices or epoch.
-    for (let n = 0; n < 33; n++) {
+    // Pad to checkpoint position 129, emit a checkpoint, then append 65 records
+    // so the pending position moves outside the retained hash window.
+    let curView = f.view();
+    const pushRecord = (record: Uint8Array) => {
+      const copy = new Uint8Array(record);
+      f.records.push(copy);
+      curView = ok(
+        extendLedger(curView, [copy], {
+          head: hashRecordBytes(copy),
+          length: curView.length + 1,
+        })
+      );
+    };
+    while (f.records.length < 129) {
+      pushRecord(
+        yield* signLedgerRecord(
+          ok(
+            prepareLedgerCommand(curView, f.owner.deviceId, {
+              _tag: 'DeclareCapabilities',
+              capabilities: [1, 2],
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+    }
+    pushRecord(
+      yield* signLedgerRecord(
+        ok(prepareLedgerCommand(curView, f.owner.deviceId, { _tag: 'Checkpoint' })),
+        f.owner.ledgerSigner
+      )
+    );
+    for (let n = 0; n < 32; n++) {
       const peer = yield* generateDevice();
       const admission = yield* prepareDeviceAdmission({
         genesis: f.initial.genesis,
@@ -192,44 +223,37 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
         signer: peer.ledgerSigner,
       });
       const commands =
-        n === 32
+        n === 31
           ? [admission.command]
           : [admission.command, { _tag: 'RevokeDevice', target: peer.deviceId } as const];
       for (const command of commands)
-        f.records.push(
-          new Uint8Array(
-            yield* signLedgerRecord(
-              ok(prepareLedgerCommand(f.view(), f.owner.deviceId, command)),
-              f.owner.ledgerSigner
-            )
+        pushRecord(
+          yield* signLedgerRecord(
+            ok(prepareLedgerCommand(curView, f.owner.deviceId, command)),
+            f.owner.ledgerSigner
           )
         );
     }
   });
   const compact = Effect.fnUntraced(function* () {
-    const prefix = f.records.slice(0, f.records.length - 64);
+    const pre = f.records.slice(0, 129);
+    const preView = ok(
+      verifyLedger({
+        anchor: f.initial.genesis,
+        records: pre,
+        checkpoint: { head: hashRecordBytes(pre[pre.length - 1]!), length: pre.length },
+      })
+    );
+    const archive = ok(buildSnapshotArchive(preView));
+    const checkpointRecord = f.records[129]!;
+    const prefix = f.records.slice(0, 130);
     const snapView = ok(
       verifyLedger({
         anchor: f.initial.genesis,
         records: prefix,
-        checkpoint: { head: hashRecordBytes(prefix[prefix.length - 1]!), length: prefix.length },
+        checkpoint: { head: hashRecordBytes(checkpointRecord), length: prefix.length },
       })
     );
-    const endorsed = yield* signLedgerSnapshot({
-      signer: f.owner,
-      ledger: () => Effect.succeed(snapView),
-    });
-    const trust: SnapshotTrust = {
-      source: 'external-confirmation',
-      genesis: f.initial.genesis,
-      head: snapView.head,
-      length: snapView.length,
-      endorser: f.owner.publicKey,
-      membershipId: f.membership,
-      role: 'owner',
-      kind: 'personal',
-      headSignature: endorsed.headSignature,
-    };
     const stores = Layer.mergeAll(
       sqliteLedgerFeedStore({ path: join(dir, 'compact-feed.sqlite'), mode: 'create-or-open' }),
       sqliteLedgerPinStore({ path: join(dir, 'compact-pin.sqlite'), mode: 'create-or-open' })
@@ -237,8 +261,18 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
     const context = yield* Layer.build(
       LedgerFeed.layer({
         origin: {
-          kind: 'snapshot',
-          snapshot: { bytes: endorsed.snapshot, trust, offset: 'compact:snap' },
+          kind: 'checkpoint',
+          checkpoint: {
+            join: {
+              genesis: f.initial.genesis,
+              position: 129,
+              checkpointRecord,
+              checkpointHash: hashRecordBytes(checkpointRecord),
+              snapshot: archive.snapshotBytes,
+              budget: 130 * 4096,
+            },
+            offset: 'compact:snap',
+          },
         },
         expected: { head: snapView.head, length: snapView.length },
         budget: { maxRecords: 1000, maxBytes: 1_000_000 },

@@ -24,7 +24,6 @@ import {
 } from '../submission/checkpoint';
 import { historicalContentIdentity } from '../ledger/replay';
 import { signLedgerRecord } from '../ledger/signing';
-import type { DeviceSigner } from '../foundation/signing';
 import type { DeviceKeySigner } from '../crypto/device-signer';
 import {
   openEpochEnvelope,
@@ -774,7 +773,8 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
     );
   });
   const restore = Effect.fnUntraced(function* (request: {
-    readonly personal: DeviceSigner & {
+    readonly personal: {
+      readonly publicKey: Bytes.SigningPublicKey;
       readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
       /** The new personal device's post-quantum signer; its transport key is `publicKey`. */
       readonly ledgerSigner: DeviceKeySigner;

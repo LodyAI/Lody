@@ -661,6 +661,7 @@ import {
   buildSidebarOpenerRowResolver,
   getEffectiveSessionActivitySummary,
   getLatestPullRequestInfo,
+  resolveSidebarLogicalParentRowId,
 } from '@/components/sessions/session-list-rows';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { getLocalProjectVisibilityKey as buildLocalProjectKey } from '@/lib/visible-local-project-index';
@@ -6029,11 +6030,7 @@ function WorkspaceChatLanding({
              merged: the precise opener drives navigation, the row id drives
              nesting. See `lib/session-opened-by-tree.ts`. */
           openedBySessionId: session.openedBySessionId ?? null,
-          openedByRowSessionId:
-            session.openedByRootSessionId ??
-            mobileOpenerRowResolver(session.openedBySessionId) ??
-            session.openedBySessionId ??
-            null,
+          openedByRowSessionId: resolveSidebarLogicalParentRowId(session, mobileOpenerRowResolver),
           projectKey,
           projectLabel,
           projectAvatarUrl,
@@ -6996,11 +6993,7 @@ function WorkspaceChatLanding({
              id for nesting. An opener outside this project simply leaves the
              created Session as a top-level row (the tree's orphan fallback). */
           openedBySessionId: session.openedBySessionId ?? null,
-          openedByRowSessionId:
-            session.openedByRootSessionId ??
-            mobileOpenerRowResolver(session.openedBySessionId) ??
-            session.openedBySessionId ??
-            null,
+          openedByRowSessionId: resolveSidebarLogicalParentRowId(session, mobileOpenerRowResolver),
           projectAvatarUrl,
           isWorktree: kind === 'local' && session.isWorktree === true,
           /* Owner avatar — see the home Chat-tab builder for rationale.

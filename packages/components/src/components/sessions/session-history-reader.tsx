@@ -25,6 +25,7 @@ import {
   buildConversationMarkdown,
   getSessionRoomId,
   resolveProjectGitHubRepo,
+  resolveSessionEffectiveUnreadAt,
   resolveSessionHistoryBackendKind,
   resolveSessionPullRequests,
   type MachineId,
@@ -701,10 +702,22 @@ export function SessionHistoryReader({
           ))
       )
         return;
-      const patch =
-        kind === 'pin'
-          ? { isPinned: !source.isPinned }
-          : { lastReadAt: (source.lastMessageAt ?? 1) - 1 };
+      let patch: Partial<SessionMeta>;
+      if (kind === 'pin') {
+        patch = { isPinned: !source.isPinned };
+      } else {
+        const effectiveLastMessageAt =
+          typeof source.lastMessageAt === 'number' && Number.isFinite(source.lastMessageAt)
+            ? source.lastMessageAt
+            : 1;
+        const currentUnreadAt = resolveSessionEffectiveUnreadAt(source);
+        const needsUnreadWatermark =
+          currentUnreadAt === null || currentUnreadAt < effectiveLastMessageAt;
+        patch = {
+          lastReadAt: effectiveLastMessageAt - 1,
+          ...(needsUnreadWatermark ? { unreadMessageAt: effectiveLastMessageAt } : {}),
+        };
+      }
       await runtime.writer.upsertDocMeta(getSessionRoomId(rootSessionId), patch);
     } catch {
       toast.error(t('sessions.access.failed'));

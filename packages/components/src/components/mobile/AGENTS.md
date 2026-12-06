@@ -59,9 +59,10 @@ before touching gestures.
   collapsing scrolls the toggle in from a LAYOUT effect, and its leading 16px
   slot stays EMPTY.
 - The home screen owns list scrolling; never virtualize it with `VList`.
-- `MobileChatListCard` renders the sidebar's opened-by tree
-  (`lib/session-opened-by-tree.ts`, the same two unmerged fields and the shared
-  `sidebarCollapsedOpenedBySessionsAtom`; `../AGENTS.md`) over EACH bucket.
+- `MobileChatListCard` renders the sidebar's logical parent tree
+  (`lib/session-opened-by-tree.ts`, reading `resolveSidebarRowParentId` to preserve
+  tri-state `null` detach and `normalizeUnreadMessageAt` for `unreadMessageAt`, plus
+  shared `sidebarCollapsedOpenedBySessionsAtom`; `../AGENTS.md`) over EACH bucket.
   `groupChats` first moves an opened Session into its topmost unpinned
   ancestor's bucket: the ancestor's project, or the date of the tree's freshest
   member. A bucket's project heading comes only from its own rows. Its
@@ -84,7 +85,8 @@ before touching gestures.
 
 - The session header sheets stay pure; `../sessions/session-detail.tsx` resolves
   live status via ONE derived atom over `sessionLiveStatusAtomFamily` (never a
-  loop of `useAtomValue`) and unread via `lastMessageAt > lastReadAt`.
+  loop of `useAtomValue`) and unread via `sessionHasUnreadMessages` (respecting
+  tri-state `unreadMessageAt`).
 - Conversation rows follow the shared tab order (main first, NOT time) with no
   check affordance; close buttons use the shared tab-close action. `requestPermission` is the warning-tone hand
   outranking the spinner; the header tab badge stays two-state; `Files` leads

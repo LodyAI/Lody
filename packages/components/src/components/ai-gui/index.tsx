@@ -84,6 +84,7 @@ export interface SessionChatStreamProps {
   /** Presence-derived activity; gates the running turn's timing and liveness. */
   liveTurnActivity?: LiveTurnActivity | null;
   historyLive?: HistoryLiveWindow;
+  presenceLastOutputAt?: number | null;
   onFileDiffClick?: (turnId: string, filePath: string) => void;
   onFilePathClick?: (filePath: string) => void;
   /** Routes HTML attachment clicks to a live file or Browser surface. */
@@ -191,6 +192,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
       agentActivityShimmer,
       liveTurnActivity = null,
       historyLive,
+      presenceLastOutputAt = null,
       onFileDiffClick,
       onFilePathClick,
       onOpenHtmlFile,
@@ -361,6 +363,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
         agentActivityShimmer={agentActivityShimmer}
         liveTurnActivity={liveTurnActivity}
         {...(historyLive ? { historyLive } : {})}
+        presenceLastOutputAt={presenceLastOutputAt}
         conversationFontSize={conversationFontSize}
         suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
         outlineOverlayRoot={outlineOverlayRoot}

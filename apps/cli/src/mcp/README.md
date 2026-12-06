@@ -128,7 +128,7 @@ low-frequency families are action tools
   `arguments.*` path, the action's field summary and the help reminder), and
   `lody_help({command})` returns every action's description and field summary,
   `lody_help({command, action})` one of them. The families are `lody_session_manage`
-  (rename, archive, share, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
+  (rename, archive, share, `set_parent`, `settle`, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
   propose_edit, pause), `lody_agent_role` (create, update), `lody_operation` (get, batch, list) and
   `lody_catalog` (machines, projects, mcp_servers, agent_configs, agent_roles, schedules).
 - Reads never share a tool with writes, so clients that auto-approve `readOnlyHint` tools
@@ -596,3 +596,26 @@ preflight every contained target before writes or cleanup and recheck each write
 These metadata operations do not require machine presence or start execution.
 `SESSION_MANAGEMENT_DENIED` is nonretryable. A session-only read grant permits history
 reading, not these management operations.
+
+## Hierarchy, standalone creates, and proactive settle
+
+`lody_session_create` maps `standalone: true`, `parentConversationId`, and
+`useCurrentSessionAsParent: true` onto a mutually exclusive `SessionCreatePlacement`
+contract (rejected both by Zod schemas and `findCreatePlacementConflict`). When
+`parentConversationId` is provided, `resolveAuthorizedCreateParentConversationId`
+resolves selectors, checks `assertSessionManagementAccess` on both the target parent and
+its root (`resolveSessionRootConversationId`), and validates against child Tabs, archived
+parents, self-parenting, and cycles. `standalone: true` skips Role auto-Tab creation,
+writes `parentConversationId: null` and `_lodyStandaloneCreate: true`, finishes the
+Operation immediately once the target input is durable, and alerts the human user on
+completion while leaving `getActiveInvocationContext().sender` author-derived.
+
+`lody_session_manage` adds `set_parent` (single root conversation, using shared
+`validateSetParentConversation`) and `settle` (single or 1–20 batch, deduplicated after
+selector resolution, writing `settledAt = max(serverNow, lastMessageAt)` and clearing
+`snoozedUntil`, plus arming `TurnHandle.settleOnCompletion` when settling a locally
+running turn). Product-owner-approved one-sentence standing guidance in
+`lody-mcp-server.ts` (`SESSION_CREATE_EFFECTS_GUIDANCE`,
+`SESSION_COLLABORATION_GUIDANCE`) notes preferring native subagents for quick read-only
+research and settling finished sub-conversations
+([decision](../../../../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md)).

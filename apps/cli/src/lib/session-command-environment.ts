@@ -28,6 +28,8 @@ export interface SessionCommandHost {
   }): Promise<SessionWithdrawInputResponse>;
   /** The running turn an Agent chat may steer; undefined unless it runs on this daemon. */
   readActiveTurnId(sessionId: SessionId): string | undefined;
+  /** Defer settling until the active turn finishes writing `lastMessageAt`, if one is running. */
+  markTurnSettleOnCompletion?(sessionId: SessionId): void;
   steerSession(input: {
     sessionId: SessionId;
     expectedTurnId: string;
@@ -90,7 +92,7 @@ export type DaemonWorkspaceAccess =
  */
 export type DaemonLocalSessionHost = Pick<
   SessionCommandHost,
-  'readActiveTurnId' | 'steerSession' | 'dispatchSession'
+  'readActiveTurnId' | 'markTurnSettleOnCompletion' | 'steerSession' | 'dispatchSession'
 >;
 
 export interface DaemonWorkspace {

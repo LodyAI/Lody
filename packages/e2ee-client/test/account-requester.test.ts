@@ -217,6 +217,229 @@ describe('portable account pairing requester', () => {
     expect(accepted).toEqual([]);
   });
 
+  it('reuses prefetched historyBatch across admissionSigner and acceptHistory without unbatched history RPCs', async () => {
+    const { f, calls, requester } = fixture();
+    const genesisHash = hex(f.context.genesis.toBytes());
+    const admissionHash = hashRecordBytes(f.records().at(-1)!).toBytes();
+    const initialRecords = f.records().slice(0, -1).map(hex);
+    const deltaRecord = hex(f.records().at(-1)!);
+    let singleHistoryCalls = 0;
+    const batchCalls: Array<readonly { workspaceId: string; after?: string }[]> = [];
+    const listWorkspaces = requester('acc1', {
+      history: () => {
+        singleHistoryCalls += 1;
+        return Effect.fail(new Error('unexpected unbatched history call'));
+      },
+      historyBatch: (items) => {
+        batchCalls.push(items);
+        return Effect.succeed({
+          items: items.map((item) => ({
+            workspaceId: item.workspaceId,
+            status: 'ok' as const,
+            result: item.after
+              ? {
+                  workspaceId: item.workspaceId,
+                  genesisHash,
+                  checkpoint: {
+                    length: f.records().length,
+                    headHash: hex(f.view().head.toBytes()),
+                  },
+                  startIndex: initialRecords.length,
+                  recordsHex: [deltaRecord],
+                  position: 'opaque/final',
+                  nextCursor: null,
+                }
+              : {
+                  workspaceId: item.workspaceId,
+                  genesisHash,
+                  checkpoint: {
+                    length: initialRecords.length,
+                    headHash: hex(
+                      hashRecordBytes(f.records()[initialRecords.length - 1]!).toBytes()
+                    ),
+                  },
+                  startIndex: 0,
+                  recordsHex: initialRecords,
+                  position: 'opaque/initial',
+                  nextCursor: null,
+                },
+          })),
+        });
+      },
+    });
+    const [wsBefore] = await Effect.runPromise(listWorkspaces());
+    await Effect.runPromise(wsBefore!.identity());
+    const [wsAfter] = await Effect.runPromise(listWorkspaces());
+    await Effect.runPromise(wsAfter!.prepareHistoryBatch!(['w1']));
+    const signer = await Effect.runPromise(wsAfter!.admissionSigner(admissionHash));
+    expect(hex(signer)).toBe(hex(f.owner.deviceId.toBytes()));
+    await Effect.runPromise(wsAfter!.acceptHistory(admissionHash, asked(f)));
+    expect(singleHistoryCalls).toBe(0);
+    expect(batchCalls).toEqual([
+      [{ workspaceId: 'w1' }],
+      [{ workspaceId: 'w1', after: 'opaque/initial' }],
+    ]);
+    expect(calls.some((call) => call.kind === 'accept')).toBe(true);
+  });
+
+  it('uses historyBatch for short ledgers even when joinSource is configured and falls back to joinSource when historyBatch is paginated', async () => {
+    const f1 = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
+    const f2 = envelopeFixture(0, 101, Result.getOrThrow(accountUserId('acc1')).toBytes());
+    const g1 = hex(f1.context.genesis.toBytes());
+    const g2 = hex(f2.context.genesis.toBytes());
+    const admission1 = hashRecordBytes(f1.records().at(-1)!).toBytes();
+    const admission2 = hashRecordBytes(f2.records().at(-1)!).toBytes();
+    const init1 = f1.records().slice(0, -1).map(hex);
+    const init2 = f2.records().slice(0, -1).map(hex);
+    let singleHistoryCalls = 0;
+    let joinSourceCalls = 0;
+    const acceptedHistory: string[] = [];
+    const acceptedCheckpoint: string[] = [];
+    const batchCalls: Array<readonly { workspaceId: string; after?: string }[]> = [];
+    const makeHost = (
+      workspaceId: string,
+      f: ReturnType<typeof envelopeFixture>
+    ): AccountPairingIdentityHost => ({
+      workspaceId,
+      genesisHash: hex(f.context.genesis.toBytes()),
+      prepareAccountIdentity: () => Effect.succeed(asked(f)),
+      pendingPersonalJoin: () => Effect.succeed(null),
+      acceptAccountHistory: () => Effect.sync(() => void acceptedHistory.push(workspaceId)),
+      acceptAccountCheckpoint: () => Effect.sync(() => void acceptedCheckpoint.push(workspaceId)),
+    });
+    const makeSource = (f: ReturnType<typeof envelopeFixture>) => ({
+      readRecords: (fromIndex: number, limit: number) =>
+        Effect.sync(() => {
+          joinSourceCalls += 1;
+          const all = f.records();
+          const slice = all.slice(fromIndex, fromIndex + limit);
+          return {
+            records: slice.map((r) => new Uint8Array(r)),
+            tip: { length: all.length, head: f.view().head },
+            nextOffset: `offset/${fromIndex + slice.length}`,
+          };
+        }),
+      readSnapshot: () => Effect.fail(new Error('unexpected snapshot read') as never),
+    });
+
+    // Short ledgers: two workspaces complete with 1 initial + 1 delta historyBatch and 0 joinSource calls.
+    const shortReq = makePortableAccountPairingRequester({
+      accountId: 'acc1',
+      workspaces: () => [
+        { workspaceId: 'w1', name: 'Alpha', genesisHash: g1 },
+        { workspaceId: 'w2', name: 'Beta', genesisHash: g2 },
+      ],
+      host: (id) => Effect.succeed(id === 'w1' ? makeHost('w1', f1) : makeHost('w2', f2)),
+      history: () => {
+        singleHistoryCalls += 1;
+        return Effect.fail(new Error('unexpected unbatched history call'));
+      },
+      joinSource: (id) => makeSource(id === 'w1' ? f1 : f2),
+      historyBatch: (items) => {
+        batchCalls.push(items);
+        return Effect.succeed({
+          items: items.map((item) => {
+            const f = item.workspaceId === 'w1' ? f1 : f2;
+            const init = item.workspaceId === 'w1' ? init1 : init2;
+            const genesisHash = item.workspaceId === 'w1' ? g1 : g2;
+            return {
+              workspaceId: item.workspaceId,
+              status: 'ok' as const,
+              result: item.after
+                ? {
+                    workspaceId: item.workspaceId,
+                    genesisHash,
+                    checkpoint: {
+                      length: f.records().length,
+                      headHash: hex(f.view().head.toBytes()),
+                    },
+                    startIndex: init.length,
+                    recordsHex: [hex(f.records().at(-1)!)],
+                    position: `pos/${item.workspaceId}/final`,
+                    nextCursor: null,
+                  }
+                : {
+                    workspaceId: item.workspaceId,
+                    genesisHash,
+                    checkpoint: {
+                      length: init.length,
+                      headHash: hex(hashRecordBytes(f.records()[init.length - 1]!).toBytes()),
+                    },
+                    startIndex: 0,
+                    recordsHex: init,
+                    position: `pos/${item.workspaceId}/init`,
+                    nextCursor: null,
+                  },
+            };
+          }),
+        });
+      },
+    });
+    const before = await Effect.runPromise(shortReq());
+    for (const ws of before) await Effect.runPromise(ws.identity());
+    const after = await Effect.runPromise(shortReq());
+    await Effect.runPromise(after[0]!.prepareHistoryBatch!(['w1', 'w2']));
+    expect(hex(await Effect.runPromise(after[0]!.admissionSigner(admission1)))).toBe(
+      hex(f1.owner.deviceId.toBytes())
+    );
+    await Effect.runPromise(after[0]!.acceptHistory(admission1, asked(f1)));
+    await Effect.runPromise(after[1]!.acceptHistory(admission2, asked(f2)));
+    expect(singleHistoryCalls).toBe(0);
+    expect(joinSourceCalls).toBe(0);
+    expect(batchCalls).toEqual([
+      [{ workspaceId: 'w1' }, { workspaceId: 'w2' }],
+      [
+        { workspaceId: 'w1', after: 'pos/w1/init' },
+        { workspaceId: 'w2', after: 'pos/w2/init' },
+      ],
+    ]);
+    expect(acceptedHistory).toEqual(['w1', 'w2']);
+    expect(acceptedCheckpoint).toEqual([]);
+
+    // Paginated ledger (nextCursor !== null): falls back to joinSource + acceptAccountCheckpoint and skips future batches.
+    batchCalls.length = 0;
+    const pagedReq = makePortableAccountPairingRequester({
+      accountId: 'acc1',
+      workspaces: () => [{ workspaceId: 'w1', name: 'Alpha', genesisHash: g1 }],
+      host: () => Effect.succeed(makeHost('w1', f1)),
+      history: () => {
+        singleHistoryCalls += 1;
+        return Effect.fail(new Error('unexpected unbatched history call'));
+      },
+      joinSource: () => makeSource(f1),
+      historyBatch: (items) => {
+        batchCalls.push(items);
+        return Effect.succeed({
+          items: items.map((item) => ({
+            workspaceId: item.workspaceId,
+            status: 'ok' as const,
+            result: {
+              workspaceId: item.workspaceId,
+              genesisHash: g1,
+              checkpoint: { length: f1.records().length, headHash: hex(f1.view().head.toBytes()) },
+              startIndex: 0,
+              recordsHex: [hex(f1.records()[0]!)],
+              position: 'pos/w1/page0',
+              nextCursor: 'cursor/page1',
+            },
+          })),
+        });
+      },
+    });
+    const [pagedBefore] = await Effect.runPromise(pagedReq());
+    await Effect.runPromise(pagedBefore!.identity());
+    const [pagedAfter] = await Effect.runPromise(pagedReq());
+    await Effect.runPromise(pagedAfter!.prepareHistoryBatch!(['w1']));
+    expect(hex(await Effect.runPromise(pagedAfter!.admissionSigner(admission1)))).toBe(
+      hex(f1.owner.deviceId.toBytes())
+    );
+    await Effect.runPromise(pagedAfter!.acceptHistory(admission1, asked(f1)));
+    expect(singleHistoryCalls).toBe(0);
+    expect(joinSourceCalls).toBeGreaterThan(0);
+    expect(batchCalls).toEqual([[{ workspaceId: 'w1' }]]);
+    expect(acceptedCheckpoint).toEqual(['w1']);
+  });
+
   it('installs an admission still in force that is delivered again for a newer request of the same keys', async () => {
     const f = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
     const laptop = testDevice(12);

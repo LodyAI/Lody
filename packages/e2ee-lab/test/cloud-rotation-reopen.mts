@@ -24,7 +24,6 @@ const output = await Effect.runPromise(
       let recordSignatures = 0;
       const signer = {
         publicKey: device.publicKey,
-        sign: device.sign.bind(device),
         ledgerSigner: {
           ...device.ledgerSigner,
           signControl: (context: Uint8Array, message: Uint8Array) =>

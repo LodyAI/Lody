@@ -1,6 +1,6 @@
 /** UNSTABLE test and Lab helpers: a `LedgerFeed` over one SQLite file, with the per-file options fault harnesses use. */
 import { Context, Effect, Layer } from 'effect';
-import { LedgerFeed, type SnapshotFeedOrigin } from '../../index';
+import { LedgerFeed } from '../../index';
 import { sqliteLedgerFeedStore } from '../../adapters/node-sqlite';
 import { WorkspaceScope, type GenesisHash, type LedgerTip } from '../../services';
 
@@ -25,8 +25,3 @@ const open = (input: FeedFile, origin: Parameters<typeof LedgerFeed.layer>[0]['o
 /** A genesis-origin `LedgerFeed` over one SQLite file, owned by the caller's Scope. */
 export const makeSqliteLedgerFeed = (input: FeedFile & { readonly genesisRecord: Uint8Array }) =>
   open(input, { kind: 'genesis', record: input.genesisRecord });
-
-/** A snapshot-origin `LedgerFeed` over one SQLite file, owned by the caller's Scope. */
-export type SqliteSnapshotLedgerFeedInput = FeedFile & { readonly snapshot: SnapshotFeedOrigin };
-export const makeSqliteSnapshotLedgerFeed = (input: SqliteSnapshotLedgerFeedInput) =>
-  open(input, { kind: 'snapshot', snapshot: input.snapshot });

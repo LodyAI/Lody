@@ -33,15 +33,15 @@ const logger = { debug: () => {}, warn: () => {} } as unknown as Logger;
 
 const harness = Effect.fnUntraced(function* (options: SessionActivePresenceOptions = {}) {
   const entries = new Map<SessionId, SessionStatus>();
-  const writes: Array<{ id: SessionId; status: SessionStatus }> = [];
+  const writes: Array<{ id: SessionId; status: SessionStatus; lastOutputAt?: number }> = [];
   const events: SessionPresenceDiagnostic[] = [];
   let clearError: unknown;
   let publishError: unknown;
   const host = SessionPresenceHost.of({
-    publish: (id, status) => {
+    publish: (id, status, lastOutputAt) => {
       if (publishError) throw publishError;
       entries.set(id, status);
-      writes.push({ id, status });
+      writes.push({ id, status, ...(lastOutputAt !== undefined ? { lastOutputAt } : {}) });
     },
     clear: (id) => {
       if (clearError) throw clearError;
@@ -337,6 +337,40 @@ describe('Legacy entry ownership', () => {
     expect(controller.close()).toBe(first);
     await first;
   });
+
+  it.effect(
+    'piggybacks noteOutput onto existing heartbeats and phase transitions without extra writes, and resets per turn',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* harness({ intervalMs: 5_000 });
+          const first = yield* Scope.make();
+          yield* Scope.provide(h.owner.hold(sessionId, 'thinking'), first);
+          expect(h.writes).toHaveLength(1);
+          expect(h.writes[0]?.lastOutputAt).toBeUndefined();
+
+          h.owner.noteOutput(sessionId, 2_500);
+          h.owner.noteOutput(sessionId, 2_100);
+          // Output alone never consumes the presence write budget.
+          expect(h.writes).toHaveLength(1);
+
+          yield* TestClock.adjust(5_000);
+          expect(h.writes).toHaveLength(2);
+          expect(h.writes[1]?.lastOutputAt).toBe(2_500);
+
+          h.owner.noteOutput(sessionId, 6_000);
+          h.owner.setPhase(sessionId, 'finalizing');
+          expect(h.writes).toHaveLength(3);
+          expect(h.writes[2]?.lastOutputAt).toBe(6_000);
+
+          yield* close(first);
+          const second = yield* Scope.make();
+          yield* Scope.provide(h.owner.hold(sessionId, 'thinking'), second);
+          expect(h.writes[3]?.lastOutputAt).toBeUndefined();
+          yield* close(second);
+        })
+      )
+  );
 
   it('keeps the owner after bounded close fails and recovers only after the actual lease releases', async () => {
     vi.useFakeTimers();

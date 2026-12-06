@@ -413,7 +413,14 @@ class OutdatedHostError extends Error {
 
 /** Capabilities this build requires from a running native engine host. */
 export const REQUIRED_NATIVE_ENGINE_CAPABILITIES: readonly string[] = [
-  ...new Set([...ENGINE_CAPABILITIES, 'route_tail', 'room_expiry', 'sync_rooms_pull_only']),
+  ...new Set([
+    ...ENGINE_CAPABILITIES,
+    'route_tail',
+    'room_expiry',
+    'sync_rooms_pull_only',
+    'keyring_hold_receiving',
+    'text_index',
+  ]),
 ];
 
 async function openTransport(dataDir: string) {

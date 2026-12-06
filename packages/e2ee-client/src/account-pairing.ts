@@ -855,9 +855,28 @@ export function makeAccountPairing(input: {
           if (Result.isFailure(checkPairingRequestLifetime(request, now()))) return;
           const first = approval.success.rows[0];
           if (!first) continue;
+          const alreadyJoined = yield* sql(joinedSet(row.lookup_id));
           const signerKey = `${hex(digest)}:${hex(first.genesis)}:${hex(first.admissionRecordHash)}`;
           const verified = verifiedSigners.get(row.lookup_id) ?? new Map<string, string>();
           let signerHex = verified.get(signerKey);
+          const batchWorkspaceIds = new Set<string>();
+          for (const approved of approval.success.rows) {
+            const workspace = workspaces.find(
+              (item) => hex(item.genesis) === hex(approved.genesis)
+            );
+            if (
+              workspace &&
+              (!alreadyJoined.has(workspace.workspaceId) ||
+                (signerHex === undefined && hex(approved.genesis) === hex(first.genesis)))
+            )
+              batchWorkspaceIds.add(workspace.workspaceId);
+          }
+          const batchHelper = workspaces.find(
+            (workspace) =>
+              batchWorkspaceIds.has(workspace.workspaceId) && workspace.prepareHistoryBatch
+          )?.prepareHistoryBatch;
+          if (batchWorkspaceIds.size && batchHelper)
+            yield* Effect.result(batchHelper([...batchWorkspaceIds]));
           if (signerHex === undefined) {
             const firstWorkspace = workspaces.find(
               (item) => hex(item.genesis) === hex(first.genesis)
@@ -883,19 +902,6 @@ export function makeAccountPairing(input: {
             if (request.rows.some((item) => hex(item.genesis) === hex(approved.genesis)))
               covers.approved.add(hex(approved.genesis));
           coverage.set(row.lookup_id, covers);
-          const alreadyJoined = yield* sql(joinedSet(row.lookup_id));
-          const historyWorkspaces = approval.success.rows.flatMap((approved) => {
-            const workspace = workspaces.find(
-              (item) => hex(item.genesis) === hex(approved.genesis)
-            );
-            return workspace && !alreadyJoined.has(workspace.workspaceId) ? [workspace] : [];
-          });
-          if (historyWorkspaces.length && historyWorkspaces[0]?.prepareHistoryBatch)
-            yield* Effect.result(
-              historyWorkspaces[0].prepareHistoryBatch(
-                historyWorkspaces.map((workspace) => workspace.workspaceId)
-              )
-            );
           const tasks: {
             workspace: AccountPairingRequesterWorkspace;
             install: Effect.Effect<void, unknown>;

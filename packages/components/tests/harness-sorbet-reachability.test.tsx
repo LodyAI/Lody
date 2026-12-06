@@ -99,6 +99,7 @@ const mounted = vi.hoisted(() => ({
   authTargets: [] as MachineAcpAuthenticationArgs[],
   /** The rows a machine published into its Machine Flock, keyed by machine id. */
   rowsByMachineId: {} as Record<string, unknown>,
+  rowsVersion: 0,
 }));
 
 const authenticationMethods = [
@@ -212,8 +213,12 @@ vi.mock('@/hooks/use-machine-flock-agent-configs', () => ({
  */
 vi.mock('@/hooks/use-machine-flock-rows', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/hooks/use-machine-flock-rows')>()),
-  useMachineFlockRows: (machineId: string | null | undefined) =>
-    (machineId ? mounted.rowsByMachineId[machineId] : undefined) ?? mounted.emptyRows,
+  useMachineFlockRows: (machineId: string | null | undefined) => {
+    // Identity churn matching the real projection: every write rebuilds the whole map.
+    void mounted.rowsVersion;
+    const rows = (machineId ? mounted.rowsByMachineId[machineId] : undefined) ?? mounted.emptyRows;
+    return { ...rows } as never;
+  },
 }));
 
 /** One stable atom per read: a fresh atom would resubscribe on every render. */
@@ -307,6 +312,8 @@ describe('an unreadable machine store', () => {
     mounted.calls.length = 0;
     mounted.machine = machine();
     mounted.configs = [lodyAgent];
+    mounted.rowsByMachineId = {};
+    mounted.rowsVersion = 0;
     getDefaultStore().set(activeWorkspaceRuntimeAtom, runtime);
     getDefaultStore().set(localMachineIdAtom, null);
     container = document.createElement('div');
@@ -317,6 +324,8 @@ describe('an unreadable machine store', () => {
     if (root) await act(async () => root?.unmount());
     root = null;
     container.remove();
+    mounted.rowsByMachineId = {};
+    mounted.rowsVersion = 0;
   });
 
   /** Mount and let the bridge's sequential reads settle; `loading` is the only wait signal. */
@@ -507,6 +516,31 @@ describe('an unreadable machine store', () => {
       </SorbetBridge>
     );
     expect(container.textContent).toContain('Connect a model provider');
+  });
+
+  it('does not blank and re-read the store when an unrelated Flock row changes', async () => {
+    getDefaultStore().set(localMachineIdAtom, machineId);
+    await render(
+      <SorbetBridge>
+        <span>surface</span>
+      </SorbetBridge>
+    );
+    expect(getHarness().status).toBe('ready');
+    const readsAfterMount = mounted.calls.length;
+
+    mounted.rowsVersion = 1;
+    await act(async () => {
+      root?.render(
+        <SorbetBridge>
+          <span>surface</span>
+        </SorbetBridge>
+      );
+      await Promise.resolve();
+    });
+
+    expect(mounted.calls.length).toBe(readsAfterMount);
+    expect(getHarness().status).toBe('ready');
+    expect(Object.keys(getHarness().credentials)).toEqual(['anthropic']);
   });
 
   it('reviews the provider row as unreadable rather than as none', async () => {

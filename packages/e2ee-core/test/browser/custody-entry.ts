@@ -678,8 +678,6 @@ export async function invoke(action: string) {
                   disposeEpochKey(key);
                 }
               }
-              const message = Uint8Array.of(7, 9, 31),
-                signature = yield* Protocol.signVerified(device, message);
               if (row.phase === 'protected')
                 yield* store.compareAndSet(row.revision, {
                   ...row,
@@ -688,7 +686,6 @@ export async function invoke(action: string) {
                 });
               return {
                 publicKey: hex(device.publicKey.toBytes()),
-                signature: hex(signature.toBytes()),
                 credential: hex(raw[2]),
               };
             } finally {

@@ -3,7 +3,6 @@ import { p384 } from '@noble/curves/nist.js';
 import { Effect, Result } from 'effect';
 import * as Bytes from '../src/internal/foundation/bytes';
 import { encodeCbor, encodeEvidenceCbor, type CborValue } from '../src/internal/foundation/cbor';
-import type { DeviceSigner } from '../src/internal/foundation/signing';
 import {
   COMPOSITE_LABEL,
   compositeMessageRepresentative,
@@ -56,7 +55,7 @@ export interface TestDevice {
   readonly ed25519Pkcs8: Uint8Array;
   readonly publicKey: Bytes.SigningPublicKey;
   readonly signBytes: (message: Uint8Array) => Uint8Array;
-  readonly signer: DeviceSigner;
+  readonly signer: { readonly publicKey: Bytes.SigningPublicKey };
   readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
   readonly bundle: DeviceKeyBundle;
   readonly deviceId: Bytes.DeviceId;

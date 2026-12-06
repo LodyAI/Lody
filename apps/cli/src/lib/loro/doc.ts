@@ -31,6 +31,8 @@ import {
   AgentType,
   CliType,
   collectOnlineMachineIdsFromPresence,
+  computeActivityWatermarkPatch,
+  type ComputeActivityWatermarkPatchOptions,
   SessionControlPlaneMirror,
   SessionControlPlaneState,
   SessionStatusFactory,
@@ -3268,11 +3270,17 @@ export class LoroDocumentManager {
   }
 
   /** Low-level session presence publish. Call only from the session-active-presence lease owner. */
-  publishSessionPresence(sessionId: SessionId, machineId: MachineId, status: SessionStatus): void {
+  publishSessionPresence(
+    sessionId: SessionId,
+    machineId: MachineId,
+    status: SessionStatus,
+    lastOutputAt?: number
+  ): void {
     this.presenceRuntime?.setSessionPresence({
       sessionId,
       machineId,
       status,
+      ...(lastOutputAt !== undefined ? { lastOutputAt } : {}),
     });
   }
 
@@ -4966,21 +4974,26 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
-  async setLastMessageAt(timestamp?: number) {
+  async setLastMessageAt(timestamp?: number, options?: ComputeActivityWatermarkPatchOptions) {
     if (!this.mirror) throw new Error('SessionDocument not initialized');
+    const alertUser = options?.alertUser !== false;
     const next =
       typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : getServerNow();
     const parentSessionId = await this.activityWrites.enqueue(this.roomId, async () => {
       const current = await this.repo.getDocMeta(this.roomId);
       if (isLoroRepoDocDeleted(current)) return undefined;
       const meta = current?.meta as SessionMeta | undefined;
-      if (typeof meta?.lastMessageAt !== 'number' || meta.lastMessageAt < next) {
-        await this.repo.upsertDocMeta(this.roomId, { lastMessageAt: next });
+      const patch = computeActivityWatermarkPatch(meta, next, {
+        alertUser,
+        settleIfLatest: options?.settleIfLatest,
+      });
+      if (Object.keys(patch).length > 0) {
+        await this.repo.upsertDocMeta(this.roomId, patch);
       }
       return meta?.parentSessionId;
     });
     if (parentSessionId && parentSessionId !== this.sessionId) {
-      await this.setParentLastMessageAt(parentSessionId, next);
+      await this.setParentLastMessageAt(parentSessionId, next, { alertUser });
     }
   }
 
@@ -5004,22 +5017,21 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     await this.repo.upsertDocMeta(this.roomId, { awaitingUserSince: undefined });
   }
 
-  private async setParentLastMessageAt(parentSessionId: SessionId, timestamp: number) {
+  private async setParentLastMessageAt(
+    parentSessionId: SessionId,
+    timestamp: number,
+    options?: { alertUser?: boolean }
+  ) {
+    const alertUser = options?.alertUser !== false;
     const parentRoomId = getSessionRoomId(parentSessionId);
     return this.activityWrites.enqueue(parentRoomId, async () => {
       const parent = await this.repo.getDocMeta(parentRoomId);
       if (isLoroRepoDocDeleted(parent)) return;
       const parentMeta = parent?.meta as SessionMeta | undefined;
-      const parentLastMessageAt =
-        typeof parentMeta?.lastMessageAt === 'number' && Number.isFinite(parentMeta.lastMessageAt)
-          ? parentMeta.lastMessageAt
-          : null;
-      if (parentLastMessageAt !== null && parentLastMessageAt >= timestamp) {
-        return;
+      const patch = computeActivityWatermarkPatch(parentMeta, timestamp, { alertUser });
+      if (Object.keys(patch).length > 0) {
+        await this.repo.upsertDocMeta(parentRoomId, patch);
       }
-      await this.repo.upsertDocMeta(parentRoomId, {
-        lastMessageAt: timestamp,
-      });
     });
   }
 

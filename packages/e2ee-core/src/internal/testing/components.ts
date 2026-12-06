@@ -37,7 +37,6 @@ import {
   LedgerViewSourceError,
   SubmissionJournal,
   WorkspaceScope,
-  type DeviceSigner,
   type EpochStagedGroupKey,
   type GenesisHash,
   type KeyMailboxStatus,
@@ -88,10 +87,7 @@ export interface DistributionMailboxRemote extends RecipientMailboxRemote {
 }
 
 const NO_PAIR = {} as CryptoKeyPair;
-const verifierOnly = (publicKey: SigningPublicKey): DeviceSigner => ({
-  publicKey,
-  sign: () => Effect.fail(new ContentError({ code: 'sign-failed' })),
-});
+const verifierOnly = (publicKey: SigningPublicKey) => ({ publicKey });
 /** A ledger signer for harness identities that never sign records: every signature is refused. */
 export const refusingLedgerSigner = (): DeviceKeySigner => {
   const set = Result.getOrThrow(
@@ -124,7 +120,7 @@ const missing = () =>
 /** Workspace, device and the verified ledger, pinned next to `anchorFile`. */
 const identity = (input: {
   readonly genesis: GenesisHash;
-  readonly signer: DeviceSigner;
+  readonly signer: { readonly publicKey: SigningPublicKey };
   /** Names the device and signs envelopes and reports; key stores alone may omit it. */
   readonly ledgerSigner?: DeviceKeySigner;
   readonly pair?: CryptoKeyPair;
@@ -271,7 +267,7 @@ interface ReceiverInput {
   readonly path: string;
   readonly mode: Mode;
   readonly genesis: GenesisHash;
-  readonly signer: DeviceSigner;
+  readonly signer: { readonly publicKey: SigningPublicKey };
   /** Ledger signer of the same device: it names the device and signs envelopes and reports. */
   readonly ledgerSigner: DeviceKeySigner;
   readonly pair: CryptoKeyPair;
@@ -447,7 +443,7 @@ export const makeSqliteEpochRotation = (input: {
   readonly path: string;
   readonly mode: Mode;
   readonly genesis: GenesisHash;
-  readonly signer: DeviceSigner;
+  readonly signer: { readonly publicKey: SigningPublicKey };
   /** Ledger signer of the same device: it names the device and signs envelopes and reports. */
   readonly ledgerSigner: DeviceKeySigner;
   readonly ledger: Ledger;

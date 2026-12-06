@@ -30,10 +30,8 @@ import { makeAuthenticatedLabMailbox } from './authenticated-mailbox-fixture';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
 import { testDevice } from '../../e2ee-core/test/ledger-devices';
 const ok = Result.getOrThrow;
-const signer = (seed: number, encryptionPublicKey?: Uint8Array) => {
-  const device = testDevice(seed, encryptionPublicKey ? { encryptionPublicKey } : {});
-  return { ...device, sign: device.signer.sign };
-};
+const signer = (seed: number, encryptionPublicKey?: Uint8Array) =>
+  testDevice(seed, encryptionPublicKey ? { encryptionPublicKey } : {});
 describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
   it('delivers original epoch0/1 envelopes over HTTP, reopens installation/report and restores history from only the latest key; Recovery cannot send', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lab-key-round-'));

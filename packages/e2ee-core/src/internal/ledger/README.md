@@ -108,7 +108,7 @@ forks and fabricated views; it does not discover globally latest state. `Verifie
 
 `prepareLedgerRecord` prepares canonical ordinary body CBOR against a
 real verified view before any signing. Permission and nested possession proofs use
-the same replay checks. `signLedgerRecord` borrows a DeviceSigner and verifies
+the same replay checks. `signLedgerRecord` borrows a `DeviceKeySigner` and verifies
 its output through fixed signature verification and complete ledger extension.
 Only registered proposals are accepted; signing bytes and caller inputs are copies.
 
@@ -122,35 +122,18 @@ transport. Legacy tag2 remains rejected; use RemoveMember/tag10 after DeclareCap
 [Signing durability decisions](../../../../../.agents/notes/implemented/architecture/2026-10-15-e2ee-current-decisions.md#durability-and-lifecycle)
 and [source/destination fingerprints](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/packages/e2ee-core/src/ledger/signing-provenance.json).
 
-## Authenticated permission snapshots
+## Checkpoint snapshots and comparison notes
 
-The snapshot functions use snapshot body version 6
-(the compact state; any other version is `unknown-version`) and the snapshot/v1,
-head-attest/v1 and snapshot-digest/v6 domains. Caller-pinned
-external qualification must include genesis, exact head/count, endorser key,
-membership, Owner/Admin role and personal kind. Missing role facts never default
-from signed self-claims or journal data. These are externally confirmed facts; the
-library checks consistency, not their acquisition or global freshness. An optional
-complete-state digest pin supplements, never replaces, that role qualification.
-
-`snapshotTrustFromView` instead derives same-position qualification from a genuine
-view into a private token. The snapshot must exactly match its actual complete
-state; cloned tokens fail. This path returns that prior view and preserves its audit
-provenance. `authenticateLedgerSnapshotEvidence` is the fallback when only identity/
-position pins exist: its result is signature evidence with role claims, not a view.
-
-External bootstrap views expose verification=`endorsed-snapshot` and historyStart.
+Checkpoint joins use snapshot v7 (`state-v7.ts`, formats-v1 §7) verified against
+the tag 13 checkpoint record's `stateDigest` via `verifyCheckpointJoin`. External
+bootstrap views expose verification=`endorsed-snapshot` and `historyStart`.
 They carry a genuine starting head and verified later hashes using an explicit
-offset, without invented pre-snapshot history. `extendLedger` checks every suffix
+offset, without invented pre-checkpoint history. `extendLedger` checks every suffix
 record and its previous hash/count. Continuation cannot skip an unknown prefix.
-Full audit remains `verifyLedger`; signatures/endorsement are not that audit.
+Full audit remains `verifyLedger`.
 
 `historicalContentIdentity` answers from the device and membership history that
-full replay, snapshot import and retained restore all carry; an unknown device fails.
-
-`signLedgerSnapshot` borrows DeviceSigner, signs/verifies the canonical body and
-head attestation, then checks a real continuation and current management eligibility.
-Its producer metadata must not be copied into receiver trust automatically.
+full replay, checkpoint join and retained restore all carry; an unknown device fails.
 
 `compareNotes` returns raw same/conflict/lag results without independent confirmation.
 `confirmIndependentComparison` requires a caller-obtained exact tuple from manual

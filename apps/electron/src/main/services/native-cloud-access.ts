@@ -15,6 +15,7 @@ import {
   type NativeCloudStreamsToken,
   type NativeCloudWorkspace
 } from '@lody/shared/node/native-cloud-workspace'
+import { scheduleConversationSearchDrop } from '@lody/shared/node/native-conversation-search'
 import type { NativeRepoConnection } from '@lody/shared/node/native-repo'
 import {
   getLocalProjectVisibilityKey,
@@ -193,6 +194,7 @@ async function requestPlaintextStreamsToken(
   })
   if (response.status === 401 || response.status === 403) {
     detachCloudWorkspace(workspaceId)
+    await scheduleConversationSearchDrop(dataDir, workspaceId).catch(() => {})
     await clearAdmittedPlaintextMarker(dataDir, accountId, workspaceId)
     throw Object.assign(new Error(`native_cloud_token_refused_${response.status}`), {
       status: response.status

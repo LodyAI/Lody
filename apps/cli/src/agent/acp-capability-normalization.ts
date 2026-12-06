@@ -2,6 +2,7 @@ import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import {
   deriveModelReasoningEffortsFromLegacyModelIds,
   readAcpModelCapabilitiesMeta,
+  resolveDeclaredEffortSupport,
   type AcpModelControls,
   type AcpCommandSummary,
   type AcpConfigOptionSummary,
@@ -179,12 +180,15 @@ type AcpSessionCapabilitiesResponse = {
   _meta?: Record<string, unknown> | null;
 };
 
+const zReasoningEffortsMap = z.record(z.string(), z.array(z.string()));
+
 const zLodySessionResponseMeta = z.object({
   _meta: z
     .object({
+      'ai.lody/model_reasoning_efforts': zReasoningEffortsMap.nullish(),
       lody: z
         .object({
-          modelReasoningEfforts: z.record(z.string(), z.array(z.string())),
+          modelReasoningEfforts: zReasoningEffortsMap,
         })
         .nullish(),
     })
@@ -193,16 +197,38 @@ const zLodySessionResponseMeta = z.object({
 
 /**
  * Per-model reasoning-effort ladders an adapter published under the Lody-owned
- * "_meta.lody" session-response namespace (the Grok adapter does; agents that
- * publish no per-model information have none and stay undefined).
+ * "_meta.lody" (or V2 "_meta['ai.lody/model_reasoning_efforts']") session-response
+ * namespace (the Grok adapter does; agents that publish no per-model information
+ * have none and stay undefined).
  */
 export function readLodyModelReasoningEfforts(
   sessionResponse: unknown
 ): Record<string, string[]> | undefined {
   const parsed = zLodySessionResponseMeta.safeParse(sessionResponse);
-  const map = parsed.success ? parsed.data._meta?.lody?.modelReasoningEfforts : undefined;
+  const map = parsed.success
+    ? (parsed.data._meta?.['ai.lody/model_reasoning_efforts'] ??
+      parsed.data._meta?.lody?.modelReasoningEfforts)
+    : undefined;
   return map && Object.keys(map).length > 0 ? map : undefined;
 }
+
+const deriveModelReasoningEffortsFromDeclaredCapabilities = (
+  modelCapabilities: Record<string, AcpModelControls> | undefined,
+  agent?: { cliType: string; agentType: string }
+): Record<string, string[]> | undefined => {
+  if (!modelCapabilities) return undefined;
+  const derived: Record<string, string[]> = {};
+  const source = { ...agent, declaredModelControls: modelCapabilities };
+  for (const modelId of Object.keys(modelCapabilities)) {
+    const support = resolveDeclaredEffortSupport(source, modelId);
+    if (support.state === 'supported') {
+      derived[modelId] = support.values;
+    } else if (support.state === 'unsupported') {
+      derived[modelId] = [];
+    }
+  }
+  return Object.keys(derived).length > 0 ? derived : undefined;
+};
 
 /**
  * Only builtin Codex encodes reasoning effort into its legacy model ids
@@ -226,12 +252,31 @@ export function normalizeAcpSessionCapabilities(
     agent?: { cliType: string; agentType: string };
   } = {}
 ): AcpCapabilitiesResult {
-  const modes = (sessionResponse.modes?.availableModes ?? []).map((mode) => ({
+  const legacyModes = (sessionResponse.modes?.availableModes ?? []).map((mode) => ({
     id: mode.id,
     name: mode.name,
     description: mode.description ?? undefined,
   }));
   const configOptions = normalizeConfigOptions(sessionResponse.configOptions);
+  const hasExplicitPermissionOption = Boolean(
+    configOptions?.some(
+      (option) =>
+        option.type === 'select' &&
+        (option.id === 'permission_mode' || option.category === '_permission')
+    )
+  );
+  const modeOption = !hasExplicitPermissionOption
+    ? configOptions?.find(
+        (option) =>
+          option.category === 'mode' && option.type === 'select' && option.id !== 'interaction_mode'
+      )
+    : undefined;
+  const modesFromConfigOptions = (modeOption?.options ?? []).map((option) => ({
+    id: option.value,
+    name: option.name,
+    description: option.description,
+  }));
+  const modes = legacyModes.length > 0 ? legacyModes : modesFromConfigOptions;
   const modelOption = configOptions?.find((option) => option.category === 'model');
   const modelsFromConfigOptions = (modelOption?.options ?? []).map((option) => ({
     modelId: option.value,
@@ -243,10 +288,17 @@ export function normalizeAcpSessionCapabilities(
   const availableCommands = readSessionAvailableCommands(sessionResponse);
   const modelCapabilities = readAcpModelCapabilitiesMeta(sessionResponse);
   // `configOptions` only describes the model that is current right now — agents
-  // rebuild the effort/fast options on every model switch. Two sources expose
-  // the model-independent view: the legacy `model[effort]` list (Codex) and the
-  // Lody "_meta.lody" map the adapter translates vendor metadata into (Grok).
+  // rebuild the effort/fast options on every model switch. Three sources expose
+  // the model-independent view: `_meta.lody.modelCapabilities` (Codex/Claude),
+  // the legacy `model[effort]` list (Codex V1), and the Lody "_meta.lody" map
+  // the adapter translates vendor metadata into (Grok). Populating
+  // `modelReasoningEfforts` from `modelCapabilities` preserves backward
+  // compatibility for older clients that predate `acpModelCapability` rows.
   const modelReasoningEfforts = {
+    ...deriveModelReasoningEffortsFromDeclaredCapabilities(
+      modelCapabilities,
+      lifecycleCapabilities.agent
+    ),
     ...readLodyModelReasoningEfforts(sessionResponse),
     ...(usesCodexModelEffortIds(lifecycleCapabilities.agent)
       ? deriveModelReasoningEffortsFromLegacyModelIds(legacyModels.map((model) => model.modelId))

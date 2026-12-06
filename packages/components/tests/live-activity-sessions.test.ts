@@ -254,13 +254,21 @@ describe('buildLiveActivityConversationItems', () => {
     ).toEqual({ permission: 1, question: 0, running: 1, unread: 0 });
   });
 
-  it('filters archived, other-user, and already-read sessions', () => {
+  it('filters archived, other-user, quiet Agent-consumed, and already-read sessions', () => {
     const sessions = [
       {
         ...baseSession,
         id: 'read',
         lastMessageAt: 200,
         lastReadAt: 300,
+        status: { type: 'idle' },
+      },
+      {
+        ...baseSession,
+        id: 'quiet-agent-consumed',
+        lastMessageAt: 600,
+        unreadMessageAt: null,
+        lastReadAt: 100,
         status: { type: 'idle' },
       },
       {

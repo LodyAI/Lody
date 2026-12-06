@@ -88,7 +88,10 @@ import type { SessionActivePresencePhase } from './loro/session-active-presence'
 import { projectTurnAttention, type TerminalOutcome } from '@lody/shared/notifications';
 import { reportIfWasmFault } from './loro/wasm-runtime-health';
 import { reportIfLoroMemoryLimit } from './loro/wasm-memory-recovery';
-import { turnNotificationAudience } from './notifications/turn-notification-audience';
+import {
+  isStandaloneCreateInputConfig,
+  turnNotificationAudience,
+} from './notifications/turn-notification-audience';
 import { fileLocksLegacy } from '@/utils/file-lock';
 import { Effect } from 'effect';
 import { awaitSessionHistoryOwner } from '@/session/session-history-owner';
@@ -1345,7 +1348,10 @@ export class MessageHandler {
           this.executionService.setTurnNotificationAudience(
             sessionId,
             userTurnId,
-            turnNotificationAudience(input.turn.author)
+            turnNotificationAudience(input.turn.author),
+            isStandaloneCreateInputConfig(input.turn.inputConfig)
+              ? { standaloneCreate: true }
+              : undefined
           );
         }
         const meta = await sessionDoc.getMetaState();
@@ -1806,7 +1812,9 @@ export class MessageHandler {
       throw new Error(`Session is ${initialTarget.statusType}; image upload is unavailable`);
     }
 
-    await sessionDoc.setLastMessageAt(Date.now());
+    await sessionDoc.setLastMessageAt(Date.now(), {
+      alertUser: this.executionService.shouldAlertUserForActiveTurn(args.sessionId),
+    });
     this.logger.debug(
       `[${args.sessionId}] Codex inline image uploaded (callId=${args.callId} historyEntryId=${historyEntryId})`
     );
@@ -3808,6 +3816,16 @@ export class MessageHandler {
       }
       if (typeof command.useCurrentSessionAsParent === 'boolean') {
         options.useCurrentSessionAsParent = command.useCurrentSessionAsParent;
+      }
+      if (command.standalone === true) {
+        options.conversationPlacement = { kind: 'standalone' };
+      } else if (typeof command.parentConversationId === 'string') {
+        options.conversationPlacement = {
+          kind: 'subconversation',
+          parentConversationId: command.parentConversationId as SessionId,
+        };
+      } else if (command.parentConversationId === null) {
+        options.conversationPlacement = { kind: 'standalone' };
       }
       const workContext = command.workContext;
       if (workContext && typeof workContext === 'object' && !Array.isArray(workContext)) {
@@ -6181,7 +6199,7 @@ export class MessageHandler {
         this.touchSession(sessionId);
       }
       if (!reportsSessionActivity && isVisible) {
-        this.sessionActivePresence.native.noteLateActivity(sessionId);
+        this.sessionActivePresence.native.noteLateActivity(sessionId, getServerNow());
       }
       this.captureACPUpdateInvariant(
         'late_acp_update_routed_to_finalized_turn',
@@ -8474,6 +8492,8 @@ export class MessageHandler {
     const localSessionHost: import('./session-command-environment').DaemonLocalSessionHost = {
       readActiveTurnId: (sessionId) =>
         this.executionService.getExecutionSnapshot(sessionId).activeTurnId,
+      markTurnSettleOnCompletion: (sessionId) =>
+        this.executionService.markTurnSettleOnCompletion(sessionId),
       steerSession: async (input) => await this.steerSessionWithAccessCheck(input),
       dispatchSession: async (sessionId, input) => {
         if (input?.inputOrigin === 'human')
@@ -11217,7 +11237,9 @@ export class MessageHandler {
       attachedTo = 'new_entry';
     }
 
-    await sessionDoc.setLastMessageAt();
+    await sessionDoc.setLastMessageAt(undefined, {
+      alertUser: this.executionService.shouldAlertUserForActiveTurn(sessionId),
+    });
 
     const remainingUploads = files.length - uploadedImages.length;
     const partialUploadMessage =
@@ -11459,7 +11481,9 @@ export class MessageHandler {
       attachedTo = 'new_entry';
     }
 
-    await sessionDoc.setLastMessageAt();
+    await sessionDoc.setLastMessageAt(undefined, {
+      alertUser: this.executionService.shouldAlertUserForActiveTurn(sessionId),
+    });
 
     const partialMessage =
       failures.length > 0
@@ -14399,6 +14423,9 @@ export class MessageHandler {
       return;
     state.turn.hasPromptEvents = true;
     state.turn.hasVisibleOutput ||= visible;
+    if (visible) {
+      this.sessionActivePresence.native.noteOutput(sessionId, getServerNow());
+    }
   }
 
   /** Drain the existing image owner before observing content, while this epoch still owns the turn. */
