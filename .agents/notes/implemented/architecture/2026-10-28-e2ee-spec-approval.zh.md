@@ -252,3 +252,9 @@ Owner 批准了[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[�
 
 普通云工作区按建议继续备份。尚未覆盖的存储所需的目录调整是后续项，列在[备份排除说明](../../../docs/e2ee-backup-exclusion.md#to-do)。批准只记录意图，不代表实现或真机验收。
 
+## 原生引擎 Prompt Shortcuts、Code Collab 与 Today
+
+2026-12-06，owner Zixuan Chen（zxch3n）在[接手协调会话](lody://session/887b3ffa-0af5-4c5f-9c07-21a476caa773?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm)中批准了[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md) 第 9 节，对应修订 `b866c7b857607469164425d6def351a6e6860f25`（英文 blob `20daa87a419b493cf0ca6fac329371d9710230f2`，中文 blob `88d18a9831cc1d0925b4b61dc05dac4c3b470f3e`）。Lody 历史核实：人类消息 `adad1feb-c193-4085-83c0-d2be77f52234`，时间 `2026-12-06T05:10:09.661Z`，内容为“都批准”，回复的是助手消息 `assistant:inbox:completion:2855`。
+
+批准范围覆盖原生引擎 Spec 第 9 节：在同一默认关闭开关下接入 Prompt Shortcuts、Code Collab 文件索引和 Today 每日页；保持既有 stream ID 与线格式不变以维持 Web/移动端互通；在主进程执行既有读写权限校验；设备本地 Shortcut 房间不配置远端且关闭开关时通过 handoff 文件回写；文件索引房间设置 180 天本地过期；Today 每日页通过固定尾段路由规则映射。批准只记录意图；任何面向用户的启用入口与默认开启仍单独把关。
+
