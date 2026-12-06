@@ -56,9 +56,9 @@ export const resolveHistoryLiveSync = (
 
 /**
  * What the popover can honestly say about a running turn's last update.
- * Only `updated` carries a time: it is reported only for a change this client
- * received while continuously in live sync, so a catch-up import after
- * opening, switching back or reconnecting never reads as fresh output.
+ * Only `updated` carries a time: it is reported from a live change received
+ * inside a live-sync window, an earlier verified live stamp that no catch-up
+ * change superseded, or the daemon's `lastOutputAt` from session presence.
  */
 export type TurnLiveness =
   | { kind: 'offline' }
@@ -72,6 +72,8 @@ export const resolveTurnLiveness = ({
   sync,
   liveSince,
   lastUpdateAt,
+  verifiedLastUpdateAt,
+  presenceLastOutputAt,
   nowMs,
 }: {
   activity: LiveTurnActivity;
@@ -80,16 +82,49 @@ export const resolveTurnLiveness = ({
   liveSince: number | null;
   /** `ConversationView.lastUpdateAt`. */
   lastUpdateAt: number | null;
+  /**
+   * Earlier `ConversationView.lastUpdateAt` already verified inside a live
+   * window for this running turn. Remains trustworthy across switches/reconnects
+   * while `lastUpdateAt` has not moved to an unverified catch-up stamp.
+   */
+  verifiedLastUpdateAt?: number | null;
+  /**
+   * Last output instant reported by the owning daemon via session presence,
+   * converted to the local clock (`Date.now()` basis).
+   */
+  presenceLastOutputAt?: number | null;
   nowMs: number;
 }): TurnLiveness => {
   if (sync === 'offline') return { kind: 'offline' };
   if (activity === 'awaitingUser') return { kind: 'awaitingUser' };
-  if (sync === 'syncing' || liveSince === null) return { kind: 'syncing' };
-  if (lastUpdateAt === null || lastUpdateAt < liveSince + LIVE_SYNC_SETTLE_MS) {
-    return { kind: 'noUpdateYet' };
+
+  const liveUpdateAt =
+    sync === 'live' &&
+    liveSince !== null &&
+    lastUpdateAt !== null &&
+    lastUpdateAt >= liveSince + LIVE_SYNC_SETTLE_MS
+      ? lastUpdateAt
+      : null;
+
+  let newest: number | null = liveUpdateAt;
+  if (
+    typeof verifiedLastUpdateAt === 'number' &&
+    Number.isFinite(verifiedLastUpdateAt) &&
+    lastUpdateAt === verifiedLastUpdateAt
+  ) {
+    newest = newest === null ? verifiedLastUpdateAt : Math.max(newest, verifiedLastUpdateAt);
   }
-  const sinceMs = Math.max(0, nowMs - lastUpdateAt);
-  return { kind: 'updated', sinceMs, stale: sinceMs >= TURN_LAST_UPDATE_STALE_MS };
+  if (typeof presenceLastOutputAt === 'number' && Number.isFinite(presenceLastOutputAt)) {
+    newest = newest === null ? presenceLastOutputAt : Math.max(newest, presenceLastOutputAt);
+  }
+
+  if (newest !== null) {
+    const sinceMs = Math.max(0, nowMs - newest);
+    return { kind: 'updated', sinceMs, stale: sinceMs >= TURN_LAST_UPDATE_STALE_MS };
+  }
+
+  if (sync === 'syncing' || liveSince === null) return { kind: 'syncing' };
+  return { kind: 'noUpdateYet' };
 };
 
 export type AssistantTurnTimingMessage = Pick<
