@@ -256,6 +256,7 @@ export function makePersonalCloudAccountPairingPorts(
         );
       },
       joinSource: (() => {
+        const MAX_SOURCES = 64;
         const sources = new Map<string, LedgerJoinSource['Service']>();
         return (
           accountId: string,
@@ -266,19 +267,26 @@ export function makePersonalCloudAccountPairingPorts(
           const cred = credential ?? '';
           const key = `${accountId}:${workspaceId}:${Array.from(genesis.toBytes(), (b) => b.toString(16).padStart(2, '0')).join('')}:${cred}`;
           let source = sources.get(key);
-          if (!source) {
-            source = makePersonalCloudNetwork({
-              client: input.client,
-              currentAccount: input.currentAccount,
-              scope: { accountId, workspaceId, genesis },
-              ...(input.requestTimeoutMs !== undefined
-                ? { requestTimeoutMs: input.requestTimeoutMs }
-                : {}),
-              ...(input.retryBackoffMs ? { retryBackoffMs: input.retryBackoffMs } : {}),
-              ...(input.snapshotRoutes ? { snapshotRoutes: input.snapshotRoutes } : {}),
-            }).ledger(cred).join;
+          if (source) {
+            sources.delete(key);
             sources.set(key, source);
+            return source;
           }
+          source = makePersonalCloudNetwork({
+            client: input.client,
+            currentAccount: input.currentAccount,
+            scope: { accountId, workspaceId, genesis },
+            ...(input.requestTimeoutMs !== undefined
+              ? { requestTimeoutMs: input.requestTimeoutMs }
+              : {}),
+            ...(input.retryBackoffMs ? { retryBackoffMs: input.retryBackoffMs } : {}),
+            ...(input.snapshotRoutes ? { snapshotRoutes: input.snapshotRoutes } : {}),
+          }).ledger(cred).join;
+          if (sources.size >= MAX_SOURCES) {
+            const oldest = sources.keys().next().value;
+            if (oldest !== undefined) sources.delete(oldest);
+          }
+          sources.set(key, source);
           return source;
         };
       })(),

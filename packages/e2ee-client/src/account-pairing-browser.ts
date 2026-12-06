@@ -85,8 +85,9 @@ export function makeIndexedDbAccountPairingStore(options: {
   const databaseName = `lody-e2ee-account-pairing:${options.accountId}`;
   let connection: Promise<IDBDatabase> | undefined;
   let closed = false;
-  const open = () =>
-    (connection ??= new Promise<IDBDatabase>((resolve, reject) => {
+  const open = () => {
+    if (connection) return connection;
+    const pending = new Promise<IDBDatabase>((resolve, reject) => {
       const request = factory.open(databaseName, DATABASE_VERSION);
       request.onupgradeneeded = () => {
         const db = request.result;
@@ -119,7 +120,13 @@ export function makeIndexedDbAccountPairingStore(options: {
       };
       request.onerror = () => reject(request.error ?? fail('storage'));
       request.onblocked = () => reject(fail('storage'));
-    }));
+    }).catch((error) => {
+      if (connection === pending) connection = undefined;
+      throw error;
+    });
+    connection = pending;
+    return pending;
+  };
   /** Runs synchronous request callbacks in one transaction; the result is read
    * only after the transaction completes. */
   const transact = <A>(
@@ -175,37 +182,6 @@ export function makeIndexedDbAccountPairingStore(options: {
         };
         return () => undefined;
       }),
-    isUpgradeHalted: (lookupId) =>
-      transact(['terminal'], 'readonly', (tx) => {
-        const row = read(tx.objectStore('terminal').get(`upgrade:${lookupId}`));
-        return () => Boolean(row());
-      }),
-    recordUpgradeHalt: (lookupId, at) =>
-      transact(['terminal'], 'readwrite', (tx) => {
-        const store = tx.objectStore('terminal');
-        const key = `upgrade:${lookupId}`;
-        const existing = store.get(key);
-        existing.onsuccess = () => {
-          if (!existing.result)
-            store.add({ lookupId: key, role: 'requester', state: 'upgrade', at });
-        };
-        return () => undefined;
-      }),
-    recordUpgradeHaltWithEntries: (lookupId, at, entries) =>
-      transact(['terminal', 'joined'], 'readwrite', (tx) => {
-        const terminalStore = tx.objectStore('terminal');
-        const key = `upgrade:${lookupId}`;
-        const existing = terminalStore.get(key);
-        existing.onsuccess = () => {
-          if (!existing.result)
-            terminalStore.add({ lookupId: key, role: 'requester', state: 'upgrade', at });
-        };
-        const joinedStore = tx.objectStore('joined');
-        for (const entry of entries) {
-          joinedStore.put({ lookupId: entry.lookupId, workspaceId: entry.workspaceId });
-        }
-        return () => undefined;
-      }),
     latestRequest: () =>
       transact(['requests'], 'readonly', (tx) => {
         const cursor = tx.objectStore('requests').openCursor(null, 'prev');
@@ -239,7 +215,9 @@ export function makeIndexedDbAccountPairingStore(options: {
     joined: (lookupId) =>
       transact(['joined'], 'readonly', (tx) => {
         const rows = read(
-          tx.objectStore('joined').getAll(IDBKeyRange.bound([lookupId, ''], [lookupId, '￿']))
+          tx
+            .objectStore('joined')
+            .getAll(IDBKeyRange.bound([lookupId, ''], [lookupId, []], false, true))
         );
         return () => new Set((rows() as { workspaceId: string }[]).map((row) => row.workspaceId));
       }),
@@ -248,16 +226,6 @@ export function makeIndexedDbAccountPairingStore(options: {
         tx.objectStore('joined').put({ lookupId, workspaceId });
         return () => undefined;
       }),
-    addJoinedBatch: (entries) =>
-      entries.length === 0
-        ? Effect.void
-        : transact(['joined'], 'readwrite', (tx) => {
-            const objectStore = tx.objectStore('joined');
-            for (const { lookupId, workspaceId } of entries) {
-              objectStore.put({ lookupId, workspaceId });
-            }
-            return () => undefined;
-          }),
     approvedRequest: (lookupId) =>
       transact(['approved'], 'readonly', (tx) => {
         const row = read(tx.objectStore('approved').get(lookupId));
@@ -313,7 +281,10 @@ export function makeIndexedDbAccountPairingStore(options: {
       }),
     close: () => {
       closed = true;
-      void connection?.then((db) => db.close());
+      void connection?.then(
+        (db) => db.close(),
+        () => {}
+      );
     },
   };
 }
