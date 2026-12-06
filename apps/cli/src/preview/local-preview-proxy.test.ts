@@ -407,6 +407,59 @@ describe('LocalPreviewProxyManager', () => {
     expect(await expiredHealth.json()).toEqual({ ok: false, reason: 'expired' });
   });
 
+  it('destroys upstream and gzip streams cleanly on mid-stream overflow without unhandled errors', async () => {
+    let overflow: () => void = () => {
+      throw new Error('Origin has not started');
+    };
+    let originClosed: () => void = () => {};
+    const closed = new Promise<void>((resolve) => {
+      originClosed = resolve;
+    });
+    const server = http.createServer((_request, response) => {
+      response.on('close', originClosed);
+      response.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
+      response.write('x'.repeat(1200));
+      overflow = () => {
+        response.write('y'.repeat(100));
+      };
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture port');
+
+    const manager = new LocalPreviewProxyManager({ logger: createLogger() });
+    managers.push(manager);
+    const endpoint = await manager.acquire({
+      sessionId: 'session-gzip-overflow' as SessionId,
+      target: { protocol: 'http', host: '127.0.0.1', port: address.port },
+      remote: true,
+      requireToken: false,
+      resourceLimits: { ...DEFAULT_PREVIEW_RESOURCE_LIMITS, maxResponseBodyBytes: 1200 },
+    });
+
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    process.on('uncaughtException', onUncaught);
+    try {
+      const response = await fetch(endpoint.viewerUrl, {
+        headers: { 'accept-encoding': 'gzip' },
+      });
+      expect(response.headers.get('content-encoding')).toBe('gzip');
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error('Missing response stream');
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      overflow();
+      await closed;
+      await expect(reader.read()).rejects.toThrow();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(uncaught).toEqual([]);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
+
   it('forwards a binary upload at the limit and explicitly rejects an oversized upload before the origin', async () => {
     const received: Buffer[] = [];
     const endpoint = await fixture(

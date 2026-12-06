@@ -97,6 +97,8 @@ const LOCAL_PREVIEW_BIND_ATTEMPTS = 8;
 const GZIP_MIN_BYTES = 1024;
 const WS_BACKPRESSURE_HIGH_WATER_BYTES = 1024 * 1024;
 
+const ignoreStreamError = (): void => {};
+
 const listenLoopback = (
   server: http.Server,
   host: '127.0.0.1' | '::1',
@@ -1090,7 +1092,8 @@ export class LocalPreviewProxyManager {
         upstreamRes.off('error', onError);
         upstreamRes.off('aborted', onAborted);
         if (error) {
-          upstreamRes.destroy(error);
+          upstreamRes.on('error', ignoreStreamError);
+          upstreamRes.destroy();
           reject(error);
         } else {
           resolve(result ?? Buffer.alloc(0));
@@ -1166,8 +1169,13 @@ export class LocalPreviewProxyManager {
         response.off('close', onResponseClose);
         response.off('finish', onResponseFinish);
         if (error) {
-          upstreamRes.destroy(error);
-          gzip?.destroy(error);
+          upstreamRes.on('error', ignoreStreamError);
+          upstreamRes.destroy();
+          if (gzip) {
+            gzip.on('error', ignoreStreamError);
+            gzip.unpipe(response);
+            gzip.destroy();
+          }
           reject(error);
         } else {
           resolve();
