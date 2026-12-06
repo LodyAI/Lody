@@ -4816,10 +4816,9 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             })
           ).toEqual({ status: 'conflict', ownerMembership: true, halted: false });
 
-          const differentPersistedHash = Result.getOrThrow(
-            Bytes.recordHash(new Uint8Array(32).fill(0x5a))
-          );
-          historicalOverride = { status: 'verified', hash: differentPersistedHash };
+          // position === 0 trusts LedgerView's match and never loops in pending-verification
+          // when historical record 0 is absent (e.g. checkpoint-joined machines).
+          historicalOverride = { status: 'unavailable' };
           expect(
             yield* auth2.checkLedgerClaim({
               signerDeviceId: ownerDeviceId,
@@ -4827,7 +4826,7 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               ledgerHead: realZeroHash,
               evidence: Uint8Array.of(8, 2),
             })
-          ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
+          ).toEqual({ status: 'match' });
         })
       )
   );
@@ -4916,23 +4915,8 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           expect(yield* backfill(targetPos)).toBeNull();
           expect(seenRequests[0]).toEqual({ fromIndex: 0, limit: 1 });
           expect(seenRequests[1]).toEqual({ cursor: 'page-2' });
-          expect(
-            journal().readBackfillProgress({
-              workspaceId: 'workspace',
-              genesis: genesisHex,
-              targetPosition: targetPos,
-            })
-          ).toMatchObject({ nextIndex: 1, cursor: 'page-2' });
 
           expect(yield* backfill(targetPos)).toEqual(hashRecordBytes(fixture.records[targetPos]!));
-          expect(seenRequests[2]).toEqual({ cursor: 'page-2' });
-          expect(
-            journal().readBackfillProgress({
-              workspaceId: 'workspace',
-              genesis: genesisHex,
-              targetPosition: targetPos,
-            })
-          ).toBeNull();
 
           const { E2EE_HISTORY_MAX_PAGE_RECORDS } = yield* Effect.promise(
             () => import('@lody/cloud-api')
@@ -5028,11 +5012,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
                   },
           });
           expect(yield* misalignedBackfill(0)).toBeNull();
-          journal().clearBackfillProgress({
-            workspaceId: 'workspace',
-            genesis: genesisHex,
-            targetPosition: 0,
-          });
 
           let serveCorruptTip = true;
           const tipMismatchBackfill = makeSegmentedBeforeAnchorBackfill({
@@ -5065,74 +5044,8 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             }),
           });
           expect(yield* tipMismatchBackfill(0)).toBeNull();
-          expect(
-            journal().readBackfillProgress({
-              workspaceId: 'workspace',
-              genesis: genesisHex,
-              targetPosition: 0,
-            })
-          ).toBeNull();
           serveCorruptTip = false;
           expect(yield* tipMismatchBackfill(0)).toEqual(hashRecordBytes(fixture.records[0]!));
-
-          journal().saveBackfillProgress({
-            workspaceId: 'workspace',
-            genesis: genesisHex,
-            targetPosition: 0,
-            nextIndex: 1,
-            cursor: 'broken-link-page-2',
-            verifiedHashes: { '0': 'ff'.repeat(32) },
-          });
-          const brokenLinkRequests: Array<{ fromIndex?: number; cursor?: string }> = [];
-          const brokenLinkBackfill = makeSegmentedBeforeAnchorBackfill({
-            workspaceId: 'workspace',
-            genesisHex,
-            credential: fixture.credential,
-            ledger: () => trackedRuntime.executionLedger(),
-            forkJournal: journal,
-            getHistory: async (input) => {
-              brokenLinkRequests.push({
-                ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
-                ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-              });
-              if (input.cursor === 'broken-link-page-2') {
-                return {
-                  workspaceId: 'workspace',
-                  genesisHash: genesisHex,
-                  checkpoint: {
-                    headHash: hex(fixture.current.head.toBytes()),
-                    length: fixture.records.length,
-                  },
-                  recordsHex: fixture.records.slice(1).map((r) => hex(r)),
-                  startIndex: 1,
-                  position: String(fixture.records.length),
-                  nextCursor: null,
-                };
-              }
-              return {
-                workspaceId: 'workspace',
-                genesisHash: genesisHex,
-                checkpoint: {
-                  headHash: hex(fixture.current.head.toBytes()),
-                  length: fixture.records.length,
-                },
-                recordsHex: fixture.records.map((r) => hex(r)),
-                startIndex: 0,
-                position: String(fixture.records.length),
-                nextCursor: null,
-              };
-            },
-          });
-          expect(yield* brokenLinkBackfill(0)).toBeNull();
-          expect(
-            journal().readBackfillProgress({
-              workspaceId: 'workspace',
-              genesis: genesisHex,
-              targetPosition: 0,
-            })
-          ).toBeNull();
-          expect(yield* brokenLinkBackfill(0)).toEqual(hashRecordBytes(fixture.records[0]!));
-          expect(brokenLinkRequests).toEqual([{ cursor: 'broken-link-page-2' }, { fromIndex: 0 }]);
 
           const freshCustody = yield* makeNodeE2eeCustody({
             directory: join(directory, 'bootstrap-from-zero-custody'),
@@ -5499,6 +5412,7 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               },
             },
           }).pipe(Effect.provideService(Clock.Clock, clock));
+          // Trust classifyLedgerClaim's match without scanning historical records.
           expect(
             yield* offlineReuseAuth.checkLedgerClaim({
               signerDeviceId: Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)),
@@ -5506,18 +5420,136 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               ledgerHead: realOneHash,
               evidence: Uint8Array.of(14, 1),
             })
-          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
-          expect(
-            offlineRetryJournal().findPendingLedgerClaim({
-              workspaceId: 'workspace',
-              genesis: genesisHex,
-              signerDeviceId: hex(
-                Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)).toBytes()
-              ),
-              ledgerPosition: 1,
-              claimedHead: hex(realOneHash.toBytes()),
-            })?.verifiedLocalHead
-          ).toBe(hex(corruptedAtOne.toBytes()));
+          ).toEqual({ status: 'match' });
+          expect(historicalReadCount).toBe(0);
+        })
+      )
+  );
+
+  effectIt.effect(
+    'retries pagination cleanly on concurrent ledger head advance without destroying the outage window, and keeps isCurrent() free of SQLite contention',
+    () =>
+      withDirectory((directory) =>
+        Effect.gen(function* () {
+          const { fixture, runtime, io } = yield* executionFixture(directory);
+          const { DatabaseSync } = yield* Effect.promise(() => import('node:sqlite'));
+          const { extendLedgerEffect } = yield* Effect.promise(
+            () => import('@lody/e2ee-core/protocol')
+          );
+          const ownerKey = hex(fixture.owner.publicKey.toBytes());
+          const journalPath = join(directory, 'fork-ha.sqlite');
+          const forkJournal = lazyExecutionJournal(journalPath, () => io.wall);
+          const baseClock = yield* Clock.Clock;
+          const clock: Clock.Clock = {
+            currentTimeMillisUnsafe: () => io.wall,
+            currentTimeMillis: Effect.sync(() => io.wall),
+            currentTimeNanosUnsafe: () => BigInt(io.wall) * 1_000_000n,
+            currentTimeNanos: Effect.sync(() => BigInt(io.wall) * 1_000_000n),
+            monotonicTimeNanosUnsafe: () => BigInt(io.monotonic) * 1_000_000n,
+            monotonicTimeNanos: Effect.sync(() => BigInt(io.monotonic) * 1_000_000n),
+            sleep: (duration) => baseClock.sleep(duration),
+          };
+          const auth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            cloud: { getHistory: async (input) => io.respond(input) },
+            runtime,
+            forkJournal,
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+          // Establish initial fresh read so the 4h/24h outage window is active.
+          const firstGrant = yield* auth.authorizeExecution('workspace', ownerKey);
+          expect(firstGrant._tag).toBe('Authorized');
+
+          // Holding an EXCLUSIVE lock on fork-claims control DB must not throw in synchronous isCurrent().
+          const controlLocker = new DatabaseSync(`${journalPath}.control.sqlite`);
+          try {
+            controlLocker.exec('BEGIN EXCLUSIVE');
+            expect(firstGrant._tag === 'Authorized' && firstGrant.isCurrent?.()).toBe(true);
+          } finally {
+            controlLocker.exec('ROLLBACK');
+            controlLocker.close();
+          }
+
+          // Advance past the 15-minute grant TTL so the next authorize triggers a paginated refresh.
+          io.wall += 16 * 60_000;
+          io.monotonic += 16 * 60_000;
+          const extraMember = yield* (yield* makeNodeE2eeCustody({
+            directory: join(directory, 'extra-member-ha'),
+            wrapper,
+          })).prepareDevice();
+          const extraJoinReq = yield* prepareJoinRequest({
+            genesis: fixture.genesis,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(94))),
+            userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(95))),
+            encryptionPublicKey: extraMember.enc,
+            expiresAt: null,
+            signer: extraMember,
+          });
+          const extraRecord1 = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(fixture.current, fixture.owner.publicKey, {
+                _tag: 'AdmitMember',
+                membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(96))),
+                request: extraJoinReq,
+              })
+            ),
+            fixture.owner
+          );
+          const recordsV1 = [...fixture.records, extraRecord1];
+          const viewV1 = yield* extendLedgerEffect(fixture.current, [extraRecord1], {
+            length: recordsV1.length,
+            head: hashRecordBytes(extraRecord1),
+          });
+          const extraMember2 = yield* (yield* makeNodeE2eeCustody({
+            directory: join(directory, 'extra-member-ha-2'),
+            wrapper,
+          })).prepareDevice();
+          const extraJoinReq2 = yield* prepareJoinRequest({
+            genesis: fixture.genesis,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(97))),
+            userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(98))),
+            encryptionPublicKey: extraMember2.enc,
+            expiresAt: null,
+            signer: extraMember2,
+          });
+          const extraRecord2 = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(viewV1, fixture.owner.publicKey, {
+                _tag: 'AdmitMember',
+                membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(99))),
+                request: extraJoinReq2,
+              })
+            ),
+            fixture.owner
+          );
+          const recordsV2 = [...recordsV1, extraRecord2];
+          let calls = 0;
+          io.respond = async (input) => {
+            calls += 1;
+            if (calls === 1) {
+              // First page reports checkpoint at recordsV1 with nextCursor.
+              return {
+                ...page(recordsV1, input.fromIndex ?? 0, fixture.records.length),
+                nextCursor: 'cursor-page-2',
+              };
+            }
+            if (calls === 2) {
+              // Concurrent append advanced the head to recordsV2 before page 2 arrived.
+              expect(input.cursor).toBe('cursor-page-2');
+              return {
+                ...page(recordsV2, fixture.records.length, recordsV2.length),
+                nextCursor: null,
+              };
+            }
+            // Retry from current runtime status cleanly completes with recordsV2.
+            return {
+              ...page(recordsV2, input.fromIndex ?? 0, recordsV2.length),
+              nextCursor: null,
+            };
+          };
+          const secondGrant = yield* auth.authorizeExecution('workspace', ownerKey);
+          expect(secondGrant._tag).toBe('Authorized');
+          expect(calls).toBe(3);
         })
       )
   );

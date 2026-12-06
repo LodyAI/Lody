@@ -199,6 +199,8 @@ export function makeVerifiedExecutionIntent(options: {
           for (const target of targets) {
             const auth = yield* options.authorizeExecution(options.workspaceId, signer, target);
             if (auth._tag !== 'Authorized' && auth.reason !== 'e2ee_fork_halted') {
+              if (auth.reason === 'closed' || auth.reason === 'e2ee_upgrade_required')
+                return undefined;
               if (auth.reason === 'unavailable') return { state: 'pending-evidence' };
               if (auth.reason === 'e2ee_machine_not_shared')
                 return refused('e2ee_machine_not_shared');

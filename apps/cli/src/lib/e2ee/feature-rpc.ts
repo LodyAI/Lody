@@ -1,6 +1,6 @@
 import { isPluginMachineRequest } from '@lody/shared/plugins/machine-rpc';
 import { Clock, Deferred, Effect } from 'effect';
-import { e2eeFeatureTarget, isE2eeReadQuery } from '@lody/shared/e2ee-rpc';
+import { e2eeFeatureTarget, e2eeRpcPolicy, isE2eeReadQuery } from '@lody/shared/e2ee-rpc';
 import type { makeE2eeRpcNative } from '@lody/loro-streams-rpc/e2ee-native';
 import { makeEncryptedStreamsEnvelopeDelivery } from '@lody/loro-streams-rpc/e2ee-streams';
 import type { LoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
@@ -284,7 +284,18 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
                       target.localProjectId
                     ) ?? refused
                 : read
-                  ? options.authorizeRead
+                  ? e2eeRpcPolicy(opened.input.request.method)?.ownerOnly
+                    ? (workspaceId, requesterDevice) =>
+                        options
+                          .authorizeRead(workspaceId, requesterDevice)
+                          .pipe(
+                            Effect.map((result) =>
+                              result._tag === 'Authorized' && result.principal === 'member'
+                                ? ({ _tag: 'Denied', reason: 'e2ee_machine_not_owned' } as const)
+                                : result
+                            )
+                          )
+                    : options.authorizeRead
                   : options.authorize;
     let requester: EncryptedFeatureRequester | undefined;
     let pluginMachineOwner = false;
