@@ -1032,6 +1032,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       const identityOriginalsByInstall = new Map<string, Map<ClientKeyPurpose, Uint8Array>>();
       const readyInstalls = new Set<string>();
       let custodyUnavailable = false;
+      const blockedUnwrapDeviceIds = new Set<string>();
       const platformLayer = Layer.succeed(PersonalHostPlatform, {
         scope: scopeSpec,
         protection: 'web-crypto',
@@ -1073,7 +1074,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
                 }),
               unwrap: (_purpose: ClientKeyPurpose, blob: Uint8Array) =>
                 Effect.suspend(() =>
-                  custodyUnavailable
+                  custodyUnavailable || blockedUnwrapDeviceIds.has(hex(binding.deviceId.toBytes()))
                     ? Effect.fail(new Error('PROTECTION_UNAVAILABLE') as never)
                     : Effect.succeed(new Uint8Array(blob))
                 ),
@@ -1720,6 +1721,40 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
           }),
       });
       const [rejoinWs] = await Effect.runPromise(requester());
+      const ownReqEntry = [...pairingOriginals.values()].find((e) => e.key.purpose === 'request')!;
+      const approvalKey = { ...ownReqEntry.key, purpose: 'approval' as const };
+      pairingOriginals.set(pairingKeyId(approvalKey), {
+        key: approvalKey,
+        value: { revision: 1, original: new Uint8Array([1]), receipt: null },
+      });
+      const personalOffer = {
+        version: 1 as const,
+        workspaceId,
+        genesisHash: genesisHex,
+        genesisRecordHex: hex(f.genesisRecord),
+        endorser: hex(f.owner.publicKey.toBytes()),
+        membershipId,
+        pairingSessionId: 'aa'.repeat(16),
+      };
+      await Effect.runPromise(host.prepare(personalOffer, true));
+      const requestCountBeforeConflict = [...pairingOriginals.values()].filter(
+        (e) => e.key.purpose === 'request'
+      ).length;
+      const conflictWithPersonal = await Effect.runPromise(Effect.result(rejoinWs!.identity()));
+      expect(Result.isFailure(conflictWithPersonal)).toBe(true);
+      if (Result.isFailure(conflictWithPersonal)) {
+        expect((conflictWithPersonal.failure as { code?: string }).code).toBe('conflict');
+      }
+      expect([...pairingOriginals.values()].filter((e) => e.key.purpose === 'request').length).toBe(
+        requestCountBeforeConflict
+      );
+      for (const [k, entry] of [...pairingOriginals.entries()]) {
+        if (entry.key.pairingSessionId === personalOffer.pairingSessionId) {
+          pairingOriginals.delete(k);
+        }
+      }
+      pairingOriginals.delete(pairingKeyId(approvalKey));
+      joinReadCredModes.length = 0;
       const replacementIdentity = await Effect.runPromise(rejoinWs!.identity());
       expect(joinReadCredModes).toEqual([false]);
       const replacementBundle = Result.getOrThrow(
@@ -1790,6 +1825,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       const [rollbackWs] = await Effect.runPromise(rollbackRequester());
       const rollbackResult = await Effect.runPromise(Effect.result(rollbackWs!.identity()));
       expect(Result.isFailure(rollbackResult)).toBe(true);
+      blockedUnwrapDeviceIds.add(hex(replacementDeviceId));
       const replacement2Identity = await Effect.runPromise(rejoinWs!.identity());
       const replacement2Bundle = Result.getOrThrow(
         evidenceKeyBundle(replacement2Identity.possessionEvidence)

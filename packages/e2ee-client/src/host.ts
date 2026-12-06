@@ -214,19 +214,19 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     offer: PersonalPairingOffer,
     replacement = false,
     existingOnly = false,
-    verifiedLost = false
+    verifiedLostView?: LedgerView
   ) =>
-    preparePersonalIdentityWithOpened(offer, replacement, existingOnly, verifiedLost).pipe(
+    preparePersonalIdentityWithOpened(offer, replacement, existingOnly, verifiedLostView).pipe(
       Effect.provide(base)
     );
   const prepare = (
     offer: PersonalPairingOffer,
     replacement = false,
     existingOnly = false,
-    verifiedLost = false
+    verifiedLostView?: LedgerView
   ) =>
     Effect.scoped(
-      prepareScoped(offer, replacement, existingOnly, verifiedLost).pipe(
+      prepareScoped(offer, replacement, existingOnly, verifiedLostView).pipe(
         Effect.map(({ prepared }) => prepared)
       )
     );
@@ -737,7 +737,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       let own: PersonalPairingOffer | null = null;
       const bySession = new Map<
         string,
-        { readonly offer: PersonalPairingOffer; readonly device: string }
+        {
+          readonly offer: PersonalPairingOffer;
+          readonly device: string;
+          readonly deviceId: string;
+        }
       >();
       let cursor: string | null = null;
       while (true) {
@@ -746,7 +750,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         for (const entry of listed.entries) {
           if (entry.key.purpose !== 'request') continue;
           const saved = yield* parse<{
-            binding?: { device?: unknown; installationId?: unknown };
+            binding?: { device?: unknown; deviceId?: unknown; installationId?: unknown };
             offer?: PersonalPairingOffer;
           }>(entry.value.original);
           if (saved.offer?.endorser !== ACCOUNT_PAIRING_ENDORSER) continue;
@@ -754,10 +758,14 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             saved.binding?.device === self &&
             saved.binding.installationId === current.binding.installationId;
           if (mine) own = saved.offer;
-          else if (typeof saved.binding?.device === 'string') {
+          else if (
+            typeof saved.binding?.device === 'string' &&
+            typeof saved.binding?.deviceId === 'string'
+          ) {
             bySession.set(saved.offer.pairingSessionId, {
               offer: saved.offer,
               device: saved.binding.device,
+              deviceId: saved.binding.deviceId,
             });
           }
         }
@@ -766,6 +774,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         cursor = listed.next;
       }
       let candidate: PersonalPairingOffer | null = null;
+      let candidateDevice: string | null = null;
+      let candidateDeviceId: string | null = null;
       let chainDevice = self;
       const visited = new Set<string>();
       while (true) {
@@ -779,9 +789,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         const next = bySession.get(successor);
         if (!next) break;
         candidate = next.offer;
+        candidateDevice = next.device;
+        candidateDeviceId = next.deviceId;
         chainDevice = next.device;
       }
-      return { own, candidate, self };
+      return { own, candidate, candidateDevice, candidateDeviceId, self };
     });
   /** The identity account pairing works with. A replacement is created only when the
    * complete signed history, verified here from the pinned genesis, classifies the
@@ -796,7 +808,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       const base = accountPairingOffer(platform.scope, pin);
       const current = yield* installations.read();
       if (!current) return yield* prepare(base);
-      const { own, candidate, self } = yield* accountOriginals(current);
+      const { own, candidate, candidateDevice, candidateDeviceId, self } =
+        yield* accountOriginals(current);
       const view =
         verifiedView !== undefined
           ? verifiedView
@@ -804,23 +817,23 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             ? yield* verifyPersonalHistory(base, history)
             : undefined;
       if (candidate) {
-        const preparedCandidate = yield* prepare(candidate, true, true);
-        if (
-          view !== undefined &&
-          verifiedAccessLoss(view, deviceIdHex(preparedCandidate.binding.deviceId))
-        ) {
-          const candidateSelf = toHex(preparedCandidate.binding.device.toBytes());
-          return yield* prepare(
-            accountPairingOffer(platform.scope, pin, candidateSelf),
-            true,
-            false,
-            true
-          );
+        if (view !== undefined && candidateDevice && candidateDeviceId) {
+          const parsedCandidateId = yield* Effect.fromResult(
+            Bytes.deviceId(fromHex(candidateDeviceId))
+          ).pipe(Effect.mapError(() => fail('corrupt')));
+          if (verifiedAccessLoss(view, deviceIdHex(parsedCandidateId))) {
+            return yield* prepare(
+              accountPairingOffer(platform.scope, pin, candidateDevice),
+              true,
+              false,
+              view
+            );
+          }
         }
-        return preparedCandidate;
+        return yield* prepare(candidate, true, true);
       }
       if (view !== undefined && verifiedAccessLoss(view, deviceIdHex(current.binding.deviceId)))
-        return yield* prepare(accountPairingOffer(platform.scope, pin, self), true, false, true);
+        return yield* prepare(accountPairingOffer(platform.scope, pin, self), true, false, view);
       if (current.phase !== 'ready') return yield* prepare(base);
       return yield* prepare(own ?? base);
     });
