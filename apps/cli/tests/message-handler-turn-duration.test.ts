@@ -134,6 +134,43 @@ const assistantEntry = (): SessionHistoryInput => ({
 });
 
 describe('MessageHandler turn duration (finalize stamps)', () => {
+  it('does not open a cold document while releasing an archived runtime', async () => {
+    const sessionId = 'cold-archived' as SessionId;
+    const { handler, repo } = await createHandlerHarness(sessionId);
+    const archiveSession = vi.fn(async () => {});
+    Object.assign(handler, {
+      executionService: { withdrawNativeWorkCompletion: vi.fn() },
+      clearSessionActivePresence: vi.fn(),
+      closeSessionTerminals: vi.fn(),
+      iosSimulatorService: { closeSession: vi.fn(async () => {}) },
+      androidEmulatorService: { closeSession: vi.fn(async () => {}) },
+      previewService: { closeSessionPreviewForCleanup: vi.fn(async () => {}) },
+      terminateActiveChildSessions: vi.fn(async () => {}),
+      sessionManager: {
+        hasSession: vi.fn(() => false),
+        archiveSession,
+      },
+      pluginTurnEvents: { publish: vi.fn() },
+    });
+    try {
+      await (
+        handler as unknown as {
+          releaseArchivedSessionRuntime: (sessionId: SessionId) => Promise<void>;
+        }
+      ).releaseArchivedSessionRuntime(sessionId);
+      expect(
+        (
+          handler as unknown as {
+            workspaceDocument: { getOrCreateSessionDoc: ReturnType<typeof vi.fn> };
+          }
+        ).workspaceDocument.getOrCreateSessionDoc
+      ).not.toHaveBeenCalled();
+      expect(archiveSession).toHaveBeenCalledOnce();
+    } finally {
+      await repo.destroy();
+    }
+  });
+
   beforeEach(() => {
     process.env.LODY_SERVER_URL = 'https://server.example.test';
     loadEnv();

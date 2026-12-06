@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { Clock, Deferred, Effect, Exit, Fiber, Schedule, Scope } from 'effect';
 import { ResourceBusyError, type LoroRepo } from 'loro-repo';
+import { LORO_WASM_HIGH_WATERMARK_BYTES } from '@lody/shared/loro-wasm-budget';
 import {
   getSessionRoomId,
   isLoroRepoDocDeleted,
@@ -11,6 +12,8 @@ import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { readVolumeFreeBytes } from '@/lib/machine-disk';
 import type { SqliteRepoMaintenanceStore } from './sqlite-repo-store';
+import { isLoroGlobalMemoryLimitError, readLoroWasmMemoryStats } from './wasm-runtime-health';
+import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
 
 export type SqliteMaintenancePolicy = {
   readonly initialDelayMs: number;
@@ -18,6 +21,7 @@ export type SqliteMaintenancePolicy = {
   readonly minCompactUpdateCount: number;
   readonly minCompactUpdateBytes: number;
   readonly staleUpdateAgeMs: number;
+  readonly maxCompactionCandidateBytes: number;
   readonly maxCompactsPerPass: number;
   readonly maxDeletedPurgesPerPass: number;
   readonly vacuumMinFreelistBytes: number;
@@ -33,6 +37,7 @@ export const DEFAULT_SQLITE_MAINTENANCE_POLICY: SqliteMaintenancePolicy = {
   minCompactUpdateCount: 32,
   minCompactUpdateBytes: 256 * 1024,
   staleUpdateAgeMs: 30 * 24 * 60 * 60 * 1_000,
+  maxCompactionCandidateBytes: LORO_WASM_HIGH_WATERMARK_BYTES,
   maxCompactsPerPass: 50,
   maxDeletedPurgesPerPass: 200,
   vacuumMinFreelistBytes: 64 * 1024 * 1024,
@@ -208,6 +213,10 @@ export const makeSqliteRepoMaintenance = Effect.fnUntraced(function* (
 
   const compactDocUpdates = Effect.gen(function* () {
     if (!store.isOpen()) return 0;
+    const beforeCompaction = readLoroWasmMemoryStats();
+    if (beforeCompaction?.liveHeapBytes !== undefined) {
+      if (beforeCompaction.liveHeapBytes >= LORO_WASM_HIGH_WATERMARK_BYTES) return 0;
+    }
     const nowMs = yield* Clock.currentTimeMillis;
     const staleCutoffMs = nowMs - policy.staleUpdateAgeMs;
     const candidates = yield* trySync(
@@ -216,6 +225,7 @@ export const makeSqliteRepoMaintenance = Effect.fnUntraced(function* (
           policy.minCompactUpdateCount,
           policy.minCompactUpdateBytes,
           staleCutoffMs,
+          policy.maxCompactionCandidateBytes,
           policy.maxCompactsPerPass
         ),
       [],
@@ -224,15 +234,32 @@ export const makeSqliteRepoMaintenance = Effect.fnUntraced(function* (
     let compacted = 0;
     for (const docId of candidates) {
       if (!store.isOpen()) break;
+      const duringCompaction = readLoroWasmMemoryStats();
+      if (duringCompaction?.liveHeapBytes !== undefined) {
+        if (duringCompaction.liveHeapBytes >= LORO_WASM_HIGH_WATERMARK_BYTES) break;
+      }
+      let compactionError: unknown;
       const ok = yield* tryPromise(
         async () => {
           await store.compactStoredDoc(docId);
           return true;
         },
         false,
-        (error) => logSkip(`Failed to compact doc "${docId}"`, error)
+        (error) => {
+          compactionError = error;
+        }
       );
-      if (ok) compacted += 1;
+      if (ok) {
+        compacted += 1;
+      } else {
+        logSkip(`Failed to compact doc "${docId}"`, compactionError);
+        if (
+          reportIfLoroMemoryLimit(compactionError) ||
+          isLoroGlobalMemoryLimitError(compactionError)
+        ) {
+          break;
+        }
+      }
       yield* Effect.yieldNow;
     }
     return compacted;

@@ -354,6 +354,7 @@ export type SqliteRepoMaintenanceStore = {
     minUpdateCount: number,
     minUpdateBytes: number,
     staleCutoffMs: number,
+    maxCandidateBytes: number,
     limit: number
   ): string[];
   purgeStoredDoc(docId: string): Promise<void>;
@@ -410,19 +411,34 @@ export const createSqliteRepoMaintenanceStore = (
         .all() as Array<{ flock_doc_id: string }>;
       return rows.map((row) => row.flock_doc_id);
     },
-    listCompactionCandidates: (minUpdateCount, minUpdateBytes, staleCutoffMs, limit) => {
+    listCompactionCandidates: (
+      minUpdateCount,
+      minUpdateBytes,
+      staleCutoffMs,
+      maxCandidateBytes,
+      limit
+    ) => {
       const db = openDb();
       if (!db) return [];
       const rows = db
         .prepare(
-          `SELECT doc_id, COUNT(*) AS update_count, COALESCE(SUM(LENGTH(update_data)), 0) AS total_bytes
-           FROM doc_updates
-           GROUP BY doc_id
-           HAVING update_count >= ? OR total_bytes >= ? OR MAX(created_at) <= ?
+          `SELECT u.doc_id,
+                  COUNT(*) AS update_count,
+                  COALESCE(SUM(LENGTH(u.update_data)), 0) AS total_bytes,
+                  COALESCE(LENGTH(d.snapshot), 0) AS snapshot_bytes
+           FROM doc_updates AS u
+           LEFT JOIN docs AS d ON d.doc_id = u.doc_id
+           GROUP BY u.doc_id
+           HAVING (update_count >= ?
+               OR total_bytes >= ?
+               OR MAX(u.created_at) <= ?)
+             AND (snapshot_bytes + total_bytes) <= ?
            ORDER BY total_bytes DESC
            LIMIT ?`
         )
-        .all(minUpdateCount, minUpdateBytes, staleCutoffMs, limit) as Array<{ doc_id: string }>;
+        .all(minUpdateCount, minUpdateBytes, staleCutoffMs, maxCandidateBytes, limit) as Array<{
+        doc_id: string;
+      }>;
       return rows.map((row) => row.doc_id);
     },
     purgeStoredDoc: async (docId) => {
