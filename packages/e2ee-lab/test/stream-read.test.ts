@@ -344,8 +344,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const fixtureMachine = testDevice(121);
-    const machine = { ...fixtureMachine, sign: fixtureMachine.signer.sign };
+    const machine = testDevice(121);
     try {
       await Effect.runPromise(
         Effect.scoped(

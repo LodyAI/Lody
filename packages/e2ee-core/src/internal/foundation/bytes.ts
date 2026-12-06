@@ -1,7 +1,6 @@
 import { Brand, Result } from 'effect';
-import { Point } from '@noble/ed25519';
+import { ed25519 } from '@noble/curves/ed25519.js';
 import { ValidationError } from './errors';
-import { wasmSigningKeyValid } from './ed25519-wasm';
 import { keyId } from './identifiers';
 import { OwnedBytes } from './owned-bytes';
 
@@ -66,17 +65,13 @@ export function signingPublicKey(input: unknown): Result.Result<SigningPublicKey
       validatedSigningKeys.add(id);
       return key;
     }
-    const fast = wasmSigningKeyValid(bytes);
-    const valid =
-      fast === undefined
-        ? Result.try({
-            try: () => {
-              const point = Point.fromBytes(bytes, false);
-              return !point.isSmallOrder() && point.isTorsionFree();
-            },
-            catch: () => new ValidationError({ code: 'invalid-key' }),
-          })
-        : Result.succeed(fast);
+    const valid = Result.try({
+      try: () => {
+        const point = ed25519.Point.fromBytes(bytes, false);
+        return !point.isSmallOrder() && point.isTorsionFree();
+      },
+      catch: () => new ValidationError({ code: 'invalid-key' }),
+    });
     if (!(yield* valid)) return yield* Result.fail(new ValidationError({ code: 'invalid-key' }));
     if (validatedSigningKeys.size === SIGNING_KEY_CACHE_LIMIT)
       validatedSigningKeys.delete(validatedSigningKeys.values().next().value!);

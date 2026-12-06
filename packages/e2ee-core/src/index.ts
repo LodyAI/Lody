@@ -79,7 +79,6 @@ export {
   type LedgerReadPage,
 } from './internal/ledger/feed-page';
 export type { LedgerView, LedgerTip, LedgerState } from './internal/ledger';
-export type { DeviceSigner } from './internal/foundation/signing';
 export type { EpochStagedGroup } from './internal/keys/staging';
 
 // Recovery

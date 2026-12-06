@@ -2544,47 +2544,6 @@ describe('ledger-bound signed document workflows', () => {
       )
     );
   });
-  it('awaits non-cancellable native signing on interruption and clears its borrowed message scratch', async () => {
-    const f = ledgerFixture();
-    const privateKey = await globalThis.crypto.subtle.importKey(
-      'pkcs8',
-      new Uint8Array(f.owner.ed25519Pkcs8),
-      'Ed25519',
-      false,
-      ['sign']
-    );
-    let scratch: Uint8Array | undefined;
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const entered = yield* Deferred.make<void>(),
-            release = yield* Deferred.make<void>();
-          vi.spyOn(globalThis.crypto.subtle, 'sign').mockImplementation(
-            async (_algo, _key, signedMessage) => {
-              scratch = signedMessage as Uint8Array;
-              yieldSignal(entered);
-              await Effect.runPromise(Deferred.await(release));
-              return f.owner.signBytes(scratch).buffer as ArrayBuffer;
-            }
-          );
-          const signer = read(Signing.nativeDeviceSigner(f.owner.publicKey, privateKey));
-          const worker = yield* Effect.forkChild(
-            Signing.signVerified(signer, new Uint8Array([1, 2, 3]))
-          );
-          yield* Deferred.await(entered);
-          // Explicit runtime interrupt request: no race with release of native work.
-          worker.interruptUnsafe();
-          expect(worker.pollUnsafe()).toBeUndefined();
-          expect(scratch).toEqual(new Uint8Array([1, 2, 3]));
-          yield* Deferred.succeed(release, undefined);
-          const exit = yield* Fiber.await(worker);
-          expect(scratch).toEqual(new Uint8Array(3));
-          expect(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)).toBe(true);
-        })
-      )
-    );
-  });
-
   describe('canonical epoch commitment, history and volatile installation', () => {
     const opaque = (n: number) => read(Bytes.epochKey(new Uint8Array(32).fill(n)));
     function epochFixture() {

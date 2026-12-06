@@ -72,10 +72,9 @@ it.each(['chromium', 'webkit'] as const)(
         ).BrowserCryptoFixture.runBrowserCrypto()
       );
       expect(wasmResult).toEqual({
-        wasm: true,
         xwingWasm: true,
         wasmCryptoAvailable: true,
-        signatureValid: true,
+        publicKeyValid: true,
         original: vector.epoch.pt,
         roundtrip: vector.epoch.pt,
         wrongAadRejected: true,
@@ -96,12 +95,11 @@ it.each(['chromium', 'webkit'] as const)(
         ).BrowserCryptoFixture.runBrowserCryptoWithoutWasm()
       );
       expect(noWasmResult).toEqual({
-        wasm: false,
         xwingWasm: false,
         wasmCryptoAvailable: false,
         importErrorCode: 'wasm-unavailable',
         sealErrorCode: 'native-unavailable',
-        publicVerifyValid: true,
+        publicKeyValid: true,
       });
       await noWasmPage.close();
     } finally {

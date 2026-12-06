@@ -749,7 +749,6 @@ it('admits, rekeys and revokes cloud machines through the real host, then commit
           let recordSignatures = 0;
           const ownerSigner = Object.freeze({
             publicKey: owner.publicKey,
-            sign: owner.sign.bind(owner),
             ledgerSigner: {
               ...owner.ledgerSigner,
               signControl: (context: Uint8Array, message: Uint8Array) =>

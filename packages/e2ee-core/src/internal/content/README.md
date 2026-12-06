@@ -48,15 +48,6 @@ trusted genesis/resource/purpose. Context, signature or tag failure returns no
 plaintext and never falls back to ordinary bytes. The consumer owns plaintext
 cleanup after use. Host admission must independently enforce current permissions.
 
-For Ed25519 objects that have not moved to device signatures, `@lody/e2ee-core/protocol`
-also exposes a borrowed `DeviceSigner`, `signVerified` and `nativeDeviceSigner`. The native adapter borrows an existing Ed25519 CryptoKey,
-creates no identity and starts no runtime. It awaits non-cancellable WebCrypto
-settlement and wipes message scratch on success/failure before interruption
-completes. The owner retains the handle's lifecycle; cancellable custom signers
-must implement cancellation in their Effects. The factory validates key shape;
-`signVerified` proves the signature matches its expected public key, not ledger
-permission. Neither performs platform-specific secure storage.
-
 Non-document generic content, published-SDK protection/admission, recovery and Lab
 composition remain separate migration owners. Canonical epoch history and ordinary
 ledger signing now have their own public subentries. Presence/RPC machine-operation scope requires its

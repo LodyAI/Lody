@@ -13,7 +13,8 @@ import { sqliteSubmissionJournal } from '@lody/e2ee-core/adapters/node-sqlite';
 import * as SubmissionFixture from '../submission/fixture';
 import { createHash } from 'node:crypto';
 import { p384 } from '@noble/curves/nist.js';
-import { Point as EdPoint } from '@noble/ed25519';
+import { ed25519 } from '@noble/curves/ed25519.js';
+const EdPoint = ed25519.Point;
 import {
   admitDeviceOperation,
   admitMemberOperation,
@@ -30,7 +31,6 @@ import { describe, expect, it } from 'vitest';
 import { Effect, Result, Deferred, Fiber } from 'effect';
 import * as Admission from '@lody/e2ee-core/protocol';
 import * as Commands from '@lody/e2ee-core/protocol';
-import type { DeviceSigner } from '@lody/e2ee-core/protocol';
 import * as Bytes from '../../src/internal/foundation/bytes';
 import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
 import { deviceIdOf, type DeviceKeyBundle } from '../../src/internal/crypto/device-keys';
