@@ -814,6 +814,102 @@ describe('native encrypted workspace', () => {
     },
     90_000
   );
+
+  it('setHalted(true) aborts an in-flight pullOnly syncRooms fail-closed and setHalted(false) recovers', async () => {
+    const baseUrl = await streamsServer();
+    const upstream = new URL(baseUrl);
+    let gateEnabled = false;
+    let arrived = Promise.withResolvers<void>();
+    let release = Promise.withResolvers<void>();
+    const pendingResponses = new Set<() => void>();
+    const targetStreamId = getLoroStreamIdForDocId(ws as WorkspaceId, room.id);
+    const proxy = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', upstream);
+      const isTargetPull =
+        gateEnabled &&
+        req.method === 'GET' &&
+        !url.searchParams.get('live') &&
+        decodeURIComponent(url.pathname).includes(targetStreamId);
+      const forward = () => {
+        if (res.destroyed || req.destroyed) return;
+        const out = httpRequest(
+          {
+            host: upstream.hostname,
+            port: upstream.port,
+            method: req.method,
+            path: req.url,
+            headers: req.headers,
+          },
+          (reply) => {
+            res.writeHead(reply.statusCode ?? 502, reply.headers);
+            reply.pipe(res);
+          }
+        );
+        out.on('error', () => {
+          if (!res.headersSent) res.writeHead(502);
+          res.end();
+        });
+        req.pipe(out);
+      };
+      if (!isTargetPull) {
+        forward();
+        return;
+      }
+      arrived.resolve();
+      const finish = () => {
+        pendingResponses.delete(finish);
+        forward();
+      };
+      pendingResponses.add(finish);
+      void release.promise.then(finish);
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    cleanups.push(async () => {
+      release.resolve();
+      for (const finish of [...pendingResponses]) finish();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    });
+    const proxyBaseUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+
+    const a = await device('a', baseUrl);
+    const b = await device('b', proxyBaseUrl);
+    const wa = await a.attach();
+    const wb = await b.attach();
+    cleanups.push(async () => wa.close());
+    cleanups.push(async () => wb.close());
+    for (const d of [a, b]) await createDocRoom(d.client, ws, room.id);
+
+    await write(a.client, 'before-halt');
+    await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID);
+    expect(await pullNativeRooms(b.client, ws, [room], 30_000)).toBe(true);
+    expect(JSON.stringify((await b.client.readDoc(ws, room)).value)).toContain('before-halt');
+
+    await write(a.client, 'after-halt');
+    await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID);
+
+    gateEnabled = true;
+    const inflightPull = pullNativeRooms(b.client, ws, [room], 30_000);
+    await arrived.promise;
+    await wb.setHalted(true);
+    // In-flight pull aborts promptly on the engine receive hold without waiting for the stalled HTTP GET.
+    expect(await inflightPull).toBe(false);
+
+    gateEnabled = false;
+    release.resolve();
+    await b.client
+      .syncRooms(ws, [room], NATIVE_CONTENT_REMOTE_ID, { pullOnly: true })
+      .catch(() => {});
+    const haltedDoc = JSON.stringify((await b.client.readDoc(ws, room)).value);
+    expect(haltedDoc).toContain('before-halt');
+    expect(haltedDoc).not.toContain('after-halt');
+    await expect(
+      createNativeRemoteHistoryPort(b.client, ws, room.id).readPath(['session'])
+    ).rejects.toThrow('e2ee_upgrade_required');
+
+    await wb.setHalted(false);
+    expect(await pullNativeRooms(b.client, ws, [room], 30_000)).toBe(true);
+    expect(JSON.stringify((await b.client.readDoc(ws, room)).value)).toContain('after-halt');
+  }, 60_000);
 });
 
 describe("a desktop's legacy backlog on the native engine", () => {

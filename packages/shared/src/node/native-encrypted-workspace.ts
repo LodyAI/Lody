@@ -505,12 +505,19 @@ export async function attachNativeEncryptedWorkspace(
     keyringInstalled = false;
     if (!preservePending) setNativeWriterState(client, workspaceId, 'read-only');
   };
+  const holdSealingOnEngine = () =>
+    client.keyringHoldSealing(workspaceId, options.writer).catch((cause: unknown) => {
+      console.warn('[native-e2ee] keyringHoldSealing failed', cause);
+    });
+  const holdReceivingOnEngine = () =>
+    client.keyringHoldReceiving(workspaceId, options.writer).catch((cause: unknown) => {
+      console.warn('[native-e2ee] keyringHoldReceiving failed', cause);
+    });
   const applyHalt = async (preservePending: boolean, haltReceive: boolean) => {
     pauseSync(preservePending);
     await Promise.allSettled([
-      client.keyringHoldSealing(workspaceId, options.writer).catch((cause: unknown) => {
-        console.warn('[native-e2ee] keyringHoldSealing failed', cause);
-      }),
+      holdSealingOnEngine(),
+      haltReceive ? holdReceivingOnEngine() : Promise.resolve(),
       haltReceive ? setNativeNamespaceReceiveHalted(client, workspaceId, true) : Promise.resolve(),
       releaseLiveRoomsBestEffort(),
     ]);
@@ -584,6 +591,7 @@ export async function attachNativeEncryptedWorkspace(
     }
     everInstalled = true;
     keyringInstalled = true;
+    await client.keyringReleaseReceiving(workspaceId, options.writer);
     await setNativeNamespaceReceiveHalted(client, workspaceId, false);
     setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
     await client.setSnapshotPolicy(workspaceId, {
@@ -677,7 +685,12 @@ export async function attachNativeEncryptedWorkspace(
       halted = true;
       syncEpoch += 1;
       pauseSync(false);
+      // Dispatch the engine receive hold immediately without waiting behind an
+      // in-flight install() in `serial`, so any active syncRooms / live pull
+      // aborts fail-closed right away.
+      const immediateHold = holdReceivingOnEngine();
       return run(async () => {
+        await immediateHold;
         if (isEffectivelyHalted()) await applyHalt(false, true);
       });
     }
