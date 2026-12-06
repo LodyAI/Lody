@@ -586,7 +586,12 @@ impl CloudCoordinator {
         span.in_scope(|| {
             lody_telemetry::tracing::info!(workspace_id = workspace_id, "bootstrapping cloud workspace");
         });
-        if self.convex.fetch_server_time_ms().await.is_none() {
+        let (server_time_ms, token_result) = tokio::join!(
+            self.convex.fetch_server_time_ms(),
+            self.convex
+                .fetch_loro_streams_token(workspace_id, &self.ctx.machine_id),
+        );
+        if server_time_ms.is_none() {
             lody_telemetry::tracing::debug!(
                 op = "cloud_bridge.fetch_server_time",
                 "cloud server time probe returned none"
@@ -596,11 +601,7 @@ impl CloudCoordinator {
             token,
             gateway_base_url,
             expires_in_secs,
-        } = match self
-            .convex
-            .fetch_loro_streams_token(workspace_id, &self.ctx.machine_id)
-            .await
-        {
+        } = match token_result {
             Ok(t) => t,
             Err(err) => {
                 emit_parity_event(&ParityTraceEvent::CloudStreamError {
@@ -760,8 +761,15 @@ impl CloudCoordinator {
             .map(|w| w.workspace_id.clone())
             .collect();
         let workspace_count = workspace_ids.len();
+        let mut join_set = tokio::task::JoinSet::new();
         for ws_id in workspace_ids {
-            self.bootstrap_workspace(&ws_id).await;
+            let coord = Arc::clone(self);
+            join_set.spawn(async move {
+                coord.bootstrap_workspace(&ws_id).await;
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            res.log_warn_if_err("cloud_bridge.bootstrap_workspace_join");
         }
         emit_parity_event(&ParityTraceEvent::CloudStreamBootstrapped {
             machine_id: self.ctx.machine_id.clone(),
@@ -895,17 +903,10 @@ impl RemoteSyncBridge for CloudSyncBridge {
             synced_sessions: Mutex::new(BTreeSet::new()),
             active_session_presence: Mutex::new(BTreeMap::new()),
         });
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
         let boot_coord = Arc::clone(&coordinator);
         rt.spawn(async move {
             boot_coord.bootstrap_all_workspaces().await;
-            ready_tx
-                .send(())
-                .log_trace_if_err("cloud_bridge.bootstrap_ready_send");
         });
-        ready_rx
-            .recv_timeout(Duration::from_secs(10))
-            .log_warn_if_err("cloud_bridge.bootstrap_ready_wait");
         Ok(Arc::new(CloudSyncHandle {
             coordinator,
             shutdown,

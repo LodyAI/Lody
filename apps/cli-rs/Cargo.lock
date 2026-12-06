@@ -2055,6 +2055,7 @@ dependencies = [
  "loro-repo-engine",
  "loro-repo-types",
  "parking_lot",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.1",

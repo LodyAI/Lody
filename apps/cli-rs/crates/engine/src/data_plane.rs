@@ -249,6 +249,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                     )
                 })?;
                 if !parsed.entries.is_empty() {
+                    let entry_count = parsed.entries.len();
                     let mut replica = self.load_flock_replica(workspace_id, &key)?;
                     replica.import_json(parsed).map_err(|e| {
                         PortError::new(
@@ -259,6 +260,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                     let file_bytes = replica
                         .export_file_bytes()
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    let should_compact = entry_count >= 32 || file_bytes.len() >= 128 * 1024;
                     drop(
                         self.engine()
                             .execute(ClientRequest::ImportRoomState {
@@ -271,6 +273,16 @@ impl DataPlaneSyncPort for LoroEngineHub {
                             })
                             .map_err(map_v2_err)?,
                     );
+                    if should_compact {
+                        lody_telemetry::ResultObserveExt::log_warn_if_err(
+                            self.engine().execute(ClientRequest::CompactRoom {
+                                namespace: workspace_id.0.clone(),
+                                room: key.clone(),
+                                writer: None,
+                            }),
+                            "engine.compact_large_flock_import",
+                        );
+                    }
                     let server_vv = replica.version();
                     return Ok(Some(encode_flock_vv(&server_vv)?));
                 }

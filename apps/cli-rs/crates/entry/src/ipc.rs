@@ -1274,13 +1274,41 @@ fn resolve_host_os_name() -> String {
 }
 
 #[cfg(unix)]
+fn is_usable_hostname(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "localhost" | "localhost.localdomain" | "bogon"
+    )
+}
+
+#[cfg(unix)]
 fn resolve_local_machine_name(fallback: &str) -> String {
     if let Ok(output) = std::process::Command::new("hostname").output()
         && output.status.success()
     {
         let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !text.is_empty() {
+        if is_usable_hostname(&text) {
             return text;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for key in ["ComputerName", "LocalHostName"] {
+        if let Ok(output) = std::process::Command::new("scutil")
+            .args(["--get", key])
+            .output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if is_usable_hostname(&text) {
+                return text;
+            }
         }
     }
     fallback.to_string()

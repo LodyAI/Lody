@@ -104,6 +104,7 @@ fn derive_roost_writer_seed_b64(machine_id: &MachineId) -> String {
 impl LoroEngineHub {
     pub fn open_dir(data_dir: impl AsRef<Path>, machine_id: MachineId) -> PortResult<Arc<Self>> {
         let root = data_dir.as_ref().join("loro");
+        crate::flock_repair::repair_oversized_flock_oplogs(&root, &machine_id.0);
         let keyring = Arc::new(LodyKeyringProtector::new());
         let protector: Arc<dyn V2ContentProtector> = keyring.clone();
         let engine = V2Engine::open_dir_with_protector(&root, protector).map_err(map_v2_err)?;

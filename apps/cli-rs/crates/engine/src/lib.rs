@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod data_plane;
+mod flock_repair;
 pub mod history;
 pub mod hub;
 pub mod intent;
