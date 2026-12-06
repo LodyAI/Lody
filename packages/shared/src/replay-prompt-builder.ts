@@ -34,6 +34,7 @@ const DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES = 256;
 const DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS = 8_000;
 const DEFAULT_AGENT_SWITCH_PER_MESSAGE_MAX_CHARS = 12_000;
 const MAX_AGENT_SWITCH_FILES_REFERENCED = 64;
+const EAGER_SPLIT_CAPTURE_THRESHOLD = 512_000;
 
 /** Result of the replay prompt generation. */
 export interface ReplayPromptResult {
@@ -486,8 +487,62 @@ function assembleAgentSwitchPrompt(args: {
   });
 }
 
+type PreSwitchReplaySeed = {
+  readonly rawPaths: ReadonlyMap<string, PathKind>;
+  readonly totalEligibleMessages: number;
+  readonly rawToolContentOmitted: boolean;
+  readonly anchoredFirstUser: { readonly seq: number; readonly entry: SessionHistoryInput } | null;
+  readonly recentEntries: ReadonlyArray<{ readonly seq: number; readonly entry: SessionHistoryInput }>;
+};
+
+function inspectPreSwitchEntry(entry: SessionHistoryInput): {
+  eligible: boolean;
+  rawToolContentOmitted: boolean;
+} {
+  if (entry.role !== 'user' && entry.role !== 'assistant') {
+    return { eligible: false, rawToolContentOmitted: false };
+  }
+  let eligible = false;
+  let rawToolContentOmitted = false;
+
+  for (const item of (entry.items ?? []) as MessageContent[]) {
+    if (item.type === 'tool_call') {
+      if (item.toolName || item.kind) eligible = true;
+      if (item.title) rawToolContentOmitted = true;
+      for (const block of item.content ?? []) {
+        if (block.type === 'diff' && block.path) {
+          eligible = true;
+        } else if (
+          block.type === 'terminal_output' ||
+          block.type === 'terminal_command' ||
+          extractToolBlockText(block) !== null
+        ) {
+          rawToolContentOmitted = true;
+        }
+      }
+      continue;
+    }
+    if (item.type === 'proposed_plan') {
+      if (item.status !== 'cleared' && item.markdown?.trim()) eligible = true;
+      continue;
+    }
+    if (item.type === 'text') {
+      if (item.text.trim().length > 0) eligible = true;
+      continue;
+    }
+    if (item.type === 'plan' && item.entries?.length) {
+      eligible = true;
+    }
+  }
+
+  return { eligible, rawToolContentOmitted };
+}
+
 /** Bounded O(1)-memory replay builder for cross-agent session handovers. */
-function createAgentSwitchReplayBuilder(options: AgentSwitchReplayOptions) {
+function createAgentSwitchReplayBuilder(
+  options: AgentSwitchReplayOptions,
+  seed?: PreSwitchReplaySeed
+) {
   const maxChars = Math.max(0, Math.ceil(options.maxChars ?? DEFAULT_AGENT_SWITCH_MAX_CHARS));
   const maxSourceMessages = Math.max(
     1,
@@ -516,12 +571,102 @@ function createAgentSwitchReplayBuilder(options: AgentSwitchReplayOptions) {
     toolSlot: RawTextSlot | null;
   };
 
-  const rawPaths = new Map<string, PathKind>();
+  const rawPaths = seed ? new Map<string, PathKind>(seed.rawPaths) : new Map<string, PathKind>();
   const recentBuffer: CapturedEntry[] = [];
   let anchoredFirstUser: CapturedEntry | null = null;
-  let totalEligibleMessages = 0;
+  let totalEligibleMessages = seed?.totalEligibleMessages ?? 0;
   let reachedExcludeBoundary = false;
-  let rawToolContentOmitted = false;
+  let rawToolContentOmitted = seed?.rawToolContentOmitted ?? false;
+
+  const toRawSlot = (rawText: string, cap: number): RawTextSlot =>
+    rawText.length > EAGER_SPLIT_CAPTURE_THRESHOLD
+      ? captureRawForCap(rawText, cap)
+      : { kind: 'full', text: rawText };
+
+  const extractRawParts = (
+    entry: SessionHistoryInput,
+    collectToolMeta: boolean
+  ): { rawProse: string; rawTool: string } | null => {
+    if (entry.role !== 'user' && entry.role !== 'assistant') return null;
+    const proseParts: string[] = [];
+    const toolParts: string[] = [];
+
+    for (const item of (entry.items ?? []) as MessageContent[]) {
+      if (item.type === 'tool_call') {
+        if (collectToolMeta) {
+          for (const collected of collectPathsFromToolCall(item)) {
+            recordCollectedPath(rawPaths, collected.path, collected.kind);
+          }
+        }
+        const structuredParts: string[] = [];
+        const toolLabel = item.toolName || item.kind;
+        if (toolLabel) {
+          structuredParts.push(
+            `[Tool: ${toolLabel}${item.status === 'failed' ? ' (failed)' : ''}]`
+          );
+        }
+        if (collectToolMeta && item.title) rawToolContentOmitted = true;
+        for (const block of item.content ?? []) {
+          if (block.type === 'diff' && block.path) {
+            structuredParts.push(`[Diff: ${block.path}]`);
+          } else if (
+            collectToolMeta &&
+            (block.type === 'terminal_output' ||
+              block.type === 'terminal_command' ||
+              extractToolBlockText(block) !== null)
+          ) {
+            rawToolContentOmitted = true;
+          }
+        }
+        if (structuredParts.length > 0) toolParts.push(structuredParts.join('\n'));
+        continue;
+      }
+
+      if (item.type === 'proposed_plan') {
+        if (item.status !== 'cleared' && item.markdown?.trim()) {
+          proseParts.push(`[Proposed Plan]\n${item.markdown.trim()}`);
+        }
+        continue;
+      }
+
+      const text = extractTextFromItem(item, prosePass);
+      if (text && text.trim().length > 0) proseParts.push(text);
+    }
+
+    const rawProse = proseParts.join('\n\n');
+    const rawTool = toolParts.join('\n\n');
+    if (!rawProse && !rawTool) return null;
+    return { rawProse, rawTool };
+  };
+
+  const toCapturedEntry = (
+    entry: SessionHistoryInput,
+    seq: number,
+    built: { rawProse: string; rawTool: string }
+  ): CapturedEntry => ({
+    seq,
+    role: entry.role as 'user' | 'assistant',
+    proseSlot: built.rawProse ? toRawSlot(built.rawProse, perMessageMaxChars) : null,
+    toolSlot: built.rawTool ? toRawSlot(built.rawTool, toolCaptureCap) : null,
+  });
+
+  if (seed) {
+    for (const rec of seed.recentEntries) {
+      const built = extractRawParts(rec.entry, false);
+      if (!built) continue;
+      const captured = toCapturedEntry(rec.entry, rec.seq, built);
+      if (seed.anchoredFirstUser && rec.seq === seed.anchoredFirstUser.seq) {
+        anchoredFirstUser = captured;
+      }
+      recentBuffer.push(captured);
+    }
+    if (seed.anchoredFirstUser && !anchoredFirstUser) {
+      const built = extractRawParts(seed.anchoredFirstUser.entry, false);
+      if (built) {
+        anchoredFirstUser = toCapturedEntry(seed.anchoredFirstUser.entry, seed.anchoredFirstUser.seq, built);
+      }
+    }
+  }
 
   return {
     add(entry: SessionHistoryInput): void {
@@ -530,61 +675,11 @@ function createAgentSwitchReplayBuilder(options: AgentSwitchReplayOptions) {
         reachedExcludeBoundary = true;
         return;
       }
-      if (entry.role !== 'user' && entry.role !== 'assistant') return;
-
-      const proseParts: string[] = [];
-      const toolParts: string[] = [];
-
-      for (const item of (entry.items ?? []) as MessageContent[]) {
-        if (item.type === 'tool_call') {
-          for (const collected of collectPathsFromToolCall(item)) {
-            recordCollectedPath(rawPaths, collected.path, collected.kind);
-          }
-          const structuredParts: string[] = [];
-          const toolLabel = item.toolName || item.kind;
-          if (toolLabel) {
-            structuredParts.push(
-              `[Tool: ${toolLabel}${item.status === 'failed' ? ' (failed)' : ''}]`
-            );
-          }
-          if (item.title) rawToolContentOmitted = true;
-          for (const block of item.content ?? []) {
-            if (block.type === 'diff' && block.path) {
-              structuredParts.push(`[Diff: ${block.path}]`);
-            } else if (
-              block.type === 'terminal_output' ||
-              block.type === 'terminal_command' ||
-              extractToolBlockText(block) !== null
-            ) {
-              rawToolContentOmitted = true;
-            }
-          }
-          if (structuredParts.length > 0) toolParts.push(structuredParts.join('\n'));
-          continue;
-        }
-
-        if (item.type === 'proposed_plan') {
-          if (item.status !== 'cleared' && item.markdown?.trim()) {
-            proseParts.push(`[Proposed Plan]\n${item.markdown.trim()}`);
-          }
-          continue;
-        }
-
-        const text = extractTextFromItem(item, prosePass);
-        if (text && text.trim().length > 0) proseParts.push(text);
-      }
-
-      const rawProse = proseParts.join('\n\n');
-      const rawTool = toolParts.join('\n\n');
-      if (!rawProse && !rawTool) return;
+      const built = extractRawParts(entry, true);
+      if (!built) return;
 
       totalEligibleMessages += 1;
-      const captured: CapturedEntry = {
-        seq: totalEligibleMessages,
-        role: entry.role,
-        proseSlot: rawProse ? captureRawForCap(rawProse, perMessageMaxChars) : null,
-        toolSlot: rawTool ? captureRawForCap(rawTool, toolCaptureCap) : null,
-      };
+      const captured = toCapturedEntry(entry, totalEligibleMessages, built);
       if (!anchoredFirstUser && entry.role === 'user') anchoredFirstUser = captured;
       recentBuffer.push(captured);
       if (recentBuffer.length > maxSourceMessages) recentBuffer.shift();
@@ -663,14 +758,13 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
     return createAgentSwitchReplayBuilder(options);
   }
 
-  const sanitizedBuilder = createAgentSwitchReplayBuilder({
-    excludeTurnId: options.excludeTurnId,
-    ...(options.maxChars !== undefined ? { maxChars: options.maxChars } : {}),
-    mode: 'agent_switch',
-    includeMessagesOmitted: false,
-  });
+  let sanitizedBuilder: ReturnType<typeof createAgentSwitchReplayBuilder> | null = null;
   let sawAgentSwitch = false;
   let reachedExclude = false;
+  let preSwitchEligibleCount = 0;
+  let preSwitchRawToolOmitted = false;
+  let preSwitchAnchoredFirstUser: { seq: number; entry: SessionHistoryInput } | null = null;
+  const preSwitchRecent: Array<{ seq: number; entry: SessionHistoryInput }> = [];
 
   const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
   const terminalTailChars = options.terminalTailChars ?? DEFAULT_TERMINAL_TAIL_CHARS;
@@ -702,24 +796,54 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
   return {
     add(entry: SessionHistoryInput): void {
       if (sawAgentSwitch) {
-        sanitizedBuilder.add(entry);
+        sanitizedBuilder!.add(entry);
         return;
       }
       if (isReplayEntryExcluded(entry, options.excludeTurnId)) {
         reachedExclude = true;
-        sanitizedBuilder.add(entry);
         return;
       }
       if (isAgentSwitchedEntry(entry)) {
         if (!reachedExclude) {
           sawAgentSwitch = true;
+          sanitizedBuilder = createAgentSwitchReplayBuilder(
+            {
+              excludeTurnId: options.excludeTurnId,
+              ...(options.maxChars !== undefined ? { maxChars: options.maxChars } : {}),
+              mode: 'agent_switch',
+              includeMessagesOmitted: false,
+            },
+            {
+              rawPaths: paths,
+              totalEligibleMessages: preSwitchEligibleCount,
+              rawToolContentOmitted: preSwitchRawToolOmitted,
+              anchoredFirstUser: preSwitchAnchoredFirstUser,
+              recentEntries: preSwitchRecent,
+            }
+          );
           candidates.length = 0;
           paths.clear();
+          preSwitchRecent.length = 0;
+          preSwitchAnchoredFirstUser = null;
         }
         return;
       }
-      sanitizedBuilder.add(entry);
       if (entry.role === 'system') return;
+      if (entry.role === 'user' || entry.role === 'assistant') {
+        const info = inspectPreSwitchEntry(entry);
+        if (info.rawToolContentOmitted) preSwitchRawToolOmitted = true;
+        if (info.eligible) {
+          preSwitchEligibleCount += 1;
+          const item = { seq: preSwitchEligibleCount, entry };
+          if (!preSwitchAnchoredFirstUser && entry.role === 'user') {
+            preSwitchAnchoredFirstUser = item;
+          }
+          preSwitchRecent.push(item);
+          if (preSwitchRecent.length > DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES) {
+            preSwitchRecent.shift();
+          }
+        }
+      }
       for (const item of entry.items ?? []) {
         if (item.type === 'tool_call') {
           for (const collected of collectPathsFromToolCall(item)) {
@@ -745,7 +869,7 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
 
     finish(): ReplayPromptResult {
       if (sawAgentSwitch) {
-        return sanitizedBuilder.finish();
+        return sanitizedBuilder!.finish();
       }
       const { footer } = formatFilesReferencedFooter(paths, {
         order: ['read', 'edit', 'other'],

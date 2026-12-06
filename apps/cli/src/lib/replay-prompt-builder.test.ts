@@ -1167,5 +1167,184 @@ describe('buildReplayPromptFromHistory', () => {
         }
       }
     });
+
+    it('redacts order-independent HAR headers, quoted/commented YAML blocks, full bare Authorization fields, fallback expressions, and array split boundaries', () => {
+      const secretMarkers = [
+        'harValueFirstSecret',
+        'harSiblingSecret',
+        'harEscapedFirstSecret',
+        'QUOTED_YAML_L1',
+        'QUOTED_YAML_L2',
+        'SINGLE_YAML_L1',
+        'SINGLE_YAML_L2',
+        'RAILS_TOK_1',
+        'RAILS_NONCE_2',
+        'tok_0123456789abcdefghij',
+        'EXTRA_AUTH_PARAM',
+        'leaked_val',
+        'custom_sec_1',
+        'custom_sec_2',
+        'RAW_HEADER_TOKEN_123456',
+        'RAW_X_API_KEY_123456',
+        'shell_default_secret',
+        'unquoted_default_secret',
+        'sh1',
+        'bearer_default_secret',
+        'tpl_fallback_secret',
+        'py_env_fallback_secret',
+        'py_short',
+        'js_or_fallback_secret',
+        'js_nullish_secret',
+        'jinja_fallback_secret',
+      ];
+      const payload = [
+        'HAR reversed: {"value": "harValueFirstSecret", "name": "X-API-Key"}',
+        'HAR sibling: {"value": "harSiblingSecret", "enabled": true, "key": "Authorization"}',
+        'HAR escaped: "{\\"value\\":\\"harEscapedFirstSecret\\",\\"name\\":\\"X-API-Key\\"}"',
+        '"private_key": |- # prod key\n  QUOTED_YAML_L1\n  QUOTED_YAML_L2\nsafe_after_quoted: ok',
+        "'api_secret': >2+ # folded\n  SINGLE_YAML_L1\n  SINGLE_YAML_L2\nsafe_after_single: ok",
+        'Authorization: Token token="RAILS_TOK_1", nonce="RAILS_NONCE_2"',
+        'Authorization: Bearer tok_0123456789abcdefghij EXTRA_AUTH_PARAM=leaked_val',
+        'Authorization: CustomScheme param1=custom_sec_1 param2=custom_sec_2',
+        'Headers: Authorization: Token RAW_HEADER_TOKEN_123456 X-API-Key: RAW_X_API_KEY_123456',
+        'Authorization: required for admin endpoints',
+        'API_KEY="${API_KEY:-shell_default_secret}"',
+        'API_KEY=${API_KEY:=unquoted_default_secret}',
+        'API_KEY=${A:-sh1}',
+        '{"Authorization": "Bearer ${TOKEN:-bearer_default_secret}"}',
+        'apiKey: `${process.env.API_KEY || "tpl_fallback_secret"}`',
+        'api_key = os.environ.get("API_KEY", "py_env_fallback_secret")',
+        'api_key = os.getenv("API_KEY", "py_short")',
+        'apiKey = process.env.API_KEY || "js_or_fallback_secret"',
+        "apiKey = process.env.API_KEY ?? 'js_nullish_secret'",
+        '{"api_key": "{{ env.API_KEY | default(\'jinja_fallback_secret\') }}"}',
+        'Safe refs: OPENAI_API_KEY=${MY_LOCAL_ENV_VAR} API_KEY=os.environ["API_KEY"] AUTH_KEY=os.environ.get("API_KEY") BOT_TOKEN=os.getenv("API_KEY") apiKey=process.env.API_KEY || process.env.FALLBACK_KEY {"api_key": "{{ secrets.API_KEY }}"}',
+      ].join('\n');
+
+      for (const res of runBothCrossProviderModes([msg('u-r15-edge', 'user', payload)])) {
+        for (const marker of secretMarkers) {
+          expect(res.promptText).not.toContain(marker);
+        }
+        expect(res.promptText).toContain('safe_after_quoted: ok');
+        expect(res.promptText).toContain('safe_after_single: ok');
+        expect(res.promptText).toContain('Authorization: Token *** X-API-Key: ***');
+        expect(res.promptText).toContain('Authorization: required for admin endpoints');
+        expect(res.promptText).toContain('OPENAI_API_KEY=${MY_LOCAL_ENV_VAR}');
+        expect(res.promptText).toContain('API_KEY=os.environ["API_KEY"]');
+        expect(res.promptText).toContain('AUTH_KEY=os.environ.get("API_KEY")');
+        expect(res.promptText).toContain('BOT_TOKEN=os.getenv("API_KEY")');
+        expect(res.promptText).toContain('apiKey=process.env.API_KEY || process.env.FALLBACK_KEY');
+        expect(res.promptText).toContain('{"api_key": "{{ secrets.API_KEY }}"}');
+      }
+
+      const envArrayBody = Array.from({ length: 3_500 }, (_, idx) => `"$SAFE_ENV_${idx}"`).join(
+        ', '
+      );
+      const splitCases = [
+        `HEAD_TAG\n{"value": "HEAD_HAR_FIRST_SECRET\n${'x '.repeat(40_000)}\nTAIL_HAR_FIRST_SECRET", "enabled": true, "name": "X-API-Key"}\nTAIL_SAFE`,
+        `HEAD_TAG\n"private_key": |- # huge prod key\n  HEAD_QUOTED_YAML_SECRET\n${'  LINE_YAML_SECRET\n'.repeat(5_000)}  TAIL_QUOTED_YAML_SECRET\nsafe: TAIL_SAFE`,
+        `HEAD_TAG\n{"X-API-Key": [${envArrayBody}, "ARRAY_TAIL_LEAK_SECRET"], "after": "TAIL_SAFE"}`,
+        `HEAD_TAG\n{"X-API-Key": [${envArrayBody}, "ARRAY_UNCLOSED_LEAK_SECRET`,
+      ];
+      const splitForbidden = [
+        'HEAD_HAR_FIRST_SECRET',
+        'TAIL_HAR_FIRST_SECRET',
+        'HEAD_QUOTED_YAML_SECRET',
+        'LINE_YAML_SECRET',
+        'TAIL_QUOTED_YAML_SECRET',
+        'ARRAY_TAIL_LEAK_SECRET',
+        'ARRAY_UNCLOSED_LEAK_SECRET',
+      ];
+      for (const hugeCase of splitCases) {
+        for (const splitResult of runBothCrossProviderModes([
+          msg('u-r15-split', 'user', hugeCase),
+        ])) {
+          expect(splitResult.promptText).toContain('HEAD_TAG');
+          if (hugeCase.includes('TAIL_SAFE')) {
+            expect(splitResult.promptText).toContain('TAIL_SAFE');
+          }
+          for (const leaked of splitForbidden) {
+            expect(splitResult.promptText).not.toContain(leaked);
+          }
+          expect(splitResult.stats.truncated).toBe(true);
+        }
+      }
+    });
+
+    it('keeps linear performance on single-line/PEM inputs and produces identical output for lazy pre-switch resume across >256 messages', () => {
+      const longSingleLine = Array.from(
+        { length: 5_000 },
+        (_, k) => `password=val_${k}_0123456789`
+      ).join(' ');
+      const repeatedUnclosedPems = '-----BEGIN PRIVATE KEY----- '.repeat(5_000);
+      for (const res of runBothCrossProviderModes([
+        msg('u-perf-line', 'user', `START_LINE\n${longSingleLine}`),
+        msg('u-perf-pems', 'user', `START_PEM\n${repeatedUnclosedPems}`),
+      ])) {
+        expect(res.promptText).toContain('START_LINE');
+        expect(res.promptText).toContain('START_PEM');
+        expect(res.promptText).toContain('[REDACTED PRIVATE KEY]');
+        expect(res.promptText).not.toContain('val_4999_0123456789');
+        expect(res.promptText).not.toContain('BEGIN PRIVATE KEY');
+        expect(res.stats.truncated).toBe(true);
+      }
+
+      const preSwitchHistory: SessionHistoryInput[] = [
+        {
+          id: 'u-early',
+          role: 'user',
+          timestamp: '2026-10-01T00:00:00Z',
+          fileDiff: [],
+          items: [
+            { type: 'text', text: 'EARLY_ANCHOR {"X-API-Key": "earlySecret0123"}' },
+            {
+              type: 'tool_call',
+              toolCallId: 'tc-early',
+              kind: 'read',
+              toolName: 'Read',
+              status: 'completed',
+              locations: [{ path: '/tmp/early-spec.ts' }],
+              content: [],
+            },
+          ],
+        },
+        msg('u-evicted-big', 'user', `EVICTED_HEAD\n${'x '.repeat(35_000)}\nEVICTED_TAIL`),
+      ];
+      for (let idx = 0; idx < 265; idx += 1) {
+        preSwitchHistory.push(
+          msg(`u-fill-${idx}`, idx % 2 === 0 ? 'assistant' : 'user', `Turn ${idx}`)
+        );
+      }
+      const postSwitch = [
+        msg('u-after-1', 'assistant', 'Post-switch {"Authorization": "Bearer post_tok_123"}'),
+        msg('u-next', 'user', 'Next turn'),
+      ];
+      const fullHistory: SessionHistoryInput[] = [
+        ...preSwitchHistory,
+        switchBoundary,
+        ...postSwitch,
+      ];
+
+      const switchRes = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        excludeTurnId: 'u-next',
+        history: fullHistory,
+      });
+      const resumeRes = buildReplayPromptFromHistory({
+        excludeTurnId: 'u-next',
+        history: fullHistory,
+      });
+
+      expect(resumeRes.promptText).toBe(switchRes.promptText);
+      expect(resumeRes.stats.pathsCount).toBe(switchRes.stats.pathsCount);
+      expect(resumeRes.stats.messagesIncluded).toBe(switchRes.stats.messagesIncluded);
+      expect(resumeRes.stats.truncated).toBe(switchRes.stats.truncated);
+      expect(resumeRes.stats.terminalOmitted).toBe(switchRes.stats.terminalOmitted);
+      expect(resumeRes.promptText).toContain('EARLY_ANCHOR');
+      expect(resumeRes.promptText).toContain('/tmp/early-spec.ts');
+      expect(resumeRes.promptText).not.toContain('earlySecret0123');
+      expect(resumeRes.promptText).not.toContain('post_tok_123');
+      expect(resumeRes.promptText).not.toContain('EVICTED_HEAD');
+    });
   });
 });

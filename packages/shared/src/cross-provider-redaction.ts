@@ -112,8 +112,16 @@ function matchPrivateKeyMarkerAt(
   start: number
 ): { start: number; end: number } | null {
   const labelStart = start + prefix.length;
-  const tailStart = text.indexOf(PRIVATE_KEY_MARKER_TAIL, labelStart);
-  if (tailStart < 0 || tailStart - labelStart > MAX_PRIVATE_KEY_LABEL_LEN) {
+  const maxEnd = Math.min(
+    text.length,
+    labelStart + MAX_PRIVATE_KEY_LABEL_LEN + PRIVATE_KEY_MARKER_TAIL.length
+  );
+  const relTailStart = text.slice(labelStart, maxEnd).indexOf(PRIVATE_KEY_MARKER_TAIL);
+  if (relTailStart < 0) {
+    return null;
+  }
+  const tailStart = labelStart + relTailStart;
+  if (tailStart - labelStart > MAX_PRIVATE_KEY_LABEL_LEN) {
     return null;
   }
   for (let i = labelStart; i < tailStart; i += 1) {
@@ -140,6 +148,25 @@ function findPrivateKeyMarker(
     cursor = start + prefix.length;
   }
   return null;
+}
+
+function redactClosedPrivateKeyPems(text: string): string {
+  let begin = findPrivateKeyMarker(text, 'BEGIN', 0);
+  if (!begin) return text;
+
+  let chunks: string[] | null = null;
+  let copiedUpTo = 0;
+  while (begin) {
+    const end = findPrivateKeyMarker(text, 'END', begin.end);
+    if (!end) break;
+    chunks ??= [];
+    chunks.push(text.slice(copiedUpTo, begin.start), '[REDACTED PRIVATE KEY]');
+    copiedUpTo = end.end;
+    begin = findPrivateKeyMarker(text, 'BEGIN', copiedUpTo);
+  }
+  if (!chunks) return text;
+  chunks.push(text.slice(copiedUpTo));
+  return chunks.join('');
 }
 
 function isOffsetInsideOpenPrivateKeyPem(text: string, offset: number): boolean {
@@ -582,14 +609,46 @@ const UNQUOTED_STOP_CODES = new Set([
   0x22, 0x27, 0x60, 0x3c, 0x3e, 0x29, 0x2c, 0x3b, 0x5d, 0x7d,
 ]);
 
-const SAFE_CODE_REF_RE =
-  /^(?:(?:Bearer|Basic|Token|Api[-_]?Key|Bot)\s+)?(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}\r\n]+\}|(?:process\.env|import\.meta\.env|env|config)\.[A-Za-z0-9_.[\]'"-]+|os\.(?:environ(?:\[[^\]\r\n]+\]|\.get\([^)\r\n]+\))|getenv\([^)\r\n]+\))|(?:vault:|op:\/\/)[^\s\r\n]+|\{\{[^}\r\n]+\}\}|<[A-Za-z][A-Za-z0-9_.:-]{1,63}>|%[A-Za-z_][A-Za-z0-9_]*%)$/i;
+const HTTP_SIBLING_HEADER_NAMES = new Set([
+  'host',
+  'accept',
+  'origin',
+  'referer',
+  'connection',
+  'date',
+  'expect',
+  'from',
+  'pragma',
+  'range',
+  'te',
+  'trailer',
+  'upgrade',
+  'via',
+  'warning',
+  'forwarded',
+  'location',
+  'server',
+  'allow',
+  'etag',
+  'expires',
+  'link',
+]);
 
-const ALREADY_REDACTED_VALUE_RE =
-  /^(?:(?:Bearer|Basic|Token|Api[-_]?Key|Bot)\s+)?(?:[A-Za-z0-9._-]{0,24}\*{3}|\[REDACTED[^\]\r\n]*\])$/i;
+const AUTH_SCHEME_PREFIX_RE = /^(?:Bearer|Basic|Token|Api[-_]?Key|Bot)\s+/i;
 
-const OS_ENV_CALL_PREFIX_RE =
-  /^os\.(?:environ(?:\[[^\]\r\n]+\]|\.get\([^)\r\n]+\))|getenv\([^)\r\n]+\))/;
+const PURE_CODE_REF_RE =
+  /^(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*|(?:process\.env|import\.meta\.env|env|secrets|config)\[(?:"[A-Za-z_][A-Za-z0-9_.-]*"|'[A-Za-z_][A-Za-z0-9_.-]*')\])[ \t]*\}|(?:process\.env|import\.meta\.env|env|config)(?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:"[A-Za-z_][A-Za-z0-9_.-]*"|'[A-Za-z_][A-Za-z0-9_.-]*')\])+|os\.(?:environ(?:\[[ \t]*(?:"[A-Za-z_][A-Za-z0-9_.-]*"|'[A-Za-z_][A-Za-z0-9_.-]*')[ \t]*\]|\.get\([ \t]*(?:"[A-Za-z_][A-Za-z0-9_.-]*"|'[A-Za-z_][A-Za-z0-9_.-]*')[ \t]*\))|getenv\([ \t]*(?:"[A-Za-z_][A-Za-z0-9_.-]*"|'[A-Za-z_][A-Za-z0-9_.-]*')[ \t]*\))|(?:vault:|op:\/\/)[A-Za-z0-9_./#@:-]+|\{\{[ \t]*[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*[ \t]*\}\}|<[A-Z][A-Z0-9_ -]{1,40}>|%[A-Za-z_][A-Za-z0-9_]*%)$/;
+
+const ALREADY_REDACTED_VALUE_RE = /^(?:[A-Za-z0-9._-]{0,24}\*{3}|\[REDACTED[^\]\r\n]*\])$/i;
+
+const OS_ENV_CALL_START_RE = /^os\.(?:environ(?:\[|\.get\()|getenv\()/;
+
+const JS_INDEX_LOOKUP_START_RE = /^(?:process\.env|import\.meta\.env|env|config)\[/;
+
+type SensitiveScanResult = {
+  readonly redactions: SensitiveValueSpan[];
+  readonly splitGuards: SensitiveValueSpan[];
+};
 
 function isAsciiLetter(code: number): boolean {
   return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
@@ -714,11 +773,39 @@ function classifySensitiveKey(rawKey: string): SensitiveKeyKind | null {
   return null;
 }
 
+function stripAuthSchemePrefix(val: string): string {
+  const m = val.match(AUTH_SCHEME_PREFIX_RE);
+  return m ? val.slice(m[0].length) : val;
+}
+
+function isPureCodeRef(val: string): boolean {
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  const body = stripAuthSchemePrefix(trimmed);
+  return body.length > 0 && body.length <= 256 && PURE_CODE_REF_RE.test(body);
+}
+
+function isAlreadyRedactedValue(val: string): boolean {
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  const body = stripAuthSchemePrefix(trimmed);
+  return body.length > 0 && body.length <= 128 && ALREADY_REDACTED_VALUE_RE.test(body);
+}
+
+function isExplicitFallbackExpr(tok: string): boolean {
+  return (
+    tok.startsWith('${') ||
+    tok.startsWith('{{') ||
+    OS_ENV_CALL_START_RE.test(tok) ||
+    JS_INDEX_LOOKUP_START_RE.test(tok)
+  );
+}
+
 function shouldRedactQuotedValue(rawVal: string): boolean {
   const trimmed = rawVal.trim();
   if (!trimmed) return false;
-  if (trimmed.length <= 256 && SAFE_CODE_REF_RE.test(trimmed)) return false;
-  if (trimmed.length <= 128 && ALREADY_REDACTED_VALUE_RE.test(trimmed)) return false;
+  if (isPureCodeRef(trimmed)) return false;
+  if (isAlreadyRedactedValue(trimmed)) return false;
   return true;
 }
 
@@ -741,8 +828,9 @@ function hasDigitOrTokenSymbol(tok: string): boolean {
 
 function shouldRedactUnquotedToken(tok: string, isHeader: boolean): boolean {
   if (!tok) return false;
-  if (tok.length <= 256 && SAFE_CODE_REF_RE.test(tok)) return false;
-  if (tok.length <= 128 && ALREADY_REDACTED_VALUE_RE.test(tok)) return false;
+  if (isPureCodeRef(tok)) return false;
+  if (isAlreadyRedactedValue(tok)) return false;
+  if (isExplicitFallbackExpr(tok)) return true;
   if (UNQUOTED_NON_SECRET_LITERALS.has(tok.toLowerCase())) return false;
   if (tok.length >= 12) return true;
   return isHeader && tok.length >= 6 && hasDigitOrTokenSymbol(tok);
@@ -867,80 +955,6 @@ function parseKeyAt(text: string, i: number): ParsedKey | null {
   return null;
 }
 
-function matchQuotedToken(
-  text: string,
-  pos: number,
-  quoteStyle: 'escaped_double' | '"' | "'" | '`'
-): { value: string; end: number } | null {
-  if (quoteStyle === 'escaped_double') {
-    if (pos + 1 >= text.length || text.charCodeAt(pos) !== 0x5c || text.charCodeAt(pos + 1) !== 0x22) {
-      return null;
-    }
-    const start = pos + 2;
-    let cursor = start;
-    while (cursor < text.length && cursor - start <= MAX_SENSITIVE_KEY_LEN) {
-      if (
-        cursor + 1 < text.length &&
-        text.charCodeAt(cursor) === 0x5c &&
-        text.charCodeAt(cursor + 1) === 0x22
-      ) {
-        return { value: text.slice(start, cursor), end: cursor + 2 };
-      }
-      if (!isKeyBodyCode(text.charCodeAt(cursor))) return null;
-      cursor += 1;
-    }
-    return null;
-  }
-  const qCode = quoteStyle.charCodeAt(0);
-  if (pos >= text.length || text.charCodeAt(pos) !== qCode) return null;
-  const start = pos + 1;
-  let cursor = start;
-  while (cursor < text.length && cursor - start <= MAX_SENSITIVE_KEY_LEN) {
-    if (text.charCodeAt(cursor) === qCode) {
-      return { value: text.slice(start, cursor), end: cursor + 1 };
-    }
-    if (!isKeyBodyCode(text.charCodeAt(cursor))) return null;
-    cursor += 1;
-  }
-  return null;
-}
-
-function tryMatchHarValueColon(
-  text: string,
-  afterKey: number,
-  quoteStyle: QuoteStyle
-): { kind: SensitiveKeyKind; sepPos: number } | null {
-  if (quoteStyle === 'unquoted') return null;
-  const colon1 = skipWs(text, afterKey, true);
-  if (
-    colon1 >= text.length ||
-    text.charCodeAt(colon1) !== 0x3a ||
-    text.charCodeAt(colon1 + 1) === 0x3a
-  ) {
-    return null;
-  }
-  const val1Pos = skipWs(text, colon1 + 1, true);
-  const headerTok = matchQuotedToken(text, val1Pos, quoteStyle);
-  if (!headerTok) return null;
-  const headerKind = classifySensitiveKey(headerTok.value);
-  if (!headerKind) return null;
-
-  const commaPos = skipWs(text, headerTok.end, true);
-  if (commaPos >= text.length || text.charCodeAt(commaPos) !== 0x2c) return null;
-  const key2Pos = skipWs(text, commaPos + 1, true);
-  const key2Tok = matchQuotedToken(text, key2Pos, quoteStyle);
-  if (!key2Tok || key2Tok.value.toLowerCase() !== 'value') return null;
-  const colon2 = skipWs(text, key2Tok.end, true);
-  if (
-    colon2 >= text.length ||
-    text.charCodeAt(colon2) !== 0x3a ||
-    text.charCodeAt(colon2 + 1) === 0x3a
-  ) {
-    return null;
-  }
-  return { kind: headerKind, sepPos: colon2 };
-}
-
 function scanQuotedValue(
   text: string,
   pos: number,
@@ -1027,22 +1041,401 @@ function scanQuotedValue(
   };
 }
 
-function scanUnquotedTokenEnd(text: string, start: number, lineEnd: number): number {
-  const osPrefix = text.slice(start, Math.min(lineEnd, start + 256)).match(OS_ENV_CALL_PREFIX_RE);
-  if (osPrefix) {
-    const afterOs = start + osPrefix[0].length;
+function readHarFieldKey(
+  text: string,
+  pos: number,
+  isEscaped: boolean
+): { value: string; end: number } | null {
+  if (isEscaped) {
+    if (pos + 1 >= text.length || text.charCodeAt(pos) !== 0x5c || text.charCodeAt(pos + 1) !== 0x22) {
+      return null;
+    }
+    const start = pos + 2;
+    let cursor = start;
+    while (cursor < text.length && cursor - start <= MAX_SENSITIVE_KEY_LEN) {
+      const code = text.charCodeAt(cursor);
+      if (
+        cursor + 1 < text.length &&
+        code === 0x5c &&
+        text.charCodeAt(cursor + 1) === 0x22
+      ) {
+        return cursor > start ? { value: text.slice(start, cursor), end: cursor + 2 } : null;
+      }
+      if (code === 0x0a || code === 0x0d || code === 0x7b || code === 0x5b || code === 0x5c || code === 0x22) {
+        return null;
+      }
+      cursor += 1;
+    }
+    return null;
+  }
+  if (pos >= text.length) return null;
+  const qCode = text.charCodeAt(pos);
+  if (qCode !== 0x22 && qCode !== 0x27) return null;
+  const start = pos + 1;
+  let cursor = start;
+  while (cursor < text.length && cursor - start <= MAX_SENSITIVE_KEY_LEN) {
+    const code = text.charCodeAt(cursor);
+    if (code === qCode) {
+      return cursor > start ? { value: text.slice(start, cursor), end: cursor + 1 } : null;
+    }
+    if (code === 0x0a || code === 0x0d || code === 0x7b || code === 0x5b || code === 0x5c) {
+      return null;
+    }
+    cursor += 1;
+  }
+  return null;
+}
+
+function readHarQuotedHeaderName(
+  text: string,
+  pos: number,
+  isEscaped: boolean
+): { value: string; end: number } | null {
+  const tok = readHarFieldKey(text, pos, isEscaped);
+  if (!tok || !isAsciiLetter(tok.value.charCodeAt(0))) return null;
+  for (let idx = 1; idx < tok.value.length; idx += 1) {
+    if (!isKeyBodyCode(tok.value.charCodeAt(idx))) return null;
+  }
+  return tok;
+}
+
+function scanHarFlatPrimitive(text: string, pos: number): number {
+  let cursor = pos;
+  while (cursor < text.length) {
+    const code = text.charCodeAt(cursor);
+    if (isWhitespaceCode(code) || code === 0x2c || code === 0x7d || code === 0x5d) break;
+    if (code === 0x7b || code === 0x5b || code === 0x22 || code === 0x27 || code === 0x60) {
+      return pos;
+    }
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function findFirstNestCode(text: string, start: number, end: number): number {
+  for (let pos = start; pos < end; pos += 1) {
+    const code = text.charCodeAt(pos);
+    if (code === 0x7b || code === 0x5b) return pos;
+  }
+  return -1;
+}
+
+type HarScanCursor = { normal: number; escaped: number };
+
+function tryScanHarHeaderObject(
+  text: string,
+  openBracePos: number,
+  harCursors: HarScanCursor,
+  redactions: SensitiveValueSpan[],
+  splitGuards: SensitiveValueSpan[]
+): number | null {
+  const firstNonWs = skipWs(text, openBracePos + 1, true);
+  if (firstNonWs >= text.length) return null;
+
+  const isEscaped =
+    text.charCodeAt(firstNonWs) === 0x5c &&
+    firstNonWs + 1 < text.length &&
+    text.charCodeAt(firstNonWs + 1) === 0x22;
+  const firstCode = text.charCodeAt(firstNonWs);
+  if (!isEscaped && firstCode !== 0x22 && firstCode !== 0x27) {
+    return null;
+  }
+  if (isEscaped && openBracePos < harCursors.escaped) return null;
+  if (!isEscaped && openBracePos < harCursors.normal) return null;
+
+  const markScanned = (pos: number): void => {
+    if (isEscaped) {
+      if (pos > harCursors.escaped) harCursors.escaped = pos;
+    } else if (pos > harCursors.normal) {
+      harCursors.normal = pos;
+    }
+  };
+
+  let cursor = firstNonWs;
+  let fieldsScanned = 0;
+  let nameKind: SensitiveKeyKind | null = null;
+  let hasUnclosedValue = false;
+  let closeBrace = -1;
+  const valueEntries: Array<{
+    readonly valueStart: number;
+    readonly valueEnd: number;
+    readonly closingEnd: number;
+    readonly shouldRedact: boolean;
+  }> = [];
+
+  while (fieldsScanned < 16) {
+    cursor = skipWs(text, cursor, true);
+    if (cursor >= text.length) break;
+    if (text.charCodeAt(cursor) === 0x7d) {
+      closeBrace = cursor;
+      break;
+    }
+
+    const fieldTok = readHarFieldKey(text, cursor, isEscaped);
+    if (!fieldTok) {
+      markScanned(cursor);
+      return null;
+    }
+    if (classifySensitiveKey(fieldTok.value) !== null) {
+      markScanned(fieldTok.end);
+      return null;
+    }
+
+    const colonPos = skipWs(text, fieldTok.end, true);
     if (
-      afterOs >= lineEnd ||
-      isWhitespaceCode(text.charCodeAt(afterOs)) ||
-      UNQUOTED_STOP_CODES.has(text.charCodeAt(afterOs))
+      colonPos >= text.length ||
+      text.charCodeAt(colonPos) !== 0x3a ||
+      text.charCodeAt(colonPos + 1) === 0x3a
     ) {
-      return afterOs;
+      markScanned(fieldTok.end);
+      return null;
+    }
+    const valPos = skipWs(text, colonPos + 1, true);
+    if (valPos >= text.length) {
+      cursor = valPos;
+      break;
+    }
+
+    const lowerField = fieldTok.value.toLowerCase();
+    if (lowerField === 'name' || lowerField === 'key' || lowerField === 'header') {
+      const hdr = readHarQuotedHeaderName(text, valPos, isEscaped);
+      if (!hdr) {
+        markScanned(valPos);
+        return null;
+      }
+      const cls = classifySensitiveKey(hdr.value);
+      if (cls !== null) nameKind = cls;
+      cursor = hdr.end;
+    } else if (lowerField === 'value') {
+      const q = scanQuotedValue(text, valPos, isEscaped);
+      if (q) {
+        const shouldRedact =
+          !q.closed || shouldRedactQuotedValue(text.slice(q.valueStart, q.valueEnd));
+        valueEntries.push({
+          valueStart: q.valueStart,
+          valueEnd: q.valueEnd,
+          closingEnd: q.closingEnd,
+          shouldRedact,
+        });
+        if (!q.closed) {
+          hasUnclosedValue = true;
+          cursor = text.length;
+          break;
+        }
+        cursor = q.closingEnd;
+      } else if (text.charCodeAt(valPos) === 0x5b) {
+        let scan = valPos + 1;
+        let arrEnded = false;
+        while (scan < text.length) {
+          scan = skipWs(text, scan, true);
+          if (scan >= text.length) {
+            hasUnclosedValue = true;
+            cursor = text.length;
+            arrEnded = true;
+            break;
+          }
+          if (text.charCodeAt(scan) === 0x5d) {
+            cursor = scan + 1;
+            arrEnded = true;
+            break;
+          }
+          const elem = scanQuotedValue(text, scan, isEscaped);
+          if (elem) {
+            const elemRedact =
+              !elem.closed || shouldRedactQuotedValue(text.slice(elem.valueStart, elem.valueEnd));
+            valueEntries.push({
+              valueStart: elem.valueStart,
+              valueEnd: elem.valueEnd,
+              closingEnd: elem.closingEnd,
+              shouldRedact: elemRedact,
+            });
+            if (!elem.closed) {
+              hasUnclosedValue = true;
+              cursor = text.length;
+              arrEnded = true;
+              break;
+            }
+            scan = skipWs(text, elem.closingEnd, true);
+          } else {
+            const primEnd = scanHarFlatPrimitive(text, scan);
+            if (primEnd <= scan) {
+              markScanned(scan);
+              return null;
+            }
+            scan = skipWs(text, primEnd, true);
+          }
+          if (scan < text.length && text.charCodeAt(scan) === 0x2c) {
+            scan += 1;
+            continue;
+          }
+          if (scan < text.length && text.charCodeAt(scan) === 0x5d) {
+            cursor = scan + 1;
+            arrEnded = true;
+            break;
+          }
+          if (scan >= text.length) {
+            hasUnclosedValue = true;
+            cursor = text.length;
+            arrEnded = true;
+            break;
+          }
+          markScanned(scan);
+          return null;
+        }
+        if (!arrEnded) {
+          hasUnclosedValue = true;
+          cursor = text.length;
+        }
+        if (hasUnclosedValue) break;
+      } else {
+        const primEnd = scanHarFlatPrimitive(text, valPos);
+        if (primEnd <= valPos) {
+          markScanned(valPos);
+          return null;
+        }
+        cursor = primEnd;
+      }
+    } else {
+      const sibQ = scanQuotedValue(text, valPos, isEscaped);
+      if (sibQ) {
+        if (!sibQ.closed) {
+          markScanned(valPos);
+          return null;
+        }
+        const nestPos = findFirstNestCode(text, sibQ.valueStart, sibQ.valueEnd);
+        if (nestPos >= 0) {
+          markScanned(nestPos);
+          return null;
+        }
+        cursor = sibQ.closingEnd;
+      } else {
+        const primEnd = scanHarFlatPrimitive(text, valPos);
+        if (primEnd <= valPos) {
+          markScanned(valPos);
+          return null;
+        }
+        cursor = primEnd;
+      }
+    }
+
+    fieldsScanned += 1;
+    cursor = skipWs(text, cursor, true);
+    if (cursor >= text.length) break;
+    const sep = text.charCodeAt(cursor);
+    if (sep === 0x2c) {
+      cursor += 1;
+      continue;
+    }
+    if (sep === 0x7d) {
+      closeBrace = cursor;
+      break;
+    }
+    markScanned(cursor);
+    return null;
+  }
+
+  const endPos = closeBrace >= 0 ? closeBrace + 1 : cursor;
+  markScanned(endPos);
+
+  if ((closeBrace >= 0 || (cursor >= text.length && nameKind !== null)) && nameKind !== null && valueEntries.length > 0) {
+    let anyRedacted = hasUnclosedValue;
+    for (const entry of valueEntries) {
+      if (entry.shouldRedact) {
+        anyRedacted = true;
+        redactions.push({
+          keyStart: openBracePos,
+          guardStart: openBracePos + 1,
+          valueStart: entry.valueStart,
+          valueEnd: entry.valueEnd,
+          closingEnd: entry.closingEnd,
+          isQuoted: true,
+        });
+      }
+    }
+    if (anyRedacted) {
+      const guardEnd = closeBrace >= 0 ? closeBrace + 1 : text.length;
+      splitGuards.push({
+        keyStart: openBracePos,
+        guardStart: openBracePos + 1,
+        valueStart: openBracePos + 1,
+        valueEnd: guardEnd,
+        closingEnd: guardEnd,
+        isQuoted: false,
+      });
+    }
+    return closeBrace >= 0 ? closeBrace + 1 : text.length;
+  }
+
+  return null;
+}
+
+function scanBalancedDelims(
+  text: string,
+  openPos: number,
+  openCode: number,
+  closeCode: number,
+  lineEnd: number
+): number {
+  let depth = 1;
+  let scan = openPos + 1;
+  let inQuote = 0;
+  while (scan < lineEnd) {
+    const code = text.charCodeAt(scan);
+    if (inQuote !== 0) {
+      if (code === 0x5c) {
+        scan += 2;
+        continue;
+      }
+      if (code === inQuote) inQuote = 0;
+      scan += 1;
+      continue;
+    }
+    if (code === 0x22 || code === 0x27 || code === 0x60) {
+      inQuote = code;
+      scan += 1;
+      continue;
+    }
+    if (code === openCode) {
+      depth += 1;
+    } else if (code === closeCode) {
+      depth -= 1;
+      if (depth === 0) return scan + 1;
+    }
+    scan += 1;
+  }
+  return lineEnd;
+}
+
+function scanUnquotedTokenEnd(text: string, start: number, lineEnd: number): number {
+  let scan = start;
+  const maxProbe = Math.min(lineEnd, start + 32);
+  if (scan + 1 < lineEnd && text.charCodeAt(scan) === 0x24 && text.charCodeAt(scan + 1) === 0x7b) {
+    scan = scanBalancedDelims(text, scan + 1, 0x7b, 0x7d, lineEnd);
+  } else if (scan + 1 < lineEnd && text.charCodeAt(scan) === 0x7b && text.charCodeAt(scan + 1) === 0x7b) {
+    scan = scanBalancedDelims(text, scan, 0x7b, 0x7d, lineEnd);
+  } else {
+    const probe = text.slice(start, maxProbe);
+    const osMatch = probe.match(OS_ENV_CALL_START_RE);
+    if (osMatch) {
+      const openPos = start + osMatch[0].length - 1;
+      const openCode = text.charCodeAt(openPos);
+      scan = scanBalancedDelims(text, openPos, openCode, openCode === 0x5b ? 0x5d : 0x29, lineEnd);
+    } else {
+      const jsMatch = probe.match(JS_INDEX_LOOKUP_START_RE);
+      if (jsMatch) {
+        const openPos = start + jsMatch[0].length - 1;
+        scan = scanBalancedDelims(text, openPos, 0x5b, 0x5d, lineEnd);
+      }
     }
   }
-  let scan = start;
+
   while (scan < lineEnd) {
     const code = text.charCodeAt(scan);
     if (isWhitespaceCode(code) || UNQUOTED_STOP_CODES.has(code)) break;
+    if (code === 0x5b) {
+      scan = scanBalancedDelims(text, scan, 0x5b, 0x5d, lineEnd);
+      continue;
+    }
     scan += 1;
   }
   return scan;
@@ -1063,23 +1456,126 @@ function trimTrailingHorizontalWs(text: string, start: number, end: number): num
   return cursor;
 }
 
+function isHttpSiblingHeaderToken(tok: string): boolean {
+  if (tok.length < 3 || tok.charCodeAt(tok.length - 1) !== 0x3a) return false;
+  const name = tok.slice(0, -1);
+  if (!isAsciiLetter(name.charCodeAt(0))) return false;
+  let hasHyphen = false;
+  for (let idx = 1; idx < name.length; idx += 1) {
+    const code = name.charCodeAt(idx);
+    if (!isKeyBodyCode(code)) return false;
+    if (code === 0x2d) hasHyphen = true;
+  }
+  return (
+    hasHyphen ||
+    classifySensitiveKey(name) !== null ||
+    HTTP_SIBLING_HEADER_NAMES.has(name.toLowerCase())
+  );
+}
+
+function findBareHeaderFieldEnd(text: string, start: number, lineEnd: number): number {
+  let scan = start;
+  let inQuote = 0;
+  let tokenStart = -1;
+
+  while (scan <= lineEnd) {
+    const atEnd = scan === lineEnd;
+    const code = atEnd ? 0x20 : text.charCodeAt(scan);
+    if (!atEnd && inQuote !== 0) {
+      if (code === 0x5c) {
+        scan += 2;
+        continue;
+      }
+      if (code === inQuote) inQuote = 0;
+      scan += 1;
+      continue;
+    }
+    if (!atEnd && (code === 0x22 || code === 0x27)) {
+      if (tokenStart < 0) tokenStart = scan;
+      inQuote = code;
+      scan += 1;
+      continue;
+    }
+    if (atEnd || HORIZONTAL_WHITESPACE_CODES.has(code)) {
+      if (tokenStart >= 0) {
+        if (!atEnd && tokenStart > start && isHttpSiblingHeaderToken(text.slice(tokenStart, scan))) {
+          return tokenStart;
+        }
+        tokenStart = -1;
+      }
+    } else if (tokenStart < 0) {
+      tokenStart = scan;
+    }
+    if (atEnd) break;
+    scan += 1;
+  }
+  return lineEnd;
+}
+
+function hasAnySecretBareToken(text: string, start: number, end: number): boolean {
+  let cursor = skipWs(text, start, false);
+  while (cursor < end) {
+    let tokEnd = cursor;
+    while (tokEnd < end && !HORIZONTAL_WHITESPACE_CODES.has(text.charCodeAt(tokEnd))) {
+      tokEnd += 1;
+    }
+    const { value: tok } = trimTrailingUnmatchedDelimiters(text.slice(cursor, tokEnd));
+    if (
+      tok.includes('=') ||
+      tok.includes(':') ||
+      tok.includes('+') ||
+      tok.includes('/') ||
+      shouldRedactUnquotedToken(tok, true)
+    ) {
+      return true;
+    }
+    cursor = skipWs(text, tokEnd, false);
+  }
+  return false;
+}
+
+function isYamlBlockHeaderValid(text: string, v: number, lineEnd: number): boolean {
+  const ch = text.charCodeAt(v);
+  if (ch !== 0x7c && ch !== 0x3e) return false;
+
+  let p = v + 1;
+  let sawChomp = false;
+  let sawIndentDigit = false;
+  while (p < lineEnd) {
+    const code = text.charCodeAt(p);
+    if (!sawChomp && (code === 0x2b || code === 0x2d)) {
+      sawChomp = true;
+      p += 1;
+      continue;
+    }
+    if (!sawIndentDigit && code >= 0x31 && code <= 0x39) {
+      sawIndentDigit = true;
+      p += 1;
+      continue;
+    }
+    break;
+  }
+
+  let afterWs = p;
+  while (afterWs < lineEnd && HORIZONTAL_WHITESPACE_CODES.has(text.charCodeAt(afterWs))) {
+    afterWs += 1;
+  }
+  if (afterWs === lineEnd) return true;
+  return afterWs > p && text.charCodeAt(afterWs) === 0x23;
+}
+
 function tryScanYamlBlockScalar(
   text: string,
   v: number,
   keyStart: number,
-  guardStart: number
+  guardStart: number,
+  keyLineStart: number,
+  lineEnd: number,
+  nextLineStart: number
 ): { span: SensitiveValueSpan | null; nextIndex: number } | null {
-  if (v >= text.length) return null;
-  const ch = text.charCodeAt(v);
-  if (ch !== 0x7c && ch !== 0x3e) return null;
+  if (v >= lineEnd) return null;
+  if (!isYamlBlockHeaderValid(text, v, lineEnd)) return null;
 
-  const { lineEnd, nextLineStart } = findLineEnd(text, v);
-  const headerRest = text.slice(v, Math.min(lineEnd, v + 16));
-  if (!/^[|>](?:[+-]\d*|\d+[+-]?)?[ \t]*$/.test(headerRest)) {
-    return null;
-  }
-
-  const keyLineStart = text.lastIndexOf('\n', keyStart) + 1;
   let keyLineIndentEnd = keyLineStart;
   while (
     keyLineIndentEnd < keyStart &&
@@ -1111,9 +1607,7 @@ function tryScanYamlBlockScalar(
   }
   const bodySlice = text.slice(firstBodyLine, lastNonBlankBodyEnd).trim();
   const shouldRedact =
-    bodySlice.length > 0 &&
-    !(bodySlice.length <= 128 && ALREADY_REDACTED_VALUE_RE.test(bodySlice)) &&
-    !(bodySlice.length <= 256 && SAFE_CODE_REF_RE.test(bodySlice));
+    bodySlice.length > 0 && !isAlreadyRedactedValue(bodySlice) && !isPureCodeRef(bodySlice);
   return {
     span: shouldRedact
       ? {
@@ -1129,11 +1623,54 @@ function tryScanYamlBlockScalar(
   };
 }
 
-function findSensitiveAssignmentSpans(text: string): SensitiveValueSpan[] {
-  const spans: SensitiveValueSpan[] = [];
+function findSensitiveAssignmentSpans(text: string): SensitiveScanResult {
+  const redactions: SensitiveValueSpan[] = [];
+  const splitGuards: SensitiveValueSpan[] = [];
+  const harCursors: HarScanCursor = { normal: 0, escaped: 0 };
+  let cachedLineStart = 0;
+  let cachedLineEnd = -1;
+  let cachedNextLineStart = 0;
   let i = 0;
 
+  const pushBoth = (span: SensitiveValueSpan): void => {
+    redactions.push(span);
+    splitGuards.push(span);
+  };
+
+  const getLineBounds = (pos: number): { lineStart: number; lineEnd: number; nextLineStart: number } => {
+    if (pos >= cachedLineStart && cachedLineEnd >= 0 && pos <= cachedLineEnd) {
+      return {
+        lineStart: cachedLineStart,
+        lineEnd: cachedLineEnd,
+        nextLineStart: cachedNextLineStart,
+      };
+    }
+    if (cachedLineEnd >= 0 && pos === cachedNextLineStart) {
+      cachedLineStart = cachedNextLineStart;
+    } else if (pos < cachedLineStart || pos > cachedNextLineStart) {
+      cachedLineStart = pos === 0 ? 0 : text.lastIndexOf('\n', pos - 1) + 1;
+    }
+    const found = findLineEnd(text, pos);
+    cachedLineEnd = found.lineEnd;
+    cachedNextLineStart = found.nextLineStart;
+    return {
+      lineStart: cachedLineStart,
+      lineEnd: cachedLineEnd,
+      nextLineStart: cachedNextLineStart,
+    };
+  };
+
   while (i < text.length) {
+    if (text.charCodeAt(i) === 0x7b) {
+      const harNext = tryScanHarHeaderObject(text, i, harCursors, redactions, splitGuards);
+      if (harNext !== null) {
+        i = Math.max(i + 1, harNext);
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
     const parsed = parseKeyAt(text, i);
     if (!parsed) {
       i += 1;
@@ -1145,62 +1682,48 @@ function findSensitiveAssignmentSpans(text: string): SensitiveValueSpan[] {
     }
 
     const { rawKey, keyStart, afterKey, quoteStyle, inBracket, isCurlHeader, curlColonPos } = parsed;
-    let kind: SensitiveKeyKind | null = classifySensitiveKey(rawKey);
-    let sepPos = -1;
-    let keyWasQuoted = quoteStyle !== 'unquoted';
-
-    if (!kind && !isCurlHeader && !inBracket && quoteStyle !== 'unquoted') {
-      const lowerKey = rawKey.toLowerCase();
-      if (lowerKey === 'name' || lowerKey === 'key') {
-        const har = tryMatchHarValueColon(text, afterKey, quoteStyle);
-        if (har) {
-          kind = har.kind;
-          sepPos = har.sepPos;
-          keyWasQuoted = true;
-        }
-      }
-    }
-
+    const kind = classifySensitiveKey(rawKey);
     if (!kind) {
       i = Math.max(i + 1, afterKey);
       continue;
     }
 
-    if (sepPos < 0) {
-      if (isCurlHeader) {
-        sepPos = curlColonPos;
-      } else if (inBracket) {
-        if (afterKey >= text.length || text.charCodeAt(afterKey) !== 0x5d) {
-          i = Math.max(i + 1, afterKey);
-          continue;
-        }
-        const eqPos = skipWs(text, afterKey + 1, false);
-        if (
-          eqPos >= text.length ||
-          text.charCodeAt(eqPos) !== 0x3d ||
-          text.charCodeAt(eqPos + 1) === 0x3d ||
-          text.charCodeAt(eqPos + 1) === 0x3e
-        ) {
-          i = Math.max(i + 1, afterKey + 1);
-          continue;
-        }
-        sepPos = eqPos;
-      } else {
-        const candidate = skipWs(text, afterKey, keyWasQuoted);
-        if (candidate >= text.length) {
-          i = candidate;
-          continue;
-        }
-        const sepCode = text.charCodeAt(candidate);
-        const nextCode = candidate + 1 < text.length ? text.charCodeAt(candidate + 1) : 0;
-        const isColon = sepCode === 0x3a && nextCode !== 0x3a;
-        const isEquals = sepCode === 0x3d && nextCode !== 0x3d && nextCode !== 0x3e;
-        if (!isColon && !isEquals) {
-          i = Math.max(i + 1, afterKey);
-          continue;
-        }
-        sepPos = candidate;
+    const keyWasQuoted = quoteStyle !== 'unquoted';
+    let sepPos = -1;
+
+    if (isCurlHeader) {
+      sepPos = curlColonPos;
+    } else if (inBracket) {
+      if (afterKey >= text.length || text.charCodeAt(afterKey) !== 0x5d) {
+        i = Math.max(i + 1, afterKey);
+        continue;
       }
+      const eqPos = skipWs(text, afterKey + 1, false);
+      if (
+        eqPos >= text.length ||
+        text.charCodeAt(eqPos) !== 0x3d ||
+        text.charCodeAt(eqPos + 1) === 0x3d ||
+        text.charCodeAt(eqPos + 1) === 0x3e
+      ) {
+        i = Math.max(i + 1, afterKey + 1);
+        continue;
+      }
+      sepPos = eqPos;
+    } else {
+      const candidate = skipWs(text, afterKey, keyWasQuoted);
+      if (candidate >= text.length) {
+        i = candidate;
+        continue;
+      }
+      const sepCode = text.charCodeAt(candidate);
+      const nextCode = candidate + 1 < text.length ? text.charCodeAt(candidate + 1) : 0;
+      const isColon = sepCode === 0x3a && nextCode !== 0x3a;
+      const isEquals = sepCode === 0x3d && nextCode !== 0x3d && nextCode !== 0x3e;
+      if (!isColon && !isEquals) {
+        i = Math.max(i + 1, afterKey);
+        continue;
+      }
+      sepPos = candidate;
     }
 
     let guardStart = sepPos + 1;
@@ -1238,7 +1761,7 @@ function findSensitiveAssignmentSpans(text: string): SensitiveValueSpan[] {
       const valueEnd = closed ? scan : text.length;
       const closingEnd = closed ? scan + 1 : text.length;
       if (!closed || shouldRedactQuotedValue(text.slice(valCursor, valueEnd))) {
-        spans.push({
+        pushBoth({
           keyStart,
           guardStart,
           valueStart: valCursor,
@@ -1251,6 +1774,27 @@ function findSensitiveAssignmentSpans(text: string): SensitiveValueSpan[] {
       continue;
     }
 
+    if (quoteStyle !== 'escaped_double' && isColonSep) {
+      const vSameLine = skipWs(text, sepPos + 1, false);
+      if (vSameLine < text.length && (text.charCodeAt(vSameLine) === 0x7c || text.charCodeAt(vSameLine) === 0x3e)) {
+        const bounds = getLineBounds(keyStart);
+        const yamlBlock = tryScanYamlBlockScalar(
+          text,
+          vSameLine,
+          keyStart,
+          guardStart,
+          bounds.lineStart,
+          bounds.lineEnd,
+          bounds.nextLineStart
+        );
+        if (yamlBlock) {
+          if (yamlBlock.span) pushBoth(yamlBlock.span);
+          i = yamlBlock.nextIndex;
+          continue;
+        }
+      }
+    }
+
     const v = skipWs(text, sepPos + 1, keyWasQuoted);
     if (v >= text.length) {
       i = v;
@@ -1260,7 +1804,7 @@ function findSensitiveAssignmentSpans(text: string): SensitiveValueSpan[] {
     const quoted = scanQuotedValue(text, v, quoteStyle === 'escaped_double');
     if (quoted) {
       if (!quoted.closed || shouldRedactQuotedValue(text.slice(quoted.valueStart, quoted.valueEnd))) {
-        spans.push({
+        pushBoth({
           keyStart,
           guardStart,
           valueStart: quoted.valueStart,
@@ -1278,6 +1822,10 @@ function findSensitiveAssignmentSpans(text: string): SensitiveValueSpan[] {
       let arrGuardStart = guardStart;
       let scan = v + 1;
       let nextOuter = scan;
+      let hadArrayRedaction = false;
+      let arrayClosedCleanly = false;
+      const isHeaderField = kind === 'header_secret' || kind === 'authorization';
+
       while (scan < text.length) {
         scan = skipWs(text, scan, true);
         if (scan >= text.length) {
@@ -1286,150 +1834,253 @@ function findSensitiveAssignmentSpans(text: string): SensitiveValueSpan[] {
         }
         if (text.charCodeAt(scan) === 0x5d) {
           nextOuter = scan + 1;
+          arrayClosedCleanly = true;
           break;
         }
         const elem = scanQuotedValue(text, scan, quoteStyle === 'escaped_double');
-        if (!elem) {
-          nextOuter = scan;
-          break;
+        if (elem) {
+          if (!elem.closed) {
+            redactions.push({
+              keyStart: arrKeyStart,
+              guardStart: arrGuardStart,
+              valueStart: elem.valueStart,
+              valueEnd: text.length,
+              closingEnd: text.length,
+              isQuoted: true,
+            });
+            hadArrayRedaction = true;
+            nextOuter = text.length;
+            break;
+          }
+          if (shouldRedactQuotedValue(text.slice(elem.valueStart, elem.valueEnd))) {
+            redactions.push({
+              keyStart: arrKeyStart,
+              guardStart: arrGuardStart,
+              valueStart: elem.valueStart,
+              valueEnd: elem.valueEnd,
+              closingEnd: elem.closingEnd,
+              isQuoted: true,
+            });
+            hadArrayRedaction = true;
+          }
+          arrKeyStart = elem.closingEnd;
+          arrGuardStart = elem.closingEnd;
+          scan = skipWs(text, elem.closingEnd, true);
+        } else {
+          const ch = text.charCodeAt(scan);
+          if (ch === 0x7b || ch === 0x5b) {
+            nextOuter = scan;
+            break;
+          }
+          const primEnd = scanHarFlatPrimitive(text, scan);
+          if (primEnd <= scan) {
+            nextOuter = scan;
+            break;
+          }
+          const primTok = text.slice(scan, primEnd);
+          if (shouldRedactUnquotedToken(primTok, isHeaderField)) {
+            redactions.push({
+              keyStart: arrKeyStart,
+              guardStart: arrGuardStart,
+              valueStart: scan,
+              valueEnd: primEnd,
+              closingEnd: primEnd,
+              isQuoted: false,
+            });
+            hadArrayRedaction = true;
+          }
+          arrKeyStart = primEnd;
+          arrGuardStart = primEnd;
+          scan = skipWs(text, primEnd, true);
         }
-        if (!elem.closed) {
-          spans.push({
-            keyStart: arrKeyStart,
-            guardStart: arrGuardStart,
-            valueStart: elem.valueStart,
-            valueEnd: text.length,
-            closingEnd: text.length,
-            isQuoted: true,
-          });
-          nextOuter = text.length;
-          break;
-        }
-        if (shouldRedactQuotedValue(text.slice(elem.valueStart, elem.valueEnd))) {
-          spans.push({
-            keyStart: arrKeyStart,
-            guardStart: arrGuardStart,
-            valueStart: elem.valueStart,
-            valueEnd: elem.valueEnd,
-            closingEnd: elem.closingEnd,
-            isQuoted: true,
-          });
-        }
-        arrKeyStart = elem.closingEnd;
-        arrGuardStart = elem.closingEnd;
-        scan = skipWs(text, elem.closingEnd, true);
+
         if (scan < text.length && text.charCodeAt(scan) === 0x2c) {
           scan += 1;
           continue;
         }
         if (scan < text.length && text.charCodeAt(scan) === 0x5d) {
           nextOuter = scan + 1;
+          arrayClosedCleanly = true;
           break;
         }
-        nextOuter = scan;
+        nextOuter = scan >= text.length ? text.length : scan;
         break;
+      }
+
+      if (hadArrayRedaction || !arrayClosedCleanly) {
+        splitGuards.push({
+          keyStart,
+          guardStart,
+          valueStart: v,
+          valueEnd: nextOuter,
+          closingEnd: nextOuter,
+          isQuoted: false,
+        });
       }
       i = nextOuter;
       continue;
     }
 
-    if (quoteStyle === 'unquoted' && isColonSep) {
-      const yamlBlock = tryScanYamlBlockScalar(text, v, keyStart, guardStart);
-      if (yamlBlock) {
-        if (yamlBlock.span) spans.push(yamlBlock.span);
-        i = yamlBlock.nextIndex;
-        continue;
-      }
-    }
-
-    const { lineEnd } = findLineEnd(text, v);
+    const { lineEnd } = getLineBounds(v);
     if (v >= lineEnd) {
       i = v;
       continue;
     }
 
     if (kind === 'cookie' && isColonSep) {
-      const trimmedEnd = trimTrailingHorizontalWs(text, v, lineEnd);
+      const fieldEnd = findBareHeaderFieldEnd(text, v, lineEnd);
+      const trimmedEnd = trimTrailingHorizontalWs(text, v, fieldEnd);
       if (trimmedEnd > v) {
         const lineVal = text.slice(v, trimmedEnd);
-        const safeRef = lineVal.length <= 256 && SAFE_CODE_REF_RE.test(lineVal);
-        const already = lineVal.length <= 128 && ALREADY_REDACTED_VALUE_RE.test(lineVal);
-        if (!safeRef && !already && (lineVal.includes('=') || shouldRedactUnquotedToken(lineVal, true))) {
-          spans.push({
+        if (
+          !isPureCodeRef(lineVal) &&
+          !isAlreadyRedactedValue(lineVal) &&
+          (lineVal.includes('=') || shouldRedactUnquotedToken(lineVal, true))
+        ) {
+          pushBoth({
             keyStart,
             guardStart,
             valueStart: v,
             valueEnd: trimmedEnd,
-            closingEnd: lineEnd,
+            closingEnd: fieldEnd,
             isQuoted: false,
           });
         }
       }
-      i = lineEnd;
+      i = fieldEnd;
       continue;
     }
 
     if (kind === 'authorization' && isColonSep) {
-      const schemeEnd = scanUnquotedTokenEnd(text, v, lineEnd);
+      const fieldEnd = findBareHeaderFieldEnd(text, v, lineEnd);
+      const schemeEnd = scanUnquotedTokenEnd(text, v, fieldEnd);
       const scheme = text.slice(v, schemeEnd).toLowerCase();
       if (
-        schemeEnd < lineEnd &&
+        schemeEnd < fieldEnd &&
         HORIZONTAL_WHITESPACE_CODES.has(text.charCodeAt(schemeEnd)) &&
-        MULTIPART_AUTH_SCHEMES.has(scheme)
+        (SINGLE_TOKEN_AUTH_SCHEMES.has(scheme) || MULTIPART_AUTH_SCHEMES.has(scheme))
       ) {
         const restStart = skipWs(text, schemeEnd, false);
-        const trimmedEnd = trimTrailingHorizontalWs(text, restStart, lineEnd);
+        const trimmedEnd = trimTrailingHorizontalWs(text, restStart, fieldEnd);
         if (trimmedEnd > restStart) {
           const restVal = text.slice(restStart, trimmedEnd);
-          const safeRef = restVal.length <= 256 && SAFE_CODE_REF_RE.test(restVal);
-          const already = restVal.length <= 128 && ALREADY_REDACTED_VALUE_RE.test(restVal);
-          if (!safeRef && !already) {
-            spans.push({
+          const singleNonSecret =
+            !/\s/.test(restVal) && UNQUOTED_NON_SECRET_LITERALS.has(restVal.toLowerCase());
+          if (!isPureCodeRef(restVal) && !isAlreadyRedactedValue(restVal) && !singleNonSecret) {
+            pushBoth({
               keyStart,
               guardStart: schemeEnd,
               valueStart: restStart,
               valueEnd: trimmedEnd,
-              closingEnd: lineEnd,
+              closingEnd: fieldEnd,
               isQuoted: false,
             });
           }
         }
-        i = lineEnd;
+        i = fieldEnd;
         continue;
       }
+
+      const trimmedEnd = trimTrailingHorizontalWs(text, v, fieldEnd);
       if (
-        schemeEnd < lineEnd &&
-        HORIZONTAL_WHITESPACE_CODES.has(text.charCodeAt(schemeEnd)) &&
-        SINGLE_TOKEN_AUTH_SCHEMES.has(scheme)
+        trimmedEnd > v &&
+        !isPureCodeRef(text.slice(v, trimmedEnd)) &&
+        !isAlreadyRedactedValue(text.slice(v, trimmedEnd)) &&
+        hasAnySecretBareToken(text, v, trimmedEnd)
       ) {
-        const tokStart = skipWs(text, schemeEnd, false);
-        if (tokStart >= lineEnd) {
-          i = lineEnd;
-          continue;
-        }
-        const rawEnd = scanUnquotedTokenEnd(text, tokStart, lineEnd);
-        const { value: tok } = trimTrailingUnmatchedDelimiters(text.slice(tokStart, rawEnd));
-        const tokEnd = tokStart + tok.length;
-        if (shouldRedactUnquotedToken(tok, true)) {
-          spans.push({
-            keyStart,
-            guardStart: schemeEnd,
-            valueStart: tokStart,
-            valueEnd: tokEnd,
-            closingEnd: tokEnd,
-            isQuoted: false,
-          });
-        }
-        i = Math.max(schemeEnd, rawEnd);
-        continue;
+        pushBoth({
+          keyStart,
+          guardStart,
+          valueStart: v,
+          valueEnd: trimmedEnd,
+          closingEnd: fieldEnd,
+          isQuoted: false,
+        });
       }
+      i = fieldEnd;
+      continue;
     }
 
+    const isHeaderField = kind === 'header_secret' || kind === 'authorization';
     const rawEnd = scanUnquotedTokenEnd(text, v, lineEnd);
     const { value: tok } = trimTrailingUnmatchedDelimiters(text.slice(v, rawEnd));
     const tokEnd = v + tok.length;
-    if (shouldRedactUnquotedToken(tok, kind === 'header_secret' || kind === 'authorization')) {
-      spans.push({
+
+    if (isPureCodeRef(tok)) {
+      let cur = rawEnd;
+      while (cur < lineEnd) {
+        const opPos = skipWs(text, cur, false);
+        if (opPos >= lineEnd) break;
+        const c0 = text.charCodeAt(opPos);
+        const c1 = opPos + 1 < lineEnd ? text.charCodeAt(opPos + 1) : 0;
+        let afterOp = -1;
+        if ((c0 === 0x7c && c1 === 0x7c) || (c0 === 0x3f && c1 === 0x3f)) {
+          afterOp = opPos + 2;
+        } else if (
+          (c0 === 0x6f || c0 === 0x4f) &&
+          (c1 === 0x72 || c1 === 0x52) &&
+          opPos + 2 < lineEnd &&
+          HORIZONTAL_WHITESPACE_CODES.has(text.charCodeAt(opPos + 2))
+        ) {
+          afterOp = opPos + 2;
+        }
+        if (afterOp < 0) break;
+
+        const fbPos = skipWs(text, afterOp, false);
+        if (fbPos >= lineEnd) break;
+        const fbQuoted = scanQuotedValue(text, fbPos, quoteStyle === 'escaped_double');
+        if (fbQuoted) {
+          if (
+            !fbQuoted.closed ||
+            shouldRedactQuotedValue(text.slice(fbQuoted.valueStart, fbQuoted.valueEnd))
+          ) {
+            redactions.push({
+              keyStart,
+              guardStart: afterOp,
+              valueStart: fbQuoted.valueStart,
+              valueEnd: fbQuoted.valueEnd,
+              closingEnd: fbQuoted.closingEnd,
+              isQuoted: true,
+            });
+            splitGuards.push({
+              keyStart,
+              guardStart: afterOp,
+              valueStart: fbPos,
+              valueEnd: fbQuoted.closingEnd,
+              closingEnd: fbQuoted.closingEnd,
+              isQuoted: false,
+            });
+          }
+          cur = fbQuoted.closingEnd;
+          if (!fbQuoted.closed) {
+            cur = text.length;
+            break;
+          }
+          continue;
+        }
+
+        const fbRawEnd = scanUnquotedTokenEnd(text, fbPos, lineEnd);
+        const { value: fbTok } = trimTrailingUnmatchedDelimiters(text.slice(fbPos, fbRawEnd));
+        const fbTokEnd = fbPos + fbTok.length;
+        if (shouldRedactUnquotedToken(fbTok, isHeaderField)) {
+          pushBoth({
+            keyStart,
+            guardStart: afterOp,
+            valueStart: fbPos,
+            valueEnd: fbTokEnd,
+            closingEnd: fbTokEnd,
+            isQuoted: false,
+          });
+        }
+        cur = Math.max(fbPos, fbRawEnd);
+        if (cur === fbPos) break;
+      }
+      i = Math.max(v, cur);
+      continue;
+    }
+
+    if (shouldRedactUnquotedToken(tok, isHeaderField)) {
+      pushBoth({
         keyStart,
         guardStart,
         valueStart: v,
@@ -1441,15 +2092,15 @@ function findSensitiveAssignmentSpans(text: string): SensitiveValueSpan[] {
     i = Math.max(v, rawEnd);
   }
 
-  return spans;
+  return { redactions, splitGuards };
 }
 
 function redactSensitiveAssignmentsAndHeaders(text: string): string {
-  const spans = findSensitiveAssignmentSpans(text);
-  if (spans.length === 0) return text;
+  const { redactions } = findSensitiveAssignmentSpans(text);
+  if (redactions.length === 0) return text;
   const chunks: string[] = [];
   let copiedUpTo = 0;
-  for (const span of spans) {
+  for (const span of redactions) {
     if (span.valueStart < copiedUpTo) continue;
     chunks.push(text.slice(copiedUpTo, span.valueStart), '***');
     copiedUpTo = span.valueEnd;
@@ -1496,10 +2147,7 @@ export function redactSensitiveTokens(text: string): string {
   output = output.replace(/\bBasic\s+[A-Za-z0-9+/=]{12,}/gi, 'Basic ***');
   output = output.replace(/\bsk-[A-Za-z0-9_-]{20,}\b/g, 'sk-***');
   output = output.replace(/\b(AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/g, '$1***');
-  output = output.replace(
-    /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]{1,16384}?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g,
-    '[REDACTED PRIVATE KEY]'
-  );
+  output = redactClosedPrivateKeyPems(output);
   output = output.replace(/\b([a-z][a-z0-9+.-]{0,23}:\/\/)[^/\s'"`<>]+@/gi, '$1***@');
   output = output.replace(
     /([?&](?:x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|sig|signature|token|access_token|id_token|refresh_token|api_key|apikey|key|auth|auth_key|secret|password|passwd|pwd|jwt|session|sas|ossaccesskeyid|q-signature)=)([^?&#\s'"`<>]+)/gi,
@@ -1584,8 +2232,8 @@ function splitRawForCap(rawText: string, cap: number): SplitRawTextSlot {
     }
   }
 
-  const spans = findSensitiveAssignmentSpans(rawText);
-  for (const span of spans) {
+  const { splitGuards } = findSensitiveAssignmentSpans(rawText);
+  for (const span of splitGuards) {
     if (span.guardStart < headEnd && headEnd < span.closingEnd) {
       headEnd = span.isQuoted && span.valueStart <= headEnd ? span.valueStart : span.guardStart;
     }
