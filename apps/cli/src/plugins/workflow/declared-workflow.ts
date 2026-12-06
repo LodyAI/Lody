@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 import { Effect } from 'effect';
 import { findUserTurn } from '../../lib/e2ee/execution-intent-verification';
+import { createSessionBackend } from '../../session/session-backend';
 import {
   decodeE2eeIntentRecord,
   E2EE_INTENT_KIND,
@@ -318,15 +319,9 @@ export function resolveDeclaredWorkflow(options: {
           return { workspaceId: call.workspaceId, machineId: call.machineId, sessionId: id };
         }
         if (op === 'sessions.respondInteraction') {
-          const p = inputs.sessionRespondInteraction.parse(call.payload.input);
-          const backend = await (
-            await import('../../session/session-backend')
-          ).createSessionBackend(doc);
-          await scope();
-          check();
-          if (!(await backend.respondPermission(p.requestId, p.outcome, { turnId: p.turnId })))
-            throw Error('Interaction no longer pending');
-          return null;
+          throw Object.assign(Error('Signed interaction responses unavailable'), {
+            code: 'forbidden',
+          });
         }
         const p = inputs.sessionSend.parse(call.payload.input),
           meta = await scope();
@@ -420,16 +415,33 @@ export function resolveDeclaredWorkflow(options: {
         throw Error('Workflow parent forbidden');
       if (origin) {
         const verify = options.identity.resolveVerifiedExecutionOriginal;
-        const doc = (await options.manager.getOrCreateSessionDoc(sid)).handle?.doc;
-        if (!verify || !doc) throw Error('Workflow origin unavailable');
-        const signedRow = () => findUserTurn(doc, origin.userTurnId);
-        const original = signedRow();
+        const sessionDoc = await options.manager.getOrCreateSessionDoc(sid);
+        const backend =
+          meta.historyBackend === 'roost'
+            ? (sessionDoc.getSessionBackend?.() ?? (await createSessionBackend(sessionDoc, meta)))
+            : sessionDoc.getSessionBackend?.();
+        const isRoost = backend?.kind === 'roost';
+        const doc = sessionDoc.handle?.doc;
+        if (!verify || (!isRoost && !doc)) throw Error('Workflow origin unavailable');
+        const readRoostUserTurn = async (id: string) => {
+          const result = await backend!.readTurn(id);
+          if (result.state === 'ready' && result.turn.role === 'user' && result.turn.id === id) {
+            return result.turn as Record<string, unknown>;
+          }
+          if (result.state !== 'missing') throw Error('Workflow origin unavailable');
+          return undefined;
+        };
+        const signedRow = async (): Promise<Record<string, unknown> | undefined> =>
+          isRoost
+            ? await readRoostUserTurn(origin.userTurnId)
+            : findUserTurn(doc!, origin.userTurnId);
+        const original = await signedRow();
         if (decodeE2eeIntentRecord(original?.e2eeIntent)?.kind !== E2EE_INTENT_KIND.memberInput)
           throw Error('Workflow origin is not a signed member input');
         const proof = await Effect.runPromise(
           verify(
             { workspaceId: target.workspaceId, sessionId: sid, userTurnId: origin.userTurnId },
-            doc,
+            isRoost ? { readUserTurn: readRoostUserTurn } : doc!,
             { origin: true }
           )
         );
@@ -439,7 +451,7 @@ export function resolveDeclaredWorkflow(options: {
           proof.machineAuthored ||
           proof.derivedFrom ||
           proof.schedule ||
-          JSON.stringify(original) !== JSON.stringify(signedRow())
+          JSON.stringify(original) !== JSON.stringify(await signedRow())
         )
           throw Error('Workflow origin forbidden');
       }

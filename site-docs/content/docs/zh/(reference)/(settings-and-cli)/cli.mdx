@@ -519,6 +519,8 @@ lody session list --help
 
 读取一个 session 的“用户可见 transcript”。这个命令会过滤掉思考过程、工具调用等非用户可见内容。
 
+如果是加密 Roost 会话，请在该会话所属的机器上运行此命令。
+
 ```bash
 lody session history <sessionId> --limit 20
 lody session history <sessionId> --all --reverse

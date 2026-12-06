@@ -2775,7 +2775,10 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     const directDrain = directManager.drainForEncryptedRemoval(() => directManager.cleanUp());
     await vi.waitFor(() => {
       expect(directManager.canDrainDeferredEncryptedCleanup).toBeTypeOf('function');
-      expect((directManager as unknown as { deferredEncryptedRoostDrain?: unknown }).deferredEncryptedRoostDrain).toBeDefined();
+      expect(
+        (directManager as unknown as { deferredEncryptedRoostDrain?: unknown })
+          .deferredEncryptedRoostDrain
+      ).toBeDefined();
     });
     expect(directClosed).toBe(0);
     directGate.resolve(true);
@@ -3063,6 +3066,113 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
       remoteNudgeSpy.mockRestore();
       syncCloseSpy.mockRestore();
       remoteCloseSpy.mockRestore();
+    }
+  });
+
+  it('starts isolated command-read RoostRemoteReadSync without RoostStreamsSync and removes ephemeral files on cleanUp', async () => {
+    const workspaceId = 'ws-e2ee-command-remote-read' as WorkspaceId;
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-e2ee-cmd-read-'));
+    const roostDir = path.join(repoDir, 'roost');
+    await fs.mkdir(roostDir, { recursive: true });
+    const daemonHistoryPath = path.join(roostDir, 'history.sqlite3');
+    const daemonRemoteReadPath = path.join(roostDir, 'remote-read.sqlite3');
+    await fs.writeFile(daemonHistoryPath, 'daemon-history-sentinel');
+    await fs.writeFile(daemonRemoteReadPath, 'daemon-remote-read-sentinel');
+
+    const epochListeners = new Set<() => void>();
+    const { RoostStreamsSyncLegacy } = await import('../src/session/roost-streams-sync');
+    const { RoostRemoteReadSyncLegacy } = await import('../src/session/roost-remote-read-sync');
+    const syncEnqueueSpy = vi
+      .spyOn(RoostStreamsSyncLegacy.prototype, 'enqueue')
+      .mockImplementation(() => {});
+    const remoteNudgeSpy = vi
+      .spyOn(RoostRemoteReadSyncLegacy.prototype, 'nudgeOnline')
+      .mockImplementation(() => {});
+    const remoteCloseSpy = vi
+      .spyOn(RoostRemoteReadSyncLegacy.prototype, 'close')
+      .mockResolvedValue(undefined);
+
+    const manager = new LoroDocumentManager({
+      repo: {
+        destroy: async () => {},
+        observeDocs: () => ({ snapshot: [], unsubscribe: () => {} }),
+        listDocSync: () => [],
+      } as unknown as LoroDocumentManager['repo'],
+      workspaceId,
+      userId: 'user-1',
+      metaSub: null,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      remoteStreamsAttached: false,
+      streamsTokens: testStreamsTokens,
+      encryptedWorkspace: {
+        bucketId: () => 'lody-ec',
+        repositoryDirectory: repoDir,
+        resolveRoostProvider: () =>
+          ({
+            maxSealOverheadBytes: 4096,
+            seal: async () => ({ sealed: new Uint8Array(), header: new Uint8Array() }),
+            open: async () => new Uint8Array(),
+          }) as never,
+        subscribeEpochReady: (listener: () => void) => {
+          epochListeners.add(listener);
+          return () => {
+            epochListeners.delete(listener);
+          };
+        },
+        close: async () => {},
+      } as never,
+    });
+    const attachSpy = vi
+      .spyOn(manager, 'attachRemoteStreamsTransport')
+      .mockImplementation(async () => {
+        Object.assign(manager, {
+          remoteStreamsAttached: true,
+          remoteStreamsConfig: {
+            streamsBaseUrl: 'https://streams.invalid',
+            bucketId: 'lody-ec',
+            shardHostSuffix: undefined,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-cmd-read'),
+          },
+        });
+        (manager as unknown as { startRoostCloudHistory: () => void }).startRoostCloudHistory();
+      });
+
+    try {
+      manager.enableEncryptedCommandRoostRemoteRead();
+      expect(manager.getRoostRemoteReadSync()).toBeUndefined();
+
+      const ensured = await manager.ensureRoostRemoteReadSync();
+      expect(attachSpy).toHaveBeenCalledTimes(1);
+      expect(ensured).toBeDefined();
+      expect(manager.getRoostRemoteReadSync()).toBe(ensured);
+      expect(
+        (manager as unknown as { roostCloudHistory?: { sync?: unknown } }).roostCloudHistory?.sync
+      ).toBeUndefined();
+      expect(syncEnqueueSpy).not.toHaveBeenCalled();
+
+      const cmdReadDbPath = (
+        manager as unknown as { encryptedCommandRoostRemoteReadDbPath?: string }
+      ).encryptedCommandRoostRemoteReadDbPath;
+      expect(cmdReadDbPath).toMatch(/command-read-[0-9a-f-]+\.sqlite3$/);
+      await fs.writeFile(cmdReadDbPath!, 'ephemeral-main');
+      await fs.writeFile(`${cmdReadDbPath!}-wal`, 'ephemeral-wal');
+      await fs.writeFile(`${cmdReadDbPath!}.identity.sqlite3`, 'ephemeral-id');
+
+      for (const listener of [...epochListeners]) listener();
+      expect(remoteNudgeSpy).toHaveBeenCalledTimes(1);
+
+      await manager.cleanUp({ fast: true });
+      expect(epochListeners.size).toBe(0);
+      const remaining = (await fs.readdir(roostDir)).sort();
+      expect(remaining).toEqual(['history.sqlite3', 'remote-read.sqlite3']);
+    } finally {
+      attachSpy.mockRestore();
+      syncEnqueueSpy.mockRestore();
+      remoteNudgeSpy.mockRestore();
+      remoteCloseSpy.mockRestore();
+      await fs.rm(repoDir, { recursive: true, force: true });
     }
   });
 

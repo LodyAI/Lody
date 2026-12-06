@@ -10,7 +10,7 @@ import type { DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import { makeRoostTestLedger } from '../../../../packages/e2ee-core/test/ledger-devices';
 import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import { Identity } from '@loro-dev/roost';
-import { NodeLodyHistory, toApplicationJson } from '@loro-dev/roost/lody-history';
+import { NodeLodyHistory, stateSegmentId, toApplicationJson } from '@loro-dev/roost/lody-history';
 import { RoostNativeClient } from '@loro-dev/roost-node';
 import {
   decodeRoostStreamItems,
@@ -20,7 +20,10 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { encryptedRoostHistoryRoom } from '@lody/shared/workspace-streams-content';
+import { ROOST_MESSAGE_STATE_FORMAT } from '@lody/shared/session-data';
 import { getDefaultLogger } from '@/utils/logger';
+import { createCommandSessionHistoryFactory } from '@/lib/command-runtime';
+import { waitForTurnCompletion } from '@/commands/session-output';
 import { encodeRoostContent } from './roost-history-port';
 import { RoostHistoryGeneration } from './roost-history-generation';
 import { RoostRemoteReadSyncLegacy, roostRemoteLocalStreamId } from './roost-remote-read-sync';
@@ -3271,5 +3274,249 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
 
       await owner.release();
     });
+  });
+
+  it('routes online standalone encrypted CLI commands over isolated Streams and wakes waitForTurnCompletion on daemon push', async () => {
+    const server = createFakeStreamServer();
+    const workspaceId = 'ws-e2ee-standalone-cli' as WorkspaceId;
+    const sessionId = 'sess-e2ee-standalone-cli' as SessionId;
+    const canonicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const epochKeyBytes = new Uint8Array(32).fill(0x66);
+    const { owner, peer, genesis, ledger } = await Effect.runPromise(
+      makeRoostTestLedger(20, epochKeyBytes, 21)
+    );
+    const scope = Effect.runSync(Scope.make());
+    const makeProvider = (signer: DeviceKeySigner): PayloadProtectionProvider => {
+      const descriptor = encryptedRoostHistoryRoom(workspaceId, sessionId);
+      const binding = Effect.runSync(
+        makeStreamsUpdateBinding({
+          genesis,
+          resource: descriptor.resource,
+          model: descriptor.model,
+          writeEpoch: 0,
+          signer,
+          ledger,
+          readEpochKey: (epoch) =>
+            epoch === 0
+              ? Effect.succeed(Result.getOrThrow(Bytes.epochKey(epochKeyBytes.slice())))
+              : Effect.fail(new Error('missing-key')),
+        }).pipe(Scope.provide(scope))
+      );
+      return {
+        maxSealOverheadBytes: 4096,
+        seal: (request) => Effect.runPromise(binding.seal(request)),
+        open: (request) => Effect.runPromise(binding.open(request)),
+      };
+    };
+
+    const daemonProvider = makeProvider(owner.ledgerSigner);
+    const cliProvider = makeProvider(peer!.ledgerSigner);
+
+    const dir = mkdtempSync(join(tmpdir(), 'roost-e2ee-standalone-cli-'));
+    const daemonRepoDir = join(dir, 'daemon-repo');
+    const cliRepoDir = join(dir, 'cli-repo');
+    const daemonHistoryDbPath = join(daemonRepoDir, 'roost', 'history.sqlite3');
+    const cliReadDbPath = join(cliRepoDir, 'roost', 'command-read-test.sqlite3');
+    mkdirSync(dirname(daemonHistoryDbPath), { recursive: true });
+    mkdirSync(dirname(cliReadDbPath), { recursive: true });
+
+    const daemonSeed = new Uint8Array(32).fill(61);
+    const daemonClient = new RoostNativeClient({
+      dbPath: daemonHistoryDbPath,
+      seed: daemonSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await daemonClient.ready;
+    const daemonOwner = Identity.fromSeed(daemonSeed).owner();
+    const daemonSync = new RoostStreamsSyncLegacy({
+      workspaceId,
+      streamsBaseUrl: server.baseUrl,
+      bucketId: 'lody-ec',
+      payloadProtection: { resolveProvider: () => daemonProvider },
+      auth: () => Effect.succeed('tok-daemon'),
+      isOwned: async () => true,
+      isSessionActive: () => true,
+      acquireOwner: async () => ({
+        client: daemonClient,
+        owner: daemonOwner,
+        release: async () => {},
+      }),
+      fetch: server.fetch,
+      logger: getDefaultLogger(),
+    });
+
+    let cliRemoteReadSync: RoostRemoteReadSyncLegacy | undefined;
+    const pendingListeners = new Set<{
+      readonly sessionId: SessionId;
+      readonly listener: (event: { kind: 'structure' }) => void;
+      unsubscribe?: () => void;
+    }>();
+    let ensureSyncCalls = 0;
+
+    const standaloneManager = {
+      isEncryptedWorkspace: () => true,
+      repo: {
+        getDocMeta: async () => ({
+          meta: { protocolCapabilities: { sessionHistory: 5, e2eeRoostStreams: 1 } },
+        }),
+      },
+      getRoostRemoteReadSync: () => cliRemoteReadSync,
+      ensureRoostRemoteReadSync: async () => {
+        ensureSyncCalls += 1;
+        if (!cliRemoteReadSync) {
+          cliRemoteReadSync = new RoostRemoteReadSyncLegacy({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            bucketId: 'lody-ec',
+            payloadProtection: { resolveProvider: () => cliProvider },
+            dbPath: cliReadDbPath,
+            auth: () => Effect.succeed('tok-cli'),
+            fetch: server.fetch,
+            logger: getDefaultLogger(),
+          });
+          for (const entry of pendingListeners) {
+            entry.unsubscribe = cliRemoteReadSync.subscribe(entry.sessionId, entry.listener);
+            entry.listener({ kind: 'structure' });
+          }
+        }
+        return cliRemoteReadSync;
+      },
+      subscribeRoostRemoteRead: (
+        sid: SessionId,
+        listener: (event: { kind: 'structure' }) => void
+      ) => {
+        const entry: {
+          readonly sessionId: SessionId;
+          readonly listener: (event: { kind: 'structure' }) => void;
+          unsubscribe?: () => void;
+        } = { sessionId: sid, listener };
+        pendingListeners.add(entry);
+        if (cliRemoteReadSync) {
+          entry.unsubscribe = cliRemoteReadSync.subscribe(sid, listener);
+        }
+        return () => {
+          entry.unsubscribe?.();
+          pendingListeners.delete(entry);
+        };
+      },
+      resolveEncryptedRoostDirectWriteConfig: async () => ({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        bucketId: 'lody-ec',
+        repositoryDirectory: cliRepoDir,
+        auth: () => Effect.succeed('tok-cli-write'),
+        payloadProtection: { resolveProvider: () => cliProvider },
+        logger: getDefaultLogger(),
+        fetch: server.fetch,
+        trackSync: () => () => {},
+      }),
+    };
+
+    const standaloneDoc = {
+      sessionId,
+      workspaceId,
+      encryptedRepositoryDirectory: cliRepoDir,
+      getMetaState: async () => ({
+        id: sessionId,
+        machineId: 'owner-machine',
+        historyBackend: 'roost' as const,
+      }),
+    } as never;
+
+    const factory = createCommandSessionHistoryFactory(
+      () => standaloneManager as never,
+      { machineId: 'other-machine', userId: 'member-1' } as never,
+      workspaceId,
+      async () => {
+        throw new Error('unexpected plaintext RPC');
+      }
+    );
+    const cliBackend = await factory(standaloneDoc);
+    try {
+      // Online standalone CLI attaches lazily via ensureRoostRemoteReadSync and never opens history.sqlite3.
+      expect(cliRemoteReadSync).toBeUndefined();
+      const userTurnId = 'standalone-user-turn-1';
+      await cliBackend.appendHistoryTurn({
+        id: userTurnId,
+        role: 'user',
+        userId: 'member-1',
+        timestamp: '2026-12-07T00:00:00.000Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'CANARY-STANDALONE-CLI-PROMPT' }],
+        fileDiff: [],
+      } as never);
+      expect(ensureSyncCalls).toBeGreaterThanOrEqual(1);
+      expect(cliRemoteReadSync).toBeDefined();
+      expect(readdirSync(join(cliRepoDir, 'roost'))).not.toContain('history.sqlite3');
+
+      const waitPromise = waitForTurnCompletion({
+        sessionDoc: standaloneDoc,
+        backend: cliBackend,
+        userTurnId,
+        outputMode: 'json',
+        timeoutMs: 10_000,
+      });
+
+      // Daemon pulls the standalone CLI turn from lody-ec, runs, and pushes the sealed assistant reply.
+      await expect(daemonSync.syncSession(sessionId)).resolves.toBe(true);
+      const daemonHistory = new NodeLodyHistory(
+        daemonClient.stream(canonicalStreamId),
+        daemonOwner
+      );
+      await daemonHistory.catchUpIndex();
+      const seenUsers = await daemonHistory.readVisibleByBusinessId(userTurnId);
+      expect(seenUsers).toHaveLength(1);
+      const userPrimary = seenUsers[0]!.primary;
+      await daemonHistory.accept(
+        {
+          kind: 'message',
+          businessId: userTurnId,
+          segmentId: stateSegmentId(userPrimary.turnId, daemonOwner, '1'),
+          parents: [],
+          content: encodeRoostContent({
+            format: ROOST_MESSAGE_STATE_FORMAT,
+            version: 1,
+            primaryTurnId: Buffer.from(userPrimary.turnId).toString('hex'),
+            patches: [
+              { kind: 'set', path: [{ key: 'status' }], contentJson: JSON.stringify('handled') },
+            ],
+          }),
+        },
+        { seal: true }
+      );
+      await daemonHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'standalone-assistant-turn-1',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'standalone-assistant-turn-1',
+            role: 'assistant',
+            userTurnId,
+            timestamp: '2026-12-07T00:00:01.000Z',
+            finished: true,
+            endedAt: Date.parse('2026-12-07T00:00:02.000Z'),
+            items: [{ type: 'text', text: 'CANARY-DAEMON-REPLY' }],
+          }),
+        },
+        { seal: true }
+      );
+      await expect(daemonSync.syncSession(sessionId)).resolves.toBe(true);
+
+      const completed = await waitPromise;
+      expect(completed.turnId).toBe('standalone-assistant-turn-1');
+      expect(completed.content).toMatchObject([{ type: 'text', text: 'CANARY-DAEMON-REPLY' }]);
+    } finally {
+      await cliBackend.dispose?.();
+      await cliRemoteReadSync?.close();
+      await daemonSync.close();
+      await daemonClient.close();
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
