@@ -1411,8 +1411,18 @@ const SessionDetail = ({
   );
   const codeCollabRequestedRole = useCodeCollabRequestedRole();
   const hasFileProviderViewerTabs = useMemo(
-    () => viewerTabs.some((tab) => tab.type === 'file' || tab.type === 'diff'),
-    [viewerTabs]
+    () =>
+      viewerTabs.some(
+        (tab) =>
+          (tab.type === 'file' || tab.type === 'diff') &&
+          (!isMobile || tab.id === activeViewerTabId)
+      ),
+    [activeViewerTabId, isMobile, viewerTabs]
+  );
+  const hasDiffViewerTabs = useMemo(
+    () =>
+      viewerTabs.some((tab) => tab.type === 'diff' && (!isMobile || tab.id === activeViewerTabId)),
+    [activeViewerTabId, isMobile, viewerTabs]
   );
   const isChangesSidebarActive =
     isSidebarVisible &&
@@ -1439,6 +1449,12 @@ const SessionDetail = ({
       isFileProviderSidebarActive ||
       fileProviderRequestedByInteraction)
   );
+  const activeSessionNeedsFileIndex = Boolean(
+    isFileProviderSidebarActive ||
+    mobileDiffState !== null ||
+    mobileFilesBrowserOpen ||
+    hasDiffViewerTabs
+  );
   const activeSessionFileProviderEnabled = Boolean(
     activeSessionFileProviderRequested && effectiveCodeCollabWorkspaceId
   );
@@ -1446,6 +1462,7 @@ const SessionDetail = ({
     workspaceId: effectiveCodeCollabWorkspaceId,
     sessionId: activeSession?.id ?? sessionId,
     enabled: activeSessionFileProviderEnabled,
+    acquireFileIndex: activeSessionNeedsFileIndex,
     requestedRole: codeCollabRequestedRole,
     machineId: activeSession?.machineId,
     requestedByUserId: user?.id ?? activeSession?.userId,
@@ -4549,7 +4566,11 @@ const SessionDetail = ({
   // into a top tab, the side-panel launcher forks into a right-hand panel.
   const forkActiveConversation = useCallback(
     (placement: 'tab' | 'side-panel' | 'worktree' = 'tab') => {
-      if (!canForkActiveTab || !activeTabSession || forkController.getForkingTurnId(activeTabSession.id)) {
+      if (
+        !canForkActiveTab ||
+        !activeTabSession ||
+        forkController.getForkingTurnId(activeTabSession.id)
+      ) {
         return;
       }
       const activeChatRef = chatRefsMap.current.get(activeTabSessionId);
@@ -4779,12 +4800,7 @@ const SessionDetail = ({
       pending: isCreatingSideSession,
       disabled: launcherState === 'disabled' || isCreatingSideSession,
     };
-  }, [
-    activeTabSessionMachineOnlineStatus,
-    canForkActiveTab,
-    isCreatingSideSession,
-    t,
-  ]);
+  }, [activeTabSessionMachineOnlineStatus, canForkActiveTab, isCreatingSideSession, t]);
   const sidePanelOptions = useMemo<SessionSidePanelOption[]>(
     () => (sideChatOption ? [sideChatOption, ...sidePanelFixedOptions] : sidePanelFixedOptions),
     [sideChatOption, sidePanelFixedOptions]

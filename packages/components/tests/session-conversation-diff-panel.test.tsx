@@ -179,4 +179,89 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
     await render({ scope: 'uncommitted', fileProvider: makeProvider(true) });
     expect(container.textContent).toContain('no commits yet');
   });
+
+  it('does not fetch deferred All Changes blobs for collapsed cards until a card is expanded', async () => {
+    const getDiff = vi.fn(async (filePath: string) => ({
+      status: 'ready' as const,
+      path: filePath,
+      oldSnapshot: { kind: 'text' as const, text: 'before\n' },
+      newSnapshot: { kind: 'text' as const, text: 'after\n' },
+    }));
+    const provider = {
+      getAllChangesDiff: async () => ({
+        status: 'ready' as const,
+        base: branchBase,
+        truncated: false,
+        entries: [
+          { path: 'alpha.txt', diff: { status: 'deferred' as const, path: 'alpha.txt' } },
+          { path: 'beta.txt', diff: { status: 'deferred' as const, path: 'beta.txt' } },
+        ],
+      }),
+      getDiff,
+    } as unknown as SessionFileProvider;
+
+    await render({
+      scope: 'branch',
+      filePaths: ['alpha.txt', 'beta.txt'],
+      fileProvider: provider,
+    });
+
+    // Unfocused All Changes starts every card collapsed, so zero per-file blob loads run.
+    expect(getDiff).not.toHaveBeenCalled();
+
+    const betaHeader = [...container.querySelectorAll<HTMLElement>('[role="button"]')].find((el) =>
+      el.textContent?.includes('beta.txt')
+    );
+    expect(betaHeader?.getAttribute('aria-expanded')).toBe('false');
+
+    await act(async () => {
+      betaHeader?.click();
+      await Promise.resolve();
+    });
+
+    // Expanding beta.txt loads only beta.txt; alpha.txt stays collapsed and unloaded.
+    expect(getDiff).toHaveBeenCalledTimes(1);
+    expect(getDiff).toHaveBeenCalledWith('beta.txt', undefined, undefined, {
+      allChangesScope: 'branch',
+    });
+  });
+
+  it('refetches All Changes with the same stable provider when refreshToken or changed-file revision advances', async () => {
+    const listeners = new Set<() => void>();
+    const getAllChangesDiff = vi.fn(async () => ({
+      status: 'ready' as const,
+      base: branchBase,
+      truncated: false,
+      entries: [readyEntry],
+    }));
+    const stableProvider = {
+      getAllChangesDiff,
+      subscribeChangedFiles: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    } as unknown as SessionFileProvider;
+
+    await render({
+      scope: 'branch',
+      filePaths: ['worktree.txt'],
+      fileProvider: stableProvider,
+      refreshToken: 1,
+    });
+    expect(getAllChangesDiff).toHaveBeenCalledTimes(1);
+
+    await render({
+      scope: 'branch',
+      filePaths: ['worktree.txt'],
+      fileProvider: stableProvider,
+      refreshToken: 2,
+    });
+    expect(getAllChangesDiff).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      for (const listener of listeners) listener();
+      await Promise.resolve();
+    });
+    expect(getAllChangesDiff).toHaveBeenCalledTimes(3);
+  });
 });

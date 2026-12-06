@@ -186,21 +186,42 @@ function FileDiffSkeleton({
   showBody,
   onOpenFile,
   expanded,
+  onToggleExpand,
 }: {
   filePath: string;
   showBody: boolean;
   onOpenFile?: (path: string) => void;
   expanded: boolean;
+  onToggleExpand?: () => void;
 }) {
   return (
     <div {...stylex.props(styles.diffCard)}>
-      <div {...stylex.props(styles.diffCardHeader, !expanded && styles.diffCardHeaderOnly)}>
+      <div
+        {...stylex.props(styles.diffCardHeader, !expanded && styles.diffCardHeaderOnly)}
+        role={onToggleExpand ? 'button' : undefined}
+        tabIndex={onToggleExpand ? 0 : undefined}
+        aria-expanded={onToggleExpand ? expanded : undefined}
+        style={onToggleExpand ? { cursor: 'pointer' } : undefined}
+        onClick={onToggleExpand}
+        onKeyDown={
+          onToggleExpand
+            ? (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  onToggleExpand();
+                }
+              }
+            : undefined
+        }
+      >
         <FileIcon filePath={filePath} className={stylex.props(styles.fileIcon).className} />
         <div {...stylex.props(styles.filePathRow)}>
           <span {...stylex.props(styles.filePath)} title={filePath}>
             {filePath}
           </span>
-          <DiffFileHeaderActions path={filePath} onOpenFile={onOpenFile} />
+          <div onClick={(event) => event.stopPropagation()}>
+            <DiffFileHeaderActions path={filePath} onOpenFile={onOpenFile} />
+          </div>
         </div>
       </div>
       {expanded &&
@@ -350,6 +371,7 @@ type DiffFileBlockProps = {
   filePath: string;
   data: FileDiffData | undefined;
   defaultOpen: boolean;
+  onExpandedChange?: (path: string, open: boolean) => void;
   /** Whether a card still loading draws a skeleton body; see {@link selectDiffSkeletonBodyPaths}. */
   showSkeletonBody: boolean;
   commentsEnabled: boolean;
@@ -380,6 +402,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
   filePath,
   data,
   defaultOpen,
+  onExpandedChange,
   showSkeletonBody,
   commentsEnabled,
   currentUser,
@@ -398,6 +421,13 @@ const DiffFileBlock = memo(function DiffFileBlock({
   const [open, setOpen] = useState(defaultOpen);
   const [viewerRevision, setViewerRevision] = useState(0);
   useEffect(() => setOpen(defaultOpen), [defaultOpen]);
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      setOpen(nextOpen);
+      onExpandedChange?.(filePath, nextOpen);
+    },
+    [filePath, onExpandedChange]
+  );
   const retry = useCallback(() => {
     setHydrationError(null);
     setViewerRevision((value) => value + 1);
@@ -450,8 +480,9 @@ const DiffFileBlock = memo(function DiffFileBlock({
       <FileDiffSkeleton
         filePath={filePath}
         onOpenFile={onOpenFile}
-        expanded={defaultOpen}
-        showBody={showSkeletonBody}
+        expanded={open}
+        showBody={showSkeletonBody || open}
+        onToggleExpand={() => handleOpenChange(!open)}
       />
     );
   }
@@ -495,7 +526,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
           onOpenFile={onOpenFile}
           defaultOpen={defaultOpen}
           open={open}
-          onOpenChange={setOpen}
+          onOpenChange={handleOpenChange}
           deferRenderUntilOpen
           parseCacheKey={diffViewerParseCacheKey}
           cachePrerenderedHtml={false}
@@ -526,7 +557,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
         onOpenFile={onOpenFile}
         defaultOpen={defaultOpen}
         open={open}
-        onOpenChange={setOpen}
+        onOpenChange={handleOpenChange}
         deferRenderUntilOpen
         parseCacheKey={diffViewerParseCacheKey}
         cachePrerenderedHtml={false}
@@ -590,7 +621,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
       onOpenFile={onOpenFile}
       defaultOpen={defaultOpen}
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={handleOpenChange}
       deferRenderUntilOpen
       responsiveSplit
       cachePrerenderedHtml={false}
@@ -613,7 +644,7 @@ function SessionConversationDiffPanelImpl({
   focusRequestSeq,
   mode = 'conversation',
   allChangesScopeSupported = false,
-  refreshToken: _refreshToken,
+  refreshToken = 0,
   session,
   workspaceSession,
   onSendToChat,
@@ -727,6 +758,26 @@ function SessionConversationDiffPanelImpl({
     requestScope: diffRequestScope,
   });
   const [preferredAllChangesScope, setPreferredAllChangesScope] = useAtom(allChangesDiffScopeAtom);
+  const [expandedOverrides, setExpandedOverrides] = useState<ReadonlyMap<string, boolean>>(
+    () => new Map()
+  );
+  useEffect(() => {
+    setExpandedOverrides(new Map());
+  }, [focusFilePath, mode, sessionId, turnId]);
+  const isPathExpanded = useCallback(
+    (path: string) =>
+      expandedOverrides.get(path) ??
+      shouldOpenDiffFileByDefault({ mode, filePath: path, focusFilePath }),
+    [expandedOverrides, focusFilePath, mode]
+  );
+  const handlePathExpandedChange = useCallback((path: string, nextOpen: boolean) => {
+    setExpandedOverrides((prev) => {
+      if (prev.get(path) === nextOpen) return prev;
+      const next = new Map(prev);
+      next.set(path, nextOpen);
+      return next;
+    });
+  }, []);
   const { requestScope: effectiveScope } = resolveAllChangesScopePolicy({
     session,
     workspaceSession,
@@ -741,7 +792,12 @@ function SessionConversationDiffPanelImpl({
     fileProviderPending,
     enabled: active && isBaseMode,
     scope: effectiveScope,
-    viewport: { scrollContainer: viewportNode, priorityPath: focusFilePath ?? null },
+    refreshToken,
+    viewport: {
+      scrollContainer: viewportNode,
+      priorityPath: focusFilePath ?? null,
+      isPathOpen: isBaseMode ? isPathExpanded : undefined,
+    },
   });
   const { loadPaths, registerPath, anchorTarget } = isBaseMode
     ? allChangesDiffData.viewport
@@ -1138,6 +1194,7 @@ function SessionConversationDiffPanelImpl({
         filePath={filePath}
         data={resolvedByPath[filePath]}
         defaultOpen={shouldOpenDiffFileByDefault({ mode, filePath, focusFilePath })}
+        onExpandedChange={handlePathExpandedChange}
         showSkeletonBody={skeletonBodyPaths.has(filePath)}
         commentsEnabled={Boolean(latestPrNumber && repoFullName)}
         currentUser={currentUser}

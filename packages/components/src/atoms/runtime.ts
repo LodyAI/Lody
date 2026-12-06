@@ -66,11 +66,15 @@ import type {
   PreviewTargetApproval,
   WorkspaceId,
   LocalProjectId,
+  CodeCollabV2CheckPathsOk,
+  CodeCollabV2CheckPathsRequest,
   CodeCollabV2Error,
   CodeCollabV2FileIndexRequest,
   CodeCollabV2FileIndexSnapshot,
   CodeCollabV2InitDirectoryOk,
   CodeCollabV2InitDirectoryRequest,
+  CodeCollabV2ListDirOk,
+  CodeCollabV2ListDirRequest,
   CodeCollabV2LspUnsupported,
   CodeCollabV2OpenAllChangesDiffRequest,
   CodeCollabV2OpenAllChangesDiffResponse,
@@ -78,6 +82,8 @@ import type {
   CodeCollabV2OpenCurrentDiffResponse,
   CodeCollabV2OpenTextOk,
   CodeCollabV2OpenTextRequest,
+  CodeCollabV2SearchFilesOk,
+  CodeCollabV2SearchFilesRequest,
   CodeCollabV2OpenTurnDiffRequest,
   CodeCollabV2OpenTurnDiffResponse,
   CodeCollabV2RefreshTextRequest,
@@ -617,6 +623,22 @@ export type WorkspaceRuntime = {
     request: CodeCollabV2InitDirectoryRequest,
     options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
   ) => Promise<CodeCollabV2InitDirectoryOk | CodeCollabV2Error | null>;
+  supportsCodeCollabOnDemandQueries?: (machineId: MachineId) => Promise<boolean>;
+  requestCodeCollabSearchFiles?: (
+    machineId: MachineId,
+    request: CodeCollabV2SearchFilesRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV2SearchFilesOk | CodeCollabV2Error | null>;
+  requestCodeCollabListDir?: (
+    machineId: MachineId,
+    request: CodeCollabV2ListDirRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null>;
+  requestCodeCollabCheckPaths?: (
+    machineId: MachineId,
+    request: CodeCollabV2CheckPathsRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV2CheckPathsOk | CodeCollabV2Error | null>;
   requestCodeCollabLspDefinition: (
     machineId: MachineId,
     request: {

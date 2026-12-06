@@ -137,6 +137,49 @@ export type SessionFileActions = {
   readonly menuItems: readonly SessionFileMenuItem[];
 };
 
+const PATH_LAUNCHER_PROBE_TTL_MS = 30_000;
+const pathLauncherProbeCache = new Map<
+  string,
+  { readonly expiresAtMs: number; readonly ids: readonly string[] }
+>();
+const pathLauncherProbeInFlight = new Map<string, Promise<readonly string[]>>();
+
+function probePathLaunchersCached(
+  services: NonNullable<ReturnType<typeof getIpcServices>>,
+  cacheKey: string,
+  launchers: ReturnType<typeof buildPathLauncherProbes>
+): Promise<readonly string[]> {
+  const now = Date.now();
+  const cached = pathLauncherProbeCache.get(cacheKey);
+  if (cached && cached.expiresAtMs > now) {
+    return Promise.resolve(cached.ids);
+  }
+  const existing = pathLauncherProbeInFlight.get(cacheKey);
+  if (existing) return existing;
+  const promise = services.app
+    .probePathLaunchers({ launchers })
+    .then((result) => {
+      const ids = result.availableIds;
+      pathLauncherProbeCache.set(cacheKey, {
+        expiresAtMs: Date.now() + PATH_LAUNCHER_PROBE_TTL_MS,
+        ids,
+      });
+      while (pathLauncherProbeCache.size > 16) {
+        const oldest = pathLauncherProbeCache.keys().next().value;
+        if (oldest === undefined) break;
+        pathLauncherProbeCache.delete(oldest);
+      }
+      return ids;
+    })
+    .finally(() => {
+      if (pathLauncherProbeInFlight.get(cacheKey) === promise) {
+        pathLauncherProbeInFlight.delete(cacheKey);
+      }
+    });
+  pathLauncherProbeInFlight.set(cacheKey, promise);
+  return promise;
+}
+
 /**
  * One resolver for "what can this client do with this session's files", shared
  * by the file tree context menu, the side panel ⋯ menu, and the file error
@@ -420,18 +463,16 @@ export function useSessionFileActions({
     const services = getIpcServices();
     if (!services) return undefined;
     let cancelled = false;
-    void services.app
-      .probePathLaunchers({
-        launchers: buildPathLauncherProbes(launcherCandidates, workspacePath, platform),
-      })
-      .then(
-        (result) => {
-          if (!cancelled) setAvailableLauncherIds(new Set(result.availableIds));
-        },
-        () => {
-          if (!cancelled) setAvailableLauncherIds(new Set());
-        }
-      );
+    const probes = buildPathLauncherProbes(launcherCandidates, workspacePath, platform);
+    const cacheKey = `${platform}:${workspacePath}:${JSON.stringify(probes)}`;
+    void probePathLaunchersCached(services, cacheKey, probes).then(
+      (availableIds) => {
+        if (!cancelled) setAvailableLauncherIds(new Set(availableIds));
+      },
+      () => {
+        if (!cancelled) setAvailableLauncherIds(new Set());
+      }
+    );
     return () => {
       cancelled = true;
     };

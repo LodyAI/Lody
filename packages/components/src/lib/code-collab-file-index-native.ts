@@ -32,7 +32,6 @@ export function nativeCodeCollabFileIndexOpener(workspaceId: string): CodeCollab
     const observationId = crypto.randomUUID();
     const listeners = new Set<() => void>();
     const resourceKey = {};
-    const rows = new Map<string, Row>();
     let state: CodeCollabFileIndexLoadState = { status: 'loading' };
     let fileIndex: CodeCollabV2FileIndexState = {};
     let generations: CodeCollabFileGenerations = {};
@@ -51,22 +50,25 @@ export function nativeCodeCollabFileIndexOpener(workspaceId: string): CodeCollab
     const onEvent = ({ event }: NativeFileIndexEvent) => {
       if (event.kind === 'invalidated') return;
       if (event.kind === 'snapshot') {
-        rows.clear();
-        for (const entry of live(event.entries)) rows.set(JSON.stringify(entry.key), entry);
         ({ fileIndex, generations } = readCodeCollabFileIndexSnapshotFromFlock({
-          scan: () => rows.values(),
+          scan: () => live(event.entries),
         }));
       } else {
         const events = event.entries.map((entry) => ({
           key: entry.key,
           value: entry.deleted ? undefined : entry.value,
         }));
-        for (const entry of event.entries) {
-          if (entry.deleted) rows.delete(JSON.stringify(entry.key));
-          else rows.set(JSON.stringify(entry.key), entry);
+        const nextGenerations = applyCodeCollabFileGenerationEvents(generations, events);
+        const nextFileIndex = applyCodeCollabFileIndexFlockEvents(fileIndex, events);
+        if (
+          state.status === 'ready' &&
+          nextFileIndex === fileIndex &&
+          nextGenerations === generations
+        ) {
+          return;
         }
-        generations = applyCodeCollabFileGenerationEvents(generations, events);
-        fileIndex = applyCodeCollabFileIndexFlockEvents(fileIndex, events);
+        generations = nextGenerations;
+        fileIndex = nextFileIndex;
       }
       publish();
     };
@@ -86,6 +88,7 @@ export function nativeCodeCollabFileIndexOpener(workspaceId: string): CodeCollab
         return () => listeners.delete(listener);
       },
       seed: (seeded, updatedAtMs) => {
+        if (disposed || state.status === 'ready') return;
         fileIndex = seeded;
         publish(updatedAtMs);
       },

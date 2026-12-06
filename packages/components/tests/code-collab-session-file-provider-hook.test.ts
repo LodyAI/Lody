@@ -202,7 +202,9 @@ describe('native file-index reader', () => {
     replica.commit();
     const rows = (keys?: unknown[][]) =>
       [...replica.scan()]
-        .filter((row) => !keys || keys.some((key) => JSON.stringify(key) === JSON.stringify(row.key)))
+        .filter(
+          (row) => !keys || keys.some((key) => JSON.stringify(key) === JSON.stringify(row.key))
+        )
         .map((row) => ({ key: row.key, value: row.value, deleted: row.value === undefined }));
     let observationId = '';
     const released: unknown[] = [];
@@ -233,10 +235,7 @@ describe('native file-index reader', () => {
         observationId,
         event: {
           kind: 'changes',
-          entries: [
-            { key: ['src/b.ts'], deleted: true },
-            ...rows([['src/a.ts', 'v']]),
-          ],
+          entries: [{ key: ['src/b.ts'], deleted: true }, ...rows([['src/a.ts', 'v']])],
         },
       } as never);
       expect(read()).toEqual(readCodeCollabFileIndexSnapshotFromFlock(replica));
@@ -970,6 +969,438 @@ describe('useCodeCollabSessionFileProvider', () => {
     await expect(updates.at(-1)?.provider?.listFiles()).resolves.toEqual([
       expect.objectContaining({ path: 'new.ts' }),
     ]);
+  });
+
+  it('keeps one stable provider identity across Flock updates and notifies subscribers in place', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const store = createStore();
+    const sessionId = 'session-stable-provider' as SessionId;
+    const machineId = 'machine-stable' as MachineId;
+    let fileIndexListener:
+      | ((batch: { events: readonly { key: readonly unknown[]; value?: unknown }[] }) => void)
+      | null = null;
+    const flock = {
+      scan: vi.fn(() => [{ key: ['a.ts'], value: { kind: 'text' } }]),
+      subscribe: vi.fn((listener) => {
+        fileIndexListener = listener;
+        return vi.fn();
+      }),
+    };
+    store.set(
+      runtimeAtom,
+      createRuntime({
+        repo: {
+          openFlockDoc: vi.fn(async () => ({
+            flock,
+            joinRoom: vi.fn(async () => makeSyncedFlockRoom()),
+          })),
+        },
+      })
+    );
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(sessionId)]: {
+        id: sessionId,
+        machineId,
+        userId: 'user-1',
+      } as SessionMeta,
+    });
+
+    const updates: UseCodeCollabSessionFileProviderResult[] = [];
+    render(
+      createElement(
+        Provider,
+        { store },
+        createElement(ProviderHarness, {
+          sessionId,
+          machineId,
+          onUpdate: (result) => updates.push(result),
+        })
+      )
+    );
+    await flushMicrotasks();
+
+    const firstProvider = updates.at(-1)?.provider;
+    expect(firstProvider).not.toBeNull();
+    const observedSnapshots: string[][] = [];
+    const unsubscribe = firstProvider!.subscribeFiles!((entries) => {
+      observedSnapshots.push(entries.map((entry) => entry.path));
+    });
+
+    await act(async () => {
+      fileIndexListener?.({
+        events: [
+          {
+            key: ['b.ts'],
+            value: { kind: 'text', change: { diff: [3, 1] as [number, number] } },
+          },
+        ],
+      });
+    });
+    await flushMicrotasks();
+
+    expect(updates.at(-1)?.provider).toBe(firstProvider);
+    expect(observedSnapshots).toEqual([['a.ts'], ['a.ts', 'b.ts']]);
+    await expect(firstProvider!.listChangedFiles()).resolves.toMatchObject({
+      status: 'ready',
+      files: [expect.objectContaining({ path: 'b.ts', add: 3, del: 1 })],
+    });
+    unsubscribe();
+  });
+
+  it('skips opening the file-index Flock when acquireFileIndex is false and the daemon supports on-demand queries', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const store = createStore();
+    const sessionId = 'session-on-demand-only' as SessionId;
+    const machineId = 'machine-on-demand' as MachineId;
+    const openFlockDoc = vi.fn();
+    const requestLocalCodeCollabFileIndex = vi.fn();
+    const requestCodeCollabSearchFiles = vi.fn(async () => ({
+      status: 'ok' as const,
+      paths: ['src/app.ts'],
+      truncated: false,
+    }));
+    const requestCodeCollabListDir = vi.fn(async () => ({
+      status: 'ok' as const,
+      path: '.',
+      entries: [{ name: 'src', kind: 'dir' as const }],
+      truncated: false,
+    }));
+    const requestCodeCollabCheckPaths = vi.fn(async () => ({
+      status: 'ok' as const,
+      existing: ['src/app.ts'],
+      directories: ['src'],
+    }));
+    store.set(
+      runtimeAtom,
+      createRuntime({
+        repo: { openFlockDoc },
+        requestLocalCodeCollabFileIndex,
+        requestCodeCollabSearchFiles,
+        requestCodeCollabListDir,
+        requestCodeCollabCheckPaths,
+      })
+    );
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        protocolCapabilities: { codeCollabOnDemandQueries: 1 },
+      } as unknown as MachineMeta,
+    });
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(sessionId)]: {
+        id: sessionId,
+        machineId,
+        userId: 'user-1',
+      } as SessionMeta,
+    });
+
+    const updates: UseCodeCollabSessionFileProviderResult[] = [];
+    function OnDemandHarness() {
+      const result = useCodeCollabSessionFileProvider({
+        workspaceId: 'workspace-1',
+        sessionId,
+        enabled: true,
+        acquireFileIndex: false,
+        machineId,
+        requestedByUserId: 'user-1',
+      });
+      useEffect(() => {
+        updates.push(result);
+      }, [result]);
+      return null;
+    }
+    render(createElement(Provider, { store }, createElement(OnDemandHarness)));
+    await flushMicrotasks();
+
+    const latest = updates.at(-1);
+    expect(latest?.status).toBe('ready');
+    expect(openFlockDoc).not.toHaveBeenCalled();
+    expect(requestLocalCodeCollabFileIndex).not.toHaveBeenCalled();
+    expect(latest?.provider?.supportsOnDemandSearch).toBe(true);
+    expect(latest?.provider?.supportsOnDemandListDir).toBe(true);
+    expect(latest?.provider?.supportsOnDemandCheckPaths).toBe(true);
+
+    await expect(latest?.provider?.searchFiles('app')).resolves.toEqual([
+      expect.objectContaining({ path: 'src/app.ts' }),
+    ]);
+    await expect(latest?.provider?.listDirectory?.('.')).resolves.toEqual({
+      status: 'ok',
+      path: '.',
+      entries: [{ name: 'src', kind: 'dir' }],
+      truncated: false,
+    });
+    await expect(latest?.provider?.checkPaths?.(['src/app.ts', 'nope.ts'])).resolves.toEqual({
+      existing: ['src/app.ts'],
+      directories: ['src'],
+    });
+  });
+
+  it('batch-checks Markdown file links via check-paths without opening the file-index Flock', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.useFakeTimers();
+    try {
+      const store = createStore();
+      const sessionId = 'session-link-check-paths' as SessionId;
+      const machineId = 'machine-link-check-paths' as MachineId;
+      const openFlockDoc = vi.fn();
+      const requestCodeCollabCheckPaths = vi.fn(
+        async (_machineId: MachineId, params: { paths: readonly string[] }) => ({
+          status: 'ok' as const,
+          existing: params.paths.filter((candidate) => candidate === 'src/real.ts'),
+          directories: [],
+        })
+      );
+      store.set(
+        runtimeAtom,
+        createRuntime({
+          repo: { openFlockDoc },
+          requestCodeCollabCheckPaths,
+        })
+      );
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          id: machineId,
+          protocolCapabilities: { codeCollabOnDemandQueries: 1 },
+        } as unknown as MachineMeta,
+      });
+      const session = {
+        id: sessionId,
+        machineId,
+        userId: 'user-1',
+      } as SessionMeta;
+      store.set(sessionMetaCacheAtom, { [getSessionRoomId(sessionId)]: session });
+
+      function Candidates() {
+        const real = useAgentFileLinkMatch('src/real.ts');
+        const missing = useAgentFileLinkMatch('src/missing.ts');
+        return createElement(
+          'div',
+          null,
+          createElement('span', { 'data-id': 'real', 'data-matched': real.matched }),
+          createElement('span', { 'data-id': 'missing', 'data-matched': missing.matched })
+        );
+      }
+
+      render(
+        createElement(
+          Provider,
+          { store },
+          createElement(
+            SessionAgentFileLinkMenuProvider,
+            { session, workspaceId: 'workspace-1', isVisible: true },
+            createElement(Candidates)
+          )
+        )
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      expect(requestCodeCollabCheckPaths).toHaveBeenCalledTimes(1);
+      expect(requestCodeCollabCheckPaths).toHaveBeenCalledWith(
+        machineId,
+        expect.objectContaining({
+          sessionId,
+          paths: expect.arrayContaining(['src/real.ts', 'src/missing.ts']),
+        }),
+        { ownerSessionId: sessionId }
+      );
+      expect(container?.querySelector('[data-id="real"]')?.getAttribute('data-matched')).toBe(
+        'true'
+      );
+      expect(container?.querySelector('[data-id="missing"]')?.getAttribute('data-matched')).toBe(
+        'false'
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries Markdown file-link checks after transient failure and negative TTL expiry without falling back to Flock', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.useFakeTimers();
+    try {
+      const store = createStore();
+      const sessionId = 'session-link-retry' as SessionId;
+      const machineId = 'machine-link-retry' as MachineId;
+      const openFlockDoc = vi.fn();
+      let attempt = 0;
+      const requestCodeCollabCheckPaths = vi.fn(async () => {
+        attempt += 1;
+        if (attempt === 1) return null;
+        if (attempt === 2) return { status: 'ok' as const, existing: [], directories: [] };
+        return { status: 'ok' as const, existing: ['src/later.ts'], directories: [] };
+      });
+      store.set(
+        runtimeAtom,
+        createRuntime({ repo: { openFlockDoc }, requestCodeCollabCheckPaths })
+      );
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          id: machineId,
+          protocolCapabilities: { codeCollabOnDemandQueries: 1 },
+        } as unknown as MachineMeta,
+      });
+      const session = { id: sessionId, machineId, userId: 'user-1' } as SessionMeta;
+      store.set(sessionMetaCacheAtom, { [getSessionRoomId(sessionId)]: session });
+
+      function Candidate({ path }: { readonly path: string }) {
+        const { matched } = useAgentFileLinkMatch(path);
+        return createElement('span', { 'data-id': 'later', 'data-matched': matched });
+      }
+      const tree = (visible: boolean) =>
+        createElement(
+          Provider,
+          { store },
+          createElement(
+            SessionAgentFileLinkMenuProvider,
+            { session, workspaceId: 'workspace-1', isVisible: visible },
+            createElement(Candidate, { path: 'src/later.ts' })
+          )
+        );
+
+      render(tree(true));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      // Attempt 1 returned null (transient timeout): must NOT fall back to Flock.
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      expect(container?.querySelector('[data-id="later"]')?.getAttribute('data-matched')).toBe(
+        'false'
+      );
+
+      // Re-showing triggers attempt 2 (file still missing -> negative cached briefly).
+      act(() => root?.render(tree(false)));
+      act(() => root?.render(tree(true)));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(requestCodeCollabCheckPaths).toHaveBeenCalledTimes(2);
+      expect(container?.querySelector('[data-id="later"]')?.getAttribute('data-matched')).toBe(
+        'false'
+      );
+
+      // After negative TTL expires, re-showing retries and confirms the newly created file.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      act(() => root?.render(tree(false)));
+      act(() => root?.render(tree(true)));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(requestCodeCollabCheckPaths).toHaveBeenCalledTimes(3);
+      expect(openFlockDoc).not.toHaveBeenCalled();
+      expect(container?.querySelector('[data-id="later"]')?.getAttribute('data-matched')).toBe(
+        'true'
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('prunes deleted paths from cached on-demand directories and ranks multi-root search hits fairly', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const store = createStore();
+    const sessionId = 'session-multi-root-and-prune' as SessionId;
+    const machineId = 'machine-multi-root' as MachineId;
+    let fileIndexListener:
+      | ((batch: { events: readonly { key: readonly unknown[]; value?: unknown }[] }) => void)
+      | null = null;
+    const flock = {
+      scan: vi.fn(() => [
+        { key: ['src/keep.ts'], value: { kind: 'text' } },
+        { key: ['src/remove.ts'], value: { kind: 'text' } },
+      ]),
+      subscribe: vi.fn((listener) => {
+        fileIndexListener = listener;
+        return vi.fn();
+      }),
+    };
+    const requestCodeCollabListDir = vi.fn(async () => ({
+      status: 'ok' as const,
+      path: 'src',
+      entries: [
+        { name: 'keep.ts', kind: 'file' as const },
+        { name: 'remove.ts', kind: 'file' as const },
+      ],
+      truncated: false,
+    }));
+    const requestCodeCollabSearchFiles = vi.fn(
+      async (_machineId: MachineId, params: { rootId?: string; query: string }) => {
+        if (params.rootId === 'member:docs') {
+          return { status: 'ok' as const, paths: ['guide.md'], truncated: false };
+        }
+        return {
+          status: 'ok' as const,
+          paths: ['a/guide-helper.ts', 'b/guide-util.ts'],
+          truncated: false,
+        };
+      }
+    );
+    store.set(
+      runtimeAtom,
+      createRuntime({
+        repo: {
+          openFlockDoc: vi.fn(async () => ({
+            flock,
+            joinRoom: vi.fn(async () => makeSyncedFlockRoom()),
+          })),
+        },
+        requestCodeCollabListDir,
+        requestCodeCollabSearchFiles,
+        requestCodeCollabCheckPaths: vi.fn(async () => ({ status: 'ok' as const, existing: [] })),
+      })
+    );
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        protocolCapabilities: { codeCollabOnDemandQueries: 1 },
+      } as unknown as MachineMeta,
+    });
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(sessionId)]: {
+        id: sessionId,
+        machineId,
+        userId: 'user-1',
+        projectRun: {
+          members: {
+            docs: { access: 'additional', path: 'docs' },
+          },
+        },
+      } as unknown as SessionMeta,
+    });
+
+    const updates: UseCodeCollabSessionFileProviderResult[] = [];
+    render(
+      createElement(
+        Provider,
+        { store },
+        createElement(ProviderHarness, {
+          sessionId,
+          machineId,
+          onUpdate: (result) => updates.push(result),
+        })
+      )
+    );
+    await flushMicrotasks();
+
+    const provider = updates.at(-1)!.provider!;
+    await provider.initializeDirectory!('src');
+    // Removing src/remove.ts from Flock must not let cached onDemandDirEntries resurrect it.
+    await act(async () => {
+      fileIndexListener?.({ events: [{ key: ['src/remove.ts'] }] });
+    });
+    await flushMicrotasks();
+    const afterDelete = (await provider.listFiles()).map((entry) => entry.path);
+    expect(afterDelete).toContain('src/keep.ts');
+    expect(afterDelete).not.toContain('src/remove.ts');
+
+    // Exact basename match in extra root ranks ahead of substring matches in primary root even with small limit.
+    const hits = await provider.searchFiles('guide.md');
+    expect(hits[0]?.path).toBe('docs/guide.md');
   });
 });
 

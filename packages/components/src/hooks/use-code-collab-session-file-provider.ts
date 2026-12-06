@@ -6,10 +6,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
 import {
+  CODE_COLLAB_ON_DEMAND_QUERY_LIMITS,
+  getMachineRoomId,
   getSessionRoomId,
   encodeSessionFilePath,
   getCodeCollabFileIndexFlockDocId,
   codeCollabFileIndexToSharedState,
+  machineSupportsCodeCollabOnDemandQueries,
   type CodeCollabAllChangesScope,
   type CodeCollabFileSourceState,
   type CodeCollabRole,
@@ -32,7 +35,7 @@ import {
   toSessionFileDisplayPath,
   type SessionFileRootMounts,
 } from '@/lib/session-file-root-mounts';
-import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { machineMetaAtomFamily, sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import {
   type CodeCollabFileIndexCache,
   type CodeCollabFileIndexLoadState,
@@ -62,6 +65,12 @@ export type UseCodeCollabSessionFileProviderOptions = {
   readonly workspaceId?: WorkspaceId | string | null;
   readonly sessionId: SessionId | string;
   readonly enabled?: boolean;
+  /**
+   * When false and the machine supports `codeCollabOnDemandQueries`, skips
+   * subscribing to the `:fi:` Flock and `code-collab/get-file-index` RPC,
+   * serving searches, directory listings, path checks, and file opens on demand.
+   */
+  readonly acquireFileIndex?: boolean;
   readonly requestedRole?: CodeCollabRole;
   readonly httpBaseUrl?: string;
   readonly serverBaseUrl?: string;
@@ -110,13 +119,9 @@ export type CodeCollabV2MaterializedSharedState = {
 function entriesByPath(
   files: readonly SessionFileProviderEntry[]
 ): ReadonlyMap<string, SessionFileProviderEntry> {
-  return new Map(files.map((entry) => [entry.path, entry]));
-}
-
-function sortedEntriesFromMap(
-  filesByPath: ReadonlyMap<string, SessionFileProviderEntry>
-): readonly SessionFileProviderEntry[] {
-  return [...filesByPath.values()].sort((left, right) => left.path.localeCompare(right.path));
+  const map = new Map<string, SessionFileProviderEntry>();
+  for (const entry of files) map.set(entry.path, entry);
+  return map;
 }
 
 export function materializeCodeCollabV2FileIndexForFileProvider(args: {
@@ -145,10 +150,9 @@ export function materializeCodeCollabV2FileIndexForFileProvider(args: {
   // Member roots arrive as encoded keys; every surface below speaks display paths.
   const fileTree = remapSessionFileRecord(shared.fileTree, mounts);
   const allChanges = remapSessionFileRecord(shared.allChanges, mounts);
-  const filesByPath = entriesByPath(
-    codeCollabFileTreeToSessionFileEntries(fileTree, args.sourceState)
-  );
-  const files = sortedEntriesFromMap(filesByPath);
+  // `codeCollabFileTreeToSessionFileEntries` already returns entries sorted by path.
+  const files = codeCollabFileTreeToSessionFileEntries(fileTree, args.sourceState);
+  const filesByPath = entriesByPath(files);
   return {
     fileTree,
     allChanges,
@@ -396,8 +400,29 @@ export function useCodeCollabSessionFileProvider(
   const workspaceRoot = useSessionWorkspacePath(desktopPreview ? ownerMeta : null);
   const workspaceId = options.workspaceId ?? runtime?.workspaceId ?? null;
   const machineId = options.machineId as MachineId | null | undefined;
+  const machineOnDemandSupported = useAtomValue(
+    useMemo(
+      () =>
+        selectAtom(
+          machineMetaAtomFamily(machineId ? getMachineRoomId(machineId) : '__none__'),
+          (meta) => Boolean(meta && machineSupportsCodeCollabOnDemandQueries(meta))
+        ),
+      [machineId]
+    )
+  );
+  const onDemandQueriesReady = Boolean(
+    machineOnDemandSupported &&
+    runtime?.requestCodeCollabSearchFiles &&
+    runtime?.requestCodeCollabListDir &&
+    runtime?.requestCodeCollabCheckPaths
+  );
+  const shouldAcquireFileIndex = options.acquireFileIndex !== false || !onDemandQueriesReady;
   const textStateRef = useRef<ProviderTextStateRef | null>(null);
   const sharedStateRef = useRef<ProviderSharedStateRef | null>(null);
+  const providerInstanceRef = useRef<{
+    readonly key: object;
+    readonly provider: CodeCollabSessionFileProvider;
+  } | null>(null);
   const textStateKey = [workspaceId ?? '', machineId ?? '', ownerSessionId, sessionId].join(
     '\u0000'
   );
@@ -441,7 +466,7 @@ export function useCodeCollabSessionFileProvider(
     [machineId, ownerSessionId, runtime, sessionId]
   );
   const fileIndexLoadState = useCodeCollabFileIndexLoadState({
-    enabled: indexAllowed && options.enabled !== false && !!machineId,
+    enabled: indexAllowed && options.enabled !== false && shouldAcquireFileIndex && !!machineId,
     cache: runtime?.codeCollabFileIndexCache ?? null,
     workspaceId,
     ownerSessionId,
@@ -474,7 +499,7 @@ export function useCodeCollabSessionFileProvider(
   };
 
   const rpcRuntime = useMemo<CodeCollabSessionFileProviderRuntime | undefined>(() => {
-    if (!runtime || !machineId) return undefined;
+    if (options.enabled === false || !runtime || !machineId) return undefined;
     const requestedByUserId = options.requestedByUserId?.trim();
     const at = (path: string) => {
       const request = toSessionFileRequestPath(path, mounts);
@@ -697,6 +722,163 @@ export function useCodeCollabSessionFileProvider(
           { sessionId, ...at(path) },
           { ownerSessionId }
         ),
+      supportsOnDemandQueries: onDemandQueriesReady,
+      searchFiles: onDemandQueriesReady
+        ? async (query, limit) => {
+            const boundedLimit = limit ?? CODE_COLLAB_ON_DEMAND_QUERY_LIMITS.defaultSearchLimit;
+            const rootIds = [undefined, ...mounts.map((mount) => mount.rootId)];
+            const responses = await Promise.all(
+              rootIds.map((rootId) =>
+                runtime.requestCodeCollabSearchFiles!(
+                  machineId,
+                  {
+                    sessionId,
+                    ...(rootId === undefined ? {} : { rootId }),
+                    query,
+                    limit: boundedLimit,
+                  },
+                  { ownerSessionId }
+                )
+              )
+            );
+            const primary = responses[0];
+            if (!primary) return null;
+            if (primary.status !== 'ok') return primary;
+            if (responses.length === 1) return primary;
+            const rootBuckets: Array<
+              Array<{ readonly displayPath: string; readonly relativePath: string }>
+            > = [
+              primary.paths.map((relativePath) => ({ displayPath: relativePath, relativePath })),
+            ];
+            let truncated = primary.truncated;
+            let partialFailure = false;
+            for (let index = 1; index < responses.length; index += 1) {
+              const response = responses[index];
+              const rootId = rootIds[index];
+              if (!rootId) continue;
+              if (!response || response.status !== 'ok') {
+                partialFailure = true;
+                continue;
+              }
+              rootBuckets.push(
+                response.paths.map((relativePath) => ({
+                  displayPath: toSessionFileDisplayPath(
+                    encodeSessionFilePath({ rootId, relativePath }),
+                    mounts
+                  ),
+                  relativePath,
+                }))
+              );
+              truncated ||= response.truncated;
+            }
+            const mergedPaths = mergeMultiRootSearchResults(rootBuckets, query, boundedLimit);
+            const totalCandidates = rootBuckets.reduce((sum, bucket) => sum + bucket.length, 0);
+            return {
+              status: 'ok' as const,
+              paths: mergedPaths,
+              truncated: truncated || partialFailure || totalCandidates > boundedLimit,
+            };
+          }
+        : undefined,
+      listDir: onDemandQueriesReady
+        ? async (dirPath, dirOptions) => {
+            const target = at(dirPath);
+            const response = await runtime.requestCodeCollabListDir!(
+              machineId,
+              {
+                sessionId,
+                ...target,
+                ...(dirOptions?.cursor === undefined ? {} : { cursor: dirOptions.cursor }),
+                ...(dirOptions?.limit === undefined ? {} : { limit: dirOptions.limit }),
+              },
+              { ownerSessionId }
+            );
+            if (!response || response.status !== 'ok') return response;
+            const isRoot = !('rootId' in target) && (target.path === '' || target.path === '.');
+            if (!isRoot || mounts.length === 0) return response;
+            const existingNames = new Set(response.entries.map((entry) => entry.name));
+            const extraMountDirs = mounts
+              .map((mount) => mount.mountPath.split('/')[0])
+              .filter((name): name is string => Boolean(name) && !existingNames.has(name));
+            if (extraMountDirs.length === 0) return response;
+            const uniqueMountDirs = [...new Set(extraMountDirs)];
+            return {
+              ...response,
+              entries: [
+                ...uniqueMountDirs.map((name) => ({ name, kind: 'dir' as const })),
+                ...response.entries,
+              ],
+            };
+          }
+        : undefined,
+      checkPaths: onDemandQueriesReady
+        ? async (paths) => {
+            if (paths.length === 0) return { status: 'ok' as const, existing: [] };
+            if (mounts.length === 0) {
+              return await runtime.requestCodeCollabCheckPaths!(
+                machineId,
+                { sessionId, paths: [...paths] },
+                { ownerSessionId }
+              );
+            }
+            const byRoot = new Map<
+              string | undefined,
+              { readonly requestPaths: string[]; readonly displayByRequest: Map<string, string[]> }
+            >();
+            for (const displayPath of paths) {
+              const target = toSessionFileRequestPath(displayPath, mounts);
+              let group = byRoot.get(target.rootId);
+              if (!group) {
+                group = { requestPaths: [], displayByRequest: new Map() };
+                byRoot.set(target.rootId, group);
+              }
+              let list = group.displayByRequest.get(target.path);
+              if (!list) {
+                list = [];
+                group.displayByRequest.set(target.path, list);
+                group.requestPaths.push(target.path);
+              }
+              list.push(displayPath);
+            }
+            const results = await Promise.all(
+              [...byRoot.entries()].map(async ([rootId, group]) => ({
+                group,
+                response: await runtime.requestCodeCollabCheckPaths!(
+                  machineId,
+                  {
+                    sessionId,
+                    ...(rootId === undefined ? {} : { rootId }),
+                    paths: group.requestPaths,
+                  },
+                  { ownerSessionId }
+                ),
+              }))
+            );
+            const existing: string[] = [];
+            const directories: string[] = [];
+            let anyOk = false;
+            for (const { group, response } of results) {
+              if (!response || response.status !== 'ok') continue;
+              anyOk = true;
+              for (const reqPath of response.existing) {
+                for (const displayPath of group.displayByRequest.get(reqPath) ?? []) {
+                  existing.push(displayPath);
+                }
+              }
+              for (const reqPath of response.directories ?? []) {
+                for (const displayPath of group.displayByRequest.get(reqPath) ?? []) {
+                  directories.push(displayPath);
+                }
+              }
+            }
+            if (!anyOk) return null;
+            return {
+              status: 'ok' as const,
+              existing,
+              ...(directories.length > 0 ? { directories } : {}),
+            };
+          }
+        : undefined,
       lspDefinition: async (path, position) =>
         await runtime.requestCodeCollabLspDefinition(
           machineId,
@@ -713,6 +895,8 @@ export function useCodeCollabSessionFileProvider(
   }, [
     machineId,
     mounts,
+    onDemandQueriesReady,
+    options.enabled,
     options.requestedByUserId,
     role,
     ownerSessionId,
@@ -721,32 +905,62 @@ export function useCodeCollabSessionFileProvider(
     workspaceRoot,
   ]);
 
-  const provider = useMemo<SessionFileProvider | null>(() => {
-    const sharedState = materializedSharedState;
-    if (!indexAllowed && !(desktopPreview && machineId && machineId === localMachineId))
+  const providerInstanceKey = useMemo<object>(
+    () => ({}),
+    [
+      indexAllowed,
+      machineId,
+      localMachineId,
+      desktopPreview,
+      providerTextState,
+      role,
+      rpcRuntime,
+      sourceState,
+    ]
+  );
+
+  const canCreateProvider = Boolean(
+    (indexAllowed || (desktopPreview && machineId && machineId === localMachineId)) &&
+    rpcRuntime &&
+    (materializedSharedState || desktopPreview || onDemandQueriesReady)
+  );
+
+  const provider = useMemo<CodeCollabSessionFileProvider | null>(() => {
+    if (!canCreateProvider || !rpcRuntime) {
+      providerInstanceRef.current = null;
       return null;
-    if (!rpcRuntime || (!sharedState && !desktopPreview)) return null;
-    return new CodeCollabSessionFileProvider({
+    }
+    if (providerInstanceRef.current?.key === providerInstanceKey) {
+      return providerInstanceRef.current.provider;
+    }
+    const nextProvider = new CodeCollabSessionFileProvider({
       runtime: rpcRuntime,
       role,
       sourceState,
-      files: sharedState?.files ?? [],
-      allChanges: sharedState?.allChanges ?? {},
-      updatedAtMs: sharedState?.updatedAtMs,
+      files: materializedSharedState?.files ?? [],
+      filesByPath: materializedSharedState?.filesByPath,
+      allChanges: materializedSharedState?.allChanges ?? {},
+      updatedAtMs: materializedSharedState?.updatedAtMs,
       textState: providerTextState,
-      generations: sharedState?.generations,
+      generations: materializedSharedState?.generations,
     });
-  }, [
-    indexAllowed,
-    machineId,
-    localMachineId,
-    desktopPreview,
-    materializedSharedState,
-    providerTextState,
-    role,
-    rpcRuntime,
-    sourceState,
-  ]);
+    providerInstanceRef.current = { key: providerInstanceKey, provider: nextProvider };
+    return nextProvider;
+    // `materializedSharedState` is intentionally synced in place by the effect below
+    // so Flock updates never replace the provider instance or reset downstream caches.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canCreateProvider, providerInstanceKey, providerTextState, role, rpcRuntime, sourceState]);
+
+  useEffect(() => {
+    if (!provider || !materializedSharedState) return;
+    provider.updateSnapshot({
+      files: materializedSharedState.files,
+      filesByPath: materializedSharedState.filesByPath,
+      allChanges: materializedSharedState.allChanges,
+      generations: materializedSharedState.generations,
+      updatedAtMs: materializedSharedState.updatedAtMs,
+    });
+  }, [materializedSharedState, provider]);
 
   return useMemo<UseCodeCollabSessionFileProviderResult>(() => {
     if (options.enabled === false) {
@@ -779,6 +993,14 @@ export function useCodeCollabSessionFileProvider(
         role,
       };
     }
+    if (!shouldAcquireFileIndex && onDemandQueriesReady && provider) {
+      return {
+        provider,
+        status: 'ready',
+        space: null,
+        role,
+      };
+    }
     if (fileIndexLoadState.status === 'error') {
       return {
         provider,
@@ -800,9 +1022,79 @@ export function useCodeCollabSessionFileProvider(
     fileIndexLoadState,
     machineId,
     materializedSharedState,
+    onDemandQueriesReady,
     options.enabled,
     provider,
     role,
     runtime,
+    shouldAcquireFileIndex,
   ]);
+}
+
+function scoreMultiRootSearchHit(relativePath: string, normalizedQuery: string): number {
+  const lowerPath = relativePath.toLowerCase();
+  const slashIndex = lowerPath.lastIndexOf('/');
+  const baseName = slashIndex === -1 ? lowerPath : lowerPath.slice(slashIndex + 1);
+  if (baseName === normalizedQuery) return 1000;
+  if (lowerPath === normalizedQuery) return 980;
+  if (baseName.startsWith(normalizedQuery)) return 850 - Math.min(baseName.length, 100);
+  if (baseName.includes(normalizedQuery)) return 700 - Math.min(baseName.length, 100);
+  if (lowerPath.startsWith(normalizedQuery)) return 550 - Math.min(lowerPath.length, 100);
+  if (lowerPath.includes(normalizedQuery)) return 400 - Math.min(lowerPath.length, 100);
+  return 100;
+}
+
+function mergeMultiRootSearchResults(
+  rootBuckets: ReadonlyArray<
+    ReadonlyArray<{ readonly displayPath: string; readonly relativePath: string }>
+  >,
+  query: string,
+  limit: number
+): string[] {
+  const normalizedQuery = query.trim().toLowerCase();
+  if (!normalizedQuery) {
+    const result: string[] = [];
+    const seen = new Set<string>();
+    let round = 0;
+    while (result.length < limit) {
+      let progressed = false;
+      for (const bucket of rootBuckets) {
+        const hit = bucket[round];
+        if (!hit) continue;
+        progressed = true;
+        if (seen.has(hit.displayPath)) continue;
+        seen.add(hit.displayPath);
+        result.push(hit.displayPath);
+        if (result.length >= limit) break;
+      }
+      if (!progressed) break;
+      round += 1;
+    }
+    return result;
+  }
+
+  const scored: Array<{
+    readonly displayPath: string;
+    readonly score: number;
+    readonly rank: number;
+  }> = [];
+  const seen = new Set<string>();
+  for (const bucket of rootBuckets) {
+    for (let rank = 0; rank < bucket.length; rank += 1) {
+      const hit = bucket[rank]!;
+      if (seen.has(hit.displayPath)) continue;
+      seen.add(hit.displayPath);
+      scored.push({
+        displayPath: hit.displayPath,
+        score: scoreMultiRootSearchHit(hit.relativePath, normalizedQuery),
+        rank,
+      });
+    }
+  }
+  scored.sort((left, right) => {
+    if (right.score !== left.score) return right.score - left.score;
+    if (left.rank !== right.rank) return left.rank - right.rank;
+    return left.displayPath.localeCompare(right.displayPath);
+  });
+  return scored.slice(0, limit).map((item) => item.displayPath);
 }

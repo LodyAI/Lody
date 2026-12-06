@@ -16,8 +16,15 @@ session's workspace root; absolute/home paths need no root. Remote targets retai
 bounded Machine RPC reads. Indexing and saving still require the daemon. See the
 [implementation decision](../notes/implemented/bug-fix/2026-10-16-daemon-independent-local-file-preview.md).
 
-Conversation Markdown treats relative paths as candidates until the owning Session's
-index confirms an exact file; absolute paths need no index. Clicking opens the
+Conversation Markdown treats relative paths as candidates until the owning Session
+confirms an exact file; absolute paths need no index. When the target daemon advertises
+`codeCollabOnDemandQueries`, conversation Markdown batches candidate relative paths into
+`code-collab/check-paths` without opening the `:fi:` Flock; older daemons fall back to the
+owning Session's file-index Flock. Quick Open, `@` file mentions, and the Files tree also
+use `code-collab/search-files`, `code-collab/list-dir`, and `code-collab/check-paths` on
+demand when supported, skipping eager `:fi:` Flock acquisition when only those queries are
+needed, while keeping one stable `CodeCollabSessionFileProvider` instance across updates.
+Clicking opens the
 known target directly, without Git worktree discovery. Invalid targets copy the
 original path and show copy feedback. The context-menu Copy Path action also copies
 the authored path directly, independent of index/daemon availability. Line anchors
@@ -112,7 +119,8 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   the default container of every modal.
 - Multi-file diff panels keep filename shells and expansion state mounted, but
   load turn/deferred snapshots and mount code bodies only near the scrollport
-  (600px overscan, with an explicit file focus always included). Hidden panels
+  (600px overscan, with an explicit file focus always included); in All Changes (`base`)
+  mode, collapsed cards defer per-file diff loads until expanded. Hidden panels
   pause new reads. `use-diff-viewport.ts` preserves the visible file's offset when
   earlier bodies grow; at the bottom it anchors the last visible file. Measured
   body placeholders preserve space when code leaves the viewport. Bodies with

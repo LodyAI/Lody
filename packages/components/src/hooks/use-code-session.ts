@@ -69,72 +69,100 @@ export const useFileWorkspaceTree = (
 
   useEffect(() => {
     let cancelled = false;
-    setState([]);
-    setReady(false);
-    setSynced(false);
-    setMessage(undefined);
-
     if (!enabled || !provider) {
+      setState([]);
+      setReady(false);
+      setSynced(false);
+      setMessage(undefined);
       return () => {
         cancelled = true;
       };
     }
 
-    void (async () => {
-      const providerState = provider.getState();
-      setMessage(providerState.message);
-      logCodeCollabDebug('provider file tree load start', {
-        providerKind: provider.kind,
-        providerReady: providerState.ready,
-        providerSourceState: providerState.sourceState,
-        providerMessage: providerState.message ?? null,
-      });
-      try {
-        const entries = await provider.listFiles();
-        if (cancelled) return;
-        const tree = buildFileTreeFromFileWorkspaceProviderEntries(entries);
-        setState(tree);
-        setReady(true);
-        setSynced(providerState.ready && providerState.sourceState !== 'degraded');
-        logCodeCollabDebug('provider file tree load completed', {
-          providerKind: provider.kind,
-          providerReady: providerState.ready,
-          providerSourceState: providerState.sourceState,
-          entryCount: entries.length,
-          treeRootCount: tree.length,
-          firstPaths: entries.slice(0, 5).map((entry) => entry.path),
-          synced: providerState.ready && providerState.sourceState !== 'degraded',
-          message: providerState.message ?? null,
+    let rootBootstrapRequested = false;
+    const maybeBootstrapRootOnDemand = (
+      entries: readonly FileWorkspaceProviderEntry[]
+    ): boolean => {
+      if (
+        entries.length === 0 &&
+        !rootBootstrapRequested &&
+        provider.supportsOnDemandListDir &&
+        provider.initializeDirectory
+      ) {
+        rootBootstrapRequested = true;
+        void provider.initializeDirectory('.').catch((error: unknown) => {
+          if (cancelled) return;
+          warnCodeCollab('provider on-demand root directory load failed', {
+            providerKind: provider.kind,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          setReady(true);
+          setSynced(false);
+          setMessage(error instanceof Error ? error.message : 'Failed to load files.');
         });
-      } catch (error) {
-        if (cancelled) return;
-        warnCodeCollab('provider file tree load failed', {
-          providerKind: provider.kind,
-          providerReady: providerState.ready,
-          providerSourceState: providerState.sourceState,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        setReady(true);
-        setSynced(false);
-        setMessage(error instanceof Error ? error.message : 'Failed to load files.');
+        return true;
       }
-    })();
+      return false;
+    };
 
-    const unsubscribeFiles = provider.subscribeFiles?.((entries) => {
+    let receivedFromSubscription = false;
+    const applyEntries = (entries: readonly FileWorkspaceProviderEntry[], source: string) => {
       if (cancelled) return;
       const providerState = provider.getState();
+      if (maybeBootstrapRootOnDemand(entries)) {
+        setMessage(providerState.message);
+        return;
+      }
       const tree = buildFileTreeFromFileWorkspaceProviderEntries(entries);
       setState(tree);
       setReady(true);
       setSynced(providerState.ready && providerState.sourceState !== 'degraded');
       setMessage(providerState.message);
-      logCodeCollabDebug('provider file tree subscription update', {
+      logCodeCollabDebug(`provider file tree ${source}`, {
         providerKind: provider.kind,
         entryCount: entries.length,
         treeRootCount: tree.length,
         synced: providerState.ready && providerState.sourceState !== 'degraded',
       });
+    };
+
+    const unsubscribeFiles = provider.subscribeFiles?.((entries) => {
+      receivedFromSubscription = true;
+      applyEntries(entries, 'subscription update');
     });
+
+    if (!receivedFromSubscription) {
+      setState([]);
+      setReady(false);
+      setSynced(false);
+      setMessage(undefined);
+      void (async () => {
+        const providerState = provider.getState();
+        setMessage(providerState.message);
+        logCodeCollabDebug('provider file tree load start', {
+          providerKind: provider.kind,
+          providerReady: providerState.ready,
+          providerSourceState: providerState.sourceState,
+          providerMessage: providerState.message ?? null,
+        });
+        try {
+          const entries = await provider.listFiles();
+          if (cancelled || receivedFromSubscription) return;
+          applyEntries(entries, 'load completed');
+        } catch (error) {
+          if (cancelled) return;
+          warnCodeCollab('provider file tree load failed', {
+            providerKind: provider.kind,
+            providerReady: providerState.ready,
+            providerSourceState: providerState.sourceState,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          setReady(true);
+          setSynced(false);
+          setMessage(error instanceof Error ? error.message : 'Failed to load files.');
+        }
+      })();
+    }
 
     return () => {
       cancelled = true;

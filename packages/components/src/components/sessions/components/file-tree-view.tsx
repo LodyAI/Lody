@@ -470,8 +470,9 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
     if (disabled) return;
     onSelect(item.id);
     if (row.hasChildren) {
+      const willOpen = !row.isOpen;
       onToggleDirectory(item.id);
-      item.onClick?.();
+      if (willOpen) item.onClick?.();
       return;
     }
     item.onClick?.();
@@ -768,6 +769,7 @@ const AutoFileTreeView = ({
     workspaceId: effectiveWorkspaceId,
     sessionId: codeCollabSessionId,
     enabled: autoCodeCollab && !hasControlledFileProvider && !shouldPreferLocalBeforeAutoProvider,
+    acquireFileIndex: false,
     requestedRole: codeCollabRequestedRole,
     machineId: session.machineId,
     requestedByUserId: currentUser?.id ?? session.userId,
@@ -797,10 +799,13 @@ const AutoFileTreeView = ({
     () => `${buildLocalFileRefreshToken(session)}:${localRetryNonce}`,
     [session, localRetryNonce]
   );
-  const localProjectFileData = useLocalProjectFilePaths(localFilePathsSource, {
-    refreshToken: shouldUseLocalFileList ? localFileRefreshToken : null,
-    refreshOnMount: shouldUseLocalFileList,
-  });
+  const localProjectFileData = useLocalProjectFilePaths(
+    shouldUseLocalFileList ? localFilePathsSource : undefined,
+    {
+      refreshToken: shouldUseLocalFileList ? localFileRefreshToken : null,
+      refreshOnMount: shouldUseLocalFileList,
+    }
+  );
   const handleRetryLocalFiles = useCallback(() => {
     setLocalRetryNonce((nonce) => nonce + 1);
   }, []);
