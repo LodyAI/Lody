@@ -20,7 +20,7 @@ import { failure, type Transaction } from './database';
 import type { IndexedDbClientRpcStoreOptions } from './client-rpc';
 const MAX_PAGE = 2 * 1024 * 1024,
   MAX_PAGES = 1024,
-  MAX_TOTAL = 513 * 1024 * 1024;
+  MAX_TOTAL = 1024 * 1024 * 1024;
 export const CLIENT_APPROVAL_EVIDENCE_LIMITS = {
   maxPageBytes: MAX_PAGE,
   maxPages: MAX_PAGES,

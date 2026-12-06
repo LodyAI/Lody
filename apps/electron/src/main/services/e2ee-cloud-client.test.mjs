@@ -2264,4 +2264,141 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
     )
   )
   assert.equal(fiberSignalAborted, true)
+
+  const chunk0 = new Uint8Array(2_097_152).fill(0x31)
+  const chunk1 = new Uint8Array(64).fill(0x32)
+  const fullSnapshot = new Uint8Array(chunk0.byteLength + chunk1.byteLength)
+  fullSnapshot.set(chunk0, 0)
+  fullSnapshot.set(chunk1, chunk0.byteLength)
+  const fullDigestBytes = new Uint8Array(32).fill(0xcd)
+  const fullDigest = Result.getOrThrow(Bytes.stateDigest(fullDigestBytes))
+  const digestChunk = (index, bytes) => {
+    const idx = new Uint8Array(4)
+    new DataView(idx.buffer).setUint32(0, index, false)
+    return new Uint8Array(
+      createHash('sha256')
+        .update('lody-e2ee/snapshot-chunk/v1\0')
+        .update(idx)
+        .update(bytes)
+        .digest()
+    )
+  }
+  const chunkDigests = new Uint8Array(64)
+  chunkDigests.set(digestChunk(0, chunk0), 0)
+  chunkDigests.set(digestChunk(1, chunk1), 32)
+  const manifestBody = Result.getOrThrow(
+    encodeCbor([7, fullDigestBytes, fullSnapshot.byteLength, 2_097_152, chunkDigests])
+  )
+  const fetchedPaths = []
+  let failChunk1Once = true
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sharedCloud = yield* build(
+          async (url) => {
+            const path = new URL(String(url)).pathname
+            fetchedPaths.push(path)
+            if (path.endsWith('/manifest')) {
+              return new Response(manifestBody, {
+                status: 200,
+                headers: { 'content-length': String(manifestBody.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/0')) {
+              return new Response(chunk0, {
+                status: 200,
+                headers: { 'content-length': String(chunk0.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/1')) {
+              if (failChunk1Once) {
+                failChunk1Once = false
+                return new Response('transient', { status: 503 })
+              }
+              return new Response(chunk1, {
+                status: 200,
+                headers: { 'content-length': String(chunk1.byteLength) }
+              })
+            }
+            return new Response('', { status: 404 })
+          },
+          {
+            snapshotRoutes: {
+              origin: 'https://synthetic.convex.site',
+              sessionToken: async () => 'tok'
+            }
+          }
+        )
+        const budget = 4 * 1024 * 1024
+        const firstAttempt = yield* Effect.result(
+          sharedCloud.joinSource('workspace', genesis).readSnapshot(fullDigest, budget)
+        )
+        assert.equal(Result.isFailure(firstAttempt), true)
+        const secondAttempt = yield* sharedCloud
+          .joinSource('workspace', genesis)
+          .readSnapshot(fullDigest, budget)
+        assert.deepEqual(secondAttempt, fullSnapshot)
+      })
+    )
+  )
+  assert.equal(fetchedPaths.filter((p) => p.endsWith('/chunks/0')).length, 1)
+
+  const tightDigestBytes = new Uint8Array(32).fill(0xef)
+  const tightDigest = Result.getOrThrow(Bytes.stateDigest(tightDigestBytes))
+  const tightManifest = Result.getOrThrow(
+    encodeCbor([7, tightDigestBytes, fullSnapshot.byteLength, 2_097_152, chunkDigests])
+  )
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const tightCloud = yield* build(
+          async (url) => {
+            const path = new URL(String(url)).pathname
+            if (path.endsWith('/manifest')) {
+              return new Response(tightManifest, {
+                status: 200,
+                headers: { 'content-length': String(tightManifest.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/0')) {
+              return new Response(chunk0, {
+                status: 200,
+                headers: { 'content-length': String(chunk0.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/1')) {
+              return new Response(chunk1.subarray(0, 32), {
+                status: 200,
+                headers: { 'content-length': String(chunk1.byteLength) }
+              })
+            }
+            return new Response('', { status: 404 })
+          },
+          {
+            snapshotRoutes: {
+              origin: 'https://synthetic.convex.site',
+              sessionToken: async () => 'tok'
+            }
+          }
+        )
+        const exactBudget = fullSnapshot.byteLength
+        const first = yield* Effect.result(
+          tightCloud.joinSource('workspace', genesis).readSnapshot(tightDigest, exactBudget)
+        )
+        assert.equal(Result.isFailure(first), true)
+        const retry = yield* Effect.result(
+          tightCloud.joinSource('workspace', genesis).readSnapshot(tightDigest, exactBudget)
+        )
+        assert.equal(Result.isFailure(retry), true)
+        assert.equal(retry.failure?.cause?.code, 'snapshot-budget-exceeded')
+        const withDeviceCred = yield* Effect.result(
+          tightCloud
+            .joinSource('workspace', genesis, { credential: 'ab'.repeat(32) })
+            .readSnapshot(tightDigest, exactBudget)
+        )
+        assert.equal(Result.isFailure(withDeviceCred), true)
+        assert.notEqual(withDeviceCred.failure?.cause?.code, 'snapshot-budget-exceeded')
+      })
+    )
+  )
 })

@@ -55,7 +55,7 @@ export type E2eeAccountPairingRequestState = {
   pairingString: string | null;
   /** The authenticated expiry this device created; never extended by a retry. */
   expiresAt: number;
-  status: 'waiting' | 'joined' | 'declined' | 'expired';
+  status: 'waiting' | 'joined' | 'declined' | 'expired' | 'upgrade-required';
   /** `blocked`: an unrelated, unfinished per-workspace pairing on this device must be
    * finished or cancelled before this workspace can be installed. */
   workspaces: (E2eeAccountPairingWorkspace & {
@@ -65,6 +65,7 @@ export type E2eeAccountPairingRequestState = {
      * a verified approval arrived without it; `waiting` means none arrived yet. Hosts
      * that do not report it leave it absent. */
     approval?: 'waiting' | 'approved' | 'omitted';
+    upgradeRequired?: boolean;
   })[];
 };
 
@@ -99,7 +100,9 @@ export interface E2eeAccountPairingRuntime {
     expiresAt?: number;
     /** Refuse replacing a different retained request in the native account owner. */
     preserveExisting?: true;
-    workspace?: { workspaceId: string; name: string; genesisHash: string };
+    workspaceId?: string;
+    workspace?: { workspaceId: string; name: string; genesisHash: string; membershipId?: string };
+    primaryWorkspace?: { workspaceId: string; name: string; genesisHash: string };
   }): Promise<E2eeAccountPairingRequestState>;
   /** The retained request and its latest verified progress; never creates one. */
   accountPairingRequest?(): Promise<E2eeAccountPairingRequestState | null>;
@@ -154,7 +157,8 @@ export type E2eeAutomaticPairingState = {
     | 'expired'
     | 'cancelled'
     | 'revoked'
-    | 'removed';
+    | 'removed'
+    | 'upgrade-required';
 };
 /** An announced request as an approving device sees it. It carries no code: the person
  * types or scans the code the new device shows. `deviceName` is the requester's own,

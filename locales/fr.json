@@ -6834,6 +6834,7 @@
   "e2ee.team.member": "Membre de l’équipe",
   "e2ee.team.memberNumber": "Membre {{number}}",
   "e2ee.team.joinUpgrade": "Mettez à jour Lody Desktop pour rejoindre cette équipe chiffrée.",
+  "e2ee.team.updateClient": "Mettre à jour Lody",
   "schedules.back": "Retour",
   "schedules.clear": "Effacer",
   "schedules.clearEnded": "Effacer les terminés ({{count}})",

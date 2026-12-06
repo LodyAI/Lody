@@ -7,7 +7,17 @@ export function accountPairingHints(state: WorkspacesState) {
   if (state.status !== 'ready') return [];
   return state.workspaces.flatMap((workspace) =>
     workspace.contentMode === 'e2ee' && workspace.genesisHash
-      ? [{ workspaceId: workspace.id, name: workspace.name, genesisHash: workspace.genesisHash }]
+      ? [
+          {
+            workspaceId: workspace.id,
+            name: workspace.name,
+            genesisHash: workspace.genesisHash,
+            ...(typeof workspace.membershipId === 'string' &&
+            /^[0-9a-f]{32}$/.test(workspace.membershipId)
+              ? { membershipId: workspace.membershipId }
+              : {}),
+          },
+        ]
       : []
   );
 }

@@ -10,8 +10,18 @@ import {
   Semaphore,
   Result,
 } from 'effect';
-import { VerifiedLedger, makeWorkspaceRecovery, memoryRecoveryEpochKeys } from '@lody/e2ee-core';
-import { wipeRecoveryPackage, accountUserId, prepareMemberJoin } from '@lody/e2ee-core/protocol';
+import {
+  VerifiedLedger,
+  makeWorkspaceRecovery,
+  memoryRecoveryEpochKeys,
+  type LedgerJoin,
+} from '@lody/e2ee-core';
+import {
+  wipeRecoveryPackage,
+  accountUserId,
+  prepareMemberJoin,
+  type JoinAnchor,
+} from '@lody/e2ee-core/protocol';
 import type { E2eeMemberOffer } from '@lody/cloud-api';
 import {
   decodeMemberKeyPackage,
@@ -45,6 +55,7 @@ import {
   ClientPairingOriginalStore,
   DeviceIdentity,
   WorkspaceScope,
+  LedgerJoinSource,
   LedgerPinStore,
   LedgerSync,
   LedgerViewSource,
@@ -67,6 +78,12 @@ import {
   type PreparedPersonalIdentity,
 } from './installation';
 import { assertPersonalAdmission, verifyPersonalHistory, captureHistoryPages } from './admission';
+import {
+  decodeCheckpointOrigin,
+  encodeCheckpointOrigin,
+  joinWorkspaceFromAnchor,
+  replayedMemberAdmission,
+} from './checkpoint-join';
 import {
   decodePersonalInvitation,
   verifyPersonalApproval,
@@ -145,6 +162,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
   // Capture trusted factories/capabilities once. Later object mutation cannot redirect in-flight ownership.
   const exchange = remote.exchange.bind(remote),
     history = remote.history?.bind(remote),
+    joinSource = remote.joinSource?.bind(remote),
     drainOld = platform.drainOld?.bind(platform);
   const parent = yield* Scope.Scope;
   const owner = yield* Scope.fork(parent),
@@ -196,19 +214,19 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     offer: PersonalPairingOffer,
     replacement = false,
     existingOnly = false,
-    verifiedLost = false
+    verifiedLostView?: LedgerView
   ) =>
-    preparePersonalIdentityWithOpened(offer, replacement, existingOnly, verifiedLost).pipe(
+    preparePersonalIdentityWithOpened(offer, replacement, existingOnly, verifiedLostView).pipe(
       Effect.provide(base)
     );
   const prepare = (
     offer: PersonalPairingOffer,
     replacement = false,
     existingOnly = false,
-    verifiedLost = false
+    verifiedLostView?: LedgerView
   ) =>
     Effect.scoped(
-      prepareScoped(offer, replacement, existingOnly, verifiedLost).pipe(
+      prepareScoped(offer, replacement, existingOnly, verifiedLostView).pipe(
         Effect.map(({ prepared }) => prepared)
       )
     );
@@ -320,7 +338,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       offset?: string;
     },
     pages?: unknown,
-    retainedBytes?: Uint8Array
+    retainedBytes?: Uint8Array,
+    checkpointJoin?: LedgerJoin
   ) =>
     Effect.gen(function* () {
       const request = yield* Effect.fromResult(verifyPersonalRequest(p.offer, p.requestHex));
@@ -361,6 +380,13 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           : undefined;
         approval = { kind: 'history', offer: p.offer, pages, view, originalOrigin };
         if (originalOrigin) yield* qualifyPersonalLedgerOrigin(approval);
+      } else if (descriptor.kind === 'checkpoint' && checkpointJoin) {
+        approval = {
+          kind: 'checkpoint',
+          offer: p.offer,
+          origin: checkpointJoin.origin,
+          view: checkpointJoin.view,
+        };
       } else if (
         descriptor.kind === 'retained' &&
         retainedBytes instanceof Uint8Array &&
@@ -441,18 +467,24 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           return yield* fail('conflict');
         let pages: unknown;
         let retainedBytes: Uint8Array | undefined;
+        let checkpointJoin: LedgerJoin | undefined;
         if (saved.kind === 'history') {
           const store = yield* evidence(p, identity),
             chunks = yield* store.load(p.offer.pairingSessionId);
           if (!chunks) return yield* fail('corrupt');
           pages = yield* Effect.forEach(chunks, (chunk) => parse(chunk));
+        } else if (saved.kind === 'checkpoint') {
+          const store = yield* evidence(p, identity),
+            chunks = yield* store.load(p.offer.pairingSessionId);
+          if (!chunks) return yield* fail('corrupt');
+          checkpointJoin = yield* decodeCheckpointOrigin(p.binding.genesis, chunks);
         } else if (saved.kind === 'retained') {
           const store = yield* evidence(p, identity),
             chunks = yield* store.load(p.offer.pairingSessionId);
           if (!chunks || chunks.length === 0) return yield* fail('corrupt');
           retainedBytes = decodeRetainedChunks(chunks).bytes;
         }
-        const approved = yield* verifyApproval(p, saved, pages, retainedBytes);
+        const approved = yield* verifyApproval(p, saved, pages, retainedBytes, checkpointJoin);
         if (approved.kind !== 'snapshot' || !history) return approved;
         // Keep the immutable approval, feed origin and pin. Only its missing
         // signed prefix is added to the existing bound approval-evidence store.
@@ -628,7 +660,12 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
   const activateReplacement = (p: PreparedPersonalIdentity, approval: PersonalApproval) =>
     Effect.gen(function* () {
       if (!p.replacing) return undefined;
-      if (!drainOld || (approval.kind !== 'history' && approval.kind !== 'retained'))
+      if (
+        !drainOld ||
+        (approval.kind !== 'history' &&
+          approval.kind !== 'checkpoint' &&
+          approval.kind !== 'retained')
+      )
         return yield* fail('unsupported');
       // Qualify existing durable pins with the replacement's actual full signed history before draining any healthy owner.
       yield* withIdentity(p, (identity) =>
@@ -697,13 +734,15 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
   const accountOriginals = (current: ClientInstallation) =>
     Effect.gen(function* () {
       const self = toHex(current.binding.device.toBytes());
-      const successor = accountPairingOffer(
-        platform.scope,
-        { genesisRecordHex: '', membershipId: '' },
-        self
-      ).pairingSessionId;
-      let own: PersonalPairingOffer | null = null,
-        candidate: PersonalPairingOffer | null = null;
+      let own: PersonalPairingOffer | null = null;
+      const bySession = new Map<
+        string,
+        {
+          readonly offer: PersonalPairingOffer;
+          readonly device: string;
+          readonly deviceId: string;
+        }
+      >();
       let cursor: string | null = null;
       while (true) {
         const listed: Effect.Success<ReturnType<ClientPairingOriginalStore['Service']['list']>> =
@@ -711,7 +750,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         for (const entry of listed.entries) {
           if (entry.key.purpose !== 'request') continue;
           const saved = yield* parse<{
-            binding?: { device?: unknown; installationId?: unknown };
+            binding?: { device?: unknown; deviceId?: unknown; installationId?: unknown };
             offer?: PersonalPairingOffer;
           }>(entry.value.original);
           if (saved.offer?.endorser !== ACCOUNT_PAIRING_ENDORSER) continue;
@@ -719,13 +758,42 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             saved.binding?.device === self &&
             saved.binding.installationId === current.binding.installationId;
           if (mine) own = saved.offer;
-          else if (saved.offer.pairingSessionId === successor) candidate = saved.offer;
+          else if (
+            typeof saved.binding?.device === 'string' &&
+            typeof saved.binding?.deviceId === 'string'
+          ) {
+            bySession.set(saved.offer.pairingSessionId, {
+              offer: saved.offer,
+              device: saved.binding.device,
+              deviceId: saved.binding.deviceId,
+            });
+          }
         }
         if (listed.next === null) break;
         if (listed.next === cursor) return yield* fail('corrupt');
         cursor = listed.next;
       }
-      return { own, candidate, self };
+      let candidate: PersonalPairingOffer | null = null;
+      let candidateDevice: string | null = null;
+      let candidateDeviceId: string | null = null;
+      let chainDevice = self;
+      const visited = new Set<string>();
+      while (true) {
+        const successor = accountPairingOffer(
+          platform.scope,
+          { genesisRecordHex: '', membershipId: '' },
+          chainDevice
+        ).pairingSessionId;
+        if (visited.has(successor)) break;
+        visited.add(successor);
+        const next = bySession.get(successor);
+        if (!next) break;
+        candidate = next.offer;
+        candidateDevice = next.device;
+        candidateDeviceId = next.deviceId;
+        chainDevice = next.device;
+      }
+      return { own, candidate, candidateDevice, candidateDeviceId, self };
     });
   /** The identity account pairing works with. A replacement is created only when the
    * complete signed history, verified here from the pinned genesis, classifies the
@@ -740,13 +808,32 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       const base = accountPairingOffer(platform.scope, pin);
       const current = yield* installations.read();
       if (!current) return yield* prepare(base);
-      const { own, candidate, self } = yield* accountOriginals(current);
-      if (candidate) return yield* prepare(candidate, true, true);
-      if (verifiedView !== undefined || history !== undefined) {
-        const view = verifiedView ?? (yield* verifyPersonalHistory(base, history));
-        if (verifiedAccessLoss(view, deviceIdHex(current.binding.deviceId)))
-          return yield* prepare(accountPairingOffer(platform.scope, pin, self), true, false, true);
+      const { own, candidate, candidateDevice, candidateDeviceId, self } =
+        yield* accountOriginals(current);
+      const view =
+        verifiedView !== undefined
+          ? verifiedView
+          : history !== undefined
+            ? yield* verifyPersonalHistory(base, history)
+            : undefined;
+      if (candidate) {
+        if (view !== undefined && candidateDevice && candidateDeviceId) {
+          const parsedCandidateId = yield* Effect.fromResult(
+            Bytes.deviceId(fromHex(candidateDeviceId))
+          ).pipe(Effect.mapError(() => fail('corrupt')));
+          if (verifiedAccessLoss(view, deviceIdHex(parsedCandidateId))) {
+            return yield* prepare(
+              accountPairingOffer(platform.scope, pin, candidateDevice),
+              true,
+              false,
+              view
+            );
+          }
+        }
+        return yield* prepare(candidate, true, true);
       }
+      if (view !== undefined && verifiedAccessLoss(view, deviceIdHex(current.binding.deviceId)))
+        return yield* prepare(accountPairingOffer(platform.scope, pin, self), true, false, view);
       if (current.phase !== 'ready') return yield* prepare(base);
       return yield* prepare(own ?? base);
     });
@@ -832,6 +919,76 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         })
       );
     });
+  const acceptCheckpointFor = (
+    p: PreparedPersonalIdentity,
+    joined: LedgerJoin,
+    holds?: (view: LedgerView) => boolean
+  ) =>
+    Effect.gen(function* () {
+      if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
+      const chunks = encodeCheckpointOrigin(joined.origin);
+      const verified = yield* decodeCheckpointOrigin(p.binding.genesis, chunks);
+      const descriptor = { kind: 'checkpoint' as const };
+      return yield* withIdentity(p, (identity) =>
+        Effect.gen(function* () {
+          const approval = yield* verifyApproval(p, descriptor, undefined, undefined, verified);
+          if (holds && !holds(approval.view)) return yield* fail('conflict');
+          const store = yield* evidence(p, identity);
+          const recoverExisting = Effect.gen(function* () {
+            const existing = yield* store.load(p.offer.pairingSessionId);
+            if (!existing) return null;
+            const recovered = yield* decodeCheckpointOrigin(p.binding.genesis, existing);
+            const recoveredApproval = yield* verifyApproval(
+              p,
+              descriptor,
+              undefined,
+              undefined,
+              recovered
+            );
+            if (holds && !holds(recoveredApproval.view)) return yield* fail('conflict');
+            return recoveredApproval;
+          });
+          let finalApproval = yield* recoverExisting;
+          if (!finalApproval) {
+            const retained = yield* Effect.result(store.retain(p.offer.pairingSessionId, chunks));
+            if (Result.isFailure(retained)) {
+              const recoveredApproval = yield* recoverExisting;
+              if (!recoveredApproval) return yield* Effect.fail(retained.failure);
+              finalApproval = recoveredApproval;
+            } else {
+              finalApproval = approval;
+            }
+          }
+          const cas = yield* Effect.result(
+            pairings.compareAndSet(key(p, 'approval'), null, {
+              revision: 1,
+              original: encode({
+                version: 1,
+                offer: p.offer,
+                requestHex: p.requestHex,
+                ...descriptor,
+              }),
+              receipt: null,
+            })
+          );
+          if (Result.isFailure(cas)) {
+            if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
+            return yield* Effect.fail(cas.failure);
+          }
+          return finalApproval;
+        })
+      );
+    });
+  const acceptAccountCheckpoint = (input: {
+    genesisRecordHex: string;
+    membershipId: string;
+    joined: LedgerJoin;
+    offer?: PersonalPairingOffer;
+  }) =>
+    Effect.flatMap(
+      input.offer ? prepare(input.offer) : accountIdentity(input, undefined, input.joined.view),
+      (p) => acceptCheckpointFor(p, input.joined)
+    );
   const acceptRetainedFor = (
     p: PreparedPersonalIdentity,
     view: LedgerView,
@@ -1104,11 +1261,19 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     offer: E2eeMemberOffer;
     keyPackageHex: string;
   };
+  const isUpgradeRequiredReceipt = (row: { readonly receipt: Uint8Array | null } | null) =>
+    Effect.gen(function* () {
+      if (!row?.receipt) return false;
+      const decoded = yield* parse<{ kind?: unknown }>(row.receipt).pipe(
+        Effect.catch(() => Effect.succeed(null))
+      );
+      return decoded?.kind === 'upgrade-required';
+    });
   const memberOriginal = (p: PreparedPersonalIdentity) =>
     Effect.gen(function* () {
       const row = yield* pairings.load(key(p, 'claim'));
       // A settled join (its terminal receipt written) is over: never pending or claimable.
-      if (!row || row.receipt) return null;
+      if (!row || (row.receipt && !(yield* isUpgradeRequiredReceipt(row)))) return null;
       const saved = yield* parse<MemberOriginal>(row.original);
       if (saved.version !== 1 || saved.kind !== 'member') return yield* fail('conflict');
       return saved;
@@ -1286,16 +1451,35 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     });
   /** The relay's `committed` is only a hint: admission is accepted from this device's
    * own verified full signed history, through the same approval original as pairing. */
-  const claimMember = (pairingOffer: PersonalPairingOffer, requestId: string) =>
+  const claimMember = (
+    pairingOffer: PersonalPairingOffer,
+    requestId: string,
+    recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
+  ) =>
     Effect.gen(function* () {
       const ports = yield* relay();
       const found = yield* retainedMember(pairingOffer);
       if (!found || found.p.offer.pairingSessionId !== requestId)
         return yield* fail('approval-required');
       const { p, saved } = found;
+      const claimRow = yield* pairings.load(key(p, 'claim'));
+      if (claimRow?.receipt) {
+        const receipt = yield* parse<{ kind?: unknown }>(claimRow.receipt).pipe(
+          Effect.catch(() => Effect.succeed(null))
+        );
+        if (receipt?.kind === 'upgrade-required') return yield* fail('upgrade-required');
+      }
       if (yield* pairings.load(key(p, 'approval'))) {
         yield* loadApproval(p);
         return { state: 'committed' as const };
+      }
+      if (recoveryAnchor !== undefined) {
+        if (
+          !Number.isSafeInteger(recoveryAnchor.checkpointPosition) ||
+          recoveryAnchor.checkpointPosition < 0 ||
+          !/^[0-9a-f]{64}$/.test(recoveryAnchor.checkpointHash)
+        )
+          return yield* fail('invalid-input');
       }
       yield* guard;
       const reply = yield* bounded(ports.claim({ workspaceId: p.binding.workspaceId, requestId }));
@@ -1308,21 +1492,79 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       )
         return yield* fail('scope-mismatch');
       if (reply.state !== 'committed') return { state: reply.state };
-      if (!history) return yield* fail('unsupported');
-      const pages = yield* withIdentity(p, (identity) =>
-        Effect.gen(function* () {
-          yield* guard;
-          const pages = yield* bounded(history(identity.credential));
-          yield* guard;
-          return pages;
-        })
-      );
+      if (!joinSource) return yield* fail('unsupported');
       const invitation = yield* Effect.try({
         try: () => MemberOfferSchema.parse(saved.offer),
         catch: (cause) => fail('corrupt', cause),
       });
-      // The history must hold the checkpoint the inviter vouched for in the link.
-      yield* acceptHistoryFor(p, pages, (view) => memberCheckpointHolds(view, invitation));
+      const anchor: JoinAnchor = recoveryAnchor
+        ? {
+            kind: 'checkpoint',
+            genesis: p.binding.genesis,
+            position: recoveryAnchor.checkpointPosition,
+            checkpointHash: Result.getOrThrow(
+              Bytes.recordHash(fromHex(recoveryAnchor.checkpointHash))
+            ),
+          }
+        : invitation.mode === 'email'
+          ? { kind: 'first-use', genesis: p.binding.genesis }
+          : {
+              kind: 'checkpoint',
+              genesis: p.binding.genesis,
+              position: invitation.checkpointPosition,
+              checkpointHash: Result.getOrThrow(
+                Bytes.recordHash(fromHex(invitation.checkpointHash))
+              ),
+            };
+      const joined = yield* withIdentity(p, (identity) =>
+        Effect.gen(function* () {
+          yield* guard;
+          const result = yield* bounded(
+            joinWorkspaceFromAnchor({ anchor }).pipe(
+              Effect.provide(Layer.succeed(LedgerJoinSource, joinSource(identity.credential)))
+            )
+          ).pipe(
+            Effect.tapError((error) =>
+              (error as { code?: unknown }).code === 'upgrade-required'
+                ? Effect.gen(function* () {
+                    const row = yield* pairings.load(key(p, 'claim'));
+                    if (row && !row.receipt) {
+                      yield* pairings.compareAndSet(key(p, 'claim'), row.revision, {
+                        ...row,
+                        revision: row.revision + 1,
+                        receipt: encode({ version: 1, kind: 'upgrade-required' }),
+                      });
+                    }
+                  }).pipe(Effect.ignore)
+                : Effect.void
+            )
+          );
+          yield* guard;
+          return result;
+        })
+      );
+      if (recoveryAnchor !== undefined) {
+        const proof = yield* Effect.try({
+          try: () => decodeMemberKeyPackage(saved.keyPackageHex),
+          catch: (cause) => fail('corrupt', cause),
+        });
+        if (
+          !replayedMemberAdmission(joined, {
+            requestId: proof.request.requestId,
+            userId: proof.request.userId,
+            controlPublicKey: proof.request.keyBundle.controlPublicKey,
+            signingPublicKey: proof.request.keyBundle.signingPublicKey,
+            encryptionPublicKey: proof.request.keyBundle.encryptionPublicKey,
+            transportPublicKey: proof.request.keyBundle.transportPublicKey,
+          })
+        )
+          return yield* fail('conflict');
+      }
+      yield* acceptCheckpointFor(
+        p,
+        joined,
+        (view) => invitation.mode === 'email' || memberCheckpointHolds(view, invitation)
+      );
       return { state: 'committed' as const };
     });
   return Object.freeze({
@@ -1332,8 +1574,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     prepareMember: (offer: E2eeMemberOffer) => run(prepareMember(offer)),
     /** Accept this device's admission once its signed history shows it; the retained
      * identity offer then opens the workspace like any approved pairing. */
-    claimMember: (pairingOffer: PersonalPairingOffer, requestId: string) =>
-      run(claimMember(pairingOffer, requestId)),
+    claimMember: (
+      pairingOffer: PersonalPairingOffer,
+      requestId: string,
+      recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
+    ) => run(claimMember(pairingOffer, requestId, recoveryAnchor)),
     /** The retained invitation behind an identity offer, or null for a personal pairing. */
     memberJoin: (pairingOffer: PersonalPairingOffer) =>
       run(
@@ -1344,10 +1589,13 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           // accepted from the verified history. It is a display hint for a reopened page,
           // which still claims once; it grants nothing.
           const joined = !!(yield* pairings.load(key(found.p, 'approval')));
+          const claimRow = yield* pairings.load(key(found.p, 'claim'));
+          const upgradeRequired = yield* isUpgradeRequiredReceipt(claimRow);
           return {
             offer: found.saved.offer,
             requestId: found.p.offer.pairingSessionId,
             ...(joined ? { joined: true as const } : {}),
+            ...(upgradeRequired ? { upgradeRequired: true as const } : {}),
           };
         })
       ),
@@ -1357,8 +1605,14 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
      * genesis record and membership. Protection comes from the platform's custody. */
     /** `history`, when given, is the complete public signed history; it is verified here
      * and only decides whether a revoked identity gets its replacement. */
-    prepareAccount: (pin: { genesisRecordHex: string; membershipId: string; history?: unknown }) =>
-      run(accountIdentity(pin, pin.history).pipe(Effect.map(publicPrepared))),
+    prepareAccount: (pin: {
+      genesisRecordHex: string;
+      membershipId: string;
+      history?: unknown;
+      verifiedView?: LedgerView;
+    }) => run(accountIdentity(pin, pin.history, pin.verifiedView).pipe(Effect.map(publicPrepared))),
+    acceptAccountCheckpoint: (input: Parameters<typeof acceptAccountCheckpoint>[0]) =>
+      run(Effect.asVoid(acceptAccountCheckpoint(input))),
     acceptAccountHistory: (input: Parameters<typeof acceptAccountHistory>[0]) =>
       run(Effect.asVoid(acceptAccountHistory(input))),
     prepare: (offer: PersonalPairingOffer, replacement = false) =>
@@ -1386,13 +1640,30 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         )
       ),
     scope: platform.scope,
+    deviceCredential: () =>
+      run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const current = yield* installations.read();
+            if (!current) return null;
+            const { own, candidate } = yield* accountOriginals(current);
+            const selected = candidate ?? own;
+            if (!selected) return null;
+            const { prepared, opened } = yield* prepareRetainedScoped(selected);
+            if (opened) return toHex(opened.credential);
+            return yield* withIdentity(prepared, (identity) =>
+              Effect.succeed(toHex(identity.credential))
+            );
+          })
+        )
+      ),
     capabilities: Object.freeze({
       rpc: !!platform.rpc,
       iroh: !!(platform.rpc && platform.iroh),
       contentToken: !!platform.contentToken,
       machineSharing: !!platform.machineSharing,
       members: !!platform.members,
-      memberJoin: !!(platform.members?.submit && platform.members.claim && history),
+      memberJoin: !!(platform.members?.submit && platform.members.claim && joinSource),
     }),
     open: (offer: PersonalPairingOffer, replacement = false, existingOnly = false) =>
       run(

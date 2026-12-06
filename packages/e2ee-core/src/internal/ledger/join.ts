@@ -155,7 +155,13 @@ export const joinFromAnchor = Effect.fn('@lody/e2ee-core/LedgerJoin.joinFromAnch
     case 'genesis':
       return (yield* genesisJoin(genesis)) satisfies LedgerJoin;
     case 'checkpoint': {
-      if (anchor.position === 0) return (yield* genesisJoin(genesis)) satisfies LedgerJoin;
+      if (anchor.position === 0) {
+        const expected = anchor.checkpointHash.toBytes();
+        const actual = genesis.toBytes();
+        if (expected.length !== actual.length || expected.some((b, i) => b !== actual[i]))
+          return yield* fail('checkpoint-mismatch');
+        return (yield* genesisJoin(genesis)) satisfies LedgerJoin;
+      }
       const budget = yield* Effect.fromResult(snapshotDownloadBudget(anchor.position));
       return (yield* checkpointJoin({
         genesis,

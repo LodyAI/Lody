@@ -6833,6 +6833,7 @@
   "e2ee.team.member": "팀 멤버",
   "e2ee.team.memberNumber": "멤버 {{number}}",
   "e2ee.team.joinUpgrade": "이 암호화된 팀에 참여하려면 Lody Desktop을 업데이트하세요.",
+  "e2ee.team.updateClient": "Lody 업데이트",
   "schedules.back": "뒤로",
   "schedules.clear": "지우기",
   "schedules.clearEnded": "완료된 항목 지우기({{count}})",

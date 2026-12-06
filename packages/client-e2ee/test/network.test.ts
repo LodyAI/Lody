@@ -2133,6 +2133,116 @@ it('preserves verified snapshot chunks across a tighter concurrent budget and re
   ]);
 });
 
+it('shares snapshot download state and in-flight coalescing across repeated remote.joinSource calls', async () => {
+  const fromHex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
+  const manifestBytes = fromHex(snapshotVector.manifestHex);
+  const chunkBytes = fromHex(snapshotVector.snapshotHex);
+  let manifestCalls = 0;
+  let chunkCalls = 0;
+  let releaseChunk!: () => void;
+  let markEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  const chunkGate = new Promise<void>((resolve) => {
+    releaseChunk = resolve;
+  });
+  const routes = {
+    origin: 'https://snapshots.example.test',
+    sessionToken: () => Effect.succeed('session-tok'),
+    fetch: async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.endsWith('/manifest')) {
+        manifestCalls++;
+        return new Response(manifestBytes, {
+          status: 200,
+          headers: { 'content-length': String(manifestBytes.length) },
+        });
+      }
+      chunkCalls++;
+      markEntered();
+      await chunkGate;
+      return new Response(chunkBytes, {
+        status: 200,
+        headers: { 'content-length': String(chunkBytes.length) },
+      });
+    },
+  };
+  const { network } = fixture(async () => ({}), scope, { snapshotRoutes: routes });
+  const cred = new Uint8Array(32).fill(0xab);
+  const digest = digestOf(snapshotVector.stateDigest);
+  const p1 = Effect.runPromise(
+    network.remote.joinSource!(cred).readSnapshot(digest, snapshotBudget)
+  );
+  await entered;
+  const p2 = Effect.runPromise(
+    network.remote.joinSource!(cred).readSnapshot(digest, snapshotBudget)
+  );
+  releaseChunk();
+  const [b1, b2] = await Promise.all([p1, p2]);
+  expect(Buffer.from(b1).toString('hex')).toBe(snapshotVector.snapshotHex);
+  expect(Buffer.from(b2).toString('hex')).toBe(snapshotVector.snapshotHex);
+  expect(manifestCalls).toBe(1);
+  expect(chunkCalls).toBe(1);
+});
+
+it('retains and loads >72 MiB chunked approval evidence through IndexedDB ClientApprovalEvidenceStore', async () => {
+  const { Layer } = await import('effect');
+  const { IDBFactory, IDBKeyRange } = await import('fake-indexeddb');
+  const { indexedDbClientApprovalEvidence } = await import('@lody/e2ee-core/adapters/indexeddb');
+  const { ClientApprovalEvidenceStore, DeviceIdentity, WorkspaceScope } =
+    await import('@lody/e2ee-core/services');
+  const prevIdb = globalThis.indexedDB;
+  const prevRange = globalThis.IDBKeyRange;
+  globalThis.indexedDB = new IDBFactory();
+  globalThis.IDBKeyRange = IDBKeyRange;
+  try {
+    const pair = (await crypto.subtle.generateKey('Ed25519', true, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair;
+    const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+    const pubKey = Result.getOrThrow(Bytes.signingPublicKey(rawPub));
+    const binding = {
+      accountId: 'acc',
+      workspaceId: 'ws-big',
+      genesis: scope.genesis,
+      installationId: '11'.repeat(32),
+      device: pubKey,
+      deviceId: Result.getOrThrow(Bytes.deviceId(new Uint8Array(32).fill(7))),
+    };
+    const layer = indexedDbClientApprovalEvidence({
+      databaseName: 'test-big-approval-evidence',
+      binding,
+      mode: 'create-or-open',
+    }).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(WorkspaceScope, { genesis: scope.genesis }),
+          Layer.succeed(DeviceIdentity, {
+            signer: { publicKey: pubKey },
+          } as never)
+        )
+      )
+    );
+    const pages = Array.from({ length: 50 }, (_, i) => new Uint8Array(1_500_000).fill(i & 0xff));
+    const retained = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* ClientApprovalEvidenceStore;
+          const saved = yield* store.retain('aa'.repeat(16), pages);
+          const loaded = yield* store.load('aa'.repeat(16));
+          return { savedCount: saved.length, loadedCount: loaded?.length ?? 0 };
+        }).pipe(Effect.provide(layer))
+      )
+    );
+    expect(retained).toEqual({ savedCount: 50, loadedCount: 50 });
+  } finally {
+    globalThis.indexedDB = prevIdb;
+    globalThis.IDBKeyRange = prevRange;
+  }
+});
+
 it('5D P1-1: rejects continuation pages whose checkpoint shifts or startIndex jumps, and terminal pages ending short of checkpoint', async () => {
   const cp1 = { length: 3, headHash: '11'.repeat(32) };
   const cp2 = { length: 3, headHash: '22'.repeat(32) };
@@ -2193,4 +2303,76 @@ it('5D P1-1: rejects continuation pages whose checkpoint shifts or startIndex ju
   const ledger3 = network.ledger('ab'.repeat(32));
   const shortTerm = await Effect.runPromiseExit(ledger3.source.readAfter('-1'));
   expect(Exit.isFailure(shortTerm)).toBe(true);
+});
+
+it('isolates snapshot download budgets and in-flight coalescing across distinct device credentials', async () => {
+  const vector = snapshotVector;
+  const manifestBytes = new Uint8Array(Buffer.from(vector.manifestHex, 'hex'));
+  const chunkBytes = new Uint8Array(Buffer.from(vector.snapshotHex, 'hex'));
+  const digest = digestOf(vector.stateDigest);
+  const seenCredentials: string[] = [];
+  let releaseFirst!: () => void;
+  let markFirstEntered!: () => void;
+  const firstEntered = new Promise<void>((resolve) => {
+    markFirstEntered = resolve;
+  });
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let failCredA = false;
+  const routes = {
+    origin: 'https://snapshots.example.test',
+    sessionToken: () => Effect.succeed('session-tok'),
+    fetch: async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      const headers = new Headers(init?.headers);
+      const cred = headers.get('x-lody-e2ee-credential') ?? '';
+      if (target.endsWith('/manifest')) {
+        seenCredentials.push(cred);
+        return new Response(manifestBytes, {
+          status: 200,
+          headers: { 'content-length': String(manifestBytes.length) },
+        });
+      }
+      if (cred === 'aa'.repeat(32) && failCredA) {
+        return new Response(chunkBytes.subarray(0, Math.max(1, chunkBytes.length - 1)), {
+          status: 200,
+          headers: { 'content-length': String(chunkBytes.length) },
+        });
+      }
+      if (cred === 'aa'.repeat(32)) {
+        markFirstEntered();
+        await firstGate;
+      }
+      return new Response(chunkBytes, {
+        status: 200,
+        headers: { 'content-length': String(chunkBytes.length) },
+      });
+    },
+  };
+  const { network } = fixture(async () => ({}), scope, { snapshotRoutes: routes });
+  const credA = new Uint8Array(32).fill(0xaa);
+  const credB = new Uint8Array(32).fill(0xbb);
+  const readA = Effect.runPromise(
+    network.remote.joinSource!(credA).readSnapshot(digest, snapshotBudget)
+  );
+  await firstEntered;
+  const readB = await Effect.runPromise(
+    network.remote.joinSource!(credB).readSnapshot(digest, snapshotBudget)
+  );
+  releaseFirst();
+  const doneA = await readA;
+  expect(doneA).toEqual(chunkBytes);
+  expect(readB).toEqual(chunkBytes);
+  expect(seenCredentials).toEqual(['aa'.repeat(32), 'bb'.repeat(32)]);
+
+  failCredA = true;
+  const exhausted = await Effect.runPromiseExit(
+    network.remote.joinSource!(credA).readSnapshot(digest, chunkBytes.length)
+  );
+  expect(Exit.isFailure(exhausted)).toBe(true);
+  const stillWorksForB = await Effect.runPromise(
+    network.remote.joinSource!(credB).readSnapshot(digest, chunkBytes.length)
+  );
+  expect(stillWorksForB).toEqual(chunkBytes);
 });

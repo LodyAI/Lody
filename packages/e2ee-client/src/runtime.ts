@@ -566,12 +566,13 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
               return yield* host.memberJoin(parsed);
             })
           ),
-        claimMemberJoin: (id, requestId) =>
+        claimMemberJoin: (id, requestId, recoveryAnchor) =>
           run(
             Effect.gen(function* () {
               const result = yield* host.claimMember(
                 yield* retainedRequest(id, requestId),
-                requestId
+                requestId,
+                recoveryAnchor
               );
               yield* guard(id);
               return { ready: result.state === 'committed', state: result.state };
@@ -1399,6 +1400,16 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     prepareAccountIdentity: (pin) => checked(requester.prepareAccountIdentity(pin)),
     pendingPersonalJoin: () => checked(requester.pendingPersonalJoin()),
     acceptAccountHistory: (input) => checked(requester.acceptAccountHistory(input)),
+    ...(requester.acceptAccountCheckpoint
+      ? {
+          acceptAccountCheckpoint: (input) => checked(requester.acceptAccountCheckpoint!(input)),
+        }
+      : {}),
+    ...(requester.deviceCredential
+      ? {
+          deviceCredential: () => checked(requester.deviceCredential!()),
+        }
+      : {}),
   };
   const exposed = Object.assign(runtime, { accountRequester });
   requesters.set(exposed, accountRequester);

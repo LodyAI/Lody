@@ -1338,7 +1338,9 @@ void test('member invitation retains its original native namespace across a dela
 
 for (const sameAccount of [true, false])
   void test(`late member installation cannot read or release a replacement namespace (same account: ${sameAccount})`, async () => {
-    const f = await memberIpcFixture()
+    const f = await memberIpcFixture({
+      bootstrap: { acceptedMemberJoin: () => Effect.succeed('request') }
+    })
     const operation = f.ipc.claimMemberJoin('team', 'request')
     const rejected = assert.rejects(operation, /e2ee_account_mismatch/)
     await f.keyEntered.promise

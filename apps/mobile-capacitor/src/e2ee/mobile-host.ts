@@ -57,7 +57,10 @@ export function mobilePersonalHost(
       }),
   };
   const stores = new Map<string, ReturnType<typeof makePersonalAccountPairingStore>>();
-  const pairingPorts = makePersonalCloudAccountPairingPorts(connection);
+  const pairingPorts = makePersonalCloudAccountPairingPorts({
+    ...connection,
+    ...(testing.snapshotRoutes ? { snapshotRoutes: testing.snapshotRoutes } : {}),
+  });
   const creations = new Map<string, ReturnType<typeof portableCreation>>();
   const pendingNames = new Map<string, string>();
   const workspaceNames = new Map<string, string>();
@@ -141,6 +144,9 @@ export function mobilePersonalHost(
         },
         history: pairingPorts.requester.history,
         historyBatch: pairingPorts.requester.historyBatch,
+        ...(pairingPorts.requester.joinSource
+          ? { joinSource: pairingPorts.requester.joinSource }
+          : {}),
       },
       ...(testing.keyDeliveryRetry ? { keyDeliveryRetry: testing.keyDeliveryRetry } : {}),
     },

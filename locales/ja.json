@@ -6833,6 +6833,7 @@
   "e2ee.team.member": "チームメンバー",
   "e2ee.team.memberNumber": "メンバー {{number}}",
   "e2ee.team.joinUpgrade": "この暗号化チームに参加するには、Lody Desktop をアップデートしてください。",
+  "e2ee.team.updateClient": "Lody をアップデート",
   "schedules.back": "戻る",
   "schedules.clear": "消去",
   "schedules.clearEnded": "完了済みを消去 ({{count}})",

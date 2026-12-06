@@ -51,6 +51,7 @@ import { CLIENT_APPROVAL_EVIDENCE_LIMITS } from '../../e2ee-core/src/adapters/in
 import { disposeEpochKey } from '../../e2ee-core/src/internal/foundation/epoch-key';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { PersonalHostError } from '../src/errors';
+import { makePersonalDeviceHost } from '../src/host';
 import { personalLedgerControl } from '../src/ledger';
 import { RETAINED_EVIDENCE_CHUNK_BYTES, RETAINED_STATE_MAX_BYTES } from '../src/host';
 import {
@@ -617,6 +618,263 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('recovers checkpoint approval when interrupted between evidence retain and approval marker write', async () => {
+    const f = await envelopeFixture();
+    const scope = Effect.runSync(Scope.make());
+    try {
+      const workspaceId = 'ws-recover-approval';
+      const records: Uint8Array[] = [f.genesisRecord];
+      const view = () =>
+        Result.getOrThrow(
+          verifyLedger({
+            anchor: f.context.genesis,
+            records,
+            checkpoint: { length: records.length, head: hashRecordBytes(records.at(-1)!) },
+          })
+        );
+      const caps = Result.getOrThrow(
+        prepareLedgerCommand(view(), f.owner.deviceId, {
+          _tag: 'DeclareCapabilities',
+          capabilities: [1, 2],
+        })
+      );
+      records.push(await Effect.runPromise(signLedgerRecord(caps, f.owner.ledgerSigner)));
+      const membershipId = [...view().inspectState().members.keys()][0]!;
+      let installation: ClientInstallation | null = null;
+      let kek: CryptoKey | null = null;
+      const identityOriginals = new Map<ClientWrappedKey['purpose'], Uint8Array>();
+      const pairingOriginals = new Map<
+        string,
+        { key: ClientPairingKey; value: ClientPairingOriginal }
+      >();
+      const retainedEvidence = new Map<string, Uint8Array[]>();
+      const pairingKeyId = (key: ClientPairingKey) =>
+        `${key.installationId}:${hex(key.device.toBytes())}:${key.purpose}:${key.pairingSessionId}`;
+      let failApprovalCasOnce = true;
+
+      const scopeSpec = { accountId: 'acc', workspaceId, genesis: f.context.genesis };
+      const ports = Layer.mergeAll(
+        Layer.succeed(ClientInstallationStore, {
+          scope: scopeSpec,
+          read: () => Effect.sync(() => installation),
+          readRetired: () => Effect.succeed(null),
+          compareAndSet: (expected, next) =>
+            Effect.gen(function* () {
+              if ((installation?.revision ?? null) !== expected)
+                return yield* Effect.fail(
+                  new LocalStoreError({ store: 'ClientInstallationStore', reason: 'conflict' })
+                );
+              installation = next;
+            }),
+          replace: (_expected, next) =>
+            Effect.sync(() => {
+              installation = next;
+            }),
+        }),
+        Layer.succeed(ClientCustodyWriter, { scope: scopeSpec, run: (work) => work }),
+        Layer.succeed(ClientPairingOriginalStore, {
+          load: (key) => Effect.sync(() => pairingOriginals.get(pairingKeyId(key))?.value ?? null),
+          compareAndSet: (key, expectedRevision, next) =>
+            Effect.gen(function* () {
+              if (key.purpose === 'approval' && failApprovalCasOnce) {
+                failApprovalCasOnce = false;
+                return yield* Effect.fail(
+                  new LocalStoreError({ store: 'ClientPairingOriginalStore', reason: 'storage' })
+                );
+              }
+              const id = pairingKeyId(key);
+              const existing = pairingOriginals.get(id)?.value ?? null;
+              if ((existing?.revision ?? null) !== expectedRevision)
+                return yield* Effect.fail(
+                  new LocalStoreError({ store: 'ClientPairingOriginalStore', reason: 'conflict' })
+                );
+              pairingOriginals.set(id, {
+                key: { ...key },
+                value: {
+                  revision: next.revision,
+                  original: new Uint8Array(next.original),
+                  receipt: next.receipt ? new Uint8Array(next.receipt) : null,
+                },
+              });
+            }),
+          list: (binding) =>
+            Effect.sync(() => ({
+              entries: [...pairingOriginals.values()].filter(
+                ({ key }) =>
+                  key.installationId === binding.installationId && key.device.equals(binding.device)
+              ),
+              next: null,
+            })),
+        }),
+        Layer.succeed(PersonalHostPlatform, {
+          scope: { accountId: 'acc', workspaceId, genesis: f.context.genesis },
+          protection: 'web-crypto',
+          custody: (binding) =>
+            Layer.mergeAll(
+              Layer.succeed(ClientKeyCustody, {
+                binding,
+                status: () =>
+                  Effect.sync(() => (kek ? ('available' as const) : ('missing' as const))),
+                create: () =>
+                  Effect.promise(async () => {
+                    kek ??= await crypto.subtle.generateKey(
+                      { name: 'AES-GCM', length: 256 },
+                      false,
+                      ['encrypt', 'decrypt']
+                    );
+                  }),
+                wrap: (purpose, body) =>
+                  Effect.promise(async () => {
+                    if (!kek) throw new Error('missing kek');
+                    const iv = crypto.getRandomValues(new Uint8Array(12));
+                    const aad = new TextEncoder().encode(`${binding.installationId}:${purpose}`);
+                    const ct = new Uint8Array(
+                      await crypto.subtle.encrypt(
+                        {
+                          name: 'AES-GCM',
+                          iv: new Uint8Array(iv),
+                          additionalData: new Uint8Array(aad),
+                        },
+                        kek,
+                        new Uint8Array(body)
+                      )
+                    );
+                    const blob = new Uint8Array(1 + 12 + ct.byteLength);
+                    blob[0] = 1;
+                    blob.set(iv, 1);
+                    blob.set(ct, 13);
+                    if (
+                      (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose) &&
+                      !identityOriginals.has(purpose as ClientWrappedKey['purpose'])
+                    ) {
+                      identityOriginals.set(
+                        purpose as ClientWrappedKey['purpose'],
+                        new Uint8Array(blob)
+                      );
+                    }
+                    return blob;
+                  }),
+                unwrap: (purpose, blob) =>
+                  Effect.promise(async () => {
+                    if (!kek) throw new Error('missing kek');
+                    const iv = blob.subarray(1, 13);
+                    const ct = blob.subarray(13);
+                    const aad = new TextEncoder().encode(`${binding.installationId}:${purpose}`);
+                    return new Uint8Array(
+                      await crypto.subtle.decrypt(
+                        {
+                          name: 'AES-GCM',
+                          iv: new Uint8Array(iv),
+                          additionalData: new Uint8Array(aad),
+                        },
+                        kek,
+                        new Uint8Array(ct)
+                      )
+                    );
+                  }),
+                delete: () =>
+                  Effect.sync(() => {
+                    kek = null;
+                  }),
+              }),
+              Layer.succeed(ClientIdentityOriginals, {
+                binding,
+                read: () =>
+                  Effect.sync(() =>
+                    [...identityOriginals.entries()].map(([purpose, blob]) => ({
+                      purpose,
+                      blob: new Uint8Array(blob),
+                    }))
+                  ),
+              })
+            ),
+          evidence: () =>
+            Layer.succeed(ClientApprovalEvidenceStore, {
+              retain: (sessionId, chunks) =>
+                Effect.gen(function* () {
+                  if (retainedEvidence.has(sessionId))
+                    return yield* Effect.fail(
+                      new LocalStoreError({
+                        store: 'ClientApprovalEvidenceStore',
+                        reason: 'conflict',
+                      })
+                    );
+                  const copies = chunks.map((c) => new Uint8Array(c));
+                  retainedEvidence.set(sessionId, copies);
+                  return copies;
+                }),
+              load: (sessionId) =>
+                Effect.sync(
+                  () => retainedEvidence.get(sessionId)?.map((c) => new Uint8Array(c)) ?? null
+                ),
+            }),
+          control: () => Layer.empty as never,
+          keys: () => Layer.empty as never,
+        }),
+        Layer.succeed(PersonalHostRemote, {
+          accountId: 'acc',
+          exchange: () => Effect.fail(new Error('unused')),
+        })
+      );
+
+      const host = await Effect.runPromise(
+        makePersonalDeviceHost().pipe(Effect.provide(ports), Scope.provide(scope))
+      );
+      const prepared = await Effect.runPromise(
+        host.prepareAccount({
+          genesisRecordHex: hex(f.genesisRecord),
+          membershipId,
+        })
+      );
+      const decodedReq = decodePersonalRequest(prepared.requestHex);
+      const evidenceBytes = unhex(decodedReq.possessionEvidence);
+      const admit = Result.getOrThrow(
+        prepareLedgerCommand(view(), f.owner.deviceId, {
+          _tag: 'AdmitDevice',
+          kind: 'personal',
+          keyBundle: Result.getOrThrow(evidenceKeyBundle(evidenceBytes)),
+          possessionDigest: possessionDigestOf(evidenceBytes),
+        })
+      );
+      const admittedRecord = await Effect.runPromise(signLedgerRecord(admit, f.owner.ledgerSigner));
+      records.push(admittedRecord);
+      const joined = {
+        view: view(),
+        origin: {
+          kind: 'genesis' as const,
+          record: f.genesisRecord,
+          suffix: { records: records.slice(1), offset: `opaque/${records.length}` },
+        },
+      };
+
+      const first = await Effect.runPromise(
+        Effect.result(
+          host.acceptAccountCheckpoint({
+            genesisRecordHex: hex(f.genesisRecord),
+            membershipId,
+            joined,
+          })
+        )
+      );
+      expect(Result.isFailure(first)).toBe(true);
+      expect(retainedEvidence.size).toBe(1);
+
+      await Effect.runPromise(
+        host.acceptAccountCheckpoint({
+          genesisRecordHex: hex(f.genesisRecord),
+          membershipId,
+          joined,
+        })
+      );
+      expect([...pairingOriginals.values()].some(({ key }) => key.purpose === 'approval')).toBe(
+        true
+      );
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      disposeEpochKey(f.secret);
+    }
+  });
 });
 
 describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained install', () => {
@@ -773,9 +1031,12 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
 
       const identityOriginalsByInstall = new Map<string, Map<ClientKeyPurpose, Uint8Array>>();
       const readyInstalls = new Set<string>();
+      let custodyUnavailable = false;
+      const blockedUnwrapDeviceIds = new Set<string>();
       const platformLayer = Layer.succeed(PersonalHostPlatform, {
         scope: scopeSpec,
         protection: 'web-crypto',
+        drainOld: () => Effect.void,
         custody: (binding) => {
           let originals = identityOriginalsByInstall.get(binding.installationId);
           if (!originals) {
@@ -787,10 +1048,14 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
             Layer.succeed(ClientKeyCustody, {
               binding,
               status: () =>
-                Effect.sync(() =>
-                  readyInstalls.has(binding.installationId)
-                    ? ('available' as const)
-                    : ('missing' as const)
+                Effect.suspend(() =>
+                  custodyUnavailable
+                    ? Effect.fail(new Error('PROTECTION_UNAVAILABLE') as never)
+                    : Effect.succeed(
+                        readyInstalls.has(binding.installationId)
+                          ? ('available' as const)
+                          : ('missing' as const)
+                      )
                 ),
               create: () =>
                 Effect.sync(() => {
@@ -808,7 +1073,11 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
                   return copy;
                 }),
               unwrap: (_purpose: ClientKeyPurpose, blob: Uint8Array) =>
-                Effect.sync(() => new Uint8Array(blob)),
+                Effect.suspend(() =>
+                  custodyUnavailable || blockedUnwrapDeviceIds.has(hex(binding.deviceId.toBytes()))
+                    ? Effect.fail(new Error('PROTECTION_UNAVAILABLE') as never)
+                    : Effect.succeed(new Uint8Array(blob))
+                ),
               delete: () =>
                 Effect.sync(() => {
                   readyInstalls.delete(binding.installationId);
@@ -1026,6 +1295,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
         false
       );
+      expect(await Effect.runPromise(host.deviceCredential())).toMatch(/^[0-9a-f]{64}$/);
 
       records.push(
         await Effect.runPromise(
@@ -1207,6 +1477,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
         false
       );
+      expect(await Effect.runPromise(host.deviceCredential())).toMatch(/^[0-9a-f]{64}$/);
 
       records.push(
         await Effect.runPromise(
@@ -1347,6 +1618,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
         false
       );
+      expect(await Effect.runPromise(host.deviceCredential())).toMatch(/^[0-9a-f]{64}$/);
 
       const forkParentRecords = records.slice(0, records.length - 1);
       const forkParentView = Result.getOrThrow(
@@ -1401,6 +1673,191 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
         false
       );
+      expect(await Effect.runPromise(host.deviceCredential())).toMatch(/^[0-9a-f]{64}$/);
+      const { makePortableAccountPairingRequester, personalHostAccountPairing } =
+        await import('../src/account-requester');
+      const { deviceIdHex, deviceIdOf, evidenceKeyBundle, possessionDigestOf } =
+        await import('@lody/e2ee-core/protocol');
+      const revokedDeviceId = currentInstallation!.binding.deviceId;
+      const revokeRecord = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(view(), f.owner.deviceId, {
+              _tag: 'RevokeDevice',
+              target: revokedDeviceId,
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      records.push(revokeRecord);
+      const revView = view();
+      expect(revView.classifyDevice?.(deviceIdHex(revokedDeviceId))).toBe('revoked');
+      const genesisHex = hex(f.context.genesis.toBytes());
+      const joinReadCredModes: (boolean | undefined)[] = [];
+      const requester = makePortableAccountPairingRequester({
+        accountId,
+        workspaces: () => [{ workspaceId, name: 'Team', genesisHash: genesisHex, membershipId }],
+        history: () => Effect.die('unused'),
+        joinSource: (_wsId, _g, opts) => {
+          joinReadCredModes.push(opts?.useDeviceCredential);
+          return {
+            readRecords: (fromIndex, limit) =>
+              Effect.succeed({
+                records: records.slice(fromIndex, fromIndex + limit),
+                tip: {
+                  length: records.length,
+                  head: hashRecordBytes(records.at(-1)!),
+                },
+                nextOffset: `p1:${workspaceId}:${records.length}:tail:0`,
+              }),
+            readSnapshot: () => Effect.die('unused'),
+          };
+        },
+        host: () =>
+          Effect.succeed({
+            ...personalHostAccountPairing(host),
+            needsRevocationCheck: true,
+          }),
+      });
+      const [rejoinWs] = await Effect.runPromise(requester());
+      const ownReqEntry = [...pairingOriginals.values()].find((e) => e.key.purpose === 'request')!;
+      const approvalKey = { ...ownReqEntry.key, purpose: 'approval' as const };
+      pairingOriginals.set(pairingKeyId(approvalKey), {
+        key: approvalKey,
+        value: { revision: 1, original: new Uint8Array([1]), receipt: null },
+      });
+      const personalOffer = {
+        version: 1 as const,
+        workspaceId,
+        genesisHash: genesisHex,
+        genesisRecordHex: hex(f.genesisRecord),
+        endorser: hex(f.owner.publicKey.toBytes()),
+        membershipId,
+        pairingSessionId: 'aa'.repeat(16),
+      };
+      await Effect.runPromise(host.prepare(personalOffer, true));
+      const requestCountBeforeConflict = [...pairingOriginals.values()].filter(
+        (e) => e.key.purpose === 'request'
+      ).length;
+      const conflictWithPersonal = await Effect.runPromise(Effect.result(rejoinWs!.identity()));
+      expect(Result.isFailure(conflictWithPersonal)).toBe(true);
+      if (Result.isFailure(conflictWithPersonal)) {
+        expect((conflictWithPersonal.failure as { code?: string }).code).toBe('conflict');
+      }
+      expect([...pairingOriginals.values()].filter((e) => e.key.purpose === 'request').length).toBe(
+        requestCountBeforeConflict
+      );
+      for (const [k, entry] of [...pairingOriginals.entries()]) {
+        if (entry.key.pairingSessionId === personalOffer.pairingSessionId) {
+          pairingOriginals.delete(k);
+        }
+      }
+      pairingOriginals.delete(pairingKeyId(approvalKey));
+      joinReadCredModes.length = 0;
+      const replacementIdentity = await Effect.runPromise(rejoinWs!.identity());
+      expect(joinReadCredModes).toEqual([false]);
+      const replacementBundle = Result.getOrThrow(
+        evidenceKeyBundle(replacementIdentity.possessionEvidence)
+      );
+      const replacementDeviceId = deviceIdOf(replacementBundle);
+      expect(hex(replacementDeviceId)).not.toBe(hex(revokedDeviceId.toBytes()));
+      const readmitRecord = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(view(), f.owner.deviceId, {
+              _tag: 'AdmitDevice',
+              kind: 'personal',
+              keyBundle: replacementBundle,
+              possessionDigest: possessionDigestOf(replacementIdentity.possessionEvidence),
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      records.push(readmitRecord);
+      const readmitView = view();
+      expect(
+        readmitView.classifyDevice?.(
+          deviceIdHex(Result.getOrThrow(Bytes.deviceId(replacementDeviceId)))
+        )
+      ).toBe('active');
+      const revokeCandidateRecord = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(view(), f.owner.deviceId, {
+              _tag: 'RevokeDevice',
+              target: Result.getOrThrow(Bytes.deviceId(replacementDeviceId)),
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      records.push(revokeCandidateRecord);
+      const rollbackRequester = makePortableAccountPairingRequester({
+        accountId,
+        workspaces: () => [{ workspaceId, name: 'Team', genesisHash: genesisHex, membershipId }],
+        history: () => Effect.die('unused'),
+        joinSource: () => ({
+          readRecords: (fromIndex, limit) => {
+            if (fromIndex === 0) {
+              return Effect.succeed({
+                records: records.slice(0, 1),
+                tip: { length: records.length, head: hashRecordBytes(records.at(-1)!) },
+                nextOffset: `p1:${workspaceId}:${records.length}:tail:0`,
+              });
+            }
+            const truncated = records.slice(0, records.length - 1);
+            return Effect.succeed({
+              records: truncated.slice(fromIndex, fromIndex + limit),
+              tip: { length: truncated.length, head: hashRecordBytes(truncated.at(-1)!) },
+              nextOffset: `p1:${workspaceId}:${truncated.length}:tail:0`,
+            });
+          },
+          readSnapshot: () => Effect.die('unused'),
+        }),
+        host: () =>
+          Effect.succeed({
+            ...personalHostAccountPairing(host),
+            needsRevocationCheck: true,
+          }),
+      });
+      const [rollbackWs] = await Effect.runPromise(rollbackRequester());
+      const rollbackResult = await Effect.runPromise(Effect.result(rollbackWs!.identity()));
+      expect(Result.isFailure(rollbackResult)).toBe(true);
+      blockedUnwrapDeviceIds.add(hex(replacementDeviceId));
+      const replacement2Identity = await Effect.runPromise(rejoinWs!.identity());
+      const replacement2Bundle = Result.getOrThrow(
+        evidenceKeyBundle(replacement2Identity.possessionEvidence)
+      );
+      const replacement2DeviceId = deviceIdOf(replacement2Bundle);
+      expect(hex(replacement2DeviceId)).not.toBe(hex(revokedDeviceId.toBytes()));
+      expect(hex(replacement2DeviceId)).not.toBe(hex(replacementDeviceId));
+      const readmit2Record = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(view(), f.owner.deviceId, {
+              _tag: 'AdmitDevice',
+              kind: 'personal',
+              keyBundle: replacement2Bundle,
+              possessionDigest: possessionDigestOf(replacement2Identity.possessionEvidence),
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      records.push(readmit2Record);
+      expect(
+        view().classifyDevice?.(
+          deviceIdHex(Result.getOrThrow(Bytes.deviceId(replacement2DeviceId)))
+        )
+      ).toBe('active');
+      await Effect.runPromise(
+        rejoinWs!.acceptHistory(hashRecordBytes(readmit2Record).toBytes(), replacement2Identity)
+      );
+      custodyUnavailable = true;
+      const unavailableCred = await Effect.runPromise(Effect.result(host.deviceCredential()));
+      expect(Result.isFailure(unavailableCred)).toBe(true);
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
       disposeEpochKey(f.secret);

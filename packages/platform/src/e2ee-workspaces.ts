@@ -271,6 +271,7 @@ export interface E2eeWorkspaceRuntime
     offer: import('@lody/cloud-api').E2eeMemberOffer;
     requestId: string | null;
     joined?: boolean;
+    upgradeRequired?: boolean;
   } | null>;
   memberJoinRequests?(
     workspaceId: string
@@ -293,7 +294,8 @@ export interface E2eeWorkspaceRuntime
   revokeMemberInvitation?(workspaceId: string, token: string): Promise<{ revoked: true }>;
   claimMemberJoin?(
     workspaceId: string,
-    requestId: string
+    requestId: string,
+    recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
   ): Promise<{ ready: boolean; state: string }>;
   personalPairingOffer?(workspaceId: string): Promise<E2eePersonalPairingOffer>;
   preparePersonalJoin?(

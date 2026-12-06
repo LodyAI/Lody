@@ -7014,6 +7014,7 @@
   "e2ee.team.member": "团队成员",
   "e2ee.team.memberNumber": "成员 {{number}}",
   "e2ee.team.joinUpgrade": "请更新 Lody 桌面版以加入此加密团队。",
+  "e2ee.team.updateClient": "更新 Lody",
   "schedules.back": "返回",
   "schedules.clear": "清除",
   "schedules.clearEnded": "清除已结束（{{count}}）",

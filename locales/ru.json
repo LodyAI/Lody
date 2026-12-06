@@ -6836,6 +6836,7 @@
   "e2ee.team.member": "Участник команды",
   "e2ee.team.memberNumber": "Участник {{number}}",
   "e2ee.team.joinUpgrade": "Обновите Lody Desktop, чтобы присоединиться к этой зашифрованной команде.",
+  "e2ee.team.updateClient": "Обновить Lody",
   "schedules.back": "Назад",
   "schedules.clear": "Очистить",
   "schedules.clearEnded": "Очистить завершённые ({{count}})",
