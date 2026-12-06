@@ -491,7 +491,11 @@ export interface LoroDocumentManagerOptions {
     Partial<
       Pick<
         CliE2eeWorkspaceLegacy,
-        'resolveRoostProvider' | 'subscribeEpochReady' | 'stopRpc' | 'verifyEncryptedUserPrimary'
+        | 'resolveRoostProvider'
+        | 'verifyPermissionResponse'
+        | 'subscribeEpochReady'
+        | 'stopRpc'
+        | 'verifyEncryptedUserPrimary'
       >
     >;
   streamsTokens?: CloudStreamsTokenPort | null;
@@ -726,7 +730,11 @@ export class LoroDocumentManager {
     Partial<
       Pick<
         CliE2eeWorkspaceLegacy,
-        'resolveRoostProvider' | 'subscribeEpochReady' | 'stopRpc' | 'verifyEncryptedUserPrimary'
+        | 'resolveRoostProvider'
+        | 'verifyPermissionResponse'
+        | 'subscribeEpochReady'
+        | 'stopRpc'
+        | 'verifyEncryptedUserPrimary'
       >
     >;
   private readonly streamsTokens: CloudStreamsTokenPort | null;
@@ -1638,6 +1646,16 @@ export class LoroDocumentManager {
     return this.encryptedWorkspace.requestFeature(request);
   }
 
+  /** Encrypted workspaces: verify a signed `permissionResponse` (`kind = 4`) and authorize its signer. */
+  async verifyEncryptedPermissionResponse(
+    input: Parameters<CliE2eeWorkspaceLegacy['verifyPermissionResponse']>[0]
+  ): Promise<import('../e2ee/execution-intent-verification').VerifiedPermissionResponseResult> {
+    if (!this.encryptedWorkspace?.verifyPermissionResponse) {
+      return { allowed: false, reason: 'e2ee_closed' };
+    }
+    return await Effect.runPromise(this.encryptedWorkspace.verifyPermissionResponse(input));
+  }
+
   /** Encrypted workspaces: a one-shot command's machine access, from this process's ledger. */
   async authorizeEncryptedMachine(machineId: string, localProjectId?: string): Promise<boolean> {
     const e2ee = this.encryptedWorkspace;
@@ -1744,7 +1762,10 @@ export class LoroDocumentManager {
         | 'attachNativeEngine'
       > &
         Partial<
-          Pick<CliE2eeWorkspaceLegacy, 'resolveRoostProvider' | 'subscribeEpochReady' | 'stopRpc'>
+          Pick<
+            CliE2eeWorkspaceLegacy,
+            'resolveRoostProvider' | 'verifyPermissionResponse' | 'subscribeEpochReady' | 'stopRpc'
+          >
         >;
       streamsTokens?: CloudStreamsTokenPort | null;
       cloudBilling?: CloudBillingPort | null;
