@@ -98,7 +98,10 @@ interface PersonalJoins {
     membershipId: string
   }): Effect.Effect<
     {
-      device: DeviceSigner & { enc: Bytes.EncryptionPublicKey; ledgerSigner: DeviceKeySigner }
+      device: DeviceSigner & {
+        enc: Bytes.EncryptionPublicKey
+        ledgerSigner: DeviceKeySigner
+      }
       credentialHash: string
     },
     unknown
@@ -696,7 +699,7 @@ export function makeDesktopPersonalPairing(input: {
   genesis: Bytes.GenesisHash
   genesisRecord: Uint8Array
   /** Ed25519 transport signer: snapshot endorsements and the offer endorser key. */
-  signer: DeviceSigner
+  signer: { readonly publicKey: Bytes.SigningPublicKey }
   /** Post-quantum signer of admission records. */
   ledgerSigner: DeviceKeySigner
   current: () => Effect.Effect<LedgerView, unknown>

@@ -13,7 +13,6 @@ import {
   prepareLedgerCommand,
   signLedgerRecord,
   type DeviceKeySigner,
-  type DeviceSigner,
   type LedgerView
 } from '@lody/e2ee-core/protocol'
 import { verifyDevicePossession } from '@lody/e2ee-client/pairing'
@@ -43,8 +42,8 @@ export function makeDesktopLocalPairing(input: {
   journal?: 'remote'
   workspaceId: string
   genesis: Bytes.GenesisHash
-  /** Ed25519 transport signer: names this device in the verified device table. */
-  signer: DeviceSigner
+  /** Ed25519 transport key: names this device in the verified device table. */
+  signer: { readonly publicKey: Bytes.SigningPublicKey }
   /** Post-quantum signer of the admission record. */
   ledgerSigner: DeviceKeySigner
   current: () => Effect.Effect<LedgerView, unknown>

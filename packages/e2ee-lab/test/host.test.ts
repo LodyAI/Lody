@@ -12,7 +12,11 @@ import { prepareDeviceAdmission, prepareLedgerCommand } from '@lody/e2ee-core/pr
 import { signLedgerRecord } from '@lody/e2ee-core/protocol';
 import { fixture } from './ledger-fixture';
 import { signRecord, testDevice } from '../../e2ee-core/test/ledger-devices';
-import { makeLabCredentials, labPossessionMessage } from '../src/platform/credentials';
+import {
+  LAB_POSSESSION_DOMAIN,
+  makeLabCredentials,
+  labPossessionMessage,
+} from '../src/platform/credentials';
 import { makeLabControlGateway, LabControlGatewayError } from '../src/platform/control-gateway';
 import { makeLabHttpHost } from '../src/platform/host';
 import { makeLabHttpIdentity } from '../src/platform/http-identity';
@@ -94,7 +98,11 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
               );
             const deviceHex = hex(f.owner.publicKey.toBytes()),
               account = 'synthetic-http-alice';
-            const challenge = yield* post('/v1/credentials/challenge', { account, deviceHex });
+            const challenge = yield* post('/v1/credentials/challenge', {
+              account,
+              deviceHex,
+              signingPublicKeyHex: hex(f.owner.ledgerSigner.keyBundle.signingPublicKey),
+            });
             expect(challenge.status).toBe(200);
             const { nonce } = (yield* Effect.promise(() => challenge.json())) as { nonce: string };
             const proof = {
@@ -104,9 +112,10 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
               genesisHex: hex(f.anchor.toBytes()),
               ttlMs: 100,
               signature: hex(
-                (yield* f.owner.sign(
+                yield* f.owner.ledgerSigner.signDevice(
+                  LAB_POSSESSION_DOMAIN,
                   ok(labPossessionMessage(account, f.owner.publicKey, nonce))
-                )).toBytes()
+                )
               ),
             };
             const minted = yield* post('/v1/credentials', proof);
@@ -200,6 +209,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
                 const response = yield* post('/v1/credentials/challenge', {
                   account: recoveryAccount,
                   deviceHex: recoveryDeviceHex,
+                  signingPublicKeyHex: hex(device.ledgerSigner.keyBundle.signingPublicKey),
                 });
                 expect(response.status).toBe(200);
                 const { nonce: recoveryNonce } = (yield* Effect.promise(() => response.json())) as {
@@ -212,9 +222,10 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
                   genesisHex: hex(f.anchor.toBytes()),
                   ttlMs: 100,
                   signature: hex(
-                    (yield* device.sign(
+                    yield* device.ledgerSigner.signDevice(
+                      LAB_POSSESSION_DOMAIN,
                       ok(labPossessionMessage(recoveryAccount, device.publicKey, recoveryNonce))
-                    )).toBytes()
+                    )
                   ),
                 });
                 expect(response2.status).toBe(200);
@@ -416,14 +427,14 @@ describe('public Lab credential client on actual local HTTP', () => {
             const sinkUrl = `http://127.0.0.1:${address.port}/`;
             let alteration = '',
               cancelled = false;
-            const mutable = { publicKey: f.owner.publicKey, sign: f.owner.sign };
+            const mutable = { publicKey: f.owner.publicKey, ledgerSigner: f.owner.ledgerSigner };
             const other = syntheticSigner(126);
             const transport: typeof fetch = async (request, init) => {
               const response = await fetch(request, init);
               const target = request instanceof Request ? request.url : String(request);
               if (target.endsWith('/challenge') && alteration === 'mutate-signer') {
                 mutable.publicKey = other.publicKey;
-                mutable.sign = other.sign;
+                mutable.ledgerSigner = other.ledgerSigner;
               }
               if (target.endsWith('/challenge') && alteration === 'oversized') {
                 await response.body?.cancel();

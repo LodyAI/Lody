@@ -35,7 +35,6 @@ import {
   verifyDeviceCredentialBinding,
   verifyLedgerEffect,
   type DeviceKeySigner,
-  type DeviceSigner,
   type LedgerView,
   type MemberAdmission
 } from '@lody/e2ee-core/protocol'
@@ -363,7 +362,7 @@ export function makeDesktopMemberApprovals(input: {
   genesis: Bytes.GenesisHash
   genesisRecord: Uint8Array
   /** Ed25519 transport key that finds this device in the verified state. */
-  signer: DeviceSigner
+  signer: { readonly publicKey: Bytes.SigningPublicKey }
   /** Post-quantum signer of admission records. */
   ledgerSigner: DeviceKeySigner
   current: () => Effect.Effect<LedgerView, unknown>

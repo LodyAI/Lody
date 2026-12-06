@@ -5,7 +5,6 @@ import { Bytes } from '@lody/e2ee-core';
 import { type LedgerTip } from '@lody/e2ee-core';
 import { hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { LedgerFeedError } from '@lody/e2ee-core';
-import type { DeviceSigner } from '@lody/e2ee-core';
 import { makeLabHttpIdentity } from './http-identity';
 import { makeLabLedgerActor } from './ledger-actor';
 
@@ -16,8 +15,10 @@ import { makeLabLedgerActor } from './ledger-actor';
 export const openLabExistingWorkspace = Effect.fnUntraced(function* (input: {
   readonly baseUrl: string;
   readonly genesis: Bytes.GenesisHash;
-  /** Transport identity for credentials; its `ledgerSigner` signs records. */
-  readonly signer: DeviceSigner & { readonly ledgerSigner: DeviceKeySigner };
+  readonly signer: {
+    readonly publicKey: Bytes.SigningPublicKey;
+    readonly ledgerSigner: DeviceKeySigner;
+  };
   readonly path: string;
   readonly journalPath: string;
   readonly mode: 'create' | 'open';
@@ -27,11 +28,9 @@ export const openLabExistingWorkspace = Effect.fnUntraced(function* (input: {
   readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
   readonly fetch?: typeof fetch;
 }) {
-  // Capture every mutable caller binding before the first native operation.
   const genesis = yield* Effect.fromResult(Bytes.genesisHash(input.genesis.toBytes()));
   const signer = Object.freeze({
     publicKey: yield* Effect.fromResult(Bytes.signingPublicKey(input.signer.publicKey.toBytes())),
-    sign: input.signer.sign.bind(input.signer),
     ledgerSigner: input.signer.ledgerSigner,
   });
   const ledgerSigner = input.signer.ledgerSigner;
