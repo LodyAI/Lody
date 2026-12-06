@@ -838,9 +838,6 @@ export class AuthService {
   }
 
   private clearInFlightSessionRequests(): void {
-    for (const entry of this.inFlightSessionRequests.values()) {
-      entry.controller.abort()
-    }
     this.inFlightSessionRequests.clear()
   }
 
