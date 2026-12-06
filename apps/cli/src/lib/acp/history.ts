@@ -219,6 +219,10 @@ export const handleACPUpdateMessage = async (
     ) => void | Promise<void>;
     /** Stable per-notification identities aligned with the input batch. */
     operationIds?: readonly string[];
+    onPersistedBatch?: (
+      notifications: readonly AcpSessionNotification[],
+      targetAssistantEntryId?: string
+    ) => void;
     logger?: Logger;
     backend?: ACPHistoryCallbacksBackend;
   },
@@ -333,6 +337,7 @@ export const handleACPUpdateMessage = async (
           createId,
           ...(model ? { model } : {}),
         });
+        callbacks?.onPersistedBatch?.(persistableBatch, targetTurnId);
       }
     }
     // Evidence is derived from the same enriched notification, but it is only

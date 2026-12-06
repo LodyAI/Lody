@@ -16,6 +16,7 @@ import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { themeEasing, themeSpace } from '../../style/theme-scale.stylex';
 import {
   createAskUserQuestionPermissionOutcome,
+  extractPermissionResponsePrompt,
   isAskUserQuestionPermissionMeta,
   parseAskUserQuestionPermissionMeta,
   type AskUserQuestionAnswers,
@@ -720,6 +721,7 @@ export function FloatingPermissionRequest({
       try {
         await respondToPermission(sessionId, entry.permission.requestId, outcome, {
           turnId: entry.turnId,
+          prompt: extractPermissionResponsePrompt(entry.toolCall) ?? null,
         });
         onResolved?.(
           entry.permission.requestId,
