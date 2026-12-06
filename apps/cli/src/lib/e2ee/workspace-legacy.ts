@@ -51,6 +51,7 @@ import type {
 } from '@lody/shared/local-machine-rpc';
 import {
   makeVerifiedExecutionIntent,
+  makeVerifiedPermissionResponse,
   verifyEncryptedUserPrimaryContent,
 } from './execution-intent-verification';
 import { Bytes as IntentBytes } from '@lody/e2ee-core/protocol';
@@ -2733,6 +2734,16 @@ async function openWorkspaceOwned(
     authorizeExecution: opened.executionAuthorization.authorizeExecution,
     checkLedgerClaim: opened.executionAuthorization.checkLedgerClaim,
   });
+  const verifyPermissionResponse = makeVerifiedPermissionResponse({
+    workspaceId: options.workspaceId,
+    genesis: intentGenesis,
+    selfDevice: opened.signingPublicKey,
+    isClosed: () => closed,
+    ledger: () => opened.runtime.executionLedger(),
+    refreshLedger: opened.executionAuthorization.refreshLedger,
+    authorizeExecution: opened.executionAuthorization.authorizeExecution,
+    checkLedgerClaim: opened.executionAuthorization.checkLedgerClaim,
+  });
   /** This machine's own signed intent for an input it writes, in the same commit
    * (owner decision 2026-11-10): derived work, scheduled runs and automations. */
   const signMachineInput = (input: {
@@ -2869,6 +2880,7 @@ async function openWorkspaceOwned(
       readonly ownerOnly?: boolean;
     }) => run(opened.executionAuthorization.listForkConflicts(filter)),
     resolveVerifiedExecutionOriginal,
+    verifyPermissionResponse,
     ledgerIdentity: {
       ownsDevice: (device: string) =>
         opened.runtime.executionLedger().pipe(
