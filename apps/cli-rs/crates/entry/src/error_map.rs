@@ -69,7 +69,6 @@ pub fn session_control_err_envelope(
         "type": response_type,
         "sessionId": session_id,
         "success": false,
-        "code": err.code,
         "error": err.message,
     })
 }
@@ -189,5 +188,12 @@ mod tests {
         assert_eq!(rpc["error"]["code"], -32602);
         assert_eq!(rpc["error"]["message"], "bad param");
         assert_eq!(rpc["error"]["data"]["code"], "invalid_input");
+
+        let env = session_control_err_envelope("session/image-resolve-local_response", "s1", &err);
+        assert_eq!(env["type"], "session/image-resolve-local_response");
+        assert_eq!(env["sessionId"], "s1");
+        assert_eq!(env["success"], false);
+        assert_eq!(env["error"], "bad param");
+        assert!(env.get("code").is_none());
     }
 }

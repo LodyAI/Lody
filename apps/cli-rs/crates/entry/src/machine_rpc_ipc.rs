@@ -7,16 +7,135 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use lody_app::{
-    AppCommand, ErrorCode, PortError, PortErrorKind, SessionId, VerifiedPrincipal, WorkspaceId,
+    AppCommand, ErrorCode, LoroPendingUserTurn, PortError, PortErrorKind, SessionId,
+    VerifiedPrincipal, WorkspaceId,
 };
 use lody_wire::{
     LocalMachineRpcOkResponse, MachineAcpBinaryStatusResponse, MachinePingResponse,
-    MachineStatusResponse, SessionCancelResponse, SessionLiveActivityWire, SessionLiveStateWire,
-    SessionLiveStatusErrResponse, SessionLiveStatusOkResponse,
+    MachineStatusResponse, SessionCancelResponse, SessionDispatchTurnResponse,
+    SessionLiveActivityWire, SessionLiveStateWire, SessionLiveStatusErrResponse,
+    SessionLiveStatusOkResponse,
 };
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+pub(crate) fn parse_dispatch_turn_payload(payload: &Value) -> Result<(String, LoroPendingUserTurn), (String, String, String)> {
+    let sid_str = payload
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let user_turn_id = payload
+        .get("userTurnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if sid_str.is_empty() || user_turn_id.is_empty() {
+        return Err((
+            sid_str,
+            user_turn_id,
+            "missing sessionId or userTurnId".to_string(),
+        ));
+    }
+    let Some(input_cfg) = payload.get("inputConfig").and_then(Value::as_object) else {
+        return Err((
+            sid_str,
+            user_turn_id,
+            "Dispatch turn input config could not be parsed.".to_string(),
+        ));
+    };
+    let prompt_from_cfg = input_cfg
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let input_blocks = input_cfg
+        .get("inputBlocks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let prompt = if !prompt_from_cfg.is_empty() {
+        prompt_from_cfg
+    } else {
+        input_blocks
+            .iter()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|i| i.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut config_option_values = BTreeMap::new();
+    if let Some(obj) = input_cfg
+        .get("configOptionValues")
+        .and_then(Value::as_object)
+    {
+        for (k, v) in obj {
+            if !v.is_null() {
+                config_option_values.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let turn = LoroPendingUserTurn {
+        turn_id: user_turn_id,
+        user_id: payload
+            .get("userId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        prompt,
+        input_blocks,
+        cli_type: input_cfg
+            .get("cliType")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        agent_type: input_cfg
+            .get("agentType")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        mode_id: input_cfg
+            .get("modeId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        model_id: input_cfg
+            .get("modelId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        config_option_values,
+        status: "pending".to_string(),
+    };
+    Ok((sid_str, turn))
+}
+
+pub(crate) async fn execute_dispatch_turn(
+    st: &Arc<ServerState>,
+    caller: VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+    payload: &Value,
+) -> SessionDispatchTurnResponse {
+    let (sid_str, turn) = match parse_dispatch_turn_payload(payload) {
+        Ok(parsed) => parsed,
+        Err((sid, tid, err)) => return SessionDispatchTurnResponse::err(sid, tid, err),
+    };
+    let user_turn_id = turn.turn_id.clone();
+    let service = Arc::clone(&st.service);
+    let session_id = SessionId(sid_str.clone());
+    let res = tokio::task::spawn_blocking(move || {
+        service.dispatch_session_turn(&caller, &workspace_id, &session_id, turn)
+    })
+    .await;
+    match res {
+        Ok(Ok(disposition)) => {
+            SessionDispatchTurnResponse::with_disposition(sid_str, user_turn_id, disposition)
+        }
+        Ok(Err(err)) => SessionDispatchTurnResponse::err(sid_str, user_turn_id, err.to_string()),
+        Err(err) => SessionDispatchTurnResponse::err(sid_str, user_turn_id, err.to_string()),
+    }
+}
 
 fn rpc_ok<T: Serialize>(result: T) -> axum::response::Response {
     (StatusCode::OK, Json(LocalMachineRpcOkResponse::new(result))).into_response()
@@ -113,6 +232,9 @@ pub(crate) async fn handle_machine_rpc(
                 )),
                 Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
             }
+        }
+        "session/dispatch-turn" => {
+            rpc_ok(execute_dispatch_turn(&st, caller, workspace_id, &params).await)
         }
         "session/cancel" => {
             let sid_str = params
@@ -261,5 +383,40 @@ pub(crate) async fn handle_machine_rpc(
             PortErrorKind::InvalidInput,
             format!("unsupported machine-rpc method '{other}'"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_dispatch_turn_payload_extracts_prompt_and_response_is_strict() {
+        let payload = json!({
+            "sessionId": "s-1",
+            "userTurnId": "t-1",
+            "userId": "u-1",
+            "inputConfig": {
+                "prompt": "hi",
+                "cliType": "builtin",
+                "agentType": "claude",
+                "modelId": "sonnet",
+            }
+        });
+        let (sid, turn) = parse_dispatch_turn_payload(&payload).expect("parse dispatch turn");
+        assert_eq!(sid, "s-1");
+        assert_eq!(turn.turn_id, "t-1");
+        assert_eq!(turn.prompt, "hi");
+        assert_eq!(turn.model_id.as_deref(), Some("sonnet"));
+
+        let resp = SessionDispatchTurnResponse::with_disposition("s-1", "t-1", "accepted");
+        let val = serde_json::to_value(&resp).expect("serialize response");
+        assert_eq!(val["type"], "session/dispatch-turn_response");
+        assert_eq!(val["sessionId"], "s-1");
+        assert_eq!(val["userTurnId"], "t-1");
+        assert_eq!(val["accepted"], true);
+        assert_eq!(val["disposition"], "accepted");
+        assert!(val.get("error").is_none());
     }
 }

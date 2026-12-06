@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-pub const AUTOMATION_SCHEMA_VERSION: i32 = 4;
+pub const AUTOMATION_SCHEMA_VERSION: i32 = 5;
 
 const BASE_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS rules (
@@ -96,7 +96,9 @@ CREATE TABLE IF NOT EXISTS waits (
   session_id TEXT,
   owner_user_id TEXT,
   invocation_id TEXT,
+  slot_key TEXT,
   created_at INTEGER,
+  updated_at INTEGER,
   due_at INTEGER,
   run_pending INTEGER NOT NULL DEFAULT 0
 );
@@ -287,7 +289,9 @@ fn migrate_if_needed(conn: &mut Connection) -> PortResult<()> {
         ensure_column(&tx, "waits", "session_id", "TEXT")?;
         ensure_column(&tx, "waits", "owner_user_id", "TEXT")?;
         ensure_column(&tx, "waits", "invocation_id", "TEXT")?;
+        ensure_column(&tx, "waits", "slot_key", "TEXT")?;
         ensure_column(&tx, "waits", "created_at", "INTEGER")?;
+        ensure_column(&tx, "waits", "updated_at", "INTEGER")?;
         ensure_column(&tx, "waits", "due_at", "INTEGER")?;
         ensure_column(&tx, "waits", "run_pending", "INTEGER NOT NULL DEFAULT 0")?;
 
@@ -442,13 +446,20 @@ fn backfill_legacy_query_columns(tx: &Transaction<'_>) -> PortResult<()> {
                     r.get("startedAt").is_some_and(|v| !v.is_null())
                         && r.get("exit").is_none_or(Value::is_null)
                 }));
+                let slot_key: Option<&str> = if w.get("run").is_some_and(|v| !v.is_null()) {
+                    None
+                } else {
+                    Some(w.get("key").and_then(Value::as_str).unwrap_or(""))
+                };
                 tx.execute(
-                    "UPDATE waits SET session_id = ?1, owner_user_id = ?2, invocation_id = ?3, created_at = ?4, due_at = ?5, run_pending = ?6 WHERE id = ?7",
+                    "UPDATE waits SET session_id = ?1, owner_user_id = ?2, invocation_id = ?3, slot_key = ?4, created_at = ?5, updated_at = ?6, due_at = ?7, run_pending = ?8 WHERE id = ?9",
                     params![
                         w.get("sessionId").and_then(Value::as_str),
                         w.get("ownerUserId").and_then(Value::as_str),
                         w.get("invocationId").and_then(Value::as_str),
+                        slot_key,
                         w.get("createdAt").and_then(Value::as_i64),
+                        w.get("updatedAt").and_then(Value::as_i64),
                         due_at,
                         run_pending,
                         id,
@@ -604,10 +615,11 @@ fn wait_run_pending(wait: &AutomationWaitRecord) -> i64 {
 fn write_wait_tx(tx: &Transaction<'_>, wait: &AutomationWaitRecord) -> PortResult<()> {
     let payload = serde_json::to_string(wait)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    let slot_key: Option<&str> = if wait.run.is_some() { None } else { Some("") };
     tx.execute(
         "INSERT OR REPLACE INTO waits
-         (id, state, next_check_at, payload, session_id, owner_user_id, invocation_id, created_at, due_at, run_pending)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         (id, state, next_check_at, payload, session_id, owner_user_id, invocation_id, slot_key, created_at, updated_at, due_at, run_pending)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             &wait.id,
             wait.state.as_wire_str(),
@@ -616,7 +628,9 @@ fn write_wait_tx(tx: &Transaction<'_>, wait: &AutomationWaitRecord) -> PortResul
             &wait.session_id.0,
             &wait.owner_user_id.0,
             wait.invocation_id.as_deref(),
+            slot_key,
             wait.created_at,
+            wait.updated_at,
             wait_due_at(wait),
             wait_run_pending(wait),
         ],
@@ -2170,4 +2184,59 @@ fn read_session_settings_conn(conn: &Connection, session_id: &str) -> PortResult
         }
     }
     Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+mod schema_v5_tests {
+    use super::*;
+
+    #[test]
+    fn opens_existing_v5_and_migrates_v4_waits_slot_columns() {
+        let mut conn = Connection::open_in_memory().expect("open memory db");
+        conn.execute_batch(
+            "CREATE TABLE waits (
+              id TEXT PRIMARY KEY,
+              state TEXT NOT NULL,
+              next_check_at INTEGER NOT NULL,
+              payload TEXT NOT NULL,
+              session_id TEXT,
+              owner_user_id TEXT,
+              invocation_id TEXT,
+              created_at INTEGER,
+              due_at INTEGER,
+              run_pending INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO waits (id, state, next_check_at, payload, session_id, owner_user_id, created_at, due_at, run_pending)
+            VALUES (
+              'w1',
+              'waiting',
+              2000,
+              '{\"id\":\"w1\",\"sessionId\":\"s1\",\"ownerUserId\":\"u1\",\"key\":\"slot-a\",\"createdAt\":1000,\"updatedAt\":1500,\"nextCheckAt\":2000}',
+              's1',
+              'u1',
+              1000,
+              2000,
+              0
+            );
+            PRAGMA user_version = 4;",
+        )
+        .expect("seed v4");
+
+        migrate_if_needed(&mut conn).expect("migrate v4 to v5");
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("read user_version");
+        assert_eq!(ver, 5);
+        let (slot_key, updated_at): (Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT slot_key, updated_at FROM waits WHERE id = 'w1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read backfilled columns");
+        assert_eq!(slot_key.as_deref(), Some("slot-a"));
+        assert_eq!(updated_at, Some(1500));
+
+        migrate_if_needed(&mut conn).expect("reopen existing v5");
+    }
 }

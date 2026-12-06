@@ -8,7 +8,7 @@ use lody_ports::{
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
-use loro_repo_engine::{ClientRequest, RoomKey, RoomKind, RpcResult, V2Error};
+use loro_repo_engine::{ClientRequest, RoomKey, RoomKind, RoostWriteOp, RpcResult, V2Error};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -427,11 +427,18 @@ pub(crate) fn read_loro_session_history_entries(
         .unwrap_or_default())
 }
 
-pub(crate) fn roost_read_raw_entries(
+struct RoostStoredEntry {
+    roost_turn_id: String,
+    next_seq: u64,
+    sealed: bool,
+    entry: Value,
+}
+
+fn roost_read_stored_entries(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
-) -> PortResult<Vec<Value>> {
+) -> PortResult<Vec<RoostStoredEntry>> {
     let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
     let raw = match hub.engine().execute(ClientRequest::RoostReadTurns {
         namespace: workspace_id.0.clone(),
@@ -446,17 +453,45 @@ pub(crate) fn roost_read_raw_entries(
     let Some(items) = raw.as_array() else {
         return Ok(Vec::new());
     };
-    let mut entries = Vec::with_capacity(items.len());
+    let mut stored = Vec::with_capacity(items.len());
     for item in items {
+        let roost_turn_id = item
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let next_seq = item.get("next_seq").and_then(Value::as_u64).unwrap_or(1);
+        let sealed = item.get("sealed").and_then(Value::as_bool).unwrap_or(false);
         if let Some(content) = item.get("content") {
             if let Some(raw_entry) = content.get("rawEntry") {
-                entries.push(raw_entry.clone());
+                stored.push(RoostStoredEntry {
+                    roost_turn_id,
+                    next_seq,
+                    sealed,
+                    entry: raw_entry.clone(),
+                });
             } else if content.get("id").is_some() && content.get("role").is_some() {
-                entries.push(content.clone());
+                stored.push(RoostStoredEntry {
+                    roost_turn_id,
+                    next_seq,
+                    sealed,
+                    entry: content.clone(),
+                });
             }
         }
     }
-    Ok(entries)
+    Ok(stored)
+}
+
+pub(crate) fn roost_read_raw_entries(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Vec<Value>> {
+    Ok(roost_read_stored_entries(hub, workspace_id, session_id)?
+        .into_iter()
+        .map(|s| s.entry)
+        .collect())
 }
 
 pub(crate) fn roost_append_raw_entry(
@@ -485,6 +520,46 @@ pub(crate) fn roost_append_raw_entry(
     Ok(())
 }
 
+pub(crate) fn roost_upsert_raw_entry(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry: &Value,
+) -> PortResult<()> {
+    let target_id = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(tid) = target_id {
+        let existing = roost_read_stored_entries(hub, workspace_id, session_id)?;
+        if let Some(found) = existing
+            .into_iter()
+            .rev()
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some(tid))
+            && !found.roost_turn_id.is_empty()
+            && !found.sealed
+        {
+            let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
+            let seed = hub.roost_writer_seed_b64().to_string();
+            let ops = vec![RoostWriteOp::Set {
+                path: vec!["rawEntry".to_string()],
+                value: value_to_wire(entry)?,
+            }];
+            drop(hub.execute(ClientRequest::RoostEditTurn {
+                namespace: workspace_id.0.clone(),
+                room,
+                writer_seed_b64: seed,
+                turn_id_hex: found.roost_turn_id,
+                expected_next_seq: found.next_seq,
+                ops,
+            })?);
+            return Ok(());
+        }
+    }
+    roost_append_raw_entry(hub, workspace_id, session_id, entry)
+}
+
 pub(crate) fn roost_replace_raw_entries(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -492,21 +567,21 @@ pub(crate) fn roost_replace_raw_entries(
     entries: &[Value],
 ) -> PortResult<()> {
     for entry in entries {
-        roost_append_raw_entry(hub, workspace_id, session_id, entry)?;
+        roost_upsert_raw_entry(hub, workspace_id, session_id, entry)?;
     }
     Ok(())
 }
 
-pub(crate) fn read_pending_loro_session_turns(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> PortResult<Vec<LoroPendingUserTurn>> {
-    let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
-    let root = loro_to_json(&doc.get_deep_value());
-    let Some(history) = root.get("history").and_then(Value::as_array) else {
-        return Ok(Vec::new());
-    };
+fn session_uses_roost(hub: &LoroEngineHub, workspace_id: &WorkspaceId, session_id: &str) -> bool {
+    read_session_meta_entry(hub, workspace_id, session_id)
+        .ok()
+        .flatten()
+        .and_then(|m| m.history_backend)
+        .as_deref()
+        == Some("roost")
+}
+
+fn extract_pending_turns_from_entries(history: &[Value]) -> Vec<LoroPendingUserTurn> {
     let mut out = Vec::new();
     for entry in history {
         if entry.get("role").and_then(Value::as_str) != Some("user") {
@@ -605,7 +680,24 @@ pub(crate) fn read_pending_loro_session_turns(
             status: status.to_string(),
         });
     }
-    Ok(out)
+    out
+}
+
+pub(crate) fn read_pending_loro_session_turns(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Vec<LoroPendingUserTurn>> {
+    if session_uses_roost(hub, workspace_id, session_id) {
+        let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+        return Ok(extract_pending_turns_from_entries(&entries));
+    }
+    let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    let root = loro_to_json(&doc.get_deep_value());
+    let Some(history) = root.get("history").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    Ok(extract_pending_turns_from_entries(history))
 }
 
 pub(crate) fn read_loro_session_control(
@@ -683,12 +775,274 @@ pub(crate) fn update_loro_session_meta_fields(
     Ok(())
 }
 
+fn append_json_streaming_text(entry: &mut Value, item_type: &str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let Some(obj) = entry.as_object_mut() else {
+        return;
+    };
+    let items_val = obj
+        .entry("items".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !items_val.is_array() {
+        *items_val = Value::Array(Vec::new());
+    }
+    let Some(items) = items_val.as_array_mut() else {
+        return;
+    };
+    if let Some(last) = items.last_mut()
+        && last.get("type").and_then(Value::as_str) == Some(item_type)
+        && let Some(prev) = last.get("text").and_then(Value::as_str)
+    {
+        let mut combined = String::with_capacity(prev.len() + text.len());
+        combined.push_str(prev);
+        combined.push_str(text);
+        if let Some(last_obj) = last.as_object_mut() {
+            last_obj.insert("text".to_string(), Value::String(combined));
+            return;
+        }
+    }
+    items.push(json!({ "type": item_type, "text": text }));
+}
+
+fn mutate_roost_session_entries(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    mutation: &LoroSessionDocMutation,
+) -> PortResult<Option<String>> {
+    match mutation {
+        LoroSessionDocMutation::SetUserTurnStatus {
+            turn_id,
+            status,
+            mark_read,
+        } => {
+            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+            if let Some(mut found) = entries
+                .into_iter()
+                .rev()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(turn_id.as_str()))
+            {
+                if let Some(obj) = found.as_object_mut() {
+                    obj.insert("status".to_string(), json!(status));
+                    if *mark_read {
+                        obj.insert("read".to_string(), json!(true));
+                    }
+                }
+                roost_upsert_raw_entry(hub, workspace_id, session_id, &found)?;
+            }
+            Ok(None)
+        }
+        LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id,
+            user_turn_id,
+            timestamp,
+            started_at,
+            model_info,
+        } => {
+            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+            if !entries
+                .iter()
+                .any(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id.as_str()))
+            {
+                let mut map = serde_json::Map::new();
+                map.insert("id".to_string(), json!(assistant_id));
+                map.insert("userTurnId".to_string(), json!(user_turn_id));
+                map.insert("role".to_string(), json!("assistant"));
+                map.insert("timestamp".to_string(), json!(timestamp));
+                map.insert("startedAt".to_string(), json!(started_at));
+                map.insert("finished".to_string(), json!(false));
+                map.insert("items".to_string(), json!([]));
+                map.insert("fileDiff".to_string(), json!([]));
+                if let Some(mi) = model_info {
+                    map.insert("modelInfo".to_string(), mi.clone());
+                }
+                roost_upsert_raw_entry(hub, workspace_id, session_id, &Value::Object(map))?;
+            }
+            Ok(None)
+        }
+        LoroSessionDocMutation::AppendAssistantText { assistant_id, text } => {
+            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+            if let Some(mut found) = entries
+                .into_iter()
+                .rev()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id.as_str()))
+            {
+                append_json_streaming_text(&mut found, "text", text);
+                roost_upsert_raw_entry(hub, workspace_id, session_id, &found)?;
+            }
+            Ok(None)
+        }
+        LoroSessionDocMutation::AppendAssistantThought { assistant_id, text } => {
+            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+            if let Some(mut found) = entries
+                .into_iter()
+                .rev()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id.as_str()))
+            {
+                append_json_streaming_text(&mut found, "thought", text);
+                roost_upsert_raw_entry(hub, workspace_id, session_id, &found)?;
+            }
+            Ok(None)
+        }
+        LoroSessionDocMutation::UpsertAssistantToolCall {
+            assistant_id,
+            tool_call_id,
+            title,
+            status,
+            kind,
+            raw_input,
+            raw_output,
+            content,
+            permission_request,
+        } => {
+            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+            if let Some(mut found) = entries
+                .into_iter()
+                .rev()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id.as_str()))
+            {
+                if let Some(obj) = found.as_object_mut() {
+                    let items_val = obj
+                        .entry("items".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if !items_val.is_array() {
+                        *items_val = Value::Array(Vec::new());
+                    }
+                    if let Some(items) = items_val.as_array_mut() {
+                        let existing_idx = items.iter().rposition(|it| {
+                            it.get("type").and_then(Value::as_str) == Some("tool_call")
+                                && it.get("toolCallId").and_then(Value::as_str)
+                                    == Some(tool_call_id.as_str())
+                        });
+                        let item_val = match existing_idx {
+                            Some(idx) => &mut items[idx],
+                            None => {
+                                items.push(json!({
+                                    "type": "tool_call",
+                                    "toolCallId": tool_call_id,
+                                }));
+                                let last_idx = items.len().saturating_sub(1);
+                                &mut items[last_idx]
+                            }
+                        };
+                        if let Some(item_obj) = item_val.as_object_mut() {
+                            item_obj.insert("status".to_string(), json!(status));
+                            if let Some(t) = title
+                                && !t.is_empty()
+                            {
+                                item_obj.insert("title".to_string(), json!(t));
+                            }
+                            if let Some(k) = kind
+                                && !k.is_empty()
+                            {
+                                item_obj.insert("kind".to_string(), json!(k));
+                            }
+                            if let Some(ri) = raw_input {
+                                item_obj.insert("rawInput".to_string(), ri.clone());
+                            }
+                            if let Some(ro) = raw_output {
+                                item_obj.insert("rawOutput".to_string(), ro.clone());
+                            }
+                            if let Some(ct) = content {
+                                item_obj.insert("content".to_string(), ct.clone());
+                            }
+                            if let Some(pr) = permission_request {
+                                item_obj.insert("permissionRequest".to_string(), pr.clone());
+                            }
+                        }
+                    }
+                }
+                roost_upsert_raw_entry(hub, workspace_id, session_id, &found)?;
+            }
+            Ok(None)
+        }
+        LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id,
+            ended_at,
+            error_text,
+        } => {
+            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+            if let Some(mut found) = entries
+                .into_iter()
+                .rev()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id.as_str()))
+            {
+                if let Some(err) = error_text
+                    && !err.trim().is_empty()
+                {
+                    append_json_streaming_text(&mut found, "text", err);
+                }
+                if let Some(obj) = found.as_object_mut() {
+                    obj.insert("finished".to_string(), json!(true));
+                    obj.insert("endedAt".to_string(), json!(ended_at));
+                }
+                roost_upsert_raw_entry(hub, workspace_id, session_id, &found)?;
+            }
+            Ok(None)
+        }
+        LoroSessionDocMutation::PromoteFirstQueuedMessage {
+            new_turn_id,
+            timestamp,
+        } => {
+            let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
+            let before_vv = doc.oplog_vv();
+            let mq = doc.get_movable_list("mq");
+            let mq_json = loro_to_json(&mq.get_deep_value());
+            let mut returned_id = None;
+            if let Some(arr) = mq_json.as_array()
+                && let Some((idx, item)) = arr.iter().enumerate().find(|(_, it)| {
+                    it.get("isEditing").and_then(Value::as_bool) != Some(true)
+                        && it.get("paused").and_then(Value::as_bool) != Some(true)
+                })
+            {
+                let turn_id = item
+                    .get("userTurnId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(new_turn_id.as_str())
+                    .to_string();
+                let task = item.get("task").and_then(Value::as_str).unwrap_or("");
+                let user_id = item.get("userId").and_then(Value::as_str).unwrap_or("");
+                let mut map = serde_json::Map::new();
+                map.insert("id".to_string(), json!(turn_id));
+                map.insert("role".to_string(), json!("user"));
+                map.insert("status".to_string(), json!("pending"));
+                map.insert("finished".to_string(), json!(true));
+                map.insert("read".to_string(), json!(false));
+                map.insert("timestamp".to_string(), json!(timestamp));
+                if !user_id.is_empty() {
+                    map.insert("userId".to_string(), json!(user_id));
+                }
+                if let Some(cfg) = item.get("acpSessionConfig")
+                    && !cfg.is_null()
+                {
+                    map.insert("inputConfig".to_string(), cfg.clone());
+                }
+                map.insert("fileDiff".to_string(), json!([]));
+                let mut entry = Value::Object(map);
+                append_json_streaming_text(&mut entry, "text", task);
+                roost_upsert_raw_entry(hub, workspace_id, session_id, &entry)?;
+                mq.delete(idx, 1)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
+                returned_id = Some(turn_id);
+            }
+            Ok(returned_id)
+        }
+    }
+}
+
 pub(crate) fn mutate_loro_session_doc(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
     mutation: &LoroSessionDocMutation,
 ) -> PortResult<Option<String>> {
+    if session_uses_roost(hub, workspace_id, session_id) {
+        return mutate_roost_session_entries(hub, workspace_id, session_id, mutation);
+    }
     let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
     let before_vv = doc.oplog_vv();
     let history = doc.get_list("history");

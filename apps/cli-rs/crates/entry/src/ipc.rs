@@ -550,6 +550,13 @@ async fn handle_session_control(
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
+        "session/dispatch-turn" => {
+            let resp =
+                crate::machine_rpc_ipc::execute_dispatch_turn(&st, caller, workspace_id, &payload)
+                    .await;
+            let val = serde_json::to_value(&resp).unwrap_or(Value::Null);
+            session_control_ok(&headers, &[val])
+        }
         "session/history" => {
             let q = AppQuery::GetSessionHistory {
                 workspace_id: WorkspaceId("*".to_string()),

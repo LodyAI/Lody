@@ -222,6 +222,53 @@ pub struct LocalMachineRpcErrResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionDispatchTurnResponse {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub session_id: String,
+    pub user_turn_id: String,
+    pub accepted: bool,
+    pub disposition: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SessionDispatchTurnResponse {
+    pub fn with_disposition(
+        session_id: impl Into<String>,
+        user_turn_id: impl Into<String>,
+        disposition: impl Into<String>,
+    ) -> Self {
+        let disp = disposition.into();
+        let accepted = matches!(disp.as_str(), "accepted" | "duplicate" | "already-terminal");
+        Self {
+            kind: "session/dispatch-turn_response".to_string(),
+            session_id: session_id.into(),
+            user_turn_id: user_turn_id.into(),
+            accepted,
+            disposition: disp,
+            error: None,
+        }
+    }
+
+    pub fn err(
+        session_id: impl Into<String>,
+        user_turn_id: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "session/dispatch-turn_response".to_string(),
+            session_id: session_id.into(),
+            user_turn_id: user_turn_id.into(),
+            accepted: false,
+            disposition: "error".to_string(),
+            error: Some(error.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LocalMachineRpcEnvelope {
     Ok(LocalMachineRpcOkResponse<Value>),

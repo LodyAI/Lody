@@ -70,6 +70,8 @@ impl SessionSlot {
 }
 
 type SessionSlotMap = BTreeMap<(String, String), Arc<Mutex<SessionSlot>>>;
+type RpcPendingTurnMap = BTreeMap<(String, String), Vec<LoroPendingUserTurn>>;
+type RoostMutatedCallback = Arc<dyn Fn(&WorkspaceId, &str) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
@@ -77,9 +79,11 @@ pub(crate) struct LoroSessionRunner {
     data_plane: Arc<dyn DataPlaneSyncPort>,
     attachments: Arc<dyn SessionAttachmentPort>,
     push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+    roost_mutated: Arc<RwLock<Option<RoostMutatedCallback>>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     slots: Arc<Mutex<SessionSlotMap>>,
+    rpc_pending_turns: Arc<Mutex<RpcPendingTurnMap>>,
 }
 
 impl LoroSessionRunner {
@@ -95,14 +99,103 @@ impl LoroSessionRunner {
             data_plane,
             attachments,
             push_sink: Arc::new(RwLock::new(None)),
+            roost_mutated: Arc::new(RwLock::new(None)),
             mcp_endpoint,
             mcp_stdio_mount_builder,
             slots: Arc::new(Mutex::new(BTreeMap::new())),
+            rpc_pending_turns: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
     pub(crate) fn set_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
         *self.push_sink.write() = Some(sink);
+    }
+
+    pub(crate) fn set_roost_mutated_callback(&self, cb: RoostMutatedCallback) {
+        *self.roost_mutated.write() = Some(cb);
+    }
+
+    fn has_rpc_pending_turn(&self, workspace_id: &str, session_id: &str) -> bool {
+        self.rpc_pending_turns
+            .lock()
+            .get(&(workspace_id.to_string(), session_id.to_string()))
+            .is_some_and(|list| !list.is_empty())
+    }
+
+    fn remove_rpc_pending_turn(&self, workspace_id: &str, session_id: &str, turn_id: &str) {
+        let mut map = self.rpc_pending_turns.lock();
+        let key = (workspace_id.to_string(), session_id.to_string());
+        if let Some(list) = map.get_mut(&key) {
+            list.retain(|t| t.turn_id != turn_id);
+            if list.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+
+    fn take_next_rpc_pending_turn(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        last_handled: Option<&str>,
+    ) -> Option<LoroPendingUserTurn> {
+        let mut map = self.rpc_pending_turns.lock();
+        let key = (workspace_id.to_string(), session_id.to_string());
+        let list = map.get_mut(&key)?;
+        while !list.is_empty() {
+            let next = list.remove(0);
+            if last_handled == Some(next.turn_id.as_str()) {
+                continue;
+            }
+            if list.is_empty() {
+                map.remove(&key);
+            }
+            return Some(next);
+        }
+        map.remove(&key);
+        None
+    }
+
+    pub(crate) fn offer_rpc_turn(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn: LoroPendingUserTurn,
+    ) -> String {
+        if let Ok(Some(meta)) = self.data_plane.read_session_meta_entry(workspace_id, session_id) {
+            if meta.machine_id != self.deps.machine_id.0 {
+                return "not-owned".to_string();
+            }
+            if meta.is_archived || meta.last_handled_user_msg_id.as_deref() == Some(turn.turn_id.as_str())
+            {
+                return "already-terminal".to_string();
+            }
+        }
+        let already_in_doc = self
+            .data_plane
+            .read_pending_loro_session_turns(workspace_id, session_id)
+            .ok()
+            .is_some_and(|turns| turns.iter().any(|t| t.turn_id == turn.turn_id));
+        let already_in_rpc = {
+            let mut map = self.rpc_pending_turns.lock();
+            let list = map
+                .entry((workspace_id.0.clone(), session_id.to_string()))
+                .or_default();
+            if list.iter().any(|t| t.turn_id == turn.turn_id) {
+                true
+            } else {
+                if !already_in_doc {
+                    list.push(turn);
+                }
+                false
+            }
+        };
+        self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+        if already_in_doc || already_in_rpc {
+            "duplicate".to_string()
+        } else {
+            "accepted".to_string()
+        }
     }
 
     fn slot_for(&self, workspace_id: &str, session_id: &str) -> Arc<Mutex<SessionSlot>> {
@@ -431,7 +524,8 @@ impl LoroSessionRunner {
                     }
                     let needs_check = (info.latest_user_msg_id.is_some()
                         && info.latest_user_msg_id != info.last_handled_user_msg_id)
-                        || info.message_queue_updated_at.is_some();
+                        || info.message_queue_updated_at.is_some()
+                        || self.has_rpc_pending_turn(&workspace_id.0, &info.session_id);
                     if needs_check {
                         self.schedule_session_drain(workspace_id.clone(), info.session_id.clone());
                     }
@@ -573,7 +667,18 @@ impl LoroSessionRunner {
             .and_then(Result::ok)
             .unwrap_or_default();
 
-            if let Some(turn) = pending.into_iter().next() {
+            let next_turn = if let Some(turn) = pending.into_iter().next() {
+                self.remove_rpc_pending_turn(&workspace_id.0, &session_id, &turn.turn_id);
+                Some(turn)
+            } else {
+                self.take_next_rpc_pending_turn(
+                    &workspace_id.0,
+                    &session_id,
+                    meta.last_handled_user_msg_id.as_deref(),
+                )
+            };
+
+            if let Some(turn) = next_turn {
                 self.execute_turn(&workspace_id, &session_id, &meta, turn, &slot)
                     .await;
                 let was_cancelled = slot.lock().fsm.last_turn_was_cancelled();
@@ -1374,11 +1479,27 @@ impl LoroSessionRunner {
         let dp = Arc::clone(&self.data_plane);
         let ws = workspace_id.clone();
         let sid = session_id.to_string();
-        tokio::task::spawn_blocking(move || dp.mutate_loro_session_doc(&ws, &sid, &mutation))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
+        let res = tokio::task::spawn_blocking(move || {
+            let is_roost = dp
+                .read_session_meta_entry(&ws, &sid)
+                .ok()
+                .flatten()
+                .and_then(|m| m.history_backend)
+                .as_deref()
+                == Some("roost");
+            let out = dp.mutate_loro_session_doc(&ws, &sid, &mutation);
+            (is_roost, out)
+        })
+        .await
+        .ok();
+        let (is_roost, out) = res?;
+        if is_roost
+            && out.is_ok()
+            && let Some(cb) = self.roost_mutated.read().clone()
+        {
+            cb(workspace_id, session_id);
+        }
+        out.ok().flatten()
     }
 
     async fn update_meta(

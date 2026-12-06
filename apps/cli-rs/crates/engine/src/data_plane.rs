@@ -656,6 +656,15 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::roost_append_raw_entry(self, workspace_id, session_id, entry)
     }
 
+    fn roost_upsert_raw_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        entry: &Value,
+    ) -> PortResult<()> {
+        crate::session_loro::roost_upsert_raw_entry(self, workspace_id, session_id, entry)
+    }
+
     fn roost_replace_raw_entries(
         &self,
         workspace_id: &WorkspaceId,

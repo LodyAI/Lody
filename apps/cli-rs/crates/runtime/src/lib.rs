@@ -186,18 +186,40 @@ impl DaemonRuntime {
         self
     }
 
+    fn build_loro_runner(
+        &self,
+        data_plane: Arc<dyn DataPlaneSyncPort>,
+    ) -> loro_session_runner::LoroSessionRunner {
+        let runner = loro_session_runner::LoroSessionRunner::new(
+            Arc::clone(&self.deps),
+            data_plane,
+            Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>,
+            Arc::clone(&self.mcp_endpoint),
+            self.mcp_stdio_mount_builder.clone(),
+        );
+        let roost_cb = Arc::clone(&self.roost_history);
+        runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
+            roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
+        }));
+        let runner_for_roost = runner.clone();
+        self.roost_history
+            .attach_dispatch_notifier(Arc::new(move |ws, sid| {
+                runner_for_roost.notify_room_changed(
+                    ws,
+                    &lody_ports::DataPlaneRoom::Doc {
+                        doc_id: format!("session-{sid}"),
+                    },
+                );
+            }));
+        runner
+    }
+
     pub fn with_data_plane(mut self, data_plane: Arc<dyn DataPlaneSyncPort>) -> Self {
         self.roost_history
             .attach_data_plane(Arc::clone(&data_plane));
         self.workspace_bundle
             .attach_data_plane(Arc::clone(&data_plane));
-        let runner = loro_session_runner::LoroSessionRunner::new(
-            Arc::clone(&self.deps),
-            Arc::clone(&data_plane),
-            Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>,
-            Arc::clone(&self.mcp_endpoint),
-            self.mcp_stdio_mount_builder.clone(),
-        );
+        let runner = self.build_loro_runner(Arc::clone(&data_plane));
         self.data_plane = Some(data_plane);
         self.loro_runner = Some(runner);
         self
@@ -206,13 +228,7 @@ impl DaemonRuntime {
     pub fn with_mcp_stdio_mount_builder(mut self, builder: Arc<McpStdioMountBuilder>) -> Self {
         self.mcp_stdio_mount_builder = Some(builder);
         if let Some(dp) = self.data_plane.clone() {
-            self.loro_runner = Some(loro_session_runner::LoroSessionRunner::new(
-                Arc::clone(&self.deps),
-                dp,
-                Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>,
-                Arc::clone(&self.mcp_endpoint),
-                self.mcp_stdio_mount_builder.clone(),
-            ));
+            self.loro_runner = Some(self.build_loro_runner(dp));
         }
         self
     }
@@ -2736,6 +2752,7 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn set_data_plane_push_sink(&self, sink: Arc<dyn lody_ports::DataPlanePushSink>) {
+        self.roost_history.attach_push_sink(Arc::clone(&sink));
         if let Some(runner) = &self.loro_runner {
             runner.set_push_sink(sink);
         }
@@ -2771,6 +2788,19 @@ impl ApplicationService for DaemonRuntime {
             reason: None,
             activity: None,
         })
+    }
+
+    fn dispatch_session_turn(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn: lody_ports::LoroPendingUserTurn,
+    ) -> PortResult<String> {
+        if let Some(runner) = &self.loro_runner {
+            return Ok(runner.offer_rpc_turn(workspace_id, &session_id.0, turn));
+        }
+        Ok("not-owned".to_string())
     }
 
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {

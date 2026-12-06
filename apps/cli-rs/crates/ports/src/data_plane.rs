@@ -863,6 +863,15 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(())
     }
 
+    fn roost_upsert_raw_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        entry: &Value,
+    ) -> PortResult<()> {
+        self.roost_append_raw_entry(workspace_id, session_id, entry)
+    }
+
     fn roost_replace_raw_entries(
         &self,
         _workspace_id: &WorkspaceId,

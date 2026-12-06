@@ -250,7 +250,7 @@ pub(crate) async fn execute_history_write_value(
                 history_revision: None,
                 history_count: None,
                 history_change: None,
-                code: Some(err.code),
+                code: None,
                 error: Some(err.message),
             }))
         }

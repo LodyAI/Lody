@@ -881,6 +881,15 @@ pub trait ApplicationService: Send + Sync {
             activity: None,
         })
     }
+    fn dispatch_session_turn(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _turn: LoroPendingUserTurn,
+    ) -> PortResult<String> {
+        Ok("not-owned".to_string())
+    }
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
         None
     }

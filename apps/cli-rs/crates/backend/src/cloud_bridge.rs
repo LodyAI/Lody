@@ -432,6 +432,12 @@ impl CloudCoordinator {
             if info.is_archived {
                 continue;
             }
+            let needs_sync = (info.latest_user_msg_id.is_some()
+                && info.latest_user_msg_id != info.last_handled_user_msg_id)
+                || info.message_queue_updated_at.is_some();
+            if !needs_sync {
+                continue;
+            }
             let key = (workspace_id.to_string(), info.session_id.clone());
             let inserted = self.synced_sessions.lock().insert(key);
             if !inserted {
@@ -442,20 +448,26 @@ impl CloudCoordinator {
             };
             let url = session_doc_stream_url(&gateway, workspace_id, &info.session_id);
             let entry = self.register_room_entry(workspace_id, room.clone(), url, false);
-            let next_offset = self
-                .bootstrap_room_from_remote(workspace_id, &room, &entry, &token)
-                .await;
-            self.ctx
-                .local_push_sink
-                .notify_room_updated(workspace_id, room.clone());
-            self.spawn_crdt_sse_loop(
-                workspace_id.to_string(),
-                room.clone(),
-                entry,
-                token.clone(),
-                next_offset,
-            );
-            (self.ctx.room_changed_notifier)(&WorkspaceId(workspace_id.to_string()), &room);
+            let coord = Arc::clone(self);
+            let ws_owned = workspace_id.to_string();
+            let tok_owned = token.clone();
+            tokio::spawn(async move {
+                let next_offset = coord
+                    .bootstrap_room_from_remote(&ws_owned, &room, &entry, &tok_owned)
+                    .await;
+                coord
+                    .ctx
+                    .local_push_sink
+                    .notify_room_updated(&ws_owned, room.clone());
+                coord.spawn_crdt_sse_loop(
+                    ws_owned.clone(),
+                    room.clone(),
+                    entry,
+                    tok_owned,
+                    next_offset,
+                );
+                (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned), &room);
+            });
         }
     }
 

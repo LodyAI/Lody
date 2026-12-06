@@ -20,8 +20,9 @@ pub use health::{
 pub use machine_rpc::{
     LocalMachineRpcEnvelope, LocalMachineRpcErrResponse, LocalMachineRpcOkResponse,
     LocalMachineRpcRequest, MachineAcpBinaryStatusParams, MachinePingParams, MachineStatusParams,
-    SessionLiveActivityWire, SessionLiveStateWire, SessionLiveStatusErrResponse,
-    SessionLiveStatusOkResponse, SessionLiveStatusParams, SessionLiveStatusResponse,
+    SessionDispatchTurnResponse, SessionLiveActivityWire, SessionLiveStateWire,
+    SessionLiveStatusErrResponse, SessionLiveStatusOkResponse, SessionLiveStatusParams,
+    SessionLiveStatusResponse,
 };
 pub use monitor::{
     AcpSessionMonitorSnapshot, MachineMonitorObserverState, MachineMonitorResourceUsage,
