@@ -41,6 +41,7 @@ export function mobilePersonalHost(
   /** Owning tests only: inject the account-pairing key-delivery retry clock. */
   testing: {
     keyDeliveryRetry?: NonNullable<PersonalEntryOptions['accountPairing']>['keyDeliveryRetry'];
+    snapshotRoutes?: PersonalCloudConnection['snapshotRoutes'];
   } = {},
   iroh: ReturnType<typeof nativeIrohPort> = nativeIrohPort()
 ) {
@@ -56,7 +57,10 @@ export function mobilePersonalHost(
       }),
   };
   const stores = new Map<string, ReturnType<typeof makePersonalAccountPairingStore>>();
-  const pairingPorts = makePersonalCloudAccountPairingPorts(connection);
+  const pairingPorts = makePersonalCloudAccountPairingPorts({
+    ...connection,
+    ...(testing.snapshotRoutes ? { snapshotRoutes: testing.snapshotRoutes } : {}),
+  });
   const creations = new Map<string, ReturnType<typeof portableCreation>>();
   const pendingNames = new Map<string, string>();
   const workspaceNames = new Map<string, string>();
@@ -68,6 +72,7 @@ export function mobilePersonalHost(
         namespace: 'mobile',
         protection: 'os-keystore',
         client,
+        ...(testing.snapshotRoutes ? { snapshotRoutes: testing.snapshotRoutes } : {}),
         custody: (binding, databaseName) => {
           const bridge = plugin;
           if (!bridge) return Layer.effectContext(Effect.fail(fail('unavailable')));
@@ -91,7 +96,12 @@ export function mobilePersonalHost(
       const bridge = plugin;
       if (!bridge) return Layer.effectContext(Effect.fail(fail('unavailable')));
       return personalCloudHostPorts(
-        { ...input, platformNamespace: 'mobile', client },
+        {
+          ...input,
+          platformNamespace: 'mobile',
+          client,
+          ...(testing.snapshotRoutes ? { snapshotRoutes: testing.snapshotRoutes } : {}),
+        },
         {
           protection: 'os-keystore',
           ...(iroh ? { iroh } : {}),
@@ -134,6 +144,9 @@ export function mobilePersonalHost(
         },
         history: pairingPorts.requester.history,
         historyBatch: pairingPorts.requester.historyBatch,
+        ...(pairingPorts.requester.joinSource
+          ? { joinSource: pairingPorts.requester.joinSource }
+          : {}),
       },
       ...(testing.keyDeliveryRetry ? { keyDeliveryRetry: testing.keyDeliveryRetry } : {}),
     },

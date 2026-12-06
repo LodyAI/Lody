@@ -1,62 +1,62 @@
 {
   "name": "antigravity",
-  "version": "1.5.16",
+  "version": "1.5.25",
   "artifacts": {
     "darwin-arm64": {
-      "fileName": "antigravity-1.5.16-darwin-arm64.tar.zst",
-      "sha256": "47c9688e519587ae6cda4d0a44f665c65957a4363b88d1c906d42ee817f6a534",
-      "size": 73478995,
-      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/darwin-arm/cli_mac_arm64.tar.gz",
-      "sourceSha512": "33f5617dc74fea606d47b2483c6d271c850c9f3c9c55b724c664c3c0d4b82100d819fbcf55714f851765f6628d4296883ac8939b4fdeb55d5e6b9ce923135d18"
+      "fileName": "antigravity-1.5.25-darwin-arm64.tar.zst",
+      "sha256": "8f65857f087764cdfa1cbee825fcee34f5e15286bb6f10afc653382bf0cd4c42",
+      "size": 76306050,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/darwin-arm/cli_mac_arm64.tar.gz",
+      "sourceSha512": "e007426b67a3fbff14bd954c1061cb839b3229562731a5a4968448bddcf4a68c0d6d55e5ed6de0bbf049673e31a4fd3b50522848b6e0c142996ed79352c2e40a"
     },
     "linux-arm64": {
-      "fileName": "antigravity-1.5.16-linux-arm64.tar.zst",
-      "sha256": "3d885a1bfcf89c819aa55d9830b218e2d7a76381aa6336bb27408e59e90f4395",
-      "size": 78886813,
-      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/linux-arm/cli_linux_arm64.tar.gz",
-      "sourceSha512": "23c193151499a4986fd5fa0d8132665cc8ffbad6cc0b3ff4fd53a2cb68abb76b149a992b836d53063443cd89add335f14d8134fb02abdcecbf6e1eaef6c53d33"
+      "fileName": "antigravity-1.5.25-linux-arm64.tar.zst",
+      "sha256": "86ab282c9690e78471dc9b5a1fd3be94832fb958de19f62ab8706ef58f1017e8",
+      "size": 83835067,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-arm/cli_linux_arm64.tar.gz",
+      "sourceSha512": "dc0b974affde9623b159eec34d72fd48f0d220538a7fa60c68ff78615e65b732a3e02069f0c46c3c7d25493a19f9a6da6fe60dd71d35dc3eb1dc5718b747d446"
     },
     "win32-x64": {
-      "fileName": "antigravity-1.5.16-win32-x64.tar.zst",
-      "sha256": "2cfbad0603f876ad42851abb608b9fcb9a5d6295d7c0547c09b96d614dbe055d",
-      "size": 70249284,
-      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/windows-x64/cli_windows_x64.exe",
-      "sourceSha512": "058a85911c40a0beba24d0ae4e3227ea5060388060d4746aa6b48722ff43516c16fbffe6d30e31e2c266d5b47495a7886f072cc4e0143b26eb3cd9a007578c83"
+      "fileName": "antigravity-1.5.25-win32-x64.tar.zst",
+      "sha256": "451e891124f4021d79637d7a17d6cfc5cc3172fb9b7f8230674520b6a9801dfa",
+      "size": 75296415,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/windows-x64/cli_windows_x64.exe",
+      "sourceSha512": "e1fed5a7e87a1235822a3714f898481bffa0597be98fa72bc6b1fce7e31930daf1b0d47c1d6ba949202d8853862551b3c9ab382d7c935a7af0e1d0bbc646f2e5"
     },
     "linux-x64-musl": {
-      "fileName": "antigravity-1.5.16-linux-x64-musl.tar.zst",
-      "sha256": "f79a79bd0bd9d386e51fb2191030770bc68c66f0e9ca87d8d93f5750ca2563a3",
-      "size": 79646197,
-      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/linux-x64-musl/cli_linux_x64_musl.tar.gz",
-      "sourceSha512": "9f868c13f308557192b8c3fa30f1251283167b7e551e9f0f05ed0fa2640e91e02accaeacd41692a0422e8de90c1cc0b6e327f2b6befbd11080a4881d45bf61b1"
+      "fileName": "antigravity-1.5.25-linux-x64-musl.tar.zst",
+      "sha256": "c3cf527f07a4cb3f23ef11fe4ad8d6966b43b185c3771b123d0559cd46260f94",
+      "size": 84485176,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64-musl/cli_linux_x64_musl.tar.gz",
+      "sourceSha512": "2b61481376d21aae1bd1f940b23b10a84aa7c123e7fd6c07983b9de1899969eabdc1a19a480d4aa94a30eed02ab7f4a6eefae5922c67f486aea93fb8b5f8820a"
     },
     "win32-arm64": {
-      "fileName": "antigravity-1.5.16-win32-arm64.tar.zst",
-      "sha256": "b17066df5e613f15027693089c512754fb330fefefdf30507db42cafa050dd5e",
-      "size": 65143081,
-      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/windows-arm/cli_windows_arm64.exe",
-      "sourceSha512": "a3d961732875eedc8cf9b946c542290616d41508ebc9144cb38787615f95b48ddfc9d3edd5bee06eaae061a0fa000a03c3db9efafcd046d90ec021ec4c54eea9"
+      "fileName": "antigravity-1.5.25-win32-arm64.tar.zst",
+      "sha256": "0ca34208405e5d8853ce5fd1f8942ec0e2c1fdde8394bd862f572d275af6eb64",
+      "size": 69714479,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/windows-arm/cli_windows_arm64.exe",
+      "sourceSha512": "c8483184c71401b8dd8aff99e4fa5cefe0b927cc0cae5e872a023ca2628ed6e6d886f1884a307dab6e824c4cd4dbe01a36176135d72aebed717d48da15f1d401"
     },
     "linux-x64": {
-      "fileName": "antigravity-1.5.16-linux-x64.tar.zst",
-      "sha256": "9315585aacd0b53cf32fa84d06edee2bfc47fc8a9ed1f587c3ab3f1429b3ea99",
-      "size": 87295052,
-      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/linux-x64/cli_linux_x64.tar.gz",
-      "sourceSha512": "3dee9f26e298156db673f6ce2a0f5dfed5b30006e04ceb9809c68070e7b717587b33a3da0f8bc2eda45af81a50bc8b14c82b28ae5832bcfe3e7fd49397117b31"
+      "fileName": "antigravity-1.5.25-linux-x64.tar.zst",
+      "sha256": "d53a526ae63413924e68384900e9356b7bdff74ac5bbc760c47753816bf7f556",
+      "size": 92630269,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz",
+      "sourceSha512": "b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a"
     },
     "darwin-x64": {
-      "fileName": "antigravity-1.5.16-darwin-x64.tar.zst",
-      "sha256": "710981974b1f1aecd18921a2f0cb51ac2db809ad95856245cd7f78221619532e",
-      "size": 78335204,
-      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/darwin-x64/cli_mac_x64.tar.gz",
-      "sourceSha512": "b3eae073ee633032e9d473cdc7725c30bdfe2e09436bc36cfb3422e7e5fa3733de9591a7f78d02362294e7bf87e345d70e5d839689e526129a6f3fc041857a05"
+      "fileName": "antigravity-1.5.25-darwin-x64.tar.zst",
+      "sha256": "6f96a6d3239b78c3f449ea8accc2221659f064c5d8d29d15f3ae2c5fd1442625",
+      "size": 81612812,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/darwin-x64/cli_mac_x64.tar.gz",
+      "sourceSha512": "243220c0275aa4349300cbbe9e59da3ed0eb60c753d0acaada777aa5bfe5862a03cc883df19e2cd126ed3e537d10faf1d38681ec61cb0e4edf278fb6300ccac5"
     },
     "linux-arm64-musl": {
-      "fileName": "antigravity-1.5.16-linux-arm64-musl.tar.zst",
-      "sha256": "647e6c696fb4039d3e4425395c2fbef25f1baa1d4ebd20bbce961437d78d46d9",
-      "size": 75158813,
-      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/linux-arm-musl/cli_linux_arm64_musl.tar.gz",
-      "sourceSha512": "4bc5c802c97ca19404c666136f1e74dc880a3b0346e7c6950ad4e217056c6cc86ae5afa633aa5989a260600f49cb6e71db438558c4f2d44e5f5bdab8bb38980c"
+      "fileName": "antigravity-1.5.25-linux-arm64-musl.tar.zst",
+      "sha256": "fbaf0f82e692dff5e24c77f7274668b34c6fc96040c1f9136dc27641476bc695",
+      "size": 79672137,
+      "sourceUrl": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-arm-musl/cli_linux_arm64_musl.tar.gz",
+      "sourceSha512": "cb8e95157889f8b38b32eaa75b530473e602cdc800b7026ca30aae31fe3acd0ccfe7ad4f77f682350455f9507756811fe83d6835e7198eb89109cef1bf250195"
     }
   }
 }

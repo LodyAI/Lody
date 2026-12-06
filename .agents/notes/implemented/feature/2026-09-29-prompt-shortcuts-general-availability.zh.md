@@ -11,9 +11,9 @@ Prompt Shortcuts 原先同时要求开发者模式和 Beta 开关，普通用户
 
 ## 决策与证据
 
-本次替代[移动端 Beta 开关决策](../bug-fix/2026-09-25-mobile-prompt-shortcuts-beta.zh.md)中的主动启用要求。保留恒为 true 的 feature atom 只会留下无用间接层，因此调用方直接使用现有就绪条件。[Runtime 生命周期保护](../bug-fix/2026-09-25-prompt-shortcut-runtime-lifecycle.zh.md)仍有必要并保持不变。
+本次替代移动端 Beta 开关决策中的主动启用要求。保留恒为 true 的 feature atom 只会留下无用间接层，因此调用方直接使用现有就绪条件。[Runtime 生命周期保护](../bug-fix/2026-09-25-prompt-shortcut-runtime-lifecycle.zh.md)仍有必要并保持不变。
 
-产品意图见[可用性规格](../../../../specs/prompt-shortcuts-availability.zh.md)。开发者模式测试验证旧偏好关闭时设置入口仍然可见，并移除废弃 Beta 开关预期。Provider 测试保留就绪状态、工作区及平台替换覆盖。原生移动端交互未手动验证。
+产品意图见可用性规格。开发者模式测试验证旧偏好关闭时设置入口仍然可见，并移除废弃 Beta 开关预期。Provider 测试保留就绪状态、工作区及平台替换覆盖。原生移动端交互未手动验证。
 
 ## 验证
 

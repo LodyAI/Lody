@@ -17,7 +17,7 @@
   Audit every distinct artifact's Go version and CGO setting. A release can use
   multiple toolchains; include each runtime/vendor notice set, not only the host's.
   `cloudflared-process.ts` owns the IPC lifecycle child; `cloudflared-worker.ts`
-  runs `cloudflared-native.ts`, which owns the isolated config and native child.
+  owns the isolated config and native child.
   Normal shutdown uses IPC so cleanup errors can return; IPC disconnect also
   triggers cleanup after CLI death. No polling, restart policy or PID registry.
   Never kill the lifecycle child as a normal shutdown shortcut. Wait for its OS
@@ -31,59 +31,59 @@
   HTTP probe, await edge registration and query DNS records through an isolated
   Resolver, not OS hostname lookup: early NXDOMAIN can poison proxy/TUN caches.
   Registration, DNS and HTTP share the startup deadline. DNS publication has a
-  10-second budget: persistent negative answers (including filtered/split DNS)
-  then fall back to the existing HTTP proxy path, as do transport failures. Never
-  hardcode public IPs or treat DNS/registration as readiness. Health/local viewing skip this gate.
-  Public probes do not renew idle time.
+  3-second budget with progressive retry backoff: persistent negative answers (including filtered/split DNS)
+  then fall back to the public `/__lody_preview_health` probe, as do transport failures. Never
+  hardcode public IPs or treat DNS/registration as readiness. Local viewing skips this gate.
+  Public probes hit `/__lody_preview_health` in memory (never the user app) and do not renew idle time.
   Startup retries network-unreachable errors within that deadline; inspect all
   aggregate error branches so permanent TLS failures still fail immediately.
   Readiness diagnostics retain attempt counts, pending state, last HTTP status or
   nested network error codes, and connector registration progress. Never log
   capability-bearing request URLs, arbitrary fetch error messages or response bodies.
-  Status reads check active public routes within five seconds; concurrent reads
-  share a probe. Unlike startup readiness, health failures are not retried: fail
-  and clean up this endpoint, never a replacement created while the probe awaited.
+  `getStatus` returns in-memory tunnel state immediately without blocking on a
+  public internet probe; remote viewers verify liveness and renew TTL directly
+  via `/__lody_preview_health(?renew=1)`.
 - `PreviewService` now creates only `QuickTunnelSession` remote owners. The owner
   releases its proxy and child on cancellation, failed readiness, idle expiry or
   process exit. Its `closed` result joins cleanup; `cleanupFailed` distinguishes resource failure from a network error.
   Lifecycle writes serialize per Session; revoke cancels acquisition first; only `stopProcess` kills user loopback listeners. One-hour activity deadlines stay in memory. Machine slots
   span workspaces in the singleton Worker, never a PID registry on disk.
-- Ordinary remote create/revoke/status must pass `authorizeRemoteControl` before touching
-  endpoint state. Encrypted feature ingress uses Session-scoped authorization (owner or
-  shared member on every Session local project) bound to the verified signer. Workspace RPC does not authenticate a claimed user id. Its
-  short-lived signed proof binds the exact command and runtime nonce; the authority
-  consumes each request id once, including concurrent duplicates. Verify project
-  access from CLI-resolved metadata, never a caller-supplied project. Local controls
-  use the trusted local route without cloud authorization; no remote fallback.
-- Endpoint capabilities are checked on every HTTP request and WS upgrade. There
-  is no global unlock: a matching Origin/tokenless Referer never grants access.
-  Local and remote tokens differ; cookies are Secure, HttpOnly, SameSite=None and
-  Partitioned. Local viewers use a distinct stable localhost subdomain per Session
-  and target origin, and issue a fresh capability on replacement. Before publishing
-  a local viewer, bind its port on both 127.0.0.1 and ::1; retry IPv6 port conflicts
-  and use IPv4 alone only when IPv6 is unavailable. Never bind a wildcard address.
-  Only
-  the current scope’s application cookies reach the target, never capability
-  cookies. Reissue the capability after application Set-Cookie values. Bound local
-  request headers and preserve separate Set-Cookie values and their rewritten
-  attributes. A remote viewer origin must be explicitly bound, never inferred from
-  Host or forwarded headers.
+- Under `previewControl` v2, ordinary Web preview create/status/revoke RPCs run
+  directly on workspace RPC without `machine/preview-control` or Convex proof
+  minting; legacy v1 daemons, `stopProcess: true`, and simulator/emulator controls
+  still require `authorizeRemoteControl` (per-machine cached runtime nonce,
+  one-time request id, CLI-resolved project access). Encrypted feature ingress uses
+  Session-scoped authorization bound to the verified signer. Local controls use
+  the trusted local route without cloud authorization; no remote fallback.
+- Local and device-preview endpoints check token capabilities on every HTTP/WS
+  request (`requireToken: true`). Remote Web Quick Tunnels use clean tokenless
+  random `trycloudflare.com` URLs (`requireToken: false`); local and remote
+  listeners never share credentials or ports. Proxied non-HTML responses preserve
+  conditional headers (`If-None-Match`/`If-Modified-Since`) and `Cache-Control`
+  (rewritten with `private` remotely to block CDN caching while keeping browser
+  cache/304), pass pre-compressed bodies zero-copy, and gzip uncompressed remote
+  text/JS/CSS/JSON streams (level 1). Local viewers use a distinct stable localhost
+  subdomain per Session and target origin, bind both 127.0.0.1 and ::1 (IPv4-only
+  when IPv6 unavailable, never wildcard), isolate app cookies, and bind remote
+  origins explicitly.
 - A WS upgrade is acknowledged only after the upstream selects its subprotocol.
-  Preserve text/binary frames and close shape; use socket backpressure, not an
-  unbounded pre-handshake frame queue. Closing an endpoint invalidates it before
-  aborting all owned HTTP requests, upstream WS and accepted sockets.
+  Preserve text/binary frames and close shape; use high-water-mark socket
+  backpressure, not an unbounded pre-handshake frame queue. Closing an endpoint
+  invalidates it before aborting all owned HTTP requests, upstream WS and accepted
+  sockets.
 
-- Node fetch overwrites navigation `Sec-Fetch-Mode` with `cors`. The shared HTTP
-  header builder removes browser Fetch Metadata only for navigation requests;
-  preserve subresource metadata and foreign/opaque/missing Origin so cross-site
-  resource/CSRF checks still apply. Only the exact explicitly bound viewer Origin
-  maps to the approved local Origin, for HTTP and WS alike; never derive this
-  mapping from Host or forwarded headers. Test through real HTTP/WS boundaries.
+- The shared HTTP header builder removes browser Fetch Metadata only for
+  navigation requests; preserve subresource metadata and foreign/opaque/missing
+  Origin so cross-site resource/CSRF checks still apply. Only the exact explicitly
+  bound viewer Origin maps to the approved local Origin, for HTTP and WS alike;
+  never derive this mapping from Host or forwarded headers. Test through real
+  HTTP/WS boundaries.
 
-- Annotation is optional: probe proxy reachability independently of runtime injection.
-  Preserve valid page bytes when injection alone would exceed the response limit.
-- A streaming response failure must cancel its upstream body before releasing the
-  reader lock. Lock release alone leaves unfinished origin responses alive.
+- Annotation is optional: probe proxy reachability via `/__lody_preview_health`
+  independently of runtime injection. Preserve valid page bytes when injection
+  alone would exceed the response limit.
+- A streaming response failure must destroy its upstream stream immediately so
+  unfinished origin responses never leak.
 
 - Preview targets are untrusted, and a managed preview reaches THIS machine's loopback and
   nothing else — agent candidate or user-approved alike, there is no policy under which a LAN
@@ -95,10 +95,11 @@
   the hostname text, so any `*.localhost` name passes it while a search domain or rebinding record
   can point that name at a LAN host.
 - `preview-target-transport.ts` binds probes and forwarding to the same literal loopback
-  address, retaining the approved Host/TLS identity. HTTP uses an endpoint-owned Undici Pool
-  and WS the same fixed lookup; ambient DNS and global HTTP proxies cannot retarget it.
-  Closing an endpoint also destroys its dispatcher. IPv4/IPv6-only localhost services
-  must both work without changing the user's listener configuration.
+  address, retaining the approved Host/TLS identity. HTTP uses an endpoint-owned keep-alive
+  `node:http`/`node:https` Agent (zero forced decompression, `TCP_NODELAY`) and WS the same
+  fixed lookup; ambient DNS and global HTTP proxies cannot retarget it.
+  Closing an endpoint destroys its agent. IPv4/IPv6-only localhost services are
+  probed in parallel so either works without changing the user's listener configuration.
 - User-triggered remote controls still require fresh target approval. A valid local
   Agent report may start preparation using ONLY the active execution's user identity,
   which must pass Session access authorization; never infer it from session/daemon ownership.

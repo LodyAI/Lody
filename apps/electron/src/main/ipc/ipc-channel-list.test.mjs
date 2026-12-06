@@ -114,8 +114,12 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     }
   })
   new cli.CliIpc()
+  const { EventEmitter } = await import('node:events')
   const window = () => {
-    const sender = { mainFrame: { url: 'file:///app/out/renderer/index.html' } }
+    const sender = new EventEmitter()
+    sender.mainFrame = { url: 'file:///app/out/renderer/index.html' }
+    sender.isDestroyed = () => false
+    sender.send = (channel, value) => sender.emit(channel, value)
     const owner = { webContents: sender, isDestroyed: () => false }
     windows.set(sender, owner)
     productWindows.add(owner)
@@ -148,6 +152,523 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     running = true
     sends.get('terminal.input')(event, { data: 'synthetic' })
     assert.equal(running, false)
+  }
+  const { mkdir, mkdtemp, rm, writeFile, readFile: readText } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const nativeRepo = await import('@lody/shared/node/native-repo')
+  const nativeMeta = await import('@lody/shared/node/native-workspace-meta')
+  const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
+  const nativeFlockDocs = await import('@lody/shared/node/native-flock-docs')
+  const nativeDocs = await import('@lody/shared/node/native-docs')
+  const shortcutHandoff = await import('@lody/shared/node/native-shortcut-handoff')
+  const { LoroDoc } = createRequire(
+    new URL('../../../../../packages/shared/package.json', import.meta.url)
+  )('loro-crdt')
+  const registryProtocol = {
+    '@lody/shared/electron-ipc': await import('@lody/shared/electron-ipc'),
+    '@lody/shared/local-loro-data-plane': await import('@lody/shared/local-loro-data-plane'),
+    '@lody/shared/terminal-protocol': await import('@lody/shared/terminal-protocol')
+  }
+  const fixtureDir = await mkdtemp(join(tmpdir(), 'lody-native-meta-ipc-'))
+  const nativeDir = join(fixtureDir, 'engine')
+  const handoffDir = join(fixtureDir, 'shortcut-handoff')
+  const hostScript = fileURLToPath(
+    new URL('../../../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
+  )
+  const meta = await load('./services/native-workspace-meta-ipc.ts', {
+    'electron-ipc-decorator': decoratorExports,
+    '../product-window-ipc-service': service,
+    '../../platform': {
+      isLocalPlatform: () => true,
+      nativeWorkspaceMetaEnabled: true,
+      readLocalPlatformSnapshot: async () => ({
+        userId: 'local:me',
+        workspace: { workspaceId: 'lw_test' }
+      })
+    },
+    '../../services/cli-service': {
+      bundledNativeRepoHostLauncher: () => ({ command: process.execPath, args: [hostScript] })
+    },
+    '@lody/shared/node/native-repo': {
+      ...nativeRepo,
+      connectNativeRepo: (options) =>
+        nativeRepo.connectNativeRepo({ ...options, dataDir: nativeDir })
+    },
+    '@lody/shared/node/native-workspace-meta': nativeMeta,
+    '@lody/shared/node/native-flock-docs': nativeFlockDocs,
+    '@lody/shared/node/native-docs': nativeDocs,
+    '@lody/shared/node/native-shortcut-handoff': {
+      ...shortcutHandoff,
+      nativeShortcutHandoffDir: () => handoffDir
+    },
+    '@lody/shared/native-workspace-meta-ipc': nativeIpc,
+    '@lody/shared/node/native-encrypted-workspace':
+      await import('@lody/shared/node/native-encrypted-workspace'),
+    '../../services/native-encrypted-access': {},
+    '../../services/native-cloud-access': {},
+    '../../services/native-session-read': {
+      authorizeNativeShortcutRoom: (await import('../services/native-session-read.ts'))
+        .authorizeNativeShortcutRoom
+    },
+    '../../services/native-views': await import('../services/native-views.ts'),
+    '../../services/native-encrypted-workspaces': { onNativeAccessLost: () => () => {} }
+  })
+  const otherIpc = [
+    ['app', 'AppIpc', { installNativeThemeWatch: () => {} }],
+    ['auth', 'AuthIpc'],
+    ['cli', 'CliIpc'],
+    ['e2ee', 'E2eeIpc', { installE2eePowerLifecycle: () => {} }],
+    ['image', 'ImageIpc'],
+    ['local-projects', 'LocalProjectsIpc'],
+    ['loro', 'LoroIpc'],
+    ['machine-rpc', 'MachineRpcIpc'],
+    ['notifications', 'NotificationsIpc'],
+    ['public-browser', 'PublicBrowserIpc'],
+    ['session-control', 'SessionControlIpc'],
+    ['storage-guard', 'StorageGuardIpc'],
+    ['terminal', 'TerminalIpc'],
+    ['updater', 'UpdaterIpc'],
+    ['workspace-bundle', 'WorkspaceBundleIpc']
+  ]
+  const legacyDir = join(fixtureDir, 'legacy')
+  const localSnapshot = { userId: 'local:synthetic', workspace: { workspaceId: 'lw_test' } }
+  const register = async (nativeWorkspaceMetaEnabled) => {
+    const localPlatform = await load('./services/local-platform-ipc.ts', {
+      'electron-ipc-decorator': decoratorExports,
+      '../product-window-ipc-service': service,
+      '../../platform': {
+        nativeWorkspaceMetaEnabled,
+        isLocalPlatform: () => true,
+        readLocalPlatformSnapshot: async () => localSnapshot
+      },
+      '@lody/shared/node/installation-profile': { getLoroRepoStorageBaseDir: () => legacyDir },
+      '@lody/shared/node/native-repo': nativeRepo
+    })
+    const registry = await load('./register-services.ts', {
+      'electron-ipc-decorator': decoratorExports,
+      '../platform': { nativeWorkspaceMetaEnabled },
+      '../services/e2ee-client-loss-probe': { registerClientLossProbe: () => {} },
+      './ipc-service-deps': { setIpcServiceDeps: () => {} },
+      './product-window-ipc-service': service,
+      './services/native-workspace-meta-ipc': meta,
+      './services/local-platform-ipc': localPlatform,
+      ...registryProtocol,
+      ...Object.fromEntries(
+        otherIpc.map(([group, name, exports]) => [
+          `./services/${group}-ipc`,
+          {
+            [name]: class {
+              static groupName = group
+            },
+            ...exports
+          }
+        ])
+      )
+    })
+    registry.registerIpcServices({})
+  }
+  const scope = { workspaceId: 'lw_test' }
+  try {
+    await register(false)
+    assert.deepEqual(
+      [...handlers.keys()].filter((key) => key.startsWith('nativeWorkspaceMeta.')),
+      []
+    )
+    await assert.rejects(readText(join(nativeDir, 'engine.json')), { code: 'ENOENT' })
+    const localBootstrap = handlers.get('localPlatform.getSnapshot')
+    assert.deepEqual(await localBootstrap(primary), localSnapshot)
+    await mkdir(legacyDir)
+    const marker = nativeRepo.nativeMetaWriteBackMarker(legacyDir)
+    await writeFile(marker, 'lw_test')
+    await assert.rejects(localBootstrap(primary), /native_meta_write_back_pending/)
+    await rm(marker)
+    assert.deepEqual(await localBootstrap(primary), localSnapshot)
+    await register(true)
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.available')(unknown, scope),
+      /untrusted renderer/
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.open')(primary, {
+        workspaceId: 'lw_foreign',
+        observationId: '00000000-0000-4000-8000-000000000001'
+      }),
+      /scope_denied/
+    )
+    const first = '00000000-0000-4000-8000-000000000001'
+    const second = '00000000-0000-4000-8000-000000000002'
+    const primaryUpdates = []
+    const auxiliaryUpdates = []
+    primary.sender.on(nativeIpc.NATIVE_META_CHANNEL, (event) => primaryUpdates.push(event))
+    auxiliary.sender.on(nativeIpc.NATIVE_META_CHANNEL, (event) => auxiliaryUpdates.push(event))
+    const snapshot = await handlers.get('nativeWorkspaceMeta.open')(primary, {
+      ...scope,
+      observationId: first
+    })
+    assert.deepEqual(snapshot.docs, [])
+    await handlers.get('nativeWorkspaceMeta.open')(auxiliary, { ...scope, observationId: second })
+    const receipt = await handlers.get('nativeWorkspaceMeta.commit')(primary, {
+      ...scope,
+      command: { kind: 'upsert-doc', docId: 'session-a', patch: { title: 'Synthetic' } }
+    })
+    assert.equal(receipt.outcome, 'committed')
+    const delivered = auxiliaryUpdates.at(-1)
+    assert.equal(delivered.observationId, second)
+    assert.equal(delivered.update.changes.revision, receipt.revision)
+    assert.deepEqual(delivered.update.changes.docs[0].meta, { title: 'Synthetic' })
+    primary.sender.emit(
+      'did-start-navigation',
+      { isSameDocument: true },
+      'file:///app/out/renderer/index.html#local',
+      true,
+      true
+    )
+    const afterNavigation = await handlers.get('nativeWorkspaceMeta.commit')(auxiliary, {
+      ...scope,
+      command: { kind: 'upsert-doc', docId: 'session-a', patch: { title: 'After routing' } }
+    })
+    assert.equal(primaryUpdates.at(-1).update.changes.revision, afterNavigation.revision)
+    primary.sender.emit('did-start-navigation', {}, 'file:///other', false, true)
+    const seen = primaryUpdates.length
+    await handlers.get('nativeWorkspaceMeta.commit')(auxiliary, {
+      ...scope,
+      command: { kind: 'delete-doc', docId: 'session-a' }
+    })
+    assert.equal(primaryUpdates.length, seen)
+    assert.equal(auxiliaryUpdates.at(-1).update.changes.docs[0].deleted, true)
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.commit')(primary, {
+        ...scope,
+        command: { kind: 'upsert-doc', docId: 'x', patch: {}, extra: 1 }
+      })
+    )
+    const catalogId = nativeIpc.nativeFlockDocIds('lw_test')[0]
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.openFlockDoc')(auxiliary, {
+        ...scope,
+        flockDocId: 'lw_foreign:mf:other',
+        observationId: '00000000-0000-4000-8000-000000000003'
+      }),
+      /scope_denied/
+    )
+    const flockEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_FLOCK_CHANNEL, (event) => flockEvents.push(event))
+    await handlers.get('nativeWorkspaceMeta.openFlockDoc')(auxiliary, {
+      ...scope,
+      flockDocId: catalogId,
+      observationId: '00000000-0000-4000-8000-000000000004'
+    })
+    assert.equal(flockEvents[0].event.kind, 'snapshot')
+    const bundle = {
+      version: 0,
+      entries: { '["mcpServer","a"]': { c: '1,0,renderer', d: { name: 'a' } } }
+    }
+    await handlers.get('nativeWorkspaceMeta.commitFlockDoc')(auxiliary, {
+      ...scope,
+      flockDocId: catalogId,
+      payloads: [new TextEncoder().encode(JSON.stringify(bundle))]
+    })
+    while (!flockEvents.some((event) => event.event.kind === 'changes'))
+      await new Promise((resolve) => setImmediate(resolve))
+    const changed = flockEvents.find((event) => event.event.kind === 'changes').event.registers
+    assert.deepEqual(changed[0].key, ['mcpServer', 'a'])
+    assert.equal(changed[0].clockEncoded, '1,0,renderer')
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.openDoc')(auxiliary, {
+        ...scope,
+        docId: 'task-x',
+        observationId: '00000000-0000-4000-8000-000000000005'
+      })
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.openDoc')(auxiliary, {
+        ...scope,
+        docId: 'session-a',
+        observationId: '00000000-0000-4000-8000-000000000008'
+      })
+    )
+    const raw = new LoroDoc()
+    raw.getList('history').push('forged')
+    raw.commit()
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.commitDoc')(primary, {
+        ...scope,
+        docId: 'session-a',
+        updates: [raw.export({ mode: 'update' })]
+      })
+    )
+    const docEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_DOC_CHANNEL, (event) => docEvents.push(event))
+    await handlers.get('nativeWorkspaceMeta.openDoc')(auxiliary, {
+      ...scope,
+      docId: 'preview-comment-a',
+      observationId: '00000000-0000-4000-8000-000000000006'
+    })
+    assert.equal(docEvents[0].event.kind, 'snapshot')
+    const authored = new LoroDoc()
+    authored.getMap('meta').set('sessionId', 'a')
+    authored.commit()
+    await handlers.get('nativeWorkspaceMeta.commitDoc')(primary, {
+      ...scope,
+      docId: 'preview-comment-a',
+      updates: [authored.export({ mode: 'update' })]
+    })
+    while (!docEvents.some((event) => event.event.kind === 'changes'))
+      await new Promise((resolve) => setImmediate(resolve))
+    const replica = new LoroDoc()
+    replica.import(docEvents[0].event.file)
+    for (const event of docEvents.filter((e) => e.event.kind === 'changes'))
+      for (const update of event.event.updates) replica.import(update)
+    assert.deepEqual(replica.getMap('meta').toJSON(), { sessionId: 'a' })
+    const version = Object.fromEntries(replica.oplogVersion().toJSON())
+    const later = new LoroDoc()
+    later.import(replica.export({ mode: 'snapshot' }))
+    later.getMap('meta').set('sessionId', 'b')
+    later.commit()
+    await handlers.get('nativeWorkspaceMeta.commitDoc')(primary, {
+      ...scope,
+      docId: 'preview-comment-a',
+      updates: [later.export({ mode: 'update', from: replica.oplogVersion() })]
+    })
+    const reopened = []
+    auxiliary.sender.on(nativeIpc.NATIVE_DOC_CHANNEL, (event) => {
+      if (event.observationId === '00000000-0000-4000-8000-000000000007') reopened.push(event.event)
+    })
+    await handlers.get('nativeWorkspaceMeta.openDoc')(auxiliary, {
+      ...scope,
+      docId: 'preview-comment-a',
+      observationId: '00000000-0000-4000-8000-000000000007',
+      since: version
+    })
+    assert.equal(reopened[0].kind, 'snapshot')
+    assert.equal(reopened[0].delta, true)
+    assert.ok(reopened[0].file.byteLength < later.export({ mode: 'snapshot' }).byteLength)
+    replica.import(reopened[0].file)
+    assert.deepEqual(replica.getMap('meta').toJSON(), { sessionId: 'b' })
+    const ledger = 'shortcut-local:lw_test:local%3Ame'
+    const rows = {
+      version: 0,
+      entries: { '["shortcut","sc-1"]': { c: '1,0,renderer', d: { slug: 'review' } } }
+    }
+    await handlers.get('nativeWorkspaceMeta.commitFlockDoc')(primary, {
+      ...scope,
+      flockDocId: ledger,
+      payloads: [new TextEncoder().encode(JSON.stringify(rows))]
+    })
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.commitFlockDoc')(primary, {
+        ...scope,
+        flockDocId: 'shortcut-local:lw_test:local%3Aother',
+        payloads: [new TextEncoder().encode(JSON.stringify(rows))]
+      }),
+      /scope_denied/
+    )
+    const body = new LoroDoc()
+    body.getMap('revisions').set('rev-1', { parents: [] })
+    body.commit()
+    await handlers.get('nativeWorkspaceMeta.commitDoc')(primary, {
+      ...scope,
+      docId: 'lw_test:shortcut:sc-1',
+      updates: [body.export({ mode: 'update' })]
+    })
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.syncShortcutRoom')(primary, {
+        ...scope,
+        room: { kind: 'loro_doc', id: 'lw_test:shortcut:sc-1' }
+      }),
+      false
+    )
+    const daemon = await nativeRepo.connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+      dataDir: nativeDir
+    })
+    try {
+      assert.deepEqual(
+        await shortcutHandoff.writeNativeShortcutHandoffs(daemon.client, 'lw_test', handoffDir),
+        ['local:me']
+      )
+    } finally {
+      await daemon.close()
+    }
+    const handoff = await handlers.get('nativeWorkspaceMeta.readShortcutHandoff')(auxiliary, scope)
+    assert.deepEqual(
+      handoff.flocks.map((room) => room.id),
+      [ledger]
+    )
+    assert.deepEqual(
+      handoff.docs.map((doc) => doc.id),
+      ['lw_test:shortcut:sc-1']
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.ackShortcutHandoff')(auxiliary, {
+        ...scope,
+        digest: '0'.repeat(64)
+      }),
+      false
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.ackShortcutHandoff')(auxiliary, {
+        ...scope,
+        digest: handoff.digest
+      }),
+      true
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.readShortcutHandoff')(primary, scope),
+      null
+    )
+    assert.equal(await handlers.get('nativeWorkspaceMeta.ownsTodayPages')(primary, scope), true)
+    const todayEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_DOC_CHANNEL, (event) => {
+      if (event.observationId === '00000000-0000-4000-8000-00000000000d') todayEvents.push(event)
+    })
+    const todayPage = new LoroDoc()
+    todayPage.getTree('outline').createNode()
+    todayPage.commit()
+    await handlers.get('nativeWorkspaceMeta.commitDoc')(primary, {
+      ...scope,
+      docId: 'today-local%3Ame-2026-12-05',
+      updates: [todayPage.export({ mode: 'update' })]
+    })
+    await handlers.get('nativeWorkspaceMeta.openDoc')(auxiliary, {
+      ...scope,
+      docId: 'today-local%3Ame-2026-12-05',
+      observationId: '00000000-0000-4000-8000-00000000000d'
+    })
+    const opened = new LoroDoc()
+    opened.import(todayEvents[0].event.file)
+    assert.equal(opened.getTree('outline').getNodes().length, 1)
+    const fileIndexId = 'lw_test:fi:s1'
+    for (const method of ['openFlockDoc', 'commitFlockDoc'])
+      await assert.rejects(
+        handlers.get(`nativeWorkspaceMeta.${method}`)(primary, {
+          ...scope,
+          flockDocId: fileIndexId,
+          ...(method === 'openFlockDoc'
+            ? { observationId: '00000000-0000-4000-8000-00000000000a' }
+            : { payloads: [new Uint8Array([0x7b, 0x7d])] })
+        }),
+        /scope_denied/
+      )
+    const writer = await nativeRepo.connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+      dataDir: nativeDir
+    })
+    const fileIndexEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_FILE_INDEX_CHANNEL, (event) => fileIndexEvents.push(event))
+    try {
+      const room = { kind: 'flock', id: fileIndexId }
+      await writer.client.createRoom('lw_test', room, 'plaintext')
+      await writer.client.flockBatch('lw_test', room, [
+        { op: 'put', key: ['src/a.ts'], value: true }
+      ])
+      await handlers.get('nativeWorkspaceMeta.observeFileIndex')(auxiliary, {
+        ...scope,
+        flockDocId: fileIndexId,
+        observationId: '00000000-0000-4000-8000-00000000000b'
+      })
+      assert.deepEqual(JSON.parse(JSON.stringify(fileIndexEvents[0].event)), {
+        kind: 'snapshot',
+        entries: [{ key: ['src/a.ts'], value: true, deleted: false }]
+      })
+      await writer.client.flockBatch('lw_test', room, [{ op: 'delete', key: ['src/a.ts'] }])
+      while (!fileIndexEvents.some((event) => event.event.kind === 'changes'))
+        await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(
+        fileIndexEvents.find((event) => event.event.kind === 'changes').event.entries[0].deleted,
+        true
+      )
+    } finally {
+      await writer.close()
+    }
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.observeFileIndex')(auxiliary, {
+        ...scope,
+        flockDocId: 'lw_foreign:fi:s1',
+        observationId: '00000000-0000-4000-8000-00000000000c'
+      }),
+      /scope_denied/
+    )
+    const remote = { ...scope, docId: 'session-remote' }
+    const pathEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_DOC_PATHS_CHANNEL, (event) => pathEvents.push(event))
+    await handlers.get('nativeWorkspaceMeta.observeDocPaths')(auxiliary, {
+      ...remote,
+      observationId: '00000000-0000-4000-8000-000000000008'
+    })
+    const queued = { task: 'next', userId: 'local:me', timestamp: 't' }
+    const { roomTxId } = await handlers.get('nativeWorkspaceMeta.readDocPath')(primary, {
+      ...remote,
+      path: ['mq']
+    })
+    await handlers.get('nativeWorkspaceMeta.applyDocPatch')(primary, {
+      ...remote,
+      ops: [
+        { op: 'arr_splice', path: ['mq'], at: 0, del: 0, items: [queued] },
+        { op: 'set', path: ['humanInputReceipts', 'u-1'], value: { userId: 'local:me' } }
+      ],
+      precondition: { mode: 'rebase', base_room_tx_id: roomTxId }
+    })
+    while (!pathEvents.some((e) => e.event.kind === 'changes'))
+      await new Promise((resolve) => setImmediate(resolve))
+    assert.ok(
+      pathEvents.some(
+        (e) => e.event.kind === 'changes' && e.event.changes.some((c) => c.path[0] === 'mq')
+      )
+    )
+    const mq = await handlers.get('nativeWorkspaceMeta.readDocPath')(auxiliary, {
+      ...remote,
+      path: ['mq']
+    })
+    assert.equal(mq.value.length, 1)
+    assert.equal(mq.value[0].task, 'next')
+    assert.equal(typeof mq.value[0].$cid, 'string')
+    for (const ops of [
+      [{ op: 'set', path: ['humanInputReceipts', 'u-2'], value: { userId: 'local:other' } }],
+      [{ op: 'unset', path: ['humanInputReceipts', 'u-1'] }],
+      [{ op: 'set', path: ['session', 'title'], value: 'x' }]
+    ])
+      await assert.rejects(
+        handlers.get('nativeWorkspaceMeta.applyDocPatch')(primary, {
+          ...remote,
+          ops,
+          precondition: { mode: 'rebase', base_room_tx_id: roomTxId }
+        }),
+        /native_doc_patch_denied/
+      )
+    const page = await handlers.get('nativeWorkspaceMeta.readDocListFields')(primary, {
+      ...remote,
+      start: 0,
+      fields: [{ path: ['id'] }]
+    })
+    assert.equal(page.len, 0)
+  } finally {
+    const raw = await readText(join(nativeDir, 'engine.json'), 'utf8').catch((error) => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (raw) {
+      const connection = await nativeRepo.connectNativeRepo({
+        dataDir: nativeDir,
+        launcher: () => {}
+      })
+      await connection.close()
+      const { pid } = JSON.parse(raw)
+      process.kill(pid, 'SIGTERM')
+      while (
+        (() => {
+          try {
+            process.kill(pid, 0)
+            return true
+          } catch {
+            return false
+          }
+        })()
+      )
+        await new Promise((resolve) => setImmediate(resolve))
+    }
+    await rm(fixtureDir, { recursive: true, force: true })
   }
   let recovered = false
   let reported = false
@@ -243,7 +764,12 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
   const ts = require('typescript')
   const shared = await import('@lody/shared/electron-ipc')
   const policy = await import('../../preload/ipc-invoke-policy.ts')
-  for (const contextIsolated of [true, false]) {
+  for (const [contextIsolated, nativeEnabled] of [
+    [true, false],
+    [true, true],
+    [false, false],
+    [false, true]
+  ]) {
     const exposed = {}
     const transmitted = []
     const electron = {
@@ -283,7 +809,7 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
             arch: 'arm64',
             versions: {},
             env: { SYNTHETIC_SECRET: 'must-stay-in-preload' },
-            argv: [],
+            argv: nativeEnabled ? [shared.NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [],
             getSystemVersion: () => 'synthetic'
           },
           require: (id) => {
@@ -320,7 +846,17 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
     assert.equal(await exposed.ipc.invoke('cli.getState'), 'state')
     await assert.rejects(exposed.ipc.invoke('arbitrary.channel'), /Blocked IPC invoke/)
     assert.throws(() => exposed.ipc.send('arbitrary.channel'), /Blocked IPC send/)
-    assert.deepEqual(transmitted, ['cli.getState'])
+    assert.equal(exposed.ipc.nativeWorkspaceMeta, nativeEnabled)
+    if (nativeEnabled) {
+      assert.equal(await exposed.ipc.invoke('nativeWorkspaceMeta.available'), 'state')
+      assert.deepEqual(transmitted, ['cli.getState', 'nativeWorkspaceMeta.available'])
+    } else {
+      await assert.rejects(
+        exposed.ipc.invoke('nativeWorkspaceMeta.available'),
+        /Blocked IPC invoke/
+      )
+      assert.deepEqual(transmitted, ['cli.getState'])
+    }
   }
 })
 

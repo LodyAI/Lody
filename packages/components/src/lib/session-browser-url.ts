@@ -1,6 +1,8 @@
 import {
   buildManagedPreviewViewerUrl,
+  isQuickTunnelViewerUrl,
   removePreviewQueryParamFromSearch,
+  type PreviewConnection,
   type PreviewTarget,
 } from '@lody/shared';
 
@@ -15,6 +17,13 @@ const removeManagedCapabilityParams = (url: URL): void => {
   }
 };
 
+export const hasUsableManagedPreviewUrl = (
+  connection: PreviewConnection | null | undefined
+): connection is PreviewConnection & { status: 'active'; publicUrl: string } =>
+  connection?.status === 'active' &&
+  Boolean(connection.endpointId && connection.target) &&
+  isQuickTunnelViewerUrl(connection.publicUrl);
+
 export const samePreviewTargetOrigin = (
   left: PreviewTarget | undefined,
   right: PreviewTarget
@@ -24,11 +33,25 @@ export const samePreviewTargetOrigin = (
   left.host.toLowerCase() === right.host.toLowerCase() &&
   left.port === right.port;
 
+export const sameManagedCapabilityEndpoint = (leftUrl: string, rightUrl: string): boolean => {
+  try {
+    const left = new URL(leftUrl);
+    const right = new URL(rightUrl);
+    return (
+      left.origin === right.origin &&
+      left.searchParams.get('__lody_preview_token') ===
+        right.searchParams.get('__lody_preview_token') &&
+      left.searchParams.get('__lody_local_preview_token') ===
+        right.searchParams.get('__lody_local_preview_token')
+    );
+  } catch {
+    return false;
+  }
+};
+
 export const buildManagedViewerUrl = (publicUrl: string, target: PreviewTarget): string =>
   buildManagedPreviewViewerUrl(publicUrl, target).toString();
 
-// Inverse of toManagedLogicalUrl: the viewer URL for the page the frame is
-// currently on, carrying over the capability params from the acquire-time URL.
 export const buildManagedViewerUrlForLogicalUrl = (
   viewerUrl: string,
   logicalUrl: string
@@ -37,9 +60,7 @@ export const buildManagedViewerUrlForLogicalUrl = (
   const logical = new URL(logicalUrl);
   const next = new URL(`${logical.pathname}${logical.search}${logical.hash}`, viewer);
   for (const [name, value] of viewer.searchParams) {
-    if (isManagedCapabilityParam(name)) {
-      next.searchParams.set(name, value);
-    }
+    if (isManagedCapabilityParam(name)) next.searchParams.set(name, value);
   }
   return next.toString();
 };

@@ -5,7 +5,6 @@ import hpke from '../../e2ee-core/test/hpke-vector.json';
 import {
   Bytes,
   hashRecordBytes,
-  signLedgerSnapshot,
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
 } from '@lody/e2ee-core/protocol';
@@ -14,10 +13,8 @@ import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import {
   PersonalPairingOfferSchema,
   decodePersonalRequest,
-  encodePersonalInvitation,
-  decodePersonalInvitation,
+  verifyPersonalOffer,
   verifyPersonalRequest,
-  verifyPersonalApproval,
 } from '../src/pairing';
 import {
   MemberOfferSchema,
@@ -30,43 +27,41 @@ import {
 } from '../src/member';
 
 describe('shared desktop and portable personal pairing proofs', () => {
-  it('roundtrips the existing public invitation bytes and rejects a different independently pinned endorser/workspace', async () => {
+  it('validates personal pairing offers with optional paired checkpoint anchors', () => {
     const f = envelopeFixture();
-    const signed = await Effect.runPromise(
-      signLedgerSnapshot({ signer: f.owner.signer, ledger: f.ledger })
-    );
-    const receipt = {
-      workspaceId: 'workspace-A',
-      snapshot: signed.snapshot,
-      head: signed.head,
-      length: signed.length,
-      headSignature: signed.headSignature,
-      offset: 'opaque/native',
-    };
-    const encoded = encodePersonalInvitation(receipt);
-    expect(decodePersonalInvitation(encoded)).toEqual(receipt);
-    const offer = PersonalPairingOfferSchema.parse({
-      version: 1,
+    const baseOffer = {
+      version: 1 as const,
       workspaceId: 'workspace-A',
       genesisHash: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
       genesisRecordHex: Buffer.from(f.genesisRecord).toString('hex'),
       endorser: Buffer.from(f.owner.raw).toString('hex'),
       membershipId: '0a'.repeat(16),
       pairingSessionId: '11'.repeat(16),
+    };
+    const withoutCheckpoint = PersonalPairingOfferSchema.parse(baseOffer);
+    expect(Result.isSuccess(verifyPersonalOffer(withoutCheckpoint))).toBe(true);
+    const withCheckpoint = PersonalPairingOfferSchema.parse({
+      ...baseOffer,
+      checkpointPosition: 0,
+      checkpointHash: baseOffer.genesisHash,
     });
-    expect(Result.isSuccess(verifyPersonalApproval(offer, receipt))).toBe(true);
+    expect(Result.isSuccess(verifyPersonalOffer(withCheckpoint))).toBe(true);
     expect(
-      Result.isFailure(verifyPersonalApproval({ ...offer, workspaceId: 'other' }, receipt))
-    ).toBe(true);
+      PersonalPairingOfferSchema.safeParse({ ...baseOffer, checkpointPosition: 0 }).success
+    ).toBe(false);
     expect(
-      Result.isFailure(
-        verifyPersonalApproval(
-          { ...offer, endorser: Buffer.from(f.phone.raw).toString('hex') },
-          receipt
-        )
-      )
-    ).toBe(true);
-    expect(() => decodePersonalInvitation(encoded + '00')).toThrow();
+      PersonalPairingOfferSchema.safeParse({
+        ...baseOffer,
+        checkpointHash: baseOffer.genesisHash,
+      }).success
+    ).toBe(false);
+    expect(
+      PersonalPairingOfferSchema.safeParse({
+        ...baseOffer,
+        checkpointPosition: 1,
+        checkpointHash: baseOffer.genesisHash,
+      }).success
+    ).toBe(false);
     expect(() => decodePersonalRequest('00')).toThrow();
   });
   it('verifies possession and credential proofs for both protection disclosures without treating them as approval', async () => {
@@ -94,9 +89,8 @@ describe('shared desktop and portable personal pairing proofs', () => {
       signDeviceCredentialBinding({
         genesis: f.context.genesis,
         pairingSessionId: new Uint8Array(16).fill(0x11),
-        signingPublicKey: f.phone.publicKey,
         credentialHash,
-        signer: f.phone.signer,
+        signer: f.phone.ledgerSigner,
       })
     );
     const request = {
@@ -106,7 +100,7 @@ describe('shared desktop and portable personal pairing proofs', () => {
       encryptionPublicKey: hpke.epoch.pkR,
       credentialHash: hex(credentialHash),
       possessionEvidence: hex(proof.evidence),
-      bindingSignature: hex(bound.toBytes()),
+      bindingSignature: hex(bound),
       protection: 'os-keystore',
     };
     const encode = (value: unknown) => hex(new TextEncoder().encode(JSON.stringify(value)));
@@ -121,14 +115,25 @@ describe('shared desktop and portable personal pairing proofs', () => {
       { encryptionPublicKey: '44'.repeat(32) },
       { signingPublicKey: hex(f.owner.raw) },
       { credentialHash: '55'.repeat(32) },
-      { bindingSignature: '00'.repeat(64) },
+      { bindingSignature: '00'.repeat(96) },
       { deviceId: hex(f.owner.deviceId.toBytes()) },
       { possessionEvidence: hex(proof.evidence).slice(0, -2) + '00' },
       { protection: 'file' },
+      { checkpointPosition: 0, checkpointHash: offer.genesisHash },
     ])
       expect(Result.isFailure(verifyPersonalRequest(offer, encode({ ...request, ...wrong })))).toBe(
         true
       );
+    const pinnedOffer = { ...offer, checkpointPosition: 0, checkpointHash: offer.genesisHash };
+    expect(Result.isFailure(verifyPersonalRequest(pinnedOffer, encode(request)))).toBe(true);
+    expect(
+      Result.isSuccess(
+        verifyPersonalRequest(
+          pinnedOffer,
+          encode({ ...request, checkpointPosition: 0, checkpointHash: offer.genesisHash })
+        )
+      )
+    ).toBe(true);
   });
 
   it('authenticates retained offer pins in the protected credential package, excluding only retry session identity', () => {

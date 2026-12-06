@@ -4,7 +4,6 @@ import { Effect } from 'effect';
 import { createRoot } from 'react-dom/client';
 import { RouterProvider } from '@tanstack/react-router';
 import { createRouter } from '@lody/components/router';
-import '@lody/components/style/index.css';
 import { jotaiStore } from '@lody/components/lib';
 import {
   detectBrowserLanguage,
@@ -29,7 +28,8 @@ import { hideNativeSplash, initNativeSplashHandoff, initStartupThemeBridge } fro
 import { initResumeRecovery } from './resume-recovery';
 import { cacheAppInfoForDiagnostics, showMobileBootFailure } from './boot-failure-mobile';
 import { ErrorBoundary } from '@/components/error-boundary';
-import { authClient } from './auth';
+import { authClient, getAuthSessionToken } from './auth';
+import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing';
 import { convexClient } from '@lody/components/providers/convex-provider';
 import { mobilePersonalHost } from './e2ee/mobile-host';
 import { Capacitor } from '@capacitor/core';
@@ -81,8 +81,18 @@ try {
       { once: true }
     );
   }
+  const snapshotOrigin = normalizeHttpsOrigin(import.meta.env.VITE_CONVEX_SITE_URL);
   const encryptedHost = window.__LODY_NATIVE__
-    ? mobilePersonalHost(convexClient, Effect.runPromise)
+    ? mobilePersonalHost(convexClient, Effect.runPromise, undefined, {
+        ...(snapshotOrigin
+          ? {
+              snapshotRoutes: {
+                origin: snapshotOrigin,
+                sessionToken: () => Effect.sync(() => getAuthSessionToken()),
+              },
+            }
+          : {}),
+      })
     : undefined;
   // Workspace recovery borrows the same owner the router uses; never a second host.
   let recoveryRuntime: E2eeWorkspaceRuntime | undefined;

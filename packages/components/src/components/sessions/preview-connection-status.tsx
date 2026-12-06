@@ -1,13 +1,7 @@
+import type { ComponentType, ReactElement } from 'react';
 import type { PreviewConnection } from '@lody/shared';
-import {
-  CloudOff,
-  Link2Off,
-  Monitor,
-  RadioTower,
-  RefreshCw,
-  TimerOff,
-  TriangleAlert,
-} from 'lucide-react';
+import { CloudOff, Link2Off, Monitor, RadioTower } from 'lucide-react';
+import { RefreshCw, TimerOff, TriangleAlert } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
@@ -18,513 +12,263 @@ import { Spinner } from '@lody/ui/spinner';
 import { Tooltip } from '@lody/ui/tooltip';
 import { PreviewDisconnectButton } from './preview-disconnect-button';
 
-const styles = stylex.create({
-  triggerGroup: { display: 'flex', alignItems: 'center', gap: '2px' },
-  content: { width: '100%' },
-  centeredContent: {
-    display: 'flex',
-    maxWidth: '28rem',
-    flexDirection: 'column',
-    alignItems: 'center',
-    textAlign: 'center',
-  },
-  headingRow: { display: 'flex', width: '100%', alignItems: 'flex-start', gap: '10px' },
-  centeredHeadingRow: { flexDirection: 'column', alignItems: 'center' },
-  statusMark: {
-    display: 'flex',
-    width: '24px',
-    height: '24px',
-    flexShrink: 0,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: radius.full,
-    backgroundColor: 'hsl(var(--muted))',
-    color: colors.secondaryLabel,
-  },
-  statusMarkDanger: {
-    backgroundColor: `color-mix(in oklab, ${colors.destructive} 10%, transparent)`,
-    color: colors.destructive,
-  },
-  statusIcon: { flexShrink: 0, width: '14px', height: '14px' },
-  statusIconFill: { width: '100%', height: '100%', flexShrink: 0 },
-  statusText: { minWidth: 0 },
-  title: {
-    margin: 0,
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
-    fontWeight: 500,
-    color: colors.label,
-  },
-  detail: {
-    margin: 0,
-    marginTop: '2px',
-    fontSize: '11px',
-    lineHeight: 1.375,
-    color: colors.secondaryLabel,
-  },
-  diagnostic: {
-    width: '100%',
-    marginTop: '8px',
-    overflowWrap: 'break-word',
-    borderRadius: '6px',
-    backgroundColor: `color-mix(in oklab, ${colors.destructive} 8%, transparent)`,
-    paddingInline: '8px',
-    paddingBlock: '6px',
-    textAlign: 'left',
-    fontSize: '11px',
-    lineHeight: 1.375,
-    color: colors.destructive,
-  },
-  facts: {
-    width: '100%',
-    margin: 0,
-    marginTop: '8px',
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
-    padding: 0,
-    paddingTop: '8px',
-    listStyle: 'none',
-    textAlign: 'left',
-    fontSize: '11px',
-    lineHeight: 1.375,
-    color: colors.secondaryLabel,
-  },
-  factRow: { marginBottom: space[1] },
-  actions: {
-    display: 'flex',
-    width: '100%',
-    gap: '6px',
-    marginTop: '8px',
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
-    paddingTop: '8px',
-  },
-  centeredActions: { justifyContent: 'center' },
-  trailingActions: { justifyContent: 'flex-end' },
-  placeholder: {
-    display: 'flex',
-    flex: '1 1 0%',
-    minHeight: 0,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.background,
-    paddingInline: '24px',
-    paddingBlock: '32px',
-  },
+const s = stylex.create({
+  group: { display: 'flex', alignItems: 'center', gap: 2 },
+  full: { width: '100%' },
+  ctr: { display: 'flex', alignItems: 'center', justifyContent: 'center' },
+  ctrBody: { maxWidth: '28rem', flexDirection: 'column', textAlign: 'center' },
+  head: { display: 'flex', width: '100%', alignItems: 'flex-start', gap: 10 },
+  headCtr: { flexDirection: 'column', alignItems: 'center' },
+  mark: { width: 24, height: 24, flexShrink: 0, borderRadius: radius.full },
+  muted: { backgroundColor: 'hsl(var(--muted))', color: colors.secondaryLabel },
+  dBg: { backgroundColor: `color-mix(in oklab, ${colors.destructive} 10%, transparent)` },
+  dFg: { color: colors.destructive },
+  iFill: { width: '100%', height: '100%', flexShrink: 0 },
+  min0: { minWidth: 0 },
+  title: { margin: 0, fontSize: 12, lineHeight: '16px', fontWeight: 500, color: colors.label },
+  t11: { fontSize: 11, lineHeight: 1.375 },
+  detail: { margin: 0, marginTop: 2, color: colors.secondaryLabel },
+  diag: { marginTop: 8, overflowWrap: 'break-word', borderRadius: 6, textAlign: 'left' },
+  dPad: { paddingInline: 8, paddingBlock: 6 },
+  div: { marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopStyle: 'solid' },
+  divC: { borderTopColor: colors.separator },
+  facts: { margin: 0, padding: 0, listStyle: 'none', color: colors.secondaryLabel },
+  fRow: { marginBottom: space[1] },
+  acts: { display: 'flex', gap: 6, justifyContent: 'flex-end' },
+  actsC: { justifyContent: 'center' },
+  ph: { flex: 1, minHeight: 0, paddingInline: 24, paddingBlock: 32 },
 });
 
 export type PreviewConnectionStatusProps = {
   local: boolean;
   connection?: PreviewConnection;
   checking?: boolean;
-  /** True when a background status check timed out while the current preview page stays visible. */
   unconfirmed?: boolean;
   busy?: boolean;
   unavailableReason?: string;
   error?: string | null;
   remoteMachineName?: string;
   hasShareUrl?: boolean;
+  hidePopoverActions?: boolean;
   onRestore?: () => void;
-  /** Direct one-click regenerate action shown in the address bar when expired/unavailable. */
-  onRegenerate?: () => void;
   onStopSharing?: () => void;
   onStopAndKillProcess?: () => void;
 };
 
-type PreviewStatusKind =
-  | 'local'
-  | 'active'
-  | 'connecting'
-  | 'checking'
-  | 'unconfirmed'
-  | 'expired'
-  | 'closed'
-  | 'failed'
-  | 'unavailable'
-  | 'inactive';
+type Icon = ComponentType<{ size?: number; className?: string; 'aria-hidden'?: boolean }>;
+type Entry = readonly [Icon | null, string, string];
+const CFG = {
+  local: [Monitor, 'Local direct', 'Direct preview on this machine.'],
+  active: [RadioTower, 'Preview connected', 'Connected through a remote share link.'],
+  connecting: [
+    null,
+    'Creating preview link…',
+    'Opening a remote share link for this localhost target.',
+  ],
+  checking: [null, 'Checking preview link…', 'Verifying the preview link in the background.'],
+  unconfirmed: [
+    TriangleAlert,
+    'Unable to confirm connection right now',
+    'Connection check timed out. Keeping the current page open.',
+  ],
+  expired: [
+    TimerOff,
+    'Preview link expired',
+    'Closed after 1 hour idle. The address is preserved.',
+  ],
+  closed: [Link2Off, 'Preview stopped', 'Remote sharing was stopped.'],
+  failed: [TriangleAlert, 'Preview unavailable', 'Remote sharing is unavailable.'],
+  unavailable: [TriangleAlert, 'Preview unavailable', 'Remote sharing is unavailable.'],
+  inactive: [CloudOff, 'Not shared', 'Remote sharing is not open.'],
+} satisfies Record<string, Entry>;
+type Kind = keyof typeof CFG;
+const IB = { type: 'button', variant: 'ghost', size: 'mini', icon: true } as const;
 
-type PreviewStatusPresentation = {
-  kind: PreviewStatusKind;
-  title: string;
-  detail: string;
-  diagnostic: string | null;
-  facts: string[];
-  restoreLabel: string;
-  restoreDisabled: boolean;
-  showRestore: boolean;
-  showInlineRegenerate: boolean;
-  showStopSharing: boolean;
-  hasShareUrl: boolean;
-  busy: boolean;
-  onRestore?: () => void;
-  onRegenerate?: () => void;
-  onStopSharing?: () => void;
-  onStopAndKillProcess?: () => void;
+export const getPreviewDiagnostic = (
+  p?: Pick<PreviewConnectionStatusProps, 'unavailableReason' | 'error' | 'connection'>
+): string | null => p?.unavailableReason ?? p?.error ?? p?.connection?.error?.message ?? null;
+function resolveKind(p: PreviewConnectionStatusProps): Kind {
+  if (p.busy || p.connection?.status === 'creating') return 'connecting';
+  if (p.checking) return 'checking';
+  if (p.unavailableReason) return 'unavailable';
+  const st = p.connection?.status;
+  if (st === 'closed' && p.connection?.closedReason === 'idle_timeout') return 'expired';
+  if (st === 'failed' || (Boolean(p.error) && !p.unconfirmed)) return 'failed';
+  if (p.unconfirmed) return 'unconfirmed';
+  return st === 'closed' || st === 'active' ? st : p.local ? 'local' : 'inactive';
+}
+const glyph = (kind: Kind, fill = false) => {
+  const I = CFG[kind][0];
+  return I ? (
+    <I {...(fill ? stylex.props(s.iFill) : { size: 14 })} aria-hidden />
+  ) : (
+    <Spinner label={null} diameter={fill ? '100%' : 'calc(var(--spacing) * 3.5)'} />
+  );
 };
+const Tip = ({ label, render }: { label: string; render: ReactElement }) => (
+  <Tooltip.Root>
+    <Tooltip.Trigger render={render} />
+    <Tooltip.Content side="bottom">{label}</Tooltip.Content>
+  </Tooltip.Root>
+);
+const isRebuild = (k: Kind) =>
+  k === 'expired' || k === 'closed' || k === 'failed' || k === 'inactive';
 
-function usePreviewStatusPresentation({
-  local,
-  connection,
-  checking,
-  unconfirmed,
-  busy,
-  unavailableReason,
-  error,
-  remoteMachineName,
-  hasShareUrl,
-  onRestore,
-  onRegenerate,
-  onStopSharing,
-  onStopAndKillProcess,
-}: PreviewConnectionStatusProps): PreviewStatusPresentation {
+function StatusBody(p: PreviewConnectionStatusProps & { centered?: boolean; hideFacts?: boolean }) {
+  const { centered, hideFacts, hidePopoverActions: hideActions } = p;
   const { t } = useTranslation();
-  const expired = connection?.status === 'closed' && connection.closedReason === 'idle_timeout';
-  const failed = connection?.status === 'failed' || (Boolean(error) && !unconfirmed);
-  const kind: PreviewStatusKind =
-    busy || connection?.status === 'creating'
-      ? 'connecting'
-      : checking
-        ? 'checking'
-        : unavailableReason
-          ? 'unavailable'
-          : expired
-            ? 'expired'
-            : failed
-              ? 'failed'
-              : unconfirmed
-                ? 'unconfirmed'
-                : connection?.status === 'closed'
-                  ? 'closed'
-                  : connection?.status === 'active'
-                    ? 'active'
-                    : local
-                      ? 'local'
-                      : 'inactive';
-
-  const title =
-    kind === 'local'
-      ? t('sessions.browser.connection.local', 'Local direct')
-      : kind === 'active'
-        ? t('sessions.browser.connection.active', 'Preview connected')
-        : kind === 'connecting'
-          ? t('sessions.browser.connection.connecting', 'Creating preview link…')
-          : kind === 'checking'
-            ? t('sessions.browser.connection.checking', 'Checking preview link…')
-            : kind === 'unconfirmed'
-              ? t(
-                  'sessions.browser.connection.unconfirmed',
-                  'Unable to confirm connection right now'
-                )
-              : kind === 'expired'
-                ? t('sessions.browser.connection.expired', 'Preview link expired')
-                : kind === 'closed'
-                  ? t('sessions.browser.connection.closed', 'Preview stopped')
-                  : kind === 'failed'
-                    ? t('sessions.browser.connection.failed', 'Preview unavailable')
-                    : kind === 'unavailable'
-                      ? t('sessions.browser.connection.unavailable', 'Preview unavailable')
-                      : t('sessions.browser.connection.inactive', 'Not shared');
-
-  const localUnavailableDetail = t(
-    'sessions.browser.connection.localUnavailableDetail',
-    'Local viewing continues; remote sharing is unavailable.'
-  );
-  const detail =
-    kind === 'local'
-      ? t('sessions.browser.connection.localDetail', 'Direct preview on this machine.')
-      : kind === 'active'
-        ? local
-          ? t(
-              'sessions.browser.connection.localSharingDetail',
-              'Direct locally; remote sharing is on.'
-            )
-          : t('sessions.browser.connection.activeDetail', 'Connected through a remote share link.')
-        : kind === 'connecting'
-          ? t(
-              'sessions.browser.connection.creatingDetail',
-              'Opening a remote share link for this localhost target.'
-            )
-          : kind === 'checking'
-            ? t(
-                'sessions.browser.connection.checkingDetail',
-                'Verifying the preview link in the background.'
-              )
-            : kind === 'unconfirmed'
-              ? t(
-                  'sessions.browser.connection.unconfirmedDetail',
-                  'Connection check timed out. Keeping the current page open.'
-                )
-              : kind === 'expired'
-                ? local
-                  ? localUnavailableDetail
-                  : t(
-                      'sessions.browser.connection.expiredDetail',
-                      'Closed after 1 hour idle. The address is preserved.'
-                    )
-                : kind === 'closed'
-                  ? local
-                    ? localUnavailableDetail
-                    : t('sessions.browser.connection.closedDetail', 'Remote sharing was stopped.')
-                  : kind === 'failed' || kind === 'unavailable'
-                    ? local
-                      ? localUnavailableDetail
-                      : t(
-                          'sessions.browser.connection.failedDetail',
-                          'Remote sharing is unavailable.'
-                        )
-                    : local
-                      ? t(
-                          'sessions.browser.connection.localDetail',
-                          'Direct preview on this machine.'
-                        )
-                      : t(
-                          'sessions.browser.connection.inactiveDetail',
-                          'Remote sharing is not open.'
-                        );
-
-  // A reason (archive, ownership, machine offline) is more actionable than a
-  // transport error, so it stays the visible diagnostic when both are present.
-  const diagnostic = unavailableReason ?? error ?? connection?.error?.message ?? null;
+  const kind = resolveKind(p);
+  const danger = kind === 'failed' || kind === 'unavailable';
+  const [, titleFb, defFb] = CFG[kind] as Entry;
+  const defKey =
+    kind === 'connecting'
+      ? 'creatingDetail'
+      : kind === 'unavailable'
+        ? 'failedDetail'
+        : `${kind}Detail`;
+  const [dKey, dFb] = !p.local
+    ? [defKey, defFb]
+    : kind === 'active'
+      ? ['localSharingDetail', 'Direct locally; remote sharing is on.']
+      : kind === 'inactive'
+        ? ['localDetail', CFG.local[2]]
+        : kind === 'expired' || kind === 'closed' || danger
+          ? ['localUnavailableDetail', 'Local viewing continues; remote sharing is unavailable.']
+          : [defKey, defFb];
+  const diag = getPreviewDiagnostic(p);
   const facts: string[] = [];
-  if (remoteMachineName) {
-    facts.push(
-      t('sessions.browser.connection.machineRelation', 'Remote machine: {{machine}}', {
-        machine: remoteMachineName,
-      })
-    );
-    facts.push(
-      t(
-        'sessions.browser.connection.enterConsent',
-        'Enter authorizes this localhost target. Anyone with the link can access it.'
-      )
-    );
-  } else if (hasShareUrl) {
-    facts.push(
-      t('sessions.browser.connection.linkAccess', 'Anyone with the link can access this preview.')
-    );
+  if (!hideFacts) {
+    if (p.remoteMachineName) {
+      facts.push(
+        t('sessions.browser.connection.machineRelation', 'Remote machine: {{machine}}', {
+          machine: p.remoteMachineName,
+        }),
+        t(
+          'sessions.browser.connection.enterConsent',
+          'Enter authorizes this localhost target. Anyone with the link can access it.'
+        )
+      );
+    } else if (p.hasShareUrl) {
+      facts.push(
+        t('sessions.browser.connection.linkAccess', 'Anyone with the link can access this preview.')
+      );
+    }
+    if (p.remoteMachineName || p.hasShareUrl)
+      facts.push(t('sessions.browser.connection.idlePolicy', 'Closes after 1 hour idle.'));
   }
-  if (remoteMachineName || hasShareUrl) {
-    facts.push(t('sessions.browser.connection.idlePolicy', 'Closes after 1 hour idle.'));
-  }
-
-  const needsRebuild =
-    kind === 'expired' || kind === 'closed' || kind === 'failed' || kind === 'inactive';
   const showRestore =
-    Boolean(onRestore) && (needsRebuild || kind === 'unavailable' || kind === 'unconfirmed');
-  const showInlineRegenerate = !local && Boolean(onRegenerate) && needsRebuild;
-  const showStopSharing = Boolean(
-    onStopSharing && ((hasShareUrl && kind === 'active') || (local && kind === 'local'))
-  );
-  const restoreLabel =
-    connection?.closedReason === 'revoked'
+    !hideActions &&
+    Boolean(p.onRestore && (isRebuild(kind) || kind === 'unavailable' || kind === 'unconfirmed'));
+  const showStop =
+    !hideActions &&
+    Boolean(
+      p.onStopSharing && ((p.hasShareUrl && kind === 'active') || (p.local && kind === 'local'))
+    );
+  const pStop = p.hasShareUrl
+    ? t('sessions.browser.stopSharing', 'Stop sharing')
+    : t('sessions.browser.stopPreview', 'Close preview');
+  const oStop = p.hasShareUrl
+    ? t('sessions.browser.disconnectRemoteOnly', 'Stop remote preview only')
+    : t('sessions.browser.disconnectPreviewOnly', 'Close preview only');
+  const tStop = t('sessions.browser.disconnectAndStopProcess', 'Close preview and stop server');
+  const mAria = t('sessions.browser.disconnectOptions', 'Preview disconnect options');
+  const rLabel =
+    p.connection?.closedReason === 'revoked'
       ? t('sessions.browser.connection.reopen', 'Reopen preview')
       : t('sessions.browser.connection.restore', 'Restore preview');
-
-  return {
-    kind,
-    title,
-    detail,
-    diagnostic,
-    facts,
-    restoreLabel,
-    restoreDisabled: Boolean(busy || checking || unavailableReason),
-    showRestore,
-    showInlineRegenerate,
-    showStopSharing,
-    hasShareUrl: Boolean(hasShareUrl),
-    busy: Boolean(busy),
-    onRestore,
-    onRegenerate,
-    onStopSharing,
-    onStopAndKillProcess,
-  };
-}
-
-function StatusGlyph({ kind, fill = false }: { kind: PreviewStatusKind; fill?: boolean }) {
-  const glyphStyle = stylex.props(fill ? styles.statusIconFill : styles.statusIcon);
-  if (kind === 'connecting' || kind === 'checking') {
-    return <Spinner label={null} diameter={fill ? '100%' : 'calc(var(--spacing) * 3.5)'} />;
-  }
-  if (kind === 'local') return <Monitor {...glyphStyle} aria-hidden />;
-  if (kind === 'active') return <RadioTower {...glyphStyle} aria-hidden />;
-  if (kind === 'expired') return <TimerOff {...glyphStyle} aria-hidden />;
-  if (kind === 'closed') return <Link2Off {...glyphStyle} aria-hidden />;
-  if (kind === 'failed' || kind === 'unavailable' || kind === 'unconfirmed')
-    return <TriangleAlert {...glyphStyle} aria-hidden />;
-  return <CloudOff {...glyphStyle} aria-hidden />;
-}
-
-function PreviewStatusContent({
-  presentation,
-  centered = false,
-  showFacts = true,
-}: {
-  presentation: PreviewStatusPresentation;
-  centered?: boolean;
-  showFacts?: boolean;
-}) {
-  const { t } = useTranslation();
-  const {
-    kind,
-    title,
-    detail,
-    diagnostic,
-    facts,
-    restoreLabel,
-    restoreDisabled,
-    showRestore,
-    showStopSharing,
-    hasShareUrl,
-    busy,
-    onRestore,
-    onStopSharing,
-    onStopAndKillProcess,
-  } = presentation;
-
-  const contentStyle = stylex.props(styles.content, centered && styles.centeredContent);
-  const headingStyle = stylex.props(styles.headingRow, centered && styles.centeredHeadingRow);
-  const actionsStyle = stylex.props(
-    styles.actions,
-    centered ? styles.centeredActions : styles.trailingActions
-  );
   return (
-    <div {...contentStyle}>
-      <div {...headingStyle}>
-        <span
-          {...stylex.props(
-            styles.statusMark,
-            (kind === 'failed' || kind === 'unavailable') && styles.statusMarkDanger
-          )}
-        >
-          <StatusGlyph kind={kind} />
+    <div {...stylex.props(s.full, centered && s.ctr, centered && s.ctrBody)}>
+      <div {...stylex.props(s.head, centered && s.headCtr)}>
+        <span {...stylex.props(s.ctr, s.mark, danger ? [s.dBg, s.dFg] : s.muted)}>
+          {glyph(kind)}
         </span>
-        <div {...stylex.props(styles.statusText)}>
-          <p {...stylex.props(styles.title)}>{title}</p>
-          <p {...stylex.props(styles.detail)}>{detail}</p>
+        <div {...stylex.props(s.min0)}>
+          <p {...stylex.props(s.title)}>{t(`sessions.browser.connection.${kind}`, titleFb)}</p>
+          <p {...stylex.props(s.t11, s.detail)}>{t(`sessions.browser.connection.${dKey}`, dFb)}</p>
         </div>
       </div>
-      {diagnostic ? <p {...stylex.props(styles.diagnostic)}>{diagnostic}</p> : null}
-      {showFacts && facts.length > 0 ? (
-        <ul {...stylex.props(styles.facts)}>
-          {facts.map((fact, index) => (
-            <li key={fact} {...stylex.props(index < facts.length - 1 && styles.factRow)}>
-              {fact}
+      {diag && <p {...stylex.props(s.full, s.t11, s.dBg, s.dFg, s.diag, s.dPad)}>{diag}</p>}
+      {facts.length > 0 && (
+        <ul {...stylex.props(s.full, s.div, s.divC, s.t11, s.facts)}>
+          {facts.map((f, i) => (
+            <li key={f} {...stylex.props(i < facts.length - 1 && s.fRow)}>
+              {f}
             </li>
           ))}
         </ul>
-      ) : null}
-      {showRestore || showStopSharing ? (
-        <div {...actionsStyle}>
-          {showStopSharing && onStopSharing ? (
+      )}
+      {(showRestore || showStop) && (
+        <div {...stylex.props(s.full, s.div, s.divC, s.acts, centered && s.actsC)}>
+          {showStop && p.onStopSharing && (
             <PreviewDisconnectButton
               size="mini"
-              primaryLabel={
-                hasShareUrl
-                  ? t('sessions.browser.stopSharing', 'Stop sharing')
-                  : t('sessions.browser.stopPreview', 'Close preview')
-              }
-              menuAriaLabel={t('sessions.browser.disconnectOptions', 'Preview disconnect options')}
-              disconnectOnlyLabel={
-                hasShareUrl
-                  ? t('sessions.browser.disconnectRemoteOnly', 'Stop remote preview only')
-                  : t('sessions.browser.disconnectPreviewOnly', 'Close preview only')
-              }
-              disconnectAndTerminateLabel={t(
-                'sessions.browser.disconnectAndStopProcess',
-                'Close preview and stop server'
-              )}
-              disabled={busy}
-              onDisconnectOnly={onStopSharing}
-              onDisconnectAndTerminate={onStopAndKillProcess}
+              primaryLabel={pStop}
+              menuAriaLabel={mAria}
+              disconnectOnlyLabel={oStop}
+              disconnectAndTerminateLabel={tStop}
+              disabled={Boolean(p.busy)}
+              onDisconnectOnly={p.onStopSharing}
+              onDisconnectAndTerminate={p.onStopAndKillProcess}
             />
-          ) : null}
-          {showRestore ? (
+          )}
+          {showRestore && (
             <Button
               type="button"
               variant="secondary"
               size="mini"
-              disabled={restoreDisabled}
-              onClick={onRestore}
+              disabled={Boolean(p.busy || p.checking || p.unavailableReason)}
+              onClick={p.onRestore}
             >
-              {restoreLabel}
+              {rLabel}
             </Button>
-          ) : null}
+          )}
         </div>
-      ) : null}
+      )}
     </div>
   );
 }
 
-/** One address-bar status control: distinct icon, accessible name, hover label and compact details popover. */
-export function PreviewConnectionStatus(props: PreviewConnectionStatusProps) {
+export function PreviewConnectionStatus(p: PreviewConnectionStatusProps) {
   const { t } = useTranslation();
-  const presentation = usePreviewStatusPresentation(props);
-  const accessibleName = t(
-    'sessions.browser.connection.statusLabel',
-    'Preview status: {{status}}',
-    { status: presentation.title }
+  const kind = resolveKind(p);
+  const danger = kind === 'failed' || kind === 'unavailable';
+  const title = t(`sessions.browser.connection.${kind}`, CFG[kind][1]);
+  const statusLabel = t('sessions.browser.connection.statusLabel', 'Preview status: {{status}}', {
+    status: title,
+  });
+  const regenLabel = t('sessions.browser.connection.regenerateLink', 'Regenerate preview link');
+  const regenBtn = (
+    <Button
+      {...IB}
+      disabled={Boolean(p.busy || p.unavailableReason)}
+      data-testid="preview-regenerate-button"
+      aria-label={regenLabel}
+      onClick={p.onRestore}
+    >
+      <RefreshCw {...stylex.props(s.iFill)} aria-hidden />
+    </Button>
   );
-  const regenerateLabel = t(
-    'sessions.browser.connection.regenerateLink',
-    'Regenerate preview link'
+  const statusBtn = (
+    <Button
+      {...IB}
+      tone={danger ? 'destructive' : 'neutral'}
+      data-testid="preview-status-trigger"
+      aria-label={statusLabel}
+    >
+      {glyph(kind, true)}
+    </Button>
   );
-
   return (
     <Tooltip.Provider delay={250}>
-      <div {...stylex.props(styles.triggerGroup)}>
-        {presentation.showInlineRegenerate ? (
-          <Tooltip.Root>
-            <Tooltip.Trigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="mini"
-                  icon
-                  disabled={Boolean(props.busy || props.unavailableReason)}
-                  data-testid="preview-regenerate-button"
-                  aria-label={regenerateLabel}
-                  onClick={presentation.onRegenerate}
-                >
-                  <RefreshCw {...stylex.props(styles.statusIconFill)} aria-hidden />
-                </Button>
-              }
-            />
-            <Tooltip.Content side="bottom">{regenerateLabel}</Tooltip.Content>
-          </Tooltip.Root>
-        ) : null}
+      <div {...stylex.props(s.group)}>
+        {!p.local && Boolean(p.onRestore) && isRebuild(kind) && (
+          <Tip label={regenLabel} render={regenBtn} />
+        )}
         <Popover.Root>
-          <Tooltip.Root>
-            <Tooltip.Trigger
-              render={
-                <Popover.Trigger
-                  render={
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="mini"
-                      icon
-                      tone={
-                        presentation.kind === 'failed' || presentation.kind === 'unavailable'
-                          ? 'destructive'
-                          : 'neutral'
-                      }
-                      data-testid="preview-status-trigger"
-                      aria-label={accessibleName}
-                    >
-                      <StatusGlyph kind={presentation.kind} fill />
-                    </Button>
-                  }
-                />
-              }
-            />
-            <Tooltip.Content side="bottom">{presentation.title}</Tooltip.Content>
-          </Tooltip.Root>
+          <Tip label={title} render={<Popover.Trigger render={statusBtn} />} />
           <Popover.Content align="end" sideOffset={6} width="calc(var(--spacing) * 72)">
-            <Popover.Title visuallyHidden>{accessibleName}</Popover.Title>
-            <PreviewStatusContent presentation={presentation} />
+            <Popover.Title visuallyHidden>{statusLabel}</Popover.Title>
+            <StatusBody {...p} />
           </Popover.Content>
         </Popover.Root>
       </div>
@@ -532,12 +276,8 @@ export function PreviewConnectionStatus(props: PreviewConnectionStatusProps) {
   );
 }
 
-/** Full-size reason/recovery surface for when remote content is not mounted. */
-export function PreviewConnectionPlaceholder(props: PreviewConnectionStatusProps) {
-  const presentation = usePreviewStatusPresentation(props);
-  return (
-    <div role="status" aria-live="polite" {...stylex.props(styles.placeholder)}>
-      <PreviewStatusContent presentation={presentation} centered showFacts={false} />
-    </div>
-  );
-}
+export const PreviewConnectionPlaceholder = (p: PreviewConnectionStatusProps) => (
+  <div role="status" aria-live="polite" {...stylex.props(s.ctr, s.ph)}>
+    <StatusBody {...p} hidePopoverActions={false} centered hideFacts />
+  </div>
+);

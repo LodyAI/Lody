@@ -115,6 +115,7 @@ mac:
   notarize: true
   artifactName: LodyOSS-${version}-${arch}.${ext}
 dmg:
+  format: ULFO
   artifactName: LodyOSS-${version}-${arch}.${ext}
   writeUpdateInfo: false
 linux:

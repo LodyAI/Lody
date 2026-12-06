@@ -15,7 +15,7 @@ The `LODY-SHORTCUT-001` smoke run failed after `Meta+K` opened the palette: its 
 
 `CommandPaletteView` now handles Escape on `Dialog.Content` in the React capture phase and closes through its existing controlled callback. The CI screenshot shows focus on the popup surface, not inside the cmdk subtree, so a handler on cmdk's root cannot receive the key event. The popup boundary handles the event regardless of which descendant or the popup itself has focus. The shared IME predicate leaves Escape available to cancel composition. The dialog continues to provide focus management and other dismissal behavior.
 
-The behavior is recorded in the [sidebar search Spec](../../../../specs/sidebar-search.md), which remains draft because this change has no human approval. The regression test asserts the visible input remains during composition and disappears after a normal Escape.
+The behavior is recorded in the sidebar search Spec, which remains draft because this change has no human approval. The regression test asserts the visible input remains during composition and disappears after a normal Escape.
 
 ## Verification limits
 

@@ -13,7 +13,7 @@ daemon 循环仍会继续运行。只删开关会留下不可见的自动化，�
 因此此次移除 UI、daemon 循环、reviewer MCP 工具以及共享的 review policy/run 实现。
 保留历史数据，旧指针不再生效，手动 PR 操作继续使用共享 prompt。
 
-预期行为记录于 [移除草稿](../../../../specs/review-agent-retirement.zh.md)。
+预期行为记录于 移除草稿。
 Fleet 不再组装 review scheduler 或 credential resolver。会话菜单、Provider 设置、
 实验偏好、翻译和 stories 均去掉审查入口。被删除的 engine 测试只覆盖已移除的行为，
 同时删除原有的源码结构开关测试。MCP 目录和会话菜单测试覆盖入口消失；

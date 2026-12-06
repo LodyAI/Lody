@@ -59,7 +59,13 @@ const historyEntriesSchema = z.array(
 const querySnapshotSchema = z
   .object({
     token: z.string().regex(/^[a-f0-9]{64}$/),
-    rows: z.array(z.record(z.string(), z.unknown())),
+    rows: z.array(
+      z
+        .object({
+          items: z.array(z.record(z.string(), z.unknown())).default([]),
+        })
+        .passthrough()
+    ),
   })
   .strict();
 const transcriptResultSchema = z
@@ -94,6 +100,7 @@ const replayResultSchema = z
         thinkingOmitted: z.boolean(),
         pathsCount: z.number().int().nonnegative(),
         messagesIncluded: z.number().int().nonnegative(),
+        messagesOmitted: z.number().int().nonnegative().optional(),
       })
       .strict(),
     noticeMeta: ResumeFromExternalChatHistoryMetaSchema,
@@ -380,7 +387,12 @@ export function createRoostRpcSessionServices(
             const value = transcriptResultSchema.parse(
               await readResult<unknown>({ kind: 'readTranscript', limit, reverse })
             );
-            return { ...value, entries: value.entries as SessionHistoryInput[] };
+            return {
+              total: value.total,
+              hasMore: value.total > value.positions.length,
+              positions: value.positions,
+              entries: value.entries as SessionHistoryInput[],
+            };
           },
         }
       : {}),

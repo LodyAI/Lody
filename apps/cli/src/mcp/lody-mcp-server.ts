@@ -255,7 +255,11 @@ import {
 } from '@/mcp/session-history-handler';
 import type { SessionWithdrawInputResponse } from '@lody/shared/local-machine-rpc';
 import { buildChainDepthNotice } from '@/orchestration/coordinator-model';
-import { createSessionBackend } from '@/session/session-backend';
+import {
+  createSessionBackend,
+  openSessionReadPort,
+  type SessionReadPort,
+} from '@/session/session-backend';
 import { version as cliVersion } from '@/pkg';
 import {
   configureWorkspaceMcpServer,
@@ -2562,18 +2566,30 @@ const REMOTE_SESSION_HISTORY_SYNC_WAIT_MS = 8_000;
  * Reads another Machine's Session doc without keeping its cloud room joined.
  * This Machine's own Sessions keep the shared cached doc that execution uses.
  */
+/**
+ * Reads one Session for MCP. An idle native Session of this machine is read
+ * from the engine without a replica, so status and history reads over many
+ * Sessions neither load nor retain their documents; otherwise the cached or
+ * opened replica (or another machine's transient read) serves it.
+ */
 const readSessionDocForMcp = async <T>(
   manager: LoroDocumentManager,
   session: SessionMeta,
   localMachineId: string,
-  read: (sessionDoc: SessionDocument) => Promise<T>,
+  read: (session: SessionReadPort) => Promise<T>,
   remoteSyncTimeoutMs: number
-): Promise<T> =>
-  session.machineId === localMachineId
-    ? await read(await manager.getOrCreateSessionDoc(session.id))
-    : await manager.readSessionDocTransiently(session.id, read, { remoteSyncTimeoutMs });
+): Promise<T> => {
+  if (session.machineId !== localMachineId)
+    return await manager.readSessionDocTransiently(
+      session.id,
+      async (sessionDoc) => await read(await createSessionBackend(sessionDoc, session)),
+      { remoteSyncTimeoutMs }
+    );
+  return await read(await openSessionReadPort(manager, session.id, session));
+};
 
 const FAILURE_DIRECTORY_SCAN_ROWS = 64;
+/** Status reads this many trailing rows: the failure scan's window plus margin. */
 const FAILURE_NOTICE_SCAN_ROWS = 16;
 
 /**
@@ -2582,7 +2598,7 @@ const FAILURE_NOTICE_SCAN_ROWS = 16;
  * notice window, never the full transcript or another Session.
  */
 const readLastTurnFailure = async (
-  backend: Awaited<ReturnType<typeof createSessionBackend>>,
+  backend: SessionReadPort,
   directory: readonly import('@lody/shared/session-data').SessionDirectoryRow[]
 ): Promise<LodyTurnFailure | undefined> => {
   const start = Math.max(0, directory.length - FAILURE_DIRECTORY_SCAN_ROWS);
@@ -2641,8 +2657,7 @@ const readSessionExecutionSnapshot = async (
     manager,
     session,
     localMachineId,
-    async (sessionDoc) => {
-      const backend = await createSessionBackend(sessionDoc, session);
+    async (backend) => {
       const [directory, queue] = await Promise.all([
         backend.history.readLatestDirectoryPage
           ? backend.history.readLatestDirectoryPage(MAX_QUEUE_LIST_ROWS).then((page) => page.rows)
@@ -3209,8 +3224,7 @@ const buildSessionHistory = async (
         manager,
         session,
         auth.machineId,
-        async (sessionDoc) => {
-          const backend = await createSessionBackend(sessionDoc, session);
+        async (backend) => {
           if (input.turnId !== undefined)
             return await readSessionHistoryTurn({
               sessionId,
@@ -4643,10 +4657,8 @@ const appendQuotedMessages = async (
             manager,
             source,
             machineId as MachineId,
-            async (sessionDoc) => {
-              const read = await (
-                await createSessionBackend(sessionDoc, source)
-              ).history.readTurn(quote.messageId);
+            async (backend) => {
+              const read = await backend.history.readTurn(quote.messageId);
               return read.state === 'ready' ? read.turn : undefined;
             },
             REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
@@ -5145,10 +5157,8 @@ const readDelegatedAttachmentTurn = async (
       manager,
       targetMeta,
       callerMachineId,
-      async (sessionDoc) => {
-        const read = await (
-          await createSessionBackend(sessionDoc, targetMeta)
-        ).history.readTurn(turnId);
+      async (sessionRead) => {
+        const read = await sessionRead.history.readTurn(turnId);
         return read.state === 'ready' ? read.turn : undefined;
       },
       REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
@@ -5175,8 +5185,8 @@ const listQueuedSessionInputs = async (
     manager,
     session,
     machineId as MachineId,
-    async (sessionDoc) => {
-      const history = (await createSessionBackend(sessionDoc, session)).history;
+    async (backend) => {
+      const history = backend.history;
       const rows = history.readLatestDirectoryPage
         ? (await history.readLatestDirectoryPage(MAX_QUEUE_LIST_ROWS)).rows
         : await (async () => {

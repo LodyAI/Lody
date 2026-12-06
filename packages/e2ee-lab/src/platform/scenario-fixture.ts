@@ -273,6 +273,7 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
   );
   const control = yield* makeLabControlGateway({
     quotaPath: join(directory, 'ledger-quota.sqlite'),
+    snapshotPath: join(directory, 'checkpoint-snapshots.sqlite'),
     genesis: genesis.genesis,
     budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
     checkpoint: () => Effect.sync(() => point()),

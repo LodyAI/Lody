@@ -473,6 +473,18 @@ export function createE2eeContent(input: {
           input.runtime.signScheduleDeclaration!(input.workspaceId, document, manualRunKey)
         );
       },
+      signForkClaimResolution: (args: {
+        readonly targetMachineDeviceIdHex: string;
+        readonly conflictSignerDeviceIdHex: string;
+        readonly conflictPosition: number;
+        readonly localHeadHex: string;
+        readonly claimedHeadHex: string;
+        readonly requestIdHex?: string;
+      }) => {
+        if (!input.runtime.signForkClaimResolution)
+          return Promise.reject(new Error('e2ee_rpc_unavailable'));
+        return withinContent(() => input.runtime.signForkClaimResolution!(input.workspaceId, args));
+      },
       acceptDispatchResponse: (
         machineId: string,
         args: import('@lody/shared/e2ee-rpc').E2eeDispatchInput,

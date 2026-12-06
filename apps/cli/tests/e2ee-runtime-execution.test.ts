@@ -61,6 +61,7 @@ import {
   extendLedger,
   hashRecordBytes,
   signExecutionIntent,
+  signForkClaimResolution,
 } from '@lody/e2ee-core/protocol';
 import {
   prepareDeviceAdmission,
@@ -3827,5 +3828,1697 @@ describe('encrypted Inbox result continuation authority', () => {
         ).toBe('claimed');
       })
     )
+  );
+});
+
+describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () => {
+  const withDirectory = <A, E>(body: (directory: string) => Effect.Effect<A, E>) =>
+    Effect.scoped(
+      Effect.acquireRelease(
+        Effect.promise(() => mkdtemp(join(tmpdir(), 'lody-cli-e2ee-fork-'))),
+        (path) => Effect.promise(() => rm(path, { recursive: true, force: true }))
+      ).pipe(Effect.flatMap(body))
+    );
+
+  effectIt.effect(
+    'catches up behind claims, halts only on owner-membership conflicts, verifies §8.2 history, and resolves per-tuple idempotently',
+    () =>
+      withDirectory((directory) =>
+        Effect.gen(function* () {
+          const { fixture, runtime, io, device } = yield* executionFixture(directory);
+          const forkJournal = lazyExecutionJournal(
+            join(directory, 'fork-claims.sqlite'),
+            () => io.wall
+          );
+          let haltCallbacks = 0;
+          const baseClock = yield* Clock.Clock;
+          const clock: Clock.Clock = {
+            currentTimeMillisUnsafe: () => io.wall,
+            currentTimeMillis: Effect.sync(() => io.wall),
+            currentTimeNanosUnsafe: () => BigInt(io.wall) * 1_000_000n,
+            currentTimeNanos: Effect.sync(() => BigInt(io.wall) * 1_000_000n),
+            monotonicTimeNanosUnsafe: () => BigInt(io.monotonic) * 1_000_000n,
+            monotonicTimeNanos: Effect.sync(() => BigInt(io.monotonic) * 1_000_000n),
+            sleep: (duration) => baseClock.sleep(duration),
+          };
+          const auth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime,
+            forkJournal,
+            onForkHalt: () => {
+              haltCallbacks += 1;
+            },
+            cloud: {
+              getHistory: async (input) => {
+                io.reads += 1;
+                if (io.offline) throw new Error('synthetic offline');
+                return io.respond(input);
+              },
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+
+          const memberCustody = yield* makeNodeE2eeCustody({
+            directory: join(directory, 'member'),
+            wrapper,
+          });
+          const otherMember = yield* memberCustody.prepareDevice();
+          const joinReq = yield* prepareJoinRequest({
+            genesis: fixture.genesis,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(71))),
+            userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(72))),
+            encryptionPublicKey: otherMember.enc,
+            expiresAt: null,
+            signer: otherMember,
+          });
+          const admitMemberRecord = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(fixture.current, fixture.owner.publicKey, {
+                _tag: 'AdmitMember',
+                membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(73))),
+                request: joinReq,
+              })
+            ),
+            fixture.owner
+          );
+          const nextPosition = fixture.records.length;
+          fixture.records.push(admitMemberRecord);
+          fixture.current = Result.getOrThrow(
+            extendLedger(fixture.current, [admitMemberRecord], {
+              length: fixture.records.length,
+              head: hashRecordBytes(admitMemberRecord),
+            })
+          );
+          const headAtNext = hashRecordBytes(admitMemberRecord);
+          io.respond = async () => page(fixture.records, nextPosition);
+
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)),
+              ledgerPosition: nextPosition,
+              ledgerHead: headAtNext,
+              evidence: Uint8Array.of(1),
+            })
+          ).toEqual({ status: 'match' });
+
+          io.respond = async () => page(fixture.records, fixture.records.length);
+
+          expect(yield* runtime.resolveVerifiedHistoricalHash(0)).toEqual({
+            status: 'verified',
+            hash: hashRecordBytes(fixture.records[0]!),
+          });
+          expect(yield* runtime.resolveVerifiedHistoricalHash(999)).toEqual({
+            status: 'missing',
+          });
+
+          const fakeHeadMember = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xb1)));
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)),
+              ledgerPosition: nextPosition,
+              ledgerHead: fakeHeadMember,
+              evidence: Uint8Array.of(2, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(haltCallbacks).toBe(0);
+          const ownerGrantBeforeHalt = yield* auth.authorizeExecution(
+            'workspace',
+            hex(fixture.owner.publicKey.toBytes())
+          );
+          expect(ownerGrantBeforeHalt._tag).toBe('Authorized');
+
+          const fakeHeadA = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xc1)));
+          const fakeHeadB = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xc2)));
+          const ownerDeviceId = Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId));
+          const machineDeviceId = Result.getOrThrow(Bytes.deviceId(device.deviceId));
+
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: fakeHeadA,
+              evidence: Uint8Array.of(3, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
+          expect(haltCallbacks).toBe(1);
+          if (ownerGrantBeforeHalt._tag === 'Authorized') {
+            expect(ownerGrantBeforeHalt.isCurrent?.()).toBe(false);
+          }
+
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: nextPosition,
+              ledgerHead: fakeHeadB,
+              evidence: Uint8Array.of(3, 2),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
+
+          expect(
+            yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes()))
+          ).toEqual({ _tag: 'Denied', reason: 'e2ee_fork_halted' });
+
+          const wrongSignerEnv = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: hashRecordBytes(fixture.records[0]!),
+            claimedHead: fakeHeadA,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(1))),
+            signer: otherMember.ledgerSigner,
+          });
+          expect(yield* auth.applyForkClaimResolution(wrongSignerEnv)).toEqual({
+            _tag: 'Rejected',
+            reason: 'not-authorized',
+          });
+
+          const machineSignerEnv = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: hashRecordBytes(fixture.records[0]!),
+            claimedHead: fakeHeadA,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(2))),
+            signer: device.ledgerSigner,
+          });
+          expect(yield* auth.applyForkClaimResolution(machineSignerEnv)).toEqual({
+            _tag: 'Rejected',
+            reason: 'not-authorized',
+          });
+
+          const wrongWorkspaceEnv = yield* signForkClaimResolution({
+            workspaceId: 'other-workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: hashRecordBytes(fixture.records[0]!),
+            claimedHead: fakeHeadA,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(3))),
+            signer: fixture.owner.ledgerSigner,
+          });
+          expect(yield* auth.applyForkClaimResolution(wrongWorkspaceEnv)).toEqual({
+            _tag: 'Rejected',
+            reason: 'target-mismatch',
+          });
+
+          const bomWorkspaceEnv = yield* signForkClaimResolution({
+            workspaceId: '\uFEFFworkspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: hashRecordBytes(fixture.records[0]!),
+            claimedHead: fakeHeadA,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(33))),
+            signer: fixture.owner.ledgerSigner,
+          });
+          expect(yield* auth.applyForkClaimResolution(bomWorkspaceEnv)).toEqual({
+            _tag: 'Rejected',
+            reason: 'target-mismatch',
+          });
+
+          const resolveA = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: hashRecordBytes(fixture.records[0]!),
+            claimedHead: fakeHeadA,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(4))),
+            signer: fixture.owner.ledgerSigner,
+          });
+          io.offline = true;
+          expect(yield* auth.applyForkClaimResolution(resolveA)).toEqual({
+            _tag: 'Rejected',
+            reason: 'unavailable',
+          });
+          io.offline = false;
+
+          expect(yield* auth.applyForkClaimResolution(resolveA)).toEqual({
+            _tag: 'Applied',
+            outcome: 'resolved',
+            pendingOwnerConflicts: 1,
+            resumed: false,
+          });
+          expect(
+            yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes()))
+          ).toEqual({ _tag: 'Denied', reason: 'e2ee_fork_halted' });
+
+          expect(yield* auth.applyForkClaimResolution(resolveA)).toEqual({
+            _tag: 'Applied',
+            outcome: 'already-resolved',
+            pendingOwnerConflicts: 1,
+            resumed: false,
+          });
+
+          const resolveB = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: nextPosition,
+            localHead: headAtNext,
+            claimedHead: fakeHeadB,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(5))),
+            signer: fixture.owner.ledgerSigner,
+          });
+          expect(yield* auth.applyForkClaimResolution(resolveB)).toEqual({
+            _tag: 'Applied',
+            outcome: 'resolved',
+            pendingOwnerConflicts: 0,
+            resumed: true,
+          });
+          expect(yield* auth.applyForkClaimResolution(resolveB)).toEqual({
+            _tag: 'Applied',
+            outcome: 'already-resolved',
+            pendingOwnerConflicts: 0,
+            resumed: false,
+          });
+          const unknownConflictEnv = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: hashRecordBytes(fixture.records[0]!),
+            claimedHead: Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xdf))),
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(6))),
+            signer: fixture.owner.ledgerSigner,
+          });
+          expect(yield* auth.applyForkClaimResolution(unknownConflictEnv)).toEqual({
+            _tag: 'Applied',
+            outcome: 'not-found',
+            pendingOwnerConflicts: 0,
+            resumed: false,
+          });
+          expect(
+            (yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes())))
+              ._tag
+          ).toBe('Authorized');
+
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: fakeHeadA,
+              evidence: Uint8Array.of(3, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: false });
+          expect(
+            (yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes())))
+              ._tag
+          ).toBe('Authorized');
+        })
+      )
+  );
+
+  effectIt.effect(
+    'refuses to halt on a revoked owner device claim and checks schedule execution authority before checking ledger claims',
+    () =>
+      withDirectory((directory) =>
+        Effect.gen(function* () {
+          const { fixture, runtime, io } = yield* executionFixture(directory);
+          const forkJournal = lazyExecutionJournal(
+            join(directory, 'fork-claims-revoked.sqlite'),
+            () => io.wall
+          );
+          const secondCustody = yield* makeNodeE2eeCustody({
+            directory: join(directory, 'second-owner'),
+            wrapper,
+          });
+          const secondOwner = yield* secondCustody.prepareDevice();
+          const secondAdmission = yield* prepareDeviceAdmission({
+            genesis: fixture.genesis,
+            membershipId: fixture.membershipId,
+            signer: secondOwner,
+            encryptionPublicKey: secondOwner.enc,
+            kind: 'personal',
+          });
+          const admitSecond = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(fixture.current, fixture.owner.publicKey, secondAdmission)
+            ),
+            fixture.owner
+          );
+          const admitStart = fixture.records.length;
+          fixture.records.push(admitSecond);
+          fixture.current = Result.getOrThrow(
+            extendLedger(fixture.current, [admitSecond], {
+              length: fixture.records.length,
+              head: hashRecordBytes(admitSecond),
+            })
+          );
+          yield* runtime.ingest(page(fixture.records, admitStart));
+          const revokeSecond = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(fixture.current, fixture.owner.publicKey, {
+                _tag: 'RevokeDevice',
+                target: Result.getOrThrow(Bytes.deviceId(secondOwner.deviceId)),
+              })
+            ),
+            fixture.owner
+          );
+          const revokeStart = fixture.records.length;
+          fixture.records.push(revokeSecond);
+          fixture.current = Result.getOrThrow(
+            extendLedger(fixture.current, [revokeSecond], {
+              length: fixture.records.length,
+              head: hashRecordBytes(revokeSecond),
+            })
+          );
+          io.respond = async () => page(fixture.records, revokeStart);
+
+          const baseClock = yield* Clock.Clock;
+          const clock: Clock.Clock = {
+            currentTimeMillisUnsafe: () => io.wall,
+            currentTimeMillis: Effect.sync(() => io.wall),
+            currentTimeNanosUnsafe: () => BigInt(io.wall) * 1_000_000n,
+            currentTimeNanos: Effect.sync(() => BigInt(io.wall) * 1_000_000n),
+            monotonicTimeNanosUnsafe: () => BigInt(io.monotonic) * 1_000_000n,
+            monotonicTimeNanos: Effect.sync(() => BigInt(io.monotonic) * 1_000_000n),
+            sleep: (duration) => baseClock.sleep(duration),
+          };
+          let halts = 0;
+          const auth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime,
+            forkJournal,
+            onForkHalt: () => {
+              halts += 1;
+            },
+            cloud: {
+              getHistory: async (input) => io.respond(input),
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+
+          const res = yield* auth.checkLedgerClaim({
+            signerDeviceId: Result.getOrThrow(Bytes.deviceId(secondOwner.deviceId)),
+            ledgerPosition: 0,
+            ledgerHead: Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xee))),
+            evidence: Uint8Array.of(9, 9),
+          });
+          expect(res).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(halts).toBe(0);
+          expect(
+            forkJournal().hasPendingOwnerForkConflict({
+              workspaceId: 'workspace',
+              genesis: hex(fixture.genesis.toBytes()),
+            })
+          ).toBe(false);
+          io.respond = async () => page(fixture.records, fixture.records.length);
+          expect(
+            (yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes())))
+              ._tag
+          ).toBe('Authorized');
+
+          const repo = yield* Effect.acquireRelease(
+            Effect.promise(() => LoroRepo.create({})),
+            (ownedRepo) => Effect.promise(() => ownedRepo.destroy())
+          );
+          const scheduleRepository = new ScheduleRepository(repo, 'workspace' as WorkspaceId, {
+            protectedContent: true,
+            signDeclaration: testDeclarationSigner(fixture.genesis, 'workspace', fixture.owner),
+          });
+          const created = yield* Effect.promise(() =>
+            scheduleRepository.save({
+              scheduleId: 'check-authority-first',
+              actorId: 'display-owner',
+              now: 0,
+              activationId: 'activation',
+              activityId: 'create',
+              create: true,
+              draft: {
+                title: 'Check authority first',
+                prompt: 'Synthetic schedule',
+                machineId: 'machine',
+                project: {
+                  kind: 'local' as const,
+                  localProjectId: 'proj-1' as import('@lody/shared').LocalProjectId,
+                },
+                trigger: { kind: 'once', at: '1970-01-01T00:01:00.000Z' },
+                misfirePolicy: { kind: 'run_once' },
+                overlapPolicy: 'queue_one',
+                agent: { agentConfigId: 'agent-1' },
+                retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86400000 },
+              },
+            })
+          );
+          const scheduleDoc = (yield* Effect.promise(() =>
+            repo.openPersistedDoc(getScheduleRoomId('check-authority-first'))
+          )).doc;
+          let scheduleClaimChecks = 0;
+          const scheduleAuth = yield* authorizeEncryptedSchedule({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            request: {
+              scheduleId: 'check-authority-first',
+              definitionFingerprint: scheduleDefinitionFingerprint(created),
+              turnId: 'sched-turn-1',
+            },
+            doc: scheduleDoc,
+            ledger: () => runtime.executionLedger(),
+            authorizeExecution: () =>
+              Effect.succeed({ _tag: 'Denied', reason: 'e2ee_machine_not_shared' }),
+            checkLedgerClaim: () => {
+              scheduleClaimChecks += 1;
+              return Effect.succeed({ status: 'conflict', ownerMembership: true, halted: true });
+            },
+            isExecutionOpen: () => true,
+          });
+          expect(scheduleAuth).toEqual({ _tag: 'Denied', reason: 'e2ee_machine_not_shared' });
+          expect(scheduleClaimChecks).toBe(0);
+        })
+      )
+  );
+
+  effectIt.effect(
+    'treats transient historical read failure as pending-verification, re-compares verified real hash, and reports unknown claims without halting',
+    () =>
+      withDirectory((directory) =>
+        Effect.gen(function* () {
+          const { fixture, runtime, io } = yield* executionFixture(directory);
+          const forkJournal = lazyExecutionJournal(
+            join(directory, 'fork-claims-hist.sqlite'),
+            () => io.wall
+          );
+          const baseClock = yield* Clock.Clock;
+          const clock: Clock.Clock = {
+            currentTimeMillisUnsafe: () => io.wall,
+            currentTimeMillis: Effect.sync(() => io.wall),
+            currentTimeNanosUnsafe: () => BigInt(io.wall) * 1_000_000n,
+            currentTimeNanos: Effect.sync(() => BigInt(io.wall) * 1_000_000n),
+            monotonicTimeNanosUnsafe: () => BigInt(io.monotonic) * 1_000_000n,
+            monotonicTimeNanos: Effect.sync(() => BigInt(io.monotonic) * 1_000_000n),
+            sleep: (duration) => baseClock.sleep(duration),
+          };
+          const claimedAtZero = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xab)));
+          let historicalMode: 'unavailable' | 'match-claim' = 'unavailable';
+          const unknownReasons: string[] = [];
+          const auth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime: {
+              ...runtime,
+              resolveVerifiedHistoricalHash: () =>
+                Effect.succeed(
+                  historicalMode === 'unavailable'
+                    ? ({ status: 'unavailable' } as const)
+                    : ({ status: 'verified', hash: claimedAtZero } as const)
+                ),
+            },
+            forkJournal,
+            onUnknownLedgerClaim: (claim) => {
+              unknownReasons.push(claim.reason);
+            },
+            cloud: {
+              getHistory: async () => page(fixture.records, fixture.records.length),
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+
+          const ownerDeviceId = Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId));
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 1,
+              ledgerHead: claimedAtZero,
+              evidence: Uint8Array.of(5, 1),
+            })
+          ).toEqual({ status: 'unknown', reason: 'pending-verification' });
+          expect(unknownReasons).toEqual(['pending-verification']);
+          expect(
+            forkJournal().hasPendingOwnerForkConflict({
+              workspaceId: 'workspace',
+              genesis: hex(fixture.genesis.toBytes()),
+            })
+          ).toBe(false);
+
+          historicalMode = 'match-claim';
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 1,
+              ledgerHead: claimedAtZero,
+              evidence: Uint8Array.of(5, 2),
+            })
+          ).toEqual({ status: 'match' });
+          expect(
+            forkJournal().hasPendingOwnerForkConflict({
+              workspaceId: 'workspace',
+              genesis: hex(fixture.genesis.toBytes()),
+            })
+          ).toBe(false);
+        })
+      )
+  );
+
+  effectIt.live(
+    'resolves a halted machine remotely over the encrypted feature RPC control channel',
+    () =>
+      withDirectory((directory) =>
+        Effect.gen(function* () {
+          const { fixture, runtime, io, device } = yield* executionFixture(directory);
+          const forkJournal = lazyExecutionJournal(
+            join(directory, 'fork-claims-rpc.sqlite'),
+            () => io.wall
+          );
+          const baseClock = yield* Clock.Clock;
+          const clock: Clock.Clock = {
+            currentTimeMillisUnsafe: () => io.wall,
+            currentTimeMillis: Effect.sync(() => io.wall),
+            currentTimeNanosUnsafe: () => BigInt(io.wall) * 1_000_000n,
+            currentTimeNanos: Effect.sync(() => BigInt(io.wall) * 1_000_000n),
+            monotonicTimeNanosUnsafe: () => BigInt(io.monotonic) * 1_000_000n,
+            monotonicTimeNanos: Effect.sync(() => BigInt(io.monotonic) * 1_000_000n),
+            sleep: (duration) => baseClock.sleep(duration),
+          };
+          const auth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime,
+            forkJournal,
+            cloud: {
+              getHistory: async () => page(fixture.records, fixture.records.length),
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+
+          const ownerDeviceId = Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId));
+          const machineDeviceId = Result.getOrThrow(Bytes.deviceId(device.deviceId));
+          const fakeHead = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x9a)));
+          expect(
+            yield* auth.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: fakeHead,
+              evidence: Uint8Array.of(7, 7),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
+          expect(
+            yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes()))
+          ).toEqual({ _tag: 'Denied', reason: 'e2ee_fork_halted' });
+
+          const { makeRealtimeContentBinding } = yield* Effect.promise(
+            () => import('@lody/e2ee-core/adapters/loro-streams')
+          );
+          const freshEpochKey = () =>
+            Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20)));
+          const personalRpc = makeE2eeRpcNative({
+            workspaceId: 'workspace',
+            requesterDevice: hex(fixture.owner.publicKey.toBytes()),
+            originals: new E2eeRpcOriginals(join(directory, 'personal-rpc-originals.sqlite')),
+            ledger: () => runtime.executionLedger(),
+            signIntent: (req) =>
+              runtime.executionLedger().pipe(
+                Effect.flatMap((view) =>
+                  signExecutionIntent({
+                    ...req,
+                    genesis: fixture.genesis,
+                    ledgerPosition: view.length - 1,
+                    ledgerHead: view.head,
+                    signer: fixture.owner.ledgerSigner,
+                  }).pipe(
+                    Effect.map((signature) => ({
+                      signerDeviceId: fixture.owner.deviceId,
+                      ledgerPosition: view.length - 1,
+                      ledgerHead: view.head.toBytes(),
+                      signature,
+                    }))
+                  )
+                )
+              ),
+            binding: (resource) =>
+              makeRealtimeContentBinding({
+                genesis: fixture.genesis,
+                resource,
+                signer: fixture.owner.ledgerSigner,
+                ledger: () => runtime.executionLedger(),
+                readEpochKey: freshEpochKey,
+              }),
+          });
+          yield* Effect.addFinalizer(() => personalRpc.close().pipe(Effect.orDie));
+
+          const machineRpc = makeE2eeRpcNative({
+            workspaceId: 'workspace',
+            requesterDevice: hex(device.publicKey.toBytes()),
+            originals: new E2eeRpcOriginals(join(directory, 'machine-rpc-originals.sqlite')),
+            ledger: () => runtime.executionLedger(),
+            signIntent: (req) => runtime.signExecutionIntent(req),
+            binding: (resource) =>
+              makeRealtimeContentBinding({
+                genesis: fixture.genesis,
+                resource,
+                signer: device.ledgerSigner,
+                ledger: () => runtime.executionLedger(),
+                readEpochKey: freshEpochKey,
+              }),
+          });
+          yield* Effect.addFinalizer(() => machineRpc.close().pipe(Effect.orDie));
+
+          const { makeEncryptedFeatureReceiver, makeEncryptedFeatureAuthorization } =
+            yield* Effect.promise(() => import('../src/lib/e2ee/feature-rpc'));
+          const { makeForkClaimFeatureHandler } = yield* Effect.promise(
+            () => import('../src/lib/e2ee/workspace-legacy')
+          );
+          const {
+            createMachineForkClaimRpc,
+            makeEncryptedRpcListener,
+            makeEncryptedStreamsChannel,
+          } = yield* Effect.promise(() => import('@lody/loro-streams-rpc/e2ee-streams'));
+          let resolveListenerReady!: () => void;
+          const listenerReady = new Promise<void>((resolve) => {
+            resolveListenerReady = resolve;
+          });
+          const streamItems = new Map<string, unknown[]>();
+          const streamWaiters = new Map<
+            string,
+            Set<
+              (batch: {
+                messages: unknown[];
+                nextOffset: string;
+                upToDate: boolean;
+              }) => Promise<void> | void
+            >
+          >();
+          const streamsClient = {
+            ensureJsonStream: async (streamId: string) => {
+              if (!streamItems.has(streamId)) streamItems.set(streamId, []);
+            },
+            appendJson: async (streamId: string, payload: unknown) => {
+              const items = streamItems.get(streamId) ?? [];
+              items.push(payload);
+              streamItems.set(streamId, items);
+              const subs = streamWaiters.get(streamId);
+              if (!subs) return;
+              const nextOffset = String(items.length);
+              for (const fn of [...subs]) {
+                await fn({ messages: [payload], nextOffset, upToDate: true });
+              }
+            },
+            readJsonLive: async (
+              streamId: string,
+              _state: unknown,
+              onBatch: (batch: {
+                messages: unknown[];
+                nextOffset: string;
+                upToDate: boolean;
+              }) => Promise<void> | void,
+              opts?: { signal?: AbortSignal }
+            ) => {
+              const items = streamItems.get(streamId) ?? [];
+              if (items.length > 0) {
+                await onBatch({
+                  messages: [...items],
+                  nextOffset: String(items.length),
+                  upToDate: true,
+                });
+              }
+              let set = streamWaiters.get(streamId);
+              if (!set) {
+                set = new Set();
+                streamWaiters.set(streamId, set);
+              }
+              set.add(onBatch);
+              if (streamId.includes('rpc')) resolveListenerReady();
+              await new Promise<void>((resolve) => {
+                if (opts?.signal?.aborted) {
+                  set?.delete(onBatch);
+                  resolve();
+                  return;
+                }
+                opts?.signal?.addEventListener(
+                  'abort',
+                  () => {
+                    set?.delete(onBatch);
+                    resolve();
+                  },
+                  { once: true }
+                );
+              });
+            },
+          };
+          const receiveFeature = yield* makeEncryptedFeatureReceiver({
+            workspaceId: 'workspace',
+            genesis: hex(fixture.genesis.toBytes()),
+            machineId: 'machine',
+            native: machineRpc,
+            journal: forkJournal,
+            ...makeEncryptedFeatureAuthorization({
+              authorization: auth,
+              executionAuthoritySignal: () => runtime.executionAuthoritySignal(),
+            }),
+            isOpen: () => true,
+            handle: makeForkClaimFeatureHandler(
+              (envelopeBytes) => Effect.runPromise(auth.applyForkClaimResolution(envelopeBytes)),
+              undefined,
+              () => Effect.runPromise(auth.listPendingOwnerConflicts())
+            ),
+            client: streamsClient as unknown as Parameters<
+              typeof makeEncryptedFeatureReceiver
+            >[0]['client'],
+          });
+
+          const listenerFiber = yield* Effect.forkScoped(
+            makeEncryptedRpcListener({
+              workspaceId: 'workspace',
+              machineId: 'machine',
+              client: streamsClient as unknown as Parameters<
+                typeof makeEncryptedRpcListener
+              >[0]['client'],
+              receive: (envelope) => receiveFeature(envelope).pipe(Effect.asVoid),
+            })
+          );
+          yield* Effect.promise(() => listenerReady);
+
+          const personalChannel = yield* makeEncryptedStreamsChannel<
+            { input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput },
+            import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse
+          >({
+            workspaceId: 'workspace',
+            requesterDevice: hex(fixture.owner.publicKey.toBytes()),
+            client: streamsClient as unknown as Parameters<
+              typeof makeEncryptedRpcListener
+            >[0]['client'],
+            acceptResponse: async (_prepared, call, frame) =>
+              (await Effect.runPromise(personalRpc.acceptFeatureResponse(call.input, frame))) ??
+              undefined,
+          });
+          const forkClaimRpc = createMachineForkClaimRpc({
+            workspaceId: 'workspace',
+            ensureEncryptedRpc: async () => ({
+              requestFeature: async (request, callOptions) => {
+                const featureInput: import('@lody/shared/e2ee-rpc').E2eeFeatureInput = {
+                  requestId: callOptions?.requestId ?? '5b'.repeat(16),
+                  request,
+                };
+                const prepared = await Effect.runPromise(personalRpc.prepareFeature(featureInput));
+                const reply = await Effect.runPromise(
+                  personalChannel.send(prepared, { input: featureInput }, 5000)
+                );
+                if (!reply) throw new Error('e2ee_rpc_timeout');
+                return reply;
+              },
+            }),
+            signForkClaimResolution: async (input) => {
+              const envelope = await Effect.runPromise(
+                signForkClaimResolution({
+                  workspaceId: 'workspace',
+                  genesis: fixture.genesis,
+                  targetMachineDeviceId: Result.getOrThrow(
+                    Bytes.deviceId(
+                      Uint8Array.from(Buffer.from(input.targetMachineDeviceIdHex, 'hex'))
+                    )
+                  ),
+                  conflictSignerDeviceId: Result.getOrThrow(
+                    Bytes.deviceId(
+                      Uint8Array.from(Buffer.from(input.conflictSignerDeviceIdHex, 'hex'))
+                    )
+                  ),
+                  conflictPosition: input.conflictPosition,
+                  localHead: Result.getOrThrow(
+                    Bytes.recordHash(Uint8Array.from(Buffer.from(input.localHeadHex, 'hex')))
+                  ),
+                  claimedHead: Result.getOrThrow(
+                    Bytes.recordHash(Uint8Array.from(Buffer.from(input.claimedHeadHex, 'hex')))
+                  ),
+                  requestId: Result.getOrThrow(
+                    Bytes.requestId(
+                      Uint8Array.from(Buffer.from(input.requestIdHex ?? '5b'.repeat(16), 'hex'))
+                    )
+                  ),
+                  signer: fixture.owner.ledgerSigner,
+                })
+              );
+              return { envelopeHex: hex(envelope) };
+            },
+          });
+          const outcome = yield* Effect.promise(() =>
+            forkClaimRpc.resolveMachinePendingForkConflicts('machine')
+          );
+          yield* Fiber.interrupt(listenerFiber);
+          expect(outcome).toEqual({
+            resolved: 1,
+            pendingOwnerConflicts: 0,
+            resumed: true,
+          });
+          expect(
+            (yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes())))
+              ._tag
+          ).toBe('Authorized');
+        })
+      )
+  );
+
+  effectIt.effect(
+    'does not halt when refresh fails, persists and retries pending claims after restart, rejects corrupted historical cache matches, and permanently refuses already-resolved conflicts during read failures',
+    () =>
+      withDirectory((directory) =>
+        Effect.gen(function* () {
+          const { fixture, runtime, io, device } = yield* executionFixture(directory);
+          const journalPath = join(directory, 'fork-claims-p1.sqlite');
+          const forkJournal = lazyExecutionJournal(journalPath, () => io.wall);
+          const baseClock = yield* Clock.Clock;
+          const clock: Clock.Clock = {
+            currentTimeMillisUnsafe: () => io.wall,
+            currentTimeMillis: Effect.sync(() => io.wall),
+            currentTimeNanosUnsafe: () => BigInt(io.wall) * 1_000_000n,
+            currentTimeNanos: Effect.sync(() => BigInt(io.wall) * 1_000_000n),
+            monotonicTimeNanosUnsafe: () => BigInt(io.monotonic) * 1_000_000n,
+            monotonicTimeNanos: Effect.sync(() => BigInt(io.monotonic) * 1_000_000n),
+            sleep: (duration) => baseClock.sleep(duration),
+          };
+          const genesisHex = hex(fixture.genesis.toBytes());
+          const ownerDeviceId = Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId));
+          const machineDeviceId = Result.getOrThrow(Bytes.deviceId(device.deviceId));
+          const realZeroHash = hashRecordBytes(fixture.records[0]!);
+          const fakeHead = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x7d)));
+          let historicalOverride:
+            | { readonly status: 'verified'; readonly hash: Bytes.RecordHash }
+            | { readonly status: 'unavailable' }
+            | undefined;
+
+          const makeAuth = () =>
+            makeCliE2eeExecutionAuthorization({
+              workspaceId: 'workspace',
+              credential: fixture.credential,
+              runtime: {
+                ...runtime,
+                resolveVerifiedHistoricalHash: (pos) =>
+                  historicalOverride
+                    ? Effect.succeed(historicalOverride)
+                    : runtime.resolveVerifiedHistoricalHash(pos),
+              },
+              forkJournal: () =>
+                new (forkJournal()
+                  .constructor as typeof import('../src/lib/e2ee/realtime-journal').RealtimeJournal)(
+                  journalPath,
+                  () => io.wall
+                ),
+              cloud: {
+                getHistory: async (input) => {
+                  if (io.offline) throw new Error('offline');
+                  return io.respond(input);
+                },
+              },
+            }).pipe(Effect.provideService(Clock.Clock, clock));
+
+          const auth1 = yield* makeAuth();
+          io.offline = true;
+          const realOneHash = hashRecordBytes(fixture.records[1]!);
+          historicalOverride = { status: 'verified', hash: realOneHash };
+          expect(
+            yield* auth1.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 1,
+              ledgerHead: fakeHead,
+              evidence: Uint8Array.of(8, 9),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          historicalOverride = { status: 'unavailable' };
+          expect(
+            yield* auth1.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 1,
+              ledgerHead: fakeHead,
+              evidence: Uint8Array.of(8, 9),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          forkJournal().deletePendingLedgerClaim({
+            workspaceId: 'workspace',
+            genesis: genesisHex,
+            signerDeviceId: hex(ownerDeviceId.toBytes()),
+            ledgerPosition: 1,
+            claimedHead: hex(fakeHead.toBytes()),
+          });
+          expect(
+            yield* auth1.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: fakeHead,
+              evidence: Uint8Array.of(8, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          historicalOverride = undefined;
+          expect(
+            forkJournal().hasPendingOwnerForkConflict({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toBe(false);
+          expect(
+            forkJournal().listPendingLedgerClaims({ workspaceId: 'workspace', genesis: genesisHex })
+          ).toHaveLength(1);
+
+          io.offline = false;
+          io.respond = async () => page(fixture.records, fixture.records.length);
+          const auth2 = yield* makeAuth();
+          expect(yield* auth2.retryPendingLedgerClaims()).toBe(1);
+          expect(
+            forkJournal().hasPendingOwnerForkConflict({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toBe(true);
+          expect(
+            forkJournal().listPendingLedgerClaims({ workspaceId: 'workspace', genesis: genesisHex })
+          ).toHaveLength(0);
+
+          const resolution = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: realZeroHash,
+            claimedHead: fakeHead,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(92))),
+            signer: fixture.owner.ledgerSigner,
+          });
+          expect(yield* auth2.applyForkClaimResolution(resolution)).toEqual({
+            _tag: 'Applied',
+            outcome: 'resolved',
+            pendingOwnerConflicts: 0,
+            resumed: true,
+          });
+
+          historicalOverride = { status: 'unavailable' };
+          expect(
+            yield* auth2.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: fakeHead,
+              evidence: Uint8Array.of(8, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: false });
+
+          const differentPersistedHash = Result.getOrThrow(
+            Bytes.recordHash(new Uint8Array(32).fill(0x5a))
+          );
+          historicalOverride = { status: 'verified', hash: differentPersistedHash };
+          expect(
+            yield* auth2.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: realZeroHash,
+              evidence: Uint8Array.of(8, 2),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
+        })
+      )
+  );
+
+  effectIt.effect(
+    'fires onVerifiedLedger on unchanged-head refresh, persists and resumes segmented before-anchor backfill, and retains pending non-owner claims when sharing is unavailable',
+    () =>
+      withDirectory((directory) =>
+        Effect.gen(function* () {
+          const { fixture, io, device } = yield* executionFixture(directory);
+          const { makeSegmentedBeforeAnchorBackfill } = yield* Effect.promise(
+            () => import('../src/lib/e2ee/workspace-legacy')
+          );
+          const { makeCliE2eeRuntime } = yield* Effect.promise(
+            () => import('../src/lib/e2ee/runtime')
+          );
+          const trackedCustody = yield* makeNodeE2eeCustody({
+            directory: join(directory, 'tracked-custody'),
+            wrapper,
+          });
+          let verifiedCallbacks = 0;
+          const trackedRuntime = yield* makeCliE2eeRuntime({
+            directory: join(directory, 'tracked-runtime'),
+            workspaceId: 'workspace',
+            custody: trackedCustody,
+            device,
+            genesisRecord: fixture.records[0]!,
+            onVerifiedLedger: () => {
+              verifiedCallbacks += 1;
+            },
+            mailbox: {
+              read: () => Effect.succeed([]),
+              ack: () => Effect.void,
+            },
+          });
+          yield* trackedRuntime.ingest(page(fixture.records, 0));
+          const countAfterBootstrap = verifiedCallbacks;
+          yield* trackedRuntime.ingest(page(fixture.records, fixture.records.length));
+          expect(verifiedCallbacks).toBeGreaterThan(countAfterBootstrap);
+
+          const genesisHex = hex(fixture.genesis.toBytes());
+          const journal = lazyExecutionJournal(
+            join(directory, 'backfill-p1.sqlite'),
+            () => io.wall
+          );
+          const seenRequests: Array<{ fromIndex?: number; limit?: number; cursor?: string }> = [];
+          let failPageTwo = true;
+          const backfill = makeSegmentedBeforeAnchorBackfill({
+            workspaceId: 'workspace',
+            genesisHex,
+            credential: fixture.credential,
+            ledger: () => trackedRuntime.executionLedger(),
+            forkJournal: journal,
+            pageLimit: 1,
+            getHistory: async (input) => {
+              seenRequests.push({
+                ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
+                ...(input.limit !== undefined ? { limit: input.limit } : {}),
+                ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+              });
+              if (input.cursor === 'page-2') {
+                if (failPageTwo) {
+                  failPageTwo = false;
+                  throw new Error('transient-page-2');
+                }
+                const slice = fixture.records.slice(1);
+                return {
+                  recordsHex: slice.map((r) => hex(r)),
+                  startIndex: 1,
+                  position: String(fixture.records.length),
+                  nextCursor: null,
+                };
+              }
+              const start = input.fromIndex ?? 0;
+              const limit = input.limit ?? fixture.records.length;
+              const end = Math.min(fixture.records.length, start + limit);
+              return {
+                recordsHex: fixture.records.slice(start, end).map((r) => hex(r)),
+                startIndex: start,
+                position: String(end),
+                nextCursor: end < fixture.records.length ? 'page-2' : null,
+              };
+            },
+          });
+          const targetPos = 0;
+          expect(yield* backfill(targetPos)).toBeNull();
+          expect(seenRequests[0]).toEqual({ fromIndex: 0, limit: 1 });
+          expect(seenRequests[1]).toEqual({ cursor: 'page-2' });
+          expect(
+            journal().readBackfillProgress({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+              targetPosition: targetPos,
+            })
+          ).toMatchObject({ nextIndex: 1, cursor: 'page-2' });
+
+          expect(yield* backfill(targetPos)).toEqual(hashRecordBytes(fixture.records[targetPos]!));
+          expect(seenRequests[2]).toEqual({ cursor: 'page-2' });
+          expect(
+            journal().readBackfillProgress({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+              targetPosition: targetPos,
+            })
+          ).toBeNull();
+
+          const { E2EE_HISTORY_MAX_PAGE_RECORDS } = yield* Effect.promise(
+            () => import('@lody/cloud-api')
+          );
+          const { e2eeHistoryPageSchema } = yield* Effect.promise(
+            () => import('../src/lib/cloud-e2ee-replies')
+          );
+          const basePage = {
+            workspaceId: 'workspace',
+            genesisHash: genesisHex,
+            checkpoint: { headHash: genesisHex, length: E2EE_HISTORY_MAX_PAGE_RECORDS },
+            startIndex: 0,
+            position: String(E2EE_HISTORY_MAX_PAGE_RECORDS),
+            nextCursor: null,
+          };
+          expect(
+            e2eeHistoryPageSchema.safeParse({
+              ...basePage,
+              recordsHex: Array.from({ length: E2EE_HISTORY_MAX_PAGE_RECORDS }, () => 'aa'),
+            }).success
+          ).toBe(true);
+          expect(
+            e2eeHistoryPageSchema.safeParse({
+              ...basePage,
+              recordsHex: Array.from({ length: E2EE_HISTORY_MAX_PAGE_RECORDS + 1 }, () => 'aa'),
+            }).success
+          ).toBe(false);
+
+          const defaultLimitRequests: Array<{ fromIndex?: number; limit?: number }> = [];
+          const defaultLimitBackfill = makeSegmentedBeforeAnchorBackfill({
+            workspaceId: 'workspace',
+            genesisHex,
+            credential: fixture.credential,
+            ledger: () => trackedRuntime.executionLedger(),
+            forkJournal: journal,
+            getHistory: async (input) => {
+              defaultLimitRequests.push({
+                ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
+                ...(input.limit !== undefined ? { limit: input.limit } : {}),
+              });
+              return {
+                workspaceId: 'workspace',
+                genesisHash: genesisHex,
+                checkpoint: {
+                  headHash: hex(fixture.current.head.toBytes()),
+                  length: fixture.records.length,
+                },
+                recordsHex: fixture.records.map((r) => hex(r)),
+                startIndex: 0,
+                position: String(fixture.records.length),
+                nextCursor: null,
+              };
+            },
+          });
+          expect(yield* defaultLimitBackfill(0)).toEqual(hashRecordBytes(fixture.records[0]!));
+          expect(defaultLimitRequests[0]).toEqual({
+            fromIndex: 0,
+            limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+          });
+
+          const misalignedBackfill = makeSegmentedBeforeAnchorBackfill({
+            workspaceId: 'workspace',
+            genesisHex,
+            credential: fixture.credential,
+            ledger: () => trackedRuntime.executionLedger(),
+            forkJournal: journal,
+            pageLimit: 1,
+            getHistory: async (input) =>
+              input.cursor === 'bad-overlap'
+                ? {
+                    workspaceId: 'workspace',
+                    genesisHash: genesisHex,
+                    checkpoint: {
+                      headHash: hex(fixture.current.head.toBytes()),
+                      length: fixture.records.length,
+                    },
+                    recordsHex: fixture.records.slice(0, 2).map((r) => hex(r)),
+                    startIndex: 0,
+                    position: String(fixture.records.length),
+                    nextCursor: null,
+                  }
+                : {
+                    workspaceId: 'workspace',
+                    genesisHash: genesisHex,
+                    checkpoint: {
+                      headHash: hex(fixture.current.head.toBytes()),
+                      length: fixture.records.length,
+                    },
+                    recordsHex: [hex(fixture.records[0]!)],
+                    startIndex: 0,
+                    position: '1',
+                    nextCursor: 'bad-overlap',
+                  },
+          });
+          expect(yield* misalignedBackfill(0)).toBeNull();
+          journal().clearBackfillProgress({
+            workspaceId: 'workspace',
+            genesis: genesisHex,
+            targetPosition: 0,
+          });
+
+          let serveCorruptTip = true;
+          const tipMismatchBackfill = makeSegmentedBeforeAnchorBackfill({
+            workspaceId: 'workspace',
+            genesisHex,
+            credential: fixture.credential,
+            ledger: () =>
+              trackedRuntime.executionLedger().pipe(
+                Effect.map((view) =>
+                  serveCorruptTip
+                    ? {
+                        ...view,
+                        head: Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xee))),
+                      }
+                    : view
+                )
+              ),
+            forkJournal: journal,
+            getHistory: async () => ({
+              workspaceId: 'workspace',
+              genesisHash: genesisHex,
+              checkpoint: {
+                headHash: hex(fixture.current.head.toBytes()),
+                length: fixture.records.length,
+              },
+              recordsHex: fixture.records.map((r) => hex(r)),
+              startIndex: 0,
+              position: String(fixture.records.length),
+              nextCursor: null,
+            }),
+          });
+          expect(yield* tipMismatchBackfill(0)).toBeNull();
+          expect(
+            journal().readBackfillProgress({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+              targetPosition: 0,
+            })
+          ).toBeNull();
+          serveCorruptTip = false;
+          expect(yield* tipMismatchBackfill(0)).toEqual(hashRecordBytes(fixture.records[0]!));
+
+          journal().saveBackfillProgress({
+            workspaceId: 'workspace',
+            genesis: genesisHex,
+            targetPosition: 0,
+            nextIndex: 1,
+            cursor: 'broken-link-page-2',
+            verifiedHashes: { '0': 'ff'.repeat(32) },
+          });
+          const brokenLinkRequests: Array<{ fromIndex?: number; cursor?: string }> = [];
+          const brokenLinkBackfill = makeSegmentedBeforeAnchorBackfill({
+            workspaceId: 'workspace',
+            genesisHex,
+            credential: fixture.credential,
+            ledger: () => trackedRuntime.executionLedger(),
+            forkJournal: journal,
+            getHistory: async (input) => {
+              brokenLinkRequests.push({
+                ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
+                ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+              });
+              if (input.cursor === 'broken-link-page-2') {
+                return {
+                  workspaceId: 'workspace',
+                  genesisHash: genesisHex,
+                  checkpoint: {
+                    headHash: hex(fixture.current.head.toBytes()),
+                    length: fixture.records.length,
+                  },
+                  recordsHex: fixture.records.slice(1).map((r) => hex(r)),
+                  startIndex: 1,
+                  position: String(fixture.records.length),
+                  nextCursor: null,
+                };
+              }
+              return {
+                workspaceId: 'workspace',
+                genesisHash: genesisHex,
+                checkpoint: {
+                  headHash: hex(fixture.current.head.toBytes()),
+                  length: fixture.records.length,
+                },
+                recordsHex: fixture.records.map((r) => hex(r)),
+                startIndex: 0,
+                position: String(fixture.records.length),
+                nextCursor: null,
+              };
+            },
+          });
+          expect(yield* brokenLinkBackfill(0)).toBeNull();
+          expect(
+            journal().readBackfillProgress({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+              targetPosition: 0,
+            })
+          ).toBeNull();
+          expect(yield* brokenLinkBackfill(0)).toEqual(hashRecordBytes(fixture.records[0]!));
+          expect(brokenLinkRequests).toEqual([{ cursor: 'broken-link-page-2' }, { fromIndex: 0 }]);
+
+          const freshCustody = yield* makeNodeE2eeCustody({
+            directory: join(directory, 'bootstrap-from-zero-custody'),
+            wrapper,
+          });
+          const freshRuntime = yield* makeCliE2eeRuntime({
+            directory: join(directory, 'bootstrap-from-zero-runtime'),
+            workspaceId: 'workspace',
+            custody: freshCustody,
+            device,
+            genesisRecord: fixture.records[0]!,
+            mailbox: {
+              read: () => Effect.succeed([]),
+              ack: () => Effect.void,
+            },
+          });
+          const bootstrapRequests: Array<{ fromIndex?: number; limit?: number }> = [];
+          const freshAuth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime: freshRuntime,
+            cloud: {
+              getHistory: async (input) => {
+                bootstrapRequests.push({
+                  ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
+                  ...(input.limit !== undefined ? { limit: input.limit } : {}),
+                });
+                return page(fixture.records, input.fromIndex ?? 0);
+              },
+            },
+          });
+          expect(
+            (yield* freshAuth.authorizeExecution(
+              'workspace',
+              hex(fixture.owner.publicKey.toBytes())
+            ))._tag
+          ).toBe('Authorized');
+          expect(bootstrapRequests[0]).toEqual({
+            fromIndex: 0,
+            limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+          });
+
+          const bigDir = join(directory, 'big-70-page');
+          yield* Effect.promise(() =>
+            import('node:fs/promises').then((fs) => fs.mkdir(bigDir, { recursive: true }))
+          );
+          const big = yield* executionFixture(bigDir, 66);
+          expect(big.fixture.records.length).toBeGreaterThan(64);
+          expect(big.fixture.records.length).toBeLessThanOrEqual(E2EE_HISTORY_MAX_PAGE_RECORDS);
+          big.io.respond = async () => page(big.fixture.records, 0, big.fixture.records.length);
+          expect((yield* big.gate.authorizeExecution('workspace', big.fixture.sender))._tag).toBe(
+            'Authorized'
+          );
+
+          const memberCustody = yield* makeNodeE2eeCustody({
+            directory: join(directory, 'non-owner-sharing'),
+            wrapper,
+          });
+          const otherMember = yield* memberCustody.prepareDevice();
+          const joinReq = yield* prepareJoinRequest({
+            genesis: fixture.genesis,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(81))),
+            userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(82))),
+            encryptionPublicKey: otherMember.enc,
+            expiresAt: null,
+            signer: otherMember,
+          });
+          const admitMemberRecord = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(fixture.current, fixture.owner.publicKey, {
+                _tag: 'AdmitMember',
+                membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(83))),
+                request: joinReq,
+              })
+            ),
+            fixture.owner
+          );
+          fixture.records.push(admitMemberRecord);
+          fixture.current = Result.getOrThrow(
+            extendLedger(fixture.current, [admitMemberRecord], {
+              length: fixture.records.length,
+              head: hashRecordBytes(admitMemberRecord),
+            })
+          );
+          yield* trackedRuntime.ingest(page(fixture.records, fixture.records.length - 1));
+          const baseClock = yield* Clock.Clock;
+          const clock: Clock.Clock = {
+            currentTimeMillisUnsafe: () => io.wall,
+            currentTimeMillis: Effect.sync(() => io.wall),
+            currentTimeNanosUnsafe: () => BigInt(io.wall) * 1_000_000n,
+            currentTimeNanos: Effect.sync(() => BigInt(io.wall) * 1_000_000n),
+            monotonicTimeNanosUnsafe: () => BigInt(io.monotonic) * 1_000_000n,
+            monotonicTimeNanos: Effect.sync(() => BigInt(io.monotonic) * 1_000_000n),
+            sleep: (duration) => baseClock.sleep(duration),
+          };
+          const sharingJournal = lazyExecutionJournal(
+            join(directory, 'sharing-unavailable.sqlite'),
+            () => io.wall
+          );
+          let sharingMode: 'throw' | 'policy-unavailable' | 'allowed' = 'policy-unavailable';
+          const refreshInputs: Array<{ fromIndex?: number; limit?: number }> = [];
+          const sharingAuth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime: trackedRuntime,
+            forkJournal: sharingJournal,
+            sharing: () =>
+              sharingMode === 'allowed'
+                ? Effect.succeed({ allowed: true } as const)
+                : sharingMode === 'policy-unavailable'
+                  ? Effect.succeed({ allowed: false, reason: 'policy-unavailable' } as const)
+                  : Effect.fail(new Error('sharing-policy-temporarily-unavailable')),
+            cloud: {
+              getHistory: async (input) => {
+                refreshInputs.push({
+                  ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
+                  ...(input.limit !== undefined ? { limit: input.limit } : {}),
+                });
+                return page(fixture.records, fixture.records.length);
+              },
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+
+          const fakeHead = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x6c)));
+          expect(
+            yield* sharingAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)),
+              ledgerPosition: 0,
+              ledgerHead: fakeHead,
+              evidence: Uint8Array.of(9, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(refreshInputs[0]).toEqual({
+            fromIndex: fixture.records.length,
+            limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+          });
+          expect(
+            sharingJournal().listPendingLedgerClaims({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toMatchObject([
+            {
+              verifiedLocalHead: hex(hashRecordBytes(fixture.records[0]!).toBytes()),
+            },
+          ]);
+          expect(
+            sharingJournal().listForkConflicts({ workspaceId: 'workspace', genesis: genesisHex })
+          ).toHaveLength(0);
+
+          sharingMode = 'throw';
+          expect(yield* sharingAuth.retryPendingLedgerClaims()).toBe(0);
+          expect(
+            sharingJournal().listPendingLedgerClaims({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toHaveLength(1);
+
+          sharingMode = 'allowed';
+          expect(yield* sharingAuth.retryPendingLedgerClaims()).toBe(1);
+          expect(
+            sharingJournal().listPendingLedgerClaims({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toHaveLength(0);
+          expect(
+            sharingJournal().listForkConflicts({ workspaceId: 'workspace', genesis: genesisHex })
+          ).toHaveLength(1);
+
+          const scopeJournal = lazyExecutionJournal(
+            join(directory, 'cross-project-scope.sqlite'),
+            () => io.wall
+          );
+          let projectPolicy: Record<string, { allowed: boolean; reason?: string }> = {
+            'proj-a': { allowed: false, reason: 'policy-unavailable' },
+            'proj-b': { allowed: false, reason: 'policy-unavailable' },
+          };
+          let scopeOffline = false;
+          const realOneHash = hashRecordBytes(fixture.records[1]!);
+          const scopeAuth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime: trackedRuntime,
+            forkJournal: scopeJournal,
+            backfillBeforeAnchor: () => Effect.succeed(realOneHash),
+            sharing: (_requester, localProjectId) =>
+              Effect.succeed(
+                projectPolicy[localProjectId ?? ''] ?? {
+                  allowed: false,
+                  reason: 'policy-unavailable',
+                }
+              ),
+            cloud: {
+              getHistory: async () => {
+                if (scopeOffline) throw new Error('scope-offline');
+                return page(fixture.records, fixture.records.length);
+              },
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+
+          const fakeHeadTwo = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x5d)));
+          expect(
+            yield* scopeAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)),
+              ledgerPosition: 1,
+              ledgerHead: fakeHeadTwo,
+              evidence: Uint8Array.of(10, 1),
+              localProjectId: 'proj-a',
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(
+            yield* scopeAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)),
+              ledgerPosition: 1,
+              ledgerHead: fakeHeadTwo,
+              evidence: Uint8Array.of(10, 2),
+              localProjectId: 'proj-b',
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(
+            scopeJournal().listPendingLedgerClaims({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toHaveLength(2);
+
+          projectPolicy = {
+            'proj-a': { allowed: true },
+            'proj-b': { allowed: false },
+          };
+          expect(yield* scopeAuth.retryPendingLedgerClaims()).toBe(2);
+          expect(
+            scopeJournal().listPendingLedgerClaims({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toHaveLength(0);
+          expect(
+            scopeJournal().listForkConflicts({ workspaceId: 'workspace', genesis: genesisHex })
+          ).toHaveLength(1);
+
+          const beforeAnchorHead = Result.getOrThrow(
+            Bytes.recordHash(new Uint8Array(32).fill(0x4e))
+          );
+          scopeJournal().recordPendingLedgerClaim({
+            workspaceId: 'workspace',
+            genesis: genesisHex,
+            signerDeviceId: hex(Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)).toBytes()),
+            ledgerPosition: 1,
+            claimedHead: hex(beforeAnchorHead.toBytes()),
+            reason: 'before-anchor',
+            localProjectId: 'proj-a',
+            evidence: Uint8Array.of(11, 1),
+          });
+          scopeOffline = true;
+          expect(yield* scopeAuth.retryPendingLedgerClaims()).toBe(0);
+          expect(
+            scopeJournal().findPendingLedgerClaim({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+              signerDeviceId: hex(
+                Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)).toBytes()
+              ),
+              ledgerPosition: 1,
+              claimedHead: hex(beforeAnchorHead.toBytes()),
+              localProjectId: 'proj-a',
+            })?.verifiedLocalHead
+          ).toBe(hex(realOneHash.toBytes()));
+
+          const realZeroHash = hashRecordBytes(fixture.records[0]!);
+          scopeJournal().recordPendingLedgerClaim({
+            workspaceId: 'workspace',
+            genesis: genesisHex,
+            signerDeviceId: hex(Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)).toBytes()),
+            ledgerPosition: 0,
+            claimedHead: hex(realZeroHash.toBytes()),
+            reason: 'pending-verification',
+            verifiedLocalHead: hex(realOneHash.toBytes()),
+            evidence: Uint8Array.of(12, 1),
+          });
+          expect(
+            yield* scopeAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(otherMember.deviceId)),
+              ledgerPosition: 0,
+              ledgerHead: realZeroHash,
+              evidence: Uint8Array.of(12, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+
+          const tipPosBeforeAdvance = fixture.records.length - 1;
+          const extraMember = yield* memberCustody.prepareDevice();
+          const extraJoinReq = yield* prepareJoinRequest({
+            genesis: fixture.genesis,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(86))),
+            userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(87))),
+            encryptionPublicKey: extraMember.enc,
+            expiresAt: null,
+            signer: extraMember,
+          });
+          const extraRecord = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(fixture.current, fixture.owner.publicKey, {
+                _tag: 'AdmitMember',
+                membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(88))),
+                request: extraJoinReq,
+              })
+            ),
+            fixture.owner
+          );
+          const advancedRecords = [...fixture.records, extraRecord];
+          const tipAdvanceJournal = lazyExecutionJournal(
+            join(directory, 'tip-advance-history-unavailable.sqlite'),
+            () => io.wall
+          );
+          const tipAdvanceAuth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime: {
+              ...trackedRuntime,
+              resolveVerifiedHistoricalHash: () =>
+                Effect.succeed({ status: 'unavailable' } as const),
+            },
+            forkJournal: tipAdvanceJournal,
+            cloud: {
+              getHistory: async (input) => page(advancedRecords, input.fromIndex ?? 0),
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+          const fakeTipHead = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x3f)));
+          expect(
+            yield* tipAdvanceAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)),
+              ledgerPosition: tipPosBeforeAdvance,
+              ledgerHead: fakeTipHead,
+              evidence: Uint8Array.of(13, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
+
+          const offlineRetryJournal = lazyExecutionJournal(
+            join(directory, 'pre-refresh-offline-conflict.sqlite'),
+            () => io.wall
+          );
+          const corruptedAtOne = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x2a)));
+          let historicalReadCount = 0;
+          const offlineReuseAuth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime: {
+              ...trackedRuntime,
+              resolveVerifiedHistoricalHash: () => {
+                historicalReadCount += 1;
+                return Effect.succeed(
+                  historicalReadCount === 1
+                    ? ({ status: 'verified', hash: corruptedAtOne } as const)
+                    : ({ status: 'unavailable' } as const)
+                );
+              },
+            },
+            forkJournal: offlineRetryJournal,
+            cloud: {
+              getHistory: async () => {
+                throw new Error('offline-after-historical-verify');
+              },
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+          expect(
+            yield* offlineReuseAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)),
+              ledgerPosition: 1,
+              ledgerHead: realOneHash,
+              evidence: Uint8Array.of(14, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(
+            offlineRetryJournal().findPendingLedgerClaim({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+              signerDeviceId: hex(
+                Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)).toBytes()
+              ),
+              ledgerPosition: 1,
+              claimedHead: hex(realOneHash.toBytes()),
+            })?.verifiedLocalHead
+          ).toBe(hex(corruptedAtOne.toBytes()));
+        })
+      )
   );
 });

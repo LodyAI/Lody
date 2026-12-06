@@ -23,7 +23,6 @@ import {
 import { RecoveryVaultStore, RecoveryVaultLocalStore } from '@lody/e2ee-core/services';
 import { accountUserId } from '@lody/e2ee-core/protocol';
 import { makePortableAccountPairingApprover } from '../../src/account-requester';
-import { decodePersonalInvitation } from '../../src/pairing';
 import {
   browserClientCustody,
   browserClientWriter,
@@ -99,7 +98,6 @@ import {
   PersonalHostPlatform,
   PersonalHostRemote,
   decodePersonalRequest,
-  encodePersonalInvitation,
   type PersonalPairingOffer,
   type PersonalExchange,
   type PersonalExchangeResponse,
@@ -324,14 +322,13 @@ const memberApplicant = (seed: number, requestByte: number, email?: E2eeMemberOf
     const binding = yield* signDeviceCredentialBinding({
       genesis,
       pairingSessionId: request.requestId.toBytes(),
-      signingPublicKey: applicant.publicKey,
       credentialHash: fromHex(credentialHash),
-      signer: applicant,
+      signer: applicantLedger,
     });
     const keyPackageHex = encodeMemberKeyPackage({
       evidence: joined.evidence,
       credentialHash,
-      bindingSignature: binding.toBytes(),
+      bindingSignature: binding,
     });
     return {
       id: 'relay-' + requestByte,
@@ -1028,6 +1025,25 @@ export async function boot(
                 }),
             }
           : {}),
+        joinSource: (_credential: Uint8Array) => ({
+          readRecords: (fromIndex: number, limit: number) =>
+            Effect.gen(function* () {
+              if (localStorage.getItem('synthetic-offline')) return yield* new LedgerLogError({});
+              const historyRecords = localStorage.getItem('truncate-approval-history')
+                ? records.slice(0, 1)
+                : records;
+              const slice = historyRecords.slice(fromIndex, fromIndex + limit);
+              return {
+                records: slice.map((r) => new Uint8Array(r)),
+                tip: {
+                  length: historyRecords.length,
+                  head: hashRecordBytes(historyRecords.at(-1)!),
+                },
+                nextOffset: 'opaque/' + (fromIndex + slice.length),
+              };
+            }),
+          readSnapshot: () => Effect.fail(new LedgerLogError({})),
+        }),
         exchange: (request: PersonalExchange) =>
           Effect.gen(function* () {
             if (hang === 'exchange') return yield* hung<never>();
@@ -1058,7 +1074,7 @@ export async function boot(
             }
             const approved =
               request.pairingSessionId === offer.pairingSessionId
-                ? localStorage.getItem('invitation')
+                ? localStorage.getItem('approved')
                 : null;
             const history =
               request.pairingSessionId === '22'.repeat(16)
@@ -1077,7 +1093,6 @@ export async function boot(
                   : request.action === 'cancel'
                     ? 'cancelled'
                     : 'pending',
-              ...(approved ? { invitationHex: approved } : {}),
               ...(history ? { history: JSON.parse(history) } : {}),
             } satisfies PersonalExchangeResponse;
           }),
@@ -1267,18 +1282,7 @@ export async function invoke(action: string) {
             );
             records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
-            const receipt = yield* signLedgerSnapshot({
-              signer: owner,
-              ledger: () => Effect.succeed(view()),
-            });
-            const invitation = encodePersonalInvitation({
-              ...receipt,
-              workspaceId: offer.workspaceId,
-              offset: 'opaque/' + records.length,
-            });
-            localStorage.setItem('invitation', invitation);
-            if (!localStorage.getItem('initial-invitation'))
-              localStorage.setItem('initial-invitation', invitation);
+            localStorage.setItem('approved', '1');
             return true;
           }
           // Account-wide pairing: no per-workspace offer; the endorser arrives with the approval.
@@ -1306,19 +1310,19 @@ export async function invoke(action: string) {
             );
             records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
-            const receipt = yield* signLedgerSnapshot({
-              signer: owner,
-              ledger: () => Effect.succeed(view()),
-            });
-            const invitationHex = encodePersonalInvitation({
-              ...receipt,
-              workspaceId: offer.workspaceId,
-              offset: 'opaque/' + records.length,
-            });
-            yield* host.acceptAccount({
+            yield* host.acceptAccountHistory({
               ...pin,
-              invitationHex,
-              endorser: toHex(owner.publicKey.toBytes()),
+              pages: [
+                {
+                  workspaceId: offer.workspaceId,
+                  genesisHash: offer.genesisHash,
+                  checkpoint: { length: records.length, headHash: toHex(view().head.toBytes()) },
+                  startIndex: 0,
+                  recordsHex: records.map(toHex),
+                  position: 'opaque/' + records.length,
+                  nextCursor: null,
+                },
+              ],
             });
             return true;
           }
@@ -1445,18 +1449,6 @@ export async function invoke(action: string) {
               refused.every((item) =>
                 stored.some((put) => put.id === item.id && put.frame === item.frame)
               );
-            const invitation = yield* workspace!.invitation(signed.record);
-            // The new device's own check: the snapshot verifies for this approver.
-            yield* Effect.fromResult(
-              verifyWorkspaceInvitationSnapshot(
-                {
-                  workspaceId: offer.workspaceId,
-                  genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
-                  endorser: session!.binding.device,
-                },
-                decodePersonalInvitation(toHex(invitation!))
-              )
-            );
             const access = yield* workspace!.access();
             return {
               before,
@@ -1465,8 +1457,120 @@ export async function invoke(action: string) {
               refused: refused.length > 0,
               retriedExactly,
               length: records.length,
-              invitation: invitation !== null,
               access: access.workspaceId === offer.workspaceId && access.credential.length === 64,
+            };
+          }
+          case 'accountApproveOriginal': {
+            const evidenceOf = (signing: number, encryption: number, seed: number) =>
+              Effect.gen(function* () {
+                const device = yield* importBrowserDevice({
+                  signingPrivate: new Uint8Array(32).fill(signing),
+                  encryptionPrivate: new Uint8Array(32).fill(encryption),
+                }).pipe(Scope.provide(scope));
+                const proof = yield* prepareDeviceAdmission({
+                  genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
+                  membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
+                  kind: 'personal',
+                  signer: yield* ledgerSignerOf(device, seed),
+                });
+                return { possessionEvidence: proof.evidence };
+              });
+            const original = yield* session!.accountApproval.original(
+              yield* evidenceOf(14, 15, 0x61)
+            );
+            return {
+              onLedger:
+                original !== null && records.some((item) => toHex(item) === toHex(original)),
+              settled: original && (yield* session!.accountApproval.settle(original, false)),
+              unadmitted: yield* session!.accountApproval.original(yield* evidenceOf(18, 19, 0x63)),
+            };
+          }
+          case 'accountApproveOriginalAfterSignerRevoked': {
+            const genesis = Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash)));
+            const membershipId = Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId)));
+            const device4 = yield* importBrowserDevice({
+              signingPrivate: new Uint8Array(32).fill(20),
+              encryptionPrivate: new Uint8Array(32).fill(21),
+            }).pipe(Scope.provide(scope));
+            const device4Ledger = yield* ledgerSignerOf(device4, 0x64);
+            const proof4 = yield* prepareDeviceAdmission({
+              genesis,
+              membershipId,
+              kind: 'personal',
+              signer: device4Ledger,
+            });
+            const admit4 = yield* signLedgerRecord(
+              Result.getOrThrow(
+                prepareLedgerCommand(
+                  view(),
+                  Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)),
+                  {
+                    _tag: 'AdmitDevice',
+                    kind: 'personal',
+                    keyBundle: Result.getOrThrow(evidenceKeyBundle(proof4.evidence)),
+                    possessionDigest: possessionDigestOf(proof4.evidence),
+                  }
+                )
+              ),
+              ownerLedger
+            );
+            records.push(admit4);
+            const device3 = yield* importBrowserDevice({
+              signingPrivate: new Uint8Array(32).fill(14),
+              encryptionPrivate: new Uint8Array(32).fill(15),
+            }).pipe(Scope.provide(scope));
+            const device3Ledger = yield* ledgerSignerOf(device3, 0x61);
+            const revokeOwner = yield* signLedgerRecord(
+              Result.getOrThrow(
+                prepareLedgerCommand(
+                  view(),
+                  Result.getOrThrow(Bytes.deviceId(device3Ledger.deviceId)),
+                  {
+                    _tag: 'RevokeDevice',
+                    target: Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)),
+                  }
+                )
+              ),
+              device3Ledger
+            );
+            records.push(revokeOwner);
+            retain();
+            const settledWithRefresh = yield* session!.accountApproval.settle(admit4, true);
+            const redelivered = yield* session!.accountApproval.original({
+              possessionEvidence: proof4.evidence,
+            });
+            return {
+              settledWithRefresh,
+              onLedger: redelivered !== null && toHex(redelivered) === toHex(admit4),
+              settled: redelivered && (yield* session!.accountApproval.settle(redelivered, false)),
+            };
+          }
+          case 'accountApproveRace': {
+            const fresh = yield* importBrowserDevice({
+              signingPrivate: new Uint8Array(32).fill(16),
+              encryptionPrivate: new Uint8Array(32).fill(17),
+            }).pipe(Scope.provide(scope));
+            const freshLedger = yield* ledgerSignerOf(fresh, 0x62);
+            const evidence = () =>
+              Effect.map(
+                prepareDeviceAdmission({
+                  genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
+                  membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
+                  kind: 'personal',
+                  signer: freshLedger,
+                }),
+                (proof) => ({ possessionEvidence: proof.evidence })
+              );
+            const loser = yield* session!.accountApproval.sign(yield* evidence());
+            const winner = yield* session!.accountApproval.sign(yield* evidence());
+            records.push(winner.record);
+            retain();
+            return {
+              distinct:
+                toHex(hashRecordBytes(loser.record).toBytes()) !==
+                toHex(hashRecordBytes(winner.record).toBytes()),
+              loser: yield* session!.accountApproval.settle(loser.record),
+              winner: yield* session!.accountApproval.settle(winner.record),
             };
           }
           // The owner revokes the device this host currently opened.

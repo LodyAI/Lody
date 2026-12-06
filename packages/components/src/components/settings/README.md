@@ -86,6 +86,14 @@ remain visible when a capability is missing; display labels never replace stored
 execution values. Multi-machine rows compare raw summaries before displaying a
 shared label, so equal model names do not hide different model IDs.
 
+## Provider sign-in
+
+Built-in providers share the browser handoff and waiting states. Codex displays a
+device code for the browser. Claude Code can accept a code returned by the
+browser if the automatic handoff fails. Antigravity signs in with Google and
+waits for the code or final browser URL to be pasted back into the panel.
+**Submitted** confirms receipt of that result, not a completed sign-in.
+
 ## Lody Agent setup
 
 The Harness keeps its existing onboarding visible before a Sorbet config is

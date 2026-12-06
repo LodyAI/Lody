@@ -347,7 +347,7 @@ function StoryShell({
             allowedMachineIds={machineSelected ? [machineId] : []}
             availableAgentConfigs={agents}
             disabledReason={machineSelected ? undefined : 'Select a machine first'}
-            agentLocked={!isEmptyConversation}
+            agentLockMode={isEmptyConversation ? 'unlocked' : 'locked'}
             onAgentConfigChange={fn()}
             modelOptions={modelOptions}
             selectedModelId={model}
@@ -503,7 +503,7 @@ function GrokConfigShell() {
           <DesktopRunConfigMenu
             agentSelection={{ agentId: grokId, machineId }}
             allowedMachineIds={[machineId]}
-            agentLocked
+            agentLockMode="locked"
             modelOptions={[]}
             selectedModelId={null}
             configOptionSelectors={grokSelectors}
@@ -541,7 +541,7 @@ function DeepSeekConfigShell() {
           <DesktopRunConfigMenu
             agentSelection={{ agentId: deepseekId, machineId }}
             availableAgentConfigs={agents}
-            agentLocked
+            agentLockMode="locked"
             modelOptions={[
               {
                 value: 'deepseek-v4-flash',
@@ -606,7 +606,7 @@ function LongModelNameShell() {
                 agentSelection={{ agentId: codexId, machineId }}
                 allowedMachineIds={[machineId]}
                 availableAgentConfigs={agents}
-                agentLocked
+                agentLockMode="locked"
                 modelOptions={longModelOptions}
                 selectedModelId={longModelOptions[0]!.value}
                 configOptionSelectors={selectors}
@@ -670,7 +670,7 @@ function SpeedTierShell() {
               allowedMachineIds={[machineId]}
               availableAgentConfigs={agents}
               showAgentNameInTrigger
-              agentLocked
+              agentLockMode="locked"
               modelOptions={modelOptions}
               selectedModelId={modelOptions[0]!.value}
               configOptionSelectors={speedTierSelectors}

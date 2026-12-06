@@ -7,19 +7,15 @@ import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { TestClock } from 'effect/testing';
 import { LocalCryptoWork } from '@lody/e2ee-core/services';
 import { boundedBy } from '../src/deadline';
-import { Bytes, deviceIdHex, signLedgerSnapshot } from '@lody/e2ee-core/protocol';
+import { Bytes, deviceIdHex } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { assertPersonalAdmission, verifyPersonalHistory } from '../src/admission';
-import {
-  encodePersonalInvitation,
-  verifyPersonalApproval,
-  type PersonalPairingOffer,
-} from '../src/pairing';
+import { type PersonalPairingOffer } from '../src/pairing';
 
 const hex = (a: Uint8Array) => Buffer.from(a).toString('hex');
 describe('portable personal host admission boundary', () => {
-  it('never substitutes login, an endorsed snapshot or a foreign device for exact personal admission', async () => {
+  it('never substitutes login or a foreign device for exact personal admission', () => {
     const f = envelopeFixture();
     const offer: PersonalPairingOffer = {
       version: 1,
@@ -30,14 +26,7 @@ describe('portable personal host admission boundary', () => {
       membershipId: '0a'.repeat(16),
       pairingSessionId: '11'.repeat(16),
     };
-    const receipt = {
-      workspaceId: offer.workspaceId,
-      ...(await Effect.runPromise(
-        signLedgerSnapshot({ signer: f.owner.signer, ledger: f.ledger })
-      )),
-      offset: 'opaque/approved',
-    };
-    const approval = Result.getOrThrow(verifyPersonalApproval(offer, receipt));
+    const view = f.view();
     const binding = {
       accountId: 'A',
       workspaceId: offer.workspaceId,
@@ -51,16 +40,16 @@ describe('portable personal host admission boundary', () => {
       deviceId: hex(f.phone.deviceId.toBytes()),
       signingPublicKey: hex(f.phone.raw),
     };
-    expect(Result.isSuccess(assertPersonalAdmission(binding, request, approval.view))).toBe(true);
+    expect(Result.isSuccess(assertPersonalAdmission(binding, request, view))).toBe(true);
     for (const wrong of [
       { ...request, membershipId: 'bb'.repeat(16) },
       { ...request, signingPublicKey: hex(f.owner.raw) },
       { ...request, deviceId: hex(f.owner.deviceId.toBytes()) },
     ])
-      expect(Result.isFailure(assertPersonalAdmission(binding, wrong, approval.view))).toBe(true);
+      expect(Result.isFailure(assertPersonalAdmission(binding, wrong, view))).toBe(true);
     expect(
       Result.isFailure(
-        assertPersonalAdmission({ ...binding, workspaceId: 'foreign' }, request, approval.view)
+        assertPersonalAdmission({ ...binding, workspaceId: 'foreign' }, request, view)
       )
     ).toBe(true);
     expect(
@@ -68,11 +57,10 @@ describe('portable personal host admission boundary', () => {
         assertPersonalAdmission(
           { ...binding, deviceId: f.owner.deviceId },
           { ...request, deviceId: hex(f.owner.deviceId.toBytes()) },
-          approval.view
+          view
         )
       )
     ).toBe(true);
-    expect(encodePersonalInvitation(receipt).length).toBeGreaterThan(0);
   });
   it('replays every full-history signature from its independent genesis and rejects incomplete/malformed pages', async () => {
     const f = envelopeFixture();

@@ -1384,4 +1384,104 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
       agentConn.close();
     }
   });
+
+  it('routes Codex and other ACP v2 setSessionMode calls through session/set_config_option and propagates rejections', async () => {
+    let activeMode = 'agent';
+    const modeOptions = () => [
+      {
+        configId: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select' as const,
+        currentValue: activeMode,
+        options: [
+          { value: 'read-only', name: 'Read-only' },
+          { value: 'agent', name: 'Agent' },
+          { value: 'agent-full-access', name: 'Agent (full access)' },
+        ],
+      },
+    ];
+
+    const codexV2Agent = v2
+      .agent({ name: 'codex-acp', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'codex-acp', title: 'Codex', version: '2.0.0' },
+        capabilities: { session: { options: {} } },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({
+        sessionId: 'codex-v2-sess',
+        configOptions: modeOptions(),
+      }))
+      .onRequest(v2.methods.agent.session.setConfigOption, async ({ params }) => {
+        if (
+          params.configId !== 'mode' ||
+          params.type !== 'id' ||
+          !['read-only', 'agent', 'agent-full-access'].includes(params.value)
+        ) {
+          throw v1.RequestError.invalidParams(
+            undefined,
+            `Unsupported mode: ${String(params.value)}`
+          );
+        }
+        activeMode = params.value;
+        return { configOptions: modeOptions() };
+      })
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'm-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    await withTestClient(
+      codexV2Agent,
+      {
+        sessionId: 'lody-codex-v2-mode' as SessionId,
+        agentConfig: { cliType: 'builtin', agentType: 'codex' },
+      },
+      async ({ client, clientStream, clientSentMessages }) => {
+        await client.startSession(clientStream, '/workspace');
+        expect(client.getProtocolVersion()).toBe(2);
+
+        await client.setSessionMode('codex-v2-sess' as ACPSessionId, 'agent-full-access');
+        expect(activeMode).toBe('agent-full-access');
+        expect(client.getConfigOptions()).toContainEqual(
+          expect.objectContaining({ id: 'mode', currentValue: 'agent-full-access' })
+        );
+        expect(
+          clientSentMessages.some((msg) => 'method' in msg && msg.method === 'session/set_mode')
+        ).toBe(false);
+
+        await expect(
+          client.setSessionMode('codex-v2-sess' as ACPSessionId, 'unsupported-mode')
+        ).rejects.toThrow(/Unsupported mode|Invalid params/i);
+        expect(activeMode).toBe('agent-full-access');
+      }
+    );
+
+    const noModeV2Agent = v2
+      .agent({ name: 'no-mode-v2', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'no-mode-v2', version: '2.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({
+        sessionId: 'no-mode-sess',
+        configOptions: [],
+      }))
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'm-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    await withTestClient(
+      noModeV2Agent,
+      {
+        sessionId: 'lody-v2-no-mode' as SessionId,
+        agentConfig: { cliType: 'builtin', agentType: 'claude' },
+      },
+      async ({ client, clientStream }) => {
+        await client.startSession(clientStream, '/workspace');
+        await expect(
+          client.setSessionMode('no-mode-sess' as ACPSessionId, 'bypassPermissions')
+        ).rejects.toThrow(/ACP_MODE_SWITCH_UNSUPPORTED/);
+      }
+    );
+  });
 });

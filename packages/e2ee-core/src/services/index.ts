@@ -25,6 +25,7 @@
  */
 export {
   BackendError,
+  EngineKeyringSinkError,
   KeyProtectorError,
   LedgerLogError,
   LedgerViewSourceError,
@@ -41,6 +42,7 @@ export {
 export {
   EpochPublicationSource,
   LedgerFeedSource,
+  LedgerJoinSource,
   LedgerFeedInvalidation,
   LedgerLog,
   LedgerPinStore,
@@ -71,6 +73,7 @@ export {
   type RepairTaskRow,
 } from './stores';
 export { DeviceIdentity, WorkspaceScope } from './workspace';
+export { EngineKeyringSink, type EngineKeyringDevice } from './engine-keyring';
 export { RecoveryVaultLocalStore, RecoveryVaultStore } from './recovery';
 export {
   ClientCustodyError,

@@ -101,7 +101,45 @@ await test('installSelfhostWorkspace strips @posthog/cli during install, retries
   }
 });
 
-await test('installSelfhostWorkspace fails fast on non-transient lockfile errors and still restores pnpm-workspace.yaml', async () => {
+await test('installSelfhostWorkspace falls back once to --no-frozen-lockfile on ERR_PNPM_OUTDATED_LOCKFILE', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'selfhost-pnpm-install-lockfile-'));
+  const workspaceYamlPath = join(dir, 'pnpm-workspace.yaml');
+  const originalYaml = "onlyBuiltDependencies:\n  - '@posthog/cli'\n";
+  writeFileSync(workspaceYamlPath, originalYaml, 'utf8');
+
+  const seenArgs = [];
+  try {
+    await installSelfhostWorkspace({
+      dir,
+      maxRetries: 2,
+      baseDelayMs: 100,
+      sleep: async () => {
+        throw new Error('should not sleep before lockfile fallback');
+      },
+      runCommand: async (_command, args) => {
+        seenArgs.push(args);
+        if (seenArgs.length === 1) {
+          return {
+            status: 1,
+            output: 'ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile',
+            error: null,
+            errorMessage: 'corepack pnpm install exited with code 1',
+          };
+        }
+        return { status: 0, output: 'Done', error: null };
+      },
+    });
+    assert.deepEqual(seenArgs, [
+      ['pnpm', 'install', '--frozen-lockfile', '--prefer-offline'],
+      ['pnpm', 'install', '--no-frozen-lockfile', '--prefer-offline'],
+    ]);
+    assert.equal(readFileSync(workspaceYamlPath, 'utf8'), originalYaml);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test('installSelfhostWorkspace fails fast on non-transient install errors and still restores pnpm-workspace.yaml', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'selfhost-pnpm-install-fail-'));
   const workspaceYamlPath = join(dir, 'pnpm-workspace.yaml');
   const originalYaml = "onlyBuiltDependencies:\n  - '@posthog/cli'\n";
@@ -122,7 +160,7 @@ await test('installSelfhostWorkspace fails fast on non-transient lockfile errors
             attempts += 1;
             return {
               status: 1,
-              output: 'ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile',
+              output: 'ERR_PNPM_NO_MATCHING_VERSION No matching version found',
               error: null,
               errorMessage: 'corepack pnpm install exited with code 1',
             };

@@ -34,6 +34,10 @@ import { AgentIcon } from '@/components/icons/agent-icon';
 import { StackedZapIcon } from '@/components/icons/stacked-zap-icon';
 import { ComposerAgentRolePanel } from '@/components/sessions/composer-agent-role-panel';
 import {
+  resolveRunConfigAgentLock,
+  type AgentLockMode,
+} from '@/lib/session-agent-switch';
+import {
   RecentRunConfigMenuGroup,
   type RecentRunConfigItem,
 } from '@/components/sessions/recent-run-config-menu-group';
@@ -261,15 +265,17 @@ function ValueSubTrigger({
   value,
   icon,
   disabled = false,
+  testId,
 }: {
   label: string;
   value: string | null;
   /** Rides beside the value, for a row whose value has a mark of its own. */
   icon?: ReactNode;
   disabled?: boolean;
+  testId?: string;
 }) {
   return (
-    <Menu.SubmenuTrigger disabled={disabled}>
+    <Menu.SubmenuTrigger data-testid={testId} disabled={disabled}>
       {label}
       <span {...stylex.props(styles.rowValue)}>
         {icon}
@@ -538,7 +544,7 @@ export type DesktopRunConfigMenuProps = {
   emptyAgentLabel?: string;
   /** Keep the whole run-config menu inert and explain why on hover/focus. */
   disabledReason?: string;
-  agentLocked?: boolean;
+  agentLockMode?: AgentLockMode;
   fallbackAgent?: {
     cliType?: AgentConfigCliType | null;
     agentType?: string | null;
@@ -598,7 +604,7 @@ export function DesktopRunConfigMenu({
   showAgentNameInTrigger = false,
   emptyAgentLabel,
   disabledReason,
-  agentLocked = false,
+  agentLockMode = 'unlocked',
   fallbackAgent,
   onAgentConfigChange,
   modelOptions,
@@ -670,7 +676,11 @@ export function DesktopRunConfigMenu({
         : null,
     [agentSelection, selectableAgentConfigs]
   );
-  const isAgentLocked = agentLocked || onAgentConfigChange == null || agentOptions.length === 0;
+  const { agentLocked: isAgentLocked, presetLocked } = resolveRunConfigAgentLock({
+    agentLockMode,
+    hasChangeHandler: onAgentConfigChange != null,
+    optionCount: agentOptions.length,
+  });
 
   /* Model (free-standing modelOptions first, else the model config selector). */
   const modelConfigSelector: AcpSelectConfigOptionSelector | undefined = modelSelectors[0];
@@ -912,6 +922,7 @@ export function DesktopRunConfigMenu({
                 type="button"
                 aria-label={runConfigButtonAriaLabel}
                 aria-disabled
+                data-testid="run-config-trigger"
                 data-run-config-trigger=""
                 data-agent-config-id={selectedAgentConfig?.id}
                 data-machine-id={selectedAgentConfig?.machineId}
@@ -926,6 +937,7 @@ export function DesktopRunConfigMenu({
       ) : (
         <Menu.Trigger
           aria-label={runConfigButtonAriaLabel}
+          data-testid="run-config-trigger"
           data-run-config-trigger=""
           data-agent-config-id={selectedAgentConfig?.id}
           data-machine-id={selectedAgentConfig?.machineId}
@@ -981,6 +993,7 @@ export function DesktopRunConfigMenu({
             ) : (
               <Menu.Submenu>
                 <ValueSubTrigger
+                  testId="run-config-role-trigger"
                   label={roleLabel}
                   value={selectedRole?.name ?? t('chat.runConfig.roles.none', 'None')}
                   icon={
@@ -1026,7 +1039,11 @@ export function DesktopRunConfigMenu({
               </Menu.Item>
             ) : (
               <Menu.Submenu>
-                <ValueSubTrigger label={agentLabel} value={selectedAgentConfig?.name ?? null} />
+                <ValueSubTrigger
+                  testId="run-config-agent-trigger"
+                  label={agentLabel}
+                  value={selectedAgentConfig?.name ?? null}
+                />
                 <Menu.Content
                   {...submenuPlacement}
                   {...COMPACT_OPTION_SUBMENU_BOUNDS}
@@ -1072,7 +1089,7 @@ export function DesktopRunConfigMenu({
             const selectedLabel =
               selector.options.find((option) => option.value === selectedValue)?.label ??
               selectedValue;
-            const locked = selector.configId === 'agent_preset' && agentLocked;
+            const locked = selector.configId === 'agent_preset' && presetLocked;
             return (
               <Menu.Submenu key={selector.configId}>
                 <ValueSubTrigger label={selector.label} value={selectedLabel} disabled={locked} />

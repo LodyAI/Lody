@@ -52,6 +52,8 @@ type PromptBlockBuilder = {
 const createPromptHandler = (args: {
   workspaceRoot: string;
   workspaceId: WorkspaceId;
+  encryptedWorkspace?: boolean;
+  backupExcluder?: { exclude(directory: string): Promise<'excluded'> };
 }): MessageHandler & PromptBlockBuilder => {
   const sessionManager = {
     getSession: vi.fn(() => ({
@@ -80,6 +82,8 @@ const createPromptHandler = (args: {
     machineName: 'machine',
     cliVersion: '0.0.0',
     cloudPort: createTestCloudPort(),
+    ...(args.encryptedWorkspace ? { encryptedWorkspace: true } : {}),
+    ...(args.backupExcluder ? { backupExcluder: args.backupExcluder } : {}),
   }) as MessageHandler & PromptBlockBuilder;
   return handler;
 };
@@ -95,6 +99,34 @@ describe('MessageHandler session file ACP prompt blocks', () => {
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("keeps an encrypted workspace's decrypted attachments out of system backups, never a local one's", async () => {
+    const excluded: string[] = [];
+    const backupExcluder = {
+      exclude: async (directory: string) => {
+        excluded.push(directory);
+        return 'excluded' as const;
+      },
+    };
+    const attachmentsDir = path.join(tmpDir, ATTACHMENTS_DIR_RELATIVE);
+    for (const encryptedWorkspace of [false, true]) {
+      const handler = createPromptHandler({
+        workspaceRoot: tmpDir,
+        workspaceId,
+        encryptedWorkspace,
+        backupExcluder,
+      });
+      try {
+        const ensure = (
+          handler as unknown as { ensureSessionAttachmentsDir(id: SessionId): Promise<string> }
+        ).ensureSessionAttachmentsDir.bind(handler);
+        expect(await ensure(sessionId)).toBe(attachmentsDir);
+        expect(excluded.includes(attachmentsDir)).toBe(encryptedWorkspace);
+      } finally {
+        await handler.cleanup();
+      }
+    }
   });
 
   it('sends materialized file attachments as ACP resource links', async () => {

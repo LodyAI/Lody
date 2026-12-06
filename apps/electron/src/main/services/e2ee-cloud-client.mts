@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview'
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas'
 import type { SharingRemote } from '@lody/e2ee-machine-sharing'
@@ -17,6 +18,7 @@ import {
 import { ConvexHttpClient } from 'convex/browser'
 import {
   api,
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
   makeBatchMailboxStatus,
   makeInlineMailboxFetch,
   makeInlineMailboxPut,
@@ -35,6 +37,7 @@ import type {
   E2eeWorkspaceHistoryPage
 } from '@lody/cloud-api'
 import {
+  LedgerJoinSource,
   LedgerLog,
   LedgerLogError,
   BackendError,
@@ -42,6 +45,11 @@ import {
   KeyMailbox,
   type RecoveryVaultStore
 } from '@lody/e2ee-core/services'
+import {
+  SnapshotReadError,
+  createSnapshotDownloader,
+  type SnapshotRouteAccess
+} from '@lody/e2ee-client'
 import {
   decodeRecoveryVaultCiphertext,
   encodeRecoveryVaultCiphertext,
@@ -96,7 +104,7 @@ const historyPage = z.object({
   genesisHash: hash,
   checkpoint,
   startIndex: nonnegative,
-  recordsHex: z.array(bytesHex(16_384)).max(64),
+  recordsHex: z.array(bytesHex(16_384)).max(E2EE_HISTORY_MAX_PAGE_RECORDS),
   position: z.string().min(1),
   nextCursor: z.string().min(1).nullable()
 })
@@ -159,7 +167,6 @@ const pairingClaim = z
               z.object({
                 workspaceId: z.string().min(1),
                 genesisHash: hash,
-                invitationHex: bytesHex(3 * 1024 * 1024),
                 admissionRecordHex: bytesHex(8192).optional().catch(undefined),
                 mailboxPreview: z
                   .object({
@@ -390,7 +397,13 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
   platformKind: 'cloud' | 'local'
   deploymentUrl: string
   convexToken: (signal: AbortSignal) => Promise<unknown>
+  accountActive?: () => boolean
   fetch?: typeof globalThis.fetch
+  snapshotRoutes?: {
+    readonly origin: string
+    readonly sessionToken: (signal?: AbortSignal) => Promise<string | null>
+    readonly accountActive?: () => boolean
+  }
   /** Wall clock for token reuse; injected by tests. */
   now?: () => number
   /** Backoff delay hook between transient HTTP gateway retries; injected by tests. */
@@ -415,6 +428,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
   const inlineMailboxReads = new Map<string, string>()
   const inlineMailboxStatuses = new Map<string, z.infer<typeof status>>()
   const inlineStagedGroups = new Map<string, unknown>()
+  const snapshotDownloader = createSnapshotDownloader()
   const cacheBounded = <V extends unknown>(map: Map<string, V>, key: string, value: V) => {
     if (map.size >= 512 && !map.has(key)) {
       const oldest = map.keys().next().value
@@ -428,6 +442,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
     inlineMailboxReads.clear()
     inlineMailboxStatuses.clear()
     inlineStagedGroups.clear()
+    snapshotDownloader.clear()
     owner.abort()
   })
   yield* Effect.addFinalizer(() => close)
@@ -442,6 +457,14 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
   }
   const inlineStageGroup = makeInlineStageGroup()
   const fetch = input.fetch ?? globalThis.fetch
+  const isAccountActive = () =>
+    input.accountActive?.() !== false && input.snapshotRoutes?.accountActive?.() !== false
+  const assertAccountActive = () => {
+    if (!isAccountActive()) {
+      reusable = undefined
+      throw unavailable()
+    }
+  }
 
   async function runConvex<T>(
     work: (client: ConvexHttpClient) => Promise<unknown>,
@@ -454,6 +477,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
     let terminalFailure: BackendError | undefined
     try {
       combined.throwIfAborted()
+      assertAccountActive()
       let token: string
       if (reusable && now() < reusable.renewAt) token = reusable.token
       else {
@@ -461,6 +485,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
           throw unavailable()
         })
         combined.throwIfAborted()
+        assertAccountActive()
         const tokenResponse = z
           .union([
             z.object({ data: z.object({ token: z.string().min(1) }) }),
@@ -483,6 +508,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
           let httpResponse!: Response
           for (let attempt = 0; attempt <= TRANSIENT_GATEWAY_RETRY_DELAYS_MS.length; attempt++) {
             combined.throwIfAborted()
+            assertAccountActive()
             httpResponse = await fetch(url, { ...options, signal: combined }).catch(() => {
               throw unavailable()
             })
@@ -496,6 +522,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 throw unavailable()
               })
               combined.throwIfAborted()
+              assertAccountActive()
               continue
             }
             break
@@ -1164,7 +1191,8 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   let fixed: E2eeWorkspaceHistoryPage['checkpoint'] | undefined
                   const records: Uint8Array[] = []
                   let bytes = 0
-                  for (let pageNumber = 0; pageNumber < 256; pageNumber++) {
+                  let pageNumber = 0
+                  while (true) {
                     const page =
                       pageNumber === 0 &&
                       retained &&
@@ -1177,7 +1205,12 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                             (client) =>
                               client.action(api.e2eeWorkspaces.history, {
                                 workspaceId,
-                                ...(cursor ? { cursor, checkpoint: fixed } : after ? { after } : {})
+                                ...(cursor
+                                  ? { cursor }
+                                  : {
+                                      limit: 129,
+                                      ...(after ? { after } : { fromIndex: base.length })
+                                    })
                               }),
                             historyPage,
                             signal
@@ -1208,9 +1241,11 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                         }
                       }
                     }
+                    if (!page.recordsHex.length || page.nextCursor === cursor)
+                      return yield* unavailable()
                     cursor = page.nextCursor
+                    pageNumber++
                   }
-                  return yield* unavailable()
                 }).pipe(Effect.mapError((cause) => new LedgerLogError({ cause })))
             }
           : {}),
@@ -1222,16 +1257,20 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             let cursor: string | undefined,
               fixed: { length: number; headHash: string } | undefined,
               bytes = 0
-            for (let pageNumber = 0; pageNumber < 256; pageNumber++) {
+            let pageNumber = 0
+            while (true) {
               const page = yield* request(
                 (client) =>
                   client.action(api.e2eeWorkspaces.history, {
                     workspaceId,
                     ...(cursor
-                      ? { cursor, checkpoint: fixed }
-                      : cached && cached.anchorHex === anchorHex
-                        ? { after: cached.position }
-                        : {})
+                      ? { cursor }
+                      : {
+                          limit: 129,
+                          ...(cached && cached.anchorHex === anchorHex
+                            ? { after: cached.position }
+                            : { fromIndex: 0 })
+                        })
                   }),
                 historyPage,
                 signal
@@ -1278,9 +1317,10 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   }
                 }
               }
+              if (!page.recordsHex.length || page.nextCursor === cursor) return yield* unavailable()
               cursor = page.nextCursor
+              pageNumber++
             }
-            return yield* unavailable()
           }).pipe(
             Effect.tap((value) =>
               Effect.sync(() => {
@@ -1437,6 +1477,102 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
         signal,
         original.credential !== undefined
       )
+    },
+    joinSource: (
+      workspaceId: string,
+      genesis: Bytes.GenesisHash,
+      access?: { readonly credential?: string; readonly cliToken?: string },
+      signal?: AbortSignal
+    ): LedgerJoinSource['Service'] => {
+      const genesisHex = hex(genesis.toBytes())
+      const snapshotRoutes = input.snapshotRoutes && { ...input.snapshotRoutes }
+      return LedgerJoinSource.of({
+        readRecords: (fromIndex, limit) =>
+          request(
+            (client) =>
+              client.action(api.e2eeWorkspaces.history, {
+                workspaceId,
+                fromIndex,
+                limit,
+                ...(access?.credential ? { credential: access.credential } : {}),
+                ...(access?.cliToken ? { cliToken: access.cliToken } : {})
+              }),
+            historyPage,
+            signal,
+            access?.credential !== undefined
+          ).pipe(
+            Effect.flatMap((page) =>
+              page.workspaceId === workspaceId &&
+              page.genesisHash === genesisHex &&
+              page.startIndex === fromIndex &&
+              page.recordsHex.length <= limit &&
+              fromIndex + page.recordsHex.length <= page.checkpoint.length
+                ? Effect.succeed({
+                    records: page.recordsHex.map(raw),
+                    tip: {
+                      length: page.checkpoint.length,
+                      head: Result.getOrThrow(Bytes.recordHash(raw(page.checkpoint.headHash)))
+                    },
+                    nextOffset: page.position
+                  })
+                : Effect.fail(unavailable())
+            ),
+            Effect.mapError((cause) => new LedgerLogError({ cause }))
+          ),
+        readSnapshot: (stateDigest, budget) => {
+          const digest = stateDigest.toBytes()
+          const digestHex = hex(digest)
+          const authScope = access?.credential
+            ? `cred:${createHash('sha256').update(access.credential).digest('hex')}`
+            : access?.cliToken
+              ? `cli:${createHash('sha256').update(access.cliToken).digest('hex')}`
+              : 'session'
+          const downloadKey = `${workspaceId}:${genesisHex}:${digestHex}:${authScope}`
+          return Effect.gen(function* () {
+            if (!snapshotRoutes || !snapshotRoutes.origin) return yield* new LedgerLogError({})
+            const isClosedOrSwitched = () =>
+              owner.signal.aborted || signal?.aborted === true || !isAccountActive()
+            if (isClosedOrSwitched()) return yield* new LedgerLogError({})
+            const combinedSignal = (inner?: AbortSignal | null) => {
+              const list = [owner.signal, ...(signal ? [signal] : []), ...(inner ? [inner] : [])]
+              return list.length === 1 ? list[0]! : AbortSignal.any(list)
+            }
+            const scopedFetch: typeof globalThis.fetch = (url, init) => {
+              const merged = combinedSignal(init?.signal)
+              if (merged.aborted || !isAccountActive()) {
+                return Promise.reject(new DOMException('Aborted', 'AbortError'))
+              }
+              return fetch(url, { ...init, signal: merged })
+            }
+            const sessionToken = yield* Effect.tryPromise({
+              try: (effectSignal) => snapshotRoutes.sessionToken(combinedSignal(effectSignal)),
+              catch: () => new LedgerLogError({})
+            })
+            if (isClosedOrSwitched()) return yield* new LedgerLogError({})
+            const routeAccess: SnapshotRouteAccess = {
+              origin: snapshotRoutes.origin,
+              workspaceId,
+              stateDigest: digestHex,
+              ...(sessionToken ? { sessionToken } : {}),
+              ...(access?.credential ? { credential: access.credential } : {}),
+              ...(access?.cliToken ? { cliToken: access.cliToken } : {}),
+              fetch: scopedFetch
+            }
+            return yield* snapshotDownloader
+              .download({
+                key: downloadKey,
+                access: routeAccess,
+                expectedStateDigest: digest,
+                budget,
+                guard: () =>
+                  isClosedOrSwitched()
+                    ? Effect.fail(new SnapshotReadError({ code: 'unavailable' }))
+                    : Effect.void
+              })
+              .pipe(Effect.mapError((cause) => new LedgerLogError({ cause })))
+          })
+        }
+      })
     },
     staging,
     /** Opaque recovery-vault ciphertext storage. Login gates retrieval only; the

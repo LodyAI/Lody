@@ -1,333 +1,164 @@
 import type { SessionId } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
-
 import { LRUCache } from '@/lib/lru-cache';
 
-type ManagedPreviewFrameEntry = {
+type Entry = {
   iframe: HTMLIFrameElement;
   viewerUrl: string;
   loaded: boolean;
-  parkedTimer?: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
 };
-
-type StatePreservingParent = HTMLElement & {
-  moveBefore?: (node: Node, child: Node | null) => void;
-};
-
+type Movable = HTMLElement & { moveBefore?: (node: Node, child: Node | null) => void };
+export type ExecutableHtmlPreviewSupport = 'automatic' | 'opt-in' | 'unsupported';
 export const MAX_MANAGED_PREVIEW_FRAMES = 5;
 export const MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS = 10 * 60 * 1000;
-const PRELOAD_FRAME_TTL_MS = 2 * 60 * 1000;
-
-const styles = stylex.create({
+const STATIC_ALLOW =
+  "accelerometer 'none'; autoplay 'none'; camera 'none'; clipboard-read 'none'; clipboard-write 'none'; display-capture 'none'; encrypted-media 'none'; fullscreen 'none'; geolocation 'none'; gyroscope 'none'; microphone 'none'; midi 'none'";
+const s = stylex.create({
   frame: {
     display: 'block',
     height: '100%',
     width: '100%',
-    borderStyle: 'solid',
-    borderWidth: '0px',
-    backgroundColor: 'var(--color-white)',
+    borderWidth: 0,
+    backgroundColor: '#fff',
   },
-  preload: {
-    position: 'fixed',
-    left: -10000,
-    top: 0,
-    width: 'min(720px, 100vw)',
-    height: '100vh',
-    visibility: 'hidden',
-    pointerEvents: 'none',
-  },
+  hide: { position: 'fixed', left: -10000, top: 0, visibility: 'hidden', pointerEvents: 'none' },
+  sz: { width: 'min(720px, 100vw)', height: '100vh' },
 });
-
-// A single speculative frame, separate from the already-opened page LRU.
-let preload:
-  | {
-      sessionId: SessionId;
-      entry: ManagedPreviewFrameEntry;
-      dispose: () => void;
-    }
-  | undefined;
-
-/**
- * Only an atomic move preserves an iframe's browsing context while reparenting.
- * Without it, parking and re-hosting a frame each reload the page, so caching
- * would cost more loads than mounting a fresh iframe every time.
- */
-const supportsStatePreservingMove = (): boolean =>
+let preload: { id: SessionId; entry: Entry; dispose: () => void } | undefined;
+let parkingLot: HTMLDivElement | null = null;
+const canMove = () =>
   typeof HTMLElement !== 'undefined' &&
-  typeof (HTMLElement.prototype as StatePreservingParent).moveBefore === 'function';
-
-export const supportsCredentiallessManagedPreviewFrames = (): boolean =>
-  typeof HTMLIFrameElement !== 'undefined' && 'credentialless' in HTMLIFrameElement.prototype;
-
-/**
- * WebKit engines: desktop Safari and every iOS browser, including Chrome (CriOS),
- * Edge (EdgiOS), and Firefox (FxiOS) on iOS. Desktop Chromium, Gecko, and
- * Chromium-based WebViews are deliberately excluded.
- */
-export const isWebKitUserAgent = (userAgent: string): boolean =>
-  /\bAppleWebKit\//u.test(userAgent) && !/\b(?:Chrome|Chromium|Firefox|Edg)\//u.test(userAgent);
-
-/**
- * How a self-contained HTML document may execute its own scripts.
- * - `automatic`: credentialless frames exist (Chromium), so a self-navigation
- *   is still cookie-less and the preview may run without a separate opt-in.
- * - `opt-in`: WebKit has no credentialless frames. A self-navigation would be an
- *   ordinary request, and the frame shares the app's main thread, so scripts run
- *   only after the user explicitly chooses to run them for this document.
- * - `unsupported`: any other engine (including Gecko) stays read-only.
- */
-export type ExecutableHtmlPreviewSupport = 'automatic' | 'opt-in' | 'unsupported';
+  typeof (HTMLElement.prototype as Movable).moveBefore === 'function';
+const destroy = (e: Entry) => (clearTimeout(e.timer), (e.timer = undefined), e.iframe.remove());
+const frames = new LRUCache<SessionId, Entry>(MAX_MANAGED_PREVIEW_FRAMES, {
+  onEvict: (_id, e) => destroy(e),
+});
+const preloadFor = (id: SessionId) => (preload?.id === id ? preload : undefined);
 
 export const getExecutableHtmlPreviewSupport = (): ExecutableHtmlPreviewSupport => {
-  if (supportsCredentiallessManagedPreviewFrames()) return 'automatic';
-  if (typeof navigator !== 'undefined' && isWebKitUserAgent(navigator.userAgent)) return 'opt-in';
-  return 'unsupported';
+  if (typeof HTMLIFrameElement !== 'undefined' && 'credentialless' in HTMLIFrameElement.prototype)
+    return 'automatic';
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  return /\bAppleWebKit\//u.test(ua) && !/\b(?:Chrome|Chromium|Firefox|Edg)\//u.test(ua)
+    ? 'opt-in'
+    : 'unsupported';
 };
-
-const clearParkedTimer = (entry: ManagedPreviewFrameEntry): void => {
-  if (entry.parkedTimer !== undefined) {
-    clearTimeout(entry.parkedTimer);
-    entry.parkedTimer = undefined;
-  }
+export const canPrepareManagedPreviewFrame = (id: SessionId) => canMove() && !frames.has(id);
+export const getCachedManagedPreviewFrameUrl = (id: SessionId): string | null =>
+  canMove() ? (frames.get(id)?.viewerUrl ?? preloadFor(id)?.entry.viewerUrl ?? null) : null;
+const hiddenHost = (attr: string) => {
+  const h = document.createElement('div');
+  ((h.className = stylex.props(s.hide, s.sz).className ?? ''),
+    (h.inert = true),
+    h.setAttribute('aria-hidden', 'true'),
+    h.setAttribute(attr, 'true'));
+  return document.body.appendChild(h);
 };
-
-const destroyEntry = (entry: ManagedPreviewFrameEntry): void => {
-  clearParkedTimer(entry);
-  entry.iframe.remove();
-};
-
-const frames = new LRUCache<SessionId, ManagedPreviewFrameEntry>(MAX_MANAGED_PREVIEW_FRAMES, {
-  onEvict: (_sessionId, entry) => destroyEntry(entry),
-});
-
-export const canPrepareManagedPreviewFrame = (sessionId: SessionId): boolean =>
-  supportsStatePreservingMove() && !frames.has(sessionId);
-
-export const getCachedManagedPreviewFrameUrl = (sessionId: SessionId): string | null => {
-  if (!supportsStatePreservingMove()) return null;
-  const cached = frames.get(sessionId);
-  if (cached) return cached.viewerUrl;
-  if (preload?.sessionId === sessionId) return preload.entry.viewerUrl;
-  return null;
-};
-
-let parkingLot: HTMLDivElement | null = null;
-
-const getParkingLot = (): HTMLDivElement => {
-  if (parkingLot?.isConnected) return parkingLot;
-  parkingLot = document.createElement('div');
-  parkingLot.className = stylex.props(styles.preload).className ?? '';
-  parkingLot.inert = true;
-  parkingLot.setAttribute('aria-hidden', 'true');
-  parkingLot.setAttribute('data-lody-managed-preview-parking', 'true');
-  document.body.appendChild(parkingLot);
-  return parkingLot;
-};
-
-const moveFrame = (parent: HTMLElement, entry: ManagedPreviewFrameEntry): void => {
-  const statePreservingParent = parent as StatePreservingParent;
-  if (
-    entry.iframe.isConnected &&
-    parent.isConnected &&
-    typeof statePreservingParent.moveBefore === 'function'
-  ) {
+const moveFrame = (parent: HTMLElement, e: Entry) => {
+  const p = parent as Movable;
+  if (e.iframe.isConnected && parent.isConnected && typeof p.moveBefore === 'function') {
     try {
-      statePreservingParent.moveBefore(entry.iframe, null);
-      return;
+      return p.moveBefore(e.iframe, null);
     } catch {
-      // Fall through for browser implementations with stricter move constraints.
+      /* fall through */
     }
   }
-
-  // A detach/attach pair rebuilds the nested browsing context, so the page is
-  // reloading and whatever it had loaded before no longer counts.
-  parent.appendChild(entry.iframe);
-  entry.loaded = false;
+  (parent.appendChild(e.iframe), (e.loaded = false));
+};
+const createEntry = (viewerUrl: string, title: string, html?: string): Entry => {
+  const f = document.createElement('iframe');
+  const e: Entry = { iframe: f, viewerUrl, loaded: false };
+  ((f.className = stylex.props(s.frame).className ?? ''),
+    (f.title = title),
+    f.setAttribute('data-lody-managed-preview-frame', 'true'));
+  if (html !== undefined) {
+    (f.setAttribute('sandbox', 'allow-scripts'),
+      f.setAttribute('credentialless', ''),
+      f.setAttribute('allow', STATIC_ALLOW));
+    ((f.referrerPolicy = 'no-referrer'), (f.srcdoc = html));
+  } else {
+    (f.setAttribute('sandbox', 'allow-forms allow-modals allow-same-origin allow-scripts'),
+      f.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen'),
+      (f.src = viewerUrl));
+  }
+  return (f.addEventListener('load', () => (e.loaded = true)), e);
 };
 
-const createEntry = (
-  viewerUrl: string,
-  title: string,
-  documentHtml?: string
-): ManagedPreviewFrameEntry => {
-  const iframe = document.createElement('iframe');
-  const entry: ManagedPreviewFrameEntry = {
-    iframe,
-    viewerUrl,
-    loaded: false,
-  };
-  iframe.className = stylex.props(styles.frame).className ?? '';
-  iframe.title = title;
-  iframe.setAttribute('data-lody-managed-preview-frame', 'true');
-  if (documentHtml !== undefined) {
-    // The source document is untrusted. It gets scripts for its own behavior and
-    // the annotation runtime, but no same-origin, form, popup, download, modal,
-    // storage, clipboard, fullscreen, or top-navigation privileges.
-    iframe.setAttribute('sandbox', 'allow-scripts');
-    // If source JavaScript navigates the iframe despite the self-contained
-    // contract, keep the resulting request in a credentialless context where the
-    // engine supports it. WebKit ignores the attribute: there a self-navigation
-    // leaves the policy CSP behind and is an ordinary request, which is why WebKit
-    // runs these documents only after an explicit user opt-in and the preview
-    // surface exits rendered mode on any unexpected document load.
-    iframe.setAttribute('credentialless', '');
-    iframe.referrerPolicy = 'no-referrer';
-    iframe.setAttribute(
-      'allow',
-      "accelerometer 'none'; autoplay 'none'; camera 'none'; clipboard-read 'none'; " +
-        "clipboard-write 'none'; display-capture 'none'; encrypted-media 'none'; " +
-        "fullscreen 'none'; geolocation 'none'; gyroscope 'none'; microphone 'none'; midi 'none'"
-    );
-  } else {
-    // The managed application preview runs on an isolated endpoint origin and
-    // needs normal app semantics, so the sandbox stays permissive but explicit.
-    iframe.setAttribute('sandbox', 'allow-forms allow-modals allow-same-origin allow-scripts');
-    iframe.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen');
-  }
-  iframe.addEventListener('load', () => {
-    entry.loaded = true;
-  });
-  if (documentHtml === undefined) {
-    iframe.src = viewerUrl;
-  } else {
-    iframe.srcdoc = documentHtml;
-  }
-  return entry;
-};
-
-/** The returned cleanup owns only preparation; it cannot destroy a claimed page. */
 export const prepareManagedPreviewFrame = (
-  sessionId: SessionId,
+  id: SessionId,
   viewerUrl: string,
   title: string
 ): (() => void) => {
-  if (!canPrepareManagedPreviewFrame(sessionId)) return () => {};
+  if (!canPrepareManagedPreviewFrame(id)) return () => {};
   preload?.dispose();
-  const host = document.createElement('div');
-  host.className = stylex.props(styles.preload).className ?? '';
-  host.inert = true;
-  host.setAttribute('aria-hidden', 'true');
-  host.setAttribute('data-lody-preview-preload', 'true');
-  document.body.appendChild(host);
+  const host = hiddenHost('data-lody-preview-preload');
   const entry = createEntry(viewerUrl, title);
   host.appendChild(entry.iframe);
-  let timer: ReturnType<typeof setTimeout>;
-  const dispose = () => {
-    clearTimeout(timer);
-    if (preload?.entry === entry) {
-      preload = undefined;
-      destroyEntry(entry);
-    }
-    host.remove();
-  };
-  timer = setTimeout(dispose, PRELOAD_FRAME_TTL_MS);
-  preload = { sessionId, entry, dispose };
-  return dispose;
+  const dispose = () => (
+    clearTimeout(timer),
+    preload?.entry === entry && ((preload = undefined), destroy(entry)),
+    host.remove()
+  );
+  const timer = setTimeout(dispose, 2 * 60 * 1000);
+  return ((preload = { id, entry, dispose }), dispose);
 };
-
-export const acquireManagedPreviewFrame = ({
-  sessionId,
-  viewerUrl,
-  title,
-  host,
-  documentHtml,
-  scriptsOptedIn = false,
-}: {
-  /** Cache key for application previews; static documents are never cached and need none. */
+export const acquireManagedPreviewFrame = (o: {
   sessionId: SessionId | null;
   viewerUrl: string;
   title: string;
   host: HTMLElement;
   documentHtml?: string;
-  /** The user explicitly chose to run this static document's scripts. */
   scriptsOptedIn?: boolean;
-}): { iframe: HTMLIFrameElement; loaded: boolean } => {
-  if (documentHtml !== undefined) {
-    const support = getExecutableHtmlPreviewSupport();
-    if (support === 'unsupported') {
+}) => {
+  if (o.documentHtml !== undefined) {
+    const sup = getExecutableHtmlPreviewSupport();
+    if (sup === 'unsupported')
       throw new Error('Static HTML preview is not supported by this browser engine.');
-    }
-    // Enforce the WebKit opt-in here, not only in the UI, so a new caller that
-    // passes a document cannot run repository scripts without consent.
-    if (support === 'opt-in' && !scriptsOptedIn) {
+    if (sup === 'opt-in' && !o.scriptsOptedIn)
       throw new Error('Static HTML preview scripts require an explicit opt-in on this engine.');
-    }
   }
-  // Static documents can execute arbitrary user-authored JavaScript. Never
-  // park them in the dormant-frame cache where they could keep running after
-  // the file tab or rendered mode is no longer visible.
-  if (documentHtml !== undefined || !supportsStatePreservingMove()) {
-    const entry = createEntry(viewerUrl, title, documentHtml);
-    host.appendChild(entry.iframe);
-    return { iframe: entry.iframe, loaded: false };
+  if (o.documentHtml !== undefined || !canMove()) {
+    const e = createEntry(o.viewerUrl, o.title, o.documentHtml);
+    return (o.host.appendChild(e.iframe), { iframe: e.iframe, loaded: false });
   }
-  if (sessionId === null) throw new Error('Managed application previews require a session.');
-
-  const prepared = preload?.sessionId === sessionId ? preload : undefined;
-  if (prepared && prepared.entry.viewerUrl !== viewerUrl) prepared.dispose();
-  let entry =
-    frames.get(sessionId) ?? (preload?.sessionId === sessionId ? preload.entry : undefined);
-  if (!entry) {
-    entry = createEntry(viewerUrl, title, documentHtml);
-  } else {
-    clearParkedTimer(entry);
-    entry.iframe.title = title;
-    if (entry.viewerUrl !== viewerUrl) {
-      entry.viewerUrl = viewerUrl;
-      entry.loaded = false;
-      entry.iframe.src = viewerUrl;
-    }
-  }
-
-  // Re-inserting marks the in-use frame as most recently used, so it can never
-  // be the entry evicted to make room for another session.
-  frames.set(sessionId, entry);
-  moveFrame(host, entry);
-  if (preload?.entry === entry) {
+  if (o.sessionId === null) throw new Error('Managed application previews require a session.');
+  const prep = preloadFor(o.sessionId);
+  if (prep && prep.entry.viewerUrl !== o.viewerUrl) prep.dispose();
+  const e =
+    frames.get(o.sessionId) ?? preloadFor(o.sessionId)?.entry ?? createEntry(o.viewerUrl, o.title);
+  (clearTimeout(e.timer), (e.timer = undefined), (e.iframe.title = o.title));
+  if (e.viewerUrl !== o.viewerUrl)
+    ((e.viewerUrl = o.viewerUrl), (e.loaded = false), (e.iframe.src = o.viewerUrl));
+  (frames.set(o.sessionId, e), moveFrame(o.host, e));
+  if (preload?.entry === e) {
     const claimed = preload;
-    preload = undefined;
-    claimed.dispose();
+    ((preload = undefined), claimed.dispose());
   }
-  return { iframe: entry.iframe, loaded: entry.loaded };
+  return { iframe: e.iframe, loaded: e.loaded };
 };
-
-export const releaseManagedPreviewFrame = (
-  sessionId: SessionId | null,
-  iframe: HTMLIFrameElement
-): void => {
-  if (sessionId === null) {
-    // Static documents are never cached; their JavaScript dies with the surface.
-    iframe.remove();
-    return;
-  }
-  const entry = frames.get(sessionId);
-  if (!entry || entry.iframe !== iframe) {
-    // Never cached (no atomic move) or already superseded: nothing to preserve.
-    iframe.remove();
-    return;
-  }
-  moveFrame(getParkingLot(), entry);
-  clearParkedTimer(entry);
-  entry.parkedTimer = setTimeout(() => {
-    if (frames.get(sessionId) === entry) {
-      frames.delete(sessionId);
-      destroyEntry(entry);
-    }
-  }, MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS);
+export const releaseManagedPreviewFrame = (id: SessionId | null, iframe: HTMLIFrameElement) => {
+  const e = id === null ? undefined : frames.get(id);
+  if (!e || e.iframe !== iframe) return iframe.remove();
+  moveFrame(
+    parkingLot?.isConnected
+      ? parkingLot
+      : (parkingLot = hiddenHost('data-lody-managed-preview-parking')),
+    e
+  );
+  clearTimeout(e.timer);
+  e.timer = setTimeout(
+    () => frames.get(id!) === e && (frames.delete(id!), destroy(e)),
+    MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS
+  );
 };
-
-export const clearManagedPreviewFrame = (sessionId: SessionId): void => {
-  if (preload?.sessionId === sessionId) preload.dispose();
-  const entry = frames.get(sessionId);
-  if (!entry) return;
-  frames.delete(sessionId);
-  destroyEntry(entry);
+export const clearManagedPreviewFrame = (id: SessionId) => {
+  preloadFor(id)?.dispose();
+  const e = frames.get(id);
+  if (e) (frames.delete(id), destroy(e));
 };
-
-export const clearAllManagedPreviewFrames = (): void => {
+export const clearAllManagedPreviewFrames = () => {
   preload?.dispose();
-  for (const entry of frames.values()) {
-    destroyEntry(entry);
-  }
+  for (const e of frames.values()) destroy(e);
   frames.clear();
 };

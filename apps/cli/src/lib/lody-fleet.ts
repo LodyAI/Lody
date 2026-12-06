@@ -2811,6 +2811,7 @@ export class LodyFleet {
       genesisHash: message.genesisHash,
       pairingSessionId: message.pairingSessionId,
       approverDeviceId: message.approverDeviceId,
+      approverSigningPublicKey: message.approverSigningPublicKey,
       deviceId: message.machineDeviceId,
       checkpointPosition: message.checkpointPosition,
       checkpointHash: message.checkpointHash,
@@ -2835,6 +2836,9 @@ export class LodyFleet {
           expectedDeviceId: captured.deviceId,
           pairingSessionId: captured.pairingSessionId,
           approverDeviceId: captured.approverDeviceId,
+          approverSigningPublicKey: captured.approverSigningPublicKey,
+          checkpointPosition: captured.checkpointPosition,
+          checkpointHash: captured.checkpointHash,
           cloud: e2eeCloud,
           onUnavailable: () => this.logger.debug('e2ee_background_unavailable'),
         });

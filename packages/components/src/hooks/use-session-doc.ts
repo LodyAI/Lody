@@ -25,7 +25,11 @@ import {
 import { browserOnlineAtom } from '@/atoms/control-connection';
 import type { RoomSyncState } from '@/lib/room-sync-state';
 import { subscribeLatestOnAnimationFrame } from '@/lib/latest-frame-subscription';
-import { subscribeOnFrame, type ConversationView } from '@/lib/conversation-view';
+import {
+  isLatestAssistantForkBlockedByAgentSwitch,
+  subscribeOnFrame,
+  type ConversationView,
+} from '@/lib/conversation-view';
 
 declare global {
   interface Window {
@@ -116,6 +120,7 @@ export type UseSessionDocSyncStateResult = {
   synced: boolean;
   syncState: RoomSyncState;
   hasLocalHistory: boolean;
+  forkBlockedByAgentSwitch: boolean;
 };
 
 type SessionHistoryHint = Pick<
@@ -558,6 +563,7 @@ export function useSessionDocSyncState(
   const [ready, setReady] = useState(false);
   const [syncState, setSyncState] = useState<RoomSyncState>('idle');
   const [hasLocalHistory, setHasLocalHistory] = useState(false);
+  const [forkBlockedByAgentSwitch, setForkBlockedByAgentSwitch] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -568,6 +574,7 @@ export function useSessionDocSyncState(
     setReady(false);
     setSyncState('idle');
     setHasLocalHistory(false);
+    setForkBlockedByAgentSwitch(false);
 
     if (!enabled || !runtime) {
       return () => {};
@@ -584,7 +591,10 @@ export function useSessionDocSyncState(
         }
 
         const readHasLocalHistory = () => store.history.turnCount > 0;
+        const readForkBlockedByAgentSwitch = () =>
+          isLatestAssistantForkBlockedByAgentSwitch(store.history);
         setHasLocalHistory(readHasLocalHistory());
+        setForkBlockedByAgentSwitch(readForkBlockedByAgentSwitch());
         setSyncState(store.getSyncState());
         setReady(true);
         releaseSync = store.acquireSync();
@@ -595,6 +605,10 @@ export function useSessionDocSyncState(
               const nextHasLocalHistory = readHasLocalHistory();
               setHasLocalHistory((prev) =>
                 prev === nextHasLocalHistory ? prev : nextHasLocalHistory
+              );
+              const nextForkBlocked = readForkBlockedByAgentSwitch();
+              setForkBlockedByAgentSwitch((prev) =>
+                prev === nextForkBlocked ? prev : nextForkBlocked
               );
             }
           }
@@ -631,5 +645,6 @@ export function useSessionDocSyncState(
     syncState,
     synced: browserOnline && syncState === 'synced',
     hasLocalHistory,
+    forkBlockedByAgentSwitch,
   };
 }

@@ -30,6 +30,11 @@ export function getAuthUserId(): string | null {
   return typeof id === 'string' && id ? id : null;
 }
 
+export function getAuthSessionToken(): string | null {
+  const token = session.getSnapshot().data?.session?.token;
+  return typeof token === 'string' && token ? token : null;
+}
+
 export function subscribeAuthUserId(listener: (userId: string | null) => void): () => void {
   return session.subscribe(() => listener(getAuthUserId()));
 }

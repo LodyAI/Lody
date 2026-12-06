@@ -1,1526 +1,661 @@
+import net from 'node:net';
+import { randomUUID } from 'node:crypto';
 import type { CloudRemotePreviewPort } from '@lody/platform';
-import { PreviewControlAuthority } from './preview-control-authority';
-import type { PreviewControlOperation, PreviewControlProof } from '@lody/shared';
-import net from 'net';
-import { randomUUID } from 'crypto';
-import { z } from 'zod';
-import {
-  DEFAULT_PREVIEW_IDLE_TIMEOUT_MS,
-  DEFAULT_PREVIEW_MAX_ACTIVE_TUNNELS_PER_MACHINE,
-  PREVIEW_CREATE_RATE_LIMIT_MAX,
-  PREVIEW_CREATE_RATE_LIMIT_WINDOW_MS,
-  classifyBrowserHostname,
-  getServerNow,
-  getSessionRoomId,
-  isLoroRepoDocDeleted,
-  type MachineId,
-  type PreviewCandidate,
-  type PreviewCandidateReportRequest,
-  type PreviewCandidateReportResponse,
-  type PreviewConnection,
-  type PreviewErrorCode,
-  type PreviewTarget,
-  type SessionId,
-  type SessionMeta,
-  type SessionPreviewCandidateMeta,
-  type SessionPreviewConnectionMeta,
-  type SessionPreviewEndpointAcquireResponse,
-  type SessionPreviewEndpointReleaseResponse,
-  type SessionPreviewDocState,
-  type SessionPreviewCreateRequest,
-  type SessionPreviewCreateResponse,
-  type SessionPreviewRevokeRequest,
-  type SessionPreviewRevokeResponse,
-  type SessionPreviewStatusRequest,
-  type SessionPreviewStatusResponse,
-  type WorkspaceId,
-} from '@lody/shared';
+import * as S from '@lody/shared';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
-import { LocalPreviewProxyManager } from './local-preview-proxy';
+import { LocalPreviewProxyManager, createPreviewTargetTransport } from './local-preview-proxy';
 import { QuickTunnelSession, type PreviewCloseReason } from './quick-tunnel-session';
-import { createPreviewTargetTransport, fetchPreviewTarget } from './preview-target-transport';
 import { stopPreviewTargetProcess } from './preview-process';
 
-const PreviewSessionProject = z
-  .object({
-    kind: z.string(),
-    localProjectId: z.string().optional(),
-  })
-  .passthrough();
-const PreviewSessionOwner = z.object({
-  userId: z.string(),
-  machineId: z.string(),
-  isArchived: z.boolean().optional(),
-  localProjectId: z.string().optional(),
-  project: PreviewSessionProject.optional(),
-});
-type PreviewSessionMeta = {
-  userId: string;
-  machineId: string;
-  isArchived?: boolean;
-  localProjectId?: string;
-  previewCandidate?: PreviewCandidate;
-  previewConnection?: PreviewConnection;
-};
-
-type SessionPreviewStatePatch = {
-  previewCandidate?: PreviewCandidate;
-  previewConnection?: PreviewConnection;
-};
-
-type PreviewServiceDeps = {
+type Doc = Awaited<ReturnType<LoroDocumentManager['getOrCreateSessionDoc']>>;
+type Room = ReturnType<typeof S.getSessionRoomId>;
+type DocRec = { meta?: unknown; exists?: boolean; e?: boolean; deleted?: boolean };
+type Deps = {
   logger: Logger;
   workspaceDocument: {
     getOrCreateSessionDoc(
-      sessionId: SessionId
-    ): Promise<
-      Pick<
-        Awaited<ReturnType<LoroDocumentManager['getOrCreateSessionDoc']>>,
-        'getPreviewState' | 'setPreviewState'
-      >
-    >;
+      id: S.SessionId
+    ): Promise<Pick<Doc, 'getPreviewState' | 'setPreviewState'>>;
     repo: {
-      getDocMeta(
-        roomId: ReturnType<typeof getSessionRoomId>
-      ): Promise<
-        { meta?: unknown; exists?: boolean; e?: boolean; deleted?: boolean } | undefined | null
-      >;
-      upsertDocMeta(
-        roomId: ReturnType<typeof getSessionRoomId>,
-        patch: Partial<SessionMeta>
-      ): Promise<unknown>;
+      getDocMeta(r: Room): Promise<DocRec | undefined | null>;
+      upsertDocMeta(r: Room, patch: Partial<S.SessionMeta>): Promise<unknown>;
     };
   };
-  machineId: MachineId;
-  workspaceId: WorkspaceId;
+  machineId: S.MachineId;
+  workspaceId: S.WorkspaceId;
   userId: string;
   runtimeBaseUrl: string | null;
   remotePreview: CloudRemotePreviewPort | null;
-  verifySessionAccess?: (input: {
-    sessionId: SessionId;
+  verifySessionAccess?: (i: {
+    sessionId: S.SessionId;
     requesterUserId: string;
     localProjectId?: string;
   }) => Promise<{ allowed: boolean; message?: string }>;
   now?: () => number;
-  stopTargetProcess?: (target: PreviewTarget) => Promise<unknown>;
+  stopTargetProcess?: (t: S.PreviewTarget) => Promise<unknown>;
 };
+type Fail = { code: S.PreviewErrorCode; message: string; retryable: boolean };
+type AccessOpts = { accessRequesterUserId?: string; skipAccessCheck?: boolean };
+type ScopeReq = { machineId: S.MachineId; workspaceId: S.WorkspaceId; sessionId: S.SessionId };
 
-type ValidationFailure = {
-  code: PreviewErrorCode;
-  message: string;
-  retryable: boolean;
-};
-
-type ValidationSuccess = {
-  normalizedTarget: PreviewTarget;
-  connectionAddress: string;
-};
-
-// The Host lease guarantees one Worker; slots span all of its workspaces.
-const machinePreviewSlots = new Map<MachineId, Set<string>>();
-
-const PREVIEW_TCP_TIMEOUT_MS = 2_000;
-const PREVIEW_HTTP_TIMEOUT_MS = 3_000;
-const PREVIEW_APPROVAL_MAX_AGE_MS = 5 * 60 * 1000;
-const PREVIEW_APPROVAL_FUTURE_SKEW_MS = 60 * 1000;
-
-const normalizeHost = (host: string): string => {
-  const trimmed = host.trim().toLowerCase();
-  return trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
-};
-
-const normalizePath = (value: string | undefined): string | undefined => {
-  const trimmed = value?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  if (!trimmed.startsWith('/') || /^https?:\/\//i.test(trimmed) || trimmed.startsWith('//')) {
-    return undefined;
-  }
-  return trimmed;
-};
-
-const normalizeTarget = (target: PreviewTarget): PreviewTarget | ValidationFailure => {
-  if (target.protocol !== 'http' && target.protocol !== 'https') {
-    return {
-      code: 'invalid_protocol',
-      message: 'Preview only supports HTTP(S) targets.',
-      retryable: false,
-    };
-  }
-
-  if (!Number.isInteger(target.port) || target.port < 1 || target.port > 65535) {
-    return {
-      code: 'invalid_port',
-      message: `Invalid preview port: ${target.port}`,
-      retryable: false,
-    };
-  }
-
-  const host = normalizeHost(target.host);
-  const targetClass = classifyBrowserHostname(host);
-  if (targetClass === 'prohibited') {
-    return {
-      code: 'host_prohibited',
-      message: `Preview target host is reserved or unsafe: ${target.host}.`,
-      retryable: false,
-    };
-  }
-  // INVARIANT: a managed preview reaches this machine's own loopback and nothing
-  // else, whether the target came from an agent report or a user's address bar.
-  // There is deliberately no policy parameter that could relax this. The tunnel makes this machine the origin of whatever
-  // it connects to, so accepting a LAN address would turn it into a pivot that
-  // lets a remote workspace member — or an agent that talked them into a click —
-  // reach hosts behind this machine that they could never reach themselves.
-  // User approval does not change that: the approver is on the OTHER side of the
-  // tunnel and cannot see what a LAN address here actually is. The client never
-  // routes LAN addresses here (`parseBrowserAddress` sends them to the user's own
-  // local browser), but this check is the authoritative one — it must hold for
-  // any client, including an older or hostile one.
-  if (targetClass !== 'loopback') {
-    return {
-      code: 'host_not_loopback',
-      message: `Preview target host must be loopback, got ${target.host}.`,
-      retryable: false,
-    };
-  }
-  // The UI classifier accepts *.localhost, but this network boundary accepts only
-  // exact localhost or a literal. HTTP probing selects a loopback address and the
-  // proxy pins HTTP/WS to it; neither can resolve an arbitrary DNS name.
-  if (host !== 'localhost' && net.isIP(host) === 0) {
-    return {
-      code: 'host_not_loopback',
-      message: `Preview target host must be a loopback address or "localhost", got ${target.host}.`,
-      retryable: false,
-    };
-  }
-
-  const normalizedPath = normalizePath(target.path);
-  if (target.path !== undefined && !normalizedPath) {
-    return {
-      code: 'local_server_unreachable',
-      message: 'Preview path must be a path-relative URL starting with "/".',
-      retryable: false,
-    };
-  }
-
-  return {
-    protocol: target.protocol,
-    host,
-    port: target.port,
-    ...(normalizedPath ? { path: normalizedPath } : {}),
-  };
-};
-
-const sameTargetOrigin = (left: PreviewTarget | undefined, right: PreviewTarget): boolean =>
-  !!left &&
-  left.protocol === right.protocol &&
-  normalizeHost(left.host) === normalizeHost(right.host) &&
-  left.port === right.port;
-
-const isValidationFailure = (
-  value: PreviewTarget | ValidationFailure
-): value is ValidationFailure => 'code' in value;
-
-const toUrlHost = (host: string): string => (host.includes(':') ? `[${host}]` : host);
-
-const buildLocalPreviewUrl = (target: PreviewTarget): string =>
-  `${target.protocol}://${toUrlHost(target.host)}:${target.port}${target.path ?? '/'}`;
-
-// `localhost` resolves to a single family, and which one depends on the host's
-// resolver: macOS answers `::1` first, while a Linux box without a routable IPv6
-// address answers `127.0.0.1` only. Probe both loopback literals so a dev server
-// bound to just one stack is still detected.
-const probeHosts = (host: string): string[] =>
-  host === 'localhost' ? ['::1', '127.0.0.1'] : [host];
-
-const probeTcpHost = async (host: string, port: number): Promise<boolean> =>
-  await new Promise((resolve) => {
-    const socket = net.createConnection({ host, port });
-    const timer = setTimeout(() => {
-      socket.destroy();
-      resolve(false);
-    }, PREVIEW_TCP_TIMEOUT_MS);
-
-    socket.once('connect', () => {
-      clearTimeout(timer);
-      socket.end();
-      resolve(true);
-    });
-    socket.once('error', () => {
-      clearTimeout(timer);
-      resolve(false);
-    });
-  });
-
-const probeTcp = async (target: PreviewTarget): Promise<ValidationFailure | null> => {
-  const hosts = probeHosts(target.host);
-  const reachable = (await Promise.all(hosts.map((host) => probeTcpHost(host, target.port)))).some(
-    Boolean
-  );
-  return reachable
-    ? null
-    : {
-        code: 'port_not_listening',
-        message: `No local server is listening on ${target.host}:${target.port}.`,
-        retryable: true,
-      };
-};
-
-const probeHttpHost = async (
-  target: PreviewTarget,
-  host: string
-): Promise<{ ok: true } | { ok: false; error: unknown }> => {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), PREVIEW_HTTP_TIMEOUT_MS);
-  const { dispatcher } = createPreviewTargetTransport(target, host);
+const slotsByMachine = new Map<S.MachineId, Set<string>>();
+const NO_LISTEN = /^(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EADDRNOTAVAIL|EAFNOSUPPORT)$/;
+const SCOPE = 'Preview request does not match this CLI machine or workspace.';
+const fail = (code: S.PreviewErrorCode, message: string, retryable = false): Fail => ({
+  code,
+  message,
+  retryable,
+});
+const isFail = (v: unknown): v is Fail => !!v && typeof v === 'object' && 'code' in v;
+const normHost = (h: string) =>
+  h
+    .trim()
+    .toLowerCase()
+    .replace(/^\[(.*)\]$/, '$1');
+const sameOrigin = (a: S.PreviewTarget | undefined, b: S.PreviewTarget) =>
+  !!a && a.protocol === b.protocol && normHost(a.host) === normHost(b.host) && a.port === b.port;
+const sum = <T extends string>(v?: { status: T; updatedAt?: number }) =>
+  v && { status: v.status, updatedAt: v.updatedAt };
+const bad = <B extends object, E extends object = Record<string, never>>(b: B, f: Fail, e?: E) => ({
+  ...b,
+  success: false as const,
+  ...e,
+  error: f.code,
+  message: f.message,
+});
+const failConn = (
+  stage: 'create' | 'connect' | 'revoke',
+  f: Fail,
+  updatedAt: number,
+  prev?: S.PreviewConnection,
+  target?: S.PreviewTarget
+): S.PreviewConnection => ({
+  ...prev,
+  status: 'failed',
+  publicUrl: undefined,
+  ...(target && { target }),
+  updatedAt,
+  error: { stage, errorCode: f.code, message: f.message, retryable: f.retryable },
+});
+const closeConn = (
+  cur?: S.PreviewConnection,
+  closedReason?: PreviewCloseReason,
+  at?: number
+): S.PreviewConnection => ({
+  ...cur,
+  status: 'closed',
+  publicUrl: undefined,
+  closedReason,
+  error: undefined,
+  ...(at !== undefined && { updatedAt: at }),
+});
+async function settleAll(ps: Promise<unknown>[], msg: string) {
+  const rs = await Promise.allSettled(ps);
+  const errs = rs.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []));
+  if (errs.length) throw new AggregateError(errs, msg);
+}
+function normalizeTarget(t: S.PreviewTarget): S.PreviewTarget | Fail {
+  if (t.protocol !== 'http' && t.protocol !== 'https')
+    return fail('invalid_protocol', 'HTTP(S) only.');
+  if (!Number.isInteger(t.port) || t.port < 1 || t.port > 65535)
+    return fail('invalid_port', `Invalid port: ${t.port}`);
+  const host = normHost(t.host);
+  const cls = S.classifyBrowserHostname(host);
+  if (cls === 'prohibited') return fail('host_prohibited', `Unsafe preview host: ${t.host}.`);
+  // INVARIANT: managed preview reaches THIS machine's loopback only (literal IP or exact localhost).
+  if (cls !== 'loopback' || (host !== 'localhost' && net.isIP(host) === 0))
+    return fail('host_not_loopback', `Loopback host required: ${t.host}.`);
+  const p = t.path?.trim();
+  const path = p && /^\/(?!\/)/.test(p) && !/^https?:\/\//i.test(p) ? p : undefined;
+  if (t.path !== undefined && !path)
+    return fail('local_server_unreachable', 'Path must start with "/".');
+  return { protocol: t.protocol, host, port: t.port, ...(path && { path }) };
+}
+async function probeLoopback(t: S.PreviewTarget): Promise<Fail | { connectionAddress: string }> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error('HTTP probe timed out')), 3_000).unref?.();
+  const hStr = t.host.includes(':') ? `[${t.host}]` : t.host;
+  const url = new URL(`${t.protocol}://${hStr}:${t.port}${t.path ?? '/'}`);
   try {
-    const response = await fetchPreviewTarget(buildLocalPreviewUrl(target), {
-      method: 'GET',
-      redirect: 'manual',
-      signal: controller.signal,
-      dispatcher,
-    });
-    await response.body?.cancel();
-    return { ok: true };
-  } catch (error) {
-    return { ok: false, error };
+    const hosts = t.host === 'localhost' ? ['::1', '127.0.0.1'] : [t.host];
+    const probe = async (h: string) => {
+      const tr = createPreviewTargetTransport(t, h);
+      try {
+        (await tr.request(url, { method: 'HEAD', signal: ac.signal })).destroy();
+        return (ac.abort(), h);
+      } finally {
+        await tr.destroy();
+      }
+    };
+    return { connectionAddress: await Promise.any(hosts.map(probe)) };
+  } catch (err) {
+    const errs = err instanceof AggregateError ? err.errors : [err];
+    const isNo = (e: unknown) =>
+      e instanceof Error && 'code' in e && NO_LISTEN.test(String(e.code));
+    if (errs.length && errs.every(isNo))
+      return fail('port_not_listening', `No server on ${t.host}:${t.port}.`, true);
+    return fail(
+      'local_server_unreachable',
+      `HTTP probe failed: ${formatErrorMessage(errs.at(-1))}`,
+      true
+    );
   } finally {
-    clearTimeout(timeout);
-    await dispatcher.destroy();
+    clearTimeout(timer);
   }
-};
-
-const probeHttp = async (
-  target: PreviewTarget
-): Promise<ValidationFailure | { connectionAddress: string }> => {
-  let lastError: unknown;
-  for (const host of probeHosts(target.host)) {
-    const result = await probeHttpHost(target, host);
-    if (result.ok) {
-      return { connectionAddress: host };
-    }
-    lastError = result.error;
-  }
-  return {
-    code: 'local_server_unreachable',
-    message: `Local preview server did not respond over HTTP: ${formatErrorMessage(lastError)}`,
-    retryable: true,
-  };
-};
-
-const shouldMarkPreviewClosedForCleanup = (connection: PreviewConnection | undefined): boolean =>
-  !!connection && connection.status !== 'closed';
-
-const hasPreviewPatchKey = <Key extends keyof SessionPreviewStatePatch>(
-  patch: SessionPreviewStatePatch,
-  key: Key
-): boolean => Object.prototype.hasOwnProperty.call(patch, key);
-
-const summarizePreviewCandidateForMeta = (
-  candidate: PreviewCandidate | undefined
-): SessionPreviewCandidateMeta | undefined =>
-  candidate
-    ? {
-        status: candidate.status,
-        updatedAt: candidate.updatedAt,
-      }
-    : undefined;
-
-const summarizePreviewConnectionForMeta = (
-  connection: PreviewConnection | undefined
-): SessionPreviewConnectionMeta | undefined =>
-  connection
-    ? {
-        status: connection.status,
-        updatedAt: connection.updatedAt,
-      }
-    : undefined;
+}
 
 export class PreviewService {
-  private readonly activeTunnels = new Map<SessionId, QuickTunnelSession>();
-  private readonly candidateReports = new Map<SessionId, object>();
-  private readonly reportedStarts = new Map<
-    SessionId,
-    { target: PreviewTarget; cancellation: AbortController; done: Promise<unknown> }
+  private readonly tunnels = new Map<S.SessionId, QuickTunnelSession>();
+  private readonly reports = new Map<S.SessionId, object>();
+  private readonly reported = new Map<
+    S.SessionId,
+    { target: S.PreviewTarget; ac: AbortController; done: Promise<unknown> }
   >();
-  private readonly operations = new Map<SessionId, Promise<unknown>>();
-  private readonly previewWrites = new Map<SessionId, Promise<unknown>>();
-  private readonly cancelled = new Map<SessionId, AbortController>();
-  private readonly slotIds = new Map<SessionId, string>();
-  private readonly previewCreateAttempts: number[] = [];
-  private readonly localProxyManager: LocalPreviewProxyManager;
-
-  readonly controlAuthority: PreviewControlAuthority;
-
-  constructor(private readonly deps: PreviewServiceDeps) {
-    this.controlAuthority = new PreviewControlAuthority(deps.remotePreview?.verifyControl, () =>
-      this.now()
-    );
-    this.localProxyManager = new LocalPreviewProxyManager({
-      logger: deps.logger,
-      now: deps.now,
-    });
+  private readonly ops = new Map<S.SessionId, Promise<unknown>>();
+  private readonly writes = new Map<S.SessionId, Promise<unknown>>();
+  private readonly cancelled = new Map<S.SessionId, AbortController>();
+  private readonly usedIds = new Map<string, number>();
+  private readonly attempts: number[] = [];
+  private readonly localProxy: LocalPreviewProxyManager;
+  /** Remote-only admission nonce; restart invalidates retained RPCs. */
+  readonly controlAuthority = { runtimeNonce: randomUUID() } as const;
+  constructor(private readonly deps: Deps) {
+    this.localProxy = new LocalPreviewProxyManager({ logger: deps.logger, now: deps.now });
   }
-
   async reportCandidate(
-    request: PreviewCandidateReportRequest,
-    invokingUserId?: string
-  ): Promise<PreviewCandidateReportResponse> {
-    const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
-    if (scopeFailure) {
-      return {
-        type: 'session/preview-candidate-report_response',
-        sessionId: request.sessionId,
-        success: false,
-        error: scopeFailure.code,
-        message: scopeFailure.message,
-      };
-    }
-
-    const report = {};
-    this.candidateReports.set(request.sessionId, report);
-    const publishCandidate = (candidate: PreviewCandidate) =>
-      this.patchSessionPreview(
-        request.sessionId,
-        { previewCandidate: candidate },
-        () => this.candidateReports.get(request.sessionId) === report
-      );
+    req: S.PreviewCandidateReportRequest,
+    userId?: string
+  ): Promise<S.PreviewCandidateReportResponse> {
+    const sid = req.sessionId;
+    const base = { type: 'session/preview-candidate-report_response' as const, sessionId: sid };
+    if (this.badScope(req)) return bad(base, fail('session_mismatch', SCOPE));
+    const tok = {};
+    this.reports.set(sid, tok);
+    const cur = () => this.reports.get(sid) === tok;
     try {
-      const session = await this.getSessionMeta(request.sessionId);
-      const normalized = normalizeTarget(request.target);
+      const meta = await this.getMeta(sid);
+      const norm = normalizeTarget(req.target);
       const now = this.now();
-      const baseCandidate: PreviewCandidate = {
-        status: 'invalid',
+      const res = isFail(meta) ? meta : isFail(norm) ? norm : await probeLoopback(norm);
+      const f = isFail(res) ? res : null;
+      const at = f ? this.now() : now;
+      const candidate: S.PreviewCandidate = {
+        status: f ? 'invalid' : 'available',
         candidateId: randomUUID(),
-        target: isValidationFailure(normalized) ? request.target : normalized,
-        source: request.source,
+        target: isFail(norm) ? req.target : norm,
+        source: req.source,
         reportedAt: now,
-        updatedAt: now,
+        updatedAt: at,
+        validation: f
+          ? { lastCheckedAt: at, stage: 'report', ok: false, errorCode: f.code, message: f.message }
+          : { lastCheckedAt: now, stage: 'report', ok: true },
       };
-
-      if (!session.ok) {
-        const candidate = this.withCandidateFailure(baseCandidate, 'report', session.failure);
-        await publishCandidate(candidate);
-        return this.candidateResponse(request.sessionId, false, candidate, session.failure);
-      }
-
-      if (isValidationFailure(normalized)) {
-        const candidate = this.withCandidateFailure(baseCandidate, 'report', normalized);
-        await publishCandidate(candidate);
-        return this.candidateResponse(request.sessionId, false, candidate, normalized);
-      }
-
-      const tcpFailure = await probeTcp(normalized);
-      if (tcpFailure) {
-        const candidate = this.withCandidateFailure(baseCandidate, 'report', tcpFailure);
-        await publishCandidate(candidate);
-        return this.candidateResponse(request.sessionId, false, candidate, tcpFailure);
-      }
-
-      const candidate: PreviewCandidate = {
-        ...baseCandidate,
-        status: 'available',
-        target: normalized,
-        validation: {
-          lastCheckedAt: now,
-          stage: 'report',
-          ok: true,
-        },
-      };
-      await publishCandidate(candidate);
-      // The caller supplies identity from the local active execution, never from
-      // the report payload, session owner, or daemon account as a fallback.
-      if (
-        this.candidateReports.get(request.sessionId) === report &&
-        invokingUserId &&
-        this.deps.remotePreview &&
-        this.deps.runtimeBaseUrl &&
-        !(await this.verifySessionAccess(request.sessionId, invokingUserId, session.meta)) &&
-        this.candidateReports.get(request.sessionId) === report
-      ) {
-        this.startReportedPreview(request, normalized, invokingUserId);
-      }
-      return {
-        type: 'session/preview-candidate-report_response',
-        sessionId: request.sessionId,
-        success: true,
-        candidate,
-      };
+      await this.patch(sid, { cand: candidate }, cur);
+      if (f) return bad(base, f, { candidate });
+      const { remotePreview, runtimeBaseUrl } = this.deps;
+      const can =
+        cur() && userId && remotePreview && runtimeBaseUrl && !isFail(meta) && !isFail(norm);
+      if (can && !(await this.checkAccess(sid, userId, meta)) && cur())
+        this.startReported(req, norm, userId);
+      return { ...base, success: true, candidate };
     } finally {
-      if (this.candidateReports.get(request.sessionId) === report)
-        this.candidateReports.delete(request.sessionId);
+      if (cur()) this.reports.delete(sid);
     }
   }
-
-  private startReportedPreview(
-    request: PreviewCandidateReportRequest,
-    target: PreviewTarget,
-    invokingUserId: string
-  ): void {
-    const previous = this.reportedStarts.get(request.sessionId);
-    if (
-      previous &&
-      !previous.cancellation.signal.aborted &&
-      sameTargetOrigin(previous.target, target)
-    )
-      return;
-    if (previous) {
-      previous.cancellation.abort(new Error('Preview candidate replaced'));
-      this.activeTunnels.get(request.sessionId)?.cancel('replaced');
-    }
-    const cancellation = new AbortController();
-    const done = this.serialize(request.sessionId, async () => {
-      cancellation.signal.throwIfAborted();
-      const session = await this.getSessionMeta(request.sessionId);
-      cancellation.signal.throwIfAborted();
-      // Reports may race while their target probes and document writes await.
-      // Only the currently reported origin may start in the lifecycle queue.
-      if (
-        !session.ok ||
-        session.meta.previewCandidate?.status !== 'available' ||
-        !sameTargetOrigin(session.meta.previewCandidate.target, target)
-      )
-        return;
-      await this.createPreviewExclusive(
-        {
-          type: 'session/preview-create',
-          machineId: request.machineId,
-          workspaceId: request.workspaceId,
-          sessionId: request.sessionId,
-          requestedByUserId: invokingUserId,
-          target,
-        },
-        cancellation.signal,
-        'agent-report'
-      );
+  private startReported(
+    req: S.PreviewCandidateReportRequest,
+    target: S.PreviewTarget,
+    uid: string
+  ) {
+    const sid = req.sessionId;
+    const prev = this.reported.get(sid);
+    if (prev && !prev.ac.signal.aborted && sameOrigin(prev.target, target)) return;
+    prev?.ac.abort(new Error('Replaced'));
+    if (prev) this.tunnels.get(sid)?.cancel('replaced');
+    const ac = new AbortController();
+    const done = this.serialize(sid, async () => {
+      ac.signal.throwIfAborted();
+      const m = await this.getMeta(sid);
+      ac.signal.throwIfAborted();
+      if (isFail(m) || m.cand?.status !== 'available' || !sameOrigin(m.cand.target, target)) return;
+      const cr = {
+        ...req,
+        type: 'session/preview-create' as const,
+        requestedByUserId: uid,
+        target,
+      };
+      await this.createExclusive(cr, ac.signal, 'agent-report');
     });
-    const entry = { target, cancellation, done };
-    this.reportedStarts.set(request.sessionId, entry);
+    const entry = { target, ac, done };
+    this.reported.set(sid, entry);
     void done
-      .catch((error: unknown) => {
-        if (!cancellation.signal.aborted)
-          this.deps.logger.error('Failed to prepare reported preview', error);
-      })
-      .finally(() => {
-        if (this.reportedStarts.get(request.sessionId) === entry)
-          this.reportedStarts.delete(request.sessionId);
-      });
+      .catch((e) => !ac.signal.aborted && this.deps.logger.error('Failed to prepare preview', e))
+      .finally(() => this.reported.get(sid) === entry && this.reported.delete(sid));
   }
-
   async createPreview(
-    request: SessionPreviewCreateRequest,
-    options?: { accessRequesterUserId?: string }
-  ): Promise<SessionPreviewCreateResponse> {
-    // A Browser click joins agent-started acquisition, then goes through the
-    // normal caller/target approval checks and reuses the resulting endpoint.
-    const reported = this.reportedStarts.get(request.sessionId);
-    if (reported) {
-      await reported.done.catch(() => {});
-      if (reported.cancellation.signal.aborted)
-        return {
-          type: 'session/preview-create_response',
-          sessionId: request.sessionId,
-          success: false,
-          error: 'preview_already_active',
-          message: 'Preview preparation was cancelled or replaced. Open the current preview again.',
-        };
+    req: S.SessionPreviewCreateRequest,
+    opts?: AccessOpts
+  ): Promise<S.SessionPreviewCreateResponse> {
+    const sid = req.sessionId;
+    const base = { type: 'session/preview-create_response' as const, sessionId: sid };
+    const rep = this.reported.get(sid);
+    if (rep) {
+      await rep.done.catch(() => {});
+      if (rep.ac.signal.aborted)
+        return bad(base, fail('preview_already_active', 'Preparation cancelled.'));
     }
-    if (this.operations.has(request.sessionId))
-      return {
-        type: 'session/preview-create_response',
-        sessionId: request.sessionId,
-        success: false,
-        error: 'preview_already_active',
-        message: 'A preview lifecycle operation is already in progress.',
-      };
-    // Serialize all lifecycle writes. A revoke aborts the currently running create
-    // before joining this queue, so a slow download cannot delay invalidation.
-    const cancellation = new AbortController();
-    this.cancelled.set(request.sessionId, cancellation);
-    return this.serialize(request.sessionId, () =>
-      this.createPreviewExclusive(
-        request,
-        cancellation.signal,
-        'user',
-        options?.accessRequesterUserId
-      )
-    ).finally(() => this.cancelled.delete(request.sessionId));
+    if (this.ops.has(sid))
+      return bad(base, fail('preview_already_active', 'Operation in progress.'));
+    const ac = new AbortController();
+    this.cancelled.set(sid, ac);
+    const run = () => this.createExclusive(req, ac.signal, 'user', opts);
+    return this.serialize(sid, run).finally(() => this.cancelled.delete(sid));
   }
-
-  private async createPreviewExclusive(
-    request: Omit<SessionPreviewCreateRequest, 'approval'> & {
-      approval?: SessionPreviewCreateRequest['approval'];
+  private async createExclusive(
+    req: Omit<S.SessionPreviewCreateRequest, 'approval'> & {
+      approval?: S.SessionPreviewCreateRequest['approval'];
     },
-    signal: AbortSignal,
-    source: 'user' | 'agent-report' = 'user',
-    accessRequesterUserId = request.requestedByUserId
-  ): Promise<SessionPreviewCreateResponse> {
-    const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
-    if (scopeFailure) {
-      return {
-        type: 'session/preview-create_response',
-        sessionId: request.sessionId,
-        success: false,
-        error: scopeFailure.code,
-        message: scopeFailure.message,
-      };
-    }
-
-    const session = await this.getSessionMeta(request.sessionId);
+    sig: AbortSignal,
+    src: 'user' | 'agent-report',
+    opts?: AccessOpts
+  ): Promise<S.SessionPreviewCreateResponse> {
+    const { sessionId: sid, requestedByUserId: uid, approval: app } = req;
+    const base = { type: 'session/preview-create_response' as const, sessionId: sid };
+    if (this.badScope(req)) return bad(base, fail('session_mismatch', SCOPE));
     const now = this.now();
-    if (!session.ok) {
-      return this.failCreate(request.sessionId, session.failure, now);
-    }
-
-    const accessFailure = await this.verifySessionAccess(
-      request.sessionId,
-      accessRequesterUserId,
-      session.meta
-    );
-    if (accessFailure) {
-      return this.failCreate(request.sessionId, accessFailure, now);
-    }
-
+    const rej = (f: Fail, t?: S.PreviewTarget) =>
+      bad(base, f, { connection: failConn('create', f, now, undefined, t) });
+    const meta = await this.getMeta(sid, req, opts);
+    if (isFail(meta)) return rej(meta);
     if (
-      source === 'user' &&
-      (!request.approval ||
-        request.approval.confirmedByUserId !== request.requestedByUserId ||
-        request.approval.confirmedAt < now - PREVIEW_APPROVAL_MAX_AGE_MS ||
-        request.approval.confirmedAt > now + PREVIEW_APPROVAL_FUTURE_SKEW_MS)
-    ) {
-      const failure: ValidationFailure = {
-        code: 'user_confirmation_required',
-        message: 'Remote preview requires a recent confirmation from the requesting user.',
-        retryable: false,
-      };
-      return this.failCreate(request.sessionId, failure, now, request.target);
-    }
-
-    const requestedTarget = normalizeTarget(request.target);
-    if (isValidationFailure(requestedTarget)) {
-      return this.failCreate(request.sessionId, requestedTarget, now, request.target);
-    }
-
-    if (source === 'user' && request.approval) {
-      const approvedTarget = normalizeTarget(request.approval.target);
-      const actualTargetClass = classifyBrowserHostname(requestedTarget.host);
-      const approvedTargetClass = request.approval.targetClass.replace('_', '-');
+      src === 'user' &&
+      (!app ||
+        app.confirmedByUserId !== uid ||
+        app.confirmedAt < now - 300_000 ||
+        app.confirmedAt > now + 60_000)
+    )
+      return rej(fail('user_confirmation_required', 'Confirmation required.'), req.target);
+    const target = normalizeTarget(req.target);
+    if (isFail(target)) return rej(target, req.target);
+    if (src === 'user' && app) {
+      const ok = normalizeTarget(app.target);
       if (
-        isValidationFailure(approvedTarget) ||
-        actualTargetClass !== approvedTargetClass ||
-        !sameTargetOrigin(approvedTarget, requestedTarget)
-      ) {
-        const failure: ValidationFailure = {
-          code: 'target_changed',
-          message: 'The approved preview target origin does not match the requested target.',
-          retryable: false,
-        };
-        return this.failCreate(request.sessionId, failure, now, requestedTarget);
-      }
+        isFail(ok) ||
+        S.classifyBrowserHostname(target.host) !== app.targetClass ||
+        !sameOrigin(ok, target)
+      )
+        return rej(fail('target_changed', 'Approved target origin mismatch.'), target);
     }
-
-    signal.throwIfAborted();
-    const validation = await this.validateTargetForCreate(requestedTarget);
-    signal.throwIfAborted();
-    if ('failure' in validation) {
-      return this.failCreate(request.sessionId, validation.failure, now, requestedTarget);
-    }
-
-    const existing = session.meta.previewConnection;
+    sig.throwIfAborted();
+    const probe = await probeLoopback(target);
+    sig.throwIfAborted();
+    if (isFail(probe)) return rej(probe, target);
+    const cur = meta.conn;
     if (
-      existing?.status === 'active' &&
-      !request.restart &&
-      sameTargetOrigin(existing.target, validation.normalizedTarget) &&
-      this.activeTunnels.get(request.sessionId)?.active
-    ) {
-      return {
-        type: 'session/preview-create_response',
-        sessionId: request.sessionId,
-        success: true,
-        connection: existing,
-      };
-    }
-
-    const rateLimitFailure = this.enforceCreateRateLimit(now);
-    if (rateLimitFailure) {
-      return this.failCreate(request.sessionId, rateLimitFailure, now);
-    }
-
-    const endpointId = randomUUID();
-    const creating: PreviewConnection = {
+      cur?.status === 'active' &&
+      !req.restart &&
+      sameOrigin(cur.target, target) &&
+      this.tunnels.get(sid)?.active
+    )
+      return { ...base, success: true, connection: cur };
+    const cutoff = now - S.PREVIEW_CREATE_RATE_LIMIT_WINDOW_MS;
+    while (this.attempts.length && (this.attempts[0] ?? 0) < cutoff) this.attempts.shift();
+    if (this.attempts.length >= S.PREVIEW_CREATE_RATE_LIMIT_MAX)
+      return rej(fail('resource_limit_exceeded', 'Too many preview attempts.', true));
+    this.attempts.push(now);
+    const eid = randomUUID();
+    const creating: S.PreviewConnection = {
       status: 'creating',
-      endpointId,
-      target: validation.normalizedTarget,
-      approvedByUserId: request.requestedByUserId,
+      endpointId: eid,
+      target,
+      approvedByUserId: uid,
       createdAt: now,
       updatedAt: now,
-      idleTimeoutMs: DEFAULT_PREVIEW_IDLE_TIMEOUT_MS,
+      idleTimeoutMs: S.DEFAULT_PREVIEW_IDLE_TIMEOUT_MS,
     };
-    await this.patchSessionPreview(request.sessionId, { previewConnection: creating });
-
-    const runtimeBaseUrl = this.deps.runtimeBaseUrl;
-    if (!this.deps.remotePreview || !runtimeBaseUrl) {
-      const failure: ValidationFailure = {
-        code: 'tunnel_not_configured',
-        message: 'Remote preview is unavailable on this platform.',
-        retryable: false,
-      };
-      return this.failCreatingConnection(request.sessionId, creating, failure);
-    }
-
-    await this.closeActiveTunnel(request.sessionId, 'replaced');
-    signal.throwIfAborted();
-
-    const slotFailure = this.reserveMachinePreviewSlot(request.sessionId, endpointId);
-    if (slotFailure) {
-      return this.failCreatingConnection(request.sessionId, creating, slotFailure);
-    }
-
+    await this.setConn(sid, creating);
+    const failC = async (f: Fail) => {
+      const failed = failConn('connect', f, this.now(), creating);
+      return (await this.setConn(sid, failed), bad(base, f, { connection: failed }));
+    };
+    const { runtimeBaseUrl, remotePreview, machineId, logger } = this.deps;
+    if (!remotePreview || !runtimeBaseUrl)
+      return failC(fail('tunnel_not_configured', 'Remote preview unavailable.'));
+    await this.closeTunnel(sid, 'replaced');
+    sig.throwIfAborted();
+    const slots = slotsByMachine.get(machineId) ?? new Set<string>();
+    if (slots.size >= S.DEFAULT_PREVIEW_MAX_ACTIVE_TUNNELS_PER_MACHINE)
+      return failC(fail('resource_limit_exceeded', 'Close an active preview first.', true));
+    slotsByMachine.set(machineId, slots.add(`${this.deps.workspaceId}:${sid}`));
     try {
-      signal.throwIfAborted();
+      sig.throwIfAborted();
       const handle = new QuickTunnelSession({
-        sessionId: request.sessionId,
-        target: validation.normalizedTarget,
-        connectionAddress: validation.connectionAddress,
+        endpointId: eid,
+        sessionId: sid,
+        target,
+        connectionAddress: probe.connectionAddress,
         runtimeBaseUrl,
-        logger: this.deps.logger,
-        now: () => this.now(),
+        logger,
+        now: this.now,
+        requireToken: false,
       });
-      this.activeTunnels.set(request.sessionId, handle);
-      const endpoint = await handle.ready;
-      signal.throwIfAborted();
+      this.tunnels.set(sid, handle);
+      const ep = await handle.ready;
+      sig.throwIfAborted();
       if (!handle.active) throw new Error('Quick Tunnel closed before activation');
-
-      const active: PreviewConnection = {
+      const active: S.PreviewConnection = {
         ...creating,
         status: 'active',
-        publicUrl: endpoint.viewerUrl,
+        publicUrl: ep.viewerUrl,
         updatedAt: this.now(),
       };
-      await this.patchSessionPreview(request.sessionId, { previewConnection: active });
-      signal.throwIfAborted();
-      // Completion updates share the same serialization boundary as create/revoke.
-      void handle.closed
-        .then((result) =>
-          this.serialize(request.sessionId, async () => {
-            if (this.activeTunnels.get(request.sessionId) !== handle) return;
-            this.activeTunnels.delete(request.sessionId);
-            this.releaseMachinePreviewSlot(request.sessionId);
-            if (result.error)
-              await this.markTunnelClosedWithError(request.sessionId, active, result.error);
-            else
-              await this.patchSessionPreview(request.sessionId, {
-                previewConnection: {
-                  ...active,
-                  status: 'closed',
-                  closedReason: result.reason,
-                  publicUrl: undefined,
-                  updatedAt: this.now(),
-                },
-              });
-          })
-        )
-        .catch((error: unknown) =>
-          this.deps.logger.error('Failed to publish Quick Tunnel closure', error)
-        );
-      return {
-        type: 'session/preview-create_response',
-        sessionId: request.sessionId,
-        success: true,
-        connection: active,
-      };
+      await this.setConn(sid, active);
+      sig.throwIfAborted();
+      this.watchClose(sid, handle, active);
+      return { ...base, success: true, connection: active };
     } catch (error) {
-      let failureError = error;
-      try {
-        if (this.activeTunnels.has(request.sessionId)) {
-          await this.closeActiveTunnel(request.sessionId, 'revoked');
-        } else {
-          this.releaseMachinePreviewSlot(request.sessionId);
-        }
-      } catch (cleanupError) {
-        if (cleanupError !== error)
-          failureError = new AggregateError(
-            [error, cleanupError],
-            'Preview creation and cleanup failed',
-            { cause: error }
-          );
-      }
-      const failure: ValidationFailure = {
-        code: 'tunnel_creation_failed',
-        message: `Preview tunnel creation failed: ${formatErrorMessage(failureError)}`,
-        retryable: true,
-      };
-      return this.failCreatingConnection(request.sessionId, creating, failure);
+      let err = error;
+      await (
+        this.tunnels.has(sid)
+          ? this.closeTunnel(sid, 'revoked')
+          : Promise.resolve(this.releaseSlot(sid))
+      ).catch((ce) => {
+        if (ce !== error)
+          err = new AggregateError([error, ce], 'Preview cleanup failed', { cause: error });
+      });
+      const msg = `Preview tunnel failed: ${formatErrorMessage(err)}`;
+      return failC(fail('tunnel_creation_failed', msg, true));
     }
   }
-
-  async acquireEndpoint(request: {
-    machineId: MachineId;
-    workspaceId: WorkspaceId;
-    sessionId: SessionId;
-    requestedByUserId: string;
-    target: PreviewTarget;
-  }): Promise<SessionPreviewEndpointAcquireResponse> {
-    const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
-    if (scopeFailure) {
-      return {
-        type: 'session/preview-endpoint-acquire_response',
-        sessionId: request.sessionId,
-        success: false,
-        error: scopeFailure.code,
-        message: scopeFailure.message,
-      };
-    }
-
-    const session = await this.getSessionMeta(request.sessionId);
-    if (!session.ok) {
-      return {
-        type: 'session/preview-endpoint-acquire_response',
-        sessionId: request.sessionId,
-        success: false,
-        error: session.failure.code,
-        message: session.failure.message,
-      };
-    }
-
-    const accessFailure = await this.verifySessionAccess(
-      request.sessionId,
-      request.requestedByUserId,
-      session.meta
-    );
-    if (accessFailure) {
-      return {
-        type: 'session/preview-endpoint-acquire_response',
-        sessionId: request.sessionId,
-        success: false,
-        error: accessFailure.code,
-        message: accessFailure.message,
-      };
-    }
-
-    const validation = await this.validateTargetForCreate(request.target);
-    if ('failure' in validation) {
-      return {
-        type: 'session/preview-endpoint-acquire_response',
-        sessionId: request.sessionId,
-        success: false,
-        error: validation.failure.code,
-        message: validation.failure.message,
-      };
-    }
-
+  private watchClose(sid: S.SessionId, handle: QuickTunnelSession, active: S.PreviewConnection) {
+    void handle.closed
+      .then((res) =>
+        this.serialize(sid, async () => {
+          if (this.tunnels.get(sid) !== handle) return;
+          this.tunnels.delete(sid);
+          this.releaseSlot(sid);
+          if (!res.error) return this.setConn(sid, closeConn(active, res.reason, this.now()));
+          const meta = await this.getMeta(sid);
+          const c = isFail(meta) ? undefined : meta.conn;
+          if (!c || c.endpointId !== active.endpointId || c.status !== 'active') return;
+          const f = fail(
+            'tunnel_creation_failed',
+            `Preview disconnected: ${res.error.message}`,
+            true
+          );
+          await this.setConn(sid, failConn('connect', f, this.now(), c));
+        })
+      )
+      .catch((e: unknown) => this.deps.logger.error('Failed to publish closure', e));
+  }
+  async acquireEndpoint(
+    req: ScopeReq & { requestedByUserId: string; target: S.PreviewTarget }
+  ): Promise<S.SessionPreviewEndpointAcquireResponse> {
+    const sid = req.sessionId;
+    const base = { type: 'session/preview-endpoint-acquire_response' as const, sessionId: sid };
+    const meta = await this.getMeta(sid, req);
+    if (isFail(meta)) return bad(base, meta);
+    const target = normalizeTarget(req.target);
+    if (isFail(target)) return bad(base, target);
+    const probe = await probeLoopback(target);
+    if (isFail(probe)) return bad(base, probe);
+    const c = meta.conn;
     const shareUrl =
-      session.meta.previewConnection?.status === 'active' &&
-      typeof session.meta.previewConnection.publicUrl === 'string' &&
-      sameTargetOrigin(session.meta.previewConnection.target, validation.normalizedTarget) &&
-      this.activeTunnels.get(request.sessionId)?.active
-        ? session.meta.previewConnection.publicUrl
+      c?.status === 'active' &&
+      c.publicUrl &&
+      sameOrigin(c.target, target) &&
+      this.tunnels.get(sid)?.active
+        ? c.publicUrl
         : undefined;
-    const endpoint = await this.localProxyManager.acquire({
-      sessionId: request.sessionId,
-      target: validation.normalizedTarget,
-      connectionAddress: validation.connectionAddress,
+    const ep = await this.localProxy.acquire({
+      sessionId: sid,
+      target,
+      connectionAddress: probe.connectionAddress,
       shareUrl,
     });
-    return {
-      type: 'session/preview-endpoint-acquire_response',
-      sessionId: request.sessionId,
-      success: true,
-      endpoint,
-    };
+    return { ...base, success: true, endpoint: ep };
   }
-
-  async releaseEndpoint(request: {
-    machineId: MachineId;
-    workspaceId: WorkspaceId;
-    sessionId: SessionId;
-    endpointId: string;
-  }): Promise<SessionPreviewEndpointReleaseResponse> {
-    const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
-    if (scopeFailure) {
-      return {
-        type: 'session/preview-endpoint-release_response',
-        sessionId: request.sessionId,
-        endpointId: request.endpointId,
-        success: false,
-        error: scopeFailure.code,
-        message: scopeFailure.message,
-      };
-    }
-    await this.localProxyManager.release(request.sessionId, request.endpointId);
-    return {
-      type: 'session/preview-endpoint-release_response',
-      sessionId: request.sessionId,
-      endpointId: request.endpointId,
-      success: true,
+  async releaseEndpoint(
+    req: ScopeReq & { endpointId: string }
+  ): Promise<S.SessionPreviewEndpointReleaseResponse> {
+    const base = {
+      type: 'session/preview-endpoint-release_response' as const,
+      sessionId: req.sessionId,
+      endpointId: req.endpointId,
     };
+    if (this.badScope(req)) return bad(base, fail('session_mismatch', SCOPE));
+    return (
+      await this.localProxy.release(req.sessionId, req.endpointId), { ...base, success: true }
+    );
   }
-
-  async closeSessionPreviewForCleanup(sessionId: SessionId, reason: string): Promise<void> {
-    this.candidateReports.delete(sessionId);
-    this.reportedStarts.get(sessionId)?.cancellation.abort(new Error(reason));
-    this.cancelled.get(sessionId)?.abort(new Error(reason));
-    this.activeTunnels.get(sessionId)?.cancel('session_ended');
-    return this.serialize(sessionId, async () => {
-      await this.closeSessionPreviewExclusive(sessionId, reason);
+  async closeSessionPreviewForCleanup(sid: S.SessionId, reason: string) {
+    this.cancelWork(sid, reason, 'session_ended');
+    return this.serialize(sid, async () => {
+      const ps = [
+        this.closeTunnel(sid, 'session_ended'),
+        this.localProxy.closeSession(sid, reason),
+      ];
+      await settleAll(ps, 'Session preview cleanup failed');
+      const meta = await this.getMeta(sid);
+      const cur = !isFail(meta) ? meta.conn : undefined;
+      if (cur && cur.status !== 'closed')
+        await this.setConn(sid, closeConn(cur, 'session_ended', this.now()));
     });
   }
-
-  private async closeSessionPreviewExclusive(sessionId: SessionId, reason: string): Promise<void> {
-    const [remote, local, session] = await Promise.allSettled([
-      this.closeActiveTunnel(sessionId, 'session_ended'),
-      this.localProxyManager.closeSession(sessionId, reason),
-      this.getSessionMeta(sessionId),
-    ]);
-    const failures = [remote, local, session].flatMap((result) =>
-      result.status === 'rejected' ? [result.reason] : []
-    );
-    if (failures.length) throw new AggregateError(failures, 'Session preview cleanup failed');
-    if (session.status !== 'fulfilled' || !session.value.ok) return;
-    const current = session.value.meta.previewConnection;
-    if (!shouldMarkPreviewClosedForCleanup(current)) return;
-    const now = this.now();
-    await this.patchSessionPreview(sessionId, {
-      previewConnection: {
-        ...current,
-        status: 'closed',
-        publicUrl: undefined,
-        updatedAt: now,
-        closedReason: 'session_ended',
-        error: undefined,
-      },
-    });
+  async closeAllActiveTunnelsForCleanup(reason: string) {
+    this.reports.clear();
+    const ids = new Set([...this.tunnels.keys(), ...this.ops.keys(), ...this.reported.keys()]);
+    const ps = [...ids].map((id) => this.closeSessionPreviewForCleanup(id, reason));
+    await settleAll([...ps, this.localProxy.closeAll(reason)], 'Preview shutdown failed');
   }
-
-  async closeAllActiveTunnelsForCleanup(reason: string): Promise<void> {
-    // Invalidate reports still probing before they can enqueue preparation.
-    this.candidateReports.clear();
-    const sessionIds = new Set([
-      ...this.activeTunnels.keys(),
-      ...this.operations.keys(),
-      ...this.reportedStarts.keys(),
-    ]);
-    const results = await Promise.allSettled(
-      [...sessionIds].map((sessionId) => this.closeSessionPreviewForCleanup(sessionId, reason))
-    );
-    const local = await Promise.allSettled([this.localProxyManager.closeAll(reason)]);
-    const failures = [...results, ...local].flatMap((result) =>
-      result.status === 'rejected' ? [result.reason] : []
-    );
-    if (failures.length) throw new AggregateError(failures, 'Preview shutdown failed');
-  }
-
   async revokePreview(
-    request: SessionPreviewRevokeRequest,
-    options?: { accessRequesterUserId?: string }
-  ): Promise<SessionPreviewRevokeResponse> {
-    const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
-    if (scopeFailure) {
-      return {
-        type: 'session/preview-revoke_response',
-        sessionId: request.sessionId,
-        success: false,
-        error: scopeFailure.code,
-        message: scopeFailure.message,
-      };
-    }
-
-    const session = await this.getSessionMeta(request.sessionId);
+    req: S.SessionPreviewRevokeRequest,
+    opts?: AccessOpts
+  ): Promise<S.SessionPreviewRevokeResponse> {
+    const sid = req.sessionId;
+    const base = { type: 'session/preview-revoke_response' as const, sessionId: sid };
+    if (this.badScope(req)) return bad(base, fail('session_mismatch', SCOPE));
+    const meta = await this.getMeta(sid);
     const now = this.now();
-    if (!session.ok) {
-      const connection = this.failedConnection('revoke', session.failure, now);
-      return this.revokeResponse(request.sessionId, false, connection, session.failure);
+    if (isFail(meta)) return bad(base, meta, { connection: failConn('revoke', meta, now) });
+    const uid = opts?.accessRequesterUserId ?? req.requestedByUserId;
+    if (!opts?.skipAccessCheck || req.stopProcess) {
+      const denied = await this.checkAccess(sid, uid, meta);
+      if (denied) return bad(base, denied);
     }
-
-    const accessFailure = await this.verifySessionAccess(
-      request.sessionId,
-      options?.accessRequesterUserId ?? request.requestedByUserId,
-      session.meta
-    );
-    if (accessFailure)
-      return {
-        type: 'session/preview-revoke_response',
-        sessionId: request.sessionId,
-        success: false,
-        error: accessFailure.code,
-        message: accessFailure.message,
-      };
-    this.candidateReports.delete(request.sessionId);
-    this.reportedStarts.get(request.sessionId)?.cancellation.abort(new Error('Preview revoked'));
-    this.cancelled.get(request.sessionId)?.abort(new Error('Preview revoked'));
-    this.activeTunnels.get(request.sessionId)?.cancel('revoked');
-    return this.serialize(request.sessionId, async () => {
-      const current = session.meta.previewConnection;
-      const targetToStop =
-        this.localProxyManager.getSessionTarget(request.sessionId) ??
-        current?.target ??
-        (session.meta.previewCandidate?.status &&
-        session.meta.previewCandidate.status !== 'invalid' &&
-        session.meta.previewCandidate.status !== 'none'
-          ? session.meta.previewCandidate.target
-          : undefined);
-      await this.closeActiveTunnel(request.sessionId, 'revoked');
-      let processStopError: string | undefined;
-      if (request.stopProcess) {
-        await this.localProxyManager.closeSession(request.sessionId, 'Preview closed');
-        if (targetToStop) {
-          const normalized = normalizeTarget(targetToStop);
-          if (isValidationFailure(normalized)) {
-            processStopError = normalized.message;
-          } else {
-            try {
-              if (this.deps.stopTargetProcess) {
-                await this.deps.stopTargetProcess(normalized);
-              } else {
-                await stopPreviewTargetProcess(normalized, { logger: this.deps.logger });
-              }
-            } catch (error) {
-              processStopError = formatErrorMessage(error);
-            }
-          }
+    this.cancelWork(sid, 'Preview revoked', 'revoked');
+    return this.serialize(sid, async () => {
+      const { conn: cur, cand: c } = meta;
+      const stopT =
+        this.localProxy.getSessionTarget(sid) ??
+        cur?.target ??
+        (c?.status && c.status !== 'invalid' && c.status !== 'none' ? c.target : undefined);
+      await this.closeTunnel(sid, 'revoked');
+      let stopErr: string | undefined;
+      if (req.stopProcess) {
+        await this.localProxy.closeSession(sid, 'Preview closed');
+        const norm = stopT ? normalizeTarget(stopT) : undefined;
+        if (isFail(norm)) stopErr = norm.message;
+        else if (norm) {
+          const stop = this.deps.stopTargetProcess;
+          const p = stop
+            ? stop(norm)
+            : stopPreviewTargetProcess(norm, { logger: this.deps.logger });
+          await p.catch((e) => (stopErr = formatErrorMessage(e)));
         }
       }
-      const revoked: PreviewConnection = {
-        ...current,
-        status: 'closed',
-        publicUrl: undefined,
-        updatedAt: now,
-        closedReason: 'revoked',
-        error: undefined,
-      };
-      await this.patchSessionPreview(request.sessionId, { previewConnection: revoked });
-      if (processStopError) {
-        return {
-          type: 'session/preview-revoke_response',
-          sessionId: request.sessionId,
-          success: false,
-          connection: revoked,
-          error: 'internal_error',
-          message: processStopError,
-        };
-      }
-      return {
-        type: 'session/preview-revoke_response',
-        sessionId: request.sessionId,
-        success: true,
-        connection: revoked,
-      };
+      const revoked = closeConn(cur, 'revoked', now);
+      await this.setConn(sid, revoked);
+      if (stopErr) return bad(base, fail('internal_error', stopErr), { connection: revoked });
+      return { ...base, success: true, connection: revoked };
     });
   }
-
   async authorizeRemoteControl(
-    sessionId: SessionId,
-    requesterUserId: string,
-    operation: PreviewControlOperation,
-    proof: PreviewControlProof
-  ): Promise<void> {
-    const session = await this.getSessionMeta(sessionId);
-    if (!session.ok) throw new Error(session.failure.message);
-    const isDevicePreview =
-      operation.action === 'ios-simulator' || operation.action === 'android-emulator';
-    if (isDevicePreview && session.meta.userId !== requesterUserId)
+    sid: S.SessionId,
+    uid: string,
+    operation: S.PreviewControlOperation,
+    proof: S.PreviewControlProof
+  ) {
+    const meta = await this.getMeta(sid);
+    if (isFail(meta)) throw new Error(meta.message);
+    const isDev = operation.action === 'ios-simulator' || operation.action === 'android-emulator';
+    if (isDev && meta.userId !== uid)
       throw new Error('Only the session initiator can manage this preview.');
-    await this.controlAuthority.authorize(
-      {
-        workspaceId: this.deps.workspaceId,
-        machineId: this.deps.machineId,
-        sessionId,
-        requesterUserId,
+    const p = S.PreviewControlProofSchema.parse(proof);
+    const verify = this.deps.remotePreview?.verifyControl;
+    if (!verify) throw new Error('Remote preview authorization is unavailable.');
+    const { runtimeNonce } = this.controlAuthority;
+    if (p.runtimeNonce !== runtimeNonce) throw new Error('Preview runtime changed. Retry.');
+    for (const [id, exp] of this.usedIds) if (exp <= this.now()) this.usedIds.delete(id);
+    if (this.usedIds.has(p.requestId)) throw new Error('Preview control request already used.');
+    const { workspaceId, machineId } = this.deps;
+    const v = await verify({
+      intent: {
+        workspaceId,
+        machineId,
+        sessionId: sid,
+        requesterUserId: uid,
         operation,
+        runtimeNonce,
+        requestId: p.requestId,
       },
-      proof,
-      session.meta.localProjectId
-    );
-    if (!isDevicePreview) {
-      const accessFailure = await this.verifySessionAccess(
-        sessionId,
-        requesterUserId,
-        session.meta
-      );
-      if (accessFailure) throw new Error(accessFailure.message);
-    }
-  }
-
-  async getStatus(
-    request: SessionPreviewStatusRequest,
-    options?: { accessRequesterUserId?: string }
-  ): Promise<SessionPreviewStatusResponse> {
-    const base = { type: 'session/preview-status_response' as const, sessionId: request.sessionId };
-    const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
-    if (scopeFailure)
-      return { ...base, success: false, error: scopeFailure.code, message: scopeFailure.message };
-    const session = await this.getSessionMeta(request.sessionId);
-    if (!session.ok)
-      return {
-        ...base,
-        success: false,
-        error: session.failure.code,
-        message: session.failure.message,
-      };
-    const accessFailure = await this.verifySessionAccess(
-      request.sessionId,
-      options?.accessRequesterUserId ?? request.requestedByUserId,
-      session.meta
-    );
-    if (accessFailure)
-      return {
-        ...base,
-        success: false,
-        error: accessFailure.code,
-        message: accessFailure.message,
-      };
-    const current = session.meta.previewConnection;
-    const handle = this.activeTunnels.get(request.sessionId);
-    if (!handle) {
-      const connection =
-        current &&
-        (current.status === 'active' || current.status === 'creating') &&
-        !this.operations.has(request.sessionId)
-          ? {
-              ...current,
-              status: 'closed' as const,
-              publicUrl: undefined,
-              closedReason: 'runtime_lost' as const,
-            }
-          : current;
-      return { ...base, success: true, connection };
-    }
-    if (current?.status === 'creating') return { ...base, success: true, connection: current };
-    await handle.checkHealth();
-    // A replacement/revoke can finish while the public check is pending. Never
-    // publish the checked owner's result over a different endpoint's state.
-    if (this.activeTunnels.get(request.sessionId) !== handle) {
-      await this.operations.get(request.sessionId);
-      const latest = await this.getSessionMeta(request.sessionId);
-      if (!latest.ok)
-        return {
-          ...base,
-          success: false,
-          error: latest.failure.code,
-          message: latest.failure.message,
-        };
-      return {
-        ...base,
-        success: true,
-        connection: latest.meta.previewConnection,
-        expiresAt: this.activeTunnels.get(request.sessionId)?.expiresAt,
-      };
-    }
-    if (request.renewEndpointId && request.renewEndpointId === current?.endpointId)
-      handle.activity(true);
-    if (handle.active)
-      return { ...base, success: true, connection: current, expiresAt: handle.expiresAt };
-    const outcome = await handle.closed;
-    const connection: PreviewConnection = outcome.error
-      ? {
-          ...current,
-          ...this.failedConnection(
-            'connect',
-            {
-              code: 'tunnel_creation_failed',
-              message: outcome.error.message,
-              retryable: true,
-            },
-            this.now(),
-            current?.target
-          ),
-          publicUrl: undefined,
-        }
-      : { ...current, status: 'closed', closedReason: outcome.reason, publicUrl: undefined };
-    return { ...base, success: true, connection };
-  }
-
-  private async validateTargetForCreate(
-    target: PreviewTarget
-  ): Promise<ValidationSuccess | { failure: ValidationFailure }> {
-    const normalized = normalizeTarget(target);
-    if (isValidationFailure(normalized)) {
-      return { failure: normalized };
-    }
-
-    const tcpFailure = await probeTcp(normalized);
-    if (tcpFailure) {
-      return { failure: tcpFailure };
-    }
-
-    const httpProbe = await probeHttp(normalized);
-    if ('code' in httpProbe) {
-      return { failure: httpProbe };
-    }
-
-    return {
-      normalizedTarget: normalized,
-      connectionAddress: httpProbe.connectionAddress,
-    };
-  }
-
-  private async closeActiveTunnel(sessionId: SessionId, reason: PreviewCloseReason): Promise<void> {
-    const handle = this.activeTunnels.get(sessionId);
-    if (!handle) {
-      return;
-    }
-    this.activeTunnels.delete(sessionId);
-    try {
-      await handle.close(reason);
-    } finally {
-      this.releaseMachinePreviewSlot(sessionId);
-    }
-  }
-
-  private async markTunnelClosedWithError(
-    sessionId: SessionId,
-    previous: PreviewConnection,
-    error: Error
-  ): Promise<void> {
-    const latest = await this.getSessionMeta(sessionId);
-    if (!latest.ok || latest.meta.previewConnection?.endpointId !== previous.endpointId) {
-      return;
-    }
-    if (latest.meta.previewConnection?.status !== 'active') {
-      return;
-    }
-    const failure: ValidationFailure = {
-      code: 'tunnel_creation_failed',
-      message: `Preview tunnel disconnected: ${error.message}`,
-      retryable: true,
-    };
-    await this.patchSessionPreview(sessionId, {
-      previewConnection: {
-        ...latest.meta.previewConnection,
-        status: 'failed',
-        publicUrl: undefined,
-        updatedAt: this.now(),
-        error: {
-          stage: 'connect',
-          errorCode: failure.code,
-          message: failure.message,
-          retryable: failure.retryable,
-        },
-      },
+      requestToken: p.requestToken,
+      localProjectId: meta.localProjectId,
     });
+    if (v.requesterUserId !== uid || v.expiresAt <= this.now())
+      throw new Error('Preview control identity or expiry is invalid.');
+    // No async gap between duplicate check and consume: concurrent duplicates execute once.
+    if (this.usedIds.has(p.requestId)) throw new Error('Preview control request already used.');
+    this.usedIds.set(p.requestId, v.expiresAt);
+    const denied = !isDev ? await this.checkAccess(sid, uid, meta) : null;
+    if (denied) throw new Error(denied.message);
   }
-
-  private enforceCreateRateLimit(now: number): ValidationFailure | null {
-    const windowStart = now - PREVIEW_CREATE_RATE_LIMIT_WINDOW_MS;
-    while (
-      this.previewCreateAttempts.length > 0 &&
-      (this.previewCreateAttempts[0] ?? 0) < windowStart
-    ) {
-      this.previewCreateAttempts.shift();
+  async getStatus(
+    req: S.SessionPreviewStatusRequest,
+    opts?: AccessOpts
+  ): Promise<S.SessionPreviewStatusResponse> {
+    const sid = req.sessionId;
+    const base = { type: 'session/preview-status_response' as const, sessionId: sid };
+    const meta = await this.getMeta(sid, req, opts);
+    if (isFail(meta)) return bad(base, meta);
+    const cur = meta.conn;
+    const handle = this.tunnels.get(sid);
+    if (!handle) {
+      const lost = (cur?.status === 'active' || cur?.status === 'creating') && !this.ops.has(sid);
+      return { ...base, success: true, connection: lost ? closeConn(cur, 'runtime_lost') : cur };
     }
-    if (this.previewCreateAttempts.length >= PREVIEW_CREATE_RATE_LIMIT_MAX) {
-      return {
-        code: 'resource_limit_exceeded',
-        message: `Too many preview creation attempts. Try again in a minute.`,
-        retryable: true,
+    if (cur?.status === 'creating') return { ...base, success: true, connection: cur };
+    if (req.renewEndpointId && req.renewEndpointId === cur?.endpointId) handle.activity(true);
+    if (handle.active)
+      return { ...base, success: true, connection: cur, expiresAt: handle.expiresAt };
+    const out = await handle.closed;
+    if (!out.error) return { ...base, success: true, connection: closeConn(cur, out.reason) };
+    const f = fail('tunnel_creation_failed', out.error.message, true);
+    return {
+      ...base,
+      success: true,
+      connection: failConn('connect', f, this.now(), cur, cur?.target),
+    };
+  }
+  private cancelWork(sid: S.SessionId, msg: string, reason: PreviewCloseReason) {
+    this.reports.delete(sid);
+    this.reported.get(sid)?.ac.abort(new Error(msg));
+    this.cancelled.get(sid)?.abort(new Error(msg));
+    this.tunnels.get(sid)?.cancel(reason);
+  }
+  private async closeTunnel(sid: S.SessionId, reason: PreviewCloseReason) {
+    const h = this.tunnels.get(sid);
+    if (!h) return;
+    this.tunnels.delete(sid);
+    await h.close(reason).finally(() => this.releaseSlot(sid));
+  }
+  private releaseSlot(sid: S.SessionId) {
+    const slots = slotsByMachine.get(this.deps.machineId);
+    slots?.delete(`${this.deps.workspaceId}:${sid}`);
+    if (slots?.size === 0) slotsByMachine.delete(this.deps.machineId);
+  }
+  private async getMeta(
+    sid: S.SessionId,
+    req?: ScopeReq & { requestedByUserId: string },
+    opts?: AccessOpts
+  ) {
+    if (req && this.badScope(req)) return fail('session_mismatch', SCOPE);
+    const ws = this.deps.workspaceDocument;
+    const rec = await ws.repo.getDocMeta(S.getSessionRoomId(sid));
+    if (!rec?.meta || S.isLoroRepoDocDeleted(rec))
+      return fail('session_not_found', `Session not found: ${sid}`);
+    const raw = rec.meta as Record<string, unknown>;
+    if (typeof raw.userId !== 'string' || typeof raw.machineId !== 'string')
+      throw new Error('Invalid session metadata');
+    if (raw.machineId !== this.deps.machineId) return fail('session_mismatch', SCOPE);
+    if (raw.isArchived === true)
+      return fail('session_archived', 'Archived sessions cannot manage remote previews.');
+    const p = raw.project as { kind?: unknown; localProjectId?: unknown } | undefined;
+    const lp =
+      p?.kind === 'local' && typeof p.localProjectId === 'string'
+        ? p.localProjectId
+        : raw.localProjectId;
+    const prev = await (await ws.getOrCreateSessionDoc(sid)).getPreviewState();
+    const meta = {
+      userId: raw.userId,
+      localProjectId: typeof lp === 'string' ? lp : undefined,
+      cand: prev?.candidate,
+      conn: prev?.connection,
+    };
+    const uid = opts?.accessRequesterUserId ?? req?.requestedByUserId;
+    const denied =
+      req && !opts?.skipAccessCheck && uid ? await this.checkAccess(sid, uid, meta) : null;
+    return denied ?? meta;
+  }
+  private async checkAccess(
+    sid: S.SessionId,
+    userId: string,
+    meta: { userId: string; localProjectId?: string }
+  ) {
+    if (userId === this.deps.userId) return null;
+    if (!this.deps.verifySessionAccess)
+      return userId === meta.userId
+        ? null
+        : fail('grant_denied', 'Only an authorized member can manage this preview.');
+    const i = { sessionId: sid, requesterUserId: userId, localProjectId: meta.localProjectId };
+    const a = await this.deps.verifySessionAccess(i);
+    return a.allowed ? null : fail('grant_denied', a.message ?? 'Access denied.');
+  }
+  private badScope = (r: { machineId: S.MachineId; workspaceId: S.WorkspaceId }) =>
+    r.machineId !== this.deps.machineId || r.workspaceId !== this.deps.workspaceId;
+  private setConn = (sid: S.SessionId, conn: S.PreviewConnection) => this.patch(sid, { conn });
+  private now = () => Math.round(this.deps.now?.() ?? S.getServerNow());
+  private patch(
+    sid: S.SessionId,
+    p: { cand?: S.PreviewCandidate; conn?: S.PreviewConnection },
+    cur = () => true
+  ) {
+    const run = async () => {
+      if (!cur()) return;
+      const ws = this.deps.workspaceDocument;
+      const doc = await ws.getOrCreateSessionDoc(sid);
+      const next: S.SessionPreviewDocState = {
+        ...((await doc.getPreviewState()) ?? {}),
+        ...('cand' in p && { candidate: p.cand }),
+        ...('conn' in p && { connection: p.conn }),
       };
-    }
-    this.previewCreateAttempts.push(now);
-    return null;
-  }
-
-  private reserveMachinePreviewSlot(
-    sessionId: SessionId,
-    endpointId: string
-  ): ValidationFailure | null {
-    const slots = machinePreviewSlots.get(this.deps.machineId) ?? new Set<string>();
-    if (slots.size >= DEFAULT_PREVIEW_MAX_ACTIVE_TUNNELS_PER_MACHINE)
-      return {
-        code: 'resource_limit_exceeded',
-        message: 'Close an active preview before creating another.',
-        retryable: true,
+      if (!cur()) return;
+      await doc.setPreviewState(next);
+      const summary = {
+        previewCandidate: sum(next.candidate),
+        previewConnection: sum(next.connection),
       };
-    slots.add(endpointId);
-    machinePreviewSlots.set(this.deps.machineId, slots);
-    this.slotIds.set(sessionId, endpointId);
-    return null;
-  }
-
-  private releaseMachinePreviewSlot(sessionId: SessionId): void {
-    const key = this.slotIds.get(sessionId);
-    if (!key) return;
-    this.slotIds.delete(sessionId);
-    const slots = machinePreviewSlots.get(this.deps.machineId);
-    slots?.delete(key);
-    if (slots?.size === 0) machinePreviewSlots.delete(this.deps.machineId);
-  }
-
-  private async getSessionMeta(
-    sessionId: SessionId
-  ): Promise<{ ok: true; meta: PreviewSessionMeta } | { ok: false; failure: ValidationFailure }> {
-    const record = await this.deps.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
-    if (!record?.meta || isLoroRepoDocDeleted(record)) {
-      return {
-        ok: false,
-        failure: {
-          code: 'session_not_found',
-          message: `Session not found: ${sessionId}`,
-          retryable: false,
-        },
-      };
-    }
-
-    const parsed = PreviewSessionOwner.parse(record.meta);
-    const localProjectId =
-      parsed.project?.kind === 'local' && parsed.project.localProjectId
-        ? parsed.project.localProjectId
-        : parsed.localProjectId;
-    if (parsed.machineId !== this.deps.machineId) {
-      return {
-        ok: false,
-        failure: {
-          code: 'session_mismatch',
-          message: 'Preview request does not match this CLI machine or workspace.',
-          retryable: false,
-        },
-      };
-    }
-
-    if (parsed.isArchived) {
-      return {
-        ok: false,
-        failure: {
-          code: 'session_archived',
-          message: 'Archived sessions cannot create or update remote previews.',
-          retryable: false,
-        },
-      };
-    }
-
-    const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
-    const preview = await sessionDoc.getPreviewState();
-    return {
-      ok: true,
-      meta: {
-        userId: parsed.userId,
-        machineId: parsed.machineId,
-        isArchived: parsed.isArchived,
-        ...(localProjectId ? { localProjectId } : {}),
-        previewCandidate: preview?.candidate,
-        previewConnection: preview?.connection,
-      },
+      await ws.repo.upsertDocMeta(S.getSessionRoomId(sid), summary);
     };
+    return this.serialize(sid, run, this.writes);
   }
-
-  private async verifySessionAccess(
-    sessionId: SessionId,
-    requesterUserId: string,
-    meta: PreviewSessionMeta
-  ): Promise<ValidationFailure | null> {
-    if (requesterUserId === this.deps.userId) return null;
-    if (this.deps.verifySessionAccess) {
-      const access = await this.deps.verifySessionAccess({
-        sessionId,
-        requesterUserId,
-        localProjectId: meta.localProjectId,
-      });
-      if (access.allowed) return null;
-      return {
-        code: 'grant_denied',
-        message: access.message ?? 'You do not have access to this session preview.',
-        retryable: false,
-      };
-    }
-    if (requesterUserId === meta.userId) return null;
-    return {
-      code: 'grant_denied',
-      message: 'Only an authorized session member can manage this preview.',
-      retryable: false,
-    };
-  }
-
-  private validateRequestScope(
-    machineId: MachineId,
-    workspaceId: WorkspaceId
-  ): ValidationFailure | null {
-    if (machineId === this.deps.machineId && workspaceId === this.deps.workspaceId) {
-      return null;
-    }
-
-    return {
-      code: 'session_mismatch',
-      message: 'Preview request does not match this CLI machine or workspace.',
-      retryable: false,
-    };
-  }
-
-  private async patchSessionPreview(
-    sessionId: SessionId,
-    patch: SessionPreviewStatePatch,
-    isCurrent: () => boolean = () => true
-  ): Promise<void> {
-    // Reports and lifecycle updates share a document. Serialize the complete
-    // read/modify/write so a report cannot restore an obsolete connection.
-    return this.serialize(
-      sessionId,
-      async () => {
-        if (!isCurrent()) return;
-        try {
-          const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
-          const current = (await sessionDoc.getPreviewState()) ?? {};
-          const next: SessionPreviewDocState = {
-            ...current,
-          };
-          if (hasPreviewPatchKey(patch, 'previewCandidate')) {
-            next.candidate = patch.previewCandidate;
-          }
-          if (hasPreviewPatchKey(patch, 'previewConnection')) {
-            next.connection = patch.previewConnection;
-          }
-          if (!isCurrent()) return;
-          await sessionDoc.setPreviewState(next);
-          await this.deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
-            previewCandidate: summarizePreviewCandidateForMeta(next.candidate),
-            previewConnection: summarizePreviewConnectionForMeta(next.connection),
-          } satisfies Partial<Pick<SessionMeta, 'previewCandidate' | 'previewConnection'>>);
-        } catch (error) {
-          this.deps.logger.debug(
-            `[${sessionId}] Failed to update preview session meta: ${formatErrorMessage(error)}`
-          );
-          throw error;
-        }
-      },
-      this.previewWrites
-    );
-  }
-
-  private withCandidateFailure(
-    candidate: PreviewCandidate,
-    stage: 'report' | 'create',
-    failure: ValidationFailure
-  ): PreviewCandidate {
-    return {
-      ...candidate,
-      status: 'invalid',
-      updatedAt: this.now(),
-      validation: {
-        lastCheckedAt: this.now(),
-        stage,
-        ok: false,
-        errorCode: failure.code,
-        message: failure.message,
-      },
-    };
-  }
-
-  private failedConnection(
-    stage: 'create' | 'connect' | 'revoke',
-    failure: ValidationFailure,
-    now: number,
-    target?: PreviewTarget
-  ): PreviewConnection {
-    return {
-      status: 'failed',
-      ...(target ? { target } : {}),
-      updatedAt: now,
-      error: {
-        stage,
-        errorCode: failure.code,
-        message: failure.message,
-        retryable: failure.retryable,
-      },
-    };
-  }
-
-  /** Rejected inputs must not overwrite another user's preview or a live endpoint. */
-  private async failCreate(
-    sessionId: SessionId,
-    failure: ValidationFailure,
-    now: number,
-    target?: PreviewTarget
-  ): Promise<SessionPreviewCreateResponse> {
-    const connection = this.failedConnection('create', failure, now, target);
-    return this.connectionResponse(sessionId, false, connection, failure);
-  }
-
-  /** Persists a create failure raised after the `creating` state was written. */
-  private async failCreatingConnection(
-    sessionId: SessionId,
-    creating: PreviewConnection,
-    failure: ValidationFailure
-  ): Promise<SessionPreviewCreateResponse> {
-    const failed: PreviewConnection = {
-      ...creating,
-      status: 'failed',
-      updatedAt: this.now(),
-      error: {
-        stage: 'connect',
-        errorCode: failure.code,
-        message: failure.message,
-        retryable: failure.retryable,
-      },
-    };
-    await this.patchSessionPreview(sessionId, { previewConnection: failed });
-    return this.connectionResponse(sessionId, false, failed, failure);
-  }
-
-  private candidateResponse(
-    sessionId: SessionId,
-    success: boolean,
-    candidate: PreviewCandidate,
-    failure: ValidationFailure
-  ): PreviewCandidateReportResponse {
-    return {
-      type: 'session/preview-candidate-report_response',
-      sessionId,
-      success,
-      candidate,
-      error: failure.code,
-      message: failure.message,
-    };
-  }
-
-  private connectionResponse(
-    sessionId: SessionId,
-    success: boolean,
-    connection: PreviewConnection,
-    failure: ValidationFailure
-  ): SessionPreviewCreateResponse {
-    return {
-      type: 'session/preview-create_response',
-      sessionId,
-      success,
-      connection,
-      error: failure.code,
-      message: failure.message,
-    };
-  }
-
-  private revokeResponse(
-    sessionId: SessionId,
-    success: boolean,
-    connection: PreviewConnection,
-    failure: ValidationFailure
-  ): SessionPreviewRevokeResponse {
-    return {
-      type: 'session/preview-revoke_response',
-      sessionId,
-      success,
-      connection,
-      error: failure.code,
-      message: failure.message,
-    };
-  }
-
-  private now(): number {
-    return Math.round(this.deps.now?.() ?? getServerNow());
-  }
-
-  private serialize<T>(
-    sessionId: SessionId,
-    action: () => Promise<T>,
-    queue = this.operations
-  ): Promise<T> {
-    const previous = queue.get(sessionId) ?? Promise.resolve();
-    const operation = previous.then(action, action);
-    queue.set(sessionId, operation);
-    const clear = () => {
-      if (queue.get(sessionId) === operation) queue.delete(sessionId);
-    };
-    void operation.then(clear, clear);
-    return operation;
+  private serialize<T>(sid: S.SessionId, fn: () => Promise<T>, q = this.ops): Promise<T> {
+    const op = (q.get(sid) ?? Promise.resolve()).then(fn, fn);
+    q.set(sid, op);
+    const clear = () => void (q.get(sid) === op && q.delete(sid));
+    void op.then(clear, clear);
+    return op;
   }
 }

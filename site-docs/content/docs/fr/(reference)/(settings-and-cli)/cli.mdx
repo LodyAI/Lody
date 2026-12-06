@@ -91,11 +91,11 @@ Conservez le token dans un endroit privé (par exemple un gestionnaire de secret
 
 ## Analytique produit
 
-Les interfaces cloud (bureau, web, mobile et CLI) partagent par défaut des compteurs minimaux d'utilisation du produit et des erreurs expurgées, contrôlés par un interrupteur unifié au niveau du compte dans Paramètres → À propos → **Partager les données d'utilisation de l'application**. Le désactiver interrompt la collecte sur les applications de bureau, web et mobile, dans l'analytique côté compte et dans les processus CLI cloud connectés.
+Les interfaces cloud (bureau, web, mobile et CLI) partagent par défaut des événements d'utilisation du produit et des erreurs expurgées, contrôlés par un interrupteur unifié au niveau du compte dans Paramètres → À propos → **Partager les données d'utilisation de l'application**. Le désactiver interrompt la collecte sur les applications de bureau, web et mobile, dans l'analytique côté compte et dans les processus CLI cloud connectés.
 
 Pour tout processus CLI cloud, vous pouvez également définir `LODY_DISABLE_USAGE_SHARING=1` (ou `DO_NOT_TRACK=1`) dans son environnement comme blocage local strict afin de garder l'analytique désactivée.
 
-Les builds locaux désactivent PostHog. Lorsqu'une CLI cloud a l'analytique activée, elle envoie uniquement des noms d'événements enregistrés minimaux, l'horodatage de l'événement, un identifiant de processus aléatoire, des métadonnées générales `platform` / `cli_type` / `agent_type` intégré normalisé (`other` pour les agents personnalisés) et des métadonnées de bibliothèque, sans créer de profils personnels. Les erreurs automatiques comportent un type et un code fixes. Les arguments de commande, les identifiants de machine, les chemins de dépôt, les noms d'agents personnalisés et les messages d'erreur sont exclus de ces requêtes.
+Les builds locaux désactivent PostHog. Lorsqu'une CLI cloud a l'analytique activée, elle envoie des événements produit et de fiabilité (comme le démarrage du service d'agents, le démarrage d'une session et le début, la fin ou l'échec des tours) avec leurs détails : identifiants opaques de compte, d'espace de travail et de session, `platform`, fournisseur d'agent et `agent_type` (y compris les identifiants d'agents personnalisés), modèle et mode, compteurs, durées et codes de motif, ainsi que des métadonnées de bibliothèque, sans créer de profils personnels. Les erreurs automatiques comportent un type et un code fixes. Les identifiants de connexion, URL, chemins, noms de dépôts et de branches et messages d'erreur sont supprimés avant l'envoi, et les arguments de commande ne sont pas envoyés.
 
 ## Mode daemon
 

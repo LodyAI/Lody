@@ -14,6 +14,7 @@ export const BOUNDARY_CHECK_SCRIPTS = Object.freeze([
   'scripts/check-cli-process-boundary.mjs',
   'scripts/check-effect-presence-boundary.mjs',
   'scripts/check-public-boundary.mjs',
+  'scripts/check-native-engine-boundary.mjs',
   'scripts/check-local-loro-writer-boundary.mjs',
   'scripts/check-operation-inbox-boundary.mjs',
   'scripts/check-legacy-cloud-access.mjs',

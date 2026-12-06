@@ -132,6 +132,5 @@ keeps them out. See the
 The app preview renders inside an `OptionalEnhancement` boundary, so a crash
 blanks the product stage while the hero, copy, and every other check stay green.
 `test:static` therefore waits for the stage composer on `/` and `/zh`. It was
-added when an app composer hook crashed the stage (see the
-[bug-fix note](../notes/implemented/bug-fix/2026-09-24-landing-app-preview-mention-expansion.md));
+added when an app composer hook crashed the stage;
 it still guards replica regressions.

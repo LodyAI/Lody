@@ -6,6 +6,7 @@ import { createPrivateKey, sign, verify } from 'node:crypto';
 import { verifySignatureEffect } from '../src/internal/foundation/signature';
 import { signVerified } from '../src/internal/foundation/signing';
 import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
+import { testDevice } from './ledger-devices';
 import {
   accountIdFromUserId,
   accountUserId,
@@ -14,6 +15,17 @@ import {
   signDeviceCredentialBinding,
   verifyDeviceCredentialBinding,
   executionIntentBytes,
+  FORK_RESOLUTION_DOMAIN,
+  encodeForkClaimResolutionBody,
+  decodeForkClaimResolution,
+  signForkClaimResolution,
+  verifyForkClaimResolution,
+  classifyLedgerClaim,
+  verifyLedger,
+  signGenesisRecord,
+  prepareLedgerCommand,
+  signLedgerRecord,
+  hashRecordBytes,
   makeDeviceKeySigner,
   signExecutionIntent,
   verifyExecutionIntent,
@@ -796,64 +808,57 @@ it('agrees across backends on strict Ed25519 subgroup-edge vectors', async () =>
   }
 });
 
-describe('device credential binding v1', () => {
-  const publicKey = ok(
-    Bytes.signingPublicKey(hex('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'))
-  );
+describe('device credential binding v2', () => {
+  const device = testDevice(7);
   const context = {
     genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x11))),
     pairingSessionId: new Uint8Array(16).fill(0x22),
-    signingPublicKey: publicKey,
+    deviceId: device.deviceId,
     credentialHash: new Uint8Array(32).fill(0x33),
   };
-  const signatureHex =
-    '76a440ad230b54f0c97391a252aab86a6f242be095b4d017d7428a6688242d9dd6ed6379778c41e52a2b4cd9c381e00441f43a5fb885055cd12ed9325a3e310c';
-  it('matches the fixed concatenation and Ed25519 vector', async () => {
-    expect(toHex(ok(deviceCredentialBindingBytes(context)))).toBe(
-      '6c6f64792d653265652f6465766963652d63726564656e7469616c2d62696e64696e672f763100' +
-        '11'.repeat(32) +
-        '22'.repeat(16) +
-        toHex(publicKey.toBytes()) +
-        '33'.repeat(32)
-    );
-    const bindingPrivateKey = createPrivateKey({
-      format: 'der',
-      type: 'pkcs8',
-      key: Buffer.from(
-        '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-        'hex'
-      ),
-    });
-    const signature = await Effect.runPromise(
+  const domain = new TextEncoder().encode('lody-e2ee/device-credential-binding/v2\0');
+  const signed = () =>
+    Effect.runPromise(
       signDeviceCredentialBinding({
-        ...context,
-        signer: {
-          publicKey,
-          sign: (message) =>
-            Effect.succeed(ok(Bytes.signature(sign(null, message, bindingPrivateKey)))),
-        },
+        genesis: context.genesis,
+        pairingSessionId: context.pairingSessionId,
+        credentialHash: context.credentialHash,
+        signer: device.ledgerSigner,
       })
     );
-    expect(toHex(signature.toBytes())).toBe(signatureHex);
-    expect(Result.isSuccess(verifyDeviceCredentialBinding(context, hex(signatureHex)))).toBe(true);
+  it('signs the fixed 112-byte layout with the device P-384 key (formats-v1 §15)', async () => {
+    const body = ok(deviceCredentialBindingBytes(context));
+    expect(toHex(body)).toBe(
+      '11'.repeat(32) + '22'.repeat(16) + toHex(device.deviceId.toBytes()) + '33'.repeat(32)
+    );
+    const signature = await signed();
+    expect(signature.length).toBe(96);
+    expect(toHex(signature)).toBe(toHex(device.device(domain, body)));
+    expect(
+      Result.isSuccess(
+        verifyDeviceCredentialBinding(context, device.bundle.signingPublicKey, signature)
+      )
+    ).toBe(true);
   });
-  it('rejects another active session, genesis, public key or credential hash and malformed lengths', () => {
+  it('rejects another session, genesis, device, key or credential hash and malformed lengths', async () => {
+    const signature = await signed();
+    const other = testDevice(8);
     for (const altered of [
       { ...context, genesis: ok(Bytes.genesisHash(new Uint8Array(32).fill(0x12))) },
       { ...context, pairingSessionId: new Uint8Array(16).fill(0x23) },
       { ...context, credentialHash: new Uint8Array(32).fill(0x34) },
-      {
-        ...context,
-        signingPublicKey: ok(
-          Bytes.signingPublicKey(
-            hex('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c')
-          )
-        ),
-      },
+      { ...context, deviceId: other.deviceId },
     ])
-      expect(Result.isFailure(verifyDeviceCredentialBinding(altered, hex(signatureHex)))).toBe(
-        true
-      );
+      expect(
+        Result.isFailure(
+          verifyDeviceCredentialBinding(altered, device.bundle.signingPublicKey, signature)
+        )
+      ).toBe(true);
+    expect(
+      Result.isFailure(
+        verifyDeviceCredentialBinding(context, other.bundle.signingPublicKey, signature)
+      )
+    ).toBe(true);
     for (const [pairingSessionId, credentialHash] of [
       [new Uint8Array(15), context.credentialHash],
       [context.pairingSessionId, new Uint8Array(31)],
@@ -867,9 +872,20 @@ describe('device credential binding v1', () => {
           })
         )
       ).toBe(true);
-    const badSignature = hex(signatureHex);
-    badSignature[63] = 255;
-    expect(Result.isFailure(verifyDeviceCredentialBinding(context, badSignature))).toBe(true);
+    const bad = new Uint8Array(signature);
+    bad[95] ^= 1;
+    expect(
+      Result.isFailure(verifyDeviceCredentialBinding(context, device.bundle.signingPublicKey, bad))
+    ).toBe(true);
+    expect(
+      Result.isFailure(
+        verifyDeviceCredentialBinding(
+          context,
+          device.bundle.signingPublicKey,
+          signature.subarray(0, 64)
+        )
+      )
+    ).toBe(true);
   });
 });
 
@@ -1074,4 +1090,195 @@ it('rejects the complete canonical X25519 low-order set, noncanonical aliases, a
   badModulus[0] = 0x01;
   badModulus[1] = 0x0d; // 0x0d01 = 3329 >= q
   expect(Result.isFailure(Bytes.encryptionPublicKey(badModulus))).toBe(true);
+});
+
+describe('ForkClaimResolutionV1 and classifyLedgerClaim (formats-v1 §8.2, §15.1)', () => {
+  it('signs, decodes, and verifies ForkClaimResolutionV1 and rejects tampering or invalid fields', async () => {
+    const resolver = testDevice(101);
+    const other = testDevice(102);
+    const genesis = ok(Bytes.genesisHash(new Uint8Array(32).fill(0x10)));
+    const targetMachineDeviceId = ok(Bytes.deviceId(new Uint8Array(32).fill(0x20)));
+    const conflictSignerDeviceId = ok(Bytes.deviceId(new Uint8Array(32).fill(0x30)));
+    const localHead = ok(Bytes.recordHash(new Uint8Array(32).fill(0x40)));
+    const claimedHead = ok(Bytes.recordHash(new Uint8Array(32).fill(0x50)));
+    const requestId = ok(Bytes.requestId(new Uint8Array(16).fill(0x60)));
+
+    expect(FORK_RESOLUTION_DOMAIN).toBe('lody-e2ee/fork-resolution/v1\0');
+
+    const envelope = await Effect.runPromise(
+      signForkClaimResolution({
+        workspaceId: 'ws_fork_resolution_1',
+        genesis,
+        targetMachineDeviceId,
+        conflictSignerDeviceId,
+        conflictPosition: 7,
+        localHead,
+        claimedHead,
+        requestId,
+        signer: resolver.ledgerSigner,
+      })
+    );
+
+    const decoded = ok(decodeForkClaimResolution(envelope));
+    expect(decoded.body.version).toBe(1);
+    expect(decoded.body.workspaceId).toBe('ws_fork_resolution_1');
+    expect(decoded.body.genesis.equals(genesis)).toBe(true);
+    expect(decoded.body.targetMachineDeviceId.equals(targetMachineDeviceId)).toBe(true);
+    expect(decoded.body.resolverDeviceId.equals(resolver.deviceId)).toBe(true);
+    expect(decoded.body.conflictSignerDeviceId.equals(conflictSignerDeviceId)).toBe(true);
+    expect(decoded.body.conflictPosition).toBe(7);
+    expect(decoded.body.localHead.equals(localHead)).toBe(true);
+    expect(decoded.body.claimedHead.equals(claimedHead)).toBe(true);
+    expect(decoded.body.requestId.equals(requestId)).toBe(true);
+    expect(decoded.signature.byteLength).toBe(96);
+
+    const verified = ok(verifyForkClaimResolution(envelope, resolver.bundle.signingPublicKey));
+    expect(verified.workspaceId).toBe('ws_fork_resolution_1');
+    expect(verified.conflictPosition).toBe(7);
+
+    expect(
+      Result.isFailure(verifyForkClaimResolution(envelope, other.bundle.signingPublicKey))
+    ).toBe(true);
+
+    const badSig = new Uint8Array(envelope);
+    badSig[badSig.length - 1] ^= 0x01;
+    expect(
+      Result.isFailure(verifyForkClaimResolution(badSig, resolver.bundle.signingPublicKey))
+    ).toBe(true);
+
+    const alteredBody = ok(
+      encodeForkClaimResolutionBody({
+        workspaceId: 'ws_fork_resolution_1',
+        genesis,
+        targetMachineDeviceId,
+        resolverDeviceId: resolver.deviceId,
+        conflictSignerDeviceId,
+        conflictPosition: 8,
+        localHead,
+        claimedHead,
+        requestId,
+      })
+    );
+    const tamperedEnvelope = ok(encodeCbor([alteredBody, decoded.signature]));
+    expect(
+      Result.isFailure(
+        verifyForkClaimResolution(tamperedEnvelope, resolver.bundle.signingPublicKey)
+      )
+    ).toBe(true);
+
+    expect(
+      Result.isFailure(
+        encodeForkClaimResolutionBody({
+          workspaceId: '',
+          genesis,
+          targetMachineDeviceId,
+          resolverDeviceId: resolver.deviceId,
+          conflictSignerDeviceId,
+          conflictPosition: 0,
+          localHead,
+          claimedHead,
+          requestId,
+        })
+      )
+    ).toBe(true);
+    expect(
+      Result.isFailure(
+        encodeForkClaimResolutionBody({
+          workspaceId: 'a'.repeat(129),
+          genesis,
+          targetMachineDeviceId,
+          resolverDeviceId: resolver.deviceId,
+          conflictSignerDeviceId,
+          conflictPosition: 0,
+          localHead,
+          claimedHead,
+          requestId,
+        })
+      )
+    ).toBe(true);
+    const badUtf8Body = ok(
+      encodeCbor([
+        1,
+        Uint8Array.of(0xff, 0xfe),
+        genesis.toBytes(),
+        targetMachineDeviceId.toBytes(),
+        resolver.deviceId.toBytes(),
+        conflictSignerDeviceId.toBytes(),
+        0,
+        localHead.toBytes(),
+        claimedHead.toBytes(),
+        requestId.toBytes(),
+      ])
+    );
+    expect(
+      Result.isFailure(decodeForkClaimResolution(ok(encodeCbor([badUtf8Body, decoded.signature]))))
+    ).toBe(true);
+
+    const bomWorkspaceBytes = new Uint8Array([
+      0xef,
+      0xbb,
+      0xbf,
+      ...new TextEncoder().encode('ws_fork_resolution_1'),
+    ]);
+    const bomBody = ok(
+      encodeCbor([
+        1,
+        bomWorkspaceBytes,
+        genesis.toBytes(),
+        targetMachineDeviceId.toBytes(),
+        resolver.deviceId.toBytes(),
+        conflictSignerDeviceId.toBytes(),
+        0,
+        localHead.toBytes(),
+        claimedHead.toBytes(),
+        requestId.toBytes(),
+      ])
+    );
+    const decodedBom = ok(decodeForkClaimResolution(ok(encodeCbor([bomBody, decoded.signature]))));
+    expect(decodedBom.body.workspaceId).toBe('\uFEFFws_fork_resolution_1');
+    expect(decodedBom.body.workspaceId).not.toBe('ws_fork_resolution_1');
+  });
+
+  it('classifies ledger claims as match, unknown (behind), or conflict', async () => {
+    const owner = testDevice(105);
+    const { record: genesisRecord, genesis } = await Effect.runPromise(
+      signGenesisRecord({
+        signer: owner.ledgerSigner,
+        userId: ok(Bytes.userId(new Uint8Array(32).fill(3))),
+        membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(1))),
+        initialKey: ok(Bytes.epochKey(new Uint8Array(32).fill(2))),
+      })
+    );
+    const h0 = hashRecordBytes(genesisRecord);
+    const v0 = ok(
+      verifyLedger({
+        anchor: genesis,
+        records: [genesisRecord],
+        checkpoint: { length: 1, head: h0 },
+      })
+    );
+    const capPrepared = ok(
+      prepareLedgerCommand(v0, owner.deviceId, {
+        _tag: 'DeclareCapabilities',
+        capabilities: [1, 2],
+      })
+    );
+    const capRecord = await Effect.runPromise(signLedgerRecord(capPrepared, owner.ledgerSigner));
+    const h1 = hashRecordBytes(capRecord);
+    const v1 = ok(
+      verifyLedger({
+        anchor: genesis,
+        records: [genesisRecord, capRecord],
+        checkpoint: { length: 2, head: h1 },
+      })
+    );
+    const wrong = ok(Bytes.recordHash(new Uint8Array(32).fill(0xee)));
+
+    expect(ok(classifyLedgerClaim(v1, 0, h0))).toEqual({ status: 'match', localHead: h0 });
+    expect(ok(classifyLedgerClaim(v1, 1, h1))).toEqual({ status: 'match', localHead: h1 });
+    expect(ok(classifyLedgerClaim(v1, 2, wrong))).toEqual({ status: 'unknown', reason: 'behind' });
+    expect(ok(classifyLedgerClaim(v1, 0, wrong))).toEqual({ status: 'conflict', localHead: h0 });
+    expect(ok(classifyLedgerClaim(v1, 1, wrong))).toEqual({ status: 'conflict', localHead: h1 });
+    expect(Result.isFailure(classifyLedgerClaim(v1, -1, h0))).toBe(true);
+  });
 });

@@ -11,11 +11,11 @@ import {
   writeFile,
   rm
 } from 'node:fs/promises'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { Worker } from 'node:worker_threads'
 import {
@@ -23,8 +23,8 @@ import {
   roostPrebuildFileName,
   stageRoostBinding,
   stageLoroRuntimePackage,
-  stageRuntimeClosure,
-  installSorbetEsbuildBinary,
+  stageSorbetRuntimePackage,
+  installSorbetTargetBinaries,
   stageEsbuildBinary
 } from './cli-native-deps.mjs'
 import { probeRoostRuntime } from './roost-runtime-probe.mjs'
@@ -351,117 +351,532 @@ void test('the inherited environment is preserved except for prefer-offline', ()
   }
 })
 
-test('runtime closure preserves conflicting dependency versions and rejects missing required packages', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'lody-runtime-closure-'))
-  try {
-    const source = path.join(root, 'source')
-    const output = path.join(root, 'output')
-    const put = async (relative, name, version, dependencies = {}) => {
-      const dir = path.join(source, relative)
-      await mkdir(dir, { recursive: true })
-      await writeFile(
-        path.join(dir, 'package.json'),
-        JSON.stringify({ name, version, dependencies, main: 'index.cjs' })
-      )
-      await writeFile(path.join(dir, 'index.cjs'), `module.exports = ${JSON.stringify(version)}`)
-      await writeFile(path.join(dir, 'index.d.ts'), 'export declare const x: string;\n')
-      await writeFile(path.join(dir, 'index.d.mts'), 'export declare const x: string;\n')
-      await writeFile(path.join(dir, 'index.d.cts'), 'export declare const x: string;\n')
-      await writeFile(path.join(dir, 'index.cjs.map'), '{}')
-      await writeFile(path.join(dir, 'index.d.ts.map'), '{}')
-      await writeFile(path.join(dir, 'prompt.md'), '# runtime prompt\n')
-    }
-    await put('node_modules/agent', 'agent', '1', { a: '1', b: '1' })
-    await put('node_modules/a', 'a', '1', { value: '1', c: '0' })
-    await put('node_modules/c', 'c', '0')
-    await put('node_modules/b', 'b', '1', { value: '2', c: '1' })
-    await put('node_modules/b/node_modules/c', 'c', '1', { value: '1' })
-    await put('node_modules/b/node_modules/c/node_modules/value', 'value', '1')
-    await put('node_modules/value', 'value', '1')
-    await put('node_modules/b/node_modules/value', 'value', '2')
-    stageRuntimeClosure('agent', source, output)
-    const agent = path.join(output, 'agent/node_modules')
-    assert.equal(createRequire(path.join(agent, 'a/index.cjs'))('value'), '1')
-    assert.equal(createRequire(path.join(agent, 'b/index.cjs'))('value'), '2')
-    assert.equal(createRequire(path.join(agent, 'b/node_modules/c/index.cjs'))('value'), '1')
-    for (const stagedDir of [
-      path.join(output, 'agent'),
-      path.join(agent, 'a'),
-      path.join(agent, 'b')
-    ]) {
-      const files = await readdir(stagedDir)
-      assert.deepEqual(
-        files.filter((name) => /\.(?:d\.[cm]?ts|map)$/i.test(name)),
-        []
-      )
-      assert.equal(files.includes('prompt.md'), true)
-    }
-    await rm(source, { recursive: true, force: true })
-    assert.equal(createRequire(path.join(agent, 'b/index.cjs'))('value'), '2')
-    assert.equal(createRequire(path.join(agent, 'b/node_modules/c/index.cjs'))('value'), '1')
-    assert.throws(
-      () => stageRuntimeClosure('missing', source, output),
-      /Missing runtime dependency/
-    )
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-test('staged Sorbet Node entry reports the selected release outside the workspace', async () => {
+test('staged Sorbet bundle runs version, live standalone ACP initialize, and external native/WASM modules outside the workspace', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-package-'))
   try {
     const cliRoot = fileURLToPath(new URL('../../cli/', import.meta.url))
-    stageRuntimeClosure('@sorbetai/acp', cliRoot, path.join(root, 'node_modules'))
-    const entry = path.join(root, 'node_modules/@sorbetai/acp/dist/stdio-cli.js')
-    const result = spawnSync(process.execPath, [entry, '--version'], {
+    const stagedNodeModules = path.join(root, 'node_modules')
+    const stagedSorbetDir = path.join(stagedNodeModules, '@sorbetai', 'acp')
+    stageSorbetRuntimePackage(cliRoot, stagedNodeModules)
+    installSorbetTargetBinaries(
+      { platform: process.platform, arch: process.arch },
+      { sorbetRoot: stagedSorbetDir, sourceRoot: cliRoot }
+    )
+
+    const sorbetPkg = JSON.parse(await readFile(path.join(stagedSorbetDir, 'package.json'), 'utf8'))
+    const stagedFiles = []
+    const walkStaged = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const entryPath = path.join(dir, entry.name)
+        const stat = fs.lstatSync(entryPath)
+        assert.equal(
+          stat.isSymbolicLink(),
+          false,
+          `Unexpected symlink in staged tree: ${entryPath}`
+        )
+        if (stat.isDirectory()) {
+          walkStaged(entryPath)
+          continue
+        }
+        assert.equal(
+          /\.(?:d\.[cm]?ts|map)$/i.test(entry.name),
+          false,
+          `Unexpected declaration or source map file: ${entryPath}`
+        )
+        stagedFiles.push(path.relative(stagedSorbetDir, entryPath))
+      }
+    }
+    walkStaged(stagedSorbetDir)
+    assert.equal(
+      fs.existsSync(path.join(stagedSorbetDir, 'node_modules', 'effect', 'dist', 'http-api')),
+      false
+    )
+    assert.equal(
+      fs
+        .readdirSync(path.join(stagedSorbetDir, 'dist'))
+        .some((name) => name.startsWith('typescript-')),
+      false
+    )
+    assert.ok(
+      stagedFiles.length < 1000,
+      `Expected bundled Sorbet to have <1000 files, got ${stagedFiles.length}`
+    )
+
+    const entry = path.join(stagedSorbetDir, 'dist', 'stdio-cli.js')
+    const dataDir = path.join(root, 'data')
+    const versionResult = spawnSync(process.execPath, [entry, '--version'], {
       cwd: root,
-      env: { ...process.env, NODE_PATH: '', npm_config_offline: 'true' },
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        SORBET_DATA_DIR: dataDir,
+        NODE_PATH: '',
+        npm_config_offline: 'true'
+      },
       encoding: 'utf8',
       timeout: 20000
     })
-    assert.equal(result.status, 0, result.stderr)
-    assert.equal(result.stdout.trim(), '0.1.0-alpha.34')
-    const stagedEntries = fs.readdirSync(path.join(root, 'node_modules'), {
-      recursive: true,
-      encoding: 'utf8'
-    })
-    assert.deepEqual(
-      stagedEntries.filter((entry) => /\.(?:d\.[cm]?ts|map)$/i.test(path.basename(entry))),
-      []
+    assert.equal(versionResult.status, 0, versionResult.stderr)
+    assert.equal(versionResult.stdout.trim(), sorbetPkg.version)
+
+    const expectedSrtWinExe = path.join(
+      await realpath(stagedSorbetDir),
+      'node_modules',
+      '@anthropic-ai',
+      'sandbox-runtime',
+      'vendor',
+      'srt-win',
+      process.arch,
+      'srt-win.exe'
     )
+    const moduleProbeScript = `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      import { createRequire } from 'node:module';
+      const req = createRequire(${JSON.stringify(path.join(stagedSorbetDir, 'dist', 'index.js'))});
+      const photon = req('@silvia-odwyer/photon-node');
+      assert.ok(photon.PhotonImage);
+      const srt = await import(req.resolve('@anthropic-ai/sandbox-runtime'));
+      assert.ok(srt.SandboxManager);
+      assert.equal(srt.VENDORED_SRT_WIN_EXE, ${JSON.stringify(expectedSrtWinExe)});
+      const deps =
+        process.platform === 'win32'
+          ? await srt.checkWindowsDependenciesAsync({
+              srtWin: srt.resolveSrtWin({ path: srt.VENDORED_SRT_WIN_EXE })
+            })
+          : await srt.SandboxManager.checkDependenciesAsync();
+      if (process.platform === 'linux') {
+        assert.equal(
+          deps.warnings.some((warning) => warning.includes('seccomp not available')),
+          false,
+          deps.warnings.join('; ')
+        );
+      }
+      assert.equal(fs.existsSync(req.resolve('quickjs-wasi/quickjs.wasm')), true);
+      const eff = await import(req.resolve('effect'));
+      assert.ok(eff.Effect);
+      for (const subpath of ['effect/Effect', 'effect/http', 'effect/JsonSchema', 'effect/Schema', 'effect/Stream']) {
+        const mod = await import(req.resolve(subpath));
+        assert.ok(Object.keys(mod).length > 0, subpath);
+      }
+      const sorbetIndex = await import(${JSON.stringify(pathToFileURL(path.join(stagedSorbetDir, 'dist', 'index.js')).href)});
+      assert.equal(typeof sorbetIndex.createSorbetAcpAgent, 'function');
+      const ext = await import(${JSON.stringify(pathToFileURL(path.join(stagedSorbetDir, 'dist', 'extensions.js')).href)});
+      assert.equal(ext.SORBET_CUSTOM_PROVIDERS_VERSION, 1);
+      console.log(JSON.stringify({ sandboxAvailable: deps.errors.length === 0, sandboxErrors: deps.errors }));
+    `
+    const moduleProbe = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', moduleProbeScript],
+      {
+        cwd: root,
+        env: { PATH: process.env.PATH, NODE_PATH: '' },
+        encoding: 'utf8',
+        timeout: 20000
+      }
+    )
+    assert.equal(moduleProbe.status, 0, moduleProbe.stderr)
+    const moduleProbeLines = moduleProbe.stdout
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0)
+    const { sandboxAvailable, sandboxErrors } = JSON.parse(
+      moduleProbeLines[moduleProbeLines.length - 1]
+    )
+    if (process.platform === 'darwin') {
+      assert.equal(sandboxAvailable, true)
+    }
+
+    const workDir = path.join(root, 'workspace')
+    await mkdir(workDir, { recursive: true })
+    if (sandboxAvailable) {
+      const runAcpSession = (args, sessionDataDir) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [entry, ...args], {
+            cwd: workDir,
+            env: {
+              PATH: process.env.PATH,
+              HOME: root,
+              OPENAI_API_KEY: 'sk-test-offline-key',
+              SORBET_DATA_DIR: sessionDataDir,
+              SORBET_OBSERVABILITY_RECORDING: 'false',
+              SORBET_OBSERVABILITY_CONFIG: '',
+              NODE_PATH: ''
+            },
+            stdio: ['pipe', 'pipe', 'pipe']
+          })
+          let buffer = ''
+          let stderr = ''
+          let settled = false
+          const responses = new Map()
+          const send = (message) => child.stdin.write(`${JSON.stringify(message)}\n`)
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL')
+            if (!settled) {
+              settled = true
+              reject(new Error(`Timed out waiting for ACP session: ${stderr}`))
+            }
+          }, 25000)
+          child.stdout.on('data', (chunk) => {
+            buffer += chunk.toString()
+            let newlineIndex
+            while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+              const line = buffer.slice(0, newlineIndex).trim()
+              buffer = buffer.slice(newlineIndex + 1)
+              if (!line) continue
+              const msg = JSON.parse(line)
+              if (msg.id === undefined) continue
+              responses.set(msg.id, msg)
+              if (msg.id === 1) {
+                send({
+                  jsonrpc: '2.0',
+                  id: 2,
+                  method: 'session/new',
+                  params: { cwd: workDir, mcpServers: [] }
+                })
+              } else if (msg.id === 2) {
+                child.stdin.end()
+              }
+            }
+          })
+          child.stderr.on('data', (chunk) => {
+            stderr += chunk.toString()
+          })
+          child.on('error', (error) => {
+            clearTimeout(timer)
+            if (!settled) {
+              settled = true
+              reject(error)
+            }
+          })
+          child.on('close', (code) => {
+            clearTimeout(timer)
+            if (settled) return
+            settled = true
+            if (code !== 0) {
+              reject(new Error(`Sorbet ACP exited with ${code}: ${stderr}\n${buffer}`))
+              return
+            }
+            resolve({ init: responses.get(1), session: responses.get(2) })
+          })
+          send({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: 1, clientCapabilities: {} }
+          })
+        })
+
+      const standalone = await runAcpSession(['--standalone', '--no-session-title'], dataDir)
+      assert.equal(standalone.init?.id, 1)
+      assert.equal(standalone.init?.result?.agentInfo?.name, 'sorbet-acp')
+      assert.equal(standalone.init?.result?.agentInfo?.version, sorbetPkg.version)
+      assert.equal(
+        standalone.init?.result?.agentCapabilities?._meta?.['sorbet.dev']?.plugins?.version,
+        2
+      )
+      assert.ok(
+        typeof standalone.session?.result?.sessionId === 'string' &&
+          standalone.session.result.sessionId.length > 0
+      )
+      assert.equal(
+        standalone.session?.result?.configOptions
+          ?.map((option) => option.id)
+          .includes('behavior:prompt_suggestion'),
+        true
+      )
+
+      const svcDataDir = path.join(root, 'data-service')
+      try {
+        const service = await runAcpSession(['--no-session-title'], svcDataDir)
+        assert.equal(service.init?.result?.agentInfo?.name, 'sorbet-acp')
+        assert.ok(
+          typeof service.session?.result?.sessionId === 'string' &&
+            service.session.result.sessionId.length > 0
+        )
+      } finally {
+        const regPath = path.join(svcDataDir, 'acp-service.json')
+        if (fs.existsSync(regPath)) {
+          try {
+            const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'))
+            if (typeof reg.pid === 'number') {
+              process.kill(reg.pid, 'SIGTERM')
+            }
+          } catch {}
+        }
+      }
+    } else {
+      if (process.platform === 'linux') {
+        assert.ok(
+          Array.isArray(sandboxErrors) &&
+            sandboxErrors.length > 0 &&
+            sandboxErrors.every((error) =>
+              /bubblewrap|bwrap|socat|ripgrep|rg|uid 0|CAP_SETFCAP/i.test(error)
+            ),
+          `Unexpected Linux sandbox errors: ${JSON.stringify(sandboxErrors)}`
+        )
+      }
+      const sandboxFailProbe = spawnSync(
+        process.execPath,
+        [entry, '--standalone', '--no-session-title'],
+        {
+          cwd: workDir,
+          env: {
+            PATH: process.env.PATH,
+            HOME: root,
+            SORBET_DATA_DIR: dataDir,
+            SORBET_OBSERVABILITY_RECORDING: 'false',
+            SORBET_OBSERVABILITY_CONFIG: '',
+            NODE_PATH: ''
+          },
+          input: '',
+          encoding: 'utf8',
+          timeout: 20000
+        }
+      )
+      assert.notEqual(sandboxFailProbe.status, 0)
+      assert.equal(
+        sandboxFailProbe.stderr.includes('Required OS sandbox is unavailable'),
+        true,
+        sandboxFailProbe.stderr
+      )
+    }
+
+    for (const workerFile of ['isolate-worker.mjs', 'filesystem-worker.js', 'managed-worker.js']) {
+      const workerProbe = spawnSync(
+        process.execPath,
+        [path.join(stagedSorbetDir, 'dist', workerFile)],
+        {
+          cwd: root,
+          env: { PATH: process.env.PATH, NODE_PATH: '' },
+          input: '',
+          encoding: 'utf8',
+          timeout: 20000
+        }
+      )
+      assert.equal(workerProbe.status, 0, workerProbe.stderr)
+    }
+
+    const png2x2 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/AP//////////AP//////////j4IP8W2eVPIAAAAASUVORK5CYII=',
+      'base64'
+    )
+    const imageWorker = new Worker(
+      pathToFileURL(path.join(stagedSorbetDir, 'dist', 'image-resize-worker.js')),
+      { execArgv: [] }
+    )
+    try {
+      const resizeMsg = await new Promise((resolve, reject) => {
+        imageWorker.once('message', resolve)
+        imageWorker.once('error', reject)
+        imageWorker.postMessage({
+          inputBytes: new Uint8Array(png2x2),
+          mimeType: 'image/png',
+          options: { maxWidth: 1, maxHeight: 1 }
+        })
+      })
+      assert.equal(resizeMsg?.type, 'pi:image-resize-response')
+      assert.equal(resizeMsg?.result?.wasResized, true)
+      assert.equal(resizeMsg?.result?.width, 1)
+      assert.equal(resizeMsg?.result?.height, 1)
+    } finally {
+      await imageWorker.terminate()
+    }
+
+    const codemodeWorker = await readFile(
+      path.join(stagedSorbetDir, 'dist', 'codemode-worker.js'),
+      'utf8'
+    )
+    assert.equal(codemodeWorker.includes('import.meta'), false)
+    assert.equal(/from\s*["']\./.test(codemodeWorker), false)
+    const quickjsWasmBytes = await readFile(
+      path.join(stagedSorbetDir, 'node_modules', 'quickjs-wasi', 'quickjs.wasm')
+    )
+    const codemodeThread = new Worker(
+      new URL(`data:text/javascript;base64,${Buffer.from(codemodeWorker).toString('base64')}`),
+      {
+        execArgv: [],
+        workerData: {
+          wasm: new WebAssembly.Module(quickjsWasmBytes),
+          interrupt: new SharedArrayBuffer(4),
+          memoryLimitBytes: 16 * 1024 * 1024,
+          tools: [],
+          globals: [],
+          store: {},
+          code: 'return 21 * 2;'
+        }
+      }
+    )
+    try {
+      const cmMsg = await new Promise((resolve, reject) => {
+        codemodeThread.once('message', resolve)
+        codemodeThread.once('error', reject)
+      })
+      assert.equal(cmMsg?.type, 'done')
+      assert.equal(cmMsg?.ok, true)
+      assert.equal(cmMsg?.value, '42')
+    } finally {
+      await codemodeThread.terminate()
+    }
   } finally {
     await rm(root, { recursive: true, force: true })
   }
 })
 
-test('Sorbet esbuild staging selects the packaging target rather than the build host', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'lody-esbuild-target-'))
+test('Sorbet target binary staging swaps connector and sandbox-runtime vendor assets per target platform and arch', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-target-'))
   try {
-    await mkdir(path.join(root, 'esbuild'), { recursive: true })
+    const version = '0.1.0-alpha.41'
+    const emptySourceRoot = path.join(root, 'empty-source')
+    await mkdir(emptySourceRoot, { recursive: true })
+    await writeFile(path.join(emptySourceRoot, 'package.json'), JSON.stringify({ name: 'empty' }))
+
+    const sorbetRoot = path.join(root, 'staged', '@sorbetai', 'acp')
+    const srtDestDir = path.join(sorbetRoot, 'node_modules', '@anthropic-ai', 'sandbox-runtime')
+    await mkdir(srtDestDir, { recursive: true })
     await writeFile(
-      path.join(root, 'esbuild/package.json'),
-      JSON.stringify({ optionalDependencies: { '@esbuild/win32-x64': '0.28.2' } })
+      path.join(sorbetRoot, 'package.json'),
+      JSON.stringify({
+        name: '@sorbetai/acp',
+        version,
+        optionalDependencies: {
+          '@sorbetai/acp-darwin-arm64': version,
+          '@sorbetai/acp-darwin-x64': version,
+          '@sorbetai/acp-linux-arm64': version,
+          '@sorbetai/acp-linux-x64': version
+        }
+      })
     )
-    const downloaded = path.join(root, 'download')
-    await mkdir(downloaded)
     await writeFile(
-      path.join(downloaded, 'package.json'),
-      JSON.stringify({ name: '@esbuild/win32-x64', version: '0.28.2' })
+      path.join(srtDestDir, 'package.json'),
+      JSON.stringify({ name: '@anthropic-ai/sandbox-runtime', version: '0.0.81' })
     )
-    await writeFile(path.join(downloaded, 'esbuild.exe'), 'target executable')
-    installSorbetEsbuildBinary({ platform: 'win32', arch: 'x64' }, root, (name, version) => {
-      assert.equal(name, '@esbuild/win32-x64')
-      assert.equal(version, '0.28.2')
-      return { packageDir: downloaded, cleanup() {} }
-    })
+
+    const srtSrcDir = path.join(root, 'srt-source')
+    for (const relPath of [
+      'vendor/java-proxy-agent/srt-proxy-agent.jar',
+      'vendor/seccomp/arm64/apply-seccomp',
+      'vendor/seccomp/x64/apply-seccomp',
+      'vendor/srt-win/arm64/srt-win.exe',
+      'vendor/srt-win/x64/srt-win.exe'
+    ]) {
+      const fullPath = path.join(srtSrcDir, relPath)
+      await mkdir(path.dirname(fullPath), { recursive: true })
+      await writeFile(fullPath, relPath)
+    }
+
+    const fetchPackage = (packageName, packageVersion) => {
+      const downloadRoot = fs.mkdtempSync(path.join(root, 'dl-'))
+      const pkgDir = path.join(downloadRoot, 'pkg')
+      fs.mkdirSync(path.join(pkgDir, 'bin'), { recursive: true })
+      fs.writeFileSync(
+        path.join(pkgDir, 'package.json'),
+        JSON.stringify({ name: packageName, version: packageVersion })
+      )
+      fs.writeFileSync(
+        path.join(pkgDir, 'bin', 'sorbet-acp-connector'),
+        `${packageName}@${packageVersion}`
+      )
+      return {
+        packageDir: pkgDir,
+        cleanup() {
+          fs.rmSync(downloadRoot, { recursive: true, force: true })
+        }
+      }
+    }
+
+    const sorbetScopeDir = path.join(sorbetRoot, 'node_modules', '@sorbetai')
+    const vendorDestDir = path.join(srtDestDir, 'vendor')
+    for (const [platform, arch] of [
+      ['darwin', 'arm64'],
+      ['darwin', 'x64'],
+      ['linux', 'x64'],
+      ['linux', 'arm64'],
+      ['win32', 'x64'],
+      ['win32', 'arm64']
+    ]) {
+      installSorbetTargetBinaries(
+        { platform, arch },
+        {
+          sorbetRoot,
+          sourceRoot: emptySourceRoot,
+          sandboxRuntimeSourceDir: srtSrcDir,
+          fetchPackage
+        }
+      )
+      const connectorDirs = fs
+        .readdirSync(sorbetScopeDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && entry.name.startsWith('acp-'))
+        .map((entry) => entry.name)
+      if (platform === 'win32') {
+        assert.deepEqual(connectorDirs, [])
+      } else {
+        assert.deepEqual(connectorDirs, [`acp-${platform}-${arch}`])
+        assert.equal(
+          await readFile(
+            path.join(sorbetScopeDir, `acp-${platform}-${arch}`, 'bin', 'sorbet-acp-connector'),
+            'utf8'
+          ),
+          `@sorbetai/acp-${platform}-${arch}@${version}`
+        )
+      }
+      assert.equal(
+        fs.existsSync(path.join(vendorDestDir, 'java-proxy-agent', 'srt-proxy-agent.jar')),
+        true
+      )
+      assert.equal(fs.existsSync(path.join(vendorDestDir, 'seccomp')), platform === 'linux')
+      assert.equal(fs.existsSync(path.join(vendorDestDir, 'srt-win')), platform === 'win32')
+      if (platform === 'linux') {
+        assert.deepEqual(await readdir(path.join(vendorDestDir, 'seccomp')), [arch])
+        assert.equal(
+          fs.existsSync(path.join(vendorDestDir, 'seccomp', arch, 'apply-seccomp')),
+          true
+        )
+      }
+      if (platform === 'win32') {
+        assert.deepEqual(await readdir(path.join(vendorDestDir, 'srt-win')), [arch])
+        assert.equal(fs.existsSync(path.join(vendorDestDir, 'srt-win', arch, 'srt-win.exe')), true)
+      }
+    }
+
+    installSorbetTargetBinaries(
+      { platform: 'linux', arch: 'arm64' },
+      {
+        sorbetRoot,
+        sourceRoot: emptySourceRoot,
+        sandboxRuntimeSourceDir: srtSrcDir,
+        fetchPackage
+      }
+    )
+    installSorbetTargetBinaries(
+      { platform: 'linux', arch: 'arm64' },
+      {
+        sorbetRoot,
+        sourceRoot: emptySourceRoot,
+        sandboxRuntimeSourceDir: srtSrcDir,
+        fetchPackage: () => {
+          throw new Error('must reuse exact target')
+        }
+      }
+    )
+
+    assert.throws(
+      () =>
+        installSorbetTargetBinaries(
+          { platform: 'darwin', arch: 'arm64' },
+          {
+            sorbetRoot,
+            sourceRoot: emptySourceRoot,
+            sandboxRuntimeSourceDir: srtSrcDir,
+            fetchPackage: (name) => fetchPackage(name, '0.0.0-wrong')
+          }
+        ),
+      /Invalid Sorbet connector package/
+    )
     assert.equal(
-      await readFile(path.join(root, '@esbuild/win32-x64/esbuild.exe'), 'utf8'),
-      'target executable'
+      fs.existsSync(path.join(sorbetScopeDir, 'acp-linux-arm64', 'bin', 'sorbet-acp-connector')),
+      true
     )
-    installSorbetEsbuildBinary({ platform: 'win32', arch: 'x64' }, root, () => {
-      throw new Error('must reuse exact target')
-    })
   } finally {
     await rm(root, { recursive: true, force: true })
   }

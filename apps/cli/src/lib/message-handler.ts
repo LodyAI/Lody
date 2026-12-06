@@ -24,6 +24,18 @@ import {
   isCoordinatorSession,
   withAgentSessionDefaults,
 } from '@lody/shared';
+
+export function resolveEffectiveAcpAgentConfigId(args: {
+  override: AgentConfigId | null | undefined;
+  liveAgentConfigId?: AgentConfigId;
+  hasLiveIdentity?: boolean;
+  metaAgentConfigId?: AgentConfigId;
+}): AgentConfigId | undefined {
+  if (args.override !== undefined) {
+    return args.override ?? undefined;
+  }
+  return args.hasLiveIdentity ? args.liveAgentConfigId : args.metaAgentConfigId;
+}
 import { setTimeout as backfillWait } from 'node:timers/promises';
 import { publishRoostHistorySubscription } from '@/session/roost-history-subscription';
 import {
@@ -468,8 +480,10 @@ import {
 import { listSessionDirectory } from '@/lib/file-preview/session-directory-listing';
 import {
   CodeCollabV2DiffStore,
+  getCodeCollabV2DiffStoreDbPath,
   type CodeCollabV2DiffStoreEvent,
 } from '@/lib/code-collab/code-collab-v2-diff-store';
+import { systemBackupExcluder, type BackupExcluder } from '@lody/shared/node/backup-exclusion';
 import {
   mergePendingDiffStoreEvents,
   pendingEventFromAgentEditEvidence,
@@ -792,6 +806,8 @@ export interface MessageHandlerConfig {
     }) => Promise<import('@lody/shared/automations').RemoteAutomationRpcResult>;
   };
   encryptedWorkspace?: boolean;
+  /** Keeps an encrypted workspace's turn diffs out of system backups. */
+  backupExcluder?: BackupExcluder;
   encryptedExecution?: EncryptedAgentExecution;
   token: string;
   workspaceId: WorkspaceId;
@@ -1036,6 +1052,7 @@ export class MessageHandler {
     return this.tonboHold ?? noopTonboHoldHandle;
   }
   private readonly encryptedAttachments: boolean;
+  private readonly backupExcluder: BackupExcluder;
   private notificationService: CloudNotificationsPort | null;
   private usageTrackingService: CloudUsagePort | null;
   private readonly turnTokenUsage = new TurnTokenUsageLedger();
@@ -2071,11 +2088,18 @@ export class MessageHandler {
    */
   private async withProviderSessionDefaults(
     config: AcpSessionRunConfig,
-    sessionDoc: SessionDocument
+    sessionDoc: SessionDocument,
+    agentConfigIdOverride?: AgentConfigId | null
   ): Promise<AcpSessionRunConfig> {
     if (config.agentType !== 'sorbet') return config;
     try {
-      const agentConfigId = (await sessionDoc.getMetaState())?.agentConfigId;
+      const agentConfigId = resolveEffectiveAcpAgentConfigId({
+        override: agentConfigIdOverride,
+        metaAgentConfigId:
+          agentConfigIdOverride === undefined
+            ? (await sessionDoc.getMetaState())?.agentConfigId
+            : undefined,
+      });
       if (!agentConfigId) return config;
       const provider = await this.workspaceDocument.getAgentConfigById(
         agentConfigId,
@@ -2094,16 +2118,29 @@ export class MessageHandler {
   private recordSessionObservedModelConfigOptions(
     sessionId: SessionId,
     configOptions: AcpConfigOptionSummary[] | undefined,
-    sessionDocHint?: SessionDocument
+    sessionDocHint?: SessionDocument,
+    agentConfigIdOverride?: AgentConfigId | null
   ): void {
     if (!configOptions || configOptions.length === 0) return;
     void (async () => {
       const sessionDoc =
         sessionDocHint ?? (await this.workspaceDocument.getOrCreateSessionDoc(sessionId));
-      const agentConfigId = (await sessionDoc.getMetaState())?.agentConfigId;
+      const liveSession = this.sessionManager.getSession(sessionId);
+      const hasLiveIdentity = typeof liveSession?.getAgentIdentity === 'function';
+      const agentConfigId = resolveEffectiveAcpAgentConfigId({
+        override: agentConfigIdOverride,
+        hasLiveIdentity,
+        liveAgentConfigId: hasLiveIdentity
+          ? liveSession.getAgentIdentity!().agentConfigId
+          : undefined,
+        metaAgentConfigId:
+          agentConfigIdOverride === undefined && !hasLiveIdentity
+            ? (await sessionDoc.getMetaState())?.agentConfigId
+            : undefined,
+      });
       if (!agentConfigId) return;
       const sourceVersion =
-        this.sessionManager.getSession(sessionId)?.getAcpCapabilitySourceVersion?.() ??
+        liveSession?.getAcpCapabilitySourceVersion?.() ??
         (await this.workspaceDocument.getAcpCapabilities(this.machineId, agentConfigId))
           ?.sourceVersion;
       if (!sourceVersion) return;
@@ -2125,24 +2162,37 @@ export class MessageHandler {
       sessionId: SessionId;
       acpSessionId: ACPSessionId | null;
       agentClient: AgentClient | null;
+      getAgentIdentity?: () => { agentConfigId?: AgentConfigId };
     },
     config: AcpSessionRunConfig,
     context: {
       sessionDoc: SessionDocument;
       basedOnUserTurnId?: string;
+      agentConfigId?: AgentConfigId | null;
       signal?: AbortSignal;
     }
   ): Promise<void> {
+    const targetAgentConfigId =
+      context.agentConfigId !== undefined
+        ? context.agentConfigId
+        : typeof session.getAgentIdentity === 'function'
+          ? (session.getAgentIdentity().agentConfigId ?? null)
+          : undefined;
     const { runtimeConfigPatch, warningSelections } = await applyAcpSessionRunConfig({
       session,
-      config: await this.withProviderSessionDefaults(config, context.sessionDoc),
+      config: await this.withProviderSessionDefaults(
+        config,
+        context.sessionDoc,
+        targetAgentConfigId
+      ),
       logger: this.logger,
       signal: context.signal,
     });
     this.recordSessionObservedModelConfigOptions(
       session.sessionId,
       normalizeConfigOptions(session.agentClient?.getConfigOptions?.()),
-      context.sessionDoc
+      context.sessionDoc,
+      targetAgentConfigId
     );
 
     if (runtimeConfigPatch && context.basedOnUserTurnId) {
@@ -2377,6 +2427,7 @@ export class MessageHandler {
 
     const attachmentsDir = path.join(workspaceRoot, ATTACHMENTS_DIR_RELATIVE);
     await fs.promises.mkdir(attachmentsDir, { recursive: true });
+    if (this.encryptedAttachments) void this.backupExcluder.exclude(attachmentsDir);
 
     // Keep `.lody/` out of git's untracked set so attachments don't pollute the
     // working tree (worktree-safe via `--git-path`). Best-effort.
@@ -3933,6 +3984,7 @@ export class MessageHandler {
     this.sorbetCredentials = config.sorbetCredentials;
     this.refreshSorbetStoreMirror = config.refreshSorbetStoreMirror;
     this.encryptedAttachments = config.encryptedWorkspace === true;
+    this.backupExcluder = config.backupExcluder ?? systemBackupExcluder();
     // Create a child logger with workspace context for file logging
     this.logger = logger.child({
       workspaceName: config.workspaceSlug || config.workspaceId,
@@ -3992,6 +4044,10 @@ export class MessageHandler {
     this.usageTrackingService = this.cloudPort.usage;
     this.localProjectControlService = new LocalProjectControlService(this.logger);
     this.codeCollabV2DiffStore = new CodeCollabV2DiffStore(this.workspaceId);
+    if (config.encryptedWorkspace)
+      void this.backupExcluder.exclude(
+        path.dirname(getCodeCollabV2DiffStoreDbPath(this.workspaceId))
+      );
     const workspaceGitService = new WorkspaceGitService({
       logger: this.logger,
       workspaceDocument: this.workspaceDocument,
@@ -4139,6 +4195,7 @@ export class MessageHandler {
             sessionId: SessionId;
             acpSessionId: ACPSessionId | null;
             agentClient: AgentClient | null;
+            getAgentIdentity?: () => { agentConfigId?: AgentConfigId };
           },
           acpConfig,
           context
@@ -4871,47 +4928,55 @@ export class MessageHandler {
                 proof
               )
             ),
-          getSessionPreviewStatus: async ({ proof, ...request }) => {
-            await this.previewService.authorizeRemoteControl(
-              request.sessionId,
-              request.requestedByUserId,
-              { action: 'status', renewEndpointId: request.renewEndpointId },
-              proof
-            );
-            return this.previewService.getStatus({
-              ...request,
-              type: 'session/preview-status',
-              machineId: this.machineId,
-              workspaceId: this.workspaceId,
-            });
-          },
-          createSessionPreview: async ({ proof, ...request }) => {
-            await this.previewService.authorizeRemoteControl(
-              request.sessionId,
-              request.requestedByUserId,
-              { action: 'create', target: request.target, restart: request.restart ?? false },
-              proof
-            );
-            return this.previewService.createPreview({
-              ...request,
-              type: 'session/preview-create',
-              machineId: this.machineId,
-              workspaceId: this.workspaceId,
-            });
-          },
+          getSessionPreviewStatus: async ({ proof: _proof, ...request }) =>
+            this.previewService.getStatus(
+              {
+                ...request,
+                type: 'session/preview-status',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              },
+              { skipAccessCheck: true }
+            ),
+          createSessionPreview: async ({ proof: _proof, ...request }) =>
+            this.previewService.createPreview(
+              {
+                ...request,
+                type: 'session/preview-create',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              },
+              { skipAccessCheck: true }
+            ),
           revokeSessionPreview: async ({ proof, ...request }) => {
-            await this.previewService.authorizeRemoteControl(
-              request.sessionId,
-              request.requestedByUserId,
-              { action: 'revoke', ...(request.stopProcess ? { stopProcess: true } : {}) },
-              proof
+            if (request.stopProcess) {
+              if (!proof) {
+                throw new Error(
+                  'Stopping the preview process requires preview control authorization.'
+                );
+              }
+              await this.previewService.authorizeRemoteControl(
+                request.sessionId,
+                request.requestedByUserId,
+                { action: 'revoke', stopProcess: true },
+                proof
+              );
+              return this.previewService.revokePreview({
+                ...request,
+                type: 'session/preview-revoke',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              });
+            }
+            return this.previewService.revokePreview(
+              {
+                ...request,
+                type: 'session/preview-revoke',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              },
+              { skipAccessCheck: true }
             );
-            return this.previewService.revokePreview({
-              ...request,
-              type: 'session/preview-revoke',
-              machineId: this.machineId,
-              workspaceId: this.workspaceId,
-            });
           },
           probeLocalProjectMember: async ({ localProjectId, requestedByUserId }) => {
             const access = await this.verifyRequesterMachineAccess({
@@ -9922,6 +9987,10 @@ export class MessageHandler {
           inputConfig,
         });
       }
+      case 'machine/resolve-fork-claim':
+      case 'machine/list-fork-conflicts': {
+        throw new Error(`${request.method} requires an encrypted workspace RPC channel`);
+      }
       default: {
         const exhaustive: never = request;
         throw new Error(`Unsupported local Machine RPC method: ${String(exhaustive)}`);
@@ -11562,6 +11631,17 @@ export class MessageHandler {
         ...response,
       } as SessionFileSendLocalResponse);
     };
+
+    // As for local image and attachment preparation: a protected send uses encrypted transfer.
+    if (this.encryptedAttachments) {
+      respond({
+        success: false,
+        workspaceId: this.workspaceId,
+        error: 'encrypted_transfer_required',
+        message: 'Local file handoff is unavailable in an encrypted workspace',
+      });
+      return;
+    }
 
     const sessionMetaRecord = await this.workspaceDocument.repo.getDocMeta(
       getSessionRoomId(sessionId)
@@ -14518,6 +14598,13 @@ export class MessageHandler {
    */
   async hasActiveGoal(sessionId: SessionId): Promise<boolean> {
     // Peek first: GC asks this of cached docs, and an open would count as an access.
+    if (!this.workspaceDocument.peekSessionDoc(sessionId)) {
+      const idle = await this.workspaceDocument.openIdleSessionReader(sessionId);
+      if (idle) {
+        const legacyMeta = (await idle.getMetaState()) as SessionLegacyMetaFields | undefined;
+        return isSessionGoalActive((await idle.readLatestGoal()) ?? legacyMeta?.latestGoal);
+      }
+    }
     const sessionDoc =
       this.workspaceDocument.peekSessionDoc(sessionId) ??
       (await this.workspaceDocument.getOrCreateSessionDoc(sessionId));

@@ -11,6 +11,7 @@ import {
 import type { LoroRepo, TransportAdapter, TransportSubscription } from 'loro-repo';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { createE2eeContent } from '../src/providers/desktop-e2ee-content';
+import { resyncMachineFlockRows } from '../src/hooks/use-machine-flock-rows';
 
 const mocks = vi.hoisted(() => {
   const setTransportAdapter = vi.fn(async () => {});
@@ -162,28 +163,28 @@ const enableElectronLocalDataPlane = (): void => {
 
 vi.mock('loro-repo', async (importOriginal) => {
   const actual = await importOriginal<typeof import('loro-repo')>();
+  const makeMockRepo = async () =>
+    mocks.repoOverride ?? {
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      joinMetaRoom: mocks.joinMetaRoom,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: mocks.getDocMeta,
+      watch: mocks.watch,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+    };
   return {
     ...actual,
     LoroRepo: {
-      create: vi.fn(
-        async () =>
-          mocks.repoOverride ?? {
-            setTransportAdapter: mocks.setTransportAdapter,
-            addTransport: mocks.addTransport,
-            removeTransport: mocks.removeTransport,
-            refreshTransportRoutes: mocks.refreshTransportRoutes,
-            transportRooms: mocks.transportRooms,
-            joinMetaRoom: mocks.joinMetaRoom,
-            flush: mocks.flush,
-            destroy: mocks.destroy,
-            reconnect: mocks.reconnect,
-            listDoc: mocks.listDoc,
-            getDocMeta: mocks.getDocMeta,
-            watch: mocks.watch,
-            getMeta: () => mocks.metaFlock,
-            getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
-          }
-      ),
+      create: vi.fn(makeMockRepo),
+      createWithExternalMetadata: vi.fn(makeMockRepo),
     },
   };
 });
@@ -1289,7 +1290,10 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     }
   });
 
-  it('routes remote authentication and probing through protected interaction with translated IDs', async () => {
+  it.each(['sorbet', 'antigravity'])('runs protected %s sign-in', async (agentType) => {
+    const submitCode = agentType === 'antigravity';
+    const action = submitCode ? 'submit-code' : 'submit-input';
+    const authorizationCode = 'https://antigravity.google/oauth-callback?code=synthetic';
     vi.useRealTimers();
     const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
     const repo = await RealRepo.create({});
@@ -1346,7 +1350,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                       type: 'machine/acp-authenticate_response',
                       machineId: 'remote-machine',
                       requestId: interactionId,
-                      agentType: 'sorbet',
+                      agentType,
                       success: true,
                       disposition: 'authenticated',
                     }
@@ -1355,7 +1359,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                       machineId: 'remote-machine',
                       configId: 'config',
                       cliType: 'builtin',
-                      agentType: 'sorbet',
+                      agentType,
                       success: true,
                     },
             },
@@ -1366,8 +1370,14 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
                 type: 'machine/acp-authentication-progress',
                 machineId: 'remote-machine',
                 requestId: interactionId,
-                agentType: 'sorbet',
-                status: 'starting',
+                agentType,
+                ...(submitCode
+                  ? {
+                      status: 'authorization',
+                      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
+                      acceptsAuthorizationCode: true,
+                    }
+                  : { status: 'starting' }),
               },
               progressCursor: 1,
             }
@@ -1446,18 +1456,22 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       } as never);
       const first = await Promise.race([progress.promise, result]);
       if ('error' in first) throw new Error(String(first.error));
-      expect(first).toMatchObject({ requestId, status: 'starting' });
+      expect(first).toMatchObject({
+        requestId,
+        status: submitCode ? 'authorization' : 'starting',
+        ...(submitCode ? { acceptsAuthorizationCode: true } : {}),
+      });
       const submitId = '11234567-89ab-4cde-8fab-0123456789ab';
       const receipt = runtime.waitForMachineAcpAuthenticateResponse(machine, submitId);
       runtime.sendControl({
         type: 'machine/acp-authenticate',
-        action: 'submit-input',
         workspaceId: 'workspace-1',
         machineId: machine,
         requestId: submitId,
         authenticationRequestId: requestId,
-        interactionId: 'form',
-        authenticationInput: 'synthetic-input',
+        ...(submitCode
+          ? { action, authorizationCode }
+          : { action, interactionId: 'form', authenticationInput: 'synthetic-input' }),
       } as never);
       expect(await receipt).toMatchObject({ success: true, disposition: 'input-accepted' });
       expect(await result).toMatchObject({
@@ -1465,7 +1479,12 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
         requestId,
         disposition: 'authenticated',
       });
-      expect(inputs).toEqual([{ action: 'submit-input', authenticationInput: 'synthetic-input' }]);
+      expect(inputs).toEqual([
+        submitCode
+          ? { action, authorizationCode }
+          : { action, authenticationInput: 'synthetic-input' },
+      ]);
+      if (submitCode) expect(JSON.stringify(calls)).not.toContain(authorizationCode);
       expect(calls[0].options.requestId).toBe(requestId.replaceAll('-', ''));
       expect(calls.slice(0, 2).map((call) => call.request.params.action)).toEqual([
         'start',
@@ -2302,5 +2321,81 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       await runtime.dispose();
     }
     expect(closedRpcTokens).toEqual([1, 2]);
+  });
+
+  it('marks Machine Flocks as engine-owned on encrypted workspaces when native engine is active', async () => {
+    Object.assign(window, {
+      __LODY_ELECTRON__: true,
+      ipc: {
+        nativeWorkspaceMeta: true,
+        invoke: vi.fn(async (channel: string) => {
+          if (channel === 'nativeWorkspaceMeta.available') return true;
+          if (channel === 'nativeWorkspaceMeta.ownsTodayPages') return false;
+          if (channel === 'loro.isConnected') return false;
+          return undefined;
+        }),
+        on: vi.fn(() => () => {}),
+        send: vi.fn(),
+      },
+    });
+    const fakeRepo = {
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      joinMetaRoom: mocks.joinMetaRoom,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: mocks.getDocMeta,
+      watch: mocks.watch,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+      openFlockDoc: vi.fn(async () => ({
+        flock: { scan: vi.fn(() => []) },
+        syncOnce: vi.fn(async () => ({ ok: true, outcome: 'no-route', transports: [] })),
+      })),
+    };
+    mocks.repoOverride = fakeRepo as unknown as LoroRepo;
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused until protected transport attaches');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    const runtime = await createWorkspaceRuntime({
+      content,
+      e2ee: {
+        bucketId: () => 'synthetic-encrypted-content',
+        createTokenProvider: vi.fn(() => ({
+          get: async () => ({ token: 'streams-token', bucketId: 'synthetic-encrypted-content' }),
+          invalidate: mocks.tokenProviderInvalidate,
+          dispose: vi.fn(),
+        })),
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+      },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'dual',
+    });
+    try {
+      expect(runtime.engineOwnsMachineFlocks).toBe(true);
+      await expect(
+        resyncMachineFlockRows(runtime, 'machine-1' as MachineId, { requireRemoteSync: true })
+      ).resolves.toBeUndefined();
+    } finally {
+      await runtime.dispose();
+    }
   });
 });

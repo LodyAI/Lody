@@ -91,11 +91,11 @@ Concede el mismo acceso que un inicio de sesión interactivo para los espacios d
 
 ## Analítica del producto
 
-Las interfaces en la nube (escritorio, web, móvil y CLI) comparten de forma predeterminada recuentos mínimos de uso del producto y errores anonimizados, controlados mediante un único interruptor a nivel de cuenta en Configuración → Acerca de → **Compartir datos de uso de la aplicación**. Desactivarlo detiene la recopilación en escritorio, web, móvil, la analítica del lado de la cuenta y los procesos de la CLI en la nube con sesión iniciada.
+Las interfaces en la nube (escritorio, web, móvil y CLI) comparten de forma predeterminada eventos de uso del producto y errores anonimizados, controlados mediante un único interruptor a nivel de cuenta en Configuración → Acerca de → **Compartir datos de uso de la aplicación**. Desactivarlo detiene la recopilación en escritorio, web, móvil, la analítica del lado de la cuenta y los procesos de la CLI en la nube con sesión iniciada.
 
 Para cualquier proceso de la CLI en la nube, también puedes establecer `LODY_DISABLE_USAGE_SHARING=1` (o `DO_NOT_TRACK=1`) en su entorno como anulación local estricta para mantener la analítica desactivada.
 
-Las compilaciones locales desactivan PostHog. Cuando una CLI en la nube tiene la analítica activada, solo envía nombres mínimos de eventos registrados, la hora del evento, un identificador de proceso aleatorio, metadatos generales de `platform` / `cli_type` / `agent_type` integrado normalizado (`other` para agentes personalizados) y metadatos de la biblioteca sin crear perfiles de persona. Los errores automáticos llevan un tipo y un código fijos. Los argumentos de comandos, los ID de máquina, las rutas de repositorios, los nombres de agentes personalizados y los mensajes de error se excluyen de estas solicitudes.
+Las compilaciones locales desactivan PostHog. Cuando una CLI en la nube tiene la analítica activada, envía eventos de producto y de fiabilidad (como el inicio del servicio de agentes, el inicio de una sesión y el inicio, la finalización y el fallo de los turnos) con sus detalles: identificadores opacos de cuenta, espacio de trabajo y sesión, `platform`, proveedor de agentes y `agent_type` (incluidos los identificadores de agentes personalizados), modelo y modo, recuentos, duraciones y códigos de motivo, además de metadatos de la biblioteca, sin crear perfiles de persona. Los errores automáticos llevan un tipo y un código fijos. Las credenciales, las URL, las rutas, los nombres de repositorios y ramas y los mensajes de error se eliminan antes del envío, y los argumentos de comandos no se envían.
 
 ## Modo daemon
 

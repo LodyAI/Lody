@@ -16,6 +16,7 @@ import {
   parseTodayDocId,
 } from '@lody/shared';
 import { validateHistoricalAttachments } from './attachments';
+import { mergeNativeSourceIntoLegacyRepo } from '../loro/native-workspace-meta';
 import {
   catalogSchema,
   documentSchema,
@@ -64,23 +65,28 @@ export async function freezeSource(
   directory: string
 ): Promise<Manifest> {
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-  const sourceDb = path.join(
+  const safeWorkspaceId = safeId.parse(input.sourceWorkspaceId);
+  const sourceDb = path.join(input.sourcePath, 'loro-repo', safeWorkspaceId, 'repo.sqlite3');
+  const nativeMarker = path.join(
     input.sourcePath,
     'loro-repo',
-    safeId.parse(input.sourceWorkspaceId),
-    'repo.sqlite3'
+    safeWorkspaceId,
+    'native-meta-published'
   );
   const backup = path.join(directory, `source-${randomUUID()}.sqlite3`);
-  const source = new Database(sourceDb, { readonly: true, fileMustExist: true });
-  try {
-    await source.backup(backup);
-    await fs.chmod(backup, 0o600);
-  } finally {
-    source.close();
+  if ((await exists(sourceDb)) || !(await exists(nativeMarker))) {
+    const source = new Database(sourceDb, { readonly: true, fileMustExist: true });
+    try {
+      await source.backup(backup);
+      await fs.chmod(backup, 0o600);
+    } finally {
+      source.close();
+    }
   }
   const store = new SqliteRepoStore({ path: backup });
   const repo = await LoroRepo.create({ storageAdapter: store.storage, metaDebounceCommitMs: 0 });
   try {
+    await mergeNativeSourceIntoLegacyRepo(input.sourcePath, safeWorkspaceId, repo, store.storage);
     const scheduleRows = new Map<string, ReturnType<typeof buildScheduleRegistryRow>>();
     const manifest: Manifest = {
       ...input,

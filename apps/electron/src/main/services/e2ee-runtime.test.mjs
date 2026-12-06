@@ -860,17 +860,48 @@ for (const installation of ['member', 'personal-history', 'personal-snapshot']) 
           } else {
             const invitation = yield* next.host
               .personalInvitation(workspaceId, personalOffer.pairingSessionId)
-              .pipe(Effect.mapError((cause) => new Error('snapshot creation failed', { cause })))
-            assert.ok(invitation)
+              .pipe(
+                Effect.mapError((cause) => new Error('personal invitation check failed', { cause }))
+              )
+            assert.equal(invitation, null)
+            const invalidView = Result.getOrThrow(
+              verifyLedger({
+                anchor: genesis,
+                records: [records[0]],
+                checkpoint: { head: hashRecordBytes(records[0]), length: 1 }
+              })
+            )
             assert.equal(
-              (yield* Effect.result(removed.bootstrap.acceptPersonalJoin(workspaceId, '00')))._tag,
+              (yield* Effect.result(
+                removed.bootstrap.acceptPersonalCheckpoint(workspaceId, {
+                  origin: { kind: 'genesis', record: new Uint8Array(records[0]) },
+                  view: invalidView
+                })
+              ))._tag,
               'Failure'
             )
             assert.equal(yield* removed.bootstrap.hasRemovedWorkspace(workspaceId), true)
+            const joinedView = Result.getOrThrow(
+              verifyLedger({
+                anchor: genesis,
+                records,
+                checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+              })
+            )
             yield* removed.bootstrap
-              .acceptPersonalJoin(workspaceId, invitation.invitationHex)
+              .acceptPersonalCheckpoint(workspaceId, {
+                origin: {
+                  kind: 'genesis',
+                  record: new Uint8Array(records[0]),
+                  suffix: {
+                    records: records.slice(1).map((record) => new Uint8Array(record)),
+                    offset: `p1:${workspaceId}:${records.length}:source-${records.length}:0`
+                  }
+                },
+                view: joinedView
+              })
               .pipe(
-                Effect.mapError((cause) => new Error('snapshot installation failed', { cause }))
+                Effect.mapError((cause) => new Error('checkpoint installation failed', { cause }))
               )
           }
         }
@@ -1962,6 +1993,66 @@ void test('after workspace creation (verified length 1, no prior cursor), ingest
   )
 })
 
+void test('the host installs verified keys and the derived P-384 device key into the native engine keyring, then wipes them', async (t) => {
+  const { createPrivateKey, createPublicKey } = await import('node:crypto')
+  const directory = await fixture(t)
+  const calls = []
+  let deviceId, signingKey, borrowed, epochKey
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      const prepared = yield* bind(owner)
+      yield* owner.host.open(workspaceId)
+      const report = yield* owner.host.syncEngineKeyring(workspaceId, {
+        configure: (genesis) => Effect.sync(() => calls.push(['configure', hex(genesis)])),
+        admit: (devices) =>
+          Effect.sync(() =>
+            calls.push([
+              'admit',
+              devices.map((d) => ({ deviceId: hex(d.deviceId), publicKey: hex(d.publicKey) }))
+            ])
+          ),
+        installEpoch: (epoch, key) =>
+          Effect.sync(() => {
+            epochKey = key
+            calls.push(['installEpoch', epoch, key.length])
+          }),
+        setSealEpoch: (epoch) => Effect.sync(() => calls.push(['seal', epoch])),
+        holdSealing: () => Effect.sync(() => calls.push(['hold'])),
+        releaseSealing: () => Effect.sync(() => calls.push(['release'])),
+        installDeviceSigner: async (id, key) => {
+          deviceId = new Uint8Array(id)
+          borrowed = key
+          signingKey = new Uint8Array(key)
+          calls.push(['deviceSigner'])
+        }
+      })
+      assert.deepEqual(report, {
+        installedEpochs: [0],
+        missingEpochs: [],
+        sealEpoch: 0,
+        mayWrite: true,
+        admittedDevices: 1
+      })
+      const publicKey = createPublicKey(
+        createPrivateKey({ key: Buffer.from(signingKey), format: 'der', type: 'pkcs8' })
+      )
+        .export({ format: 'der', type: 'spki' })
+        .subarray(-97)
+      assert.deepEqual(calls.slice(0, 5), [
+        ['configure', prepared.genesisHashHex],
+        ['admit', [{ deviceId: hex(deviceId), publicKey: hex(publicKey) }]],
+        ['installEpoch', 0, 32],
+        ['seal', 0],
+        ['deviceSigner']
+      ])
+      assert.equal(calls[5][0], 'release')
+      assert.ok(epochKey.every((byte) => byte === 0))
+      assert.ok(borrowed.every((byte) => byte === 0))
+    })
+  )
+})
+
 void test('manage preserves management_pending and self_service_rate_limited retryAt', async (t) => {
   const { Fiber } = await import('effect')
   const { LedgerLogError } = await import('@lody/e2ee-core/services')
@@ -2019,6 +2110,71 @@ void test('manage preserves management_pending and self_service_rate_limited ret
       assert.equal(Result.isFailure(firstResult), true)
       assert.equal(firstResult.failure.code, 'self_service_rate_limited')
       assert.equal(firstResult.failure.retryAt, 1_800_000_000_000)
+    })
+  )
+})
+
+void test('5D P1-1 & P1-4: desktop runtime pins round head during management history refresh and accepts 129-record ingest pages', async (t) => {
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      const prepared = yield* bind(owner)
+      yield* owner.host.open(workspaceId)
+
+      const genesisHex = prepared.genesisRecordHex
+      const largePage = {
+        workspaceId,
+        genesisHash: prepared.genesisHashHex,
+        checkpoint: { headHash: prepared.genesisHashHex, length: 129 },
+        startIndex: 0,
+        recordsHex: Array.from({ length: 129 }, () => genesisHex),
+        position: `p1:${workspaceId}:129:tail:0`,
+        nextCursor: null
+      }
+      const largeResult = yield* Effect.result(
+        owner.host.ingestLedgerRecords(workspaceId, largePage)
+      )
+      assert.equal(Result.isFailure(largeResult), true)
+      assert.notEqual(largeResult.failure.code, 'invalid-input')
+
+      let call = 0
+      const shifted = yield* Effect.result(
+        owner.host.manage(workspaceId, { type: 'rotate' }, () => ({
+          log: {
+            read: () => Effect.die('unused'),
+            appendCas: () => Effect.die('unused')
+          },
+          staging: () => ({}),
+          mailbox: () => ({}),
+          history: () =>
+            Effect.sync(() => {
+              call++
+              if (call === 1) {
+                return {
+                  workspaceId,
+                  genesisHash: prepared.genesisHashHex,
+                  checkpoint: { headHash: '11'.repeat(32), length: 2 },
+                  startIndex: 0,
+                  recordsHex: [genesisHex],
+                  position: `p1:${workspaceId}:1:p1:0`,
+                  nextCursor: 'cur-1'
+                }
+              }
+              return {
+                workspaceId,
+                genesisHash: prepared.genesisHashHex,
+                checkpoint: { headHash: '22'.repeat(32), length: 2 },
+                startIndex: 1,
+                recordsHex: [genesisHex],
+                position: `p1:${workspaceId}:2:p2:0`,
+                nextCursor: null
+              }
+            })
+        }))
+      )
+      assert.equal(Result.isFailure(shifted), true)
+      assert.equal(shifted.failure.code, 'invalid-ledger')
     })
   )
 })

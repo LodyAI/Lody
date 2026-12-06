@@ -5375,7 +5375,7 @@ function WorkspaceChatLanding({
           disabled={submitting}
           agentSelection={selectedAgent}
           allowedMachineIds={scopedMachineId ? [scopedMachineId] : []}
-          agentLocked={false}
+          agentLockMode="unlocked"
           onAgentConfigChange={setSelectedAgent}
           modelOptions={modelOptions}
           selectedModelId={selectedModelId}

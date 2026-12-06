@@ -51,7 +51,7 @@
  * with the capping above, the reasoning that is still live survives longest.
  */
 
-import type { MessageContent, ToolCallContent } from './ai';
+import type { MessageContent, SessionImagePayload, ToolCallContent } from './ai';
 import {
   formatCommentReferenceForPrompt,
   formatVisualAnnotationReferenceForPrompt,
@@ -72,11 +72,17 @@ type ToolCallItem = Extract<MessageContent, { type: 'tool_call' }>;
 /**
  * A prose-only display message with an optional estimate for its full persisted
  * turn. Thinking, plans and tools contribute to the estimate, not to `text`.
+ *
+ * `images` carries image *references* (payload metadata, never bytes) from the
+ * turn's `image` / `image_group` items, in order. Surfaces that render the
+ * conversation as an image resolve them; the Markdown builder ignores them and
+ * keeps stating that image contents are not included.
  */
 export interface ConversationMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  images?: SessionImagePayload[];
   /** Includes stored working content; excludes binary media and unavailable
    * output. Not provider usage or repeated context costs. Omitted for prose-only inputs. */
   estimatedTokens?: number;
@@ -97,9 +103,10 @@ export function resolveTurnModelName(
 }
 
 /**
- * Collect the plain-text conversation from session history. Entries with no
- * text content (pure tool-call turns) are skipped; multiple text items in one
- * entry join with a blank line.
+ * Collect the conversation from session history as prose plus image
+ * references. Entries with neither text nor image content (pure tool-call
+ * turns) are skipped; multiple text items in one entry join with a blank line.
+ * An image-only turn is kept so a selected screenshot still shares.
  */
 export function collectConversationMessages(history: SessionHistoryInput[]): ConversationMessage[] {
   const messages: ConversationMessage[] = [];
@@ -108,22 +115,47 @@ export function collectConversationMessages(history: SessionHistoryInput[]): Con
       continue;
     }
     const texts: string[] = [];
+    const images: SessionImagePayload[] = [];
     for (const item of (entry.items ?? []) as MessageContent[]) {
       if (item.type === 'text' && item.text?.trim()) {
         texts.push(item.text);
+      } else if (item.type === 'image') {
+        images.push(toConversationImageReference(item));
+      } else if (item.type === 'image_group') {
+        for (const image of item.images) {
+          images.push(toConversationImageReference(image));
+        }
       }
     }
-    if (texts.length > 0) {
+    if (texts.length > 0 || images.length > 0) {
       messages.push({
         id: entry.id,
         role: entry.role,
         text: texts.join('\n\n'),
+        ...(images.length > 0 ? { images } : {}),
         estimatedTokens: estimateStoredMessageTokens((entry.items ?? []) as MessageContent[]),
         modelName: resolveTurnModelName(entry),
       });
     }
   }
   return messages;
+}
+
+/** Project an image item onto its reference payload; bytes stay behind. */
+function toConversationImageReference(image: SessionImagePayload): SessionImagePayload {
+  return {
+    imageId: image.imageId,
+    mimeType: image.mimeType,
+    sizeBytes: image.sizeBytes,
+    ...(image.width !== undefined ? { width: image.width } : {}),
+    ...(image.height !== undefined ? { height: image.height } : {}),
+    ...(image.fileName !== undefined ? { fileName: image.fileName } : {}),
+    ...(image.transport !== undefined ? { transport: image.transport } : {}),
+    ...(image.machineId !== undefined ? { machineId: image.machineId } : {}),
+    ...(image.localImageId !== undefined ? { localImageId: image.localImageId } : {}),
+    ...(image.storageSessionId !== undefined ? { storageSessionId: image.storageSessionId } : {}),
+    ...(image.encryption !== undefined ? { encryption: image.encryption } : {}),
+  };
 }
 
 function estimateStoredMessageTokens(items: readonly MessageContent[]): number {

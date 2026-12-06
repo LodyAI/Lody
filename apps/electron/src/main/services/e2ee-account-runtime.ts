@@ -21,6 +21,7 @@ import type { makeDesktopE2eeRuntimeHost } from './e2ee-runtime.mjs'
 import { getIpcServiceDeps } from '../ipc/ipc-service-deps'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mjs'
+import { detachNativeWorkspace, refreshNativeWorkspace } from './native-encrypted-workspaces'
 
 // Lazy application boundary. Plain workspaces never create a Scope or touch custody.
 // Locking: a directory turn holds one shared account permit, then only its identity
@@ -174,9 +175,11 @@ export function detachWorkspaceIfEmpty(
   },
   workspaceId: string
 ): Effect.Effect<Effect.Effect<void, unknown>, unknown> {
-  return owner.readers.get(workspaceId)?.size
-    ? Effect.succeed(Effect.void)
-    : owner.host.beginCloseWorkspace(workspaceId)
+  if (owner.readers.get(workspaceId)?.size) return Effect.succeed(Effect.void)
+  return Effect.suspend(() => {
+    detachNativeWorkspace(workspaceId)
+    return owner.host.beginCloseWorkspace(workspaceId)
+  })
 }
 
 /** Joins at most one in-flight `pendingClose` drain outside the account lock, then retries once. */
@@ -563,6 +566,7 @@ function runAccountOperation<A>(
                   directory,
                   custody,
                   bootstrap,
+                  onVerifiedChange: refreshNativeWorkspace,
                   ...(iroh
                     ? {
                         iroh: {
@@ -744,6 +748,7 @@ export function releaseDesktopE2eeReader(senderId: number, maxEpoch?: number): v
             if (!current) return cleanup
             const emptied = current.readers.releaseSender(senderId, maxEpoch)
             for (const workspaceId of emptied) {
+              detachNativeWorkspace(workspaceId)
               cleanup.push(yield* current.host.beginCloseWorkspace(workspaceId))
             }
             return cleanup
@@ -799,12 +804,41 @@ export async function desktopE2eeCloudClient(): Promise<{
         const { makeE2eeCloudClient } = yield* Effect.promise(
           () => import('./e2ee-cloud-client.mjs')
         )
+        const siteOrigin = (import.meta.env.VITE_CONVEX_SITE_URL ?? '').trim()
+        const ownerAccountId = owner.accountId
+        const isOwnerAccountActive = () =>
+          getIpcServiceDeps().authService.getCachedSessionIdentity()?.userId === ownerAccountId
         owner.cloud = yield* makeE2eeCloudClient({
           platformKind: 'cloud',
           deploymentUrl: import.meta.env.VITE_CONVEX_DEPLOY_URL ?? '',
+          accountActive: isOwnerAccountActive,
           // The request's signal reaches the sign-in request itself: quitting or a host stop
           // must not wait on a slow auth server, and no token request outlives it.
-          convexToken: (signal) => getIpcServiceDeps().authService.convexToken(undefined, signal),
+          convexToken: async (signal) => {
+            if (signal.aborted || !isOwnerAccountActive()) throw new Error('e2ee_account_mismatch')
+            const result = await getIpcServiceDeps().authService.convexToken(undefined, signal)
+            if (signal.aborted || !isOwnerAccountActive()) throw new Error('e2ee_account_mismatch')
+            return result
+          },
+          ...(siteOrigin
+            ? {
+                snapshotRoutes: {
+                  origin: siteOrigin,
+                  accountActive: isOwnerAccountActive,
+                  sessionToken: async (signal) => {
+                    if (signal?.aborted || !isOwnerAccountActive())
+                      throw new Error('e2ee_account_mismatch')
+                    const token = await getIpcServiceDeps().authService.getSessionToken(
+                      undefined,
+                      signal
+                    )
+                    if (signal?.aborted || !isOwnerAccountActive())
+                      throw new Error('e2ee_account_mismatch')
+                    return token
+                  }
+                }
+              }
+            : {}),
           fetch: createDesktopAuthFetch({
             whenReady: () => app.whenReady(),
             fetch: (input, init) => net.fetch(input, init)

@@ -19,7 +19,11 @@ import {
   type CliSqliteRepoStore,
 } from '../src/lib/loro/sqlite-repo-store';
 import { createCliStreamsTransport } from '../src/lib/loro/streams-transport';
-import { CloudE2eeLedgerOutage } from '../src/lib/cloud-e2ee-errors';
+import {
+  CloudE2eeDeviceRevoked,
+  CloudE2eeLedgerOutage,
+  CloudE2eeMemberRemoved,
+} from '../src/lib/cloud-e2ee-errors';
 import { createServer } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
@@ -52,6 +56,7 @@ import {
 } from '@lody/shared';
 import { encodeEpochStagedGroup } from '@lody/e2ee-core/host';
 import { startProcessLegacy } from '@lody/shared/node/process';
+import { ContentKeyring } from '@loro-dev/loro-repo-engine';
 import { describe, expect, it, vi } from 'vitest';
 import {
   Bytes,
@@ -86,6 +91,18 @@ import {
 import type { CloudE2eePort } from '@lody/platform';
 import type { E2eeMailboxRequests } from '@lody/cloud-api';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { connectNativeRepo, nativeRepoDataDir } from '@lody/shared/node/native-repo';
+import { commitDocUpdates, createDocRoom } from '@lody/shared/node/native-docs';
+import {
+  finishPendingNativeWipes,
+  NATIVE_CONTENT_REMOTE_ID,
+  nativeLocalIdentities,
+  nativePendingWipeMarker,
+} from '@lody/shared/node/native-encrypted-workspace';
+import { createLoroStreamUrl, getLoroStreamIdForDocId } from '@lody/shared';
+import { startDevServer } from '@loro-dev/sqlite-riverrun';
+import { existsSync } from 'node:fs';
+import { getCliPlatformKind } from '../src/lib/cli-platform';
 import {
   execute,
   hex,
@@ -97,6 +114,10 @@ import {
   wrapper,
   materialTransport,
 } from './e2ee-runtime-helpers';
+
+const nativeHostFixture = fileURLToPath(
+  new URL('../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
+);
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -168,6 +189,288 @@ describe('machine E2EE local runtime', () => {
         await rm(directory, { recursive: true, force: true });
       }
     }
+  );
+
+  it('installs the retained machine seed into the engine keyring as its writer and wipes it', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-engine-seed-'));
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const owner = yield* makeNodeE2eeCustody({
+              directory: join(directory, 'owner'),
+              wrapper,
+            });
+            const prepared = yield* owner.prepareDevice();
+            const signed = yield* signGenesisRecord({
+              signer: prepared,
+              encryptionPublicKey: prepared.enc,
+              initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(20))),
+              userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(30))),
+              membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
+            });
+            yield* owner.retainDevice(signed.genesis, prepared);
+            const custody = yield* makeCliE2eeCustody({
+              directory: join(directory, 'machine'),
+              keyring: noKeyring,
+            });
+            const machine = yield* custody.createDevice(signed.genesis);
+            const keyring = new ContentKeyring() as ContentKeyring & {
+              configureNamespaceV1(namespace: string, genesis: Uint8Array): void;
+              configureWriterDeviceSigner(
+                namespace: string,
+                writer: string,
+                deviceId: Uint8Array,
+                signingKey: Uint8Array
+              ): Uint8Array;
+            };
+            keyring.configureNamespaceV1('ws', signed.genesis.toBytes());
+            let handed: Uint8Array | undefined;
+            const installed = yield* custody.withEngineDeviceKey(
+              signed.genesis,
+              machine.publicKey,
+              async ({ deviceId, signingKey }) => {
+                handed = signingKey;
+                return keyring.configureWriterDeviceSigner('ws', 'machine', deviceId, signingKey);
+              }
+            );
+            expect(installed).toEqual(machine.ledgerSigner.keyBundle.signingPublicKey);
+            expect(handed && handed.every((byte) => byte === 0)).toBe(true);
+            let opened = false;
+            const refused = yield* Effect.exit(
+              custody.withEngineDeviceKey(signed.genesis, prepared.publicKey, async () => {
+                opened = true;
+              })
+            );
+            expect(refused._tag).toBe('Failure');
+            expect(opened).toBe(false);
+          })
+        )
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { hostDown: false, removal: 'member' },
+    { hostDown: true, removal: 'member' },
+    { hostDown: false, removal: 'revoked-shared' },
+    { hostDown: false, removal: 'revoked-last' },
+  ] as const)(
+    'seals daemon writes with the machine writer; on $removal removal (host down: $hostDown) the namespace goes only when no local identity stays current',
+    async ({ hostDown, removal }) => {
+      const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-native-engine-'));
+      vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));
+      const cleanups: (() => Promise<unknown>)[] = [];
+      let host: Awaited<ReturnType<typeof openCliE2eeWorkspaceLegacy>> | undefined;
+      try {
+        const streams = await startDevServer({
+          host: '127.0.0.1',
+          port: 0,
+          dbPath: join(directory, 'riverrun.sqlite'),
+          protocol: 'http1',
+        });
+        cleanups.push(() => streams.close());
+        const bucketId = 'lody-e2ee-native';
+        await fetch(`${streams.baseUrl}/ds/${bucketId}`, { method: 'PUT' });
+        const dataDir = nativeRepoDataDir(getCliPlatformKind());
+        let hostBlocked = false;
+        const launcher = () =>
+          hostBlocked
+            ? { command: process.execPath, args: ['-e', 'process.exit(1)'] }
+            : { command: process.execPath, args: [nativeHostFixture] };
+        const connection = await connectNativeRepo({ launcher, dataDir });
+        const { client } = connection;
+        /**
+         * Returns once the host has exited, so it writes nothing into the removed
+         * directory; the connection closes first, or its reconnect relaunches it.
+         */
+        cleanups.push(async () => {
+          await connection.close().catch(() => {});
+          const { pid } = JSON.parse(await readFile(join(dataDir, 'engine.json'), 'utf8'));
+          process.kill(pid, 'SIGTERM');
+          const alive = () => {
+            try {
+              process.kill(pid, 0);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          while (alive()) await new Promise((resolve) => setImmediate(resolve));
+        });
+
+        const accountId = 'synthetic-native-account';
+        const root = join(
+          getLodyDataDir(),
+          'e2ee',
+          createHash('sha256').update(accountId).digest('hex'),
+          'workspace'
+        );
+        const fixture = await execute(setup(directory, 2, join(root, 'custody')));
+        const binding = {
+          workspaceId: 'workspace',
+          genesisHash: hex(fixture.genesis.toBytes()),
+          genesisRecordHex: hex(fixture.genesisRecord),
+        };
+        await retainCliE2eeWorkspaceBinding(accountId, binding);
+        const { signingPublicKey, deviceId } = await execute(
+          Effect.gen(function* () {
+            const custody = yield* makeCliE2eeCustody({
+              directory: join(root, 'custody'),
+              keyring: noKeyring,
+            });
+            const openedDevice = yield* custody.openDevice(fixture.genesis);
+            return {
+              signingPublicKey: hex(openedDevice.publicKey.toBytes()),
+              deviceId: hex(openedDevice.ledgerSigner.deviceId),
+            };
+          })
+        );
+        await fs.writeFile(
+          join(root, 'activation.json'),
+          JSON.stringify({ genesisHash: binding.genesisHash, signingPublicKey })
+        );
+        let removed = false;
+        const options = {
+          machineId: 'machine',
+          accountId,
+          ...binding,
+          keyring: noKeyring,
+          onUnavailable: () => {},
+          cloud: {
+            getHistory: async () => {
+              if (removed) throw new Error('unauthorized');
+              return page(fixture.records);
+            },
+            getContentToken: async () => {
+              if (removed)
+                throw removal === 'member'
+                  ? new CloudE2eeMemberRemoved()
+                  : new CloudE2eeDeviceRevoked();
+              return {
+                token: 'synthetic-content-token',
+                bucketId,
+                gatewayBaseUrl: streams.baseUrl,
+                expiresIn: 480,
+              };
+            },
+            mailboxCall: async (
+              method: keyof E2eeMailboxRequests,
+              input: E2eeMailboxRequests[keyof E2eeMailboxRequests]
+            ) => {
+              if (method === 'fetch')
+                return {
+                  items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
+                  next: null,
+                };
+              if (method === 'status')
+                return {
+                  ...(input as E2eeMailboxRequests['status']).slot,
+                  revision: 0,
+                  status: 'EnvelopeStored',
+                };
+              if (method === 'report') return null;
+              throw new Error('unexpected mailbox operation');
+            },
+          } as CloudE2eePort,
+        };
+        host = await openCliE2eeWorkspaceLegacy(options);
+        await host.refresh();
+        await host.attachNativeEngine(client, dataDir);
+
+        const room = { kind: 'loro_doc' as const, id: 'session-native' };
+        await createDocRoom(client, 'workspace', room.id);
+        const doc = new LoroDoc();
+        doc.getMap('session').set('note', 'native-daemon-plaintext');
+        doc.commit();
+        await commitDocUpdates(client, 'workspace', room.id, [doc.export({ mode: 'update' })]);
+        expect(
+          (await client.syncNamespace('workspace', NATIVE_CONTENT_REMOTE_ID)).blockedRooms
+        ).toBe(0);
+        const url = createLoroStreamUrl({
+          bucketId,
+          streamId: getLoroStreamIdForDocId('workspace' as WorkspaceId, room.id),
+          baseUrl: streams.baseUrl,
+        });
+        const body = Buffer.from(await (await fetch(`${url}?offset=-1`)).arrayBuffer());
+        expect(body.includes(Buffer.from('LSCE'))).toBe(true);
+        expect(body.includes('native-daemon-plaintext')).toBe(false);
+        expect(body.includes(Buffer.from(deviceId, 'hex'))).toBe(true);
+
+        const namespaceFile = join(
+          dataDir,
+          'namespaces',
+          `ns_${Buffer.from('workspace').toString('hex')}.sqlite3`
+        );
+        expect(existsSync(namespaceFile)).toBe(true);
+        const marker = nativePendingWipeMarker(dataDir, 'workspace');
+        const identities = nativeLocalIdentities(dataDir, 'workspace');
+        if (removal !== 'member') {
+          /** Desktop main's identity on this installation: the Owner's current personal device, or one the ledger does not hold. */
+          const personal =
+            removal === 'revoked-shared'
+              ? `personal:${fixture.sender}`
+              : `personal:${'ab'.repeat(32)}`;
+          await identities.record(personal);
+          removed = true;
+          await host.refresh();
+          await host.removalCleanup().catch(() => undefined);
+          expect(await identities.list()).toEqual(removal === 'revoked-shared' ? [personal] : []);
+          expect(existsSync(namespaceFile)).toBe(removal === 'revoked-shared');
+          expect(await marker.read()).toBe(false);
+          return;
+        }
+        removed = true;
+        if (hostDown) {
+          hostBlocked = true;
+          const { pid } = JSON.parse(await readFile(join(dataDir, 'engine.json'), 'utf8'));
+          const lost = new Promise<void>((resolve) => {
+            const off = client.onConnectionStateChange((state) => {
+              if (state === 'connected') return;
+              off();
+              resolve();
+            });
+          });
+          process.kill(pid, 'SIGTERM');
+          await lost;
+          await host.refresh();
+          await expect(host.removalCleanup()).rejects.toThrow();
+          expect(existsSync(join(root, 'custody'))).toBe(false);
+          expect(existsSync(join(root, 'activation.json'))).toBe(false);
+          expect(existsSync(namespaceFile)).toBe(true);
+          expect(await marker.read()).toBe(true);
+          await connection.close();
+          hostBlocked = false;
+          const reconnected = await connectNativeRepo({ launcher, dataDir });
+          cleanups.push(() => reconnected.close());
+          await finishPendingNativeWipes(reconnected.client, dataDir);
+        } else {
+          await host.refresh();
+          await host.removalCleanup();
+          expect(existsSync(join(root, 'custody'))).toBe(false);
+        }
+        expect(existsSync(namespaceFile)).toBe(false);
+        expect(await marker.read()).toBe(false);
+        if (hostDown) return;
+
+        await createDocRoom(client, 'workspace', room.id);
+        await marker.write();
+        await expect(openCliE2eeWorkspaceLegacy(options)).rejects.toThrow('e2ee_member_removed');
+        expect(await marker.read()).toBe(false);
+        await expect(client.readDoc('workspace', room)).rejects.toThrow();
+      } finally {
+        await host?.removalCleanup().catch(() => undefined);
+        await host?.close().catch(() => undefined);
+        for (const cleanup of cleanups.reverse()) await cleanup().catch(() => undefined);
+        vi.unstubAllEnvs();
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
+      }
+    },
+    90_000
   );
 
   it('signs local Schedule changes with machine custody and refuses other targets', async () => {
@@ -882,7 +1185,9 @@ describe('machine E2EE local runtime', () => {
         doc.free();
         vi.unstubAllGlobals();
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     }
   );
@@ -910,13 +1215,17 @@ describe('machine E2EE local runtime', () => {
           genesisHash: hex(fixture.genesis.toBytes()),
           genesisRecordHex: hex(fixture.genesisRecord),
         });
-        const signingPublicKey = await execute(
+        const { signingPublicKey, deviceId } = await execute(
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(root, 'custody'),
               keyring: noKeyring,
             });
-            return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
+            const openedDevice = yield* custody.openDevice(fixture.genesis);
+            return {
+              signingPublicKey: hex(openedDevice.publicKey.toBytes()),
+              deviceId: hex(openedDevice.ledgerSigner.deviceId),
+            };
           })
         );
         await fs.writeFile(
@@ -1111,7 +1420,9 @@ describe('machine E2EE local runtime', () => {
         await host?.close();
         vi.useRealTimers();
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     }
   );
@@ -1499,7 +1810,9 @@ describe('machine E2EE local runtime', () => {
         await host?.close();
         vi.useRealTimers();
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     }
   );
@@ -1720,7 +2033,9 @@ describe('machine E2EE local runtime', () => {
       } finally {
         await host?.close();
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     }
   );
@@ -2680,7 +2995,9 @@ describe('machine E2EE local runtime', () => {
         expect(await snapshot(root)).toEqual(beforeRetry);
       } finally {
         vi.unstubAllEnvs();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+          () => undefined
+        );
       }
     }
   );

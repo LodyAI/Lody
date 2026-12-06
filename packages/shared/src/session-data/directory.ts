@@ -67,6 +67,7 @@ export function pickDirectoryInputConfig(source: unknown): unknown {
     if (source[key] !== undefined) picked[key] = source[key];
   }
   const normalized = normalizeSessionTurnInputConfig({
+    agentConfigId: picked.agentConfigId,
     memory: picked.memory,
     mcpServerIds: picked.mcpServerIds,
     configOptionValues: picked.configOptionValues,

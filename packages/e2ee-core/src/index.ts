@@ -20,6 +20,7 @@
  * @module
  */
 export { E2eeWorkflows } from './workflows';
+export { EngineKeyringSync, type EngineKeyringReport } from './internal/keys/engine-keyring';
 
 // Ledger
 export {
@@ -31,8 +32,10 @@ export {
   LedgerFeed,
   type LedgerFeedOptions,
   type LedgerFeedOrigin,
+  type CheckpointFeedOrigin,
   type SnapshotFeedOrigin,
 } from './internal/ledger/ledger-feed';
+export { joinFromAnchor, rejoinFromAnchor, type LedgerJoin } from './internal/ledger/join';
 export { LedgerSubmission, SubmissionError, type SubmissionFailure } from './internal/submission';
 
 // Epoch keys

@@ -2,8 +2,8 @@ import { isContainedSession } from './session-access';
 import type { LocalProjectId, MachineId, SessionId, SessionMeta } from './index';
 
 /**
- * Session read and edit visibility (specs/session-access.md). Platform-neutral, so
- * the renderer and Node processes apply one rule set without a copy.
+ * Session read and edit visibility (specs/session-access.md). One rule set for the
+ * renderer and Electron main: main checks every native read with these functions.
  */
 export { isContainedSession };
 

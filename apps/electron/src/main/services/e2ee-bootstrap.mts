@@ -17,7 +17,9 @@ import {
   deviceIdOf,
   hashRecordBytes,
   signGenesisRecord,
-  verifyLedgerEffect
+  verifyLedgerEffect,
+  type LedgerView,
+  type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
 import {
   InstalledKeyStore,
@@ -536,8 +538,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
           return {
             genesisHash: String(bound.genesis),
             record: new Uint8Array(row.record),
-            epochBlob: new Uint8Array(row.epoch_blob),
-            invitation: undefined
+            epochBlob: new Uint8Array(row.epoch_blob)
           }
         })
         return (
@@ -594,7 +595,9 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
         db.prepare('DELETE FROM personal_joins WHERE workspace_id=?').run(workspaceId)
         db.prepare('DELETE FROM retired_personal_joins WHERE workspace_id=?').run(workspaceId)
         db.prepare('DELETE FROM personal_join_histories WHERE workspace_id=?').run(workspaceId)
+        db.prepare('DELETE FROM personal_join_checkpoints WHERE workspace_id=?').run(workspaceId)
         db.prepare('DELETE FROM member_joins WHERE workspace_id=?').run(workspaceId)
+        db.prepare('DELETE FROM member_join_checkpoints WHERE workspace_id=?').run(workspaceId)
         db.exec('COMMIT')
       } catch (cause) {
         db.exec('ROLLBACK')
@@ -706,10 +709,24 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     prepareMemberJoin: (offer: E2eeMemberOffer) =>
       withLock(Effect.flatMap(ledgerUserId, (userId) => memberJoins.prepare(offer, userId))),
     acceptedMemberJoin: (workspaceId: string) => withLock(memberJoins.accepted(workspaceId)),
+    isMemberJoinUpgradeHalted: (workspaceId: string) =>
+      withLock(memberJoins.isUpgradeHalted(workspaceId)),
+    recordMemberJoinUpgradeHalt: (workspaceId: string) =>
+      withLock(memberJoins.recordUpgradeHalt(workspaceId)),
     acceptMemberJoin: (workspaceId: string, pages: readonly E2eeWorkspaceHistoryPage[]) =>
       acceptJoin(
         workspaceId,
         memberJoins.accept(workspaceId, pages),
+        memberJoins.origin(workspaceId)
+      ),
+    acceptMemberJoinCheckpoint: (
+      workspaceId: string,
+      joined: import('@lody/e2ee-core').LedgerJoin,
+      options?: { readonly requireReplayedAdmission?: boolean }
+    ) =>
+      acceptJoin(
+        workspaceId,
+        memberJoins.acceptCheckpoint(workspaceId, joined, options),
         memberJoins.origin(workspaceId)
       ),
     retirePersonalJoin: (workspaceId: string, pairingSessionId: string) =>
@@ -718,8 +735,8 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     /** Recovery alone may rebind an unfinished join after verifying this device's admission. Completed anchors remain immutable. */
     prepareRecoveryPersonalJoin: (
       offer: PersonalPairingOffer,
-      pages: readonly E2eeWorkspaceHistoryPage[]
-    ) => withLock(joins.prepareRecovery(offer, pages)),
+      pagesOrView: readonly E2eeWorkspaceHistoryPage[] | LedgerView
+    ) => withLock(joins.prepareRecovery(offer, pagesOrView)),
     /** The new device a restore admits through R; see `recoveryIdentity`. */
     recoveryIdentity: (pin: {
       genesisHash: string
@@ -732,20 +749,58 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       genesisRecordHex: string
       membershipId: string
     }) => withLock(joins.accountIdentity(pin)),
-    acceptPersonalJoin: (workspaceId: string, invitationHex: string) =>
-      acceptJoin(workspaceId, joins.accept(workspaceId, invitationHex), joins.origin(workspaceId)),
     acceptPersonalHistory: (workspaceId: string, pages: readonly E2eeWorkspaceHistoryPage[]) =>
       acceptJoin(workspaceId, joins.acceptHistory(workspaceId, pages), joins.origin(workspaceId)),
+    acceptPersonalCheckpoint: (workspaceId: string, joined: import('@lody/e2ee-core').LedgerJoin) =>
+      acceptJoin(
+        workspaceId,
+        joins.acceptCheckpoint(workspaceId, joined),
+        joins.origin(workspaceId)
+      ),
+    acceptPersonalRetained: (workspaceId: string, state: RetainedLedgerState, offset: string) =>
+      acceptJoin(
+        workspaceId,
+        joins.acceptRetained(workspaceId, state, offset),
+        joins.origin(workspaceId)
+      ),
     prepareCreation: (input: DesktopE2eeCreationIntent) => withLock(prepare(input)),
     recordCreated,
     creationFor,
-    deviceCredential: (workspaceId: string) =>
+    deviceCredential: (workspaceId: string, genesisHash?: string) =>
       Effect.gen(function* () {
-        const creation = yield* creationFor(workspaceId)
+        const creation = yield* Effect.result(creationFor(workspaceId))
+        let resolvedGenesisHash: string
+        let hasBinding = false
+        if (Result.isSuccess(creation)) {
+          resolvedGenesisHash = creation.success.genesisHash
+          hasBinding = true
+        } else {
+          const isMissingBinding =
+            creation.failure !== null &&
+            typeof creation.failure === 'object' &&
+            'code' in creation.failure &&
+            (creation.failure as { code: unknown }).code === 'missing-binding'
+          if (!isMissingBinding) return yield* Effect.fail(creation.failure)
+          const pending = yield* joins.pending(workspaceId)
+          if (pending) {
+            resolvedGenesisHash = pending.offer.genesisHash
+            hasBinding = true
+          } else if (genesisHash) {
+            resolvedGenesisHash = genesisHash
+          } else {
+            return yield* Effect.fail(creation.failure)
+          }
+        }
         const genesis = yield* Effect.fromResult(
-          Bytes.genesisHash(Buffer.from(creation.genesisHash, 'hex'))
+          Bytes.genesisHash(Buffer.from(resolvedGenesisHash, 'hex'))
         )
-        const device = yield* custody.openDevice(genesis)
+        const device = yield* custody
+          .openDevice(genesis)
+          .pipe(
+            Effect.mapError((error): unknown =>
+              !hasBinding && error.code === 'identity-lost' ? fail('missing-binding') : error
+            )
+          )
         return yield* custody.deviceCredential(genesis, device.deviceId)
       })
   })

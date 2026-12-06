@@ -184,11 +184,14 @@ export interface E2eeAccountApprovalSession {
     possessionEvidence: Uint8Array;
   }): Promise<{ requestId: string; record: Uint8Array; evidence: Uint8Array }>;
   settle(record: Uint8Array, refresh?: boolean): Promise<'committed' | 'lost' | 'unknown'>;
+  /** The admission still in force for the row's device in the verified ledger, after
+   * verifying the row's evidence, delivered again instead of signing; `null` when the
+   * device is not admitted. */
+  original?(row: { possessionEvidence: Uint8Array }): Promise<Uint8Array | null>;
   /** Optional local transport optimizations; all originals pass the existing verifier. */
   checkpoint?(): Promise<{ headHash: string; length: number; position?: string }>;
   ingest?(page: E2eeWorkspaceHistoryPage): Promise<void>;
   prepareDelivery?(recipient: string): Promise<{ id: string; frameHex: string } | null>;
-  invitation(record: Uint8Array): Promise<Uint8Array | null>;
   access(): Promise<{ workspaceId: string; credential: string }>;
   refresh(): Promise<void>;
   /** Runs this session's existing key round once, so the device it just admitted
@@ -268,6 +271,7 @@ export interface E2eeWorkspaceRuntime
     offer: import('@lody/cloud-api').E2eeMemberOffer;
     requestId: string | null;
     joined?: boolean;
+    upgradeRequired?: boolean;
   } | null>;
   memberJoinRequests?(
     workspaceId: string
@@ -290,7 +294,8 @@ export interface E2eeWorkspaceRuntime
   revokeMemberInvitation?(workspaceId: string, token: string): Promise<{ revoked: true }>;
   claimMemberJoin?(
     workspaceId: string,
-    requestId: string
+    requestId: string,
+    recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
   ): Promise<{ ready: boolean; state: string }>;
   personalPairingOffer?(workspaceId: string): Promise<E2eePersonalPairingOffer>;
   preparePersonalJoin?(
@@ -396,6 +401,17 @@ export interface E2eeWorkspaceRuntime
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
   ): Promise<string>;
+  signForkClaimResolution?(
+    workspaceId: string,
+    input: {
+      readonly targetMachineDeviceIdHex: string;
+      readonly conflictSignerDeviceIdHex: string;
+      readonly conflictPosition: number;
+      readonly localHeadHex: string;
+      readonly claimedHeadHex: string;
+      readonly requestIdHex?: string;
+    }
+  ): Promise<{ readonly envelopeHex: string }>;
   /**
    * Optional iroh route (desktop main with relays and the native module). `irohReady`
    * reports a live connection to the machine's ledger device and starts one when

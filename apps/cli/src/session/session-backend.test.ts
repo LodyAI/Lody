@@ -10,6 +10,11 @@ import { LoroRepo } from 'loro-repo';
 
 import { SessionDocument } from '@/lib/loro/doc';
 import {
+  readSessionTranscript,
+  selectSessionTranscriptEntries,
+  toSessionTranscriptEntries,
+} from '@/commands/session';
+import {
   createSessionBackend,
   disposeSessionBackend,
   registerSessionBackendFactory,
@@ -533,4 +538,36 @@ it('retries the same backend after release failure without creating a second wri
   } finally {
     unregister();
   }
+});
+
+describe('Loro transcript reads', () => {
+  it('reads the latest visible turns of a local Session with their total, as before the engine', async () => {
+    const repo = await LoroRepo.create({});
+    const sessionDoc = new SessionDocument(
+      repo,
+      'loro-transcript' as SessionId,
+      async () => undefined
+    );
+    await sessionDoc.initOffline(undefined, { historyBackend: 'loro' });
+    const backend = await createSessionBackend(sessionDoc, { historyBackend: 'loro' });
+    const { commands } = sessionDoc.sessionData;
+    try {
+      for (let i = 0; i < 400; i++)
+        await commands.appendTurn({
+          id: `turn-${i}`,
+          role: i % 2 === 0 ? 'user' : 'assistant',
+          timestamp: '2026-01-01T00:00:00.000Z',
+          items: [{ type: 'text', text: i % 5 === 0 ? '  ' : `body ${i}` }],
+          ...(i % 2 === 0 ? {} : { userTurnId: `turn-${i - 1}` }),
+        } as never);
+      const every = toSessionTranscriptEntries(await backend.readHistory());
+      expect(await readSessionTranscript(backend, { limit: 50 })).toEqual({
+        total: every.length,
+        hasMore: true,
+        entries: every.slice(-50),
+      });
+    } finally {
+      await repo.destroy();
+    }
+  });
 });

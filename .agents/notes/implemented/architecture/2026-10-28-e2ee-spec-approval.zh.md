@@ -240,3 +240,21 @@ Owner 批准了[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[�
 2. **配套 Spec 修订**：[基础边界](../../../../specs/e2ee-foundations.zh.md)、[检查点加入](../../../../specs/e2ee/snapshot-join.zh.md)、[邀请信任](../../../../specs/e2ee/invitation-trust.zh.md)（仍延后至 Post-GA）、[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md)、[客户端保管](../../../../specs/e2ee/client-custody.zh.md)、[桌面密钥保管](../../../../specs/e2ee/desktop-custody.zh.md)、[机器共享](../../../../specs/e2ee/machine-sharing.zh.md)、[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)、[权限账本](../../../../specs/e2ee/permission-ledger.zh.md)、[原生引擎](../../../../specs/native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../../../../specs/roost-streams-format.zh.md)和[主机身份密钥](../../../../specs/host-identity-keys.zh.md)。
 
 同一条消息要求本计划后续步骤不再请求审批，除非出现新的、未决定的重大决策。第 1 阶段的精确字节布局另行起草。批准只记录意图，不代表已实现、已部署、已完成外部审计或真机验收。
+
+## 加密工作区不进系统备份
+
+2026-12-05，owner Zixuan Chen（zxch3n）在[协调会话](lody://session/b7a0d88b-afb5-4367-b00a-b44d020ef809?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm)中批准了 [PR #3885](https://github.com/LodyAI/Lody/pull/3885) 对原生引擎 Spec 第 6 节的修订。Lody 历史核实：人类消息 `00d6f423-6c07-4882-9840-148538ac90dd`，时间 `2026-12-05T10:34:35.554Z`，内容为"都按推荐"。它回复的是助手消息 `assistant:47c16774-6336-4704-8e14-2787b7771f31`，其中第 3 项决策建议批准 #3885，并写明了相应代价。
+
+批准范围：
+
+1. **[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md) 第 6 节。**"本地明文"包括 SQLite 预写日志和系统备份。macOS 上，加密工作区的本地存储排除出系统备份。本地工作区一律不排除。和其他数据共用目录的存储列为尚未覆盖。
+2. **接受的代价。**加密工作区里尚未上传到服务器的编辑不再进入任何系统备份，上传前硬盘损坏会丢失这部分内容。
+
+普通云工作区按建议继续备份。尚未覆盖的存储所需的目录调整是后续项，列在[备份排除说明](../../../docs/e2ee-backup-exclusion.md#to-do)。批准只记录意图，不代表实现或真机验收。
+
+## 原生引擎 Prompt Shortcuts、Code Collab 与 Today
+
+2026-12-06，owner Zixuan Chen（zxch3n）在[接手协调会话](lody://session/887b3ffa-0af5-4c5f-9c07-21a476caa773?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm)中批准了[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md) 第 9 节，对应修订 `b866c7b857607469164425d6def351a6e6860f25`（英文 blob `20daa87a419b493cf0ca6fac329371d9710230f2`，中文 blob `88d18a9831cc1d0925b4b61dc05dac4c3b470f3e`）。Lody 历史核实：人类消息 `adad1feb-c193-4085-83c0-d2be77f52234`，时间 `2026-12-06T05:10:09.661Z`，内容为“都批准”，回复的是助手消息 `assistant:inbox:completion:2855`。
+
+批准范围覆盖原生引擎 Spec 第 9 节：在同一默认关闭开关下接入 Prompt Shortcuts、Code Collab 文件索引和 Today 每日页；保持既有 stream ID 与线格式不变以维持 Web/移动端互通；在主进程执行既有读写权限校验；设备本地 Shortcut 房间不配置远端且关闭开关时通过 handoff 文件回写；文件索引房间设置 180 天本地过期；Today 每日页通过固定尾段路由规则映射。批准只记录意图；任何面向用户的启用入口与默认开启仍单独把关。
+

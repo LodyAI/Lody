@@ -405,9 +405,9 @@ runs its pinned login command; registry, custom ACP, and builtin Devin and Sorbe
 temporary standard ACP connection in the same bounded lifecycle. The authentication connection
 advertises credential form version 1; forms support text, secret and single-select fields.
 Kimi runs `acp --login`; Antigravity runs `acp --login --disable-telemetry`
-and accepts a Google authorization code or callback URL through stdin. Its raw
-terminal output is not forwarded to progress; only its Google authorization URL
-is exposed.
+and waits for a Google authorization code or the final browser URL pasted in
+Lody. Only the complete Google sign-in URL is sent as progress, not device
+codes inferred from URL parameters or raw terminal output.
 Grok runs the official `login --device-auth`; Claude Code runs the official
 `auth login --claudeai` subscription flow. Codex ChatGPT runs official
 `login --device-auth`; managed API profiles use the existing secret-input interaction

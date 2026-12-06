@@ -770,7 +770,22 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
           genesisHash,
           hasIdentity: () => completed,
           identity: (pin) => bootstrap.recoveryIdentity(pin),
-          history: () => Effect.sync(page),
+          history: (query) =>
+            Effect.sync(() => {
+              const full = page()
+              const start =
+                query?.cursor !== undefined ? Number(query.cursor) : (query?.fromIndex ?? 0)
+              const limit = query?.limit ?? 129
+              const slice = full.recordsHex.slice(start, start + limit)
+              const end = start + slice.length
+              return {
+                ...full,
+                startIndex: start,
+                recordsHex: slice,
+                nextCursor: end < full.recordsHex.length ? String(end) : null,
+                position: `p1:${workspaceId}:${end}:source:0`
+              }
+            }),
           stagedGroup: () => Effect.succeed(null),
           mailbox: () => ({
             fetch: (epoch) =>
@@ -911,3 +926,70 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
     )
   })
 }
+
+void test('workspace removal cleanup clears member_join_checkpoints and personal_join_checkpoints', async (t) => {
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const { custody, bootstrap } = yield* openOwner(directory)
+      const created = yield* bootstrap.prepareCreation(intent)
+      yield* bootstrap.recordCreated({
+        requestId: created.requestId,
+        workspaceId: 'ws-clean',
+        genesisHash: created.genesisHashHex
+      })
+      database(directory, (db) => {
+        db.prepare('INSERT INTO member_join_checkpoints(workspace_id,origin) VALUES(?,?)').run(
+          'ws-clean',
+          Buffer.from([1, 2, 3])
+        )
+        db.prepare('INSERT INTO personal_join_checkpoints(workspace_id,origin) VALUES(?,?)').run(
+          'ws-clean',
+          Buffer.from([4, 5, 6])
+        )
+      })
+      const genesis = Result.getOrThrow(
+        Bytes.genesisHash(Buffer.from(created.genesisHashHex, 'hex'))
+      )
+      const dev = yield* custody.openDevice(genesis)
+      const cred = yield* custody.deviceCredential(genesis, dev.deviceId)
+      yield* bootstrap.recordRemovedWorkspace({
+        workspaceId: 'ws-clean',
+        genesisHash: created.genesisHashHex,
+        signingPublicKey: Buffer.from(dev.publicKey.toBytes()).toString('hex'),
+        credential: cred,
+        reason: 'device_revoked'
+      })
+      yield* bootstrap.resumeRemovedWorkspace('ws-clean')
+      const remaining = database(directory, (db) => ({
+        memberCheckpoints: db
+          .prepare('SELECT COUNT(*) AS n FROM member_join_checkpoints WHERE workspace_id=?')
+          .get('ws-clean').n,
+        personalCheckpoints: db
+          .prepare('SELECT COUNT(*) AS n FROM personal_join_checkpoints WHERE workspace_id=?')
+          .get('ws-clean').n
+      }))
+      assert.deepEqual(remaining, { memberCheckpoints: 0, personalCheckpoints: 0 })
+    })
+  )
+})
+
+void test('persists member join upgrade-required halt per workspace across reopen', async (t) => {
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const { bootstrap } = yield* openOwner(directory)
+      assert.equal(yield* bootstrap.isMemberJoinUpgradeHalted('ws-v8'), false)
+      yield* bootstrap.recordMemberJoinUpgradeHalt('ws-v8')
+      assert.equal(yield* bootstrap.isMemberJoinUpgradeHalted('ws-v8'), true)
+      assert.equal(yield* bootstrap.isMemberJoinUpgradeHalted('ws-other'), false)
+    })
+  )
+  await execute(
+    Effect.gen(function* () {
+      const { bootstrap } = yield* openOwner(directory)
+      assert.equal(yield* bootstrap.isMemberJoinUpgradeHalted('ws-v8'), true)
+      assert.equal(yield* bootstrap.isMemberJoinUpgradeHalted('ws-other'), false)
+    })
+  )
+})

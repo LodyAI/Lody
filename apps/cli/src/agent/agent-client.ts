@@ -3531,9 +3531,11 @@ export class AgentClient {
   /**
    * Whether permission/sandbox mode changes should call protocol
    * session/set_mode directly instead of the generic config option API.
+   * ACP v2 removed `session/set_mode` and represents modes exclusively as
+   * `category: 'mode'` config options, so this quirk applies only on V1.
    */
   private shouldUseProtocolSetModeRouting(): boolean {
-    return usesLegacyV1ProtocolSetMode(this.options.agentConfig);
+    return this.transport.kind === 'v1' && usesLegacyV1ProtocolSetMode(this.options.agentConfig);
   }
 
   async setSessionMode(sessionId: ACPSessionId, modeId: string) {
@@ -3547,6 +3549,13 @@ export class AgentClient {
       this.logger.debug(
         `[${this.options.sessionId}] Using setSessionConfigOption for mode (configId=${modeConfigOption.id} value=${modeId})`
       );
+      if (this.transport.kind !== 'v1') {
+        await this.setSessionConfigOption(sessionId, modeConfigOption.id, modeId);
+        this.logger.debug(
+          `[${this.options.sessionId}] ACP session mode set via configOption: ${modeId}`
+        );
+        return;
+      }
       try {
         await this.setSessionConfigOption(sessionId, modeConfigOption.id, modeId);
         this.logger.debug(
@@ -3560,12 +3569,19 @@ export class AgentClient {
       }
     }
 
-    this.logger.debug(
-      `[${this.options.sessionId}] Calling connection.setSessionMode (modeId=${modeId})`
-    );
+    if (this.transport.kind === 'v2') {
+      throw new Error(
+        `[ACP_MODE_SWITCH_UNSUPPORTED] Agent did not advertise a mode config option on ACP v2`
+      );
+    }
+
     if (this.transport.kind !== 'v1') {
       return;
     }
+
+    this.logger.debug(
+      `[${this.options.sessionId}] Calling connection.setSessionMode (modeId=${modeId})`
+    );
     const v1Conn = this.transport.connection;
     await this.sessionRuntime.runTransportRetry(
       () =>
