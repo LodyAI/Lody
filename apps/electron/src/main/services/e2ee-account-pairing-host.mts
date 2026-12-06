@@ -268,11 +268,21 @@ export function makeDesktopAccountPairingWorkspaces(
   function transient<A>(workspaceId: string, work: Effect.Effect<A, unknown>) {
     return Effect.ensuring(work, release(workspaceId))
   }
-  const statusOf = (workspaceId: string) =>
+  const rawStatusOf = (workspaceId: string) =>
     transient(
       workspaceId,
       owner(workspaceId, (current) => current.host.status(workspaceId))
-    ).pipe(Effect.orElseSucceed(() => null))
+    ).pipe(
+      Effect.catch((error) => {
+        const code =
+          error && typeof error === 'object' && 'code' in error
+            ? (error as { code: unknown }).code
+            : null
+        return code === 'missing-binding' ? Effect.succeed(null) : Effect.fail(error)
+      })
+    )
+  const statusOf = (workspaceId: string) =>
+    rawStatusOf(workspaceId).pipe(Effect.orElseSucceed(() => null))
 
   /** Pulls the verified ledger forward after an append, outside any owner turn. */
   const refresh = Effect.fnUntraced(function* (workspaceId: string) {
@@ -660,7 +670,7 @@ export function makeDesktopAccountPairingWorkspaces(
       const results = yield* Effect.forEach(
         [...candidateIds],
         (workspaceId) =>
-          statusOf(workspaceId).pipe(
+          rawStatusOf(workspaceId).pipe(
             Effect.map((status) => {
               const verifiedGenesis = status?.genesisHash?.toLowerCase()
               return status?.deviceKind === 'personal' &&
@@ -669,8 +679,7 @@ export function makeDesktopAccountPairingWorkspaces(
                 geneses.has(verifiedGenesis)
                 ? { workspaceId, genesisHex: verifiedGenesis }
                 : null
-            }),
-            Effect.catch(() => Effect.succeed(null))
+            })
           ),
         { concurrency: 4 }
       )

@@ -6712,4 +6712,247 @@ describe('checkpoint joins for member invitations and account pairing', () => {
       expect(joinedByLookup.get(lookupId)?.has('ws-transient')).toBe(true);
     }
   }, 30_000);
+
+  it('never heals revoked sibling as joined on halted batch and allows cancelling after member removal (tag 10)', async () => {
+    const { makeAccountPairing } = await import('../src/account-pairing');
+    const { makePortableAccountPairingRequester } = await import('../src/account-requester');
+    const { encodePairingRequest } = await import('@lody/e2ee-core/protocol');
+    const { sha256 } = await import('@noble/hashes/sha2.js');
+    const f = await buildCheckpointedLedger();
+
+    const makeStore = () => {
+      const halted = new Set<string>();
+      const terminals = new Map<string, string>();
+      const joinedByLookup = new Map<string, Set<string>>();
+      const requests: {
+        lookupId: string;
+        request: Uint8Array;
+        requestTag: string;
+        direction: 'requester-shows' | 'approver-shows';
+        expiresAt: number;
+      }[] = [];
+      const store = {
+        terminal: (id: string) => Effect.succeed((terminals.get(id) as never) ?? null),
+        settle: (id: string, _role: 'requester' | 'approver', state: string) =>
+          Effect.sync(() => {
+            if (!terminals.has(id)) terminals.set(id, state);
+          }),
+        isUpgradeHalted: (id: string) => Effect.succeed(halted.has(id)),
+        recordUpgradeHalt: (id: string) =>
+          Effect.sync(() => {
+            halted.add(id);
+          }),
+        recordUpgradeHaltWithEntries: (
+          lookupId: string,
+          _at: number,
+          entries: readonly { lookupId: string; workspaceId: string }[]
+        ) =>
+          Effect.sync(() => {
+            halted.add(lookupId);
+            for (const entry of entries) {
+              const set = joinedByLookup.get(entry.lookupId) ?? new Set<string>();
+              set.add(entry.workspaceId);
+              joinedByLookup.set(entry.lookupId, set);
+            }
+          }),
+        latestRequest: () => Effect.succeed(requests.at(-1) ?? null),
+        hasRequest: (id: string) => Effect.succeed(requests.some((r) => r.lookupId === id)),
+        insertRequest: (row: (typeof requests)[number]) =>
+          Effect.sync(() => {
+            requests.push(row);
+          }),
+        joined: (id: string) => Effect.succeed(new Set(joinedByLookup.get(id) ?? [])),
+        addJoined: (id: string, ws: string) =>
+          Effect.sync(() => {
+            const set = joinedByLookup.get(id) ?? new Set<string>();
+            set.add(ws);
+            joinedByLookup.set(id, set);
+          }),
+        approvedRequest: () => Effect.succeed(null),
+        insertApprovedRequest: () => Effect.void,
+        admissionsByLookup: () => Effect.succeed([]),
+        admissionByKey: () => Effect.succeed(null),
+        insertAdmission: () => Effect.void,
+        setAdmissionInvitation: () => Effect.void,
+      };
+      return { store, terminals, joinedByLookup };
+    };
+
+    {
+      const { store, joinedByLookup } = makeStore();
+      const gA = new Uint8Array(32).fill(0xe1);
+      const gB = new Uint8Array(32).fill(0xe2);
+      const gAHex = toHex(gA);
+      const gBHex = toHex(gB);
+      const hashHex = toHex(sha256(f.admissionRecord));
+      const lookupId = '55'.repeat(16);
+      const requestBytes = ok(
+        encodePairingRequest({
+          account: 'acct1111',
+          lookupId: new Uint8Array(Buffer.from(lookupId, 'hex')),
+          direction: 'requester-shows',
+          deviceName: 'Mobile',
+          expiresAt: Date.now() + 600_000,
+          rows: [
+            {
+              genesis: gA,
+              possessionEvidence: f.newDeviceAdmission.evidence,
+              credentialHash: new Uint8Array(32).fill(1),
+            },
+            {
+              genesis: gB,
+              possessionEvidence: f.newDeviceAdmission.evidence,
+              credentialHash: new Uint8Array(32).fill(2),
+            },
+          ],
+        })
+      );
+      await Effect.runPromise(
+        store.insertRequest({
+          lookupId,
+          request: requestBytes,
+          requestTag: '66'.repeat(32),
+          direction: 'requester-shows',
+          expiresAt: Date.now() + 600_000,
+        })
+      );
+      await Effect.runPromise(
+        store.addJoined(lookupId, `verify:accept:1:${gAHex}:${hashHex}:ws-halt-a`)
+      );
+      await Effect.runPromise(
+        store.addJoined(lookupId, `verify:accept:1:${gBHex}:${hashHex}:ws-revoked-b`)
+      );
+
+      const cold = makeAccountPairing({
+        account: 'acct1111',
+        store: store as never,
+        relay: {
+          submit: () => Effect.die('unused'),
+          read: () => Effect.succeed(null),
+          decline: () => Effect.void,
+          publish: () => Effect.void,
+          claim: () => Effect.succeed(null),
+        },
+        deviceName: 'Mobile',
+        approverWorkspaces: () => Effect.succeed([]),
+        requesterWorkspaces: () =>
+          Effect.succeed([
+            {
+              workspaceId: 'ws-halt-a',
+              name: 'Halt A',
+              genesis: gA,
+              identity: () => Effect.die('unused'),
+              admissionSigner: () =>
+                Effect.fail(
+                  Object.assign(new Error('e2ee_upgrade-required'), { code: 'upgrade-required' })
+                ),
+              acceptHistory: () =>
+                Effect.fail(
+                  Object.assign(new Error('e2ee_upgrade-required'), { code: 'upgrade-required' })
+                ),
+            },
+            {
+              workspaceId: 'ws-revoked-b',
+              name: 'Revoked B',
+              genesis: gB,
+              identity: () => Effect.die('unused'),
+              admissionSigner: () => Effect.succeed(new Uint8Array(32).fill(7)),
+              verifyActiveAdmission: () => Effect.succeed(false),
+              acceptHistory: () => Effect.die('unused'),
+            },
+          ]),
+        locallyJoinedWorkspaces: (geneses) =>
+          Effect.succeed(
+            geneses.has(gBHex) ? [{ workspaceId: 'ws-revoked-b', genesisHex: gBHex }] : []
+          ),
+      });
+      const state = await Effect.runPromise(cold.accountPairingRequest());
+      expect(state?.status).toBe('upgrade-required');
+      expect(joinedByLookup.get(lookupId)?.has(`verify:inactive:1:${gBHex}`)).toBe(true);
+      expect(joinedByLookup.get(lookupId)?.has('ws-revoked-b')).toBe(false);
+      expect(joinedByLookup.get(lookupId)?.has(`genesis:${gBHex}:ws-revoked-b`)).toBe(false);
+    }
+
+    {
+      const { store, terminals, joinedByLookup } = makeStore();
+      const dummyMember = ok(Bytes.membershipId(new Uint8Array(16).fill(2)));
+      const removePrepared = ok(
+        prepareLedgerCommand(f.view, f.owner.deviceId, {
+          _tag: 'RemoveMember',
+          membershipId: dummyMember,
+        })
+      );
+      const removeRecord = await Effect.runPromise(
+        signLedgerRecord(removePrepared, f.owner.ledgerSigner)
+      );
+      const recordsWithRemove = [...f.records, removeRecord];
+      const snapshots = new Map([[toHex(f.stateDigest.toBytes()), f.snapshotBytes]]);
+      const genesisHex = toHex(f.genesis.toBytes());
+      const admissionHashHex = toHex(hashRecordBytes(f.admissionRecord).toBytes());
+      const lookupId = '77'.repeat(16);
+      const requestBytes = ok(
+        encodePairingRequest({
+          account: 'acct2222',
+          lookupId: new Uint8Array(Buffer.from(lookupId, 'hex')),
+          direction: 'requester-shows',
+          deviceName: 'Mobile',
+          expiresAt: Date.now() + 600_000,
+          rows: [
+            {
+              genesis: f.genesis.toBytes(),
+              possessionEvidence: f.newDeviceAdmission.evidence,
+              credentialHash: new Uint8Array(32).fill(5),
+            },
+          ],
+        })
+      );
+      await Effect.runPromise(
+        store.insertRequest({
+          lookupId,
+          request: requestBytes,
+          requestTag: '88'.repeat(32),
+          direction: 'requester-shows',
+          expiresAt: Date.now() + 600_000,
+        })
+      );
+      await Effect.runPromise(
+        store.addJoined(lookupId, `verify:accept:1:${genesisHex}:${admissionHashHex}:ws-removed`)
+      );
+
+      const requester = makePortableAccountPairingRequester({
+        accountId: 'acct2222',
+        workspaces: () => [{ workspaceId: 'ws-removed', name: 'Removed', genesisHash: genesisHex }],
+        history: () => Effect.die('should use joinSource'),
+        joinSource: () => makeMemoryJoinSource(recordsWithRemove, snapshots),
+        host: () =>
+          Effect.succeed({
+            workspaceId: 'ws-removed',
+            genesisHash: genesisHex,
+            pendingPersonalJoin: () => Effect.succeed(null),
+            prepareAccountIdentity: () => Effect.die('should not prepare'),
+            acceptAccountHistory: () => Effect.die('should not accept'),
+            activate: () => Effect.die('should not activate'),
+          }),
+      });
+      const cold = makeAccountPairing({
+        account: 'acct2222',
+        store: store as never,
+        relay: {
+          submit: () => Effect.die('unused'),
+          read: () => Effect.succeed(null),
+          decline: () => Effect.void,
+          publish: () => Effect.void,
+          claim: () => Effect.succeed(null),
+        },
+        deviceName: 'Mobile',
+        approverWorkspaces: () => Effect.succeed([]),
+        requesterWorkspaces: requester,
+        locallyJoinedWorkspaces: () => Effect.succeed([{ workspaceId: 'ws-removed', genesisHex }]),
+      });
+      await Effect.runPromise(cold.cancelAccountPairing({ expectedLookupId: lookupId }));
+      expect(terminals.get(lookupId)).toBe('cancelled');
+      expect(joinedByLookup.get(lookupId)?.has(`verify:inactive:1:${genesisHex}`)).toBe(true);
+      expect(joinedByLookup.get(lookupId)?.has('ws-removed')).toBe(false);
+    }
+  }, 30_000);
 });

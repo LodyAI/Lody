@@ -801,6 +801,7 @@ export function makeAccountPairing(input: {
         workspace: AccountPairingRequesterWorkspace;
       }[] = [];
       const verifiedReadOnly: PendingVerifyItem[] = [];
+      const verifiedInactive: PendingVerifyItem[] = [];
       let unresolvedFailure: unknown = undefined;
       let hasMissingWorkspace = false;
       for (const item of unfinished.items) {
@@ -853,14 +854,14 @@ export function makeAccountPairing(input: {
               if (isUpgradeRequiredFailure(res.failure)) {
                 confirmedHalted.push(workspace);
               } else if (isTerminalInstallFailure(res.failure)) {
-                verifiedReadOnly.push(item);
+                verifiedInactive.push(item);
               } else if (unresolvedFailure === undefined) {
                 unresolvedFailure = res.failure;
               }
             } else if (res.success) {
               confirmedJoined.push({ item, workspace });
             } else {
-              verifiedReadOnly.push(item);
+              verifiedInactive.push(item);
             }
           } else {
             const res = yield* Effect.result(
@@ -870,7 +871,7 @@ export function makeAccountPairing(input: {
               if (isUpgradeRequiredFailure(res.failure)) {
                 confirmedHalted.push(workspace);
               } else if (isTerminalInstallFailure(res.failure)) {
-                verifiedReadOnly.push(item);
+                verifiedInactive.push(item);
               } else if (unresolvedFailure === undefined) {
                 unresolvedFailure = res.failure;
               }
@@ -895,7 +896,7 @@ export function makeAccountPairing(input: {
             if (isUpgradeRequiredFailure(res.failure)) {
               confirmedHalted.push(workspace);
             } else if (isTerminalInstallFailure(res.failure)) {
-              verifiedReadOnly.push(item);
+              verifiedInactive.push(item);
             } else if (unresolvedFailure === undefined) {
               unresolvedFailure = res.failure;
             }
@@ -914,6 +915,12 @@ export function makeAccountPairing(input: {
         );
         yield* sql(store.addJoined(row.lookup_id, workspace.workspaceId));
         yield* markVerifyDone(row.lookup_id, `${item.round}:${genesisHex}`);
+      }
+      for (const item of verifiedInactive) {
+        yield* sql(
+          store.addJoined(row.lookup_id, `verify:inactive:${item.round}:${item.genesisHex}`)
+        );
+        yield* markVerifyDone(row.lookup_id, `${item.round}:${item.genesisHex}`);
       }
       for (const item of verifiedReadOnly) {
         yield* markVerifyDone(row.lookup_id, `${item.round}:${item.genesisHex}`);
@@ -1475,13 +1482,24 @@ export function makeAccountPairing(input: {
     }
     if (haltedGeneses.size === 0) return;
     const unfinishedGeneses = parseUnfinishedVerifications(row.lookup_id, entries).byGenesis;
+    const inactiveGeneses = new Set<string>();
+    for (const entry of entries) {
+      if (entry.startsWith('verify:inactive:')) {
+        const rest = entry.slice(16);
+        const colon = rest.indexOf(':');
+        if (colon !== -1 && rest.length === colon + 65) {
+          inactiveGeneses.add(rest.slice(colon + 1));
+        }
+      }
+    }
     const unresolvedGeneses = new Set<string>();
     for (const item of decoded.success.rows) {
       const genesisHex = hex(item.genesis);
       if (
         !haltedGeneses.has(genesisHex) &&
         !joinedGeneses.has(genesisHex) &&
-        !unfinishedGeneses.has(genesisHex)
+        !unfinishedGeneses.has(genesisHex) &&
+        !inactiveGeneses.has(genesisHex)
       ) {
         unresolvedGeneses.add(genesisHex);
       }

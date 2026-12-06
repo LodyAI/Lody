@@ -2549,6 +2549,32 @@ void test('desktop account pairing host recovers locally activated sibling on co
     ),
     [{ workspaceId: f.workspaceId, genesisHex }]
   )
+
+  const workspacesWithStatusError = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [{ workspaceId: f.workspaceId, name: 'Test', genesisHash: genesisHex }],
+    localWorkspaceIds: () => [f.workspaceId],
+    cloud,
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: {
+            ...newDevice.host,
+            status: () => Effect.fail(new Error('sqlite status read failed'))
+          },
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  await assert.rejects(
+    Effect.runPromise(workspacesWithStatusError.locallyJoinedWorkspaces(new Set([genesisHex]))),
+    /sqlite status read failed/
+  )
 })
 
 void test('SQLite pairing store retries through brief cross-connection write lock and atomically persists upgrade halt with workspace entries', async (t) => {

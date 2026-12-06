@@ -763,15 +763,30 @@ export function makePortableAccountPairingRequester(input: {
           }),
         verifyActiveAdmission: (admissionRecordHash, requested) =>
           Effect.gen(function* () {
+            const readMember = (view: LedgerView) =>
+              Effect.gen(function* () {
+                const res = yield* Effect.result(membership(view));
+                if (Result.isFailure(res)) {
+                  const code =
+                    res.failure && typeof res.failure === 'object' && 'code' in res.failure
+                      ? (res.failure as { code: unknown }).code
+                      : null;
+                  if (code === 'missing-binding') return null;
+                  return yield* Effect.fail(res.failure);
+                }
+                return res.success;
+              });
             if (input.joinSource) {
               const joined = yield* admissionJoin(hint, admissionRecordHash);
-              const membershipId = yield* membership(joined.view);
+              const membershipId = yield* readMember(joined.view);
+              if (!membershipId) return false;
               const decoded = decodeRecord(joined.admissionRecord);
               if (Result.isFailure(decoded)) return false;
               return isRequestedDeviceActive(joined.view, decoded.success, membershipId, requested);
             }
             const checked = yield* verified(hint);
-            const membershipId = yield* membership(checked.view);
+            const membershipId = yield* readMember(checked.view);
+            if (!membershipId) return false;
             const record = admissionIn(checked.history, admissionRecordHash);
             if (!record) return false;
             const decoded = decodeRecord(record);
