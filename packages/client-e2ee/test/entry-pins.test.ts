@@ -427,7 +427,7 @@ it('mobile entry re-verifies ready pins after receipt crash and refreshes incomp
     run: Effect.runPromise,
     pins,
     ports: () => Layer.effectContext(Effect.die('unused')),
-    ledgerRecords: () => Effect.succeed([]),
+    ledgerRecords: () => () => Effect.succeed([]),
     accountPairing: {
       deviceName: 'Mobile',
       store: (accountId) => makeIndexedDbAccountPairingStore({ accountId }),
