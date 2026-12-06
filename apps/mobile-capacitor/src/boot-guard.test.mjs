@@ -278,7 +278,6 @@ void test('hard timeout routes through __LODY_BOOT__.fail and preserves message 
   const origFail = context.__LODY_BOOT__.fail.bind(context.__LODY_BOOT__);
   context.__LODY_BOOT__.fail = (err) => {
     reported.push(err);
-    // Simulate JavaScriptCore Error.stack which omits Error.name and Error.message.
     if (err && typeof err === 'object') err.stack = '@capacitor://localhost:290:41';
     return origFail(err);
   };

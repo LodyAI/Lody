@@ -385,9 +385,6 @@ export function selectIosSimulatorTarget(simctlData) {
     }
   }
 
-  // Prefer the newest iOS runtime that supports a standard single-screen iPhone
-  // (score >= 100) over a newer specialized runtime that only ships iPhone Duo
-  // or iPhone SE; fall back to the newest available iPhone runtime otherwise.
   const preferred =
     runtimeBestTargets.find((candidate) => candidate.score >= 100) ?? runtimeBestTargets[0];
   if (preferred) {
