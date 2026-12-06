@@ -26,6 +26,33 @@ const MIDDLE_OMITTED_MARKER = '\n... [middle omitted] ...\n';
 const PRIVATE_KEY_MARKER_TAIL = 'PRIVATE KEY-----';
 const MAX_PRIVATE_KEY_LABEL_LEN = 32;
 
+const WEBHOOK_PATH_SEGMENT_KEYWORDS = new Set([
+  'webhook',
+  'webhooks',
+  'incomingwebhook',
+  'incoming-webhook',
+  'incoming_webhook',
+  'incoming-webhooks',
+  'incoming_webhooks',
+  'hook',
+  'hooks',
+  'build_hooks',
+  'build-hooks',
+  'deploy_hooks',
+  'deploy-hooks',
+]);
+
+const CREDENTIAL_PATH_SEGMENT_KEYWORDS = new Set([
+  'token',
+  'tokens',
+  'secret',
+  'secrets',
+  'apikey',
+  'api_key',
+  'api-key',
+  'key',
+]);
+
 const DELIMITER_PAIRS: ReadonlyArray<readonly [open: number, close: number]> = [
   [0x28, 0x29],
   [0x5b, 0x5d],
@@ -173,6 +200,124 @@ function sweepRemainingPrivateKeyPems(
   return chunks.join('');
 }
 
+function looksLikePathCredentialSegment(segment: string): boolean {
+  if (segment.length < 16) return false;
+  let hasLower = false;
+  let hasUpper = false;
+  let hasDigit = false;
+  let allHex = true;
+  for (let i = 0; i < segment.length; i += 1) {
+    const code = segment.charCodeAt(i);
+    if (code >= 0x61 && code <= 0x7a) {
+      hasLower = true;
+      if (code > 0x66) allHex = false;
+    } else if (code >= 0x41 && code <= 0x5a) {
+      hasUpper = true;
+      if (code > 0x46) allHex = false;
+    } else if (code >= 0x30 && code <= 0x39) {
+      hasDigit = true;
+    } else {
+      allHex = false;
+    }
+  }
+  if (allHex && segment.length >= 24) return true;
+  const classCount = Number(hasLower) + Number(hasUpper) + Number(hasDigit);
+  return classCount >= 2;
+}
+
+function isPathCredentialUrl(host: string, pathname: string): boolean {
+  if (pathname.length <= 1) return false;
+  if (
+    host.startsWith('hooks.') ||
+    host.startsWith('hook.') ||
+    host.startsWith('webhook.') ||
+    host.includes('.webhook.')
+  ) {
+    return true;
+  }
+  if (
+    (host === 'discord.com' ||
+      host.endsWith('.discord.com') ||
+      host === 'discordapp.com' ||
+      host.endsWith('.discordapp.com')) &&
+    /^\/api(?:\/v\d+)?\/webhooks\/[^/]+\/[^/]+/i.test(pathname)
+  ) {
+    return true;
+  }
+  if (host === 'api.telegram.org' && /^\/(?:file\/)?bot\d+:[^/]+/i.test(pathname)) {
+    return true;
+  }
+  if (
+    (host === 'outlook.office.com' || host === 'outlook.office365.com') &&
+    /^\/webhook(?:b2)?\/[^/]+/i.test(pathname)
+  ) {
+    return true;
+  }
+  if (
+    (host === 'open.feishu.cn' || host === 'open.larksuite.com') &&
+    /^\/open-apis\/bot\/v\d+\/hook\/[^/]+/i.test(pathname)
+  ) {
+    return true;
+  }
+  if (host === 'api.netlify.com' && /^\/build_hooks\/[^/]+/i.test(pathname)) {
+    return true;
+  }
+  if (host === 'api.vercel.com' && /^\/v\d+\/integrations\/deploy\/[^/]+/i.test(pathname)) {
+    return true;
+  }
+  if (host === 'maker.ifttt.com' && /\/with\/key\/[^/]+/i.test(pathname)) {
+    return true;
+  }
+
+  const segments = pathname.split('/');
+  let sawKeyword = false;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (!seg) continue;
+    const lower = seg.toLowerCase();
+    if (WEBHOOK_PATH_SEGMENT_KEYWORDS.has(lower) || CREDENTIAL_PATH_SEGMENT_KEYWORDS.has(lower)) {
+      sawKeyword = true;
+      continue;
+    }
+    if (sawKeyword && looksLikePathCredentialSegment(seg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Redact path-bearing credential URLs (such as webhook and bot endpoints whose
+ * capability secret lives in the path) and optionally strip query/fragment values
+ * on cross-provider boundaries.
+ */
+function redactCredentialUrls(text: string, stripQueryAndFragment: boolean): string {
+  return text.replace(/\b[a-z][a-z0-9+.-]{0,23}:\/\/[^\s'"`<>]+/gi, (rawUrl) => {
+    const { value: url, suffix } = trimTrailingUnmatchedDelimiters(rawUrl);
+    const schemeSep = url.indexOf('://');
+    const queryIndex = url.indexOf('?');
+    const hashIndex = url.indexOf('#');
+    const cutIndex =
+      queryIndex < 0 ? hashIndex : hashIndex < 0 ? queryIndex : Math.min(queryIndex, hashIndex);
+    const baseUrl = cutIndex < 0 ? url : url.slice(0, cutIndex);
+    const firstSlash = baseUrl.indexOf('/', schemeSep + 3);
+    if (firstSlash >= 0 && firstSlash < baseUrl.length - 1) {
+      const authority = baseUrl.slice(schemeSep + 3, firstSlash);
+      const atIndex = authority.lastIndexOf('@');
+      const hostPort = atIndex < 0 ? authority : authority.slice(atIndex + 1);
+      const host = hostPort.replace(/:\d+$/, '').toLowerCase();
+      const pathname = baseUrl.slice(firstSlash);
+      if (isPathCredentialUrl(host, pathname)) {
+        return `${url.slice(0, firstSlash)}/***${suffix}`;
+      }
+    }
+    if (stripQueryAndFragment && cutIndex >= 0) {
+      return `${url.slice(0, cutIndex)}${url[cutIndex]}***${suffix}`;
+    }
+    return rawUrl;
+  });
+}
+
 /**
  * Apply best-effort pattern redaction for common credential formats in free text.
  * Cross-provider safety relies primarily on structural exclusion of raw tool bodies,
@@ -186,8 +331,19 @@ export function redactSensitiveTokens(text: string): string {
 
   output = output.replace(/\b(gh[pousr]_)([A-Za-z0-9]{20,})\b/g, '$1***');
   output = output.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, 'github_pat_***');
-  output = output.replace(/\bBearer\s+[A-Za-z0-9\-_.=]{20,}\b/gi, 'Bearer ***');
-  output = output.replace(/\bBasic\s+[A-Za-z0-9+/=]{12,}\b/gi, 'Basic ***');
+  output = output.replace(/\b(xox[baprs]-|xapp-\d+-)[A-Za-z0-9_-]{10,}\b/g, '$1***');
+  output = output.replace(
+    /\b(glpat-|npm_|pypi-|hf_|gsk_|lin_api_|dop_v1_|doo_v1_|rk_(?:live|test)_|whsec_)[A-Za-z0-9+/=_-]{20,}/g,
+    '$1***'
+  );
+  output = output.replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, 'AIza***');
+  output = output.replace(/\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}\b/g, 'SG.***');
+  output = output.replace(
+    /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    '[REDACTED JWT]'
+  );
+  output = output.replace(/\bBearer\s+[A-Za-z0-9\-_.~+/=]{20,}/gi, 'Bearer ***');
+  output = output.replace(/\bBasic\s+[A-Za-z0-9+/=]{12,}/gi, 'Basic ***');
   output = output.replace(/\bsk-[A-Za-z0-9_-]{20,}\b/g, 'sk-***');
   output = output.replace(/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, '$1***');
   output = output.replace(
@@ -202,24 +358,17 @@ export function redactSensitiveTokens(text: string): string {
       return `${prefix}***${suffix}`;
     }
   );
+  output = redactCredentialUrls(output, false);
+  output = output.replace(
+    /\bhooks\.slack(?:-gov)?\.com\/(?:services|workflows|triggers)\/[^\s'"`<>]+/gi,
+    (rawMatch) => {
+      const { value, suffix } = trimTrailingUnmatchedDelimiters(rawMatch);
+      const firstSlash = value.indexOf('/');
+      return `${value.slice(0, firstSlash + 1)}***${suffix}`;
+    }
+  );
 
   return output;
-}
-
-/**
- * Strip query strings and fragments from scheme URLs on cross-provider boundaries
- * so presigned URLs and ad-hoc query tokens cannot cross providers regardless of
- * parameter naming.
- */
-function stripUrlQueriesAndFragments(text: string): string {
-  return text.replace(/\b[a-z][a-z0-9+.-]{0,23}:\/\/[^\s'"`<>]+/gi, (rawUrl) => {
-    const { value: url, suffix } = trimTrailingUnmatchedDelimiters(rawUrl);
-    const queryIndex = url.indexOf('?');
-    const hashIndex = url.indexOf('#');
-    const cutIndex =
-      queryIndex < 0 ? hashIndex : hashIndex < 0 ? queryIndex : Math.min(queryIndex, hashIndex);
-    return cutIndex < 0 ? rawUrl : `${url.slice(0, cutIndex)}${url[cutIndex]}***${suffix}`;
-  });
 }
 
 /**
@@ -255,12 +404,12 @@ function escapeLeadingSlashCommands(text: string): string {
 
 function sanitizeCrossProviderBody(text: string): SanitizedCrossProviderText {
   const redacted = sweepRemainingPrivateKeyPems(redactSensitiveTokens(text));
-  return escapeLeadingSlashCommands(stripUrlQueriesAndFragments(redacted)) as SanitizedCrossProviderText;
+  return escapeLeadingSlashCommands(redactCredentialUrls(redacted, true)) as SanitizedCrossProviderText;
 }
 
 export function sanitizeCrossProviderInline(text: string): SanitizedCrossProviderText {
   const redacted = sweepRemainingPrivateKeyPems(redactSensitiveTokens(text));
-  return stripUrlQueriesAndFragments(redacted) as SanitizedCrossProviderText;
+  return redactCredentialUrls(redacted, true) as SanitizedCrossProviderText;
 }
 
 function splitRawForCap(rawText: string, cap: number): SplitRawTextSlot {
@@ -398,7 +547,7 @@ export function sanitizeBoundedCrossProviderBody(
       startsInsideOpenPem: split.startsInsideOpenPem,
     });
     if (sanitizedTail) {
-      sanitizedTail = escapeLeadingSlashCommands(stripUrlQueriesAndFragments(sanitizedTail));
+      sanitizedTail = escapeLeadingSlashCommands(redactCredentialUrls(sanitizedTail, true));
     }
   }
 

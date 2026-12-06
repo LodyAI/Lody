@@ -936,5 +936,81 @@ describe('buildReplayPromptFromHistory', () => {
         }
       }
     });
+
+    it('redacts path-bearing credential URLs (Slack, Discord, Telegram, Teams, Feishu, deploy hooks) and provider tokens without masking documentation links', () => {
+      const secretMarkers = [
+        'T00000000',
+        'B00000000',
+        'A00000000',
+        'SLACK_WEBHOOK_SECRET_111',
+        'SLACK_MD_SECRET_222',
+        'SLACK_GOV_SECRET_333',
+        'SLACK_SCHEMELESS_SECRET_444',
+        '123456789012345678',
+        'DISCORD_SECRET_555',
+        'TELEGRAM_SECRET_666',
+        'TEAMS_SECRET_777',
+        'FEISHU_SECRET_888',
+        'NETLIFY_BUILD_SECRET_999',
+        'VERCEL_DEPLOY_SECRET_000',
+        'IFTTT_MAKER_KEY_111',
+        '8f9a1b2c3d4e5f6a7b8c9d0e1f',
+        'SLACK_BOT_TOKEN_999',
+        'GITLAB_SECRET_TOKEN_123456',
+        'STRIPE_WEBHOOK_SECRET_123456',
+        'abc+def/ghi=12345678901234==',
+      ];
+      const text = [
+        'Slack webhook: https://hooks.slack.com/services/T00000000/B00000000/SLACK_WEBHOOK_SECRET_111',
+        'Markdown Slack: [ops](https://hooks.slack.com/services/T00000000/B00000000/SLACK_MD_SECRET_222)',
+        'Slack Gov: https://hooks.slack-gov.com/workflows/T00000000/A00000000/123456/SLACK_GOV_SECRET_333?ch=ops',
+        'Schemeless Slack: hooks.slack.com/services/T00000000/B00000000/SLACK_SCHEMELESS_SECRET_444',
+        'Discord webhook: https://discord.com/api/webhooks/123456789012345678/DISCORD_SECRET_555',
+        'Telegram bot: https://api.telegram.org/bot123456789:TELEGRAM_SECRET_666/sendMessage',
+        'Teams webhook: https://acme.webhook.office.com/webhookb2/a1b2/IncomingWebhook/TEAMS_SECRET_777/c3d4',
+        'Feishu webhook: https://open.feishu.cn/open-apis/bot/v2/hook/FEISHU_SECRET_888',
+        'Netlify hook: https://api.netlify.com/build_hooks/NETLIFY_BUILD_SECRET_999',
+        'Vercel hook: https://api.vercel.com/v1/integrations/deploy/prj_1/VERCEL_DEPLOY_SECRET_000',
+        'IFTTT hook: https://maker.ifttt.com/trigger/evt/with/key/IFTTT_MAKER_KEY_111',
+        'Mattermost hook: https://chat.company.example/hooks/8f9a1b2c3d4e5f6a7b8c9d0e1f',
+        'Tokens: xoxb-123456789012-123456789012-SLACK_BOT_TOKEN_999 glpat-GITLAB_SECRET_TOKEN_123456 whsec_STRIPE_WEBHOOK_SECRET_123456 Bearer abc+def/ghi=12345678901234==',
+        'Docs 1: https://api.slack.com/messaging/webhooks',
+        'Docs 2: https://docs.github.com/en/webhooks/using-webhooks',
+        'PR link: https://github.com/LodyAI/Lody/pull/3913',
+        'NPM link: https://registry.npmjs.org/@scope/pkg-name',
+      ].join('\n');
+
+      for (const res of runBothCrossProviderModes([msg('u-webhooks', 'user', text)])) {
+        for (const secret of secretMarkers) {
+          expect(res.promptText).not.toContain(secret);
+        }
+        expect(res.promptText).toContain('Slack webhook: https://hooks.slack.com/***');
+        expect(res.promptText).toContain('[ops](https://hooks.slack.com/***)');
+        expect(res.promptText).toContain('https://hooks.slack-gov.com/***');
+        expect(res.promptText).toContain('hooks.slack.com/***');
+        expect(res.promptText).toContain('https://discord.com/***');
+        expect(res.promptText).toContain('https://api.telegram.org/***');
+        expect(res.promptText).toContain('https://acme.webhook.office.com/***');
+        expect(res.promptText).toContain('https://open.feishu.cn/***');
+        expect(res.promptText).toContain('https://api.netlify.com/***');
+        expect(res.promptText).toContain('https://api.vercel.com/***');
+        expect(res.promptText).toContain('https://maker.ifttt.com/***');
+        expect(res.promptText).toContain('https://chat.company.example/***');
+        expect(res.promptText).toContain('xoxb-*** glpat-*** whsec_*** Bearer ***');
+        expect(res.promptText).toContain('https://api.slack.com/messaging/webhooks');
+        expect(res.promptText).toContain('https://docs.github.com/en/webhooks/using-webhooks');
+        expect(res.promptText).toContain('https://github.com/LodyAI/Lody/pull/3913');
+        expect(res.promptText).toContain('https://registry.npmjs.org/@scope/pkg-name');
+      }
+
+      const hugeWebhook = `HEAD_TAG https://hooks.slack.com/services/T00000000/B00000000/${'x'.repeat(80_000)}TAIL_WEBHOOK_SECRET`;
+      const splitResult = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        history: [msg('u-huge-webhook', 'user', hugeWebhook)],
+      });
+      expect(splitResult.promptText).toContain('HEAD_TAG');
+      expect(splitResult.promptText).not.toContain('TAIL_WEBHOOK_SECRET');
+      expect(splitResult.stats.truncated).toBe(true);
+    });
   });
 });
