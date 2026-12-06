@@ -1602,6 +1602,7 @@ it('a revoked phone reads the signed revocation despite its refused credential, 
     accountId: 'account-A',
     offer: f.offer,
     phase: 'cancelled',
+    needsRevocationCheck: true,
   });
   // A relaunched app finds the verified revocation in its own ledger and refuses at once.
   await first.owner.close();
@@ -1707,6 +1708,7 @@ it('a phone revoked while the app was closed reports the loss on its first cold 
     accountId: 'account-A',
     offer: f.offer,
     phase: 'cancelled',
+    needsRevocationCheck: true,
   });
 });
 
