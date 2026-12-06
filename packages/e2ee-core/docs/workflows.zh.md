@@ -135,7 +135,7 @@ _需要 `WorkspaceScope`、`DeviceIdentity`、`VerifiedLedger`、`InstalledEpoch
 
 本地候选信封列表使用独立的规范 CBOR 限制：最多 4096 个信封，编码后不超过 8 MiB。
 账本记录和背书快照仍保留数组最多 32 项的限制。背书快照没有固定的总大小上限：formats-v1 §7.2
-的 2 MiB 只限制单个分块。`verifyLedgerSnapshot`、`verifyWorkspaceInvitationSnapshot` 和 `decodeSnapshotV7`
+的 2 MiB 只限制单个分块。`verifyCheckpointJoin` 和 `decodeSnapshotV7`
 接受接收方的下载预算 `budget`（缺省为已持有的字节数）；以快照为起点的 `LedgerFeed` 使用它的
 `budget.maxBytes`；编码器接受可选的 `budget`。
 

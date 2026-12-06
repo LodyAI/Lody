@@ -1,9 +1,10 @@
-import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
+import { deviceByTransportKey, verifyCheckpointJoin } from '@lody/e2ee-core/protocol';
+import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 import Database from 'better-sqlite3';
 import { p384 } from '@noble/curves/nist.js';
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { runNativeChild } from '../native-child';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,7 +39,7 @@ import {
 } from '../../src/services';
 import { TestClock } from 'effect/testing';
 import { CANDIDATE_PROTECTION_WAIT_MS } from '../../src/internal/keys/publisher';
-import { signLedgerSnapshot, verifyLedgerSnapshot } from '../../src/protocol';
+import { ledgerStateDigest } from '../../src/protocol';
 import { LedgerFeed, VerifiedLedger } from '../../src/index';
 import { sqliteLedgerFeedStore, sqliteLedgerPinStore } from '../../src/adapters/node-sqlite';
 import { sqliteSubmissionJournal } from '../../src/adapters/node-sqlite/submission-journal';
@@ -507,39 +508,47 @@ describe('durable local epoch rotation', () => {
         Effect.gen(function* () {
           const { rotation } = yield* f.open();
           const first = yield* rotation.publish();
-          const signed = yield* signLedgerSnapshot({ signer: f.owner.signer, ledger: f.lookup });
+          while (f.records().length < 129) {
+            f.append(
+              yield* signLedgerRecord(
+                ok(
+                  prepareLedgerCommand(f.view(), f.owner.deviceId, {
+                    _tag: 'DeclareCapabilities',
+                    capabilities: [1, 2],
+                  })
+                ),
+                f.owner.ledgerSigner
+              )
+            );
+          }
+          const archive = ok(buildSnapshotArchive(f.view()));
+          const checkpointRecord = yield* signLedgerRecord(
+            ok(prepareLedgerCommand(f.view(), f.owner.deviceId, { _tag: 'Checkpoint' })),
+            f.owner.ledgerSigner
+          );
+          f.append(checkpointRecord);
           let view = ok(
-            verifyLedgerSnapshot({
-              snapshot: signed.snapshot,
-              trust: {
-                source: 'external-confirmation',
-                genesis: f.context.genesis,
-                endorser: f.owner.publicKey,
-                membershipId: f.view().inspectState().owner,
-                role: 'owner',
-                kind: 'personal',
-                head: signed.head,
-                length: signed.length,
-                headSignature: signed.headSignature,
-              },
+            verifyCheckpointJoin({
+              genesis: f.context.genesis,
+              position: 129,
+              checkpointRecord,
+              checkpointHash: hashRecordBytes(checkpointRecord),
+              snapshot: archive.snapshotBytes,
+              budget: 130 * 4096,
             })
           );
           expect(Result.isFailure(getCommittedEpochStagingKey(view, 1))).toBe(true);
-          // Local export must not alter the remote bytes or endorsement signature.
-          const retained = ok(exportVerifiedState(view));
-          view = ok(restoreVerifiedState(retained));
-          const again = yield* signLedgerSnapshot({
-            signer: f.owner.signer,
-            ledger: () => Effect.succeed(view),
-          });
-          expect(again.snapshot).toEqual(signed.snapshot);
-          expect(again.headSignature.toBytes()).toEqual(signed.headSignature.toBytes());
+          expect(ok(ledgerStateDigest(view)).toBytes()).toEqual(
+            ok(ledgerStateDigest(f.view())).toBytes()
+          );
           const phone = Buffer.from(f.phone.deviceId.toBytes()).toString('hex');
           const currentGroup = () =>
             [...f.groups.values()].find(
               (group) => group.epoch === view.inspectState().epoch.number
             )!;
-          const root = path.join(path.dirname(f.files.keys), 'cold');
+          const coldDir = path.join(path.dirname(f.files.keys), 'cold');
+          mkdirSync(coldDir, { recursive: true });
+          const root = path.join(coldDir, 'phone');
           const receiver = yield* makeSqliteRecipientMailbox({
             path: root + '-receive.sqlite',
             mode: 'create',

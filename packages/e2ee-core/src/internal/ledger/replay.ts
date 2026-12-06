@@ -1,12 +1,9 @@
 import {
   checkpointStateDigest,
-  verifiedSnapshotState,
-  proposalOf,
   noteOf,
   stateDigestOf,
   encodeRetainedState,
   decodeRetainedState,
-  type SnapshotTrust,
 } from './snapshot-codec';
 import { Chunk, Effect, HashMap, HashSet, Option, Result } from 'effect';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -15,7 +12,6 @@ import {
   recordHash,
   signingPublicKey,
   epochNumber,
-  signature as parseSignature,
   type SigningPublicKey,
   type GenesisHash,
   type RecordHash,
@@ -523,85 +519,6 @@ export function authorizeAfterDuePrefix(
   return applyAuthorizedOrdinary(next, body);
 }
 
-declare const verifiedTrust: unique symbol;
-/** Snapshot qualification derived from a genuine view at the same position. */
-export interface VerifiedViewSnapshotTrust {
-  readonly [verifiedTrust]: true;
-  readonly source: 'verified-view';
-}
-const snapshotPins = new WeakMap<object, { view: LedgerView; facts: SnapshotTrust }>();
-/** Same-position role facts from an actual view, never a caller-supplied role object. */
-export function snapshotTrustFromView(
-  view: LedgerView,
-  endorser: SigningPublicKey,
-  headSignature: import('../foundation/bytes').Signature
-): Result.Result<VerifiedViewSnapshotTrust, LedgerError> {
-  return Result.gen(function* () {
-    const state = states.get(view);
-    if (!state) return yield* fail('unauthorized');
-    const key = yield* Result.mapError(
-      signingPublicKey(endorser.toBytes()),
-      (error) => new LedgerError({ code: error.code })
-    );
-    yield* proposalOf(state, key);
-    const device = stateGet(state.devices, keyId(key.toBytes()))!,
-      member = stateGet(state.members, keyId(device.membershipId.toBytes()))!;
-    const role = member.role;
-    if (role !== 'owner' && role !== 'admin') return yield* fail('unauthorized');
-    const token = Object.freeze(
-      Object.assign(Object.create(null), { source: 'verified-view' as const })
-    ) as VerifiedViewSnapshotTrust;
-    const ownedSignature = yield* Result.mapError(
-      parseSignature(headSignature.toBytes()),
-      (error) => new LedgerError({ code: error.code })
-    );
-    snapshotPins.set(token, {
-      view,
-      facts: {
-        source: 'external-confirmation',
-        genesis: view.genesis,
-        head: view.head,
-        length: view.length,
-        endorser: key,
-        membershipId: device.membershipId,
-        role,
-        kind: 'personal',
-        headSignature: ownedSignature,
-      },
-    });
-    return token;
-  });
-}
-/**
- * External full role/position confirmation or registered same-position view; never infer trust from disk.
- * `budget` is the receiver's download budget in bytes (larger snapshots fail `oversize`); there is
- * no fixed total, since formats-v1 §7.2's 2 MiB limits each chunk, not the snapshot.
- */
-export function verifyLedgerSnapshot(input: {
-  readonly snapshot: Uint8Array;
-  readonly trust: SnapshotTrust | VerifiedViewSnapshotTrust;
-  readonly budget?: number | undefined;
-}): Result.Result<LedgerView, LedgerError> {
-  return Result.gen(function* () {
-    if (!input?.trust) return yield* fail('unauthorized');
-    if (input.trust.source === 'verified-view') {
-      const pin = snapshotPins.get(input.trust);
-      if (!pin) return yield* fail('unauthorized');
-      const state = yield* verifiedSnapshotState(input.snapshot, pin.facts, input.budget);
-      const expected = yield* proposalOf(states.get(pin.view)!, pin.facts.endorser),
-        actual = yield* proposalOf(state, pin.facts.endorser);
-      if (!bytesEqual(expected.bodyBytes, actual.bodyBytes))
-        return yield* fail('checkpoint-mismatch');
-      return pin.view;
-    }
-    return viewOf(yield* verifiedSnapshotState(input.snapshot, input.trust, input.budget));
-  });
-}
-/** Canonical snapshot body and signing bytes of a genuine view, for `signer` to endorse. */
-export function prepareLedgerSnapshot(view: LedgerView, signer: SigningPublicKey) {
-  const state = states.get(view);
-  return state ? proposalOf(state, signer) : fail('unauthorized');
-}
 /** The tuple two devices compare out of band to detect a forked ledger. */
 export function comparisonNote(view: LedgerView, signer: SigningPublicKey) {
   const state = states.get(view);
