@@ -21,6 +21,7 @@ import type {
   LoroSidebarOrganizeMode,
 } from '@/components/loro-sidebar';
 import { LoroSidebar } from '@/components/loro-sidebar';
+import { SidebarUpdateBanner } from '@/components/sidebar-update-banner';
 import { SidebarFilterMenu } from '@/components/sidebar-filter-menu';
 import { WorkspaceCard } from '@/components/workspace-frame';
 import { sidebarLastWidthAtom } from '@/atoms/sidebar-state';
@@ -1988,6 +1989,33 @@ export const StickySectionHeaders: Story = {
       localProjectGroups={stickyStoryProjectGroups}
       localProjectSessionsByKey={stickyStoryProjectSessions}
       expandLocalProjects
+    />
+  ),
+  args: {
+    ...Default.args!,
+    sessionListProps: stressTaskListProps,
+  },
+};
+
+export const StickySectionHeadersWithUpdateBanner: Story = {
+  name: 'Sticky section headers with update banner',
+  render: (args) => (
+    <WorkspaceSidebarHarness
+      {...args}
+      localProjectGroups={stickyStoryProjectGroups}
+      localProjectSessionsByKey={stickyStoryProjectSessions}
+      expandLocalProjects
+      bottomFloatingContent={
+        <SidebarUpdateBanner
+          stage="downloaded"
+          version="0.120.0-nightly.4"
+          percent={null}
+          isRestarting={false}
+          onViewChangelog={() => {}}
+          onRestart={() => {}}
+          onLater={() => {}}
+        />
+      }
     />
   ),
   args: {
