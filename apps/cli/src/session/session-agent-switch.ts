@@ -208,16 +208,23 @@ export function shouldRetireMountedSessionForAgentIdentity(args: {
   readonly mountedIdentity: SessionAgentIdentity | null | undefined;
   readonly mountedAcpSessionId?: ACPSessionId | null;
   readonly currentMeta:
-    | Pick<SessionMeta, 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>
+    | Pick<
+        SessionMeta,
+        'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId' | 'pendingAgentSwitchHandover'
+      >
     | undefined;
   readonly incomingConfig: PartialSessionAgentIdentity;
 }): boolean {
   const { mountedIdentity, mountedAcpSessionId, currentMeta, incomingConfig } = args;
   if (currentMeta !== undefined) {
+    const pendingHandover = resolvePendingAgentSwitchHandover(currentMeta);
+    const hasPendingHandover = Boolean(currentMeta.pendingAgentSwitchHandover || pendingHandover);
+    const expectedHandoverAcpId = currentMeta.acpSessionId ?? pendingHandover?.acpSessionId;
     if (
+      hasPendingHandover &&
       mountedAcpSessionId &&
-      currentMeta.acpSessionId &&
-      mountedAcpSessionId !== currentMeta.acpSessionId
+      expectedHandoverAcpId &&
+      mountedAcpSessionId !== expectedHandoverAcpId
     ) {
       return true;
     }

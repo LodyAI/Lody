@@ -8672,10 +8672,11 @@ export class SessionExecutionService {
           let initialRetirePlan: TurnHandoverPlan | undefined;
           // MCP servers are mounted at ACP startup. Replace between prompts so the
           // driving turn's selection takes effect without hot-loading a busy agent.
-          const retireIfReconfigured = (mounted: ISession) =>
+          const retireIfReconfigured = (mounted: ISession, refreshMeta = false) =>
             Effect.gen(function* () {
               const currentMeta =
-                scopedMeta ?? (yield* self.tryPromise(() => sessionDoc.getMetaState()));
+                (!refreshMeta ? scopedMeta : undefined) ??
+                (yield* self.tryPromise(() => sessionDoc.getMetaState()));
               const identityMismatch = shouldRetireMountedSessionForAgentIdentity({
                 mountedIdentity: mounted.getAgentIdentity?.(),
                 mountedAcpSessionId: mounted.acpSessionId,
@@ -8795,7 +8796,7 @@ export class SessionExecutionService {
               );
               session = readySession;
               yield* ctx.abortIfCancelled();
-              const retire = yield* retireIfReconfigured(readySession);
+              const retire = yield* retireIfReconfigured(readySession, true);
               if (retire.retired) {
                 readySession = null;
                 session = null;

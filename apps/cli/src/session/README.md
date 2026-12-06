@@ -1169,7 +1169,7 @@ In-place mid-session agent switching runs through the Effect v4 handover workflo
   3. **Completion**: Strictly after `runPrompt` succeeds, clears `pendingAgentSwitchHandover` in a
      bounded 5-second `Effect<void, never>` step.
 - **Runtime retirement (`shouldRetireMountedSessionForAgentIdentity`)**: Retires any mounted ACP
-  session whenever `mounted.acpSessionId` diverges from committed `SessionMeta.acpSessionId`,
+  session whenever a pending handover's committed `acpSessionId` diverges from `mounted.acpSessionId`,
   mounted identity differs symmetrically from committed `SessionMeta`, or incoming turn identity
   differs. When identity and ACP session ID match and a stale `pendingAgentSwitchHandover`
   classifies as `clear_stale_marker`, the live process is reused and the marker clears after the

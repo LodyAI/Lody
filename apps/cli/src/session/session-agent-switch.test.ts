@@ -419,10 +419,26 @@ describe('session-agent-switch', () => {
       shouldRetireMountedSessionForAgentIdentity({
         mountedIdentity: { agentConfigId: codexConfigId, cliType: 'builtin', agentType: 'codex' },
         mountedAcpSessionId: 'acp-old' as ACPSessionId,
-        currentMeta: { ...baseMeta, acpSessionId: 'acp-new' as ACPSessionId },
+        currentMeta: {
+          ...baseMeta,
+          acpSessionId: 'acp-new' as ACPSessionId,
+          pendingAgentSwitchHandover: {
+            triggerUserTurnId: 'u-1',
+            acpSessionId: 'acp-new' as ACPSessionId,
+            stage: 'committed',
+          },
+        },
         incomingConfig: { agentConfigId: codexConfigId, cliType: 'builtin', agentType: 'codex' },
       })
     ).toBe(true);
+    expect(
+      shouldRetireMountedSessionForAgentIdentity({
+        mountedIdentity: { agentConfigId: codexConfigId, cliType: 'builtin', agentType: 'codex' },
+        mountedAcpSessionId: 'acp-restored' as ACPSessionId,
+        currentMeta: { ...baseMeta, acpSessionId: 'acp-original' as ACPSessionId },
+        incomingConfig: { agentConfigId: codexConfigId, cliType: 'builtin', agentType: 'codex' },
+      })
+    ).toBe(false);
     expect(
       shouldRetireMountedSessionForAgentIdentity({
         mountedIdentity: { agentConfigId: codexConfigId, cliType: 'builtin', agentType: 'codex' },
