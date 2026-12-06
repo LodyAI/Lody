@@ -893,7 +893,6 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
   readonly credential: string;
   readonly getHistory: CloudE2eePort['getHistory'];
   readonly ledger: () => Effect.Effect<import('@lody/e2ee-core/protocol').LedgerView, unknown>;
-  readonly forkJournal?: () => import('./realtime-journal').RealtimeJournal;
   readonly pageLimit?: number;
   readonly signal?: AbortSignal;
 }) {
@@ -901,14 +900,25 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
   return (position: number) =>
     Effect.gen(function* () {
       const view = yield* options.ledger();
+      const { Bytes, decodeRecord, hashRecordBytes, joinAnchorOf } = yield* Effect.promise(
+        () => import('@lody/e2ee-core/protocol')
+      );
+      const anchorResult = joinAnchorOf(view);
+      const anchor = Result.isSuccess(anchorResult) ? anchorResult.success : null;
+      if (anchor !== null && position === anchor.position) {
+        return anchor.head;
+      }
+      const stopLength =
+        anchor !== null && position < anchor.position ? anchor.position + 1 : view.length;
+      const expectedStopHash =
+        anchor !== null && position < anchor.position
+          ? hex(anchor.head.toBytes())
+          : hex(view.head.toBytes());
       let nextIndex = position;
       let cursor: string | null = null;
       let targetHash: string | undefined;
       let priorHash: string | undefined;
-      const { Bytes, decodeRecord, hashRecordBytes } = yield* Effect.promise(
-        () => import('@lody/e2ee-core/protocol')
-      );
-      for (let pageCount = 0; pageCount < 256 && nextIndex < view.length; pageCount++) {
+      while (nextIndex < stopLength) {
         const historyPage = yield* Effect.tryPromise({
           try: () =>
             options.getHistory(
@@ -933,7 +943,7 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
         }
         for (let idx = 0; idx < historyPage.recordsHex.length; idx++) {
           const pos = nextIndex + idx;
-          if (pos >= view.length) break;
+          if (pos >= stopLength) break;
           const raw = bytes(historyPage.recordsHex[idx]!);
           const actual = hex(hashRecordBytes(raw).toBytes());
           if (pos === position) {
@@ -951,11 +961,11 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
           }
           priorHash = actual;
         }
-        nextIndex = Math.min(view.length, nextIndex + historyPage.recordsHex.length);
+        nextIndex = Math.min(stopLength, nextIndex + historyPage.recordsHex.length);
         cursor = historyPage.nextCursor;
-        if (nextIndex < view.length && !cursor) break;
+        if (nextIndex < stopLength && !cursor) break;
       }
-      if (nextIndex < view.length || !targetHash || priorHash !== hex(view.head.toBytes())) {
+      if (nextIndex < stopLength || !targetHash || priorHash !== expectedStopHash) {
         return null;
       }
       return Result.getOrThrow(Bytes.recordHash(bytes(targetHash)));
@@ -1591,7 +1601,6 @@ async function openWorkspaceOwned(
           credential,
           getHistory: (input, signal) => options.cloud.getHistory(input, signal),
           ledger: () => runtime.executionLedger(),
-          forkJournal,
           signal: options.signal,
         }),
         sessionSharing: (requester, sessionId, sessionOwnerUserId) =>

@@ -518,11 +518,9 @@ export function makePersonalCloudNetwork(
           requestHex: original.requestHex,
         };
         if (reply.status === 'admitted' || reply.status === 'published') {
-          const replacement = input.replacement ? yield* input.replacement(original) : false;
           return {
             ...response,
             status: 'approved' as const,
-            ...(replacement ? { history: yield* allHistory() } : {}),
           };
         }
         return {
@@ -706,42 +704,13 @@ export function makePersonalCloudNetwork(
                 (page.checkpoint.length === expectedCheckpoint.length &&
                   page.checkpoint.headHash === expectedCheckpoint.headHash));
             const previous = lastRead;
-            if (
-              !previous ||
-              previous.startIndex + previous.recordsHex.length !== base.length ||
-              previous.checkpoint.length !== base.length ||
-              previous.checkpoint.headHash !== hex(base.head.toBytes())
-            ) {
-              if (
-                inline &&
-                isMatchingSuffixPage(inline, base.length) &&
-                inline.nextCursor === null &&
-                inline.startIndex + inline.recordsHex.length === inline.checkpoint.length
-              ) {
-                const page = inline;
-                return {
-                  records: page.recordsHex.map(raw),
-                  checkpoint: {
-                    length: page.checkpoint.length,
-                    head: Result.getOrThrow(Bytes.recordHash(raw(page.checkpoint.headHash))),
-                  },
-                };
-              }
-              const pages = yield* allHistory(credential);
-              const records = pages.flatMap((page) => page.recordsHex.map(raw));
-              if (
-                !records[base.length - 1] ||
-                !hashRecordBytes(records[base.length - 1]!).equals(base.head)
-              )
-                return yield* failure();
-              return {
-                records: records.slice(base.length),
-                checkpoint: {
-                  length: pages[0]!.checkpoint.length,
-                  head: Result.getOrThrow(Bytes.recordHash(raw(pages[0]!.checkpoint.headHash))),
-                },
-              };
-            }
+            const after =
+              previous &&
+              previous.startIndex + previous.recordsHex.length === base.length &&
+              previous.checkpoint.length === base.length &&
+              previous.checkpoint.headHash === hex(base.head.toBytes())
+                ? previous.position
+                : undefined;
             const records: Uint8Array[] = [];
             let cursor: string | undefined;
             let fixed: z.infer<typeof checkpoint> | undefined;
@@ -749,12 +718,23 @@ export function makePersonalCloudNetwork(
             let pageIndex = 0;
             while (true) {
               const hint =
-                pageIndex === 0 && inline?.startIndex === base.length ? inline : undefined;
+                pageIndex === 0 &&
+                inline &&
+                isMatchingSuffixPage(inline, base.length) &&
+                (after !== undefined ||
+                  (inline.nextCursor === null &&
+                    inline.startIndex + inline.recordsHex.length === inline.checkpoint.length))
+                  ? inline
+                  : undefined;
               const page =
                 hint ??
                 (yield* history({
                   credential,
-                  ...(cursor ? { cursor } : { after: previous.position }),
+                  ...(cursor
+                    ? { cursor }
+                    : after !== undefined
+                      ? { after }
+                      : { fromIndex: base.length }),
                 }));
               fixed ??= page.checkpoint;
               if (!isMatchingSuffixPage(page, base.length + records.length, fixed))
