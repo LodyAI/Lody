@@ -64,11 +64,11 @@ catalogs:
       specifier: 0.6.0
       version: 0.6.0
     '@loro-dev/loro-repo-client':
-      specifier: 0.2.0-next.5
-      version: 0.2.0-next.5
+      specifier: 0.2.0-next.6
+      version: 0.2.0-next.6
     '@loro-dev/loro-repo-engine':
-      specifier: 0.2.0-next.5
-      version: 0.2.0-next.5
+      specifier: 0.2.0-next.6
+      version: 0.2.0-next.6
     '@loro-dev/roost':
       specifier: 0.4.0
       version: 0.4.0
@@ -294,7 +294,7 @@ importers:
         version: link:../../packages/plugin-sdk
       '@loro-dev/loro-repo-engine':
         specifier: 'catalog:'
-        version: 0.2.0-next.5
+        version: 0.2.0-next.6
       '@loro-dev/roost-node':
         specifier: 0.4.0
         version: 0.4.0
@@ -382,7 +382,7 @@ importers:
         version: 0.5.0
       '@loro-dev/loro-repo-client':
         specifier: 'catalog:'
-        version: 0.2.0-next.5(loro-crdt@1.20.0)
+        version: 0.2.0-next.6(loro-crdt@1.20.0)
       '@loro-dev/roost':
         specifier: 'catalog:'
         version: 0.4.0(effect@4.0.2)
@@ -1955,7 +1955,7 @@ importers:
     devDependencies:
       '@loro-dev/loro-repo-engine':
         specifier: 'catalog:'
-        version: 0.2.0-next.5
+        version: 0.2.0-next.6
       '@loro-dev/streams-client':
         specifier: 'catalog:'
         version: 0.17.1(effect@4.0.2)
@@ -2216,7 +2216,7 @@ importers:
         version: 4.0.2(effect@4.0.2)
       '@loro-dev/loro-repo-client':
         specifier: 'catalog:'
-        version: 0.2.0-next.5(loro-crdt@1.20.0)
+        version: 0.2.0-next.6(loro-crdt@1.20.0)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.20.0)
@@ -2274,7 +2274,7 @@ importers:
         version: 0.5.0
       '@loro-dev/loro-repo-engine':
         specifier: 'catalog:'
-        version: 0.2.0-next.5
+        version: 0.2.0-next.6
       '@loro-dev/sqlite-riverrun':
         specifier: 0.3.0
         version: 0.3.0(patch_hash=9e80924ae904a7643f397cefaef1e404070b0dae3bac55cd525ae97e6a975536)
@@ -4726,8 +4726,8 @@ packages:
     resolution: {integrity: sha512-0hrjuGGF+PbUWEx50L2/mfVdJ1fpXZiaorD+O3tKrj912eyEHZiA21/XfkD8sU6BXGLYZ9SEsEkt2OmX7eUXNw==}
     engines: {node: '>=18'}
 
-  '@loro-dev/json-patch@0.2.0-next.5':
-    resolution: {integrity: sha512-Tgyw/VOKnStM30lZyLTBmHN+T8mAGmGlb1O+E/nzIIwnfEKOwwBTDhnbYpP8wbk80lMpE4VS2o8kuiojRvKZ8g==}
+  '@loro-dev/json-patch@0.2.0-next.6':
+    resolution: {integrity: sha512-rKTxviE9oq4rUx9uf3G1tQC2z+bgMUu6ogNU6WYsC4dWHfoboBuRNXueHEXVc4tT4/Y7lIpFtu3Phm/MmJQU8A==}
     engines: {node: '>=20'}
     peerDependencies:
       loro-crdt: '>=1.17.0'
@@ -4740,44 +4740,44 @@ packages:
     engines: {node: '>=22'}
     hasBin: true
 
-  '@loro-dev/loro-repo-client@0.2.0-next.5':
-    resolution: {integrity: sha512-ijFbm8qy3N90DBtLdlK6sRSdvTLPTnWHOfbJxGaWdA/uBXhDYdjUgdVG8yD4iFRXiWr1O+8FukNoa1TpZRY6vw==}
+  '@loro-dev/loro-repo-client@0.2.0-next.6':
+    resolution: {integrity: sha512-Pl+1v5OHHbNkv2H7OYrMIEsZpF7YFvuG+V2/xMtITyDupPQ6ylg2gnmduhGAyGUlIocl6EOZfLd+ehvbP4FwHw==}
     engines: {node: '>=20'}
 
-  '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.5':
-    resolution: {integrity: sha512-TY89iUXb11+p230Y5LMeP+tgGQ4XJBxKmz1OxJr1A8/3OzNPlV7PUcdu1eGRvyXt2exqkDAG5DdtJWgw/9JWfw==}
+  '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.6':
+    resolution: {integrity: sha512-NclCfMkAv8nlFh6Jod767f8nihRdyjLc7VdqydcliJxYi3idDQy/iyy8uOn676L76pX1hR2jFRs96PWTNiWx7Q==}
     cpu: [arm64]
     os: [darwin]
 
-  '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.5':
-    resolution: {integrity: sha512-sPeUkwadXU1B/wtkHQja+N92Robghifk2RvfGY2imHdVWVtcr6A+tUOqn7Hrq03+8e0gvBzChNDDwka9ICvsMw==}
+  '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.6':
+    resolution: {integrity: sha512-jfZlvy9MILVcklI1ZsK8UchWdEs4MOSzB7ia2AfJrSSETkngiwUokEBPYuEFZJi9Y6pwf9F3NCxjoVBrYBc/lw==}
     cpu: [x64]
     os: [darwin]
 
-  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.5':
-    resolution: {integrity: sha512-fllj/gNdctxUIKUovAh7eIHxWcjIb/6xrv4b5ElbheGZElwk+M5+qPk/81KtGtkp/GcapPYFhNdvsLnnf7uzsw==}
+  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.6':
+    resolution: {integrity: sha512-HB/HjEuLt48TsLuiiT46AIbXRJ5NUUJoh2PzZ6nNlaDE6zsDOEKty7N/bN+5PBOQve3iOv67wNxLhJXTgM4Zpg==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.5':
-    resolution: {integrity: sha512-lJuMdpEx6QBwzEyTtzUXl93cmffI7GYUX8pbSpS4iFGt0f9PpHNNMNz8QBwI1wHypWSi3kIUBJXiRmp8V2D3Yw==}
+  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.6':
+    resolution: {integrity: sha512-jrARQSooNkYiA12qOFYjy8f50CUkrYa1Imjq9CXvEZaK8PJI18BsORpJOGYa9bXfOR5FiiZFJQTWcYmEqFLkMA==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.5':
-    resolution: {integrity: sha512-khLF4snSLdQS3Vg/oC9lfTS5gbbZ4UtaqMcoO/gl2grkFyRMNoogDW7FY948HCV8GzKliVPiG+eNmh8s4W1dIg==}
+  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.6':
+    resolution: {integrity: sha512-S69k5vmNya2GkNyiz5GnlWNkAfTavodnumKBnZdnIn7alBnobfrIPgUolWZxh8wWD2JQFUlW0m+96baSeGfm+Q==}
     cpu: [arm64]
     os: [win32]
 
-  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.5':
-    resolution: {integrity: sha512-b8yXD1/aivt0JttoVQSMwZgbM2y+46k3gUsHDopeL2wdFFWLMOgna13Os4q1oDRj4MTHO50WTr3acRFG9SMmSg==}
+  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.6':
+    resolution: {integrity: sha512-+HZAlLz80yXTB9jW9GsGO1ZkKco0Um+QHVbghcNYpFYczxmWCEx5dT/AHLT/j1r5IOBosaW4VpVwOr+yYO039w==}
     cpu: [x64]
     os: [win32]
 
-  '@loro-dev/loro-repo-engine@0.2.0-next.5':
-    resolution: {integrity: sha512-4KfFbabEU3dtryY1ewkHwYdYrJXQoZhBZxLnjFojcskStLzP2WSvY/roP0bWEktfjNJjj3JkL9ElWatAwxBSPA==}
+  '@loro-dev/loro-repo-engine@0.2.0-next.6':
+    resolution: {integrity: sha512-3ApYLmQ3XXHQxv8vLlY/yawgAIrvZbDT3Pa7mpk8vWBZLK+VNEEqhX4ew+NI77ZKodzPbKi9ZYZY2e584xxzIw==}
     engines: {node: '>= 20'}
     hasBin: true
 
@@ -17838,7 +17838,7 @@ snapshots:
   '@loro-dev/flock@4.4.4':
     optional: true
 
-  '@loro-dev/json-patch@0.2.0-next.5(loro-crdt@1.20.0)':
+  '@loro-dev/json-patch@0.2.0-next.6(loro-crdt@1.20.0)':
     dependencies:
       '@msgpack/msgpack': 3.1.3
     optionalDependencies:
@@ -17851,38 +17851,38 @@ snapshots:
       js-yaml: 4.1.1
       loro-crdt: 1.20.0
 
-  '@loro-dev/loro-repo-client@0.2.0-next.5(loro-crdt@1.20.0)':
+  '@loro-dev/loro-repo-client@0.2.0-next.6(loro-crdt@1.20.0)':
     dependencies:
-      '@loro-dev/json-patch': 0.2.0-next.5(loro-crdt@1.20.0)
+      '@loro-dev/json-patch': 0.2.0-next.6(loro-crdt@1.20.0)
     transitivePeerDependencies:
       - loro-crdt
 
-  '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.5':
+  '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.6':
     optional: true
 
-  '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.5':
+  '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.6':
     optional: true
 
-  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.5':
+  '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.6':
     optional: true
 
-  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.5':
+  '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.6':
     optional: true
 
-  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.5':
+  '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.6':
     optional: true
 
-  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.5':
+  '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.6':
     optional: true
 
-  '@loro-dev/loro-repo-engine@0.2.0-next.5':
+  '@loro-dev/loro-repo-engine@0.2.0-next.6':
     optionalDependencies:
-      '@loro-dev/loro-repo-engine-darwin-arm64': 0.2.0-next.5
-      '@loro-dev/loro-repo-engine-darwin-x64': 0.2.0-next.5
-      '@loro-dev/loro-repo-engine-linux-arm64-gnu': 0.2.0-next.5
-      '@loro-dev/loro-repo-engine-linux-x64-gnu': 0.2.0-next.5
-      '@loro-dev/loro-repo-engine-win32-arm64-msvc': 0.2.0-next.5
-      '@loro-dev/loro-repo-engine-win32-x64-msvc': 0.2.0-next.5
+      '@loro-dev/loro-repo-engine-darwin-arm64': 0.2.0-next.6
+      '@loro-dev/loro-repo-engine-darwin-x64': 0.2.0-next.6
+      '@loro-dev/loro-repo-engine-linux-arm64-gnu': 0.2.0-next.6
+      '@loro-dev/loro-repo-engine-linux-x64-gnu': 0.2.0-next.6
+      '@loro-dev/loro-repo-engine-win32-arm64-msvc': 0.2.0-next.6
+      '@loro-dev/loro-repo-engine-win32-x64-msvc': 0.2.0-next.6
 
   '@loro-dev/roost-node-darwin-arm64@0.4.0':
     optional: true
