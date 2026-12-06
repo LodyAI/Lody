@@ -7860,5 +7860,7 @@
   "commands.palette.conversationSearch.coverage": "{{indexed}} sur {{total}} sessions indexées",
   "commands.palette.conversationSearch.coverageSince": "{{indexed}} sur {{total}} sessions indexées · depuis {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "Indexation du nouveau contenu...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} pas encore synchronisées sur cet appareil"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} pas encore synchronisées sur cet appareil",
+  "e2ee.remoteMachine.macVerified": "Vérifié avec cette commande d’appairage.",
+  "e2ee.remoteMachine.macInvalid": "Impossible de vérifier cette connexion avec cette commande d’appairage. Créez une nouvelle commande et relancez-la."
 }

@@ -7860,5 +7860,7 @@
   "commands.palette.conversationSearch.coverage": "{{total}} 件中 {{indexed}} 件のセッションをインデックス済み",
   "commands.palette.conversationSearch.coverageSince": "{{total}} 件中 {{indexed}} 件のセッションをインデックス済み · {{since}} 以降",
   "commands.palette.conversationSearch.indexingNewContent": "新しいコンテンツをインデックス中...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 件のセッションがこのデバイスに未同期です"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 件のセッションがこのデバイスに未同期です",
+  "e2ee.remoteMachine.macVerified": "このペアリングコマンドで検証されました。",
+  "e2ee.remoteMachine.macInvalid": "この接続はこのペアリングコマンドで検証できませんでした。新しいコマンドを作成してもう一度実行してください。"
 }

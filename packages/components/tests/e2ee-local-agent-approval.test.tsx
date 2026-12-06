@@ -644,4 +644,200 @@ describe('remote encrypted machine approval', () => {
       container.remove();
     }
   });
+
+  it('blocks approval in E2eeRemoteMachinePairing when macVerified is false and shows verified state when true', async () => {
+    const { E2eeRemoteMachinePairing } =
+      await import('../src/components/pages/e2ee-remote-machine-pairing');
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const pairingSessionId = '33'.repeat(16);
+    const summary = Array(8).fill('bbbbbbbb').join(' ');
+    const material = {
+      ok: true as const,
+      version: 2 as const,
+      type: 'prepare' as const,
+      machineId: 'machine-1',
+      pairingSessionId,
+      deviceId: '33'.repeat(32),
+      possessionEvidenceHex: '44'.repeat(7200),
+      credentialHash: '55'.repeat(32),
+      bindingSignature: '66'.repeat(64),
+      protection: 'file' as const,
+    };
+    let macVerified = false;
+    const runtime = {
+      beginRemoteMachinePairing: async () => ({
+        pairingSessionId,
+        status: 'pending' as const,
+        expiresAt: 2_000_000,
+        material: null,
+        location: null,
+        command: 'lody machine pair --offer x',
+      }),
+      inspectRemoteMachinePairing: async () => ({
+        pairingSessionId,
+        status: 'claimed' as const,
+        expiresAt: 2_000_000,
+        material,
+        location: null,
+        summary: macVerified ? summary : null,
+        macVerified,
+      }),
+      approveRemoteMachinePairing: async () => ({ admitted: true, ready: true }),
+      cancelRemoteMachinePairing: async () => ({
+        pairingSessionId,
+        status: 'cancelled' as const,
+        expiresAt: 2_000_000,
+        material: null,
+        location: null,
+      }),
+    };
+    const button = (key: string) =>
+      Array.from(container.querySelectorAll('button')).find((item) => item.textContent === key);
+    try {
+      await act(async () =>
+        root.render(
+          withTestI18n(
+            <E2eeRemoteMachinePairing workspaceId="workspace" runtime={runtime} />,
+            testI18n
+          )
+        )
+      );
+      await act(async () => button('e2ee.remoteMachine.create')!.click());
+      await act(async () => button('e2ee.remoteMachine.check')!.click());
+      expect(button('e2ee.remoteMachine.allow')).toBeUndefined();
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+        'e2ee.remoteMachine.macInvalid'
+      );
+
+      macVerified = true;
+      await act(async () => button('e2ee.remoteMachine.check')!.click());
+      expect(container.textContent).toContain('e2ee.remoteMachine.macVerified');
+      expect(button('e2ee.remoteMachine.allow')).toBeDefined();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it('harness PairPanel refuses to auto-approve claimed sessions unless macVerified is true', async () => {
+    vi.useFakeTimers();
+    const [
+      { createStore, Provider },
+      { MotionGlobalConfig },
+      { PlatformContext },
+      { currentWorkspaceIdAtom },
+      { PairPanel },
+    ] = await Promise.all([
+      import('jotai'),
+      import('framer-motion'),
+      import('@lody/platform/react'),
+      import('../src/atoms/workspace-context'),
+      import('../src/components/harness/pair'),
+    ]);
+    const prevSkipAnimations = MotionGlobalConfig.skipAnimations;
+    MotionGlobalConfig.skipAnimations = true;
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const pairingSessionId = '44'.repeat(16);
+    const summary = Array(8).fill('cccccccc').join(' ');
+    const material = {
+      ok: true as const,
+      version: 2 as const,
+      type: 'prepare' as const,
+      machineId: 'machine-mitm',
+      pairingSessionId,
+      deviceId: '33'.repeat(32),
+      possessionEvidenceHex: '44'.repeat(7200),
+      credentialHash: '55'.repeat(32),
+      bindingSignature: '66'.repeat(64),
+      protection: 'file' as const,
+    };
+    const renderPair = async (macVerified: boolean | undefined) => {
+      const store = createStore();
+      store.set(currentWorkspaceIdAtom, 'workspace');
+      const approveCalls: Array<{ session: string; summary: string }> = [];
+      let inspectCount = 0;
+      const runtime = {
+        beginRemoteMachinePairing: async () => ({
+          pairingSessionId,
+          status: 'pending' as const,
+          expiresAt: 2_000_000,
+          material: null,
+          location: null,
+          command: 'lody machine pair --offer secret-offer',
+        }),
+        inspectRemoteMachinePairing: async () => {
+          inspectCount += 1;
+          return {
+            pairingSessionId,
+            status: 'claimed' as const,
+            expiresAt: 2_000_000,
+            material,
+            location: null,
+            summary,
+            ...(macVerified === undefined ? {} : { macVerified }),
+          };
+        },
+        approveRemoteMachinePairing: async (_workspace: string, session: string, sum: string) => {
+          approveCalls.push({ session, summary: sum });
+          return { admitted: true, ready: true };
+        },
+        cancelRemoteMachinePairing: async () => ({
+          pairingSessionId,
+          status: 'cancelled' as const,
+          expiresAt: 2_000_000,
+          material: null,
+          location: null,
+        }),
+      };
+      await act(async () =>
+        root.render(
+          <Provider store={store}>
+            <PlatformContext.Provider value={{ e2eeWorkspaces: { runtime } } as never}>
+              {withTestI18n(<PairPanel />, testI18n)}
+            </PlatformContext.Provider>
+          </Provider>
+        )
+      );
+      const remoteCard = Array.from(container.querySelectorAll('button[role="radio"]')).find(
+        (node) => node.textContent?.includes('Remote machine')
+      ) as HTMLButtonElement | undefined;
+      expect(remoteCard).toBeDefined();
+      await act(async () => {
+        remoteCard!.click();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      return { approveCalls, inspectCount };
+    };
+    try {
+      const unverifiedFalse = await renderPair(false);
+      expect(unverifiedFalse.inspectCount).toBe(1);
+      expect(unverifiedFalse.approveCalls).toEqual([]);
+      expect(container.textContent).toContain('Could not verify the pairing command');
+
+      await act(async () => root.render(<></>));
+      const unverifiedOmitted = await renderPair(undefined);
+      expect(unverifiedOmitted.inspectCount).toBe(1);
+      expect(unverifiedOmitted.approveCalls).toEqual([]);
+
+      await act(async () => root.render(<></>));
+      const verified = await renderPair(true);
+      expect(verified.approveCalls).toEqual([{ session: pairingSessionId, summary }]);
+    } finally {
+      MotionGlobalConfig.skipAnimations = prevSkipAnimations;
+      vi.useRealTimers();
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
 });

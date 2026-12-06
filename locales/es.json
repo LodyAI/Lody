@@ -7860,5 +7860,7 @@
   "commands.palette.conversationSearch.coverage": "{{indexed}} de {{total}} sesiones indexadas",
   "commands.palette.conversationSearch.coverageSince": "{{indexed}} de {{total}} sesiones indexadas · desde {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "Indexando contenido nuevo...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} aún sin sincronizar en este dispositivo"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} aún sin sincronizar en este dispositivo",
+  "e2ee.remoteMachine.macVerified": "Verificado con este comando de emparejamiento.",
+  "e2ee.remoteMachine.macInvalid": "No se pudo verificar esta conexión con este comando de emparejamiento. Crea un comando nuevo y ejecútalo de nuevo."
 }

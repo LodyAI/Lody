@@ -7857,5 +7857,7 @@
   "commands.palette.conversationSearch.coverage": "{{indexed}} of {{total}} sessions indexed",
   "commands.palette.conversationSearch.coverageSince": "{{indexed}} of {{total}} sessions indexed · since {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "Indexing new content...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} not yet synced to this device"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} not yet synced to this device",
+  "e2ee.remoteMachine.macVerified": "Verified against this pairing command.",
+  "e2ee.remoteMachine.macInvalid": "This connection could not be verified against this pairing command. Create a new command and run it again."
 }

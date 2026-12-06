@@ -343,7 +343,10 @@ export interface E2eeWorkspaceRuntime
     workspaceId: string,
     pairingSessionId: string
   ): Promise<
-    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & { summary: string | null }
+    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & {
+      summary: string | null;
+      macVerified?: boolean;
+    }
   >;
   approveRemoteMachinePairing?(
     workspaceId: string,

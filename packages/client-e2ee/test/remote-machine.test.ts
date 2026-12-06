@@ -25,9 +25,11 @@ import {
   type RemoteMachineJournal,
 } from '@lody/e2ee-client/remote-machine';
 import type { LocalE2eePrepareResponseV2 as LocalE2eePrepareResponse } from '@lody/shared/e2ee-local-pairing';
-import type {
-  RemoteMachineStatusV2 as RemoteMachineStatus,
-  RemoteMachineOfferV2 as RemoteMachineOffer,
+import {
+  remoteMachineClaimMacV1,
+  verifyRemoteMachineCommandV2,
+  type RemoteMachineStatusV2 as RemoteMachineStatus,
+  type RemoteMachineOfferV2 as RemoteMachineOffer,
 } from '@lody/shared/e2ee-remote-pairing';
 import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature';
 import { remoteMachineStore } from '../src/remote-machine-store';
@@ -100,7 +102,9 @@ async function fixture() {
   let view = verify();
   let backendRecords: Uint8Array[] = [...records];
   let offer: RemoteMachineOffer | undefined;
+  let lastCommand: string | undefined;
   let material: LocalE2eePrepareResponse | null = null;
+  let claimMac: string | null = null;
   let phase: RemoteMachineStatus['status'] = 'pending';
   let appendGate: { entered(): void; wait: Promise<void>; done(): void } | undefined;
   let lostAck = false;
@@ -115,6 +119,7 @@ async function fixture() {
     status: phase,
     expiresAt: offer!.expiresAt,
     material,
+    claimMac,
     location: { city: 'Test City', country: 'Test Country' },
     ...(['cancelled', 'expired'].includes(phase) ? { noAdmissionReserved: sent.length === 0 } : {}),
   });
@@ -127,7 +132,9 @@ async function fixture() {
     if (args.workspaceId !== 'workspace-A') throw new Error('wrong workspace');
     if (revokedRefusal) throw { data: { code: 'e2ee_pairing_key_revoked' } };
     if (name === 'e2eeMachinePairing:begin') {
+      expect((args.offer as Record<string, unknown>).claimSecret).toBeUndefined();
       offer = args.offer as RemoteMachineOffer;
+      claimMac = null;
       return reply();
     }
     if (name === 'e2eeMachinePairing:inspect' || name === 'e2eeMachinePairing:authorizeExisting')
@@ -165,8 +172,8 @@ async function fixture() {
   });
   const store = remoteMachineStore('test-remote-machine');
   let unauthorized = false;
-  const make = (overrides?: { readonly records?: () => Effect.Effect<readonly Uint8Array[]> }) =>
-    makeRemoteMachinePairing({
+  const make = (overrides?: { readonly records?: () => Effect.Effect<readonly Uint8Array[]> }) => {
+    const workflow = makeRemoteMachinePairing({
       accountId: 'account-A',
       workspaceId: 'workspace-A',
       genesisRecordHex: hex(signed.record),
@@ -220,7 +227,20 @@ async function fixture() {
               phase = 'ready';
             }),
     });
-  const claim = async () => {
+    return {
+      ...workflow,
+      begin: () =>
+        Effect.tap(workflow.begin(), (started) =>
+          Effect.sync(() => {
+            lastCommand = started.command;
+          })
+        ),
+    };
+  };
+  const claim = async (options?: {
+    readonly claimMac?: string | null;
+    readonly tamperMaterial?: Partial<LocalE2eePrepareResponse>;
+  }) => {
     const proof = await run(
       prepareDeviceAdmission({
         genesis: signed.genesis,
@@ -241,7 +261,7 @@ async function fixture() {
         machineLedger
       )
     );
-    material = {
+    const nextMaterial: LocalE2eePrepareResponse = {
       ok: true,
       version: 2,
       type: 'prepare',
@@ -253,6 +273,29 @@ async function fixture() {
       bindingSignature: hex(bound),
       protection: 'file',
     };
+    if (options && 'claimMac' in options) {
+      claimMac = options.claimMac ?? null;
+    } else {
+      const encoded = lastCommand?.split('--offer ')[1]?.trim();
+      const parsed = encoded
+        ? await run(
+            verifyRemoteMachineCommandV2(
+              JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+            )
+          )
+        : null;
+      claimMac = parsed?.claimSecret
+        ? await remoteMachineClaimMacV1({
+            claimSecret: parsed.claimSecret,
+            pairingSessionId: offer!.pairingSessionId,
+            genesisHash: offer!.genesisHash,
+            material: nextMaterial,
+          })
+        : null;
+    }
+    material = options?.tamperMaterial
+      ? { ...nextMaterial, ...options.tamperMaterial }
+      : nextMaterial;
     phase = 'claimed';
   };
   const command = async (command: Parameters<typeof prepareLedgerCommand>[2]) => {
@@ -401,7 +444,15 @@ it('reopens retained command and approval after a committed append loses its ack
     expect(await run(f.store.read())).toEqual(original);
     f.distributionFailure = false;
     const reopened = f.make();
-    expect((await run(reopened.begin())).command).toBe(begin.command);
+    const reopenedBegin = await run(reopened.begin());
+    expect(reopenedBegin.pairingSessionId).toBe(begin.pairingSessionId);
+    const decodeOfferOnly = (cmd: string) => {
+      const { claimSecret: _secret, ...rest } = JSON.parse(
+        Buffer.from(cmd.split('--offer ')[1]!.trim(), 'base64url').toString('utf8')
+      ) as Record<string, unknown>;
+      return rest;
+    };
+    expect(decodeOfferOnly(reopenedBegin.command)).toEqual(decodeOfferOnly(begin.command));
     expect(await run(reopened.approve(begin.pairingSessionId, preview.summary!))).toEqual({
       admitted: true,
       ready: true,
@@ -627,6 +678,53 @@ it('approve and cancel succeed after LedgerFeed.rebase() when raw suffix records
     const cancelled = await run(rebased.cancel(first.pairingSessionId));
     expect(cancelled.status).toBe('cancelled');
     expect((await run(f.store.read()))?.retired).toBe(true);
+  } finally {
+    await f.close();
+  }
+});
+
+it('rejects missing, forged, tampered, or reload-orphaned claimMac before admission', async () => {
+  const f = await fixture();
+  try {
+    const w = f.make();
+    const started = await run(w.begin());
+    await f.claim({ claimMac: null });
+    const missing = await run(w.inspect(started.pairingSessionId));
+    expect(missing.macVerified).toBe(false);
+    expect(missing.summary).toBeNull();
+    await expect(run(w.approve(started.pairingSessionId, '00000000'))).rejects.toThrow(
+      'e2ee_pairing_mac_invalid'
+    );
+
+    await f.claim({ claimMac: '00'.repeat(32) });
+    const forged = await run(w.inspect(started.pairingSessionId));
+    expect(forged.macVerified).toBe(false);
+    expect(forged.summary).toBeNull();
+    await expect(run(w.approve(started.pairingSessionId, '00000000'))).rejects.toThrow(
+      'e2ee_pairing_mac_invalid'
+    );
+
+    await f.claim({ tamperMaterial: { protection: 'os-keystore' } });
+    const tampered = await run(w.inspect(started.pairingSessionId));
+    expect(tampered.macVerified).toBe(false);
+    expect(tampered.summary).toBeNull();
+    await expect(run(w.approve(started.pairingSessionId, '00000000'))).rejects.toThrow(
+      'e2ee_pairing_mac_invalid'
+    );
+
+    await f.claim();
+    const valid = await run(w.inspect(started.pairingSessionId));
+    expect(valid.macVerified).toBe(true);
+    expect(valid.summary).toMatch(/^[0-9a-f]{8}( [0-9a-f]{8}){7}$/);
+
+    const reloaded = f.make();
+    const afterReload = await run(reloaded.inspect(started.pairingSessionId));
+    expect(afterReload.macVerified).toBe(false);
+    await expect(run(reloaded.approve(started.pairingSessionId, valid.summary!))).rejects.toThrow(
+      'e2ee_pairing_mac_invalid'
+    );
+    expect(f.sent).toEqual([]);
+    expect(f.mailbox).toEqual([]);
   } finally {
     await f.close();
   }

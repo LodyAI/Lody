@@ -1,7 +1,12 @@
+import { randomBytes } from 'node:crypto'
 import { Cause, Data, Effect, Exit, Result } from 'effect'
 import { decodeRecord, deviceIdOf, evidenceKeyBundle } from '@lody/e2ee-core/protocol'
 import { LocalE2eeRecoveryFailureSchema } from '@lody/shared/e2ee-local-pairing'
-import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing'
+import {
+  encodeRemoteMachineCommandPayload,
+  normalizeHttpsOrigin,
+  verifyRemoteMachineClaimMacV1
+} from '@lody/shared/e2ee-remote-pairing'
 import type { E2eeRefreshOptions } from '@lody/platform'
 import type { CliService } from './cli-service'
 import type { desktopE2eeCloudClient, withDesktopE2eeAccount } from './e2ee-account-runtime'
@@ -139,6 +144,29 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
     return { cli, machineId }
   })
 
+  const remoteClaimSecrets = new Map<string, { secret: Uint8Array; genesisHash: string }>()
+  const remoteSecretKey = (workspaceId: string, pairingSessionId: string) =>
+    `${workspaceId}:${pairingSessionId}`
+  const clearRemoteClaimSecret = (workspaceId: string, pairingSessionId: string) => {
+    const key = remoteSecretKey(workspaceId, pairingSessionId)
+    remoteClaimSecrets.get(key)?.secret.fill(0)
+    remoteClaimSecrets.delete(key)
+  }
+  const getOrCreateRemoteClaimSecret = (
+    workspaceId: string,
+    pairingSessionId: string,
+    genesisHash: string
+  ) => {
+    const key = remoteSecretKey(workspaceId, pairingSessionId)
+    let entry = remoteClaimSecrets.get(key)
+    if (!entry || entry.genesisHash !== genesisHash) {
+      entry?.secret.fill(0)
+      entry = { secret: new Uint8Array(randomBytes(32)), genesisHash }
+      remoteClaimSecrets.set(key, entry)
+    }
+    return entry
+  }
+
   const beginRemoteMachineEffect = (workspaceId: string, id: number) =>
     Effect.gen(function* () {
       const rawEndpoints = ports.remoteMachineEndpoints()
@@ -156,15 +184,24 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
           return { credential, offer, accountId: owner.accountId }
         })
       )
+      const claimEntry = getOrCreateRemoteClaimSecret(
+        workspaceId,
+        state.offer.pairingSessionId,
+        state.offer.genesisHash
+      )
       const cloud = yield* cloudOf(state.accountId)
       const status = yield* cloud.client.machineBegin({
         workspaceId,
         credential: state.credential,
         offer: state.offer
       })
+      const encoded = encodeRemoteMachineCommandPayload(
+        state.offer,
+        Buffer.from(claimEntry.secret).toString('hex')
+      )
       return {
         ...status,
-        command: `lody machine pair --offer ${Buffer.from(JSON.stringify(state.offer)).toString('base64url')}`
+        command: `lody machine pair --offer ${encoded}`
       }
     })
   const inspectRemoteMachineEffect = (workspaceId: string, pairingSessionId: string, id: number) =>
@@ -178,14 +215,34 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       })
       if (status.pairingSessionId !== pairingSessionId)
         return yield* Effect.fail(new Error('e2ee_conflict'))
+      if (['cancelled', 'expired', 'conflict', 'ready'].includes(status.status)) {
+        clearRemoteClaimSecret(workspaceId, pairingSessionId)
+      }
       const material = status.material
+      let macVerified = false
+      if (material && REMOTE_STAGED.includes(status.status)) {
+        const entry = remoteClaimSecrets.get(remoteSecretKey(workspaceId, pairingSessionId))
+        if (entry && status.claimMac) {
+          macVerified = yield* promised(() =>
+            verifyRemoteMachineClaimMacV1({
+              claimSecret: Buffer.from(entry.secret).toString('hex'),
+              pairingSessionId,
+              genesisHash: entry.genesisHash,
+              material,
+              claimMac: status.claimMac!
+            })
+          )
+        }
+      }
       const summary =
-        material && REMOTE_STAGED.includes(status.status)
+        material &&
+        REMOTE_STAGED.includes(status.status) &&
+        (macVerified || status.status === 'ready')
           ? yield* same(access.accountId, workspaceId, id, (owner) =>
               owner.host.stageRemoteMachine(workspaceId, pairingSessionId, material)
             )
           : null
-      return { ...status, summary }
+      return { ...status, summary, macVerified }
     })
   const approveRemoteMachineEffect = (
     workspaceId: string,
@@ -195,8 +252,10 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
   ) =>
     Effect.gen(function* () {
       const current = yield* inspectRemoteMachineEffect(workspaceId, pairingSessionId, id)
-      if (current.summary !== summary || !REMOTE_STAGED.includes(current.status))
+      if (!REMOTE_STAGED.includes(current.status))
         return yield* Effect.fail(new Error('e2ee_conflict'))
+      if (!current.macVerified) return yield* Effect.fail(publicError('e2ee_pairing_mac_invalid'))
+      if (current.summary !== summary) return yield* Effect.fail(new Error('e2ee_conflict'))
       yield* appendWriterPrefix(workspaceId, id)
       const pending = yield* opened(workspaceId, id, (owner) =>
         Effect.map(
@@ -241,6 +300,7 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
     })
   const cancelRemoteMachineEffect = (workspaceId: string, pairingSessionId: string, id: number) =>
     Effect.gen(function* () {
+      clearRemoteClaimSecret(workspaceId, pairingSessionId)
       const access = yield* credentialOf(workspaceId, id)
       const cloud = yield* cloudOf(access.accountId)
       const result = yield* cloud.client.machineCancel({

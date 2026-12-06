@@ -2,9 +2,10 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { Data, Effect, Result } from 'effect';
 import {
   RemoteMachineStatusV2Schema,
+  remoteMachineClaimMacV1,
   remoteMachineSummaryV2,
-  verifyRemoteMachineOfferV2,
-  type RemoteMachineOfferV2,
+  verifyRemoteMachineCommandV2,
+  type RemoteMachineCommandV2,
 } from '@lody/shared/e2ee-remote-pairing';
 import { LocalE2eePrepareResponseV2Schema } from '@lody/shared/e2ee-local-pairing';
 import { isTransientHttpStatus, isTransportInterruption } from '../cloud-e2ee-errors';
@@ -134,7 +135,7 @@ const retryBounded = <A>(
  * are a current personal device of the member, and the checkpoint pin, are checked against the
  * history this machine verifies from the genesis hash once it is admitted.
  */
-export async function decodeRemoteMachineOffer(encoded: string): Promise<RemoteMachineOfferV2> {
+export async function decodeRemoteMachineOffer(encoded: string): Promise<RemoteMachineCommandV2> {
   if (encoded.length > 32768 || !/^[A-Za-z0-9_-]+$/.test(encoded))
     throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command' });
   let input: unknown;
@@ -143,7 +144,7 @@ export async function decodeRemoteMachineOffer(encoded: string): Promise<RemoteM
   } catch (cause) {
     throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command', cause });
   }
-  const offer = await Effect.runPromise(verifyRemoteMachineOfferV2(input));
+  const offer = await Effect.runPromise(verifyRemoteMachineCommandV2(input));
   if (!offer) throw new FatalPairingError({ code: 'e2ee_pairing_invalid_command' });
   return offer;
 }
@@ -191,12 +192,21 @@ export async function pairRemoteMachineLegacy(options: {
     type: 'prepare',
   });
   const summary = await remoteMachineSummaryV2(offer, material);
+  const claimMac = offer.claimSecret
+    ? await remoteMachineClaimMacV1({
+        claimSecret: offer.claimSecret,
+        pairingSessionId: offer.pairingSessionId,
+        genesisHash: offer.genesisHash,
+        material,
+      })
+    : undefined;
   options.show({ summary, protection: material.protection, status: 'connecting' });
   const body = JSON.stringify({
     workspaceId: offer.workspaceId,
     pairingSessionId: offer.pairingSessionId,
     token: offer.token,
     material,
+    ...(claimMac ? { claimMac } : {}),
   });
 
   return Effect.runPromise(
