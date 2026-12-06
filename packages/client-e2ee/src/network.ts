@@ -334,8 +334,8 @@ export function makePersonalCloudNetwork(
   const inlineMailboxPut = makeInlineMailboxPut();
   const inlineMailboxFetch = makeInlineMailboxFetch();
   const batchMailboxStatus = makeBatchMailboxStatus();
-  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 1000 });
-  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 200 });
+  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 5_000 });
+  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 5_000 });
   const selfRecipients = new Map<string, string>();
   const inlineStageGroup = makeInlineStageGroup();
   const inlineMailboxReads = new Map<string, string>();
@@ -915,17 +915,21 @@ export function makePersonalCloudNetwork(
     return {
       put: (id, frame) => {
         const frameHex = hex(frame);
-        return Effect.suspend(() => {
-          selfStatusCache.invalidateAccess(device);
-          withinRoundCache.invalidateAccess(device);
-          return boundRequest(
+        return Effect.suspend(() =>
+          boundRequest(
             () =>
               inlineMailboxPut({ ...device, id, frameHex }, (args) =>
                 client.mutation(api.e2eeMailbox.put, args)
               ),
             z.union([z.null(), z.object({ frameHex: bytes(2048), slot: mailboxStatus })])
-          );
-        }).pipe(
+          )
+        ).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              selfStatusCache.invalidateAccess(device);
+              withinRoundCache.invalidateAccess(device);
+            })
+          ),
           Effect.tap((receipt) =>
             Effect.sync(() => {
               if (receipt !== null) {
@@ -1015,12 +1019,10 @@ export function makePersonalCloudNetwork(
           return Effect.tryPromise({
             try: (signal) => {
               if (signal.aborted) return Promise.reject(failure('unavailable'));
-              let usedSingle = false;
               const promise = batchMailboxStatus(
                 { ...device, slot: captured },
                 {
                   single: async (args) => {
-                    usedSingle = true;
                     const exit = await Effect.runPromiseExit(
                       boundRequest(() => client.query(api.e2eeMailbox.status, args), mailboxStatus)
                     );
@@ -1048,12 +1050,10 @@ export function makePersonalCloudNetwork(
                   },
                 }
               ).then((value) => {
-                if (usedSingle) {
-                  if (captured.recipient === selfRecipients.get(credential)) {
-                    selfStatusCache.set(device, value);
-                  } else {
-                    withinRoundCache.set(device, value);
-                  }
+                if (captured.recipient === selfRecipients.get(credential)) {
+                  selfStatusCache.set(device, value);
+                } else {
+                  withinRoundCache.set(device, value);
                 }
                 return value;
               });

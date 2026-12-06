@@ -1697,4 +1697,41 @@ describe('checkpoint joins for member invitations and account pairing', () => {
     // Forward probe must find record 261 without scanning back to checkpoint 129.
     expect(requestedStarts).not.toContain(129);
   }, 60_000);
+
+  it('deduplicates readRecords across joinWorkspaceFromAdmission and skips redundant trailing probe at tip', async () => {
+    const f = await buildCheckpointedLedger();
+    const snapshots = new Map<string, Uint8Array>([
+      [toHex(f.stateDigest.toBytes()), f.snapshotBytes],
+    ]);
+    const calls: Array<{ fromIndex: number; limit: number }> = [];
+    const source = LedgerJoinSource.of({
+      readRecords: (fromIndex, limit) => {
+        calls.push({ fromIndex, limit });
+        const slice = f.records.slice(fromIndex, Math.min(f.records.length, fromIndex + limit));
+        return Effect.succeed({
+          records: slice.map((r) => new Uint8Array(r)),
+          tip: { length: f.records.length, head: f.view.head },
+          nextOffset: `offset/${fromIndex + slice.length}`,
+        });
+      },
+      readSnapshot: (digest) => {
+        const bytes = snapshots.get(toHex(digest.toBytes()));
+        return bytes ? Effect.succeed(new Uint8Array(bytes)) : Effect.fail(new LedgerLogError({}));
+      },
+    });
+
+    const joined = await Effect.runPromise(
+      joinWorkspaceFromAdmission({
+        genesis: f.genesis,
+        admissionRecordHash: hashRecordBytes(f.admissionRecord),
+      }).pipe(Effect.provide(Layer.succeed(LedgerJoinSource, source)))
+    );
+
+    expect(joined.view.length).toBe(f.records.length);
+    expect(joined.view.head.equals(f.view.head)).toBe(true);
+    expect(calls).toEqual([
+      { fromIndex: 0, limit: 1 },
+      { fromIndex: 129, limit: f.records.length - 129 },
+    ]);
+  });
 });
