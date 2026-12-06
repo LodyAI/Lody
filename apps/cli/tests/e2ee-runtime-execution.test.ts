@@ -4868,10 +4868,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           expect(verifiedCallbacks).toBeGreaterThan(countAfterBootstrap);
 
           const genesisHex = hex(fixture.genesis.toBytes());
-          const journal = lazyExecutionJournal(
-            join(directory, 'backfill-p1.sqlite'),
-            () => io.wall
-          );
           const seenRequests: Array<{ fromIndex?: number; limit?: number; cursor?: string }> = [];
           let failPageTwo = true;
           const backfill = makeSegmentedBeforeAnchorBackfill({
@@ -4879,7 +4875,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             genesisHex,
             credential: fixture.credential,
             ledger: () => trackedRuntime.executionLedger(),
-            forkJournal: journal,
             pageLimit: 1,
             getHistory: async (input) => {
               seenRequests.push({
@@ -4951,7 +4946,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             genesisHex,
             credential: fixture.credential,
             ledger: () => trackedRuntime.executionLedger(),
-            forkJournal: journal,
             getHistory: async (input) => {
               defaultLimitRequests.push({
                 ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
@@ -4982,7 +4976,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             genesisHex,
             credential: fixture.credential,
             ledger: () => trackedRuntime.executionLedger(),
-            forkJournal: journal,
             pageLimit: 1,
             getHistory: async (input) =>
               input.cursor === 'bad-overlap'
@@ -5029,7 +5022,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
                     : view
                 )
               ),
-            forkJournal: journal,
             getHistory: async () => ({
               workspaceId: 'workspace',
               genesisHash: genesisHex,

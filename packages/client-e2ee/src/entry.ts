@@ -834,6 +834,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       prepareDispatch: (id, ...args) => call(id, 'prepareDispatch', [id, ...args]),
       // Encrypted schedules saved from this host carry its own signed declaration.
       signScheduleDeclaration: (id, ...args) => call(id, 'signScheduleDeclaration', [id, ...args]),
+      signForkClaimResolution: (id, ...args) => call(id, 'signForkClaimResolution', [id, ...args]),
       acceptDispatchResponse: (id, ...args) => call(id, 'acceptDispatchResponse', [id, ...args]),
       prepareFeatureRpc: (id, ...args) => call(id, 'prepareFeatureRpc', [id, ...args]),
       // Machine sharing is the shared host every Web/mobile runtime carries; the facade
@@ -846,6 +847,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       updateKeys: (id) => call(id, 'updateKeys', [id]),
       revokeDevice: (id, device, confirmation) =>
         call(id, 'revokeDevice', [id, device, confirmation]),
+      revokeDeviceAndRotate: (id, device) => call(id, 'revokeDeviceAndRotate', [id, device]),
       removeMember: (id, member) => call(id, 'removeMember', [id, member]),
       setMemberRole: (id, member, role) => call(id, 'setMemberRole', [id, member, role]),
       // Team management on the portable runtime (admin side). The member relay port is
