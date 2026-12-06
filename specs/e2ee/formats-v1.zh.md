@@ -1169,7 +1169,7 @@ PairingApprovalRowV2 = [
 
 ### 19.3 会话分享投递 v2
 
-- **公钥**：`2,432` 位小写 hex（`1,216 B` X-Wing 公钥），过渡期内与 RSA-2048 SPKI 公钥并列发送。双公钥分享请求以及托管端签发的自动化和预览请求中的 v2 `responseKey`，均须等托管端支持 v2 后才开始发送；在客户端由 `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2` 控制（当前默认关闭，关闭时分享请求只发 RSA，托管端签发的自动化与预览请求继续使用 v1 `responseKey`）。
+- **公钥**：`2,432` 位小写 hex（`1,216 B` X-Wing 公钥），过渡期内与 RSA-2048 SPKI 公钥并列发送。双公钥分享请求以及托管端签发的自动化和预览请求中的 v2 `responseKey` 在客户端由 `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2` 控制（托管端支持 v2 上线后默认开启；未宣告 `rpcSecretV2` 的旧机器与旧客户端分享投递继续回退到 v1）。
 - **信封**（JSON）：
   ```json
   {

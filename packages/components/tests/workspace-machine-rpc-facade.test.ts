@@ -1351,6 +1351,8 @@ describe('rpc-secret version selection in the facade', () => {
   const keyType = (key: unknown) => (key as { type: string }).type;
 
   it.each([
+    { caps: { rpcSecretV2: 1 }, hosted: undefined, expected: 'rpc-secret-public-key-v2' },
+    { caps: {}, hosted: undefined, expected: 'rpc-secret-public-key-v1' },
     { caps: { rpcSecretV2: 1 }, hosted: true, expected: 'rpc-secret-public-key-v2' },
     { caps: { rpcSecretV2: 1 }, hosted: false, expected: 'rpc-secret-public-key-v1' },
     { caps: {}, hosted: true, expected: 'rpc-secret-public-key-v1' },
@@ -1374,7 +1376,7 @@ describe('rpc-secret version selection in the facade', () => {
       const facade = createWorkspaceMachineRpcFacade({
         workspaceId,
         getSessionToken: () => 'signed-in-user',
-        hostedBackendAcceptsRpcSecretV2: hosted,
+        ...(hosted !== undefined ? { hostedBackendAcceptsRpcSecretV2: hosted } : {}),
         getMachineProtocolCapabilities: async () => ({
           ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
           rpcSecretV2: 0,
