@@ -1,557 +1,334 @@
-import {
-  forwardRef,
-  useCallback,
-  useEffect,
-  useImperativeHandle,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from 'react';
-import {
-  IosSimulatorExteriorSchema,
-  IOS_SIMULATOR_BEZEL_MAX_BYTES,
-  isIosSimulatorBezelPng,
-  type IosSimulatorExterior,
-  type DevicePreviewControl as IosSimulatorDeviceControl,
-} from '@lody/shared';
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import type { DevicePreviewControl, IosSimulatorExterior } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
-import {
-  IOS_SIMULATOR_VIEWER_INIT,
-  IOS_SIMULATOR_VIEWER_VISIBILITY,
-  getIosSimulatorAspectRatio,
-  parseIosSimulatorViewerState,
-  parseIosSimulatorViewerDiagnostics,
-} from '@/lib/ios-simulator/ios-simulator-model';
-import {
-  IOS_SIMULATOR_CAPTURE_TIMEOUT_MS,
-  IOS_SIMULATOR_CONTROL_TIMEOUT_MS,
-  IOS_SIMULATOR_VIEWER_CONTROL,
-  parseIosSimulatorControlResult,
-  type IosSimulatorControlResult,
-  IOS_SIMULATOR_VIEWER_CAPTURE,
-  parseIosSimulatorCaptureResult,
-  type IosSimulatorCaptureResult,
-} from '@/lib/ios-simulator/ios-simulator-controls';
-import type {
-  IosSimulatorButtonName,
-  IosSimulatorHardware,
-  IosSimulatorHardwareButton,
-  IosSimulatorQuarterTurns,
-} from '@/lib/ios-simulator/ios-simulator-hardware';
-import type {
-  IosSimulatorViewerState,
-  IosSimulatorViewerDiagnostics,
-} from '@/lib/ios-simulator/ios-simulator-types';
-import {
-  acquireDevicePreviewFrame,
-  releaseDevicePreviewFrame,
-  supportsDevicePreviewFrameCache,
-  type DevicePreviewFrameEntry,
-} from './device-preview-cache';
-import { IosSimulatorDeviceFrame } from './ios-simulator-device-frame';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, duration, space } from '@lody/ui/tokens/scales.stylex';
+import * as M from '@/lib/ios-simulator/ios-simulator-model';
+import * as cache from './device-preview-cache';
 
-const styles = stylex.create({
-  frameHost: {
-    display: 'block',
-    width: '100%',
-    height: '100%',
+const s = stylex.create({
+  fill: { display: 'block', width: '100%', height: '100%', borderWidth: 0 },
+  noSel: { userSelect: 'none', WebkitUserSelect: 'none', WebkitTouchCallout: 'none' },
+  stage: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexGrow: 1,
+    minHeight: 0,
+    minWidth: 0,
+    padding: space[4],
+    containerType: 'size',
   },
-  frame: {
-    display: 'block',
-    width: '100%',
-    height: '100%',
-    borderWidth: 0,
-    userSelect: 'none',
-    WebkitUserSelect: 'none',
-    WebkitTouchCallout: 'none',
-  },
+  fs: { backgroundColor: colors.background, padding: space[6] },
+  dev: { position: 'relative', flexShrink: 0, containerType: 'size' },
+  abs: { position: 'absolute' },
+  chassis: { left: '50%', top: '50%', pointerEvents: 'none', transitionProperty: 'transform', transitionDuration: duration.slow },
+  scr: { overflow: 'hidden', backgroundColor: colors.background, cornerShape: corner.round },
+  alone: { boxShadow: shadow.card },
+  trans: { backgroundColor: 'transparent' },
+  btn: { padding: 0, margin: 0, border: 0, backgroundColor: 'transparent', pointerEvents: 'auto', cursor: 'pointer' },
+});
+const pct = (n: number) => `${n * 100}%`;
+
+type FrameProps = {
+  exterior?: { geometry: IosSimulatorExterior; imageUrl: string };
+  screenAspect: number;
+  turns: M.SimTurns;
+  bezel: boolean;
+  fullscreen?: boolean;
+  onPress?: (b: M.SimButton) => void;
+  isPressAvailable?: (b: M.SimButton) => boolean;
+  buttonLabel?: (b: M.SimButton) => string;
+  children: ReactNode;
+};
+
+export const IosSimulatorDeviceFrame = forwardRef<HTMLDivElement, FrameProps>(function IosSimulatorDeviceFrame(p, ref) {
+  const { turns, bezel, onPress, buttonLabel, children } = p;
+  const native = bezel ? p.exterior : undefined;
+  const g = native
+    ? M.getIosSimulatorExteriorGeometry(native.geometry, turns)
+    : { width: p.screenAspect, height: 1, screen: { left: 0, top: 0, right: 0, bottom: 0 }, portrait: { width: p.screenAspect, height: 1 } };
+  const sw = turns % 2 === 1;
+  const { width: pw, height: ph } = g.portrait;
+  return (
+    <div ref={ref} {...stylex.props(s.stage, s.noSel, p.fullscreen && s.fs)} data-testid="ios-simulator-viewer">
+      <div
+        {...stylex.props(s.dev)}
+        style={{ width: `min(100cqw, calc(100cqh * ${g.width / g.height}))`, aspectRatio: `${g.width} / ${g.height}` }}
+        data-testid="ios-simulator-device"
+        data-turns={turns}
+        data-bezel={bezel ? 'on' : 'off'}
+      >
+        {native && (
+          <div
+            {...stylex.props(s.abs, s.chassis)}
+            style={{ width: sw ? '100cqh' : '100cqw', height: sw ? '100cqw' : '100cqh', transform: `translate(-50%, -50%) rotate(${turns * 90}deg)` }}
+            aria-hidden={!onPress}
+          >
+            <img {...stylex.props(s.abs, s.fill, s.noSel)} style={{ inset: 0, pointerEvents: 'none' }} src={native.imageUrl} alt="" draggable={false} />
+            {native.geometry.buttons.map((b, i) => (
+              <button
+                key={i}
+                type="button"
+                {...stylex.props(s.abs, s.btn)}
+                style={{ left: pct(b.x / pw), top: pct(b.y / ph), width: pct(b.width / pw), height: pct(b.height / ph) }}
+                aria-label={buttonLabel?.(b.button) ?? b.button}
+                disabled={!onPress || !(p.isPressAvailable?.(b.button) ?? true)}
+                data-hardware-button={b.button}
+                onClick={() => onPress?.(b.button)}
+              />
+            ))}
+          </div>
+        )}
+        <div
+          {...stylex.props(s.abs, s.scr, native ? s.trans : s.alone)}
+          style={{
+            left: pct(g.screen.left / g.width),
+            right: pct(g.screen.right / g.width),
+            top: pct(g.screen.top / g.height),
+            bottom: pct(g.screen.bottom / g.height),
+            borderRadius: native ? `calc(100cqw * ${native.geometry.screen.radius / g.width})` : 0,
+          }}
+        >
+          {children}
+        </div>
+      </div>
+    </div>
+  );
 });
 
 export type IosSimulatorViewerHandle = {
-  /** Asks the viewer for the pixels it is showing now. Never rejects. */
-  capture: () => Promise<IosSimulatorCaptureResult>;
-  control: (control: IosSimulatorDeviceControl) => Promise<IosSimulatorControlResult>;
+  capture: () => Promise<NonNullable<ReturnType<typeof M.parseIosSimulatorCaptureResult>>>;
+  control: (c: DevicePreviewControl) => Promise<NonNullable<ReturnType<typeof M.parseIosSimulatorControlResult>>>;
   toggleFullscreen: () => void;
 };
-
-export type IosSimulatorViewerProps = {
-  /** Cache key used to keep the live viewer iframe alive across session switches. */
+type ViewerProps = {
   cacheKey?: string;
   viewerUrl: string;
-  /** Exact origin of `viewerUrl`, already checked not to be the app's own. */
   viewerOrigin: string;
   operationId: string;
   title: string;
-  hardware: IosSimulatorHardware;
-  turns: IosSimulatorQuarterTurns;
+  family?: M.SimFamily;
+  turns: M.SimTurns;
   bezel: boolean;
-  /** Mobile keeps the hardware upright while the guest interface changes orientation. */
   rotateWithDevice?: boolean;
-  /** The panel is on screen. Combined with the document's own visibility. */
   visible: boolean;
-  /** True when the viewer stream has already painted a frame (e.g. resumed from cache). */
   alreadyReady?: boolean;
-  onStateChange: (
-    state: IosSimulatorViewerState,
-    diagnostics?: IosSimulatorViewerDiagnostics | null
-  ) => void;
-  /** The stream's shape changed, e.g. after the device turned. */
-  onRotationChange?: (turns: IosSimulatorQuarterTurns) => void;
-  onFullscreenChange?: (fullscreen: boolean) => void;
-  onPressButton?: (button: IosSimulatorButtonName) => void;
-  isPressAvailable?: (button: IosSimulatorButtonName) => boolean;
-  buttonLabel: (button: IosSimulatorHardwareButton) => string;
+  onStateChange: (s: M.SimViewerState, d?: M.SimDiagnostics | null) => void;
+  onRotationChange?: (turns: M.SimTurns) => void;
+  onFullscreenChange?: (fs: boolean) => void;
+  onPressButton?: (b: M.SimButton) => void;
+  isPressAvailable?: (b: M.SimButton) => boolean;
+  buttonLabel: (b: M.SimButton) => string;
 };
 
-function useDocumentVisible(): boolean {
-  const [visible, setVisible] = useState(
-    () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
-  );
-  useEffect(() => {
-    const update = () => setVisible(document.visibilityState !== 'hidden');
-    document.addEventListener('visibilitychange', update);
-    return () => document.removeEventListener('visibilitychange', update);
-  }, []);
-  return visible;
-}
+export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, ViewerProps>(function IosSimulatorViewer(p, ref) {
+  const rot = p.rotateWithDevice ?? true;
+  const stageRef = useRef<HTMLDivElement>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const r = useRef({
+    entry: null as cache.DevicePreviewFrameEntry | null,
+    port: null as MessagePort | null,
+    receive: (() => {}) as (e: MessageEvent) => void,
+    sentVis: null as boolean | null,
+    timer: undefined as ReturnType<typeof setTimeout> | undefined,
+    pending: new Set<() => void>(),
+    busy: false,
+    loaded: false,
+    docVis: true,
+    interVis: true,
+    rot,
+    p,
+  });
+  const [ui, setUi] = useState(() => ({
+    loaded: false,
+    exterior: undefined as cache.DevicePreviewExterior | undefined,
+    aspect: null as number | null,
+    fs: false,
+    docVis: typeof document === 'undefined' || document.visibilityState !== 'hidden',
+  }));
+  const interVis = p.visible && ui.docVis;
+  Object.assign(r.current, { p, loaded: ui.loaded, docVis: ui.docVis, interVis, rot });
 
-/**
- * The simulator's screen inside its device, fitted whole inside the panel. The
- * page inside is the machine's dedicated viewer, which draws frames and forwards
- * input itself; this frame sizes it and runs the handshake.
- *
- * After each load the panel sends `init` to the frame's exact origin, and from
- * then on accepts `state` and `capture-result` only from that frame's window,
- * that origin and that operation. Switching conversations or side-panel tabs
- * keeps the live stream alive in memory (via atomic `moveBefore` parking when
- * supported) until explicitly stopped or the browser document itself hides.
- */
-export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimulatorViewerProps>(
-  function IosSimulatorViewer(
-    {
-      cacheKey,
-      viewerUrl,
-      viewerOrigin,
-      operationId,
-      title,
-      hardware,
-      turns,
-      bezel,
-      rotateWithDevice = true,
-      visible,
-      alreadyReady = false,
-      onStateChange,
-      onRotationChange,
-      onFullscreenChange,
-      onPressButton,
-      isPressAvailable,
-      buttonLabel,
-    },
-    ref
-  ) {
-    const useCachedFrame = Boolean(cacheKey) && supportsDevicePreviewFrameCache();
-    const stageRef = useRef<HTMLDivElement>(null);
-    const hostRef = useRef<HTMLDivElement>(null);
-    const frameRef = useRef<HTMLIFrameElement | null>(null);
-    const cachedEntryRef = useRef<DevicePreviewFrameEntry | null>(null);
-    const parentPort = useRef<MessagePort | null>(null);
-    const receivePort = useRef<(event: MessageEvent) => void>(() => {});
-    const [loaded, setLoaded] = useState(false);
-    const loadedRef = useRef(false);
-    loadedRef.current = loaded;
-    const [exterior, setExterior] = useState<{
-      geometry: IosSimulatorExterior;
-      imageUrl: string;
-    }>();
-    const exteriorUrl = useRef<string | undefined>(undefined);
-    const [screenAspect, setScreenAspect] = useState<number | null>(null);
-    const [fullscreen, setFullscreen] = useState(false);
-    const firstFrameTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-    const sentVisibleRef = useRef<boolean | null>(null);
-    const documentVisible = useDocumentVisible();
-    const documentVisibleRef = useRef(documentVisible);
-    documentVisibleRef.current = documentVisible;
-    // Interactive controls & capture require the panel to be on screen AND the document visible.
-    const interactiveVisible = visible && documentVisible;
-    const interactiveVisibleRef = useRef(interactiveVisible);
-    interactiveVisibleRef.current = interactiveVisible;
-    const alreadyReadyRef = useRef(alreadyReady);
-    alreadyReadyRef.current = alreadyReady;
-    const onStateChangeRef = useRef(onStateChange);
-    onStateChangeRef.current = onStateChange;
-    const onRotationChangeRef = useRef(onRotationChange);
-    onRotationChangeRef.current = onRotationChange;
-    const onFullscreenChangeRef = useRef(onFullscreenChange);
-    onFullscreenChangeRef.current = onFullscreenChange;
+  const post = (msg: Record<string, unknown>) =>
+    r.current.port ? r.current.port.postMessage(msg) : r.current.entry?.iframe.contentWindow?.postMessage(msg, r.current.p.viewerOrigin);
+  const bindPort = (port: MessagePort) => {
+    r.current.port = port;
+    port.onmessage = (e) => r.current.port === port && r.current.receive(e);
+  };
 
-    const pendingReplies = useRef(new Set<() => void>());
-    const controlPending = useRef(false);
-
-    const handleLoad = useCallback(() => {
-      for (const cancel of [...pendingReplies.current]) cancel();
-      const targetVisible = documentVisibleRef.current;
-      sentVisibleRef.current = targetVisible;
-      parentPort.current?.close();
-      parentPort.current = null;
-      const frameWindow = frameRef.current?.contentWindow;
-      if (!frameWindow) return;
-      const init = {
-        type: IOS_SIMULATOR_VIEWER_INIT,
-        operationId,
-        visible: targetVisible,
-        rotateWithDevice,
-      };
-      // file:// has no addressable origin. The port is delivered only to this
-      // viewer's exact origin and dies with this document's navigation/unmount.
-      // Electron reports file:// here but serializes message origins as null.
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    if (!host) return undefined;
+    const { entry, reused } = cache.acquireDevicePreviewFrame({
+      key: p.cacheKey,
+      host,
+      viewerUrl: p.viewerUrl,
+      viewerOrigin: p.viewerOrigin,
+      operationId: p.operationId,
+      title: r.current.p.title,
+      cls: stylex.props(s.fill, s.noSel).className,
+    });
+    r.current.entry = entry;
+    const onLoad = () => {
+      for (const cancel of [...r.current.pending]) cancel();
+      const visible = r.current.docVis;
+      r.current.sentVis = visible;
+      r.current.port?.close();
+      r.current.port = null;
+      const win = entry.iframe.contentWindow;
+      if (!win) return;
+      const init = { type: `${M.VIEWER_MSG}init`, operationId: p.operationId, visible, rotateWithDevice: r.current.rot };
       if (window.location.protocol === 'file:' || window.origin === 'null') {
-        const channel = new MessageChannel();
-        parentPort.current = channel.port1;
-        channel.port1.onmessage = (event) => {
-          if (parentPort.current === channel.port1) receivePort.current(event);
-        };
-        frameWindow.postMessage(init, viewerOrigin, [channel.port2]);
-      } else frameWindow.postMessage(init, viewerOrigin);
-      loadedRef.current = true;
-      if (cachedEntryRef.current) {
-        cachedEntryRef.current.loaded = true;
-        cachedEntryRef.current.parentPort = parentPort.current;
-        cachedEntryRef.current.sentVisible = targetVisible;
+        const ch = new MessageChannel();
+        bindPort(ch.port1);
+        win.postMessage(init, p.viewerOrigin, [ch.port2]);
+      } else win.postMessage(init, p.viewerOrigin);
+      Object.assign(entry, { loaded: true, parentPort: r.current.port, sentVisible: visible });
+      r.current.loaded = true;
+      setUi((u) => ({ ...u, loaded: true }));
+    };
+    entry.iframe.addEventListener('load', onLoad);
+    if (reused && entry.parentPort) bindPort(entry.parentPort);
+    else r.current.port = null;
+    Object.assign(r.current, { sentVis: reused ? entry.sentVisible : null, loaded: reused });
+    setUi((u) => ({ ...u, loaded: reused, aspect: reused ? entry.screenAspect : null, exterior: reused ? entry.exterior : undefined }));
+    return () => {
+      entry.iframe.removeEventListener('load', onLoad);
+      for (const cancel of [...r.current.pending]) cancel();
+      Object.assign(entry, { parentPort: r.current.port, sentVisible: r.current.sentVis, loaded: r.current.loaded });
+      cache.releaseDevicePreviewFrame(p.cacheKey, entry);
+      Object.assign(r.current, { port: null, entry: null, loaded: false });
+    };
+  }, [p.cacheKey, p.operationId, p.viewerOrigin, p.viewerUrl]);
+
+  useEffect(() => {
+    const onVis = () => setUi((u) => ({ ...u, docVis: document.visibilityState !== 'hidden' }));
+    const onFs = () => {
+      const fs = Boolean(stageRef.current) && document.fullscreenElement === stageRef.current;
+      setUi((u) => ({ ...u, fs }));
+      r.current.p.onFullscreenChange?.(fs);
+    };
+    const receive = (e: MessageEvent) => {
+      const ext = M.matchViewerMessage(e.data, 'exterior', p.operationId);
+      if (ext) {
+        const next = cache.parseExteriorObjectUrl(ext.geometry, ext.png);
+        if (!next) return;
+        if (r.current.entry?.exterior) URL.revokeObjectURL(r.current.entry.exterior.imageUrl);
+        if (r.current.entry) r.current.entry.exterior = next;
+        return setUi((u) => ({ ...u, exterior: next }));
       }
-      setLoaded(true);
-    }, [operationId, rotateWithDevice, viewerOrigin]);
-
-    const handleLoadRef = useRef(handleLoad);
-    handleLoadRef.current = handleLoad;
-
-    useLayoutEffect(() => {
-      if (!useCachedFrame || !cacheKey) return undefined;
-      const host = hostRef.current;
-      if (!host) return undefined;
-      const frameClassName = stylex.props(styles.frame).className;
-      const { entry, reused } = acquireDevicePreviewFrame({
-        cacheKey,
-        viewerUrl,
-        viewerOrigin,
-        operationId,
-        title,
-        frameClassName,
-        host,
-      });
-      cachedEntryRef.current = entry;
-      frameRef.current = entry.iframe;
-      const onFrameLoad = () => handleLoadRef.current();
-      entry.iframe.addEventListener('load', onFrameLoad);
-      if (reused) {
-        parentPort.current = entry.parentPort;
-        if (entry.parentPort) {
-          const port = entry.parentPort;
-          port.onmessage = (event) => {
-            if (parentPort.current === port) receivePort.current(event);
-          };
-        }
-        sentVisibleRef.current = entry.sentVisible;
-        loadedRef.current = true;
-        setLoaded(true);
-        if (entry.screenAspect !== null) setScreenAspect(entry.screenAspect);
-        if (entry.exterior) {
-          exteriorUrl.current = entry.exterior.imageUrl;
-          setExterior(entry.exterior);
-        }
-      } else {
-        parentPort.current = null;
-        sentVisibleRef.current = null;
-        loadedRef.current = false;
-        setLoaded(false);
-        setScreenAspect(null);
-        setExterior(undefined);
-        exteriorUrl.current = undefined;
+      const state = M.parseIosSimulatorViewerState(e.data, p.operationId);
+      if (!state) return;
+      if (state !== 'connecting') clearTimeout(r.current.timer);
+      const { width: w, height: h, rotation } = e.data;
+      if (state === 'ready' && Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+        if (r.current.entry) r.current.entry.screenAspect = w / h;
+        setUi((u) => ({ ...u, aspect: w / h }));
+        if (rotation === 0 || rotation === 90 || rotation === 180 || rotation === 270)
+          r.current.p.onRotationChange?.((rotation / 90) as M.SimTurns);
       }
+      r.current.p.onStateChange(state, M.parseIosSimulatorViewerDiagnostics(e.data));
+    };
+    r.current.receive = receive;
+    const onWin = (e: MessageEvent) =>
+      !r.current.port && e.source === r.current.entry?.iframe.contentWindow && e.origin === p.viewerOrigin && receive(e);
+    document.addEventListener('visibilitychange', onVis);
+    document.addEventListener('fullscreenchange', onFs);
+    window.addEventListener('message', onWin);
+    return () => {
+      r.current.receive = () => {};
+      document.removeEventListener('visibilitychange', onVis);
+      document.removeEventListener('fullscreenchange', onFs);
+      window.removeEventListener('message', onWin);
+    };
+  }, [p.operationId, p.viewerOrigin]);
 
-      return () => {
-        entry.iframe.removeEventListener('load', onFrameLoad);
-        for (const cancel of [...pendingReplies.current]) cancel();
-        entry.parentPort = parentPort.current;
-        entry.sentVisible = sentVisibleRef.current;
-        entry.loaded = loadedRef.current;
-        const parked = releaseDevicePreviewFrame(cacheKey, entry.iframe);
-        if (!parked) {
-          parentPort.current?.close();
-          if (exteriorUrl.current) URL.revokeObjectURL(exteriorUrl.current);
-        }
-        parentPort.current = null;
-        exteriorUrl.current = undefined;
-        cachedEntryRef.current = null;
-        frameRef.current = null;
-        loadedRef.current = false;
+  useEffect(() => {
+    if (r.current.entry) r.current.entry.iframe.title = p.title;
+    if (ui.loaded && r.current.sentVis !== ui.docVis) {
+      r.current.sentVis = ui.docVis;
+      if (r.current.entry) r.current.entry.sentVisible = ui.docVis;
+      post({ type: `${M.VIEWER_MSG}visibility`, operationId: p.operationId, visible: ui.docVis });
+    }
+  }, [p.title, ui.docVis, ui.loaded, p.operationId]);
+
+  useEffect(() => {
+    if (!interVis || r.current.p.alreadyReady) return undefined;
+    r.current.timer = setTimeout(() => r.current.p.onStateChange('error'), 25_000);
+    return () => clearTimeout(r.current.timer);
+  }, [interVis, p.viewerUrl, p.operationId]);
+
+  const req = <R,>(suffix: string, payload: Record<string, unknown>, parse: (d: unknown, op: string, id: string) => R | null, ms: number) =>
+    new Promise<R | 'unavailable' | 'timeout'>((resolve) => {
+      const win = r.current.entry?.iframe.contentWindow;
+      if (!win || !r.current.loaded || !r.current.interVis) return resolve('unavailable');
+      const { port, p: cur } = r.current;
+      const requestId = crypto.randomUUID();
+      let done = false;
+      const finish = (res: R | 'unavailable' | 'timeout') => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        (port ?? window).removeEventListener('message', onMsg as EventListener);
+        r.current.pending.delete(cancel);
+        resolve(res);
       };
-    }, [cacheKey, operationId, title, useCachedFrame, viewerOrigin, viewerUrl]);
+      const onMsg = (e: MessageEvent) => {
+        if (port ? r.current.port !== port : e.source !== win || e.origin !== cur.viewerOrigin) return;
+        const res = parse(e.data, cur.operationId, requestId);
+        if (res !== null) finish(res);
+      };
+      const cancel = () => finish('unavailable');
+      r.current.pending.add(cancel);
+      const t = setTimeout(() => finish('timeout'), ms);
+      (port ?? window).addEventListener('message', onMsg as EventListener);
+      try {
+        post({ type: `${M.VIEWER_MSG}${suffix}`, operationId: cur.operationId, requestId, ...payload });
+      } catch {
+        finish('unavailable');
+      }
+    });
 
-    useEffect(
-      () => () => {
-        if (useCachedFrame) return;
-        if (exteriorUrl.current) URL.revokeObjectURL(exteriorUrl.current);
-        exteriorUrl.current = undefined;
+  useImperativeHandle(
+    ref,
+    () => ({
+      capture: async () => {
+        const res = await req('capture', {}, M.parseIosSimulatorCaptureResult, 10_000);
+        return typeof res === 'string' ? { ok: false, error: res } : res;
       },
-      [operationId, useCachedFrame, viewerUrl]
-    );
-
-    useEffect(() => {
-      const receive = (event: MessageEvent) => {
-        if (
-          event.data?.type === 'lody:ios-simulator:exterior' &&
-          event.data.operationId === operationId
-        ) {
-          const parsed = IosSimulatorExteriorSchema.safeParse(event.data.geometry);
-          const png: unknown = event.data.png;
-          if (
-            !parsed.success ||
-            !(png instanceof ArrayBuffer) ||
-            png.byteLength > IOS_SIMULATOR_BEZEL_MAX_BYTES ||
-            png.byteLength < 8
-          )
-            return;
-          if (!isIosSimulatorBezelPng(new Uint8Array(png), parsed.data)) return;
-          if (exteriorUrl.current) URL.revokeObjectURL(exteriorUrl.current);
-          const imageUrl = URL.createObjectURL(new Blob([png], { type: 'image/png' }));
-          exteriorUrl.current = imageUrl;
-          const nextExterior = { geometry: parsed.data, imageUrl };
-          if (cachedEntryRef.current) cachedEntryRef.current.exterior = nextExterior;
-          setExterior(nextExterior);
-          return;
-        }
-        const state = parseIosSimulatorViewerState(event.data, operationId);
-        if (!state) return;
-        if (state !== 'connecting') clearTimeout(firstFrameTimer.current);
-        const { width, height } = event.data;
-        if (
-          state === 'ready' &&
-          Number.isInteger(width) &&
-          Number.isInteger(height) &&
-          width > 0 &&
-          height > 0 &&
-          width <= 16384 &&
-          height <= 16384
-        ) {
-          const aspect = width / height;
-          if (cachedEntryRef.current) cachedEntryRef.current.screenAspect = aspect;
-          setScreenAspect(aspect);
-          const rotation: unknown = event.data.rotation;
-          if (rotation === 0 || rotation === 90 || rotation === 180 || rotation === 270) {
-            onRotationChangeRef.current?.(
-              rotation === 90 ? 1 : rotation === 180 ? 2 : rotation === 270 ? 3 : 0
-            );
-          }
-        }
-        onStateChangeRef.current(state, parseIosSimulatorViewerDiagnostics(event.data));
-      };
-      receivePort.current = receive;
-      const receiveWindow = (event: MessageEvent) => {
-        if (
-          parentPort.current ||
-          event.source !== frameRef.current?.contentWindow ||
-          event.origin !== viewerOrigin
-        )
-          return;
-        receive(event);
-      };
-      window.addEventListener('message', receiveWindow);
-      return () => {
-        receivePort.current = () => {};
-        window.removeEventListener('message', receiveWindow);
-      };
-    }, [operationId, viewerOrigin]);
-
-    // A failed iframe navigation may never send a state. Offer Restore instead of
-    // leaving a blank screen indefinitely, unless a resumed cached stream is
-    // already ready on screen.
-    useEffect(() => {
-      if (!interactiveVisible || alreadyReadyRef.current) return undefined;
-      firstFrameTimer.current = setTimeout(() => onStateChangeRef.current('error'), 25_000);
-      return () => clearTimeout(firstFrameTimer.current);
-    }, [interactiveVisible, viewerUrl, operationId]);
-
-    // A new address is a new document: it has to be greeted again.
-    const previousViewerUrlRef = useRef(viewerUrl);
-    useEffect(() => {
-      if (previousViewerUrlRef.current === viewerUrl) return;
-      previousViewerUrlRef.current = viewerUrl;
-      if (useCachedFrame) return;
-      setLoaded(false);
-      setScreenAspect(null);
-      setExterior(undefined);
-    }, [useCachedFrame, viewerUrl]);
-
-    // Keep the stream connected while switching conversations or side-panel tabs
-    // inside the app; only pause/resume the viewer when the browser/app document
-    // itself becomes hidden or visible again.
-    useEffect(() => {
-      if (!loaded || sentVisibleRef.current === documentVisible) return;
-      sentVisibleRef.current = documentVisible;
-      if (cachedEntryRef.current) cachedEntryRef.current.sentVisible = documentVisible;
-      const message = {
-        type: IOS_SIMULATOR_VIEWER_VISIBILITY,
-        operationId,
-        visible: documentVisible,
-      };
-      if (parentPort.current) parentPort.current.postMessage(message);
-      else frameRef.current?.contentWindow?.postMessage(message, viewerOrigin);
-    }, [documentVisible, loaded, operationId, viewerOrigin]);
-
-    useEffect(() => {
-      const update = () => {
-        const next = Boolean(stageRef.current) && document.fullscreenElement === stageRef.current;
-        setFullscreen(next);
-        onFullscreenChangeRef.current?.(next);
-      };
-      document.addEventListener('fullscreenchange', update);
-      return () => document.removeEventListener('fullscreenchange', update);
-    }, []);
-
-    useEffect(
-      () => () => {
-        if (useCachedFrame) return;
-        for (const cancel of [...pendingReplies.current]) cancel();
-        parentPort.current?.close();
-        parentPort.current = null;
-        loadedRef.current = false;
-      },
-      [operationId, useCachedFrame, viewerOrigin, viewerUrl]
-    );
-
-    const requestReply = useCallback(
-      <Result,>(
-        type: string,
-        payload: Record<string, unknown>,
-        parse: (data: unknown, operation: string, request: string) => Result | null,
-        unavailable: Result,
-        timeoutResult: Result,
-        timeoutMs: number
-      ) =>
-        new Promise<Result>((resolve) => {
-          const frameWindow = frameRef.current?.contentWindow;
-          if (!frameWindow || !loadedRef.current || !interactiveVisibleRef.current) {
-            resolve(unavailable);
-            return;
-          }
-          const port = parentPort.current;
-          const requestId = crypto.randomUUID();
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          let settled = false;
-          const receive = (event: MessageEvent) => {
-            if (
-              port
-                ? parentPort.current !== port
-                : event.source !== frameWindow || event.origin !== viewerOrigin
-            )
-              return;
-            const result = parse(event.data, operationId, requestId);
-            if (result !== null) finish(result);
-          };
-          const finish = (result: Result) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (port) port.removeEventListener('message', receive);
-            else window.removeEventListener('message', receive);
-            pendingReplies.current.delete(cancel);
-            resolve(result);
-          };
-          const cancel = () => finish(unavailable);
-          pendingReplies.current.add(cancel);
-          timer = setTimeout(() => finish(timeoutResult), timeoutMs);
-          if (port) port.addEventListener('message', receive);
-          else window.addEventListener('message', receive);
-          try {
-            const message = { type, operationId, requestId, ...payload };
-            if (port) port.postMessage(message);
-            else frameWindow.postMessage(message, viewerOrigin);
-          } catch {
-            finish(unavailable);
-          }
-        }),
-      [operationId, viewerOrigin]
-    );
-
-    const capture = useCallback(
-      () =>
-        requestReply<IosSimulatorCaptureResult>(
-          IOS_SIMULATOR_VIEWER_CAPTURE,
-          {},
-          parseIosSimulatorCaptureResult,
-          { ok: false, error: 'unavailable' },
-          { ok: false, error: 'timeout' },
-          IOS_SIMULATOR_CAPTURE_TIMEOUT_MS
-        ),
-      [requestReply]
-    );
-    const control = useCallback(
-      async (value: IosSimulatorDeviceControl): Promise<IosSimulatorControlResult> => {
-        if (controlPending.current) return { success: false, error: 'busy' };
-        controlPending.current = true;
+      control: async (control) => {
+        if (r.current.busy) return { success: false, error: 'busy' };
+        r.current.busy = true;
         try {
-          return await requestReply<IosSimulatorControlResult>(
-            IOS_SIMULATOR_VIEWER_CONTROL,
-            { control: value },
-            parseIosSimulatorControlResult,
-            { success: false, error: 'unavailable' },
-            { success: false, error: 'timeout' },
-            IOS_SIMULATOR_CONTROL_TIMEOUT_MS
-          );
+          const res = await req('control', { control }, M.parseIosSimulatorControlResult, 15_000);
+          return typeof res === 'string' ? { success: false, error: res } : res;
         } finally {
-          controlPending.current = false;
+          r.current.busy = false;
         }
       },
-      [requestReply]
-    );
+      toggleFullscreen: () => {
+        const el = stageRef.current;
+        if (el) void (document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen?.());
+      },
+    }),
+    []
+  );
 
-    useImperativeHandle(
-      ref,
-      () => ({
-        capture,
-        control,
-        toggleFullscreen: () => {
-          const stage = stageRef.current;
-          if (!stage) return;
-          if (document.fullscreenElement === stage) void document.exitFullscreen();
-          else void stage.requestFullscreen?.();
-        },
-      }),
-      [capture, control]
-    );
-
-    return (
-      <IosSimulatorDeviceFrame
-        ref={stageRef}
-        hardware={hardware}
-        exterior={exterior}
-        screenAspect={screenAspect ?? getIosSimulatorAspectRatio(hardware.family)}
-        turns={rotateWithDevice ? turns : 0}
-        bezel={bezel && !!exterior}
-        fullscreen={fullscreen}
-        onPress={onPressButton}
-        isPressAvailable={isPressAvailable}
-        buttonLabel={buttonLabel}
-      >
-        {useCachedFrame ? (
-          <div ref={hostRef} {...stylex.props(styles.frameHost)} />
-        ) : (
-          <iframe
-            ref={frameRef}
-            {...stylex.props(styles.frame)}
-            src={viewerUrl}
-            title={title}
-            draggable={false}
-            referrerPolicy="no-referrer"
-            // The handshake names the viewer's exact origin, so the frame keeps it.
-            // That is safe only because `getIosSimulatorViewerOrigin` rejects a
-            // viewer on the app's own origin; everything else stays sandboxed.
-            // oxlint-disable-next-line react/iframe-missing-sandbox
-            sandbox="allow-scripts allow-same-origin"
-            onLoad={handleLoad}
-          />
-        )}
-      </IosSimulatorDeviceFrame>
-    );
-  }
-);
+  return (
+    <IosSimulatorDeviceFrame
+      ref={stageRef}
+      exterior={ui.exterior}
+      screenAspect={ui.aspect ?? M.getIosSimulatorAspectRatio(p.family)}
+      turns={rot ? p.turns : 0}
+      bezel={p.bezel && !!ui.exterior}
+      fullscreen={ui.fs}
+      onPress={p.onPressButton}
+      isPressAvailable={p.isPressAvailable}
+      buttonLabel={p.buttonLabel}
+    >
+      <div ref={hostRef} {...stylex.props(s.fill)} />
+    </IosSimulatorDeviceFrame>
+  );
+});

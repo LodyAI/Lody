@@ -17,7 +17,7 @@
   Audit every distinct artifact's Go version and CGO setting. A release can use
   multiple toolchains; include each runtime/vendor notice set, not only the host's.
   `cloudflared-process.ts` owns the IPC lifecycle child; `cloudflared-worker.ts`
-  runs `cloudflared-native.ts`, which owns the isolated config and native child.
+  owns the isolated config and native child.
   Normal shutdown uses IPC so cleanup errors can return; IPC disconnect also
   triggers cleanup after CLI death. No polling, restart policy or PID registry.
   Never kill the lifecycle child as a normal shutdown shortcut. Wait for its OS
@@ -33,7 +33,7 @@
   Registration, DNS and HTTP share the startup deadline. DNS publication has a
   3-second budget with progressive retry backoff: persistent negative answers (including filtered/split DNS)
   then fall back to the public `/__lody_preview_health` probe, as do transport failures. Never
-  hardcode public IPs or treat DNS/registration as readiness. Health/local viewing skip this gate.
+  hardcode public IPs or treat DNS/registration as readiness. Local viewing skips this gate.
   Public probes hit `/__lody_preview_health` in memory (never the user app) and do not renew idle time.
   Startup retries network-unreachable errors within that deadline; inspect all
   aggregate error branches so permanent TLS failures still fail immediately.

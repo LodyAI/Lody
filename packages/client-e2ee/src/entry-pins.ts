@@ -12,7 +12,6 @@ type Pin = {
   phase: 'pending' | 'ready' | 'cancelled';
   /** A team-member join's identity offer; absent for a personal device pairing. */
   kind?: 'member';
-  needsRevocationCheck?: true;
 };
 export const samePersonalOffer = (a: PersonalPairingOffer, b: PersonalPairingOffer) =>
   (
@@ -49,8 +48,7 @@ const parse = (raw: unknown, accountId: string, workspaceId: string): Pin | null
     !('offer' in raw) ||
     !('phase' in raw) ||
     !['pending', 'ready', 'cancelled'].includes(String(raw.phase)) ||
-    ('kind' in raw && raw.kind !== 'member') ||
-    ('needsRevocationCheck' in raw && raw.needsRevocationCheck !== true)
+    ('kind' in raw && raw.kind !== 'member')
   )
     throw failure();
   const candidate = raw.offer as PersonalPairingOffer;
@@ -62,7 +60,6 @@ const parse = (raw: unknown, accountId: string, workspaceId: string): Pin | null
     offer: { ...candidate },
     phase: raw.phase as Pin['phase'],
     ...('kind' in raw ? { kind: 'member' as const } : {}),
-    ...('needsRevocationCheck' in raw ? { needsRevocationCheck: true as const } : {}),
   };
 };
 interface CachedIdbHandle {
@@ -289,9 +286,6 @@ export function personalEntryPins(databaseName: string) {
           offer: { ...offer },
           phase: 'pending',
           ...(kind ? { kind } : {}),
-          ...(old?.needsRevocationCheck || old?.phase === 'cancelled'
-            ? { needsRevocationCheck: true as const }
-            : {}),
         };
         return { result: undefined, next };
       }),
@@ -299,18 +293,7 @@ export function personalEntryPins(databaseName: string) {
       transact(accountId, offer.workspaceId, true, (old) => {
         if (!old || !samePersonalOffer(old.offer, offer))
           throw new PersonalHostError({ code: 'conflict' });
-        const { needsRevocationCheck: prevCheck, ...rest } = old;
-        const next: Pin =
-          phase === 'ready'
-            ? { ...rest, phase }
-            : {
-                ...rest,
-                phase,
-                ...(prevCheck || old.phase === 'ready'
-                  ? { needsRevocationCheck: true as const }
-                  : {}),
-              };
-        return { result: undefined, next };
+        return { result: undefined, next: { ...old, phase } };
       }),
     /**
      * Confirmed access loss: stop routing exactly this ready offer, keeping the offer and so
@@ -323,13 +306,7 @@ export function personalEntryPins(databaseName: string) {
         samePersonalOffer(old.offer, offer)
           ? {
               result: undefined,
-              next: {
-                ...old,
-                phase: 'cancelled' as const,
-                ...(old.needsRevocationCheck || old.phase === 'ready'
-                  ? { needsRevocationCheck: true as const }
-                  : {}),
-              },
+              next: { ...old, phase: 'cancelled' as const },
             }
           : { result: undefined }
       ),

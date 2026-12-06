@@ -84,18 +84,12 @@ import {
   joinWorkspaceFromAnchor,
   replayedMemberAdmission,
 } from './checkpoint-join';
-import {
-  decodePersonalInvitation,
-  verifyPersonalApproval,
-  verifyPersonalRequest,
-  type PersonalPairingOffer,
-} from './pairing';
+import { verifyPersonalRequest, type PersonalPairingOffer } from './pairing';
 import { openPersonalSession } from './session';
 import { fail, verifiedAccessLoss } from './errors';
 import { boundedBy } from './deadline';
 import { toHex, fromHex } from './bytes';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { qualifyPersonalLedgerOrigin } from './ledger';
 
 export const RETAINED_EVIDENCE_CHUNK_BYTES = 1024 * 1024;
 export const RETAINED_STATE_MAX_BYTES = 512 * 1024 * 1024;
@@ -161,7 +155,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     return yield* fail('scope-mismatch');
   // Capture trusted factories/capabilities once. Later object mutation cannot redirect in-flight ownership.
   const exchange = remote.exchange.bind(remote),
-    history = remote.history?.bind(remote),
     joinSource = remote.joinSource?.bind(remote),
     drainOld = platform.drainOld?.bind(platform);
   const parent = yield* Scope.Scope;
@@ -328,10 +321,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     p: PreparedPersonalIdentity,
     descriptor: {
       kind: string;
-      invitationHex?: string;
-      origin?: { invitationHex: string; endorser: string };
-      /** Account pairing only: the approver named by the authenticated approval. */
-      endorser?: string;
       headHex?: string;
       length?: number;
       stateDigestHex?: string;
@@ -344,42 +333,9 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     Effect.gen(function* () {
       const request = yield* Effect.fromResult(verifyPersonalRequest(p.offer, p.requestHex));
       let approval: PersonalApproval;
-      if (descriptor.kind === 'snapshot' && typeof descriptor.invitationHex === 'string') {
-        const invitation = yield* Effect.try({
-          try: () => decodePersonalInvitation(descriptor.invitationHex!),
-          catch: (cause) => fail('invalid-input', cause),
-        });
-        const endorser =
-          p.offer.endorser === ACCOUNT_PAIRING_ENDORSER ? descriptor.endorser : p.offer.endorser;
-        if (!endorser) return yield* fail('approval-required');
-        const pinned = { ...p.offer, endorser };
-        const checked = yield* Effect.fromResult(verifyPersonalApproval(pinned, invitation));
-        approval = {
-          kind: 'snapshot',
-          // The ledger re-verifies this snapshot from `offer`: it carries the real endorser.
-          offer: pinned,
-          invitation,
-          view: checked.view,
-          originalOrigin: {
-            invitation,
-            endorser: Result.getOrThrow(Bytes.signingPublicKey(fromHex(endorser))),
-          },
-        };
-      } else if (descriptor.kind === 'history' && Array.isArray(pages)) {
+      if (descriptor.kind === 'history' && Array.isArray(pages)) {
         const view = yield* verifyPersonalHistory(p.offer, pages);
-        const originalOrigin = descriptor.origin
-          ? yield* Effect.try({
-              try: () => ({
-                invitation: decodePersonalInvitation(descriptor.origin!.invitationHex),
-                endorser: Result.getOrThrow(
-                  Bytes.signingPublicKey(fromHex(descriptor.origin!.endorser))
-                ),
-              }),
-              catch: (cause) => fail('corrupt', cause),
-            })
-          : undefined;
-        approval = { kind: 'history', offer: p.offer, pages, view, originalOrigin };
-        if (originalOrigin) yield* qualifyPersonalLedgerOrigin(approval);
+        approval = { kind: 'history', offer: p.offer, pages, view };
       } else if (descriptor.kind === 'checkpoint' && checkpointJoin) {
         approval = {
           kind: 'checkpoint',
@@ -451,9 +407,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           offer: PersonalPairingOffer;
           requestHex: string;
           kind: string;
-          invitationHex?: string;
-          origin?: { invitationHex: string; endorser: string };
-          endorser?: string;
           headHex?: string;
           length?: number;
           stateDigestHex?: string;
@@ -484,40 +437,76 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           if (!chunks || chunks.length === 0) return yield* fail('corrupt');
           retainedBytes = decodeRetainedChunks(chunks).bytes;
         }
-        const approved = yield* verifyApproval(p, saved, pages, retainedBytes, checkpointJoin);
-        if (approved.kind !== 'snapshot' || !history) return approved;
-        // Keep the immutable approval, feed origin and pin. Only its missing
-        // signed prefix is added to the existing bound approval-evidence store.
-        const store = yield* evidence(p, identity);
-        const chunks = yield* store.load(p.offer.pairingSessionId);
-        let proof: unknown[];
-        if (chunks) proof = yield* Effect.forEach(chunks, (chunk) => parse(chunk));
-        else {
-          yield* guard;
-          const source = yield* bounded(history(identity.credential));
-          yield* guard;
-          proof = yield* Effect.fromResult(captureHistoryPages(source));
-        }
-        const qualified = yield* verifyApproval(
-          p,
-          {
-            kind: 'history',
-            origin: {
-              invitationHex: saved.invitationHex!,
-              endorser: approved.offer.endorser,
-            },
-          },
-          proof
-        );
-        if (!chunks)
-          yield* store.retain(
-            p.offer.pairingSessionId,
-            proof.map((page) => encode(page))
-          );
-        return qualified;
+        return yield* verifyApproval(p, saved, pages, retainedBytes, checkpointJoin);
       });
     return preopened ? Effect.scoped(body(preopened)) : withIdentity(p, body);
   };
+  const isLegacyUpgradeReceipt = (row: { readonly receipt: Uint8Array | null } | null) =>
+    Effect.gen(function* () {
+      if (!row?.receipt) return false;
+      const decoded = yield* parse<{ kind?: unknown }>(row.receipt).pipe(
+        Effect.catch(() => Effect.succeed(null))
+      );
+      return decoded?.kind === 'upgrade-required';
+    });
+  const memberUpgradeRequired = new Set<string>();
+  const acceptCheckpointWithIdentity = (
+    p: PreparedPersonalIdentity,
+    identity: Effect.Success<ReturnType<typeof openPreparedIdentity>>,
+    joined: LedgerJoin,
+    holds?: (view: LedgerView) => boolean
+  ) =>
+    Effect.gen(function* () {
+      if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p, identity);
+      const chunks = encodeCheckpointOrigin(joined.origin);
+      const verified = yield* decodeCheckpointOrigin(p.binding.genesis, chunks);
+      const descriptor = { kind: 'checkpoint' as const };
+      const approval = yield* verifyApproval(p, descriptor, undefined, undefined, verified);
+      if (holds && !holds(approval.view)) return yield* fail('conflict');
+      const store = yield* evidence(p, identity);
+      const recoverExisting = Effect.gen(function* () {
+        const existing = yield* store.load(p.offer.pairingSessionId);
+        if (!existing) return null;
+        const recovered = yield* decodeCheckpointOrigin(p.binding.genesis, existing);
+        const recoveredApproval = yield* verifyApproval(
+          p,
+          descriptor,
+          undefined,
+          undefined,
+          recovered
+        );
+        if (holds && !holds(recoveredApproval.view)) return yield* fail('conflict');
+        return recoveredApproval;
+      });
+      let finalApproval = yield* recoverExisting;
+      if (!finalApproval) {
+        const retained = yield* Effect.result(store.retain(p.offer.pairingSessionId, chunks));
+        if (Result.isFailure(retained)) {
+          const recoveredApproval = yield* recoverExisting;
+          if (!recoveredApproval) return yield* Effect.fail(retained.failure);
+          finalApproval = recoveredApproval;
+        } else {
+          finalApproval = approval;
+        }
+      }
+      const cas = yield* Effect.result(
+        pairings.compareAndSet(key(p, 'approval'), null, {
+          revision: 1,
+          original: encode({
+            version: 1,
+            offer: p.offer,
+            requestHex: p.requestHex,
+            ...descriptor,
+          }),
+          receipt: null,
+        })
+      );
+      if (Result.isFailure(cas)) {
+        if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p, identity);
+        return yield* Effect.fail(cas.failure);
+      }
+      return finalApproval;
+    });
   const exchangeOriginal = (p: PreparedPersonalIdentity, action: PersonalExchange['action']) =>
     withIdentity(p, (identity) =>
       Effect.gen(function* () {
@@ -540,35 +529,25 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         const row = yield* pairings.load(slot);
         if (!row || toHex(row.original) !== toHex(encode(original))) return yield* fail('conflict');
         let response: PersonalExchangeResponse;
-        if (row.receipt) response = yield* parse<PersonalExchangeResponse>(row.receipt);
+        if (row.receipt && !(yield* isLegacyUpgradeReceipt(row)))
+          response = yield* parse<PersonalExchangeResponse>(row.receipt);
         else {
           yield* guard;
           response = yield* bounded(exchange({ ...original, action }));
           yield* guard;
           response = yield* Effect.try({
-            try: () => {
-              if (
-                response.invitationHex !== undefined &&
-                (typeof response.invitationHex !== 'string' ||
-                  response.invitationHex.length > 6 * 1024 * 1024)
-              )
-                throw fail('invalid-input');
-              return {
-                version: response.version,
-                accountId: response.accountId,
-                workspaceId: response.workspaceId,
-                genesisHash: response.genesisHash,
-                pairingSessionId: response.pairingSessionId,
-                requestHex: response.requestHex,
-                status: response.status,
-                ...(response.invitationHex !== undefined
-                  ? { invitationHex: response.invitationHex }
-                  : {}),
-                ...(response.history !== undefined
-                  ? { history: Result.getOrThrow(captureHistoryPages(response.history)) }
-                  : {}),
-              };
-            },
+            try: () => ({
+              version: response.version,
+              accountId: response.accountId,
+              workspaceId: response.workspaceId,
+              genesisHash: response.genesisHash,
+              pairingSessionId: response.pairingSessionId,
+              requestHex: response.requestHex,
+              status: response.status,
+              ...(response.history !== undefined
+                ? { history: Result.getOrThrow(captureHistoryPages(response.history)) }
+                : {}),
+            }),
             catch: (cause) => fail('invalid-input', cause),
           });
         }
@@ -587,73 +566,65 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           return { status: response.status } as const;
         if (response.status === 'approved') {
           if (yield* pairings.load(key(p, 'approval'))) {
-            yield* loadApproval(p);
+            yield* loadApproval(p, identity);
             return { status: 'approved' as const };
           }
-          let origin: { invitationHex: string; endorser: string } | undefined;
-          if (response.history && p.replacing) {
-            let cursor: string | null = null;
-            while (true) {
-              const entries: Effect.Success<
-                ReturnType<ClientPairingOriginalStore['Service']['list']>
-              > = yield* pairings.list(p.replacing, cursor, 64);
-              for (const entry of entries.entries) {
-                if (entry.key.purpose !== 'approval') continue;
-                const saved = yield* parse<{
-                  version: number;
-                  kind: string;
-                  offer: PersonalPairingOffer;
-                  invitationHex?: string;
-                  origin?: { invitationHex: string; endorser: string };
-                }>(entry.value.original);
-                if (saved.version !== 1) return yield* fail('corrupt');
-                const oldOrigin =
-                  saved.kind === 'snapshot' && saved.invitationHex
-                    ? { invitationHex: saved.invitationHex, endorser: saved.offer.endorser }
-                    : saved.origin;
-                if (origin && JSON.stringify(origin) !== JSON.stringify(oldOrigin))
-                  return yield* fail('conflict');
-                origin = oldOrigin;
-              }
-              if (entries.next === null) break;
-              if (entries.next === cursor) return yield* fail('corrupt');
-              cursor = entries.next;
-            }
-          }
-          const descriptor = response.history
-            ? { kind: 'history' as const, ...(origin ? { origin } : {}) }
-            : { kind: 'snapshot' as const, invitationHex: response.invitationHex };
-          yield* verifyApproval(p, descriptor, response.history);
           if (response.history) {
+            const descriptor = { kind: 'history' as const };
+            yield* verifyApproval(p, descriptor, response.history);
             const store = yield* evidence(p, identity);
             yield* store.retain(
               p.offer.pairingSessionId,
               response.history.map((page) => encode(page))
             );
+            yield* pairings.compareAndSet(key(p, 'approval'), null, {
+              revision: 1,
+              original: encode({
+                version: 1,
+                offer: p.offer,
+                requestHex: p.requestHex,
+                ...descriptor,
+              }),
+              receipt: null,
+            });
+          } else {
+            if (!joinSource) return yield* fail('unsupported');
+            const anchor: JoinAnchor =
+              p.offer.checkpointPosition !== undefined && p.offer.checkpointHash !== undefined
+                ? {
+                    kind: 'checkpoint',
+                    genesis: p.binding.genesis,
+                    position: p.offer.checkpointPosition,
+                    checkpointHash: Result.getOrThrow(
+                      Bytes.recordHash(fromHex(p.offer.checkpointHash))
+                    ),
+                  }
+                : { kind: 'genesis', genesis: p.binding.genesis };
+            yield* guard;
+            const joined = yield* bounded(
+              joinWorkspaceFromAnchor({ anchor }).pipe(
+                Effect.provide(Layer.succeed(LedgerJoinSource, joinSource(identity.credential)))
+              )
+            );
+            yield* guard;
+            yield* acceptCheckpointWithIdentity(p, identity, joined);
           }
-          yield* pairings.compareAndSet(key(p, 'approval'), null, {
-            revision: 1,
-            original: encode({
-              version: 1,
-              offer: p.offer,
-              requestHex: p.requestHex,
-              ...descriptor,
-            }),
-            receipt: null,
-          });
-          // Approval evidence may exceed one pairing blob. Its immutable pages live in their own atomic bounded store.
-          yield* pairings.compareAndSet(slot, 1, {
-            ...row,
-            revision: 2,
-            receipt: encode({ ...original, status: 'approved' }),
-          });
+          if (!row.receipt || (yield* isLegacyUpgradeReceipt(row))) {
+            yield* pairings.compareAndSet(slot, row.revision, {
+              ...row,
+              revision: row.revision + 1,
+              receipt: encode({ ...original, status: 'approved' }),
+            });
+          }
           return { status: 'approved' as const };
         }
-        yield* pairings.compareAndSet(slot, 1, {
-          ...row,
-          revision: 2,
-          receipt: encode({ ...original, status: response.status }),
-        });
+        if (!row.receipt || (yield* isLegacyUpgradeReceipt(row))) {
+          yield* pairings.compareAndSet(slot, row.revision, {
+            ...row,
+            revision: row.revision + 1,
+            receipt: encode({ ...original, status: response.status }),
+          });
+        }
         return { status: response.status } as const;
       })
     );
@@ -923,62 +894,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     p: PreparedPersonalIdentity,
     joined: LedgerJoin,
     holds?: (view: LedgerView) => boolean
-  ) =>
-    Effect.gen(function* () {
-      if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
-      const chunks = encodeCheckpointOrigin(joined.origin);
-      const verified = yield* decodeCheckpointOrigin(p.binding.genesis, chunks);
-      const descriptor = { kind: 'checkpoint' as const };
-      return yield* withIdentity(p, (identity) =>
-        Effect.gen(function* () {
-          const approval = yield* verifyApproval(p, descriptor, undefined, undefined, verified);
-          if (holds && !holds(approval.view)) return yield* fail('conflict');
-          const store = yield* evidence(p, identity);
-          const recoverExisting = Effect.gen(function* () {
-            const existing = yield* store.load(p.offer.pairingSessionId);
-            if (!existing) return null;
-            const recovered = yield* decodeCheckpointOrigin(p.binding.genesis, existing);
-            const recoveredApproval = yield* verifyApproval(
-              p,
-              descriptor,
-              undefined,
-              undefined,
-              recovered
-            );
-            if (holds && !holds(recoveredApproval.view)) return yield* fail('conflict');
-            return recoveredApproval;
-          });
-          let finalApproval = yield* recoverExisting;
-          if (!finalApproval) {
-            const retained = yield* Effect.result(store.retain(p.offer.pairingSessionId, chunks));
-            if (Result.isFailure(retained)) {
-              const recoveredApproval = yield* recoverExisting;
-              if (!recoveredApproval) return yield* Effect.fail(retained.failure);
-              finalApproval = recoveredApproval;
-            } else {
-              finalApproval = approval;
-            }
-          }
-          const cas = yield* Effect.result(
-            pairings.compareAndSet(key(p, 'approval'), null, {
-              revision: 1,
-              original: encode({
-                version: 1,
-                offer: p.offer,
-                requestHex: p.requestHex,
-                ...descriptor,
-              }),
-              receipt: null,
-            })
-          );
-          if (Result.isFailure(cas)) {
-            if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
-            return yield* Effect.fail(cas.failure);
-          }
-          return finalApproval;
-        })
-      );
-    });
+  ) => withIdentity(p, (identity) => acceptCheckpointWithIdentity(p, identity, joined, holds));
   const acceptAccountCheckpoint = (input: {
     genesisRecordHex: string;
     membershipId: string;
@@ -1261,19 +1177,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     offer: E2eeMemberOffer;
     keyPackageHex: string;
   };
-  const isUpgradeRequiredReceipt = (row: { readonly receipt: Uint8Array | null } | null) =>
-    Effect.gen(function* () {
-      if (!row?.receipt) return false;
-      const decoded = yield* parse<{ kind?: unknown }>(row.receipt).pipe(
-        Effect.catch(() => Effect.succeed(null))
-      );
-      return decoded?.kind === 'upgrade-required';
-    });
   const memberOriginal = (p: PreparedPersonalIdentity) =>
     Effect.gen(function* () {
       const row = yield* pairings.load(key(p, 'claim'));
       // A settled join (its terminal receipt written) is over: never pending or claimable.
-      if (!row || (row.receipt && !(yield* isUpgradeRequiredReceipt(row)))) return null;
+      if (!row || (row.receipt && !(yield* isLegacyUpgradeReceipt(row)))) return null;
       const saved = yield* parse<MemberOriginal>(row.original);
       if (saved.version !== 1 || saved.kind !== 'member') return yield* fail('conflict');
       return saved;
@@ -1294,7 +1202,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           if (
             entry.key.purpose !== 'claim' ||
             entry.key.pairingSessionId === keep ||
-            entry.value.receipt
+            (entry.value.receipt && !(yield* isLegacyUpgradeReceipt(entry.value)))
           )
             continue;
           const saved = yield* parse<{ kind?: string } & Partial<MemberOriginal>>(
@@ -1330,6 +1238,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
               status: 'cancelled',
             }),
           });
+          memberUpgradeRequired.delete(entry.key.pairingSessionId);
         }
         if (listed.next === null) break;
         if (listed.next === cursor) return yield* fail('corrupt');
@@ -1462,13 +1371,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       if (!found || found.p.offer.pairingSessionId !== requestId)
         return yield* fail('approval-required');
       const { p, saved } = found;
-      const claimRow = yield* pairings.load(key(p, 'claim'));
-      if (claimRow?.receipt) {
-        const receipt = yield* parse<{ kind?: unknown }>(claimRow.receipt).pipe(
-          Effect.catch(() => Effect.succeed(null))
-        );
-        if (receipt?.kind === 'upgrade-required') return yield* fail('upgrade-required');
-      }
       if (yield* pairings.load(key(p, 'approval'))) {
         yield* loadApproval(p);
         return { state: 'committed' as const };
@@ -1526,19 +1428,13 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           ).pipe(
             Effect.tapError((error) =>
               (error as { code?: unknown }).code === 'upgrade-required'
-                ? Effect.gen(function* () {
-                    const row = yield* pairings.load(key(p, 'claim'));
-                    if (row && !row.receipt) {
-                      yield* pairings.compareAndSet(key(p, 'claim'), row.revision, {
-                        ...row,
-                        revision: row.revision + 1,
-                        receipt: encode({ version: 1, kind: 'upgrade-required' }),
-                      });
-                    }
-                  }).pipe(Effect.ignore)
+                ? Effect.sync(() => {
+                    memberUpgradeRequired.add(requestId);
+                  })
                 : Effect.void
             )
           );
+          memberUpgradeRequired.delete(requestId);
           yield* guard;
           return result;
         })
@@ -1589,8 +1485,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           // accepted from the verified history. It is a display hint for a reopened page,
           // which still claims once; it grants nothing.
           const joined = !!(yield* pairings.load(key(found.p, 'approval')));
-          const claimRow = yield* pairings.load(key(found.p, 'claim'));
-          const upgradeRequired = yield* isUpgradeRequiredReceipt(claimRow);
+          const upgradeRequired = memberUpgradeRequired.has(found.p.offer.pairingSessionId);
           return {
             offer: found.saved.offer,
             requestId: found.p.offer.pairingSessionId,

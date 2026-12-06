@@ -5,7 +5,7 @@ import { makeDesktopPersonalJoins, type PersonalPairingOffer } from './e2ee-pers
 import { makeDesktopMemberJoins } from './e2ee-member-join.mjs'
 import type { E2eeMemberOffer, E2eeWorkspaceHistoryPage } from '@lody/cloud-api'
 import { constants } from 'node:fs'
-import { lstat, mkdir, open } from 'node:fs/promises'
+import { chmod, lstat, mkdir, open } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Data, Effect, Layer, Result, Semaphore } from 'effect'
@@ -121,7 +121,7 @@ export function validateDesktopE2eeCreationIntent(input: DesktopE2eeCreationInte
   }
 }
 
-async function openOwnedDatabase(path: string) {
+async function openOwnedDatabase(path: string, busyTimeoutMs: number) {
   try {
     const file = await open(path, 'wx', 0o600)
     await file.close()
@@ -131,14 +131,20 @@ async function openOwnedDatabase(path: string) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
   try {
     const info = await file.stat()
-    if (!info.isFile() || (process.platform !== 'win32' && (info.mode & 0o077) !== 0))
-      throw fail('corrupt')
+    if (!info.isFile()) throw fail('corrupt')
+    if (process.platform !== 'win32' && (info.mode & 0o077) !== 0) {
+      try {
+        await file.chmod(0o600)
+      } catch (cause) {
+        rememberDesktopE2eeFailure('bootstrap-permissions', cause)
+      }
+    }
   } finally {
     await file.close()
   }
   const db = new DatabaseSync(path)
   try {
-    db.exec('PRAGMA busy_timeout=0; PRAGMA synchronous=FULL')
+    db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA synchronous=FULL`)
   } catch (cause) {
     db.close()
     if ((cause as { errcode?: number }).errcode === 5) throw fail('busy')
@@ -174,19 +180,21 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
   yield* io(async () => {
     await mkdir(directory, { recursive: true, mode: 0o700 })
     const info = await lstat(directory)
-    if (
-      !info.isDirectory() ||
-      info.isSymbolicLink() ||
-      (process.platform !== 'win32' && (info.mode & 0o077) !== 0)
-    )
-      throw fail('corrupt')
+    if (!info.isDirectory() || info.isSymbolicLink()) throw fail('corrupt')
+    if (process.platform !== 'win32' && (info.mode & 0o077) !== 0) {
+      try {
+        await chmod(directory, 0o700)
+      } catch (cause) {
+        rememberDesktopE2eeFailure('bootstrap-permissions', cause)
+      }
+    }
   })
   const mutex = yield* Effect.acquireRelease(
-    io(() => openOwnedDatabase(join(directory, 'creation-mutex.sqlite'))),
+    io(() => openOwnedDatabase(join(directory, 'creation-mutex.sqlite'), 100)),
     (resource) => Effect.sync(() => resource.close())
   )
   const db = yield* Effect.acquireRelease(
-    io(() => openOwnedDatabase(join(directory, 'creations.sqlite'))),
+    io(() => openOwnedDatabase(join(directory, 'creations.sqlite'), 5000)),
     (resource) => Effect.sync(() => resource.close())
   )
   const serial = yield* Semaphore.make(1)
@@ -538,8 +546,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
           return {
             genesisHash: String(bound.genesis),
             record: new Uint8Array(row.record),
-            epochBlob: new Uint8Array(row.epoch_blob),
-            invitation: undefined
+            epochBlob: new Uint8Array(row.epoch_blob)
           }
         })
         return (
@@ -750,8 +757,6 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       genesisRecordHex: string
       membershipId: string
     }) => withLock(joins.accountIdentity(pin)),
-    acceptPersonalJoin: (workspaceId: string, invitationHex: string) =>
-      acceptJoin(workspaceId, joins.accept(workspaceId, invitationHex), joins.origin(workspaceId)),
     acceptPersonalHistory: (workspaceId: string, pages: readonly E2eeWorkspaceHistoryPage[]) =>
       acceptJoin(workspaceId, joins.acceptHistory(workspaceId, pages), joins.origin(workspaceId)),
     acceptPersonalCheckpoint: (workspaceId: string, joined: import('@lody/e2ee-core').LedgerJoin) =>

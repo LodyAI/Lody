@@ -23,7 +23,6 @@ import {
 import { RecoveryVaultStore, RecoveryVaultLocalStore } from '@lody/e2ee-core/services';
 import { accountUserId } from '@lody/e2ee-core/protocol';
 import { makePortableAccountPairingApprover } from '../../src/account-requester';
-import { decodePersonalInvitation } from '../../src/pairing';
 import {
   browserClientCustody,
   browserClientWriter,
@@ -99,7 +98,6 @@ import {
   PersonalHostPlatform,
   PersonalHostRemote,
   decodePersonalRequest,
-  encodePersonalInvitation,
   type PersonalPairingOffer,
   type PersonalExchange,
   type PersonalExchangeResponse,
@@ -1076,7 +1074,7 @@ export async function boot(
             }
             const approved =
               request.pairingSessionId === offer.pairingSessionId
-                ? localStorage.getItem('invitation')
+                ? localStorage.getItem('approved')
                 : null;
             const history =
               request.pairingSessionId === '22'.repeat(16)
@@ -1095,7 +1093,6 @@ export async function boot(
                   : request.action === 'cancel'
                     ? 'cancelled'
                     : 'pending',
-              ...(approved ? { invitationHex: approved } : {}),
               ...(history ? { history: JSON.parse(history) } : {}),
             } satisfies PersonalExchangeResponse;
           }),
@@ -1285,18 +1282,7 @@ export async function invoke(action: string) {
             );
             records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
-            const receipt = yield* signLedgerSnapshot({
-              signer: owner,
-              ledger: () => Effect.succeed(view()),
-            });
-            const invitation = encodePersonalInvitation({
-              ...receipt,
-              workspaceId: offer.workspaceId,
-              offset: 'opaque/' + records.length,
-            });
-            localStorage.setItem('invitation', invitation);
-            if (!localStorage.getItem('initial-invitation'))
-              localStorage.setItem('initial-invitation', invitation);
+            localStorage.setItem('approved', '1');
             return true;
           }
           // Account-wide pairing: no per-workspace offer; the endorser arrives with the approval.
