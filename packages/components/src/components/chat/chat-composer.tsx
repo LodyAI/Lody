@@ -771,6 +771,8 @@ export interface ChatComposerProps {
   visualAnnotationReferenceItems?: VisualAnnotationReferenceChipItem[];
   /** Remove a visual annotation reference by localId */
   onVisualAnnotationReferenceRemove?: (localId: string) => void;
+  /** Optional reply banner rendered at the top inside the composer container. */
+  replyBanner?: ReactNode;
   /** Selector node displayed above the textarea (e.g., repo, agent) */
   topSelector?: ReactNode;
   /**
@@ -885,6 +887,7 @@ export function ChatComposer({
   revealCommentReferenceRemoveOnClick = false,
   visualAnnotationReferenceItems = [],
   onVisualAnnotationReferenceRemove,
+  replyBanner,
   topSelector,
   headerStrip,
   footerSelector,
@@ -1456,6 +1459,7 @@ export function ChatComposer({
     .join(' ');
 
   const composerHasAttachments =
+    Boolean(replyBanner) ||
     imageItems.length > 0 ||
     fileItems.length > 0 ||
     commentReferenceItems.length > 0 ||
@@ -1561,6 +1565,9 @@ export function ChatComposer({
             >
               {headerStrip ? (
                 <div {...stylex.props(isSheet && styles.sheetStripInset)}>{headerStrip}</div>
+              ) : null}
+              {replyBanner ? (
+                <div {...stylex.props(isSheet && styles.sheetStripInset)}>{replyBanner}</div>
               ) : null}
               {commentReferenceItems.length > 0 ? (
                 <div {...stylex.props(styles.referenceStrip, isSheet && styles.sheetStripInset)}>

@@ -291,6 +291,7 @@ describe('MessageHandler machine registration', () => {
         sessionDirectoryListing: 1,
         bugReportClientLog: 1,
         sessionLiveActivity: 1,
+        coordinatorSessions: 3,
         sessionTitleRegeneration: 1,
         sessionAgentSwitch: 1,
         localProjectFileSearch: 1,

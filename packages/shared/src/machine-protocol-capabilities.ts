@@ -86,6 +86,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   machineDiskStatus: 'machineDiskStatus',
   managedDaemonUpdates: 'managedDaemonUpdates',
   sessionInputWithdraw: 'sessionInputWithdraw',
+  coordinatorSessions: 'coordinatorSessions',
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
@@ -188,6 +189,12 @@ export const SESSION_INPUT_ACCEPTANCE_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_DISPATCH_PROTOCOL_VERSION = 1;
 /** `machine/bug-report` accepts an optional `clientLog` and merges it into the upload. */
 export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
+/**
+ * Coordinator session protocol: v1 delivers the coordinator system prompt, v2 adds
+ * coordinator message/status MCP tools, and v3 adds structured bubble replies and thread roots.
+ */
+export const COORDINATOR_SESSIONS_MIN_PROTOCOL_VERSION = 2;
+export const COORDINATOR_SESSIONS_PROTOCOL_VERSION = 3;
 /**
  * `local-project/search-files` exists. An older daemon's strict request schema
  * drops the unknown type without replying, so a caller must check before sending.
@@ -356,6 +363,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputAcceptance]: SESSION_INPUT_ACCEPTANCE_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputDispatch]: SESSION_INPUT_DISPATCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.bugReportClientLog]: BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.coordinatorSessions]: COORDINATOR_SESSIONS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectFileSearch]:
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
@@ -365,6 +373,31 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch]: SESSION_AGENT_SWITCH_PROTOCOL_VERSION,
 };
+
+/**
+ * Whether the target daemon honors `SessionMeta.coordinator`. An older daemon
+ * ignores the marker and would run the conversation without its system prompt,
+ * so creators must not write it there.
+ */
+export function machineSupportsCoordinatorSessions(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.coordinatorSessions,
+    COORDINATOR_SESSIONS_MIN_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsCoordinatorThreads(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.coordinatorSessions,
+    COORDINATOR_SESSIONS_PROTOCOL_VERSION
+  );
+}
 
 /**
  * Whether the daemon accepts `rpc-secret` v2. Released daemons drop requests they

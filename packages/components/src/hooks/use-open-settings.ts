@@ -102,6 +102,9 @@ export function useOpenSettings() {
         case 'lody-agent':
           void router.navigate({ to: '/$workspaceName/settings/lody-agent', params });
           return;
+        case 'bot':
+          void router.navigate({ to: '/$workspaceName/settings/bot', params });
+          return;
         case 'memory':
           void router.navigate({ to: '/$workspaceName/settings/memory', params });
           return;

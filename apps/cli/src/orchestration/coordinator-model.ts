@@ -1,13 +1,20 @@
 import type {
   LodyError,
+  LodyOperationOutputAttachment,
   LodyOperationOutputPreview,
   MachineId,
   MessageContent,
   SessionHistoryInput,
+  SessionImagePayload,
   SessionMeta,
   StoredLodyOperation,
 } from '@lody/shared';
-import { describeChatFailure, LODY_MAX_CHAIN_DEPTH, readChatFailureNotice } from '@lody/shared';
+import {
+  LODY_MAX_CHAIN_DEPTH,
+  LODY_OPERATION_OUTPUT_MAX_ATTACHMENTS,
+  describeChatFailure,
+  readChatFailureNotice,
+} from '@lody/shared';
 import {
   getOperationProgressTargetKey,
   type OperationProgressStatusByTarget,
@@ -16,6 +23,48 @@ import type { DepthLimitedIntent } from './inbox/model';
 import { previewOutput, type OutputContinuation } from './output-preview';
 const TARGET_OUTPUT_PREVIEW_MAX_TOKENS = 8_000;
 const TARGET_OUTPUT_PREVIEW_MAX_BYTES = 48 * 1024;
+
+const toOutputImageAttachment = (image: SessionImagePayload): LodyOperationOutputAttachment => ({
+  kind: 'image',
+  ref: `image:${image.imageId}`,
+  ...(image.fileName ? { fileName: image.fileName } : {}),
+  mimeType: image.mimeType,
+  ...(typeof image.sizeBytes === 'number' ? { sizeBytes: image.sizeBytes } : {}),
+  ...(typeof image.width === 'number' && image.width > 0 ? { width: image.width } : {}),
+  ...(typeof image.height === 'number' && image.height > 0 ? { height: image.height } : {}),
+});
+
+const assistantOutputAttachments = (
+  items: readonly MessageContent[]
+): LodyOperationOutputAttachment[] => {
+  const attachments: LodyOperationOutputAttachment[] = [];
+  const seen = new Set<string>();
+  const push = (attachment: LodyOperationOutputAttachment) => {
+    if (attachments.length >= LODY_OPERATION_OUTPUT_MAX_ATTACHMENTS) return;
+    if (seen.has(attachment.ref)) return;
+    seen.add(attachment.ref);
+    attachments.push(attachment);
+  };
+  for (const item of items) {
+    if (attachments.length >= LODY_OPERATION_OUTPUT_MAX_ATTACHMENTS) break;
+    if (item.type === 'image') {
+      push(toOutputImageAttachment(item));
+    } else if (item.type === 'image_group') {
+      for (const image of item.images) {
+        push(toOutputImageAttachment(image));
+      }
+    } else if (item.type === 'file') {
+      push({
+        kind: 'file',
+        ref: `file:${item.fileId}`,
+        ...(item.fileName ? { fileName: item.fileName } : {}),
+        mimeType: item.mimeType,
+        ...(typeof item.sizeBytes === 'number' ? { sizeBytes: item.sizeBytes } : {}),
+      });
+    }
+  }
+  return attachments;
+};
 
 /**
  * The assistant output an Operation previews: every visible text item, joined. A
@@ -42,14 +91,22 @@ export const assistantOutputPreview = (
   assistant: Pick<SessionHistoryInput, 'items'>,
   continuation: OutputContinuation
 ): LodyOperationOutputPreview | undefined => {
+  const items = assistant.items ?? [];
   const text = assistantOutputText(assistant);
-  return text === undefined
-    ? undefined
-    : previewOutput(
-        text,
-        { maxTokens: TARGET_OUTPUT_PREVIEW_MAX_TOKENS, maxBytes: TARGET_OUTPUT_PREVIEW_MAX_BYTES },
-        continuation
-      );
+  const attachments = assistantOutputAttachments(items);
+  if (text === undefined && attachments.length === 0) return undefined;
+  const preview =
+    text !== undefined
+      ? previewOutput(
+          text,
+          {
+            maxTokens: TARGET_OUTPUT_PREVIEW_MAX_TOKENS,
+            maxBytes: TARGET_OUTPUT_PREVIEW_MAX_BYTES,
+          },
+          continuation
+        )
+      : { text: '' };
+  return attachments.length > 0 ? { ...preview, attachments } : preview;
 };
 
 const failureReferenceMs = (output: readonly SessionHistoryInput[], fallbackMs: number): number => {
