@@ -84,6 +84,12 @@ minimumReleaseAgeExclude:
   - '@sorbetai/acp-linux-arm64@0.1.0-alpha.41'
   - '@sorbetai/acp-linux-x64@0.1.0-alpha.41'
   - '@agentclientprotocol/sdk@2.12.1'
+  - '@loro-dev/sqlite-riverrun@0.5.0'
+  - '@loro-dev/sqlite-riverrun-darwin-arm64@0.5.0'
+  - '@loro-dev/sqlite-riverrun-darwin-x64@0.5.0'
+  - '@loro-dev/sqlite-riverrun-linux-arm64-gnu@0.5.0'
+  - '@loro-dev/sqlite-riverrun-linux-x64-gnu@0.5.0'
+  - '@loro-dev/sqlite-riverrun-win32-x64@0.5.0'
   # Sorbet control follows the explicitly approved alpha channel with its same-release runtime packages.
   - '@sorbetai/control'
   - '@sorbetai/artifacts'
@@ -260,7 +266,6 @@ overrides:
   '@loro-dev/roost>@loro-dev/streams-client': 0.17.1
   'loro-repo>@loro-dev/flock-wasm': ^0.5.0
   'loro-repo>@loro-dev/streams-crdt': 0.26.2
-  '@loro-dev/sqlite-riverrun>better-sqlite3': 13.0.3
   '@opencode/codemode>effect': 4.0.2
   '@peculiar/x509>@peculiar/asn1-schema': 2.10.0
   '@yume-chan/stream-extra': 2.6.1
@@ -286,7 +291,6 @@ patchedDependencies:
   '@better-auth/api-key@1.6.33': patches/@better-auth__api-key@1.6.33.patch
   '@better-auth/electron@1.6.33': patches/@better-auth__electron@1.6.33.patch
   '@lobehub/streamdown@1.4.0': patches/@lobehub__streamdown@1.4.0.patch
-  '@loro-dev/sqlite-riverrun@0.3.0': patches/@loro-dev__sqlite-riverrun@0.3.0.patch
   '@pierre/diffs@1.6.1': patches/@pierre__diffs@1.6.1.patch
   '@shinyoshiaki/binary-data@0.6.1': patches/@shinyoshiaki__binary-data@0.6.1.patch
   '@xterm/xterm@5.5.0': patches/@xterm__xterm@5.5.0.patch

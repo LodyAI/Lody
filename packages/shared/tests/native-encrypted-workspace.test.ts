@@ -1,7 +1,7 @@
 import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -117,8 +117,7 @@ async function streamsServer() {
 
 /**
  * Records how live reads reached the Streams server: `sse` for an SSE read and
- * `websocket` for a WebSocket attempt (the dev server has no WebSocket endpoint,
- * so the engine's `GET /ds/ws` attempt then falls back to SSE).
+ * `websocket` for a WebSocket upgrade or `/ds/ws` request.
  */
 async function recordingProxy(target: string) {
   const upstream = new URL(target);
@@ -143,6 +142,21 @@ async function recordingProxy(target: string) {
     );
     forward.on('error', () => res.destroy());
     req.pipe(forward);
+  });
+  proxy.on('upgrade', (req, socket, head) => {
+    seen.push('websocket');
+    const upstreamSocket = connect(Number(upstream.port), upstream.hostname, () => {
+      const headerLines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        headerLines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+      }
+      upstreamSocket.write(`${headerLines.join('\r\n')}\r\n\r\n`);
+      if (head.length > 0) upstreamSocket.write(head);
+      upstreamSocket.pipe(socket);
+      socket.pipe(upstreamSocket);
+    });
+    upstreamSocket.on('error', () => socket.destroy());
+    socket.on('error', () => upstreamSocket.destroy());
   });
   await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
   cleanups.push(

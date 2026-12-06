@@ -512,6 +512,7 @@ export const runLabScenario = Effect.fn('Lab.runScenario')(function* (input: {
       // transaction; it neither repairs retention nor supplies client authority.
       const backend = yield* observeLabBackendBytes({
         path: fixture.server.dbPath,
+        dataDir: fixture.server.dataDir,
         genesis: fixture.genesis,
       });
       const attackObserver = yield* makeLabAttackObserver({
