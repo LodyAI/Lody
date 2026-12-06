@@ -7,6 +7,7 @@ import {
   installEmbeddedNodePtyBinding,
   installEmbeddedKeyringBinding,
   installEmbeddedEsbuildBinary,
+  installEmbeddedNativeRepoEngineBinding,
   installEmbeddedRoostBinding,
   installEmbeddedSqliteBinding,
   installSorbetTargetBinaries,
@@ -141,6 +142,7 @@ if (!reuseNative) {
   installEmbeddedNodePtyBinding({ platform: process.platform, arch: process.arch })
   installEmbeddedKeyringBinding({ platform: process.platform, arch: process.arch })
   installEmbeddedEsbuildBinary({ platform: process.platform, arch: process.arch })
+  installEmbeddedNativeRepoEngineBinding({ platform: process.platform, arch: process.arch })
   installEmbeddedRoostBinding({ platform: process.platform, arch: process.arch })
   fs.writeFileSync(
     nativeStampPath,
