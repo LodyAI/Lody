@@ -6181,7 +6181,7 @@ export class MessageHandler {
         this.touchSession(sessionId);
       }
       if (!reportsSessionActivity && isVisible) {
-        this.sessionActivePresence.native.noteLateActivity(sessionId);
+        this.sessionActivePresence.native.noteLateActivity(sessionId, getServerNow());
       }
       this.captureACPUpdateInvariant(
         'late_acp_update_routed_to_finalized_turn',
@@ -14399,6 +14399,9 @@ export class MessageHandler {
       return;
     state.turn.hasPromptEvents = true;
     state.turn.hasVisibleOutput ||= visible;
+    if (visible) {
+      this.sessionActivePresence.native.noteOutput(sessionId, getServerNow());
+    }
   }
 
   /** Drain the existing image owner before observing content, while this epoch still owns the turn. */

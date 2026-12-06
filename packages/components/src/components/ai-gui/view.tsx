@@ -1972,6 +1972,8 @@ export interface SessionChatStreamViewProps {
   liveTurnActivity?: LiveTurnActivity | null;
   /** Whether, and since when, this client receives the session's history live. */
   historyLive?: HistoryLiveWindow;
+  /** Last output instant reported by the daemon via session presence (local clock ms). */
+  presenceLastOutputAt?: number | null;
   conversationFontSize?: ConversationFontSize;
   /** Full-page overlay that keeps the conversation outline independent of composer height. */
   outlineOverlayRoot?: HTMLElement | null;
@@ -2007,6 +2009,7 @@ type LiveTurnContextValue = {
   clock: Pick<ConversationView, 'lastUpdateAt'> | null;
   activity: LiveTurnActivity | null;
   live: HistoryLiveWindow;
+  presenceLastOutputAt: number | null;
 };
 
 const LiveTurnContext = createContext<LiveTurnContextValue | null>(null);
@@ -2061,6 +2064,7 @@ const useRunningTurnLiveness = (nowMs: number): TurnLiveness | null => {
     sync: live.live.sync,
     liveSince: live.live.since,
     lastUpdateAt: live.clock?.lastUpdateAt ?? null,
+    presenceLastOutputAt: live.presenceLastOutputAt,
     nowMs,
   });
 };
@@ -3125,6 +3129,7 @@ export const SessionChatStreamView = forwardRef<
       agentActivityShimmer = agentActivityTone !== 'warning',
       liveTurnActivity = null,
       historyLive = NOT_LIVE,
+      presenceLastOutputAt = null,
       conversationFontSize = DEFAULT_CONVERSATION_FONT_SIZE,
       suppressStickyAutoScrollRef,
       outlineOverlayRoot,
@@ -3163,8 +3168,9 @@ export const SessionChatStreamView = forwardRef<
         clock: conversationView ?? null,
         activity: liveTurnActivity,
         live: { sync: liveSync, since: liveSince },
+        presenceLastOutputAt,
       }),
-      [conversationView, liveSince, liveSync, liveTurnActivity]
+      [conversationView, liveSince, liveSync, liveTurnActivity, presenceLastOutputAt]
     );
     const [assistantExpansionVersion, setAssistantExpansionVersion] = useState(0);
     const [hoveredAssistantMessageId, setHoveredAssistantMessageId] = useState<string | null>(null);

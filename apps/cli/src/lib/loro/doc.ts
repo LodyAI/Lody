@@ -3268,11 +3268,17 @@ export class LoroDocumentManager {
   }
 
   /** Low-level session presence publish. Call only from the session-active-presence lease owner. */
-  publishSessionPresence(sessionId: SessionId, machineId: MachineId, status: SessionStatus): void {
+  publishSessionPresence(
+    sessionId: SessionId,
+    machineId: MachineId,
+    status: SessionStatus,
+    lastOutputAt?: number
+  ): void {
     this.presenceRuntime?.setSessionPresence({
       sessionId,
       machineId,
       status,
+      ...(lastOutputAt !== undefined ? { lastOutputAt } : {}),
     });
   }
 

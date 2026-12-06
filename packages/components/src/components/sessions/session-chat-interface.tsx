@@ -115,7 +115,9 @@ import {
 import {
   buildSnoozePresets,
   expiredSnoozeTimestamp,
+  getServerTimeOffset,
   isAgentIdentityDifferent,
+  resolveSessionPresenceLastOutputAtMs,
   resolveSessionPullRequests,
   statusViewTier,
 } from '@lody/shared';
@@ -5282,8 +5284,15 @@ export const SessionChatInterface = memo(
         : 'working'
       : null;
     const historyLive = useHistoryLiveWindow(
-      resolveHistoryLiveSync(sessionDocSyncState, browserOnline)
+      resolveHistoryLiveSync(sessionDocSyncState, browserOnline),
+      session.id
     );
+    const presenceLastOutputAtServerMs =
+      resolveSessionPresenceLastOutputAtMs(liveSessionPresence);
+    const presenceLastOutputAt =
+      presenceLastOutputAtServerMs !== null
+        ? presenceLastOutputAtServerMs - getServerTimeOffset()
+        : null;
     const streamSurfaceVisible = isVisible && !preparingWindow && !hideMessageArea;
     const [unreadEntryState, setUnreadEntryState] = useState<{
       sessionId: SessionId;
@@ -8552,6 +8561,7 @@ export const SessionChatInterface = memo(
                                   agentActivityShimmer={agentActivityShimmer}
                                   liveTurnActivity={liveTurnActivity}
                                   historyLive={historyLive}
+                                  presenceLastOutputAt={presenceLastOutputAt}
                                   onFileDiffClick={onFileDiffClick}
                                   onFilePathClick={
                                     onFilePathClick ? handleFilePathClick : undefined
