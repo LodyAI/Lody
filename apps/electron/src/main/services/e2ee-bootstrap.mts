@@ -546,8 +546,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
           return {
             genesisHash: String(bound.genesis),
             record: new Uint8Array(row.record),
-            epochBlob: new Uint8Array(row.epoch_blob),
-            invitation: undefined
+            epochBlob: new Uint8Array(row.epoch_blob)
           }
         })
         return (
@@ -758,8 +757,6 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       genesisRecordHex: string
       membershipId: string
     }) => withLock(joins.accountIdentity(pin)),
-    acceptPersonalJoin: (workspaceId: string, invitationHex: string) =>
-      acceptJoin(workspaceId, joins.accept(workspaceId, invitationHex), joins.origin(workspaceId)),
     acceptPersonalHistory: (workspaceId: string, pages: readonly E2eeWorkspaceHistoryPage[]) =>
       acceptJoin(workspaceId, joins.acceptHistory(workspaceId, pages), joins.origin(workspaceId)),
     acceptPersonalCheckpoint: (workspaceId: string, joined: import('@lody/e2ee-core').LedgerJoin) =>

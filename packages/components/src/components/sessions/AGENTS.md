@@ -96,6 +96,7 @@ Read parent rules and linked context.
 - `AgentRoleDetailPane` is the ONE pane that reads a Role and shows only what it
   pins; `AgentRoleEditorDialog` is the one editor. When the pane cannot fit,
   `ComposerAgentRolePanel` puts agent · model on a second line instead.
+- Mid-session agent switching flows through `useSessionAgentSwitch` and `ComposerAgentState`, scopes Role drafts per switch target, clears staged switches on scheduled send, resolves base identity (`pendingSends > mq > history > SessionMeta`), locks `queuedEdit` to its agent/commands, and derives `forkBlockedByAgentSwitch` in `useSessionDocSyncState`.
 
 ## [Live status and dispatch](../../../../../.agents/docs/sessions-live-status.md)
 

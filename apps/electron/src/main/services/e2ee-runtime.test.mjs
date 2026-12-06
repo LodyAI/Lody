@@ -860,17 +860,48 @@ for (const installation of ['member', 'personal-history', 'personal-snapshot']) 
           } else {
             const invitation = yield* next.host
               .personalInvitation(workspaceId, personalOffer.pairingSessionId)
-              .pipe(Effect.mapError((cause) => new Error('snapshot creation failed', { cause })))
-            assert.ok(invitation)
+              .pipe(
+                Effect.mapError((cause) => new Error('personal invitation check failed', { cause }))
+              )
+            assert.equal(invitation, null)
+            const invalidView = Result.getOrThrow(
+              verifyLedger({
+                anchor: genesis,
+                records: [records[0]],
+                checkpoint: { head: hashRecordBytes(records[0]), length: 1 }
+              })
+            )
             assert.equal(
-              (yield* Effect.result(removed.bootstrap.acceptPersonalJoin(workspaceId, '00')))._tag,
+              (yield* Effect.result(
+                removed.bootstrap.acceptPersonalCheckpoint(workspaceId, {
+                  origin: { kind: 'genesis', record: new Uint8Array(records[0]) },
+                  view: invalidView
+                })
+              ))._tag,
               'Failure'
             )
             assert.equal(yield* removed.bootstrap.hasRemovedWorkspace(workspaceId), true)
+            const joinedView = Result.getOrThrow(
+              verifyLedger({
+                anchor: genesis,
+                records,
+                checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+              })
+            )
             yield* removed.bootstrap
-              .acceptPersonalJoin(workspaceId, invitation.invitationHex)
+              .acceptPersonalCheckpoint(workspaceId, {
+                origin: {
+                  kind: 'genesis',
+                  record: new Uint8Array(records[0]),
+                  suffix: {
+                    records: records.slice(1).map((record) => new Uint8Array(record)),
+                    offset: `p1:${workspaceId}:${records.length}:source-${records.length}:0`
+                  }
+                },
+                view: joinedView
+              })
               .pipe(
-                Effect.mapError((cause) => new Error('snapshot installation failed', { cause }))
+                Effect.mapError((cause) => new Error('checkpoint installation failed', { cause }))
               )
           }
         }

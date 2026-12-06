@@ -98,31 +98,24 @@ void test('a personal delivery retry cannot cross a same-account logout and logi
   assert.deepEqual(clock.pending, [])
 })
 
-void test('a personal delivery registered before publication retires after same-account re-login', async () => {
-  const publication = { entered: deferredMember(), release: deferredMember() }
-  const f = await personalApprovalFixture({ publication })
-  const approval = f.ipc.approvePersonalJoin('team', f.session).then(
-    (value) => ({ value }),
-    (error) => ({ error })
-  )
+void test('a personal delivery registered on approval retires after same-account re-login', async () => {
+  const f = await personalApprovalFixture()
+  const approval = f.ipc.approvePersonalJoin('team', f.session)
   let delivery
   try {
-    await publication.entered.promise
     await f.keyEntered.promise
+    assert.deepEqual(plain(await approval), { admitted: true, invitationPublished: false })
     delivery = f.ipc.keyDeliveryIdle('A', 'team')
     f.identity.userId = undefined
     f.identity.generation++
     f.identity.userId = 'A'
     f.identity.generation++
-    publication.release.resolve()
-    assert.ok((await approval).error)
     f.keyGate.resolve()
     await delivery
     assert.equal(f.ipc.keyDelivery.slots.has('A\nteam'), false)
   } finally {
-    publication.release.resolve()
     f.keyGate.resolve()
-    await approval
+    await approval.catch(() => {})
     await delivery
   }
 })

@@ -15,7 +15,7 @@ export type HistoryQueryRow = {
   userTurnId?: unknown;
   userId?: unknown;
   inputConfig?: { _lodyDeliveryKind?: unknown; inputBlocks?: Record<string, unknown>[] };
-  items?: Record<string, unknown>[];
+  items: Record<string, unknown>[];
 };
 export type HistoryQueryAccess = {
   field(value: unknown, key: string): unknown;
@@ -78,7 +78,7 @@ export function historyQueryRow(
     };
   }
   const items = access.field(value, 'items');
-  row.items = Array.from({ length: access.length(items) }, (_, index) => {
+  const projectedItems = Array.from({ length: access.length(items) }, (_, index) => {
     const source = access.at(items, index),
       item: Record<string, unknown> = {};
     for (const name of itemNames) {
@@ -111,7 +111,7 @@ export function historyQueryRow(
     }
     return item;
   });
-  return row;
+  return { ...row, items: projectedItems };
 }
 
 /** Whether a turn shows in a transcript: a user, assistant or completion row with visible content. */
