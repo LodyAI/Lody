@@ -181,6 +181,7 @@ const BUILTIN_BUB_CAPABILITY_SOURCE_VERSION = 'builtin-bub:acp';
 
 // User-managed version; refresh capabilities explicitly after upgrading.
 const BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION = 'builtin-dimcode:local-acp';
+const BUILTIN_MCODE_CAPABILITY_SOURCE_VERSION = 'builtin-mcode:local-acp';
 // This identifies the delivered connector; ACP initialize identifies the running service.
 const SORBET_ACP_PACKAGE_NAME = '@sorbetai/acp';
 const SORBET_ACP_VERSION = '0.1.0-alpha.41';
@@ -272,6 +273,13 @@ for (const id of ['kimi', 'kimi-code']) {
     distribution: { local: { command: 'kimi', args: ['acp'], versionArgs: ['-V'] } },
   };
 }
+registryAgentsById['minimax-code'] = {
+  id: 'minimax-code',
+  name: 'MiniMax Code',
+  version: '0.7.9',
+  description: 'MiniMax Code is an AI coding agent with Agent Client Protocol support.',
+  distribution: { npx: { package: '@minimax-ai/code-acp@0.7.9', args: ['acp'] } },
+};
 registryAgentsById.dimcode = {
   id: 'dimcode',
   name: 'DimCode',
@@ -401,6 +409,9 @@ export function getAcpCapabilitySourceVersion(
       }
       if (input.agentType === 'dimcode') {
         return BUILTIN_DIMCODE_CAPABILITY_SOURCE_VERSION;
+      }
+      if (input.agentType === 'mcode') {
+        return BUILTIN_MCODE_CAPABILITY_SOURCE_VERSION;
       }
       if (input.agentType === 'bub') {
         // Bub is a user-installed CLI whose version Lody does not own, so the
@@ -733,6 +744,16 @@ async function resolveBuiltinACPProcessLaunch(
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
     };
   }
+  if (input.agentType === 'mcode') {
+    // MiniMax Code ships its own `mcode acp` ACP server and is installed by the
+    // user. Lody neither downloads nor versions it; credentials and state stay
+    // in MiniMax Code's own data directory.
+    return {
+      command: 'mcode',
+      args: ['acp', ...(input.extraArgs ?? [])],
+      capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
+    };
+  }
   if (input.agentType === 'bub') {
     // Bub ships its own `bub acp` ACP server and is installed by the user
     // (`bub install bub-acp-server`). Lody neither downloads nor versions it;
@@ -852,6 +873,11 @@ async function resolveBuiltinACPProcessLaunch(
 export async function resolveBuiltinAuthenticationProcessLaunch(
   input: ResolveBuiltinAuthenticationProcessLaunchInput
 ): Promise<ResolvedACPProcessLaunch | null> {
+  if (input.cliType === 'builtin' && input.agentType === 'mcode') {
+    if (input.action === 'status') return null;
+    return { command: 'mcode', args: ['login', '--no-browser'] };
+  }
+
   if (input.cliType !== 'builtin' || !isManagedBuiltinAgentType(input.agentType)) {
     throw new Error(`Unsupported builtin authentication type: ${input.agentType}`);
   }

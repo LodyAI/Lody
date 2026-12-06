@@ -22,6 +22,7 @@ import { REGISTRY_AGENT_ICON_SVGS } from './registry-agent-icons';
 import { ICON_GLYPH_BOX_CLASS, iconSurface } from './surface';
 import bubSvg from '@/assets/bub.svg?raw';
 import dimcodeSvg from '@/assets/dimcode.svg?raw';
+import mcodeLogoSvg from '@/assets/mcode-logo.svg?raw';
 import lodySvg from '@/assets/lody.svg?raw';
 
 const lodyAgentSvg = lodySvg.replace('fill="#E2E8F0"', 'fill="currentColor"');
@@ -106,12 +107,23 @@ export function AgentIcon({
     if (agentType === 'claude') return <AnthropicIcon className={cls} />;
     if (agentType === 'codex') return <OpenAIIcon className={cls} />;
     if (agentType === 'deepseek') return <DeepSeekIcon className={cls} />;
-    if (agentType === 'bub' || agentType === 'dimcode' || agentType === 'sorbet') {
+    if (
+      agentType === 'bub' ||
+      agentType === 'dimcode' ||
+      agentType === 'sorbet' ||
+      agentType === 'mcode'
+    ) {
       return (
         <InlineSvg
           fillParent
           raw={
-            agentType === 'sorbet' ? lodyAgentSvg : agentType === 'dimcode' ? dimcodeSvg : bubSvg
+            agentType === 'sorbet'
+              ? lodyAgentSvg
+              : agentType === 'dimcode'
+                ? dimcodeSvg
+                : agentType === 'mcode'
+                  ? mcodeLogoSvg
+                  : bubSvg
           }
           className={inlineGlyphClass}
         />

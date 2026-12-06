@@ -782,7 +782,7 @@ export class AcpAuthenticationManager {
     // Protocol-authenticated builtins advertise their sign-in methods over ACP.
     const isBuiltinAuthentication =
       options.cliType === 'builtin' &&
-      isManagedBuiltinAgentType(options.agentType) &&
+      (isManagedBuiltinAgentType(options.agentType) || options.agentType === 'mcode') &&
       !usesAcpProtocolAuthentication(options.cliType, options.agentType);
     const displayName = isBuiltinAuthentication
       ? getBuiltinDisplayName(options.agentType)

@@ -730,7 +730,7 @@ describe('AgentConfigDialog', () => {
     expect(getSelectedOption()?.textContent).toContain('Kimi Code');
     expect(
       getOptionButtons()
-        .slice(0, 10)
+        .slice(0, 11)
         .map((option) => option.textContent)
     ).toEqual([
       expect.stringContaining('Codex'),
@@ -743,6 +743,7 @@ describe('AgentConfigDialog', () => {
       expect.stringContaining('Devin'),
       expect.stringContaining('Bub'),
       expect.stringContaining('Dimcode'),
+      expect.stringContaining('MiniMax Code'),
     ]);
     expect(getOptionButtons().some((option) => option.textContent?.includes('Lody Agent'))).toBe(
       false
@@ -752,7 +753,7 @@ describe('AgentConfigDialog', () => {
     ).toBe(false);
     expect(
       getOptionButtons()
-        .slice(10, 14)
+        .slice(11, 15)
         .map((option) => option.textContent)
     ).toEqual([
       expect.stringContaining('GLM over Claude Code'),

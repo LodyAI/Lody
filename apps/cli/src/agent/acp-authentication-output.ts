@@ -1,7 +1,5 @@
 import { stripVTControlCharacters } from 'node:util';
 
-import type { BuiltinCliType } from '@lody/shared';
-
 const MAX_AUTHENTICATION_OUTPUT_BUFFER = 32_768;
 const AUTHORIZATION_URL_PATTERN = /https:\/\/[^\s"'<>]+/gu;
 // Kimi currently emits 4-4 codes while Codex emits 4-5. Keep the upper
@@ -19,7 +17,7 @@ function hasDomain(hostname: string, domain: string): boolean {
   return hostname === domain || hostname.endsWith(`.${domain}`);
 }
 
-function isTrustedAuthorizationUrl(agentType: BuiltinCliType, url: URL): boolean {
+function isTrustedAuthorizationUrl(agentType: string, url: URL): boolean {
   if (url.protocol !== 'https:') return false;
   if (agentType === 'claude') {
     return (
@@ -40,6 +38,12 @@ function isTrustedAuthorizationUrl(agentType: BuiltinCliType, url: URL): boolean
     return (
       hasDomain(url.hostname, 'accounts.x.ai') &&
       (url.pathname.startsWith('/oauth2/device') || url.pathname.startsWith('/device'))
+    );
+  }
+  if (agentType === 'mcode') {
+    return (
+      (url.hostname === 'account.minimax.cn' || url.hostname === 'account.minimax.io') &&
+      url.pathname === '/oauth-authorize'
     );
   }
   return hasDomain(url.hostname, 'kimi.com') && url.pathname.startsWith('/code/authorize_device');
@@ -142,7 +146,7 @@ class AuthorizationOutputParser {
 
 /** Pinned provider CLI output, restricted to that provider's allowlisted hosts. */
 export class BuiltinAuthenticationOutputParser extends AuthorizationOutputParser {
-  constructor(agentType: BuiltinCliType) {
+  constructor(agentType: string) {
     super(
       (url) => isTrustedAuthorizationUrl(agentType, url),
       agentType === 'claude' || agentType === 'antigravity',

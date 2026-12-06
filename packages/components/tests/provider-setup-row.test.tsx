@@ -26,6 +26,10 @@ vi.mock('../src/lib/native-browser', () => ({
   openExternalUrl: (url: string) => mocks.openExternalUrl(url),
 }));
 
+vi.mock('../src/components/settings/acp-authentication-panel', () => ({
+  AcpAuthenticationPanel: () => <div>Sign in with MiniMax</div>,
+}));
+
 const machineId = 'machine-bub-setup' as MachineId;
 const machine: MachineViewMeta = {
   id: machineId,
@@ -143,5 +147,122 @@ describe('ProviderSetupRow installation recovery', () => {
     expect(mocks.writeClipboard).toHaveBeenCalledWith('npm install -g dimcode');
     expect(container.querySelector('button[aria-label="Copied"]') !== null).toBe(success);
     expect(container.querySelector('button[aria-label="Copy"]') !== null).toBe(!success);
+  });
+
+  it('shows the MiniMax Code install command when mcode is missing', async () => {
+    mocks.writeClipboard.mockResolvedValue(true);
+    await renderSetup('runtime-unavailable', 'mcode');
+
+    expect(container.querySelector('code')?.textContent).toBe('npm install -g @minimax-ai/code');
+    expect(container.textContent).toContain(
+      'mcode not detected. Install it with npm install -g @minimax-ai/code'
+    );
+    const copy = container.querySelector<HTMLButtonElement>('button[aria-label="Copy"]');
+    await act(async () => {
+      copy?.click();
+    });
+    expect(mocks.writeClipboard).toHaveBeenCalledWith('npm install -g @minimax-ai/code');
+  });
+});
+
+function createAwaitingAuthSetup(agentType = 'mcode'): ProviderSetupTask {
+  const id = `provider-setup-${agentType}` as AgentConfigId;
+  return {
+    v: 1,
+    id,
+    machineId,
+    config: {
+      id,
+      machineId,
+      name: agentType === 'mcode' ? 'MiniMax Code' : agentType,
+      cliType: 'builtin',
+      agentType,
+      env: {},
+    },
+    status: 'awaiting-auth',
+    attempt: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+describe('ProviderSetupRow awaiting-auth recheck', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('retries once when an awaiting-auth row is shown, not again until remount', async () => {
+    const onRetry = vi.fn(async () => {});
+    const setup = createAwaitingAuthSetup();
+
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={setup}
+          machine={machine}
+          onRetry={onRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith(setup);
+    expect(container.textContent).toContain('Sign in to finish this provider setup.');
+
+    const laterRetry = vi.fn(async () => {});
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={{ ...setup, attempt: 2, updatedAt: 2 }}
+          machine={machine}
+          onRetry={laterRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(laterRetry).not.toHaveBeenCalled();
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    const remountRetry = vi.fn(async () => {});
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={setup}
+          machine={machine}
+          onRetry={remountRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(remountRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not auto-retry a failed setup', async () => {
+    const onRetry = vi.fn(async () => {});
+    await act(async () => {
+      root.render(
+        <ProviderSetupRow
+          setup={createFailedBubSetup('verification-failed')}
+          machine={machine}
+          onRetry={onRetry}
+          onDelete={async () => {}}
+        />
+      );
+    });
+    expect(onRetry).not.toHaveBeenCalled();
   });
 });
