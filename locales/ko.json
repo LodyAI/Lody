@@ -7853,5 +7853,7 @@
   "commands.palette.conversationSearch.coverage": "{{total}}개 중 {{indexed}}개 세션 색인됨",
   "commands.palette.conversationSearch.coverageSince": "{{total}}개 중 {{indexed}}개 세션 색인됨 · {{since}} 이후",
   "commands.palette.conversationSearch.indexingNewContent": "새 콘텐츠 색인 중...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}}개 세션이 이 기기에 동기화되지 않았습니다"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}}개 세션이 이 기기에 동기화되지 않았습니다",
+  "e2ee.remoteMachine.macVerified": "이 페어링 명령으로 확인되었습니다.",
+  "e2ee.remoteMachine.macInvalid": "이 페어링 명령으로 연결을 확인할 수 없습니다. 새 명령을 생성해 다시 실행하세요."
 }

@@ -7849,5 +7849,7 @@
   "commands.palette.conversationSearch.coverage": "已索引 {{indexed}} / {{total}} 个会话",
   "commands.palette.conversationSearch.coverageSince": "已索引 {{indexed}} / {{total}} 个会话 · 覆盖自 {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "正在索引新内容...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 个会话尚未同步到本机"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 个会话尚未同步到本机",
+  "e2ee.remoteMachine.macVerified": "已通过当前配对命令校验。",
+  "e2ee.remoteMachine.macInvalid": "无法通过当前配对命令校验此连接。请重新生成配对命令后再试。"
 }

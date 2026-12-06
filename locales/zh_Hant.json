@@ -7853,5 +7853,7 @@
   "commands.palette.conversationSearch.coverage": "已索引 {{indexed}} / {{total}} 個工作階段",
   "commands.palette.conversationSearch.coverageSince": "已索引 {{indexed}} / {{total}} 個工作階段 · 涵蓋自 {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "正在索引新內容...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 個工作階段尚未同步至本機"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 個工作階段尚未同步至本機",
+  "e2ee.remoteMachine.macVerified": "已通過目前配對指令驗證。",
+  "e2ee.remoteMachine.macInvalid": "無法通過目前配對指令驗證此連線。請重新產生配對指令後再試。"
 }
