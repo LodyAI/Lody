@@ -118,10 +118,10 @@ export class ReviewPage {
     await this.changeRow(path).click();
     await expect(this.activeSidePanelTab()).toContainText(/^(All Changes|全部变更)$/iu);
 
-    const readyDiffs = this.sidePanel.locator('[data-section-id="diff-viewer"]');
-    await expect(readyDiffs).toHaveCount(expectedPaths.length, { timeout: 60_000 });
-    const focusedCard = this.diffCard(path);
-    await expect(focusedCard).toHaveCount(1);
+    const diffBlocks = this.sidePanel.locator('[data-diff-path]');
+    await expect(diffBlocks).toHaveCount(expectedPaths.length, { timeout: 60_000 });
+    const focusedCard = this.diffBlock(path).locator('[data-section-id="diff-viewer"]');
+    await expect(focusedCard).toHaveCount(1, { timeout: 60_000 });
     await expect(focusedCard).toBeInViewport();
     await expect(focusedCard.locator('[aria-expanded]').first()).toHaveAttribute(
       'aria-expanded',
@@ -129,7 +129,7 @@ export class ReviewPage {
     );
     for (const otherPath of expectedPaths) {
       if (otherPath === path) continue;
-      await expect(this.diffCard(otherPath).locator('[aria-expanded]').first()).toHaveAttribute(
+      await expect(this.diffBlock(otherPath).locator('[aria-expanded]').first()).toHaveAttribute(
         'aria-expanded',
         'false'
       );
@@ -137,11 +137,16 @@ export class ReviewPage {
   }
 
   async expandCollapsedDiffCard(path: string): Promise<void> {
-    const card = this.diffCard(path);
-    const trigger = card.locator('[aria-expanded]').first();
+    const block = this.diffBlock(path);
+    const trigger = block.locator('[aria-expanded]').first();
     await expect(trigger).toHaveAttribute('aria-expanded', 'false');
     await trigger.click();
-    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const viewer = block.locator('[data-section-id="diff-viewer"]');
+    await expect(viewer).toHaveCount(1, { timeout: 60_000 });
+    await expect(viewer.locator('[aria-expanded]').first()).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    );
   }
 
   async hide(): Promise<void> {
@@ -194,10 +199,8 @@ export class ReviewPage {
     return this.sidePanel.locator('[role="tab"]').filter({ hasText: /^(Files|文件)$/iu });
   }
 
-  private diffCard(path: string): Locator {
-    return this.sidePanel
-      .locator('[data-section-id="diff-viewer"]')
-      .filter({ has: this.page.getByTitle(path, { exact: true }) });
+  private diffBlock(path: string): Locator {
+    return this.sidePanel.locator(`[data-diff-path=${JSON.stringify(path)}]`);
   }
 
   private activeSidePanelTab(): Locator {
