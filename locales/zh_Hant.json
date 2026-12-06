@@ -7824,5 +7824,16 @@
   "bugReport.nativeDiagnosticsPreview": "查看將要傳送的內容",
   "bugReport.nativeDiagnosticsUploading": "原生引擎診斷正在上傳，可以關閉此視窗。",
   "bugReport.nativeDiagnosticsFailed": "報告已儲存，但原生引擎診斷沒能附上。請重試上傳。",
-  "bugReport.nativeDiagnosticsUploaded": "原生引擎診斷已上傳。"
+  "bugReport.nativeDiagnosticsUploaded": "原生引擎診斷已上傳。",
+  "sidebar.groupActivity.failedTurn": "{{count}} 個執行失敗",
+  "sessions.contextMenu.setParentConversation": "設為子對話…",
+  "sessions.contextMenu.changeParentConversation": "變更父對話…",
+  "sessions.contextMenu.detachFromParent": "脫離為獨立對話",
+  "sessions.relations.changeParent": "父對話…",
+  "sessions.parentPicker.setTitle": "選擇父對話",
+  "sessions.parentPicker.changeTitle": "變更父對話",
+  "sessions.parentPicker.searchPlaceholder": "搜尋對話…",
+  "sessions.parentPicker.noMatches": "沒有符合的對話",
+  "sessions.parentPicker.empty": "沒有可設為父對話的會話",
+  "sessions.parentPicker.saveFailed": "無法更新父對話關係。"
 }

@@ -179,10 +179,12 @@ const historyItem = (item: LodyOperationItemResult): LodyOperationItemResult => 
     };
   }
   const rebounded =
-    reboundOutputPreview(original, HISTORY_OUTPUT_PREVIEW_MAX_BYTES, {
-      sessionId: item.target.sessionId,
-      turnId: item.assistantTurnId,
-    }) ?? previewOutput(original.text, HISTORY_OUTPUT_PREVIEW_MAX_BYTES);
+    (item.assistantTurnId
+      ? reboundOutputPreview(original, HISTORY_OUTPUT_PREVIEW_MAX_BYTES, {
+          sessionId: item.target.sessionId,
+          turnId: item.assistantTurnId,
+        })
+      : undefined) ?? previewOutput(original.text, HISTORY_OUTPUT_PREVIEW_MAX_BYTES);
   const extraOmittedBytes = Math.max(0, bytes(original.text) - bytes(rebounded.text));
   const omittedBytes = (original.omittedBytes ?? 0) + extraOmittedBytes;
   return {

@@ -46,6 +46,8 @@ export type OpenedBySessionTreeNode<T> = {
   childCount: number;
   /** False only when `childCount > 0` and the user collapsed the opener. */
   expanded: boolean;
+  /** Children hidden while this opener is collapsed; omitted when expanded or empty. */
+  collapsedChildren?: readonly T[];
 };
 
 export type BuildOpenedBySessionTreeOptions<T> = {
@@ -275,6 +277,7 @@ export function buildOpenedBySessionTree<T>(
       isLastChild: false,
       childCount: children.length,
       expanded,
+      ...(!expanded && children.length > 0 ? { collapsedChildren: children } : {}),
     });
     if (!expanded) continue;
     children.forEach((child, index) => {

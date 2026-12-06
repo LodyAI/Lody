@@ -15,6 +15,13 @@ One session can act as a coordinator that creates, steers, inspects, and collect
 | `useCurrentSessionAsParent: false`, `workContext.kind: "chat"` (or omitted without a Role) | Independent plain-chat session with no repository. |
 
 - **Explicit `false` for sidebar sub-sessions**: Same-machine Local Project Role creation defaults to a shared Tab when both `useCurrentSessionAsParent` and `workContext` are omitted. Pass `useCurrentSessionAsParent: false` explicitly whenever you want an independent sidebar sub-conversation.
+- **Subtask vs. `standalone: true` (receipt symmetry)**:
+  - Default `lody_session_create` spawns a sub-conversation under the calling session (or an explicit `parentConversationId`), returns a completion receipt to the caller, and keeps human unread dots quiet on normal completion (permission waits and failed turns still alert the user).
+  - Pass `standalone: true` for fire-and-forget independent work (e.g. spinning off a new feature or separate repo investigation that the caller does not need a receipt for): it sets `parentConversationId: null`, finishes immediately once durable without waking the caller, and alerts the human user with an unread dot on completion.
+  - Prefer your runtime's native read-only subagent for quick local codebase research rather than creating a full Lody session.
+- **Managing hierarchy and lifecycle (`lody_session_manage`)**:
+  - `action: "set_parent"` attaches, reparents, or detaches (`parentConversationId: null`) any active root conversation while preserving immutable `openedBySessionId` provenance (users can also adjust parents from row/header menus or the Info Bar relations popover).
+  - `action: "settle"` marks one or up to 20 finished sub-conversations as settled in the Status view (defaults to the calling session when omitted) so completed worker threads do not linger in Focus.
 - **Coordination rules and limits**:
   - Delegated Operations deliver completion callbacks automatically — do **not** poll in a loop, use legacy `wait=true`, or send courtesy/acknowledgement-only replies ("thank you", "got it").
   - During a turn triggered by another session, sending a new chat back to that sender fails with non-retryable `REVERSE_CHAT_FORBIDDEN`; return your answer by finishing your own turn instead.

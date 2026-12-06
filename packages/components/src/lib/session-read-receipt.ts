@@ -125,6 +125,7 @@ export function resolveManualUnreadLatch(
 
 type SessionUnreadInput = {
   lastMessageAt?: number;
+  unreadMessageAt?: number | null;
   lastReadAt?: number;
   snoozedUntil?: number;
   isTabClosed?: boolean;

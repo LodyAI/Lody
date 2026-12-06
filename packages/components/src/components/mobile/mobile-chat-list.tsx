@@ -141,7 +141,9 @@ export const MOBILE_CHAT_PREVIEW_MAX_ROOTS = 5;
 const CHAT_OPENED_BY_TREE_ACCESSORS = {
   getId: (chat: MobileConversationItem) => chat.id,
   getOpenedBySessionId: (chat: MobileConversationItem) =>
-    chat.openedByRowSessionId ?? chat.openedBySessionId,
+    chat.openedByRowSessionId !== undefined
+      ? chat.openedByRowSessionId
+      : (chat.openedBySessionId ?? null),
 } as const;
 
 /* Per-bucket preview state. Owned by `MobileChatList` (one flag per bucket id)

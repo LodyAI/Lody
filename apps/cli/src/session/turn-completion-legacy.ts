@@ -24,6 +24,8 @@ export const awaitNativeWorkSettlementLegacy = (
  */
 export const publishTurnCompletionLegacy = (options: {
   completedAt: number;
+  alertUser?: boolean;
+  settleOnCompletion?: boolean;
   sessionDoc: SessionDocument;
   workspaceDocument: Pick<LoroDocumentManager, 'getRemoteStreamsGeneration'> &
     Partial<Pick<LoroDocumentManager, 'getOrCreateSessionDoc' | 'isSessionDocCleaning' | 'repo'>>;
@@ -92,13 +94,21 @@ export const publishTurnCompletionLegacy = (options: {
           const synced = await backend.waitUntilSynced({ timeoutMs: 4_000 });
           return synced && workspaceDocument.getRemoteStreamsGeneration() === remoteGeneration;
         }),
-        publishUnread: fromPromise(() =>
-          currentDoc && isDocLive(currentDoc)
-            ? currentDoc.setLastMessageAt(options.completedAt)
-            : reacquireLiveDoc().then((live) =>
-                live ? live.doc.setLastMessageAt(options.completedAt) : undefined
-              )
-        ),
+        publishUnread: fromPromise(async () => {
+          const targetDoc =
+            currentDoc && isDocLive(currentDoc) ? currentDoc : (await reacquireLiveDoc())?.doc;
+          if (!targetDoc) return;
+          await targetDoc.setLastMessageAt(options.completedAt, {
+            alertUser: options.alertUser,
+          });
+          if (options.settleOnCompletion && workspaceDocument.repo?.upsertDocMeta) {
+            const roomId = targetDoc.roomId || getSessionRoomId(targetDoc.sessionId);
+            await workspaceDocument.repo.upsertDocMeta(roomId, {
+              settledAt: options.completedAt,
+              snoozedUntil: undefined,
+            });
+          }
+        }),
         notify: fromPromise(() => {
           if (!currentDoc) return Promise.resolve();
           if (isDocLive(currentDoc)) return options.notify();

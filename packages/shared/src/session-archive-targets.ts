@@ -1,7 +1,8 @@
 import type { SessionMeta } from './schema';
 import type { SessionId } from './ids';
+import { resolveSessionLogicalParentId } from './session-relations';
 
-/** Archive contained Tabs only; opened-by provenance is not lifecycle ownership. */
+/** Archive contained Tabs only; logical parent relations are not lifecycle ownership. */
 export function collectSessionArchiveTargets(
   sessionId: SessionId,
   sessions: readonly SessionMeta[]
@@ -10,8 +11,9 @@ export function collectSessionArchiveTargets(
 }
 
 /**
- * Contained Tabs plus every Session opened from this tree, recursively. Archive
- * follows these only when the user explicitly chose to include them.
+ * Contained Tabs plus every sub-conversation attached to this tree (following
+ * mutable `parentConversationId`, falling back to `openedBySessionId`), recursively.
+ * Archive follows these only when the user explicitly chose to include them.
  */
 export function collectSessionTreeTargets(
   sessionId: SessionId,
@@ -20,7 +22,7 @@ export function collectSessionTreeTargets(
   return collectDescendants(
     sessionId,
     sessions,
-    (session) => session.parentSessionId ?? session.openedBySessionId
+    (session) => session.parentSessionId ?? resolveSessionLogicalParentId(session)
   );
 }
 

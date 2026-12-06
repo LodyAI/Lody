@@ -106,8 +106,10 @@ import {
   withSessionSendStates,
   SidebarSessionTitleText,
   SessionRowOpenedByMenuItems,
+  SessionRowParentMenuItems,
   buildSessionRowOpenedByTreeSlot,
   SidebarBranchSegment,
+  type SidebarGroupActivity,
   type SidebarRowKind,
   type SessionRowOpenedByTreeSlot,
   SIDEBAR_ROW_LIST_CLASS,
@@ -156,6 +158,10 @@ import {
   RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
+import {
+  ParentConversationPickerDialog,
+  type ParentConversationPickerTarget,
+} from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
 
 export type SidebarUpdatedItemKind = SidebarRowKind;
@@ -173,11 +179,14 @@ export type SidebarUpdatedItem = {
    */
   openedBySessionId?: string | null;
   /**
-   * Sidebar row this one nests under — the opener's ROOT Session when the opener
-   * is a child Tab, otherwise the opener itself. It is also the root route for
-   * precise child-Tab navigation; it never replaces `openedBySessionId`.
-   * Nesting is resolved within one rendered section; desktop section placement
-   * keeps pinned openers together with their visible opened Sessions.
+   * Root route id for creation provenance (`openedBySessionId`), preserved even
+   * after `parentConversationId` detaches or reparents the conversation.
+   */
+  openerRootSessionId?: string | null;
+  /**
+   * Sidebar row this one nests under — respects explicit `parentConversationId`
+   * (`null` detaches as standalone, string attaches to that root), falling back
+   * to the opener's root Session when `parentConversationId` is omitted.
    */
   openedByRowSessionId?: string | null;
   /**
@@ -432,7 +441,9 @@ const EMPTY_TREE_NODES: OpenedBySessionTreeNode<SidebarUpdatedItem>[] = [];
 export const SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS = {
   getId: (item: SidebarUpdatedItem) => item.id,
   getOpenedBySessionId: (item: SidebarUpdatedItem) =>
-    item.openedByRowSessionId ?? item.openedBySessionId ?? null,
+    item.openedByRowSessionId !== undefined
+      ? item.openedByRowSessionId
+      : (item.openedBySessionId ?? null),
 } as const;
 
 /** TOP-LEVEL row count — what the preview threshold is measured against. */
@@ -510,6 +521,11 @@ export type SidebarUpdatedSessionListProps = {
   onMarkItemUnread?: (id: string) => void;
   /** Rename an item through the shared Rename Chat dialog. */
   onRenameItem?: (id: string, nextTitle: string) => void | Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  onSetItemParentConversation?: (
+    id: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
   /** Toggle pin. Mirrors `SessionList.onTogglePinSession`: receives the next desired pin state. */
   onTogglePinItem?: (id: string, nextPinned: boolean) => void;
   /** Snooze a session until `snoozedUntil` (epoch ms) into Status Later. */
@@ -641,6 +657,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   onArchiveItem,
   onMarkItemUnread,
   onRenameItem,
+  onSetItemParentConversation,
   onTogglePinItem,
   onSnoozeItem,
   onSettleItem,
@@ -734,12 +751,24 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   );
 
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
+  const [parentPickerTarget, setParentPickerTarget] =
+    useState<ParentConversationPickerTarget | null>(null);
   const [customSnoozeTarget, setCustomSnoozeTarget] = useState<CustomSnoozeDialogTarget | null>(
     null
   );
   const beginRename = useCallback((id: string, currentTitle: string) => {
     setRenameTarget({ sessionId: id as SessionId, initialTitle: currentTitle });
   }, []);
+  const beginSetParent = useCallback(
+    (id: string, currentTitle: string, currentParentId: string | null) => {
+      setParentPickerTarget({
+        sessionId: id as SessionId,
+        sessionTitle: currentTitle,
+        currentParentId: currentParentId as SessionId | null,
+      });
+    },
+    []
+  );
   const beginCustomSnooze = useCallback((id: string, title: string) => {
     setCustomSnoozeTarget({ sessionId: id, title });
   }, []);
@@ -996,6 +1025,16 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                               tallOpener: true,
                             }
                           : openedByTree;
+                      const foldedChildrenActivity =
+                        !node.expanded && node.collapsedChildren?.length
+                          ? summarizeSidebarGroupActivity(
+                              withSessionSendStates(
+                                node.collapsedChildren,
+                                (entry) => entry.id,
+                                sendStates
+                              )
+                            )
+                          : null;
                       return (
                         <SessionOpenedByTreeRow
                           key={node.item.id}
@@ -1015,6 +1054,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             onArchive={onArchiveItem}
                             onMarkUnread={onMarkItemUnread}
                             onRename={onRenameItem}
+                            onSetParentConversation={onSetItemParentConversation}
                             onTogglePin={onTogglePinItem}
                             onSnooze={effectiveShowStatusActions ? onSnoozeItem : undefined}
                             onSettle={effectiveShowStatusActions ? onSettleItem : undefined}
@@ -1030,6 +1070,8 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             onShareWithTeam={onShareItemWithTeam}
                             onOpenPullRequest={onOpenPullRequest}
                             onBeginRename={beginRename}
+                            onBeginSetParent={beginSetParent}
+                            foldedChildrenActivity={foldedChildrenActivity}
                             pinSectionMenu={node.item.isPinned ? pinSectionMenu : undefined}
                             nativeDrag={!pinDrag}
                             openedByTree={treeSlot}
@@ -1134,6 +1176,17 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
           onClose={() => setRenameTarget(null)}
           onRename={(sessionId, nextTitle) => onRenameItem?.(sessionId, nextTitle)}
         />
+        <ParentConversationPickerDialog
+          target={parentPickerTarget}
+          onClose={() => setParentPickerTarget(null)}
+          onSelectParent={
+            onSetItemParentConversation
+              ? async (sessionId, parentConversationId) => {
+                  await onSetItemParentConversation(sessionId, parentConversationId);
+                }
+              : undefined
+          }
+        />
         <CustomSnoozeDialog
           target={customSnoozeTarget}
           now={now}
@@ -1205,6 +1258,10 @@ type UpdatedItemRowProps = {
   onArchive?: (id: string) => void;
   onMarkUnread?: (id: string) => void;
   onRename?: (id: string, nextTitle: string) => void | Promise<void>;
+  onSetParentConversation?: (
+    id: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
   onTogglePin?: (id: string, nextPinned: boolean) => void;
   onSnooze?: (id: string, snoozedUntil: number) => void;
   onSettle?: (id: string) => void;
@@ -1220,6 +1277,8 @@ type UpdatedItemRowProps = {
   onShareWithTeam?: (id: string) => void;
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
   onBeginRename: (id: string, currentTitle: string) => void;
+  onBeginSetParent: (id: string, currentTitle: string, currentParentId: string | null) => void;
+  foldedChildrenActivity?: SidebarGroupActivity | null;
   openedByTree?: SessionRowOpenedByTreeSlot;
   contextMenuLabels: SidebarUpdatedContextMenuLabels;
   pinSectionMenu?: SidebarPinSectionMenu;
@@ -1243,6 +1302,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   onArchive,
   onMarkUnread,
   onRename,
+  onSetParentConversation,
   onTogglePin,
   onSnooze,
   onSettle,
@@ -1254,6 +1314,8 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   onShareWithTeam,
   onOpenPullRequest,
   onBeginRename,
+  onBeginSetParent,
+  foldedChildrenActivity,
   pinSectionMenu,
   nativeDrag = true,
   openedByTree,
@@ -1319,6 +1381,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   const canArchive = !readOnly && typeof onArchive === 'function';
   const canMarkUnread = typeof onMarkUnread === 'function' && !item.hasUnreadMessages;
   const canRename = !readOnly && typeof onRename === 'function';
+  const canSetParent = !readOnly && typeof onSetParentConversation === 'function';
   const canTogglePin = typeof onTogglePin === 'function';
   const nowMs = now instanceof Date ? now.getTime() : Date.now();
   const statusGroup = statusViewTier({ ...item, activityAt: getSortKey(item) }, nowMs);
@@ -1358,12 +1421,19 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   // NOT nested (opener archived or filtered
   // out), which is exactly when the tree cannot show the link.
   const openerSessionId = normalizeSessionRowId(item.openedBySessionId);
-  const openerRootSessionId = normalizeSessionRowId(item.openedByRowSessionId) ?? openerSessionId;
+  const currentParentId = normalizeSessionRowId(
+    SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS.getOpenedBySessionId(item)
+  );
+  const openerRootSessionId =
+    normalizeSessionRowId(item.openerRootSessionId) ??
+    normalizeSessionRowId(item.openedByRowSessionId) ??
+    openerSessionId;
   const canGoToOpener = Boolean(openerSessionId && typeof onSelect === 'function');
   const openedByOpener = openedByTree?.kind === 'opener' ? openedByTree : null;
   const hasMenuActions =
     !isMobile &&
     (canRename ||
+      canSetParent ||
       canTogglePin ||
       canSnooze ||
       canSettle ||
@@ -1575,6 +1645,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
             isWorking={item.isWorking}
             hasFailedTurn={item.hasFailedTurn}
             hasUnreadMessages={item.hasUnreadMessages}
+            foldedChildrenActivity={foldedChildrenActivity}
             fadeClassName={stylex.props(updatedStyles.rowFade).className}
             restIcon={
               snoozeCountdown ||
@@ -1788,7 +1859,16 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
             {contextMenuLabels.rename}
           </ContextMenu.Item>
         ) : null}
-        {(openedByOpener || canTogglePin || canMarkUnread || canRename) &&
+        {canSetParent ? (
+          <SessionRowParentMenuItems
+            hasParent={Boolean(currentParentId)}
+            onSetParent={() => onBeginSetParent(item.id, item.title, currentParentId)}
+            onDetachParent={() => {
+              void onSetParentConversation?.(item.id, null);
+            }}
+          />
+        ) : null}
+        {(openedByOpener || canTogglePin || canMarkUnread || canRename || canSetParent) &&
         (canCopyUrl || branchName || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -2238,7 +2318,8 @@ function usePinnedDropGap(
       }
     } else {
       for (const item of items) {
-        rootOf.set(item.id, item.isPinned ? item.id : (item.openedByRowSessionId ?? item.id));
+        const parentRowId = SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS.getOpenedBySessionId(item);
+        rootOf.set(item.id, item.isPinned ? item.id : (parentRowId ?? item.id));
         if (item.isPinned) rootIds.push(item.id);
       }
     }

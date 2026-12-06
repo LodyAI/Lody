@@ -1773,7 +1773,7 @@ export class SessionDispatchWatcher {
               notificationAudience:
                 dispatchSource === 'rpc'
                   ? { kind: 'unknown' }
-                  : turnNotificationAudience(nextUserTurn.author),
+                  : turnNotificationAudience(nextUserTurn.author, nextUserTurn.inputConfig),
             },
             dispatchSource,
             accessPromise: executionAccessPromise,

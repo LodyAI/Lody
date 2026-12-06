@@ -1,3 +1,5 @@
+import { resolveSessionEffectiveUnreadAt } from '../session-relations';
+
 /**
  * The Status view's tiers in display order:
  * - `focus`   (进行中): expanded by default, manually ordered via `orderKey`
@@ -77,18 +79,20 @@ export function statusViewActivityAt(
 }
 
 /**
- * Unread when the latest message, or an expired snooze, is newer than the read
- * receipt. `lastMessageAt` is the conversation's own message time.
+ * Unread when the latest human-alertable message, or an expired snooze, is newer
+ * than the read receipt. `unreadMessageAt === null` suppresses unread for quiet
+ * Agent-consumed turns; `undefined` falls back to `lastMessageAt`.
  */
 export function statusViewUnread(
   input: {
     lastMessageAt?: number | null;
+    unreadMessageAt?: number | null;
     lastReadAt?: number | null;
     snoozedUntil?: number | null;
   },
   nowMs: number
 ): boolean {
-  const message = finite(input.lastMessageAt);
+  const message = resolveSessionEffectiveUnreadAt(input);
   const woken = expiredSnoozeTimestamp(input.snoozedUntil, nowMs);
   const effective =
     message !== null && woken !== null ? Math.max(message, woken) : (message ?? woken);

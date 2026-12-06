@@ -97,7 +97,8 @@ export const LodyOperationItemSchema = z.discriminatedUnion('status', [
       status: z.literal('succeeded'),
       label: z.string().optional(),
       target: OperationTargetSchema,
-      assistantTurnId: z.string(),
+      assistantTurnId: z.string().optional(),
+      standalone: z.literal(true).optional(),
       output: OperationOutputPreviewSchema.optional(),
     })
     .strict(),
@@ -209,7 +210,10 @@ export type LodyOperationItemResult =
       status: 'succeeded';
       label?: string;
       target: LodyOperationItemTarget;
-      assistantTurnId: string;
+      /** Absent for fire-and-forget standalone session creation (no completion receipt awaited). */
+      assistantTurnId?: string;
+      /** True when a standalone create finished upon durable dispatch without waiting for turn completion. */
+      standalone?: true;
       output?: LodyOperationOutputPreview;
     }
   | {

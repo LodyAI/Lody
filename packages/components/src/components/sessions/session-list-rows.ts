@@ -166,6 +166,51 @@ export function buildSidebarOpenerRowResolver(
 }
 
 /**
+ * Resolves the sidebar ROW id a Session nests under.
+ *
+ * Precedence:
+ * 1. Explicit `parentConversationId === null` → `null` (standalone, never nests).
+ * 2. Explicit `parentConversationId: <id>` → resolved to its root row.
+ * 3. `parentConversationId === undefined` → falls back to `openedByRootSessionId`
+ *    or `resolveOpenerRowId(openedBySessionId)`.
+ */
+export function resolveSidebarLogicalParentRowId(
+  session: Pick<
+    SessionMeta,
+    'parentConversationId' | 'openedByRootSessionId' | 'openedBySessionId'
+  >,
+  resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null
+): string | null {
+  if (session.parentConversationId === null) return null;
+  if (typeof session.parentConversationId === 'string') {
+    const trimmed = normalizeString(session.parentConversationId);
+    if (!trimmed) return null;
+    return resolveOpenerRowId?.(trimmed) ?? trimmed;
+  }
+  return (
+    normalizeString(session.openedByRootSessionId) ||
+    resolveOpenerRowId?.(session.openedBySessionId) ||
+    normalizeString(session.openedBySessionId) ||
+    null
+  );
+}
+
+/**
+ * Resolves the root route id for creation provenance (`openedBySessionId`),
+ * independent of any later `parentConversationId` reparenting or detachment.
+ */
+export function resolveSidebarOpenerProvenanceRootId(
+  session: Pick<SessionMeta, 'openedByRootSessionId' | 'openedBySessionId'>,
+  resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null
+): string | null {
+  const openerId = normalizeString(session.openedBySessionId);
+  if (!openerId) return null;
+  return (
+    normalizeString(session.openedByRootSessionId) || resolveOpenerRowId?.(openerId) || openerId
+  );
+}
+
+/**
  * Effective "last activity" timestamp for a session as it appears in the sidebar:
  * the max of the session's own `lastMessageAt` and every child's `lastMessageAt`.
  * Falls back to the session's `createdAt` when nothing has been recorded yet.
@@ -327,15 +372,11 @@ export function mapSessionMetaToSessionListRow(
     // PRECISE: keeps the exact opener even when that opener is a child Tab with
     // no sidebar row, so navigation back to it stays truthful.
     openedBySessionId: session.openedBySessionId ?? null,
-    // Sidebar row to nest under: the opener's root Session when the opener is a
-    // child Tab, otherwise the opener itself. New Sessions persist that root;
-    // resolving the opener meta keeps pre-existing relationships working.
-    // Nesting only.
-    openedByRowSessionId:
-      session.openedByRootSessionId ??
-      resolveOpenerRowId?.(session.openedBySessionId) ??
-      session.openedBySessionId ??
-      null,
+    openerRootSessionId: resolveSidebarOpenerProvenanceRootId(session, resolveOpenerRowId),
+    // Sidebar row to nest under: respects explicit `parentConversationId`
+    // (`null` detaches as standalone, string attaches under that root),
+    // otherwise falls back to the opener's root Session.
+    openedByRowSessionId: resolveSidebarLogicalParentRowId(session, resolveOpenerRowId),
     machineId: session.machineId,
     historyBackend: resolveSessionHistoryBackendKind(session),
     repoFullName: repoFullNameRaw ? repoFullNameRaw : null,
@@ -542,7 +583,7 @@ export function placeWorkspaceSessionsWithOpeners(
       groupBySessionId.set(session.id, `local:${projectKey}`);
       openerRowBySessionId.set(
         session.id,
-        session.openedByRootSessionId ?? options.resolveOpenerRowId(session.openedBySessionId)
+        resolveSidebarLogicalParentRowId(session, options.resolveOpenerRowId)
       );
       sessionById.set(session.id, session);
     }

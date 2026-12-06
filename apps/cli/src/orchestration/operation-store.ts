@@ -226,10 +226,12 @@ const boundCompletionFreeText = (
         };
       }
       if (item.status === 'succeeded' && item.output) {
-        const rebounded = reboundOutputPreview(item.output, maxBytesPerText, {
-          sessionId: item.target.sessionId,
-          turnId: item.assistantTurnId,
-        });
+        const rebounded = item.assistantTurnId
+          ? reboundOutputPreview(item.output, maxBytesPerText, {
+              sessionId: item.target.sessionId,
+              turnId: item.assistantTurnId,
+            })
+          : undefined;
         if (rebounded) {
           omittedBytes +=
             Buffer.byteLength(item.output.text, 'utf8') - Buffer.byteLength(rebounded.text, 'utf8');

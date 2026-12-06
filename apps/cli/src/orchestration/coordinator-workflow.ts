@@ -21,6 +21,7 @@ import {
   assistantOutputPreview,
   buildHeldResultsNotice,
   findSteerSuccessor,
+  isStandaloneCreateOperationItem,
   isTerminalAssistantEntry,
   MAX_STEER_HANDOFF_HOPS,
   progressIsSettled,
@@ -324,6 +325,7 @@ export class CoordinatorWorkflow {
           function* (this: CoordinatorWorkflow) {
             if (!('target' in item) || !item.target) return;
             if (item.status === 'active' && !item.inputDurable) return;
+            if (item.status === 'succeeded' && item.standalone === true) return;
             const target = item.target;
             const metaRecord = yield* this.ports.metadata(target.sessionId);
             if (!metaRecord?.meta) return;
@@ -608,6 +610,14 @@ export class CoordinatorWorkflow {
           );
           return item;
         }
+      }
+      if (isStandaloneCreateOperationItem(operation, index)) {
+        return {
+          status: 'succeeded',
+          ...(item.label ? { label: item.label } : {}),
+          target: item.target,
+          standalone: true,
+        };
       }
       const metaRecord = yield* this.ports.metadata(item.target.sessionId);
       if (!metaRecord?.meta) {

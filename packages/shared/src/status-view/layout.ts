@@ -26,8 +26,10 @@ export type StatusViewSession = {
   id: string;
   /** Last tie-break in Settled, after activity. */
   title?: string;
-  /** The conversation's own `SessionMeta.lastMessageAt`; drives unread. */
+  /** The conversation's own `SessionMeta.lastMessageAt`; drives activity and legacy unread. */
   lastMessageAt: number | null;
+  /** Optional `SessionMeta.unreadMessageAt`; `null` suppresses unread, `undefined` falls back to `lastMessageAt`. */
+  unreadMessageAt?: number | null;
   /**
    * Latest activity for tiering and ordering. The host may roll contained Tabs
    * up into it and fall back to the creation time. Defaults to `lastMessageAt`.

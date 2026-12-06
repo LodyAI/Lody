@@ -7824,5 +7824,16 @@
   "bugReport.nativeDiagnosticsPreview": "전송될 내용 보기",
   "bugReport.nativeDiagnosticsUploading": "네이티브 엔진 진단을 업로드하는 중입니다. 이 창을 닫아도 됩니다.",
   "bugReport.nativeDiagnosticsFailed": "보고서는 저장되었지만 네이티브 엔진 진단을 첨부하지 못했습니다. 다시 시도하세요.",
-  "bugReport.nativeDiagnosticsUploaded": "네이티브 엔진 진단을 업로드했습니다."
+  "bugReport.nativeDiagnosticsUploaded": "네이티브 엔진 진단을 업로드했습니다.",
+  "sidebar.groupActivity.failedTurn": "{{count}}개 실패",
+  "sessions.contextMenu.setParentConversation": "상위 대화 설정…",
+  "sessions.contextMenu.changeParentConversation": "상위 대화 변경…",
+  "sessions.contextMenu.detachFromParent": "독립 대화로 분리",
+  "sessions.relations.changeParent": "상위 대화…",
+  "sessions.parentPicker.setTitle": "상위 대화 선택",
+  "sessions.parentPicker.changeTitle": "상위 대화 변경",
+  "sessions.parentPicker.searchPlaceholder": "대화 검색…",
+  "sessions.parentPicker.noMatches": "일치하는 대화가 없습니다",
+  "sessions.parentPicker.empty": "상위 대화로 설정할 수 있는 대화가 없습니다",
+  "sessions.parentPicker.saveFailed": "상위 대화를 업데이트하지 못했습니다."
 }

@@ -1,4 +1,5 @@
 import type { SessionMeta } from '../schema';
+import { resolveSessionLogicalParentId } from '../session-relations';
 import type { StatusViewSession } from './layout';
 import type { StatusViewSessionPatch } from './command';
 /**
@@ -15,10 +16,17 @@ export function statusViewSessionFromMeta(
   openedById: string | null
 ): StatusViewSession {
   const lastMessageAt = finite(meta.lastMessageAt);
+  const unreadMessageAt =
+    meta.unreadMessageAt === null
+      ? null
+      : meta.unreadMessageAt !== undefined
+        ? (finite(meta.unreadMessageAt) ?? undefined)
+        : undefined;
   return {
     id: meta.id,
     title: meta.title ?? '',
     lastMessageAt,
+    ...(unreadMessageAt !== undefined ? { unreadMessageAt } : {}),
     activityAt: lastMessageAt ?? (Date.parse(meta.createdAt ?? '') || 0),
     lastReadAt: finite(meta.lastReadAt),
     isPinned: meta.isPinned === true,
@@ -39,9 +47,10 @@ export function statusViewSessionFromMeta(
  * Status rows for a metadata set. Contained Tabs are dropped (they follow their
  * owner) and so are archived conversations, other than `keepArchivedId` (the
  * one acted on): status actions never reach an archived sub-conversation. A
- * conversation nests under its precise opener's row, the Tab's owner for a Tab,
- * passing over archived openers; `openedByRootSessionId` is a navigation route
- * and never selects operation targets (specs/session-relations.md).
+ * conversation nests under its effective logical parent (`parentConversationId`,
+ * falling back to `openedBySessionId`, or a Tab opener's owner), passing over
+ * archived ancestors; `openedByRootSessionId` is a navigation route and never
+ * selects operation targets (specs/session-relations.md).
  */
 export function statusViewSessionsFromMetas(
   metas: readonly SessionMeta[],
@@ -59,13 +68,13 @@ export function statusViewSessionsFromMetas(
       if (!meta) return cursor;
       if (meta.parentSessionId) cursor = meta.parentSessionId;
       else if (kept(meta)) return cursor;
-      else cursor = meta.openedBySessionId;
+      else cursor = resolveSessionLogicalParentId(meta);
     }
     return null;
   };
   return metas
     .filter(kept)
-    .map((meta) => statusViewSessionFromMeta(meta, rowOf(meta.openedBySessionId ?? undefined)));
+    .map((meta) => statusViewSessionFromMeta(meta, rowOf(resolveSessionLogicalParentId(meta))));
 }
 
 /** A planned patch as a metadata upsert: `null` clears the field. */

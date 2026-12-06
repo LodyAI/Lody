@@ -272,7 +272,11 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
       let cursor: SidebarUpdatedItem | undefined = item;
       while (cursor && !cursor.isPinned && !seen.has(cursor.id)) {
         seen.add(cursor.id);
-        cursor = cursor.openedByRowSessionId ? items.get(cursor.openedByRowSessionId) : undefined;
+        const parentId: string | null | undefined =
+          cursor.openedByRowSessionId !== undefined
+            ? cursor.openedByRowSessionId
+            : cursor.openedBySessionId;
+        cursor = parentId ? items.get(parentId) : undefined;
       }
       return cursor?.isPinned ? cursor.id : null;
     };

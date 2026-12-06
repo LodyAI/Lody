@@ -17,16 +17,29 @@ import type { MobileConversationItem } from './mobile-project-screen';
 export function mobileStatusFieldsOf(
   meta: Pick<
     SessionMeta,
-    'lastMessageAt' | 'lastReadAt' | 'snoozedUntil' | 'settledAt' | 'focusRestoredAt'
+    | 'lastMessageAt'
+    | 'unreadMessageAt'
+    | 'lastReadAt'
+    | 'snoozedUntil'
+    | 'settledAt'
+    | 'focusRestoredAt'
   >
 ): Pick<
   MobileConversationItem,
-  'lastMessageAt' | 'lastReadAt' | 'snoozedUntil' | 'settledAt' | 'focusRestoredAt'
+  | 'lastMessageAt'
+  | 'unreadMessageAt'
+  | 'lastReadAt'
+  | 'snoozedUntil'
+  | 'settledAt'
+  | 'focusRestoredAt'
 > {
   const finite = (value: unknown) =>
     typeof value === 'number' && Number.isFinite(value) ? value : null;
   return {
     lastMessageAt: finite(meta.lastMessageAt),
+    ...('unreadMessageAt' in meta
+      ? { unreadMessageAt: meta.unreadMessageAt === null ? null : finite(meta.unreadMessageAt) }
+      : {}),
     lastReadAt: finite(meta.lastReadAt),
     snoozedUntil: finite(meta.snoozedUntil),
     settledAt: finite(meta.settledAt),
@@ -44,6 +57,7 @@ export function toStatusViewSession(
     id: chat.id,
     title: chat.title,
     lastMessageAt: chat.lastMessageAt ?? null,
+    ...('unreadMessageAt' in chat ? { unreadMessageAt: chat.unreadMessageAt } : {}),
     activityAt: chat.latestMessageAt ?? chat.lastMessageAt ?? null,
     lastReadAt: chat.lastReadAt ?? null,
     isPinned: chat.isPinned === true,
@@ -52,7 +66,10 @@ export function toStatusViewSession(
     snoozedUntil: chat.snoozedUntil ?? null,
     settledAt: chat.settledAt ?? null,
     focusRestoredAt: chat.focusRestoredAt ?? null,
-    openedById: chat.openedByRowSessionId ?? chat.openedBySessionId ?? null,
+    openedById:
+      chat.openedByRowSessionId !== undefined
+        ? chat.openedByRowSessionId
+        : (chat.openedBySessionId ?? null),
     isWorking: chat.isWorking === true,
     isWaitingPermission: chat.isWaitingPermission === true,
     canManage: writable && chat.readOnly !== true,

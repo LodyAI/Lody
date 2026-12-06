@@ -2312,4 +2312,75 @@ describe('useSessionActions', () => {
       },
     });
   });
+
+  it('setSessionParentConversation attaches, detaches, validates cycles/tabs, and enforces management guard', async () => {
+    const parentA = existingSession('parent-a' as SessionId);
+    const parentB = existingSession('parent-b' as SessionId);
+    const standalone = existingSession('standalone-1' as SessionId);
+    const childTab: SessionMeta = {
+      ...existingSession('child-tab-1' as SessionId),
+      parentSessionId: parentA.id,
+    };
+    const archivedParent: SessionMeta = {
+      ...existingSession('archived-parent' as SessionId),
+      isArchived: true,
+    };
+    const all = [parentA, parentB, standalone, childTab, archivedParent];
+    const metaRepo = createSessionMetaRepo(all);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    const actions = await renderActions(runtime, {
+      docMetaCacheReady: true,
+      sessionMetaCache: Object.fromEntries(all.map((s) => [getSessionRoomId(s.id), s])),
+    });
+
+    // Attach standalone under parentA.
+    await actions.setSessionParentConversation(standalone.id, parentA.id);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBe(parentA.id);
+
+    // Reject creating a cycle (parentA under standalone).
+    await expect(actions.setSessionParentConversation(parentA.id, standalone.id)).rejects.toThrow(
+      /sub-conversations/i
+    );
+    expect(metaRepo.getSession(parentA.id)?.parentConversationId).toBeUndefined();
+
+    // Reject self-parent, archived parent, and child Tab mutation.
+    await expect(
+      actions.setSessionParentConversation(standalone.id, standalone.id)
+    ).rejects.toThrow();
+    await expect(
+      actions.setSessionParentConversation(standalone.id, archivedParent.id)
+    ).rejects.toThrow(/archived/i);
+    await expect(actions.setSessionParentConversation(childTab.id, parentB.id)).rejects.toThrow(
+      /tab/i
+    );
+
+    // Reparent to parentB, then detach as standalone (explicit null).
+    await actions.setSessionParentConversation(standalone.id, parentB.id);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBe(parentB.id);
+
+    await actions.setSessionParentConversation(standalone.id, null);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBeNull();
+  });
+
+  it('markSessionUnread lifts unreadMessageAt on quiet Agent-consumed sessions without moving lastMessageAt', async () => {
+    const quietSubtask: SessionMeta = {
+      ...existingSession('quiet-subtask' as SessionId),
+      lastMessageAt: 5_000,
+      unreadMessageAt: null,
+      lastReadAt: 5_000,
+    };
+    const metaRepo = createSessionMetaRepo([quietSubtask]);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    const actions = await renderActions(runtime, {
+      docMetaCacheReady: true,
+      sessionMetaCache: { [getSessionRoomId(quietSubtask.id)]: quietSubtask },
+    });
+
+    await actions.markSessionUnread(quietSubtask.id);
+    expect(metaRepo.getSession(quietSubtask.id)).toMatchObject({
+      lastMessageAt: 5_000,
+      unreadMessageAt: 5_000,
+      lastReadAt: 4_999,
+    });
+  });
 });

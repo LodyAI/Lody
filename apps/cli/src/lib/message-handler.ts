@@ -1345,7 +1345,7 @@ export class MessageHandler {
           this.executionService.setTurnNotificationAudience(
             sessionId,
             userTurnId,
-            turnNotificationAudience(input.turn.author)
+            turnNotificationAudience(input.turn.author, input.turn.inputConfig)
           );
         }
         const meta = await sessionDoc.getMetaState();
@@ -3808,6 +3808,15 @@ export class MessageHandler {
       }
       if (typeof command.useCurrentSessionAsParent === 'boolean') {
         options.useCurrentSessionAsParent = command.useCurrentSessionAsParent;
+      }
+      if (command.standalone === true) {
+        options.standalone = true;
+      }
+      if (
+        command.parentConversationId === null ||
+        typeof command.parentConversationId === 'string'
+      ) {
+        options.parentConversationId = command.parentConversationId as SessionId | null;
       }
       const workContext = command.workContext;
       if (workContext && typeof workContext === 'object' && !Array.isArray(workContext)) {
@@ -8474,6 +8483,8 @@ export class MessageHandler {
     const localSessionHost: import('./session-command-environment').DaemonLocalSessionHost = {
       readActiveTurnId: (sessionId) =>
         this.executionService.getExecutionSnapshot(sessionId).activeTurnId,
+      markTurnSettleOnCompletion: (sessionId) =>
+        this.executionService.markTurnSettleOnCompletion(sessionId),
       steerSession: async (input) => await this.steerSessionWithAccessCheck(input),
       dispatchSession: async (sessionId, input) => {
         if (input?.inputOrigin === 'human')

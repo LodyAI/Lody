@@ -152,6 +152,30 @@ export function progressIsSettled(
   );
 }
 
+export function isStandaloneCreateOperationItem(
+  operation: Pick<StoredLodyOperation, 'kind' | 'canonicalCommand'>,
+  index: number
+): boolean {
+  if (operation.kind !== 'session_create' && operation.kind !== 'session_create_many') {
+    return false;
+  }
+  const root = operation.canonicalCommand;
+  if (!root || typeof root !== 'object' || Array.isArray(root)) {
+    return false;
+  }
+  const rootRecord = root as Record<string, unknown>;
+  const selected =
+    operation.kind === 'session_create_many'
+      ? Array.isArray(rootRecord.items)
+        ? rootRecord.items[index]
+        : undefined
+      : rootRecord;
+  if (!selected || typeof selected !== 'object' || Array.isArray(selected)) {
+    return false;
+  }
+  return (selected as Record<string, unknown>).standalone === true;
+}
+
 export function resolveOperationTargetMachineId(args: {
   operation: Pick<StoredLodyOperation, 'kind' | 'canonicalCommand'>;
   index: number;

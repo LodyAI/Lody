@@ -2478,3 +2478,94 @@ it('closes Inbox and SQLite even when an execution drain has a release failure',
   expect(internal.store).toBeNull();
   await expect(inbox.wake()).rejects.toBeDefined();
 });
+
+it('finalizes standalone session_create items as fire-and-forget without waiting or enqueueing an inbox wake', async () => {
+  const harness = await makeHarness({ targetInputDurable: true });
+  const standaloneTargetId = 'standalone-target' as SessionId;
+  harness.metas.set(standaloneTargetId, {
+    id: standaloneTargetId,
+    workspaceId: 'workspace-1' as WorkspaceId,
+    machineId: 'machine-1' as MachineId,
+    userId: 'user-1',
+    cliType: 'builtin',
+    agentType: 'codex',
+    parentConversationId: null,
+    latestUserMsgId: 'standalone-turn-1',
+  });
+  // Only the user turn exists — the assistant has NOT finished yet.
+  harness.histories.set(standaloneTargetId, [
+    {
+      id: 'standalone-turn-1',
+      role: 'user',
+      timestamp: '2026-07-20T00:00:00.000Z',
+      items: [{ type: 'text', text: 'independent analysis' }],
+      fileDiff: [],
+      status: 'pending',
+    },
+  ]);
+
+  const seedStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+  seedStore.accept({
+    workspaceId: 'workspace-1' as WorkspaceId,
+    ownerMachineId: 'machine-1' as MachineId,
+    requesterSessionId: harness.requesterSessionId,
+    requesterUserId: 'user-1',
+    operationId: 'standalone-create-op',
+    kind: 'session_create',
+    canonicalCommand: { prompt: 'independent analysis', standalone: true },
+    frozenContinuationConfig: {
+      inputConfig: { cliType: 'builtin', agentType: 'codex', chainDepth: 0 },
+    },
+    initiatorChainDepth: 0,
+    createdAt: '2026-07-19T00:00:00.000Z',
+    deadlineAt: '2026-07-21T00:00:00.000Z',
+    items: [
+      {
+        status: 'active',
+        target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+        inputDurable: true,
+      },
+    ],
+  });
+  seedStore.close();
+
+  harness.coordinator.start();
+  try {
+    await harness.coordinator.wake('reconcile-standalone');
+    await harness.coordinator.idle();
+    const inspectStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    try {
+      const finished = inspectStore.get(harness.requesterSessionId, 'standalone-create-op');
+      expect(finished).toMatchObject({
+        state: 'finished',
+        completion: {
+          type: 'result',
+          value: {
+            items: [
+              {
+                status: 'succeeded',
+                target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+                standalone: true,
+              },
+            ],
+          },
+        },
+      });
+      const unread = inspectStore.inbox.unreadCompleted(
+        {
+          workspaceId: 'workspace-1' as WorkspaceId,
+          sessionId: harness.requesterSessionId,
+          userId: 'user-1',
+        },
+        20
+      );
+      expect(unread.members.some((entry) => entry.operationId === 'standalone-create-op')).toBe(
+        false
+      );
+    } finally {
+      inspectStore.close();
+    }
+  } finally {
+    await harness.coordinator.stop();
+  }
+});

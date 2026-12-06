@@ -303,6 +303,10 @@ export type CreateOptions = CommonOptions &
     sessionOwnerUserId?: string;
     parent?: string;
     useCurrentSessionAsParent?: boolean;
+    /** Explicit logical parent conversation (`null` creates a standalone top-level conversation). */
+    parentConversationId?: SessionId | null;
+    /** Fire-and-forget standalone creation: detaches logical parent and alerts the human on completion. */
+    standalone?: boolean;
     repo?: string;
     localProject?: string;
     worktree?: boolean;
@@ -433,6 +437,7 @@ type SessionStatusResult = {
   };
   openedBySessionId?: SessionId;
   openedByRootSessionId?: SessionId;
+  parentConversationId?: SessionId | null;
   parentSessionId?: SessionId;
   latestUserMsgId?: string;
   processingUserMsgId?: string;
@@ -2762,7 +2767,8 @@ async function removeHistoryEntryById(
 
 export async function updateSessionActivityTimestamps(
   manager: SessionActivityTimestampManager,
-  sessionId: SessionId
+  sessionId: SessionId,
+  options?: { skipReadReceipt?: boolean }
 ): Promise<void> {
   const nowMs = getServerNow();
   const roomId = getSessionRoomId(sessionId);
@@ -2772,7 +2778,7 @@ export async function updateSessionActivityTimestamps(
 
   await manager.repo.upsertDocMeta(roomId, {
     lastMessageAt: nowMs,
-    lastReadAt: nowMs,
+    ...(options?.skipReadReceipt ? {} : { lastReadAt: nowMs }),
   } satisfies Partial<SessionMeta>);
 
   const parentSessionId = meta?.parentSessionId;
@@ -2807,10 +2813,11 @@ export async function updateSessionActivityTimestamps(
 export async function updateSessionActivityTimestampsBestEffort(
   manager: SessionActivityTimestampManager,
   sessionId: SessionId,
-  logger: Pick<ReturnType<typeof getLogger>, 'warn'> = getLogger('session')
+  logger: Pick<ReturnType<typeof getLogger>, 'warn'> = getLogger('session'),
+  options?: { skipReadReceipt?: boolean }
 ): Promise<void> {
   try {
-    await updateSessionActivityTimestamps(manager, sessionId);
+    await updateSessionActivityTimestamps(manager, sessionId, options);
   } catch (error) {
     logger.warn(
       `Failed to update session activity timestamps for ${sessionId}: ${formatErrorMessage(error)}`
@@ -4481,6 +4488,11 @@ export async function prepareSessionInput(
   // the generated title lands, which for ACP-owned titles is after the first turn.
   const title = normalizeCliValue(options.title);
   const draftTitle = title ? undefined : deriveDraftSessionTitle(prompt);
+  const logicalParentConversationId: SessionId | null | undefined = parentSessionId
+    ? undefined
+    : options.standalone === true
+      ? null
+      : options.parentConversationId;
   const meta = {
     id: sessionId,
     machineId: targetMachine.id,
@@ -4503,6 +4515,10 @@ export async function prepareSessionInput(
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(openedBySessionId ? { openedBySessionId } : {}),
     ...(openedByRootSessionId ? { openedByRootSessionId } : {}),
+    ...(logicalParentConversationId !== undefined
+      ? { parentConversationId: logicalParentConversationId }
+      : {}),
+    ...(options.delegatedRequester ? { unreadMessageAt: null } : {}),
     ...(options.agentRoleId ? { agentRoleId: options.agentRoleId as AgentRoleId } : {}),
     ...(options.agentRoleRevision !== undefined
       ? { agentRoleRevision: options.agentRoleRevision }
@@ -4557,6 +4573,7 @@ export async function prepareSessionInput(
         configOptionValues: effectiveDispatchConfig.configOptionValues,
         chainDepth: options.chainDepth,
       }),
+      ...(options.standalone === true ? { _lodyStandaloneCreate: true as const } : {}),
     },
     fileDiff: [],
     finished: true,
@@ -4586,6 +4603,7 @@ export async function createSessionResult(
   parentSessionId?: SessionId;
   openedBySessionId?: SessionId;
   openedByRootSessionId?: SessionId;
+  parentConversationId?: SessionId | null;
   completionPromise?: Promise<Awaited<ReturnType<typeof waitForTurnCompletion>>>;
 }> {
   const prepared = await prepareSessionInput(
@@ -4598,7 +4616,13 @@ export async function createSessionResult(
   );
   const { sessionId, meta } = prepared;
   const sessionRoomId = getSessionRoomId(sessionId);
-  const { project, parentSessionId, openedBySessionId, openedByRootSessionId } = meta;
+  const {
+    project,
+    parentSessionId,
+    openedBySessionId,
+    openedByRootSessionId,
+    parentConversationId,
+  } = meta;
   const requesterUserId = prepared.userTurn.userId!;
   const targetMachine = { id: meta.machineId };
   const agentConfig = { id: meta.agentConfigId! };
@@ -4628,7 +4652,12 @@ export async function createSessionResult(
       : undefined;
 
     if (!(await isPreparedSessionDispatched(manager, prepared))) {
-      await updateSessionActivityTimestampsBestEffort(manager, sessionId);
+      await updateSessionActivityTimestampsBestEffort(
+        manager,
+        sessionId,
+        undefined,
+        options.standalone === true ? { skipReadReceipt: true } : undefined
+      );
       await manager.repo.upsertDocMeta(sessionRoomId, {
         status: SessionStatusFactory.idle(),
       } satisfies Partial<SessionMeta>);
@@ -4671,6 +4700,7 @@ export async function createSessionResult(
       ...(parentSessionId ? { parentSessionId } : {}),
       ...(openedBySessionId ? { openedBySessionId } : {}),
       ...(openedByRootSessionId ? { openedByRootSessionId } : {}),
+      ...(parentConversationId !== undefined ? { parentConversationId } : {}),
       completionPromise,
     };
   } catch (error) {

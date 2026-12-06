@@ -24,7 +24,10 @@ import { pendingSessionLinkAtom } from '@/lib/session-deep-link';
 import { windowPreparationAtom } from '@/lib/window-preparation';
 import { useEmptySessionDraft } from '@/hooks/use-empty-session-draft';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
-import { getEffectiveSessionActivitySummary } from './session-list-rows';
+import {
+  getEffectiveSessionActivitySummary,
+  resolveSidebarLogicalParentRowId,
+} from './session-list-rows';
 import { MobileLaterSheet } from '../mobile/mobile-later-sheet';
 import {
   useCanManageSessionStatus,
@@ -41,6 +44,7 @@ import {
   FileText,
   Folder,
   GitBranch,
+  GitBranchPlus,
   GitFork,
   Github,
   Image,
@@ -50,6 +54,7 @@ import {
   Pencil,
   Search,
   Trash2,
+  Unlink,
   Users,
   SquareArrowOutUpRight,
 } from 'lucide-react';
@@ -106,6 +111,10 @@ import {
   RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
+import {
+  ParentConversationPickerDialog,
+  type ParentConversationPickerTarget,
+} from '@/components/sessions/parent-conversation-picker-dialog';
 import { ChatShareImageDialog } from '@/components/sessions/chat-share-image-dialog';
 import {
   DraftSessionChatInterface,
@@ -2445,6 +2454,7 @@ const SessionDetail = ({
     deleteSessions,
     deleteArchivedSession,
     setSessionPinned,
+    setSessionParentConversation,
     transferSessionOwner,
   } = useSessionActions();
   const getOwnerAccessReason = useSessionOwnerAccess();
@@ -3281,6 +3291,8 @@ const SessionDetail = ({
   const [renameDialogTarget, setRenameDialogTarget] = useState<RenameSessionDialogTarget | null>(
     null
   );
+  const [parentPickerTarget, setParentPickerTarget] =
+    useState<ParentConversationPickerTarget | null>(null);
 
   // Share-as-image preview target: the selected tab's session plus the plain-text
   // conversation snapshot pulled from its chat surface when the menu item fires.
@@ -4549,7 +4561,11 @@ const SessionDetail = ({
   // into a top tab, the side-panel launcher forks into a right-hand panel.
   const forkActiveConversation = useCallback(
     (placement: 'tab' | 'side-panel' | 'worktree' = 'tab') => {
-      if (!canForkActiveTab || !activeTabSession || forkController.getForkingTurnId(activeTabSession.id)) {
+      if (
+        !canForkActiveTab ||
+        !activeTabSession ||
+        forkController.getForkingTurnId(activeTabSession.id)
+      ) {
         return;
       }
       const activeChatRef = chatRefsMap.current.get(activeTabSessionId);
@@ -4779,12 +4795,7 @@ const SessionDetail = ({
       pending: isCreatingSideSession,
       disabled: launcherState === 'disabled' || isCreatingSideSession,
     };
-  }, [
-    activeTabSessionMachineOnlineStatus,
-    canForkActiveTab,
-    isCreatingSideSession,
-    t,
-  ]);
+  }, [activeTabSessionMachineOnlineStatus, canForkActiveTab, isCreatingSideSession, t]);
   const sidePanelOptions = useMemo<SessionSidePanelOption[]>(
     () => (sideChatOption ? [sideChatOption, ...sidePanelFixedOptions] : sidePanelFixedOptions),
     [sideChatOption, sidePanelFixedOptions]
@@ -6552,6 +6563,44 @@ const SessionDetail = ({
           (activeSessionSharing.visibility === 'private' && !activeSessionSharing.canManage),
       });
     }
+    if (
+      activeTabSession &&
+      !activeDraftTab &&
+      !hasActiveViewerTab &&
+      !activeTabSession.parentSessionId &&
+      !activeTabSession.isArchived &&
+      activeSessionSharing?.access !== 'read'
+    ) {
+      const currentParentId = resolveSidebarLogicalParentRowId(
+        activeTabSession
+      ) as SessionId | null;
+      mobileMenuActions.push({
+        id: 'set-parent-conversation',
+        icon: <GitBranchPlus {...stylex.props(detailStyles.icon14)} />,
+        label: currentParentId
+          ? t('sessions.contextMenu.changeParentConversation', 'Change parent conversation…')
+          : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…'),
+        onClick: () => {
+          setParentPickerTarget({
+            sessionId: activeTabSession.id,
+            sessionTitle: activeTabSession.title ?? '',
+            currentParentId,
+          });
+        },
+      });
+      if (currentParentId) {
+        mobileMenuActions.push({
+          id: 'detach-parent-conversation',
+          icon: <Unlink {...stylex.props(detailStyles.icon14)} />,
+          label: t('sessions.contextMenu.detachFromParent', 'Detach as standalone'),
+          onClick: () => {
+            void setSessionParentConversation(activeTabSession.id, null).catch((error: unknown) =>
+              toast.error(error instanceof Error ? error.message : String(error))
+            );
+          },
+        });
+      }
+    }
     if (activeSession?.isArchived) {
       mobileMenuActions.push(
         {
@@ -7227,6 +7276,11 @@ const SessionDetail = ({
           <RenameSessionDialog
             target={renameDialogTarget}
             onClose={() => setRenameDialogTarget(null)}
+          />
+          <ParentConversationPickerDialog
+            target={parentPickerTarget}
+            onClose={() => setParentPickerTarget(null)}
+            onSelectParent={setSessionParentConversation}
           />
           <ChatShareImageDialog
             open={shareImageTarget != null}

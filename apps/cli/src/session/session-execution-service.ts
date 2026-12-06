@@ -502,6 +502,8 @@ type TurnRuntimeState = {
   inboxOwner?: InboxExecutionHandle;
   /** Withdraw rather than release the unsubmitted Inbox execution at turn end. */
   withdrawInboxExecution?: boolean;
+  /** Re-stamp `settledAt` once turn completion finishes writing `lastMessageAt`. */
+  settleOnCompletion?: boolean;
   cancelFinalized: boolean;
   /** One drain deadline shared by Stop and the cancellation finalizer. */
   cancellationDrain?: Promise<void>;
@@ -6585,10 +6587,16 @@ export class SessionExecutionService {
         };
         // Failure attention is independent of successful delivery. Never delay it on sync.
         const completion = runtime.finalizeCompleted && !runtime.releaseFailure;
+        const effectiveAudience = this.notificationOrigins(runtime).length
+          ? ({ kind: 'user' } as const)
+          : (runtime.invocation?.notificationAudience ?? ({ kind: 'unknown' } as const));
+        const alertUser = effectiveAudience.kind !== 'agent';
         const publishCompletion = (settlement: 'settled' | 'interrupted', at: number) =>
           publishTurnCompletionLegacy({
             signal: this.completionPublicationAbort.signal,
             completedAt: at,
+            alertUser,
+            settleOnCompletion: runtime.settleOnCompletion,
             sessionDoc,
             workspaceDocument: this.deps.workspaceDocument,
             notify:
@@ -6659,6 +6667,14 @@ export class SessionExecutionService {
           `[${sessionId}] Failed to record interrupted background work: ${formatErrorMessage(cause)}`
         )
     );
+  }
+
+  /** Re-stamp `settledAt` at turn completion so an in-turn self-settle does not bounce back to Focus. */
+  markTurnSettleOnCompletion(sessionId: SessionId): void {
+    const runtime = this.turnControl.get(sessionId)?.data;
+    if (runtime) {
+      runtime.settleOnCompletion = true;
+    }
   }
 
   /** Freeze provenance once the exact input is available; never changes authorization. */

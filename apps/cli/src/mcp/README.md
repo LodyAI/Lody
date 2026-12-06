@@ -128,7 +128,7 @@ low-frequency families are action tools
   `arguments.*` path, the action's field summary and the help reminder), and
   `lody_help({command})` returns every action's description and field summary,
   `lody_help({command, action})` one of them. The families are `lody_session_manage`
-  (rename, archive, share, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
+  (rename, archive, share, `set_parent`, `settle`, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
   propose_edit, pause), `lody_agent_role` (create, update), `lody_operation` (get, batch, list) and
   `lody_catalog` (machines, projects, mcp_servers, agent_configs, agent_roles, schedules).
 - Reads never share a tool with writes, so clients that auto-approve `readOnlyHint` tools

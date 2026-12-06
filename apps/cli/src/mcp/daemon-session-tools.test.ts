@@ -3161,4 +3161,216 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       store.close();
     }
   });
+
+  it('supports set_parent, settle, standalone fire-and-forget creates, parentConversation filters, and quiet agent unread', async () => {
+    vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
+    vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
+      id: workspaceId,
+      name: 'Synthetic',
+      slug: 'synthetic',
+      role: 'owner',
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+    const settledActiveTurns: SessionId[] = [];
+    daemon.host = {
+      readActiveTurnId: () => undefined,
+      markTurnSettleOnCompletion: (id) => {
+        settledActiveTurns.push(id);
+      },
+      steerSession: async () => ({ delivered: false, reason: 'no_active_turn' }) as never,
+      dispatchSession: async () => {},
+    };
+    daemon.readInvocation = (id) => ({
+      type: 'session/active-invocation-context',
+      active: true,
+      sessionId: id,
+      requesterUserId: ownerUserId,
+      sourceTurnId: 'owner-turn',
+      inputConfig: { cliType: 'custom', agentType: 'claude' },
+    });
+    daemon.readAccess = () => ({
+      status: 'authorized',
+      workspace: { id: workspaceId, name: 'Synthetic', slug: 'synthetic', role: 'owner' },
+    });
+
+    const childId = '22222222-1111-4333-8444-555555555551' as SessionId;
+    const standaloneExistingId = '22222222-1111-4333-8444-555555555552' as SessionId;
+    const tabId = '22222222-1111-4333-8444-555555555553' as SessionId;
+    for (const meta of [
+      {
+        id: childId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Child Work',
+        openedBySessionId: sessionId,
+        isArchived: false,
+        lastMessageAt: 5000,
+        snoozedUntil: 999_999_999_999,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+      {
+        id: standaloneExistingId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Independent Thread',
+        isArchived: false,
+        lastMessageAt: 4000,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+      {
+        id: tabId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Shared Tab',
+        parentSessionId: sessionId,
+        isArchived: false,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+    ] as SessionMeta[]) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(meta.id), meta as never);
+    }
+
+    const call = (name: string, args: Record<string, unknown>) =>
+      runWithDaemonWorkspace(daemon, () => executeDaemonSessionTool(context(), name, args));
+
+    // 1. Detach child to standalone (parentConversationId: null) while preserving openedBySessionId.
+    const detachRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: childId, parentConversationId: null },
+    });
+    expect(detachRes.isError).not.toBe(true);
+    expect(JSON.parse(detachRes.content[0]?.text ?? '{}')).toEqual({
+      ok: true,
+      sessionId: childId,
+      parentConversationId: null,
+    });
+    const detachedMeta = (await manager.repo.getDocMeta(getSessionRoomId(childId)))
+      ?.meta as SessionMeta;
+    expect(detachedMeta.parentConversationId).toBeNull();
+    expect(detachedMeta.openedBySessionId).toBe(sessionId);
+
+    // 2. Attach standalone conversation under current session.
+    const attachRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: standaloneExistingId, parentConversationId: 'current' },
+    });
+    expect(attachRes.isError).not.toBe(true);
+    expect(JSON.parse(attachRes.content[0]?.text ?? '{}')).toEqual({
+      ok: true,
+      sessionId: standaloneExistingId,
+      parentConversationId: sessionId,
+    });
+
+    // 3. Reject cycle (attaching current under its own child) and reject reparenting a shared Tab.
+    const cycleRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: 'current', parentConversationId: standaloneExistingId },
+    });
+    expect(cycleRes.isError).toBe(true);
+    const tabRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: tabId, parentConversationId: null },
+    });
+    expect(tabRes.isError).toBe(true);
+
+    // 4. Filter lody_session_list by mutable parentConversation ("current" and "none").
+    const childrenList = JSON.parse(
+      (await call('lody_session_list', { parentConversation: 'current' })).content[0]?.text ?? '{}'
+    );
+    expect(childrenList.items.map((item: { id: string }) => item.id)).toEqual([
+      standaloneExistingId,
+    ]);
+    const standaloneList = JSON.parse(
+      (await call('lody_session_list', { parentConversation: 'none' })).content[0]?.text ?? '{}'
+    );
+    expect(standaloneList.items.map((item: { id: string }) => item.id)).toContain(childId);
+    expect(standaloneList.items.map((item: { id: string }) => item.id)).not.toContain(
+      standaloneExistingId
+    );
+
+    // 5. Settle marks settledAt, clears snoozedUntil, and registers active-turn self-settle hook.
+    const settleRes = await call('lody_session_manage', {
+      action: 'settle',
+      arguments: { sessionIds: [childId, standaloneExistingId] },
+    });
+    expect(settleRes.isError).not.toBe(true);
+    const settleBody = JSON.parse(settleRes.content[0]?.text ?? '{}');
+    expect(settleBody.items).toHaveLength(2);
+    expect(settleBody.items.every((item: { ok: boolean }) => item.ok)).toBe(true);
+    const settledChildMeta = (await manager.repo.getDocMeta(getSessionRoomId(childId)))
+      ?.meta as SessionMeta;
+    expect(settledChildMeta.settledAt).toBeGreaterThanOrEqual(5000);
+    expect(settledChildMeta.snoozedUntil).toBeUndefined();
+    expect(settledActiveTurns).toEqual([childId, standaloneExistingId]);
+
+    // 6. Standalone lody_session_create finishes immediately without queueing an Inbox wake receipt.
+    vi.spyOn(sessionCommands, 'validateSessionCreateOptions').mockResolvedValue({
+      mcpServerIds: [],
+    } as never);
+    let capturedCreateOptions: sessionCommands.CreateOptions | undefined;
+    vi.spyOn(sessionCommands, 'createSessionResult').mockImplementation(
+      async (_a, _w, _m, _p, opts) => {
+        capturedCreateOptions = opts;
+        return {
+          sessionId: opts.sessionId!,
+          workspaceId,
+          machineId,
+          userTurnId: opts.userTurnId!,
+          agentConfigId: 'agent-1',
+          parentConversationId: opts.parentConversationId,
+          openedBySessionId: sessionId,
+        };
+      }
+    );
+    const standaloneCreateRes = await call('lody_session_create', {
+      operationId: 'op-standalone-1',
+      prompt: 'Kick off standalone project',
+      standalone: true,
+    });
+    expect(standaloneCreateRes.isError).not.toBe(true);
+    expect(standaloneCreateRes.content).toHaveLength(1);
+    const standaloneBody = JSON.parse(standaloneCreateRes.content[0]?.text ?? '{}');
+    expect(standaloneBody.state).toBe('finished');
+    expect(standaloneBody.completion).toMatchObject({
+      type: 'result',
+      value: {
+        items: [
+          expect.objectContaining({
+            status: 'succeeded',
+            standalone: true,
+          }),
+        ],
+      },
+    });
+    expect(capturedCreateOptions?.standalone).toBe(true);
+    expect(capturedCreateOptions?.parentConversationId).toBeNull();
+
+    // Verify no unread Inbox completion wake was created for the standalone create.
+    const store = new LodyOperationStore(getLodyOperationStorePath(machineId));
+    try {
+      expect(
+        store.inbox.unreadCompleted({ workspaceId, sessionId, userId: ownerUserId }, 50).total
+      ).toBe(0);
+    } finally {
+      store.close();
+    }
+
+    // 7. Quiet Agent-consumed turn keeps unreadMessageAt suppressed while alertUser=true alerts.
+    const quietDoc = await manager.getOrCreateSessionDoc(standaloneExistingId);
+    await manager.repo.upsertDocMeta(getSessionRoomId(standaloneExistingId), {
+      lastMessageAt: 4000,
+      lastReadAt: 4000,
+    } satisfies Partial<SessionMeta>);
+    await quietDoc.setLastMessageAt(6000, { alertUser: false });
+    const afterQuiet = (await manager.repo.getDocMeta(getSessionRoomId(standaloneExistingId)))
+      ?.meta as SessionMeta;
+    expect(afterQuiet.lastMessageAt).toBe(6000);
+    expect(afterQuiet.unreadMessageAt).toBe(4000);
+    await quietDoc.setLastMessageAt(7000, { alertUser: true });
+    const afterAlert = (await manager.repo.getDocMeta(getSessionRoomId(standaloneExistingId)))
+      ?.meta as SessionMeta;
+    expect(afterAlert.lastMessageAt).toBe(7000);
+    expect(afterAlert.unreadMessageAt).toBe(7000);
+  });
 });

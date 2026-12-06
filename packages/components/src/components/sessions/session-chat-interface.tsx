@@ -109,6 +109,7 @@ import {
   SquareArrowOutUpRight,
   Timer,
   Trash2,
+  Unlink,
   Users,
   X,
 } from 'lucide-react';
@@ -339,6 +340,11 @@ import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { RenameSessionDialog, type RenameSessionDialogTarget } from './rename-session-dialog';
+import {
+  ParentConversationPickerDialog,
+  type ParentConversationPickerTarget,
+} from './parent-conversation-picker-dialog';
+import { resolveSidebarLogicalParentRowId } from './session-list-rows';
 import {
   unlinkSessionPullRequestFromUi,
   type SessionPullRequestLinksProps,
@@ -1553,6 +1559,7 @@ export function SessionHeaderMenu({
   forkWorktreeAvailability = 'hidden',
   onForkMenuOpen,
   onRename,
+  onSetParentConversation,
   onSnooze,
   onSettle,
   onMoveToFocus,
@@ -1594,6 +1601,8 @@ export function SessionHeaderMenu({
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
   onForkMenuOpen?: () => void;
   onRename?: () => void | Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  onSetParentConversation?: (parentConversationId: SessionId | null) => void | Promise<void>;
   onSnooze?: (snoozedUntil: number) => void | Promise<void>;
   onSettle?: () => void | Promise<void>;
   onMoveToFocus?: () => void | Promise<void>;
@@ -1640,6 +1649,12 @@ export function SessionHeaderMenu({
   const isArchived = !!session.isArchived;
   const [customSnoozeTarget, setCustomSnoozeTarget] = useState<CustomSnoozeDialogTarget | null>(
     null
+  );
+  const [parentPickerTarget, setParentPickerTarget] =
+    useState<ParentConversationPickerTarget | null>(null);
+  const currentParentId = resolveSidebarLogicalParentRowId(session) as SessionId | null;
+  const canEditParentConversation = Boolean(
+    !readOnly && !isArchived && !session.parentSessionId && onSetParentConversation
   );
   const statusNow = new Date(getServerNow());
   const statusGroup = statusViewTier(
@@ -2007,6 +2022,42 @@ export function SessionHeaderMenu({
 
           {openedByRelationRows}
 
+          {canEditParentConversation ? (
+            <>
+              <Menu.Item
+                xstyle={styles.headerMenuItem}
+                icon={GitBranchPlus}
+                onClick={() =>
+                  setParentPickerTarget({
+                    sessionId: session.id,
+                    sessionTitle: session.title ?? '',
+                    currentParentId,
+                  })
+                }
+              >
+                {currentParentId
+                  ? t(
+                      'sessions.contextMenu.changeParentConversation',
+                      'Change parent conversation…'
+                    )
+                  : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…')}
+              </Menu.Item>
+              {currentParentId ? (
+                <Menu.Item
+                  xstyle={styles.headerMenuItem}
+                  icon={Unlink}
+                  onClick={() => {
+                    void Promise.resolve(onSetParentConversation?.(null)).catch((error: unknown) =>
+                      toast.error(error instanceof Error ? error.message : String(error))
+                    );
+                  }}
+                >
+                  {t('sessions.contextMenu.detachFromParent', 'Detach as standalone')}
+                </Menu.Item>
+              ) : null}
+            </>
+          ) : null}
+
           {/* The header pill is the primary launcher; the menu lists it only
               while the narrow-page container query hides that pill. Opening the
               folder in Finder / Explorer stays here either way. */}
@@ -2316,6 +2367,15 @@ export function SessionHeaderMenu({
           now={statusNow}
           onClose={() => setCustomSnoozeTarget(null)}
           onConfirm={(_sessionId, snoozedUntil) => void onSnooze(snoozedUntil)}
+        />
+      ) : null}
+      {onSetParentConversation ? (
+        <ParentConversationPickerDialog
+          target={parentPickerTarget}
+          onClose={() => setParentPickerTarget(null)}
+          onSelectParent={async (_sessionId, parentConversationId) => {
+            await onSetParentConversation(parentConversationId);
+          }}
         />
       ) : null}
       <SessionInfoDialog
@@ -3031,15 +3091,15 @@ export const SessionChatInterface = memo(
     const isChildSession = isChildTab || !!session.parentSessionId;
     const inFlightHistoryAgentConfigId = useMemo(
       () =>
-        conversationView
-          ? resolveInFlightTurnAgentConfigId(conversationView, session)
-          : undefined,
+        conversationView ? resolveInFlightTurnAgentConfigId(conversationView, session) : undefined,
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [conversationVersion, conversationView, session]
     );
     const agentSwitch = useSessionAgentSwitch({
       session,
-      pendingSendAgentConfigId: hasPendingConfig ? sessionConversationConfig.agentConfigId : undefined,
+      pendingSendAgentConfigId: hasPendingConfig
+        ? sessionConversationConfig.agentConfigId
+        : undefined,
       mq: sessionDoc?.mq,
       inFlightHistoryAgentConfigId,
       hasPendingConfig,
@@ -3599,6 +3659,7 @@ export const SessionChatInterface = memo(
       requestSessionSteer,
       touchSessionActivity,
       transferSessionOwner,
+      setSessionParentConversation,
       setTreeCollaborationStopped,
       updateSessionMetadata,
       snoozeSession,
@@ -8167,6 +8228,12 @@ export const SessionChatInterface = memo(
                     initialTitle: session.title ?? '',
                   });
                 }
+        }
+        onSetParentConversation={
+          headerSharing?.access !== 'read' && !session.parentSessionId && !session.isArchived
+            ? (parentConversationId) =>
+                setSessionParentConversation(session.id, parentConversationId)
+            : undefined
         }
         onSnooze={
           statusViewWritable && headerSharing?.access !== 'read'

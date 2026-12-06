@@ -2,16 +2,21 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
+  buildOpenedBySessionTree,
   buildSnoozePresets,
   buildStatusViewLayout,
   formatSnoozeCountdown,
   planStatusViewCommand,
+  statusViewSessionsFromMetas,
+  statusViewUnread,
   type StatusViewCommand,
   type StatusViewLayout,
   type StatusViewLayoutInput,
   type StatusViewState,
   type StatusViewWrite,
 } from '../src/status-view';
+import type { SessionId } from '../src/ids';
+import type { SessionMeta } from '../src/schema';
 import { COMMAND_CASES, LAYOUT_CASES, NOW, RANDOM_BYTES } from './status-view-vector-cases';
 
 const LAYOUT_VECTORS = '../src/status-view/vectors/layout.json';
@@ -116,5 +121,85 @@ describe('Later countdown and presets', () => {
     const nextWeek = new Date(presets[3]!.timestamp);
     expect([tomorrow.getHours(), tomorrow.getMinutes()]).toEqual([9, 0]);
     expect([nextWeek.getDay(), nextWeek.getHours()]).toEqual([1, 9]);
+  });
+});
+
+describe('logical parent and quiet unread behavior in status view', () => {
+  it('suppresses unread when unreadMessageAt is null while still waking on expired snooze', () => {
+    expect(
+      statusViewUnread({ lastMessageAt: NOW, unreadMessageAt: null, lastReadAt: null }, NOW)
+    ).toBe(false);
+    expect(
+      statusViewUnread(
+        {
+          lastMessageAt: NOW,
+          unreadMessageAt: null,
+          lastReadAt: NOW - 1000,
+          snoozedUntil: NOW - 10,
+        },
+        NOW
+      )
+    ).toBe(true);
+    expect(
+      statusViewUnread(
+        { lastMessageAt: NOW, unreadMessageAt: NOW - 500, lastReadAt: NOW - 1000 },
+        NOW
+      )
+    ).toBe(true);
+    expect(
+      statusViewUnread(
+        { lastMessageAt: NOW, unreadMessageAt: NOW - 500, lastReadAt: NOW - 500 },
+        NOW
+      )
+    ).toBe(false);
+    // Legacy metadata without unreadMessageAt still falls back to lastMessageAt.
+    expect(statusViewUnread({ lastMessageAt: NOW, lastReadAt: null }, NOW)).toBe(true);
+  });
+
+  it('uses parentConversationId over openedBySessionId in statusViewSessionsFromMetas and preserves collapsedChildren', () => {
+    const metas: SessionMeta[] = [
+      {
+        id: 'root-a' as SessionId,
+        title: 'A',
+        lastMessageAt: NOW,
+        createdAt: '2026-01-01T00:00:00Z',
+      } as SessionMeta,
+      {
+        id: 'root-b' as SessionId,
+        title: 'B',
+        lastMessageAt: NOW,
+        createdAt: '2026-01-01T00:00:00Z',
+      } as SessionMeta,
+      {
+        id: 'detached' as SessionId,
+        title: 'Detached',
+        openedBySessionId: 'root-a' as SessionId,
+        parentConversationId: null,
+        lastMessageAt: NOW,
+        unreadMessageAt: NOW,
+      } as SessionMeta,
+      {
+        id: 'reparented' as SessionId,
+        title: 'Reparented',
+        openedBySessionId: 'root-a' as SessionId,
+        parentConversationId: 'root-b' as SessionId,
+        lastMessageAt: NOW,
+        unreadMessageAt: null,
+      } as SessionMeta,
+    ];
+    const rows = statusViewSessionsFromMetas(metas);
+    expect(rows.find((r) => r.id === 'detached')?.openedById).toBeNull();
+    expect(rows.find((r) => r.id === 'reparented')?.openedById).toBe('root-b');
+    expect(rows.find((r) => r.id === 'reparented')?.unreadMessageAt).toBeNull();
+
+    const tree = buildOpenedBySessionTree(rows, {
+      getId: (r) => r.id,
+      getOpenedBySessionId: (r) => r.openedById,
+      isCollapsed: (id) => id === 'root-b',
+    });
+    const rootBNode = tree.find((node) => node.id === 'root-b');
+    expect(rootBNode?.expanded).toBe(false);
+    expect(rootBNode?.collapsedChildren?.map((c) => c.id)).toEqual(['reparented']);
+    expect(tree.some((node) => node.id === 'reparented')).toBe(false);
   });
 });

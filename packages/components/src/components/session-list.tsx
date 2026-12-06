@@ -106,6 +106,7 @@ import {
   SessionMergeablePill,
   SessionOpenedByTreeRow,
   SessionRowOpenedByMenuItems,
+  SessionRowParentMenuItems,
   SidebarListSkeleton,
   buildSessionRowOpenedByTreeSlot,
   SIDEBAR_HOVER_ACTION_CLASS,
@@ -132,6 +133,10 @@ import {
   RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
+import {
+  ParentConversationPickerDialog,
+  type ParentConversationPickerTarget,
+} from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
 
 export type { PrStatus };
@@ -604,12 +609,14 @@ export type SessionListRow = {
    */
   openedBySessionId?: string | null;
   /**
-   * Sidebar row this one nests under — the opener's ROOT Session when the
-   * opener is a child Tab (child Tabs have no sidebar row), otherwise the opener
-   * itself. This is the route half of child-Tab navigation as well as the
-   * nesting target; it never replaces the precise provenance id. Resolved by
-   * `buildSidebarOpenerRowResolver` in `sessions/session-list-rows.ts`.
-   * Falls back to `openedBySessionId` when the caller did not resolve it.
+   * Root route id for creation provenance (`openedBySessionId`), preserved even
+   * after `parentConversationId` detaches or reparents the conversation.
+   */
+  openerRootSessionId?: string | null;
+  /**
+   * Sidebar row this one nests under — respects explicit `parentConversationId`
+   * (`null` detaches as standalone, string attaches to that root), falling back
+   * to the opener's root Session when `parentConversationId` is omitted.
    */
   openedByRowSessionId?: string | null;
   /** Machine the session runs on; the sidebar resolves it to `machineName`. */
@@ -716,6 +723,11 @@ export type SessionListProps = {
   onArchiveSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  onSetSessionParentConversation?: (
+    sessionId: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
   /** Toggle pin state for a session. Receives the next desired state (true = pin, false = unpin). */
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
   /**
@@ -774,7 +786,9 @@ export const MAX_VISIBLE_SESSIONS = 5;
 export const SESSION_ROW_OPENED_BY_TREE_ACCESSORS = {
   getId: (session: SessionListRow) => session.sessionId,
   getOpenedBySessionId: (session: SessionListRow) =>
-    session.openedByRowSessionId ?? session.openedBySessionId ?? null,
+    session.openedByRowSessionId !== undefined
+      ? session.openedByRowSessionId
+      : (session.openedBySessionId ?? null),
 } as const;
 
 /**
@@ -1086,6 +1100,11 @@ type SessionGroupSectionProps = {
   onArchiveSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  onSetSessionParentConversation?: (
+    sessionId: string,
+    parentConversationId: string | null
+  ) => void | Promise<void>;
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
@@ -1138,6 +1157,7 @@ type SessionGroupRowProps = Pick<
   | 'onArchiveSession'
   | 'onMarkSessionUnread'
   | 'onRenameSession'
+  | 'onSetSessionParentConversation'
   | 'onTogglePinSession'
   | 'onCopySessionUrl'
   | 'onShareSessionWithTeam'
@@ -1159,6 +1179,8 @@ type SessionGroupRowProps = Pick<
   followsOpener: boolean;
   moreActionsLabel: string;
   beginRename: (sessionId: string, currentTitle: string) => void;
+  beginSetParent: (sessionId: string, currentTitle: string, currentParentId: string | null) => void;
+  foldedChildrenActivity?: SidebarGroupActivity | null;
 };
 
 function measureSidebarSessionTitle(row: HTMLElement, isMobile: boolean) {
@@ -1212,11 +1234,14 @@ const SessionGroupRow = memo(function SessionGroupRow({
   isMobile,
   moreActionsLabel,
   beginRename,
+  beginSetParent,
+  foldedChildrenActivity,
   onSelectSession,
   onNavigateSessionTab,
   onArchiveSession,
   onMarkSessionUnread,
   onRenameSession,
+  onSetSessionParentConversation,
   onTogglePinSession,
   onCopySessionUrl,
   onShareSessionWithTeam,
@@ -1241,8 +1266,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
   const isSelectable = typeof onSelectSession === 'function';
   const session = node.item;
   const openerSessionId = normalizeSessionRowId(session.openedBySessionId);
+  const currentParentId = normalizeSessionRowId(
+    SESSION_ROW_OPENED_BY_TREE_ACCESSORS.getOpenedBySessionId(session)
+  );
   const openerRootSessionId =
-    normalizeSessionRowId(session.openedByRowSessionId) ?? openerSessionId;
+    normalizeSessionRowId(session.openerRootSessionId) ??
+    normalizeSessionRowId(session.openedByRowSessionId) ??
+    openerSessionId;
   const showSelectedState = isSelected && !isMobile;
   const prUrl = normalizePrUrl(session.prUrl);
   const prNumber =
@@ -1264,6 +1294,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   const readOnly = session.sharing?.access === 'read';
   const canArchive = !readOnly && typeof onArchiveSession === 'function';
   const canRename = !readOnly && typeof onRenameSession === 'function';
+  const canSetParent = !readOnly && typeof onSetSessionParentConversation === 'function';
   const canMarkUnread = typeof onMarkSessionUnread === 'function' && !session.hasUnreadMessages;
   const showInlineArchive = canArchive && !isMobile;
   const isChatSession = groupKind === 'chat';
@@ -1364,6 +1395,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   const canToggleOpenedSessions = openedByOpener !== null;
   const hasStandardMenuActions = Boolean(
     canRename ||
+    canSetParent ||
     onTogglePinSession ||
     canArchive ||
     canMarkUnread ||
@@ -1680,6 +1712,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             isWorking={session.isWorking}
             hasFailedTurn={session.hasFailedTurn}
             hasUnreadMessages={session.hasUnreadMessages}
+            foldedChildrenActivity={foldedChildrenActivity}
             restIcon={
               isChatSession ? (
                 <span
@@ -1772,7 +1805,16 @@ const SessionGroupRow = memo(function SessionGroupRow({
             {contextMenuLabels.rename}
           </ContextMenu.Item>
         ) : null}
-        {(openedByOpener || onTogglePinSession || canMarkUnread || canRename) &&
+        {canSetParent ? (
+          <SessionRowParentMenuItems
+            hasParent={Boolean(currentParentId)}
+            onSetParent={() => beginSetParent(session.sessionId, session.title, currentParentId)}
+            onDetachParent={() => {
+              void onSetSessionParentConversation?.(session.sessionId, null);
+            }}
+          />
+        ) : null}
+        {(openedByOpener || onTogglePinSession || canMarkUnread || canRename || canSetParent) &&
         (onCopySessionUrl || session.branchName || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -2172,6 +2214,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onArchiveSession,
   onMarkSessionUnread,
   onRenameSession,
+  onSetSessionParentConversation,
   onTogglePinSession,
   onCopySessionUrl,
   onShareSessionWithTeam,
@@ -2207,6 +2250,18 @@ const SessionGroupSection = memo(function SessionGroupSection({
   const beginRename = useCallback((sessionId: string, currentTitle: string) => {
     setRenameTarget({ sessionId: sessionId as SessionId, initialTitle: currentTitle });
   }, []);
+  const [parentPickerTarget, setParentPickerTarget] =
+    useState<ParentConversationPickerTarget | null>(null);
+  const beginSetParent = useCallback(
+    (sessionId: string, currentTitle: string, currentParentId: string | null) => {
+      setParentPickerTarget({
+        sessionId: sessionId as SessionId,
+        sessionTitle: currentTitle,
+        currentParentId: currentParentId as SessionId | null,
+      });
+    },
+    []
+  );
   const isActiveGroup = activeGroupKey === group.key;
   const showActiveGroupState = isActiveGroup && !isMobile;
   const canToggle =
@@ -2544,35 +2599,50 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 last.nodes.push([nodeIndex, node]);
               }
             });
-            const renderRow = (node: (typeof visibleNodes)[number], nodeIndex: number) => (
-              <SessionGroupRow
-                key={node.item.sessionId}
-                node={node}
-                isSelected={node.item.sessionId === selectedSessionId}
-                groupKind={group.kind}
-                groupRepoFullName={group.repoFullName}
-                showTreeGutter={showTreeGutter}
-                followsOpener={visibleNodes[nodeIndex - 1]?.depth === 0}
-                isMobile={isMobile}
-                moreActionsLabel={moreActionsLabel}
-                beginRename={beginRename}
-                onSelectSession={onSelectSession}
-                onNavigateSessionTab={onNavigateSessionTab}
-                onArchiveSession={onArchiveSession}
-                onMarkSessionUnread={onMarkSessionUnread}
-                onRenameSession={onRenameSession}
-                onTogglePinSession={onTogglePinSession}
-                onCopySessionUrl={onCopySessionUrl}
-                onShareSessionWithTeam={onShareSessionWithTeam}
-                onOpenPullRequest={onOpenPullRequest}
-                onToggleOpenedBySessions={onToggleOpenedBySessions}
-                getSessionHref={getSessionHref}
-                archiveTooltipLabel={archiveTooltipLabel}
-                archiveActionLabel={archiveActionLabel}
-                archiveConfirmLabel={archiveConfirmLabel}
-                contextMenuLabels={contextMenuLabels}
-              />
-            );
+            const renderRow = (node: (typeof visibleNodes)[number], nodeIndex: number) => {
+              const foldedChildrenActivity =
+                !node.expanded && node.collapsedChildren?.length
+                  ? summarizeSidebarGroupActivity(
+                      withSessionSendStates(
+                        node.collapsedChildren,
+                        (row) => row.sessionId,
+                        sendStates
+                      )
+                    )
+                  : null;
+              return (
+                <SessionGroupRow
+                  key={node.item.sessionId}
+                  node={node}
+                  isSelected={node.item.sessionId === selectedSessionId}
+                  groupKind={group.kind}
+                  groupRepoFullName={group.repoFullName}
+                  showTreeGutter={showTreeGutter}
+                  followsOpener={visibleNodes[nodeIndex - 1]?.depth === 0}
+                  isMobile={isMobile}
+                  moreActionsLabel={moreActionsLabel}
+                  beginRename={beginRename}
+                  beginSetParent={beginSetParent}
+                  foldedChildrenActivity={foldedChildrenActivity}
+                  onSelectSession={onSelectSession}
+                  onNavigateSessionTab={onNavigateSessionTab}
+                  onArchiveSession={onArchiveSession}
+                  onMarkSessionUnread={onMarkSessionUnread}
+                  onRenameSession={onRenameSession}
+                  onSetSessionParentConversation={onSetSessionParentConversation}
+                  onTogglePinSession={onTogglePinSession}
+                  onCopySessionUrl={onCopySessionUrl}
+                  onShareSessionWithTeam={onShareSessionWithTeam}
+                  onOpenPullRequest={onOpenPullRequest}
+                  onToggleOpenedBySessions={onToggleOpenedBySessions}
+                  getSessionHref={getSessionHref}
+                  archiveTooltipLabel={archiveTooltipLabel}
+                  archiveActionLabel={archiveActionLabel}
+                  archiveConfirmLabel={archiveConfirmLabel}
+                  contextMenuLabels={contextMenuLabels}
+                />
+              );
+            };
             return treeGroups.map((treeGroup) =>
               treeGroup.nodes.length > 1 ? (
                 <div
@@ -2628,6 +2698,17 @@ const SessionGroupSection = memo(function SessionGroupSection({
         target={renameTarget}
         onClose={() => setRenameTarget(null)}
         onRename={(sessionId, nextTitle) => onRenameSession?.(sessionId, nextTitle)}
+      />
+      <ParentConversationPickerDialog
+        target={parentPickerTarget}
+        onClose={() => setParentPickerTarget(null)}
+        onSelectParent={
+          onSetSessionParentConversation
+            ? async (sessionId, parentConversationId) => {
+                await onSetSessionParentConversation(sessionId, parentConversationId);
+              }
+            : undefined
+        }
       />
     </div>
   );
@@ -2788,6 +2869,7 @@ export const SessionList = memo(function SessionList({
   onArchiveSession,
   onMarkSessionUnread,
   onRenameSession,
+  onSetSessionParentConversation,
   onTogglePinSession,
   onCopySessionUrl,
   onShareSessionWithTeam,
@@ -2986,6 +3068,7 @@ export const SessionList = memo(function SessionList({
                     onArchiveSession={onArchiveSession}
                     onMarkSessionUnread={onMarkSessionUnread}
                     onRenameSession={onRenameSession}
+                    onSetSessionParentConversation={onSetSessionParentConversation}
                     onTogglePinSession={onTogglePinSession}
                     onCopySessionUrl={onCopySessionUrl}
                     onShareSessionWithTeam={onShareSessionWithTeam}
@@ -3031,6 +3114,7 @@ export const SessionList = memo(function SessionList({
                   onArchiveSession={onArchiveSession}
                   onMarkSessionUnread={onMarkSessionUnread}
                   onRenameSession={onRenameSession}
+                  onSetSessionParentConversation={onSetSessionParentConversation}
                   onTogglePinSession={onTogglePinSession}
                   onCopySessionUrl={onCopySessionUrl}
                   onShareSessionWithTeam={onShareSessionWithTeam}

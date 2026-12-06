@@ -2,6 +2,7 @@ import type { AgentConfigMeta, SessionMeta, SessionStatus } from './schema';
 import { isSessionActiveWithHeartbeat } from './session-status-machine';
 import { resolveAgentBrandId, type AgentBrandId } from './agent-brand';
 import { getSessionLaunchConfigLegacyFields } from './machine-flock';
+import { resolveSessionEffectiveUnreadAt } from './session-relations';
 import { getServerNow } from './time-sync';
 
 export type LiveActivityConversationStatus = 'permission' | 'question' | 'running' | 'unread';
@@ -121,7 +122,7 @@ function resolveStatus(
     }
   }
 
-  const lastMessageAt = parseTimestamp(session.lastMessageAt);
+  const unreadMessageAt = resolveSessionEffectiveUnreadAt(session);
   const expiredSnoozeAt =
     typeof session.snoozedUntil === 'number' &&
     Number.isFinite(session.snoozedUntil) &&
@@ -129,9 +130,9 @@ function resolveStatus(
       ? session.snoozedUntil
       : null;
   const effectiveLastMessageAt =
-    lastMessageAt !== null && expiredSnoozeAt !== null
-      ? Math.max(lastMessageAt, expiredSnoozeAt)
-      : (lastMessageAt ?? expiredSnoozeAt);
+    unreadMessageAt !== null && expiredSnoozeAt !== null
+      ? Math.max(unreadMessageAt, expiredSnoozeAt)
+      : (unreadMessageAt ?? expiredSnoozeAt);
   if (effectiveLastMessageAt === null) return null;
   const lastReadAt = parseTimestamp(session.lastReadAt);
   return lastReadAt === null || effectiveLastMessageAt > lastReadAt ? 'unread' : null;

@@ -2,6 +2,7 @@ import type { LoroRepo } from 'loro-repo';
 import { getSessionIdFromRoomId, SESSION_DOC_PREFIX } from './loro-streams-routing';
 import { isLoroRepoDocDeleted } from './repo-doc-meta';
 import { collectSessionArchiveTargets, collectSessionTreeTargets } from './session-archive-targets';
+import { resolveSessionLogicalParentId } from './session-relations';
 import type { SessionId } from './ids';
 import type { SessionMeta } from './schema';
 
@@ -40,6 +41,24 @@ function readMetaStringField(
   const entry = scanner.getEntry?.(['m', docId, field]);
   if (entry && entry.data === undefined) return undefined;
   const fallback = legacy[field];
+  return typeof fallback === 'string' && fallback.length > 0 ? (fallback as SessionId) : undefined;
+}
+
+function readMetaNullableSessionIdField(
+  scanner: MetaFlockTargetScanner,
+  docId: string,
+  field: string,
+  legacy: Record<string, unknown> | null | undefined
+): SessionId | null | undefined {
+  const direct = scanner.get(['m', docId, field]);
+  if (direct === null) return null;
+  if (typeof direct === 'string' && direct.length > 0) return direct as SessionId;
+  if (direct !== undefined) return undefined;
+  if (!legacy || !(field in legacy)) return undefined;
+  const entry = scanner.getEntry?.(['m', docId, field]);
+  if (entry && entry.data === undefined) return undefined;
+  const fallback = legacy[field];
+  if (fallback === null) return null;
   return typeof fallback === 'string' && fallback.length > 0 ? (fallback as SessionId) : undefined;
 }
 
@@ -101,14 +120,18 @@ async function tryReadSessionOperationTargetsFromFlock(
     const rawLegacy = scanner.get(['m', docId]);
     const legacy = isPlainRecord(rawLegacy) ? rawLegacy : null;
     const parentSessionId = readMetaStringField(scanner, docId, 'parentSessionId', legacy);
+    const parentConversationId = needsOpenedBy
+      ? readMetaNullableSessionIdField(scanner, docId, 'parentConversationId', legacy)
+      : undefined;
     const openedBySessionId = needsOpenedBy
       ? readMetaStringField(scanner, docId, 'openedBySessionId', legacy)
       : undefined;
+    const logicalParentId = resolveSessionLogicalParentId({
+      parentConversationId,
+      openedBySessionId,
+    });
     let isArchived: boolean | undefined;
-    if (
-      operation === 'collaboration' &&
-      (parentSessionId || openedBySessionId || id === sessionId)
-    ) {
+    if (operation === 'collaboration' && (parentSessionId || logicalParentId || id === sessionId)) {
       const directArchived = scanner.get(['m', docId, 'isArchived']);
       isArchived =
         typeof directArchived === 'boolean'
@@ -120,6 +143,7 @@ async function tryReadSessionOperationTargetsFromFlock(
     relationStubs.push({
       id,
       ...(parentSessionId ? { parentSessionId } : {}),
+      ...(parentConversationId !== undefined ? { parentConversationId } : {}),
       ...(openedBySessionId ? { openedBySessionId } : {}),
       ...(isArchived !== undefined ? { isArchived } : {}),
     } as SessionMeta);
@@ -132,7 +156,8 @@ async function tryReadSessionOperationTargetsFromFlock(
     const visited = new Set<SessionId>();
     while (!visited.has(current.id)) {
       visited.add(current.id);
-      const parentId: SessionId | undefined = current.parentSessionId ?? current.openedBySessionId;
+      const parentId: SessionId | undefined =
+        current.parentSessionId ?? resolveSessionLogicalParentId(current);
       const parent = parentId ? byId.get(parentId) : undefined;
       if (!parent) break;
       const archived =
@@ -193,7 +218,8 @@ export async function readSessionOperationTargets(
     const visited = new Set<SessionId>();
     while (!visited.has(root.id)) {
       visited.add(root.id);
-      const parentId: SessionId | undefined = root.parentSessionId ?? root.openedBySessionId;
+      const parentId: SessionId | undefined =
+        root.parentSessionId ?? resolveSessionLogicalParentId(root);
       const parent: SessionMeta | undefined = parentId ? byId.get(parentId) : undefined;
       if (!parent || parent.isArchived || visited.has(parent.id)) break;
       root = parent;
@@ -225,7 +251,7 @@ export async function isSessionCollaborationStopped(
     if (!record || isLoroRepoDocDeleted(record) || !record.meta) return false;
     const meta = record.meta as SessionMeta;
     if (meta.collaborationStopped === true) return true;
-    current = meta.parentSessionId ?? meta.openedBySessionId;
+    current = meta.parentSessionId ?? resolveSessionLogicalParentId(meta);
   }
   return false;
 }

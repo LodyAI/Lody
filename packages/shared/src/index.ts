@@ -63,6 +63,7 @@ export * from './project';
 export * from './time-sync';
 export * from './time-sync-maintenance';
 export * from './session-status-machine';
+export * from './session-relations';
 export * from './session-archive-targets';
 export * from './session-operation-targets';
 export * from './session-orchestration';
