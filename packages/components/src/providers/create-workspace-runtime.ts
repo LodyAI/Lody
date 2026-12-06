@@ -7169,6 +7169,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     workspaceId,
     contentMode: protectedContent ? 'e2ee' : 'plaintext',
     waitForContentAdmission,
+    ...(protectedContent && deps.e2ee?.admitSend ? { admitSend: deps.e2ee.admitSend } : {}),
     protectedRpcAvailable,
     ...(protectedContent
       ? {
