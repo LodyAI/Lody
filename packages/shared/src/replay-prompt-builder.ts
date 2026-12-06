@@ -4,29 +4,15 @@
  * Constructs bounded replay prompts when native ACP resume is unavailable (`resume`)
  * or when handing a conversation over to a different agent (`agent_switch`).
  *
- * Cross-provider handovers pass every exported text, plan, tool header, diff path,
- * and file reference through branded redaction (`SanitizedCrossProviderText`) so
- * raw command arguments, terminal output, unscreened tool bodies, and reasoning
- * traces never cross provider boundaries.
+ * Cross-provider handovers keep bounded deterministic transcript context while
+ * structurally excluding foreign `thought` blocks, raw command arguments,
+ * terminal output, and raw tool text bodies. Like conversation export, message
+ * prose is carried across without free-text secret DLP.
  */
 
 import type { MessageContent, ToolCallContent, ResumeFromExternalChatHistoryMeta } from './ai';
-import {
-  EMPTY_SANITIZED_TEXT,
-  type RawTextSlot,
-  type SanitizedCrossProviderText,
-  captureRawForCap,
-  detachString,
-  formatLabeledSanitizedBlock,
-  middleTruncateSanitized,
-  redactSensitiveTokens,
-  sanitizeBoundedCrossProviderBody,
-  sanitizeCrossProviderInline,
-} from './cross-provider-redaction';
 import type { SessionHistoryInput } from './schema';
 import { isAgentSwitchedEntry } from './session-agent-switch';
-
-export { redactSensitiveTokens };
 
 const DEFAULT_MAX_CHARS = 100_000;
 const DEFAULT_TERMINAL_TAIL_CHARS = 1024;
@@ -35,6 +21,13 @@ const DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES = 256;
 const DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS = 8_000;
 const DEFAULT_AGENT_SWITCH_PER_MESSAGE_MAX_CHARS = 12_000;
 const MAX_AGENT_SWITCH_FILES_REFERENCED = 64;
+const MAX_COLLECTED_PATHS = 256;
+const MAX_COLLECTED_PATHS_CHARS = 32_768;
+const MAX_COLLECTED_PATH_CHARS = 1_024;
+const MIDDLE_OMITTED_MARKER = '\n... [middle omitted] ...\n';
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
 /** Result of the replay prompt generation. */
 export interface ReplayPromptResult {
@@ -85,18 +78,24 @@ interface CollectedPath {
   kind: PathKind;
 }
 
+interface BoundedPathCollector {
+  entries: Map<string, PathKind>;
+  totalChars: number;
+  overflowCount: number;
+}
+
 type RenderedBlock = {
   seq: number;
   role: 'user' | 'assistant';
-  blockText: SanitizedCrossProviderText;
+  blockText: string;
   wasMiddleTruncated: boolean;
 };
 
-type SanitizedEntry = {
+type CapturedAgentSwitchEntry = {
   seq: number;
   role: 'user' | 'assistant';
-  proseText: SanitizedCrossProviderText;
-  toolText: SanitizedCrossProviderText;
+  proseText: string;
+  toolText: string;
   wasMiddleTruncated: boolean;
 };
 
@@ -106,6 +105,82 @@ const PATH_KIND_LABELS: Record<PathKind, string> = {
   read: 'Read',
   other: 'Other',
 };
+const PATH_KIND_PRIORITY: Record<PathKind, number> = {
+  other: 0,
+  read: 1,
+  edit: 2,
+};
+
+function detachString(text: string): string {
+  return text.length === 0 ? '' : TEXT_DECODER.decode(TEXT_ENCODER.encode(text));
+}
+
+function isHorizontalWhitespace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0d || code === 0xa0;
+}
+
+function escapeLeadingSlashCommands(text: string): string {
+  let chunks: string[] | null = null;
+  let copiedUpTo = 0;
+  let lineStart = 0;
+  const len = text.length;
+
+  while (lineStart <= len) {
+    const nl = text.indexOf('\n', lineStart);
+    const lineEnd = nl === -1 ? len : nl;
+    let cursor = lineStart;
+    while (cursor < lineEnd && isHorizontalWhitespace(text.charCodeAt(cursor))) {
+      cursor += 1;
+    }
+    if (
+      cursor < lineEnd &&
+      text.charCodeAt(cursor) === 0x2f &&
+      text.charCodeAt(cursor + 1) !== 0x2060
+    ) {
+      chunks ??= [];
+      chunks.push(text.slice(copiedUpTo, cursor + 1), '\u2060');
+      copiedUpTo = cursor + 1;
+    }
+    if (nl === -1) break;
+    lineStart = nl + 1;
+  }
+
+  if (!chunks) return text;
+  chunks.push(text.slice(copiedUpTo));
+  return chunks.join('');
+}
+
+function middleTruncate(text: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  if (maxChars <= MIDDLE_OMITTED_MARKER.length + 2) {
+    return detachString(text.slice(0, maxChars));
+  }
+  const available = maxChars - MIDDLE_OMITTED_MARKER.length;
+  const headChars = Math.max(1, Math.ceil(available * 0.45));
+  const tailChars = available - headChars;
+  return detachString(
+    `${text.slice(0, headChars)}${MIDDLE_OMITTED_MARKER}${tailChars > 0 ? text.slice(-tailChars) : ''}`
+  );
+}
+
+/**
+ * Redact sensitive tokens from terminal output and titles.
+ *
+ * Also used by `conversation-markdown.ts`, which renders the same history for
+ * the clipboard.
+ */
+export function redactSensitiveTokens(text: string): string {
+  let output = text;
+
+  output = output.replace(/\bghp_[A-Za-z0-9]{20,}\b/g, 'ghp_***');
+  output = output.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, 'github_pat_***');
+  output = output.replace(/\bBearer\s+[A-Za-z0-9\-_.=]{20,}\b/gi, 'Bearer ***');
+  output = output.replace(/\bsk-[A-Za-z0-9]{20,}\b/g, 'sk-***');
+  output = output.replace(/(https?:\/\/)[^@\s]+@/gi, '$1***@');
+
+  return output;
+}
 
 function tail(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -214,31 +289,85 @@ function collectPathsFromToolCall(
   return paths;
 }
 
-/** Merge a path into the map while preserving `edit > read > other` priority. */
-function recordCollectedPath<K extends string>(
-  target: Map<K, PathKind>,
-  path: K,
+function createBoundedPathCollector(seed?: BoundedPathCollector): BoundedPathCollector {
+  return seed
+    ? {
+        entries: new Map(seed.entries),
+        totalChars: seed.totalChars,
+        overflowCount: seed.overflowCount,
+      }
+    : {
+        entries: new Map<string, PathKind>(),
+        totalChars: 0,
+        overflowCount: 0,
+      };
+}
+
+/** Merge a path into the bounded collector while preserving `edit > read > other` priority. */
+function recordCollectedPath(
+  collector: BoundedPathCollector,
+  rawPath: string,
   kind: PathKind
 ): void {
-  const prior = target.get(path);
-  if (!prior || kind === 'edit' || (kind === 'read' && prior === 'other')) {
-    target.set(path, kind);
+  if (!rawPath) return;
+  const key =
+    rawPath.length > MAX_COLLECTED_PATH_CHARS
+      ? `${rawPath.slice(0, MAX_COLLECTED_PATH_CHARS - 3)}...`
+      : rawPath;
+  const prior = collector.entries.get(key);
+  if (prior) {
+    if (PATH_KIND_PRIORITY[kind] > PATH_KIND_PRIORITY[prior]) {
+      collector.entries.set(key, kind);
+    }
+    return;
   }
+
+  const neededChars = collector.totalChars + key.length - MAX_COLLECTED_PATHS_CHARS;
+  const neededSlots = collector.entries.size + 1 - MAX_COLLECTED_PATHS;
+  if (neededChars > 0 || neededSlots > 0) {
+    const victims: string[] = [];
+    let freedChars = 0;
+    const incomingPriority = PATH_KIND_PRIORITY[kind];
+    for (const victimKind of ['other', 'read'] as const) {
+      if (PATH_KIND_PRIORITY[victimKind] >= incomingPriority) break;
+      for (const [existingPath, existingKind] of collector.entries) {
+        if (existingKind !== victimKind) continue;
+        victims.push(existingPath);
+        freedChars += existingPath.length;
+        if (victims.length >= neededSlots && freedChars >= neededChars) break;
+      }
+      if (victims.length >= neededSlots && freedChars >= neededChars) break;
+    }
+    if (victims.length < neededSlots || freedChars < neededChars) {
+      collector.overflowCount += 1;
+      return;
+    }
+    for (const victim of victims) {
+      collector.entries.delete(victim);
+    }
+    collector.totalChars -= freedChars;
+    collector.overflowCount += victims.length;
+  }
+
+  const detachedKey = detachString(key);
+  collector.entries.set(detachedKey, kind);
+  collector.totalChars += detachedKey.length;
 }
 
 function formatFilesReferencedFooter(
-  paths: ReadonlyMap<string, PathKind>,
+  collector: BoundedPathCollector,
   config: {
     readonly order: readonly PathKind[];
     readonly maxPaths: number;
     readonly maxFooterChars: number;
   }
 ): { footer: string; omittedPathsCount: number } {
-  if (paths.size === 0) return { footer: '', omittedPathsCount: 0 };
-  if (config.maxFooterChars < 64) return { footer: '', omittedPathsCount: paths.size };
+  const totalPaths = collector.entries.size + collector.overflowCount;
+  if (totalPaths === 0) return { footer: '', omittedPathsCount: 0 };
+  if (config.maxFooterChars < 64) return { footer: '', omittedPathsCount: totalPaths };
 
   const byKind: Record<PathKind, string[]> = { edit: [], read: [], other: [] };
-  for (const [filePath, kind] of paths) {
+  for (const [filePath, kind] of collector.entries) {
     byKind[kind].push(filePath);
   }
 
@@ -261,7 +390,7 @@ function formatFilesReferencedFooter(
         ? label.length + 2 + entry.path.length + 1
         : 2 + entry.path.length;
     const nextCount = includedCount + 1;
-    const nextOmitted = paths.size - nextCount;
+    const nextOmitted = totalPaths - nextCount;
     const omittedLen = nextOmitted > 0 ? `... (${nextOmitted} more files omitted)\n`.length : 0;
     if (FILES_HEADER.length + linesLen + delta + omittedLen + 1 > config.maxFooterChars) {
       break;
@@ -272,10 +401,10 @@ function formatFilesReferencedFooter(
   }
 
   if (includedCount === 0) {
-    return { footer: '', omittedPathsCount: paths.size };
+    return { footer: '', omittedPathsCount: totalPaths };
   }
 
-  const omittedPathsCount = paths.size - includedCount;
+  const omittedPathsCount = totalPaths - includedCount;
   let footer = FILES_HEADER;
   for (const kind of config.order) {
     if (grouped[kind].length > 0) {
@@ -289,7 +418,7 @@ function formatFilesReferencedFooter(
 
   return footer.length <= config.maxFooterChars
     ? { footer, omittedPathsCount }
-    : { footer: '', omittedPathsCount: paths.size };
+    : { footer: '', omittedPathsCount: totalPaths };
 }
 
 function makeReplayPromptResult(
@@ -308,17 +437,15 @@ function makeReplayPromptResult(
 }
 
 function allocateToolEvidenceBudget(
-  retained: readonly SanitizedEntry[],
+  retained: readonly CapturedAgentSwitchEntry[],
   toolEvidenceMaxChars: number
 ): {
-  budgetedToolByIndex: SanitizedCrossProviderText[];
+  budgetedToolByIndex: string[];
   toolBudgetClipped: boolean;
 } {
   let remainingToolBudget = toolEvidenceMaxChars;
   let toolBudgetClipped = false;
-  const budgetedToolByIndex = new Array<SanitizedCrossProviderText>(retained.length).fill(
-    EMPTY_SANITIZED_TEXT
-  );
+  const budgetedToolByIndex = new Array<string>(retained.length).fill('');
 
   for (let i = retained.length - 1; i >= 0; i -= 1) {
     const entry = retained[i]!;
@@ -331,7 +458,7 @@ function allocateToolEvidenceBudget(
       budgetedToolByIndex[i] = entry.toolText;
       remainingToolBudget -= entry.toolText.length;
     } else if (remainingToolBudget >= 120) {
-      budgetedToolByIndex[i] = middleTruncateSanitized(entry.toolText, remainingToolBudget);
+      budgetedToolByIndex[i] = middleTruncate(entry.toolText, remainingToolBudget);
       remainingToolBudget = 0;
       toolBudgetClipped = true;
     } else {
@@ -360,7 +487,7 @@ function selectAnchoredTailBlocks(
   let remaining = contentBudget;
   let selectedAnchor: RenderedBlock | null = null;
   let latestText = latestBlock.blockText;
-  const firstText = firstBlock?.blockText ?? EMPTY_SANITIZED_TEXT;
+  const firstText = firstBlock?.blockText ?? '';
 
   if (firstBlock && firstText.length + latestText.length <= remaining) {
     selectedAnchor = firstBlock;
@@ -368,7 +495,7 @@ function selectAnchoredTailBlocks(
   } else if (firstBlock && remaining >= 600) {
     const anchorCap = Math.min(firstText.length, Math.floor(remaining * 0.35));
     if (anchorCap >= 160) {
-      const fittedAnchor = middleTruncateSanitized(firstText, anchorCap);
+      const fittedAnchor = middleTruncate(firstText, anchorCap);
       if (fittedAnchor.length < firstText.length) anyBlockMiddleTruncated = true;
       selectedAnchor = { ...firstBlock, blockText: fittedAnchor };
       remaining -= fittedAnchor.length;
@@ -376,7 +503,7 @@ function selectAnchoredTailBlocks(
   }
 
   if (latestText.length > remaining) {
-    latestText = middleTruncateSanitized(latestText, remaining);
+    latestText = middleTruncate(latestText, remaining);
     if (latestText.length < latestBlock.blockText.length) anyBlockMiddleTruncated = true;
   }
 
@@ -405,18 +532,20 @@ function assembleAgentSwitchPrompt(args: {
   rawToolContentOmitted: boolean;
   toolBudgetClipped: boolean;
   retainedToolsEmpty: boolean;
-  paths: ReadonlyMap<SanitizedCrossProviderText, PathKind>;
+  paths: BoundedPathCollector;
   maxChars: number;
   sessionId?: string;
   includeMessagesOmitted: boolean;
 }): ReplayPromptResult {
+  const pathsCount = args.paths.entries.size + args.paths.overflowCount;
   const buildEmptyResult = () =>
     makeReplayPromptResult('', {
-      truncated: args.totalEligibleMessages > 0 || args.rawToolContentOmitted,
+      truncated:
+        args.totalEligibleMessages > 0 || args.rawToolContentOmitted || args.paths.overflowCount > 0,
       terminalOmitted: args.rawToolContentOmitted,
       terminalTailApplied: false,
       thinkingOmitted: true,
-      pathsCount: args.paths.size,
+      pathsCount,
       messagesIncluded: 0,
       ...(args.includeMessagesOmitted ? { messagesOmitted: args.totalEligibleMessages } : {}),
     });
@@ -481,18 +610,11 @@ function assembleAgentSwitchPrompt(args: {
       args.rawToolContentOmitted || (args.toolBudgetClipped && args.retainedToolsEmpty),
     terminalTailApplied: false,
     thinkingOmitted: true,
-    pathsCount: args.paths.size,
+    pathsCount,
     messagesIncluded,
     ...(args.includeMessagesOmitted ? { messagesOmitted } : {}),
   });
 }
-
-type CapturedAgentSwitchEntry = {
-  seq: number;
-  role: 'user' | 'assistant';
-  proseSlot: RawTextSlot | null;
-  toolSlot: RawTextSlot | null;
-};
 
 type AgentSwitchCaps = {
   readonly maxChars: number;
@@ -505,7 +627,7 @@ type AgentSwitchCaps = {
 };
 
 type PreSwitchReplaySeed = {
-  readonly rawPaths: ReadonlyMap<string, PathKind>;
+  readonly paths: BoundedPathCollector;
   readonly totalEligibleMessages: number;
   readonly rawToolContentOmitted: boolean;
   readonly anchoredFirstUser: CapturedAgentSwitchEntry | null;
@@ -513,14 +635,8 @@ type PreSwitchReplaySeed = {
   readonly retainedChars: number;
 };
 
-function slotRetainedChars(slot: RawTextSlot | null): number {
-  if (!slot) return 0;
-  if (slot.kind === 'full') return slot.text.length;
-  return slot.head.length + slot.tail.length + slot.tailContext.length;
-}
-
 function entryRetainedChars(entry: CapturedAgentSwitchEntry): number {
-  return slotRetainedChars(entry.proseSlot) + slotRetainedChars(entry.toolSlot);
+  return entry.proseText.length + entry.toolText.length;
 }
 
 type AgentSwitchRetentionState = {
@@ -549,6 +665,24 @@ function pushCapturedAgentSwitchEntry(
       state.retainedChars -= entryRetainedChars(removed);
     }
   }
+}
+
+function captureAgentSwitchEntry(
+  seq: number,
+  role: 'user' | 'assistant',
+  rawProse: string,
+  rawTool: string,
+  caps: Pick<AgentSwitchCaps, 'perMessageMaxChars' | 'toolCaptureCap'>
+): CapturedAgentSwitchEntry {
+  const proseTruncated = rawProse.length > caps.perMessageMaxChars;
+  const toolTruncated = rawTool.length > caps.toolCaptureCap;
+  return {
+    seq,
+    role,
+    proseText: rawProse ? middleTruncate(rawProse, caps.perMessageMaxChars) : '',
+    toolText: rawTool ? middleTruncate(rawTool, caps.toolCaptureCap) : '',
+    wasMiddleTruncated: proseTruncated || toolTruncated,
+  };
 }
 
 function resolveAgentSwitchCaps(
@@ -593,7 +727,7 @@ function resolveAgentSwitchCaps(
 function extractAgentSwitchRawParts(
   entry: SessionHistoryInput,
   prosePass: GenerationPass,
-  rawPaths: Map<string, PathKind>
+  paths: BoundedPathCollector
 ): { rawProse: string; rawTool: string; rawToolContentOmitted: boolean } | null {
   if (entry.role !== 'user' && entry.role !== 'assistant') return null;
   const proseParts: string[] = [];
@@ -603,7 +737,7 @@ function extractAgentSwitchRawParts(
   for (const item of (entry.items ?? []) as MessageContent[]) {
     if (item.type === 'tool_call') {
       for (const collected of collectPathsFromToolCall(item)) {
-        recordCollectedPath(rawPaths, collected.path, collected.kind);
+        recordCollectedPath(paths, collected.path, collected.kind);
       }
       const structuredParts: string[] = [];
       const toolLabel = item.toolName || item.kind;
@@ -661,7 +795,7 @@ function createAgentSwitchReplayBuilder(
   );
   const includeMessagesOmitted = options.includeMessagesOmitted ?? true;
 
-  const rawPaths = seed ? new Map<string, PathKind>(seed.rawPaths) : new Map<string, PathKind>();
+  const paths = createBoundedPathCollector(seed?.paths);
   const retentionState: AgentSwitchRetentionState = {
     anchoredFirstUser: seed?.anchoredFirstUser ?? null,
     recentBuffer: seed ? [...seed.recentBuffer] : [],
@@ -678,66 +812,60 @@ function createAgentSwitchReplayBuilder(
         reachedExcludeBoundary = true;
         return;
       }
-      const built = extractAgentSwitchRawParts(entry, caps.prosePass, rawPaths);
+      const built = extractAgentSwitchRawParts(entry, caps.prosePass, paths);
       if (!built) return;
       if (built.rawToolContentOmitted) rawToolContentOmitted = true;
       if (!built.rawProse && !built.rawTool) return;
 
       totalEligibleMessages += 1;
-      const captured: CapturedAgentSwitchEntry = {
-        seq: totalEligibleMessages,
-        role: entry.role as 'user' | 'assistant',
-        proseSlot: built.rawProse
-          ? captureRawForCap(built.rawProse, caps.perMessageMaxChars)
-          : null,
-        toolSlot: built.rawTool ? captureRawForCap(built.rawTool, caps.toolCaptureCap) : null,
-      };
+      const captured = captureAgentSwitchEntry(
+        totalEligibleMessages,
+        entry.role as 'user' | 'assistant',
+        built.rawProse,
+        built.rawTool,
+        caps
+      );
       pushCapturedAgentSwitchEntry(retentionState, captured, caps);
     },
 
     finish(): ReplayPromptResult {
-      const paths = new Map<SanitizedCrossProviderText, PathKind>();
-      for (const [rawPath, kind] of rawPaths) {
-        recordCollectedPath(paths, sanitizeCrossProviderInline(rawPath), kind);
-      }
-
       const { anchoredFirstUser, recentBuffer } = retentionState;
       const firstInBuffer = recentBuffer[0];
-      const rawRetained: CapturedAgentSwitchEntry[] =
+      const retained: CapturedAgentSwitchEntry[] =
         anchoredFirstUser && (!firstInBuffer || anchoredFirstUser.seq < firstInBuffer.seq)
           ? [anchoredFirstUser, ...recentBuffer]
           : [...recentBuffer];
 
-      const retained: SanitizedEntry[] = rawRetained.map((entry) => {
-        const prose = entry.proseSlot
-          ? sanitizeBoundedCrossProviderBody(entry.proseSlot, caps.perMessageMaxChars)
-          : { text: EMPTY_SANITIZED_TEXT, wasMiddleTruncated: false };
-        const tool = entry.toolSlot
-          ? sanitizeBoundedCrossProviderBody(entry.toolSlot, caps.toolCaptureCap)
-          : { text: EMPTY_SANITIZED_TEXT, wasMiddleTruncated: false };
+      const escapedRetained = retained.map((entry) => {
+        const escapedProse = entry.proseText ? escapeLeadingSlashCommands(entry.proseText) : '';
+        const escapedTool = entry.toolText ? escapeLeadingSlashCommands(entry.toolText) : '';
+        const proseClipped = escapedProse.length > caps.perMessageMaxChars;
+        const toolClipped = escapedTool.length > caps.toolCaptureCap;
         return {
-          seq: entry.seq,
-          role: entry.role,
-          proseText: prose.text,
-          toolText: tool.text,
-          wasMiddleTruncated: prose.wasMiddleTruncated || tool.wasMiddleTruncated,
+          ...entry,
+          proseText: proseClipped
+            ? middleTruncate(escapedProse, caps.perMessageMaxChars)
+            : escapedProse,
+          toolText: toolClipped ? middleTruncate(escapedTool, caps.toolCaptureCap) : escapedTool,
+          wasMiddleTruncated: entry.wasMiddleTruncated || proseClipped || toolClipped,
         };
       });
 
       const { budgetedToolByIndex, toolBudgetClipped } = allocateToolEvidenceBudget(
-        retained,
+        escapedRetained,
         caps.toolEvidenceMaxChars
       );
 
       const blocks: RenderedBlock[] = [];
-      for (let i = 0; i < retained.length; i += 1) {
-        const entry = retained[i]!;
+      for (let i = 0; i < escapedRetained.length; i += 1) {
+        const entry = escapedRetained[i]!;
         const bodyParts = [entry.proseText, budgetedToolByIndex[i]!].filter(Boolean);
         if (bodyParts.length === 0) continue;
+        const label = entry.role === 'user' ? '[User]' : '[Assistant]';
         blocks.push({
           seq: entry.seq,
           role: entry.role,
-          blockText: formatLabeledSanitizedBlock(entry.role, bodyParts),
+          blockText: `${label}\n${bodyParts.join('\n\n')}\n\n`,
           wasMiddleTruncated: entry.wasMiddleTruncated,
         });
       }
@@ -761,8 +889,8 @@ function createAgentSwitchReplayBuilder(
 /**
  * Accumulate budget-sized replay prompt candidates from session history entries.
  * If history crosses a persisted `agent_switched` boundary, `resume` mode
- * automatically switches to sanitized cross-provider output so raw history from
- * earlier providers is never sent to later providers on native-resume failure.
+ * automatically switches to cross-provider replay so foreign thinking blocks and
+ * raw tool outputs from earlier providers are excluded on native-resume failure.
  */
 export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = {}) {
   if (options.mode === 'agent_switch') {
@@ -770,7 +898,7 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
   }
 
   const preSwitchCaps = resolveAgentSwitchCaps(options.maxChars);
-  let sanitizedBuilder: ReturnType<typeof createAgentSwitchReplayBuilder> | null = null;
+  let switchedBuilder: ReturnType<typeof createAgentSwitchReplayBuilder> | null = null;
   let sawAgentSwitch = false;
   let reachedExclude = false;
   let preSwitchEligibleCount = 0;
@@ -819,12 +947,12 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
   for (const candidate of candidates) {
     append(candidate, '=== Previous Conversation Context ===\n\n');
   }
-  const paths = new Map<string, PathKind>();
+  const paths = createBoundedPathCollector();
 
   return {
     add(entry: SessionHistoryInput): void {
       if (sawAgentSwitch) {
-        sanitizedBuilder!.add(entry);
+        switchedBuilder!.add(entry);
         return;
       }
       if (isReplayEntryExcluded(entry, options.excludeTurnId)) {
@@ -834,7 +962,7 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
       if (isAgentSwitchedEntry(entry)) {
         if (!reachedExclude) {
           sawAgentSwitch = true;
-          sanitizedBuilder = createAgentSwitchReplayBuilder(
+          switchedBuilder = createAgentSwitchReplayBuilder(
             {
               excludeTurnId: options.excludeTurnId,
               ...(options.maxChars !== undefined ? { maxChars: options.maxChars } : {}),
@@ -842,7 +970,7 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
               includeMessagesOmitted: false,
             },
             {
-              rawPaths: paths,
+              paths,
               totalEligibleMessages: preSwitchEligibleCount,
               rawToolContentOmitted: preSwitchRawToolOmitted,
               anchoredFirstUser: preSwitchRetention.anchoredFirstUser,
@@ -851,7 +979,9 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
             }
           );
           candidates.length = 0;
-          paths.clear();
+          paths.entries.clear();
+          paths.totalChars = 0;
+          paths.overflowCount = 0;
           preSwitchRetention.recentBuffer.length = 0;
           preSwitchRetention.anchoredFirstUser = null;
           preSwitchRetention.retainedChars = 0;
@@ -865,16 +995,13 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
           if (built.rawToolContentOmitted) preSwitchRawToolOmitted = true;
           if (built.rawProse || built.rawTool) {
             preSwitchEligibleCount += 1;
-            const captured: CapturedAgentSwitchEntry = {
-              seq: preSwitchEligibleCount,
-              role: entry.role,
-              proseSlot: built.rawProse
-                ? captureRawForCap(built.rawProse, preSwitchCaps.perMessageMaxChars)
-                : null,
-              toolSlot: built.rawTool
-                ? captureRawForCap(built.rawTool, preSwitchCaps.toolCaptureCap)
-                : null,
-            };
+            const captured = captureAgentSwitchEntry(
+              preSwitchEligibleCount,
+              entry.role,
+              built.rawProse,
+              built.rawTool,
+              preSwitchCaps
+            );
             pushCapturedAgentSwitchEntry(preSwitchRetention, captured, preSwitchCaps);
           }
         }
@@ -897,9 +1024,9 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
 
     finish(): ReplayPromptResult {
       if (sawAgentSwitch) {
-        return sanitizedBuilder!.finish();
+        return switchedBuilder!.finish();
       }
-      const { footer } = formatFilesReferencedFooter(paths, {
+      const { footer, omittedPathsCount } = formatFilesReferencedFooter(paths, {
         order: ['read', 'edit', 'other'],
         maxPaths: Infinity,
         maxFooterChars: Infinity,
@@ -909,7 +1036,7 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
       const index = candidates.findIndex((candidate) => candidate.length + end.length <= maxChars);
       const chosen = candidates[index < 0 ? 2 : index]!;
       let text = chosen.head + end;
-      let truncated = false;
+      let truncated = omittedPathsCount > 0;
       if (index < 0) {
         truncated = true;
         const budget = maxChars - end.length - 50;
@@ -925,7 +1052,7 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
         terminalOmitted,
         terminalTailApplied: !terminalOmitted,
         thinkingOmitted,
-        pathsCount: paths.size,
+        pathsCount: paths.entries.size + paths.overflowCount,
         messagesIncluded: chosen.messages,
       });
     },

@@ -758,21 +758,32 @@ describe('session-agent-switch', () => {
       })
   );
 
-  it('builds replay prompts cleanly with redaction across handover failure boundaries', () => {
+  it('builds replay prompts cleanly across handover boundaries while stripping thoughts and raw tool output', () => {
     const history: SessionHistoryInput[] = [
       {
         id: 'u-1',
         role: 'user',
         timestamp: '2026-10-01T00:00:00Z',
         fileDiff: [],
-        items: [{ type: 'text', text: 'Use Bearer secret-token-1234567890' }],
+        items: [{ type: 'text', text: 'Set up auth flow' }],
       },
       {
         id: 'assistant:u-1',
         role: 'assistant',
         timestamp: '2026-10-01T00:00:05Z',
         fileDiff: [],
-        items: [{ type: 'text', text: 'Provider A finished auth setup.' }],
+        items: [
+          { type: 'thought', text: 'internal-provider-a-thought' },
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-1',
+            status: 'completed',
+            kind: 'execute',
+            title: 'curl raw-command-arg',
+            content: [{ type: 'terminal_output', output: 'raw-terminal-stdout' }],
+          },
+          { type: 'text', text: 'Provider A finished auth setup.' },
+        ],
       },
     ];
     const replay = buildReplayPromptFromHistory({
@@ -781,8 +792,11 @@ describe('session-agent-switch', () => {
       mode: 'agent_switch',
       sessionId,
     });
+    expect(replay.promptText).toContain('Set up auth flow');
     expect(replay.promptText).toContain('Provider A finished auth setup.');
-    expect(replay.promptText).not.toContain('secret-token-1234567890');
+    expect(replay.promptText).not.toContain('internal-provider-a-thought');
+    expect(replay.promptText).not.toContain('raw-command-arg');
+    expect(replay.promptText).not.toContain('raw-terminal-stdout');
   });
 
   it.effect(
@@ -863,7 +877,7 @@ describe('session-agent-switch', () => {
         const sessionDoc = new SessionDocument(
           repo,
           targetSessionId,
-          async (docId) => repo.unloadDoc(docId),
+          async () => {},
           getLogger('test')
         );
 
@@ -969,7 +983,7 @@ describe('session-agent-switch', () => {
             const verifyDoc = new SessionDocument(
               verifyRepo,
               targetSessionId,
-              async (docId) => verifyRepo.unloadDoc(docId),
+              async () => {},
               getLogger('test')
             );
             try {
