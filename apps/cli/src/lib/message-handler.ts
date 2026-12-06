@@ -489,7 +489,7 @@ import {
 import {
   mergePendingDiffStoreEvents,
   pendingEventFromAgentEditEvidence,
-  pendingEventFromStandardDiffEvidence,
+  pendingEventsFromStandardDiffEvidence,
   pendingEventFromWriteTextFileEvidence,
   readUtf8TextIfExists,
   resolveCodeCollabV2EvidencePath,
@@ -7172,15 +7172,13 @@ export class MessageHandler {
       return;
     }
     const key = this.codeCollabTurnDiffKey(sessionId, turnId);
-    for (const diff of diffs) {
-      const event = await pendingEventFromStandardDiffEvidence({
-        workspaceRoot: resolved.workspaceRoot,
-        fileRoots: resolved.fileRoots,
-        diff,
-      });
-      if (event) {
-        this.appendPendingCodeCollabTurnDiffEvent(key, event);
-      }
+    const events = await pendingEventsFromStandardDiffEvidence({
+      workspaceRoot: resolved.workspaceRoot,
+      fileRoots: resolved.fileRoots,
+      diffs,
+    });
+    for (const event of events) {
+      this.appendPendingCodeCollabTurnDiffEvent(key, event);
     }
   }
 
