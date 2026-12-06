@@ -67,6 +67,27 @@ function runInherited(command, args, options = {}) {
   }
 }
 
+function runInheritedAsync(command, args, options = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(command, args, {
+      stdio: 'inherit',
+      ...options,
+    });
+    child.once('error', rejectPromise);
+    child.once('close', (status, signal) => {
+      if (status === 0) {
+        resolvePromise();
+        return;
+      }
+      rejectPromise(
+        new Error(
+          `${command} ${args.join(' ')} exited with ${status === null ? `signal ${signal}` : `code ${status}`}`
+        )
+      );
+    });
+  });
+}
+
 function runCapture(command, args, options = {}) {
   return execFileSync(command, args, {
     encoding: 'utf8',
@@ -101,11 +122,14 @@ function findDebugApk() {
   return apkPath;
 }
 
-async function waitForAndroidBoot(adbPath, emulatorProc, knownSerials, bootTimeoutMs) {
+async function waitForAndroidBoot(adbPath, emulatorProc, knownSerials, bootTimeoutMs, signal) {
   const deadline = Date.now() + bootTimeoutMs;
   let serial = null;
 
   while (Date.now() < deadline) {
+    if (signal?.aborted) {
+      return null;
+    }
     if (emulatorProc.exitCode !== null || emulatorProc.signalCode !== null) {
       throw new Error(
         `Android emulator exited before boot (${emulatorProc.signalCode ?? `code ${emulatorProc.exitCode}`})`
@@ -147,6 +171,7 @@ async function main() {
   let originalAssetsIndex = null;
   let stub = null;
   let spawnedEmulator = null;
+  let bootController = null;
   let activeSerial = options.serial;
   let reverseConfigured = false;
 
@@ -204,25 +229,7 @@ async function main() {
       'utf8'
     );
 
-    let apkPath = options.apk ? resolve(options.apk) : null;
-    try {
-      if (!apkPath) {
-        console.log('[android-emulator-smoke] Building debug APK with smoke probe...');
-        runInherited('./gradlew', ['--no-daemon', ':app:assembleDebug'], {
-          cwd: ANDROID_DIR,
-          env: {
-            ...process.env,
-            ANDROID_HOME: sdkRoot,
-            ANDROID_SDK_ROOT: sdkRoot,
-          },
-        });
-        apkPath = findDebugApk();
-      }
-    } finally {
-      writeFileSync(ANDROID_ASSETS_INDEX, originalAssetsIndex, 'utf8');
-      originalAssetsIndex = null;
-    }
-
+    let bootPromise = null;
     if (!activeSerial) {
       const existing = listOnlineEmulators(adbPath);
       if (existing.length > 0 && !options.avd) {
@@ -241,7 +248,11 @@ async function main() {
           throw new Error('No Android AVD found. Create an AVD or pass --serial / --avd.');
         }
         const knownSerials = new Set(existing);
-        console.log(`[android-emulator-smoke] Booting headless Android AVD ${avdName}...`);
+        bootController = new AbortController();
+        const bootStartedAt = Date.now();
+        console.log(
+          `[android-emulator-smoke] Booting headless Android AVD ${avdName} in parallel with APK build...`
+        );
         spawnedEmulator = spawn(
           emulatorPath,
           [
@@ -266,13 +277,47 @@ async function main() {
         );
         await once(spawnedEmulator, 'spawn');
         const bootTimeoutMs = Number(process.env.LODY_ANDROID_EMULATOR_BOOT_TIMEOUT_MS || 240_000);
-        activeSerial = await waitForAndroidBoot(
+        bootPromise = waitForAndroidBoot(
           adbPath,
           spawnedEmulator,
           knownSerials,
-          bootTimeoutMs
-        );
+          bootTimeoutMs,
+          bootController.signal
+        ).then((serial) => {
+          if (serial) {
+            activeSerial = serial;
+            console.log(
+              `[android-emulator-smoke] Android emulator ${serial} booted in ${Math.round((Date.now() - bootStartedAt) / 1000)}s.`
+            );
+          }
+          return serial;
+        });
+        bootPromise.catch(() => {});
       }
+    }
+
+    let apkPath = options.apk ? resolve(options.apk) : null;
+    try {
+      if (!apkPath) {
+        console.log('[android-emulator-smoke] Building debug APK with smoke probe...');
+        await runInheritedAsync('./gradlew', ['--no-daemon', ':app:assembleDebug'], {
+          cwd: ANDROID_DIR,
+          env: {
+            ...process.env,
+            ANDROID_HOME: sdkRoot,
+            ANDROID_SDK_ROOT: sdkRoot,
+          },
+        });
+        apkPath = findDebugApk();
+      }
+    } finally {
+      writeFileSync(ANDROID_ASSETS_INDEX, originalAssetsIndex, 'utf8');
+      originalAssetsIndex = null;
+    }
+
+    if (bootPromise) {
+      console.log('[android-emulator-smoke] Waiting for Android emulator to finish booting...');
+      activeSerial = await bootPromise;
     }
 
     console.log(
@@ -399,6 +444,9 @@ async function main() {
     }
     throw error;
   } finally {
+    if (bootController) {
+      bootController.abort();
+    }
     if (originalAssetsIndex !== null) {
       writeFileSync(ANDROID_ASSETS_INDEX, originalAssetsIndex, 'utf8');
     }
