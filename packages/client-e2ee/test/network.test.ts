@@ -200,7 +200,7 @@ it('begins and reads back a v2 pairing request at its schema maximum', async () 
     await Effect.runPromise(network.remote.exchange({ ...request, action: 'begin', requestHex }))
   ).toMatchObject({ status: 'pending', requestHex });
 });
-it('does not interpret an admitted relay projection as desktop approval', async () => {
+it('maps an admitted relay hint without invitationHex to approved for checkpoint verification', async () => {
   const { network } = fixture(async () => ({
     ...request,
     signingPublicKey: hash,
@@ -210,7 +210,7 @@ it('does not interpret an admitted relay projection as desktop approval', async 
     publisher: null,
   }));
   expect(await Effect.runPromise(network.remote.exchange(request))).toMatchObject({
-    status: 'admitting',
+    status: 'approved',
   });
 });
 it('keeps SDK failure payloads out of the host failure channel', async () => {

@@ -60,11 +60,7 @@ import {
   type PersonalHostPorts,
   type PersonalCloseOwner,
 } from '../src/owned-host';
-import {
-  decodePersonalRequest,
-  encodePersonalInvitation,
-  type PersonalPairingOffer,
-} from '../src/pairing';
+import { decodePersonalRequest, type PersonalPairingOffer } from '../src/pairing';
 import { PersonalHostPlatform, PersonalHostRemote, type PersonalExchange } from '../src/platform';
 import { makePersonalWorkspaceRuntime } from '../src/runtime';
 
@@ -469,11 +465,12 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
         })),
     });
 
+    let admitted = false;
     const remoteLayer = Layer.succeed(PersonalHostRemote, {
       accountId,
       exchange: (exchange: PersonalExchange) =>
         Effect.gen(function* () {
-          if (exchange.action === 'begin' && !invitationHex) {
+          if (exchange.action === 'begin' && !admitted) {
             const parsed = decodePersonalRequest(exchange.requestHex);
             const proposal = Result.getOrThrow(
               prepareLedgerCommand(view(), f.owner.deviceId, {
@@ -484,15 +481,7 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
               })
             );
             records.push(yield* signLedgerRecord(proposal, f.owner.ledgerSigner));
-            const signed = yield* signLedgerSnapshot({
-              signer: f.owner.signer,
-              ledger: () => Effect.succeed(view()),
-            });
-            invitationHex = encodePersonalInvitation({
-              ...signed,
-              workspaceId,
-              offset: `opaque/${records.length}`,
-            });
+            admitted = true;
           }
           return {
             version: 1,
@@ -501,10 +490,24 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
             genesisHash: exchange.genesisHash,
             pairingSessionId: exchange.pairingSessionId,
             requestHex: exchange.requestHex,
-            status: invitationHex ? ('approved' as const) : ('pending' as const),
-            ...(invitationHex ? { invitationHex } : {}),
+            status: admitted ? ('approved' as const) : ('pending' as const),
           };
         }),
+      joinSource: () => ({
+        readRecords: (fromIndex: number, limit: number) =>
+          Effect.sync(() => {
+            const slice = records.slice(fromIndex, fromIndex + limit);
+            return {
+              records: slice.map((r) => new Uint8Array(r)),
+              tip: {
+                length: records.length,
+                head: hashRecordBytes(records.at(-1)!),
+              },
+              nextOffset: `opaque/${fromIndex + slice.length}`,
+            };
+          }),
+        readSnapshot: () => Effect.fail(new LedgerLogError({})),
+      }),
     });
 
     const ports: Layer.Layer<PersonalHostPorts, never> = Layer.mergeAll(

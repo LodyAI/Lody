@@ -16,7 +16,6 @@ import {
   prepareLedgerRecord,
   sealHistoryPacket,
   signLedgerRecord,
-  signLedgerSnapshot,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
 import { Bytes, LedgerSubmission, VerifiedLedger } from '@lody/e2ee-core';
@@ -42,7 +41,7 @@ import {
 } from '../src/recovery-restore';
 import { captureHistoryPages } from '../src/admission';
 import { capturePage } from '../src/runtime-input';
-import { verifyPersonalApproval, type PersonalPairingOffer } from '../src/pairing';
+import { type PersonalPairingOffer } from '../src/pairing';
 
 const hex = (a: Uint8Array) => Buffer.from(a).toString('hex');
 const ok = Result.getOrThrow;
@@ -62,16 +61,18 @@ async function setupLedgerControlFixture(workspaceId: string) {
     membershipId: '0a'.repeat(16),
     pairingSessionId: '11'.repeat(16),
   };
-  const invitation = {
-    workspaceId: offer.workspaceId,
-    ...(await Effect.runPromise(signLedgerSnapshot({ signer: f.owner.signer, ledger: f.ledger }))),
-    offset: initialOffset,
-  };
-  const verified = ok(verifyPersonalApproval(offer, invitation));
+  const verified = { view: f.view() };
   const approval = {
-    kind: 'snapshot' as const,
+    kind: 'checkpoint' as const,
     offer,
-    invitation,
+    origin: {
+      kind: 'genesis' as const,
+      record: new Uint8Array(f.genesisRecord),
+      suffix: {
+        records: records.slice(1).map((record) => new Uint8Array(record)),
+        offset: initialOffset,
+      },
+    },
     view: verified.view,
   };
   const nextBody = ok(
