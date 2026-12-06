@@ -4816,7 +4816,7 @@ export class MessageHandler {
                 proof
               )
             ),
-          getSessionPreviewStatus: async ({ proof: _proof, ...request }) =>
+          getSessionPreviewStatus: async ({ proof, ...request }) =>
             this.previewService.getStatus(
               {
                 ...request,
@@ -4824,9 +4824,9 @@ export class MessageHandler {
                 machineId: this.machineId,
                 workspaceId: this.workspaceId,
               },
-              { skipAccessCheck: true }
+              { skipAccessCheck: true, includeLegacyToken: proof !== undefined }
             ),
-          createSessionPreview: async ({ proof: _proof, ...request }) =>
+          createSessionPreview: async ({ proof, ...request }) =>
             this.previewService.createPreview(
               {
                 ...request,
@@ -4834,7 +4834,7 @@ export class MessageHandler {
                 machineId: this.machineId,
                 workspaceId: this.workspaceId,
               },
-              { skipAccessCheck: true }
+              { skipAccessCheck: true, includeLegacyToken: proof !== undefined }
             ),
           revokeSessionPreview: async ({ proof, ...request }) => {
             if (request.stopProcess) {

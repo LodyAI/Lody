@@ -569,6 +569,67 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     expect(state().connection?.status).toBe('closed');
   });
 
+  it('returns compatibility __lody_preview_token only to legacy callers while keeping doc state and v2 responses tokenless', async () => {
+    const seenUrls: string[] = [];
+    await new Promise<void>((r) => server.close(() => r()));
+    server = http.createServer((req, res) => {
+      seenUrls.push(req.url ?? '');
+      res.writeHead(200, { 'content-type': 'text/plain' }).end('development server');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    port = (server.address() as import('node:net').AddressInfo).port;
+
+    const { service, state } = setup();
+    const req = createReq();
+    const legacyCreated = await service.createPreview(req, {
+      skipAccessCheck: true,
+      includeLegacyToken: true,
+    });
+    expect(legacyCreated.success).toBe(true);
+    const endpointId = legacyCreated.connection?.endpointId;
+    expect(endpointId).toBeTruthy();
+
+    const legacyUrl = new URL(legacyCreated.connection?.publicUrl ?? '');
+    expect(legacyUrl.searchParams.get(S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM)).toBe(endpointId);
+
+    // Persisted Session doc connection stays tokenless.
+    const storedUrl = new URL(state().connection?.publicUrl ?? '');
+    expect(storedUrl.searchParams.get(S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM)).toBeNull();
+
+    // v2 reuse & status stay tokenless; legacy reuse & status return the same compat token.
+    const v2Reused = await service.createPreview(req, { skipAccessCheck: true });
+    expect(
+      new URL(v2Reused.connection?.publicUrl ?? '').searchParams.get(
+        S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM
+      )
+    ).toBeNull();
+    const legacyReused = await service.createPreview(req, {
+      skipAccessCheck: true,
+      includeLegacyToken: true,
+    });
+    expect(legacyReused.connection?.publicUrl).toBe(legacyCreated.connection?.publicUrl);
+
+    const statusReq = { ...req, type: 'session/preview-status' as const };
+    const v2Status = await service.getStatus(statusReq, { skipAccessCheck: true });
+    expect(
+      new URL(v2Status.connection?.publicUrl ?? '').searchParams.get(
+        S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM
+      )
+    ).toBeNull();
+    const legacyStatus = await service.getStatus(statusReq, {
+      skipAccessCheck: true,
+      includeLegacyToken: true,
+    });
+    expect(legacyStatus.connection?.publicUrl).toBe(legacyCreated.connection?.publicUrl);
+
+    // Real proxy accepts the legacy-decorated URL and strips __lody_preview_token before upstream.
+    const proxied = await fetch(`${proxyOrigin}/app${legacyUrl.search}&tab=1`);
+    expect(proxied.status).toBe(200);
+    expect(await proxied.text()).toBe('development server');
+    expect(seenUrls.at(-1)).toBe('/app?tab=1');
+  });
+
   it.each(['127.0.0.1', '::1'] as const)(
     'pins localhost HTTP and WS to probed %s without global transport',
     async (address) => {
