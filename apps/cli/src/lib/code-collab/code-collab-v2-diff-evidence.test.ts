@@ -4,6 +4,7 @@ import {
   mergePendingDiffStoreEvents,
   pendingEventFromAgentEditEvidence,
   pendingEventFromStandardDiffEvidence,
+  pendingEventsFromStandardDiffEvidence,
 } from './code-collab-v2-diff-evidence';
 
 const WORKSPACE_ROOT = '/workspace';
@@ -40,6 +41,55 @@ describe('Code Collab v2 ACP diff evidence normalization', () => {
     });
 
     expect(event).toBeNull();
+  });
+
+  it('reconstructs one complete old snapshot from multiple hunks on the same path', async () => {
+    const events = await pendingEventsFromStandardDiffEvidence({
+      workspaceRoot: WORKSPACE_ROOT,
+      diffs: [
+        {
+          path: '/workspace/target.txt',
+          oldText: 'first old',
+          newText: 'first new',
+        },
+        {
+          path: '/workspace/target.txt',
+          oldText: 'second old',
+          newText: 'second new',
+        },
+      ],
+      readCurrentText: async () => 'first new\nmiddle\nsecond new\nend\n',
+    });
+
+    expect(events).toEqual([
+      {
+        path: '/workspace/target.txt',
+        oldText: 'first old\nmiddle\nsecond old\nend\n',
+        newText: 'first new\nmiddle\nsecond new\nend\n',
+        oldTextEvidence: 'strong',
+      },
+    ]);
+  });
+
+  it('drops an ambiguous multi-hunk reconstruction instead of storing a partial snapshot', async () => {
+    const events = await pendingEventsFromStandardDiffEvidence({
+      workspaceRoot: WORKSPACE_ROOT,
+      diffs: [
+        {
+          path: '/workspace/target.txt',
+          oldText: 'first old',
+          newText: 'repeated',
+        },
+        {
+          path: '/workspace/target.txt',
+          oldText: 'second old',
+          newText: 'repeated',
+        },
+      ],
+      readCurrentText: async () => 'repeated\nmiddle\nrepeated\n',
+    });
+
+    expect(events).toEqual([]);
   });
 
   it('does not accept standard-null evidence when the current file does not match newText', async () => {
