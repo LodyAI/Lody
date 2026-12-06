@@ -17,6 +17,7 @@ import {
   electronSuppressMobilePushWhenFocusedAtom,
   mobileKeyboardActionAtom,
   prRemoteImagesEnabledAtom,
+  openPrInLodyAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
   userAtom,
@@ -173,6 +174,8 @@ export function GeneralSettingsComponent() {
     sessionSidebarCodeChangesOnlyAtom
   );
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
+  const [openPrInLody, setOpenPrInLody] = useAtom(openPrInLodyAtom);
+  const hasHostedGitHub = usePlatformCapability('githubIntegration');
   const [prImagesEnabled, setPrImagesEnabled] = useAtom(prRemoteImagesEnabledAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -744,6 +747,24 @@ export function GeneralSettingsComponent() {
               onChange={setQueuedMessageBehavior}
             />
           </CompactRow>
+          {hasHostedGitHub ? (
+            <CompactRow
+              labelId={`${preferenceId}-pr-viewer-label`}
+              helperId={`${preferenceId}-pr-viewer-helper`}
+              label={t('settings.general.openPrInLody.label', 'Open pull requests in Lody')}
+              helper={t(
+                'settings.general.openPrInLody.helper',
+                'When off, open pull requests on GitHub instead.'
+              )}
+            >
+              <Switch
+                aria-labelledby={`${preferenceId}-pr-viewer-label`}
+                aria-describedby={`${preferenceId}-pr-viewer-helper`}
+                checked={openPrInLody}
+                onCheckedChange={setOpenPrInLody}
+              />
+            </CompactRow>
+          ) : null}
           <CompactRow
             labelId={notificationLabelId}
             helperId={notificationHelperId}

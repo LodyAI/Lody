@@ -121,6 +121,8 @@
   "cookieConsent.accept": "분석 쿠키 허용",
   "settings.general.usageSharing.label": "앱 사용 데이터 공유",
   "settings.general.usageSharing.helper": "데스크톱, 웹, 모바일 및 CLI 전반의 계정에 적용됩니다.",
+  "settings.general.openPrInLody.label": "Lody에서 풀 리퀘스트 열기",
+  "settings.general.openPrInLody.helper": "끄면 GitHub에서 풀 리퀘스트를 엽니다.",
   "settings.general.prImages.label": "PR 이미지 자동 불러오기",
   "settings.general.prImages.helper": "끄면 이미지를 개별적으로 불러옵니다. 이미지 호스팅 웹사이트에서 사용자의 IP 주소를 확인할 수 있습니다.",
   "sessions.prImage.image": "이미지",
