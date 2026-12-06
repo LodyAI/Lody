@@ -541,12 +541,12 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
    * same identity; a personal pairing identity never reads as a member join. */
   const joinRuntime = host.capabilities.memberJoin
     ? ({
-        prepareMemberJoin: (supplied) =>
+        prepareMemberJoin: (supplied, options) =>
           run(
             Effect.gen(function* () {
               yield* guard(supplied.workspaceId);
               if (supplied.genesisHash !== genesisHash) return yield* fail('scope-mismatch');
-              const { request } = yield* host.prepareMember(supplied);
+              const { request } = yield* host.prepareMember(supplied, options);
               yield* guard(supplied.workspaceId);
               return request;
             })

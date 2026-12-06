@@ -23,7 +23,12 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useStableSession } from '@/hooks/useStableSession';
 import { E2eeMemberWaitingArt } from '../e2ee/e2ee-illustrations';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { desktopMemberJoinLink, parseMemberOffer, sameMemberOffer } from '@/lib/e2ee-member-offer';
+import {
+  clearPendingJoinLinkSecret,
+  desktopMemberJoinLink,
+  parseMemberOffer,
+  sameMemberOffer,
+} from '@/lib/e2ee-member-offer';
 import { memberOfferWithGenesis } from '@lody/e2ee-client/member';
 import {
   attemptDesktopInviteHandoff,
@@ -191,6 +196,7 @@ type Runtime = Pick<
 >;
 type Props = {
   offer: E2eeMemberOffer;
+  linkSecret?: string;
   runtime?: Runtime;
   watchClaim?: boolean;
   initialUpgradeRequired?: boolean;
@@ -237,6 +243,7 @@ export function E2eeMemberJoinSurface(
   props: Pick<
     Props,
     | 'offer'
+    | 'linkSecret'
     | 'onSignInRequested'
     | 'onEmailVerificationRequested'
     | 'onWorkspaceRequested'
@@ -458,6 +465,7 @@ export function E2eeMemberJoin(props: Props) {
 }
 function JoinSession({
   offer,
+  linkSecret,
   runtime,
   watchClaim,
   initialUpgradeRequired,
@@ -668,8 +676,10 @@ function JoinSession({
     setError(null);
     try {
       const result = await runtime.prepareMemberJoin(
-        memberOfferWithGenesis(offer, available?.genesisRecordHex)
+        memberOfferWithGenesis(offer, available?.genesisRecordHex),
+        linkSecret ? { linkSecret } : undefined
       );
+      clearPendingJoinLinkSecret(offer.token);
       if (current()) setRequest({ requestId: result.requestId, state: result.state });
     } catch (cause) {
       if (current()) setError(memberJoinFailureKey(cause));
@@ -869,7 +879,11 @@ function JoinSession({
               )}
               {!loading && accountId && emailVerified && !native && !runtime && canOpenDesktop && (
                 <>
-                  <Button onClick={() => attemptDesktopInviteHandoff(desktopMemberJoinLink(offer))}>
+                  <Button
+                    onClick={() =>
+                      attemptDesktopInviteHandoff(desktopMemberJoinLink(offer, linkSecret))
+                    }
+                  >
                     {t('e2ee.team.openDesktop')}
                   </Button>
                   <Button

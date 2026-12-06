@@ -262,7 +262,8 @@ export interface E2eeWorkspaceRuntime
     email?: string;
   }): Promise<import('@lody/cloud-api').E2eeMemberOffer>;
   prepareMemberJoin?(
-    offer: import('@lody/cloud-api').E2eeMemberOffer
+    offer: import('@lody/cloud-api').E2eeMemberOffer,
+    options?: { readonly linkSecret?: string }
   ): Promise<import('@lody/cloud-api').E2eeMemberRequest>;
   /** The retained team join for this workspace. `joined` says this device's admission was
    * already accepted, so a reopened join page can show it joined at once; the page still

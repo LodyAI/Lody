@@ -893,14 +893,14 @@ export function personalEntry(options: PersonalEntryOptions) {
       },
       // Joining a team: the identity offer derives from the invitation and is pinned as a
       // member join, so personal pairing never shows it; the portable host verifies admission.
-      prepareMemberJoin: async (invitation) => {
+      prepareMemberJoin: async (invitation, options) => {
         await settleEndedMemberJoin(invitation);
         const { runtime, accountId, entry } = await get(invitation.workspaceId, {
           kind: 'reconcile-pin',
           source: (account) => memberPairingOffer(account, invitation),
           pinKind: 'member',
         });
-        const value = await runtime.prepareMemberJoin!(invitation);
+        const value = await runtime.prepareMemberJoin!(invitation, options);
         check(accountId);
         if (entry.retired) throw fail('closed');
         return value;
