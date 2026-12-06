@@ -429,6 +429,14 @@ export function makePortableAccountPairingRequester(input: {
     string,
     Effect.Success<ReturnType<typeof joinWorkspaceFromAdmission>>
   >();
+  const verifiedAdmissions = new Map<
+    string,
+    {
+      history: E2eeWorkspaceHistoryPage[];
+      view: LedgerView;
+      genesisRecordHex: string;
+    }
+  >();
   const catchUpAdmission = Effect.fnUntraced(function* (
     hint: AccountPairingWorkspaceHint,
     cached: Effect.Success<ReturnType<typeof joinWorkspaceFromAdmission>>
@@ -816,6 +824,12 @@ export function makePortableAccountPairingRequester(input: {
             const decoded = decodeRecord(record);
             if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary')
               return yield* Effect.fail(fail('invalid-ledger'));
+            const cacheKey = `${hint.workspaceId}:${hint.genesisHash}:${toHex(admissionRecordHash)}`;
+            if (verifiedAdmissions.size >= 32) {
+              const oldest = verifiedAdmissions.keys().next().value;
+              if (oldest !== undefined) verifiedAdmissions.delete(oldest);
+            }
+            verifiedAdmissions.set(cacheKey, checked);
             return decoded.success.body.signer.toBytes();
           }),
         acceptHistory: (admissionRecordHash, requested, hints) =>
@@ -861,42 +875,45 @@ export function makePortableAccountPairingRequester(input: {
                 return undefined;
               }).pipe(Effect.ensuring(Effect.sync(() => cachedAdmissions.delete(cacheKey))));
             }
-            const checked = yield* verified(hint);
-            const record = admissionIn(checked.history, admissionRecordHash);
-            if (!record) return yield* Effect.fail(fail('missing-binding'));
-            const membershipId = yield* membership(checked.view);
-            const identity = yield* host.prepareAccountIdentity({
-              genesisRecordHex: checked.genesisRecordHex,
-              membershipId,
-              history: checked.history,
-            });
-            const decoded = decodeRecord(record);
-            if (
-              Result.isFailure(decoded) ||
-              !admitsIdentity(checked.view, decoded.success, membershipId, requested, identity)
-            )
-              return yield* Effect.fail(fail('invalid-ledger'));
-            const pairingSessionId = toHex(admissionRecordHash).slice(0, 32);
-            const pending = yield* host.pendingPersonalJoin();
-            if (pending && pending.pairingSessionId !== pairingSessionId)
-              return yield* Effect.fail(fail('pairing-journal-busy'));
-            yield* host.acceptAccountHistory({
-              genesisRecordHex: checked.genesisRecordHex,
-              membershipId,
-              pairingSessionId,
-              pages: checked.history,
-              admissionRecordHash,
-              ...endorserOf(checked.view, decoded.success.body.signer),
-            });
-            if (host.activate)
-              yield* host
-                .activate(hints?.mailboxPreview)
-                .pipe(
-                  Effect.tapError((error) =>
-                    Effect.sync(() => remember('account-pairing-activate', error))
-                  )
-                );
-            return undefined;
+            const cacheKey = `${hint.workspaceId}:${hint.genesisHash}:${toHex(admissionRecordHash)}`;
+            return yield* Effect.gen(function* () {
+              const checked = verifiedAdmissions.get(cacheKey) ?? (yield* verified(hint));
+              const record = admissionIn(checked.history, admissionRecordHash);
+              if (!record) return yield* Effect.fail(fail('missing-binding'));
+              const membershipId = yield* membership(checked.view);
+              const identity = yield* host.prepareAccountIdentity({
+                genesisRecordHex: checked.genesisRecordHex,
+                membershipId,
+                history: checked.history,
+              });
+              const decoded = decodeRecord(record);
+              if (
+                Result.isFailure(decoded) ||
+                !admitsIdentity(checked.view, decoded.success, membershipId, requested, identity)
+              )
+                return yield* Effect.fail(fail('invalid-ledger'));
+              const pairingSessionId = toHex(admissionRecordHash).slice(0, 32);
+              const pending = yield* host.pendingPersonalJoin();
+              if (pending && pending.pairingSessionId !== pairingSessionId)
+                return yield* Effect.fail(fail('pairing-journal-busy'));
+              yield* host.acceptAccountHistory({
+                genesisRecordHex: checked.genesisRecordHex,
+                membershipId,
+                pairingSessionId,
+                pages: checked.history,
+                admissionRecordHash,
+                ...endorserOf(checked.view, decoded.success.body.signer),
+              });
+              if (host.activate)
+                yield* host
+                  .activate(hints?.mailboxPreview)
+                  .pipe(
+                    Effect.tapError((error) =>
+                      Effect.sync(() => remember('account-pairing-activate', error))
+                    )
+                  );
+              return undefined;
+            }).pipe(Effect.ensuring(Effect.sync(() => verifiedAdmissions.delete(cacheKey))));
           }),
       });
     }
