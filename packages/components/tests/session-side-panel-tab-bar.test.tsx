@@ -8,6 +8,7 @@ import {
   type SessionSidePanelTabItem,
 } from '../src/components/sessions/session-side-panel-tab-bar';
 import type { SidePanelTabSplit } from '../src/components/sessions/side-panel';
+import { PopupWindowShell } from '../src/lib/popup-window-portal';
 import { WINDOW_DRAG_EXEMPT_CLASS } from '../src/ui/window-drag-region';
 
 (
@@ -276,5 +277,47 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     });
     expect(detached).toEqual(['changes']);
     expect(document.querySelector('[data-side-panel-drag-ghost]')).toBeNull();
+  });
+
+  it('mirrors body-linked production stylesheets and head styles into detached popup documents', async () => {
+    const bodyLink = document.createElement('link');
+    bodyLink.rel = 'stylesheet';
+    bodyLink.href = 'file:///app/assets/index.css';
+    document.body.appendChild(bodyLink);
+
+    const headStyle = document.createElement('style');
+    headStyle.textContent = '.drag-header { -webkit-app-region: drag; }';
+    document.head.appendChild(headStyle);
+
+    const popupDocument = document.implementation.createHTMLDocument('detached');
+    const fakePopup = { document: popupDocument, closed: false } as unknown as Window;
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    try {
+      await act(async () =>
+        root?.render(
+          createElement(
+            PopupWindowShell,
+            { popup: fakePopup, title: 'PR #3789' },
+            createElement('div', null, 'body')
+          )
+        )
+      );
+
+      expect(popupDocument.title).toBe('PR #3789');
+      const mirroredLinks = Array.from(
+        popupDocument.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')
+      );
+      expect(mirroredLinks.some((link) => link.getAttribute('href') === bodyLink.href)).toBe(true);
+      const mirroredStyles = Array.from(popupDocument.head.querySelectorAll('style')).map(
+        (style) => style.textContent
+      );
+      expect(mirroredStyles).toContain('.drag-header { -webkit-app-region: drag; }');
+    } finally {
+      bodyLink.remove();
+      headStyle.remove();
+    }
   });
 });

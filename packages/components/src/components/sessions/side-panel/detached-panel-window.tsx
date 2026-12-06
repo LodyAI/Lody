@@ -7,7 +7,7 @@ import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import { cn } from '@/lib/utils';
 import { isElectronRenderer, isMacOSElectronRenderer } from '@/lib/electron';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { PopupWindowShell } from '@/lib/popup-window-portal';
+import { PopupWindowShell, waitForPopupStylesheets } from '@/lib/popup-window-portal';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 
 export type DetachedPanelWindowPortalProps = {
@@ -152,15 +152,22 @@ export function DetachedPanelWindowPortal({
   const electron = isElectronRenderer();
 
   useEffect(() => {
-    if (shownRef.current) return;
-    shownRef.current = true;
-    if (windowName && electron) {
-      void getIpcServices()
-        ?.app.updateDetachedPanelWindow(windowName, { type: 'show' })
-        .catch(console.error);
-    } else {
-      popup.focus();
-    }
+    if (shownRef.current) return undefined;
+    let cancelled = false;
+    void waitForPopupStylesheets(popup.document).then(() => {
+      if (cancelled || popup.closed || shownRef.current) return;
+      shownRef.current = true;
+      if (windowName && electron) {
+        void getIpcServices()
+          ?.app.updateDetachedPanelWindow(windowName, { type: 'show' })
+          .catch(console.error);
+      } else {
+        popup.focus();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [electron, popup, windowName]);
 
   if (popup.closed) return null;

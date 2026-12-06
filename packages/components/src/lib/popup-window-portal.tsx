@@ -28,6 +28,53 @@ const PopupWindowContext = createContext<PopupWindowContextValue | null>(null);
 
 export const usePopupWindow = (): PopupWindowContextValue | null => useContext(PopupWindowContext);
 
+function readStyleText(element: HTMLStyleElement): string {
+  if (element.textContent) return element.textContent;
+  try {
+    const rules = element.sheet?.cssRules;
+    if (!rules || rules.length === 0) return '';
+    return Array.from(rules, (rule) => rule.cssText).join('\n');
+  } catch {
+    return '';
+  }
+}
+
+export function waitForPopupStylesheets(ownerDocument: Document, timeoutMs = 300): Promise<void> {
+  const pending = Array.from(
+    ownerDocument.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')
+  ).filter((link) => {
+    try {
+      return link.sheet === null;
+    } catch {
+      return false;
+    }
+  });
+  if (pending.length === 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    let remaining = pending.length;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const link of pending) {
+        link.removeEventListener('load', onOne);
+        link.removeEventListener('error', onOne);
+      }
+      resolve();
+    };
+    const onOne = () => {
+      remaining -= 1;
+      if (remaining <= 0) finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    for (const link of pending) {
+      link.addEventListener('load', onOne, { once: true });
+      link.addEventListener('error', onOne, { once: true });
+    }
+  });
+}
+
 export function PopupWindowShell({
   popup,
   windowName,
@@ -62,10 +109,14 @@ export function PopupWindowShell({
       ownerDocument.documentElement.style.cssText = root.style.cssText;
       ownerDocument.documentElement.lang = root.lang;
       ownerDocument.documentElement.dir = root.dir;
+      ownerDocument.body.className = source.body.className;
+      ownerDocument.body.style.margin = '0';
     };
     const sheets = new Map<Element, Element>();
     const mirrorStyles = () => {
-      const styleElements = new Set(source.head.querySelectorAll('link[rel="stylesheet"], style'));
+      // Production builds move the entry `<link rel="stylesheet">` to the end
+      // of `<body>` via `vite-boot-shell.ts`, so mirror across the full document.
+      const styleElements = new Set(source.querySelectorAll('link[rel="stylesheet"], style'));
       for (const [original, copy] of sheets) {
         if (!styleElements.has(original)) {
           copy.remove();
@@ -75,12 +126,17 @@ export function PopupWindowShell({
       for (const original of styleElements) {
         const copy = sheets.get(original);
         if (copy) {
-          if (original.tagName === 'STYLE') copy.textContent = original.textContent;
+          if (original.tagName === 'STYLE') {
+            const nextText = readStyleText(original as HTMLStyleElement);
+            if (copy.textContent !== nextText) copy.textContent = nextText;
+          }
           continue;
         }
         const imported = ownerDocument.importNode(original, true);
         if (imported.tagName === 'LINK') {
           imported.setAttribute('href', (original as HTMLLinkElement).href);
+        } else if (imported.tagName === 'STYLE' && !imported.textContent) {
+          imported.textContent = readStyleText(original as HTMLStyleElement);
         }
         sheets.set(original, imported);
         ownerDocument.head.append(imported);
@@ -90,15 +146,19 @@ export function PopupWindowShell({
     mirrorStyles();
     const appearanceObserver = new MutationObserver(mirrorAppearance);
     appearanceObserver.observe(source.documentElement, { attributes: true });
-    const styleObserver = new MutationObserver(mirrorStyles);
-    styleObserver.observe(source.head, {
+    appearanceObserver.observe(source.body, { attributes: true, attributeFilter: ['class'] });
+    const headStyleObserver = new MutationObserver(mirrorStyles);
+    headStyleObserver.observe(source.head, {
       childList: true,
       subtree: true,
       characterData: true,
     });
+    const bodyStyleObserver = new MutationObserver(mirrorStyles);
+    bodyStyleObserver.observe(source.body, { childList: true });
     return () => {
       appearanceObserver.disconnect();
-      styleObserver.disconnect();
+      headStyleObserver.disconnect();
+      bodyStyleObserver.disconnect();
     };
   }, [ownerDocument]);
 
