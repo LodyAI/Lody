@@ -692,12 +692,12 @@ export class WorktreeManager {
   private async ensureRepoLocked(
     fetchMode: RepoFetchMode = 'best-effort',
     brokerAuth?: GitCredentialBrokerAuth
-  ): Promise<void> {
+  ): Promise<boolean> {
     // Both branches below build every path they hand git out of this root, so prove it
     // is reachable once, here, and report it as Lody's own directory when it is not.
     if (this.source.kind === 'local-shared') {
       await this.ensureLocalSharedRepoLocked();
-      return;
+      return false;
     }
 
     ensureLodyDataDir();
@@ -713,7 +713,7 @@ export class WorktreeManager {
         await this.runGit(['init', '--bare'], this.bareGitDir);
         // Create initial commit so we have a main branch
         await this.createInitialCommit();
-        return;
+        return false;
       }
 
       // Clone bare repository
@@ -746,16 +746,15 @@ export class WorktreeManager {
       if (await this.isRepoEmpty()) {
         this.logger.debug(`[${this.repoId}] Remote repository is empty, creating initial commit`);
         await this.createInitialCommit();
-      } else {
-        // Populate `refs/remotes/origin/*` locally from the freshly cloned `refs/heads/*`
-        // so `createWorktree` does not have to run a redundant second network `git fetch`.
-        await this.populateOriginRefsFromBareClone();
+        return false;
       }
-      return;
+      // Populate `refs/remotes/origin/*` locally from the freshly cloned `refs/heads/*`
+      // so `createWorktree` does not have to run a redundant second network `git fetch`.
+      return await this.populateOriginRefsFromBareClone();
     }
 
     if (!this.repoUrl || fetchMode === 'skip') {
-      return;
+      return false;
     }
 
     await this.ensureOriginRemoteConfigured();
@@ -768,6 +767,7 @@ export class WorktreeManager {
         fetchMode === 'best-effort' ? BEST_EFFORT_FETCH_TIMEOUT_MS : undefined
       );
       this.logger.debug(`[${this.repoId}] Fetch completed`);
+      return true;
     } catch (error) {
       // A bare timeout is projected only after the process Scope released.
       // Mixed timeout/release failures retain ProcessCleanupFailed and still escape.
@@ -777,7 +777,7 @@ export class WorktreeManager {
         error.cause instanceof CommandTimedOut
       ) {
         this.logger.warn(`[${this.repoId}] Fetch timed out; continuing from local refs`);
-        return;
+        return false;
       }
       rethrowWorktreeGitInfrastructureFailure(error);
       const message = error instanceof Error ? error.message : 'Unknown error';
@@ -792,6 +792,7 @@ export class WorktreeManager {
         });
       }
       this.logger.debug(`[${this.repoId}] Failed to fetch from origin: ${message}`);
+      return false;
     }
   }
 
@@ -1210,7 +1211,7 @@ export class WorktreeManager {
     );
   }
 
-  private async populateOriginRefsFromBareClone(): Promise<void> {
+  private async populateOriginRefsFromBareClone(): Promise<boolean> {
     try {
       // Mirror cloned heads into `refs/remotes/origin/*` locally via `update-ref`
       // without invoking `git fetch` or hitting the network again.
@@ -1237,20 +1238,27 @@ export class WorktreeManager {
         );
       }
       const headSymref = (
-        await this.runGit(['symbolic-ref', '--quiet', 'HEAD'], this.bareGitDir).catch(() => '')
+        await this.runGit(['symbolic-ref', '--quiet', 'HEAD'], this.bareGitDir).catch((error) => {
+          rethrowWorktreeGitInfrastructureFailure(error);
+          return '';
+        })
       ).trim();
       if (headSymref.startsWith('refs/heads/')) {
         const defaultBranch = headSymref.slice('refs/heads/'.length);
         await this.runGit(
           ['symbolic-ref', 'refs/remotes/origin/HEAD', `refs/remotes/origin/${defaultBranch}`],
           this.bareGitDir
-        ).catch(() => {});
+        ).catch((error) => {
+          rethrowWorktreeGitInfrastructureFailure(error);
+        });
       }
+      return true;
     } catch (error) {
       rethrowWorktreeGitInfrastructureFailure(error);
       this.logger.debug(
         `[${this.repoId}] Local bare-clone origin ref mirror failed: ${formatErrorMessage(error)}`
       );
+      return false;
     }
   }
 
@@ -1316,14 +1324,28 @@ export class WorktreeManager {
 
   private async resolveAvailableSessionBranchName(sessionId: SessionId): Promise<string> {
     const baseName = this.getDefaultSessionBranchName(sessionId);
-    // Fast O(1) check avoids scanning every branch in large repositories when the
-    // default session branch name does not collide (the overwhelmingly common case).
-    if (!(await this.hasLocalBranch(baseName))) {
+    const adminCwd = this.getGitAdminCwd();
+    // Fast bounded check avoids scanning every branch in large repositories when
+    // neither an ancestor ref (e.g. `lody` or `session`) nor the exact/descendant
+    // ref (`<baseName>` or `<baseName>/*`) collides.
+    const segments = baseName.split('/');
+    const ancestorChecks: Promise<boolean>[] = [];
+    for (let i = 1; i < segments.length; i += 1) {
+      ancestorChecks.push(this.hasLocalBranch(segments.slice(0, i).join('/')));
+    }
+    const [ancestorCollisions, matchingSubtree] = await Promise.all([
+      Promise.all(ancestorChecks),
+      this.runGit(
+        ['for-each-ref', '--count=1', '--format=%(refname:lstrip=2)', `refs/heads/${baseName}`],
+        adminCwd
+      ),
+    ]);
+    if (!ancestorCollisions.some(Boolean) && matchingSubtree.trim().length === 0) {
       return baseName;
     }
     const output = await this.runGit(
       ['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads'],
-      this.getGitAdminCwd()
+      adminCwd
     );
     return resolveAvailableBranchName(
       baseName,
@@ -1371,11 +1393,11 @@ export class WorktreeManager {
 
       // A lost cache must be cloned before validating a persisted restore branch.
       // Fresh clones mirror `refs/heads/*` into `refs/remotes/origin/*` locally,
-      // avoiding a redundant second network `git fetch origin --prune`.
-      let freshlyCloned = false;
+      // avoiding a redundant second network `git fetch origin --prune` when
+      // mirroring succeeded.
+      let originRefsFresh = false;
       if (!this.isLocalSharedSource() && !fs.existsSync(this.bareGitDir)) {
-        await this.ensureRepoLocked('skip', brokerAuth);
-        freshlyCloned = true;
+        originRefsFresh = await this.ensureRepoLocked('skip', brokerAuth);
       }
       const gitEnv = buildBrokerAuthEnv(brokerAuth);
       const existingBranchName = await this.resolveRestoreBranchName(restoreBranchName);
@@ -1384,7 +1406,7 @@ export class WorktreeManager {
       // for its base, so the fetch is required there. Restoring from an existing
       // local branch only needs local refs; fetch best-effort so an unreachable
       // origin (offline, dead proxy) does not block the restore.
-      if (!freshlyCloned) {
+      if (!originRefsFresh) {
         await this.ensureRepoLocked(
           this.repoUrl ? (existingBranchName ? 'best-effort' : 'required') : 'skip',
           brokerAuth

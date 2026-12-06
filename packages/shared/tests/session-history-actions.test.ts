@@ -625,6 +625,56 @@ describe('user status on duplicate turn copies', () => {
     expect(data.history.readTurn('absent').state).toBe('missing');
   });
 
+  it('still finds an invalid tail row after a tail-paged directory read', async () => {
+    const doc = new LoroDoc();
+    const data = createLoroSessionData({ sessionId: sid, doc });
+    await data.commands.appendTurn({ ...row('t1', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t2', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t3', 'user'), status: 'handled' });
+    doc.getList('history').insertContainer(3, new LoroMap()).set('id', 'unreadable-tail');
+    doc.commit();
+
+    const page = await data.history.readLatestDirectoryPage(2);
+    expect(page.startPosition).toBe(2);
+    expect(page.rows.map((entry) => entry.state)).toEqual(['ready', 'invalid']);
+    expect(data.history.readTurn('unreadable-tail').state).not.toBe('missing');
+    expect(data.history.readTurn('t1').state).toBe('ready');
+  });
+
+  it('does not return a stale turn position to subscribers registered before createLoroSessionData', async () => {
+    const doc = new LoroDoc();
+    let observedOldState: string | undefined;
+    let observedNewState: string | undefined;
+    let data: ReturnType<typeof createLoroSessionData> | undefined;
+    let armCheck = false;
+
+    // Registered before createLoroSessionData (mirroring ConversationSession / SessionDocument).
+    doc.subscribe(() => {
+      if (!armCheck || !data) return;
+      observedOldState = data.history.readTurn('t3').state;
+      observedNewState = data.history.readTurn('t3-replaced').state;
+    });
+
+    data = createLoroSessionData({ sessionId: sid, doc });
+    await data.commands.appendTurn({ ...row('t1', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t2', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t3', 'user'), status: 'pending' });
+
+    // Seed tail positions without warming the full HistoryIdIndex.
+    expect((await data.history.readLatestDirectoryPage(2)).startPosition).toBe(1);
+
+    armCheck = true;
+    const list = doc.getList('history');
+    list.delete(2, 1);
+    const replacement = list.insertContainer(2, new LoroMap());
+    for (const [key, value] of Object.entries({ ...row('t3-replaced', 'user'), status: 'pending' }))
+      if (typeof value !== 'object') replacement.set(key, value as never);
+    doc.commit();
+
+    expect(observedOldState).toBe('missing');
+    expect(observedNewState).toBe('ready');
+  });
+
   it('projects a steer verdict from the last copy onto steer-state copies only', async () => {
     const projection = {
       kind: 'user-status',

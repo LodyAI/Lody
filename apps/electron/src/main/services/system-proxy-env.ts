@@ -44,18 +44,20 @@ export function applyProxyEnvFallback(env: NodeJS.ProcessEnv, proxyEnv: NodeJS.P
  * can otherwise hold `resolveProxy` for minutes; the lookup then counts as direct. */
 export const SYSTEM_PROXY_LOOKUP_TIMEOUT_MS = 3_000
 
+type LookupOutcome = { readonly ok: true; readonly value: string } | { readonly ok: false }
+
 /** One bounded lookup: a late answer is ignored and never rejects. */
-function lookupWithin(lookup: Promise<string>, timeoutMs: number): Promise<string> {
+function lookupWithin(lookup: Promise<string>, timeoutMs: number): Promise<LookupOutcome> {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(''), timeoutMs)
+    const timer = setTimeout(() => resolve({ ok: false }), timeoutMs)
     lookup.then(
       (value) => {
         clearTimeout(timer)
-        resolve(value)
+        resolve({ ok: true, value })
       },
       () => {
         clearTimeout(timer)
-        resolve('')
+        resolve({ ok: false })
       }
     )
   })
@@ -71,15 +73,15 @@ type CachedSystemProxyEntry = {
 const cachedSystemProxyByKey = new Map<string, CachedSystemProxyEntry>()
 const inFlightSystemProxyByKey = new Map<string, Promise<NodeJS.ProcessEnv>>()
 
-export async function resolveSystemProxyEnv(
+async function resolveSystemProxyEnvDetailed(
   probeUrls: readonly string[] = DEFAULT_SYSTEM_PROXY_PROBE_URLS,
   options: {
     readonly timeoutMs?: number
     readonly resolveProxy?: (url: string) => Promise<string>
   } = {}
-): Promise<NodeJS.ProcessEnv> {
+): Promise<{ readonly env: NodeJS.ProcessEnv; readonly authoritative: boolean }> {
   if (process.env.LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV === '1') {
-    return {}
+    return { env: {}, authoritative: true }
   }
   const resolveProxy =
     options.resolveProxy ?? ((url: string) => session.defaultSession.resolveProxy(url))
@@ -91,29 +93,47 @@ export async function resolveSystemProxyEnv(
     try {
       return lookupWithin(resolveProxy(probeUrl), timeoutMs)
     } catch {
-      return Promise.resolve('')
+      return Promise.resolve<LookupOutcome>({ ok: false })
     }
   })
 
+  let allPriorSucceeded = true
   for (const lookup of lookups) {
-    const resolved = await lookup
-    const proxyUrl = parseResolvedProxyRules(resolved)
+    const outcome = await lookup
+    if (!outcome.ok) {
+      allPriorSucceeded = false
+      continue
+    }
+    const proxyUrl = parseResolvedProxyRules(outcome.value)
     if (proxyUrl) {
       return {
-        HTTP_PROXY: proxyUrl,
-        HTTPS_PROXY: proxyUrl,
-        ALL_PROXY: proxyUrl,
-        NO_PROXY: DEFAULT_NO_PROXY
+        env: {
+          HTTP_PROXY: proxyUrl,
+          HTTPS_PROXY: proxyUrl,
+          ALL_PROXY: proxyUrl,
+          NO_PROXY: DEFAULT_NO_PROXY
+        },
+        authoritative: allPriorSucceeded
       }
     }
   }
 
-  return {}
+  return { env: {}, authoritative: allPriorSucceeded }
+}
+
+export async function resolveSystemProxyEnv(
+  probeUrls: readonly string[] = DEFAULT_SYSTEM_PROXY_PROBE_URLS,
+  options: {
+    readonly timeoutMs?: number
+    readonly resolveProxy?: (url: string) => Promise<string>
+  } = {}
+): Promise<NodeJS.ProcessEnv> {
+  return (await resolveSystemProxyEnvDetailed(probeUrls, options)).env
 }
 
 /**
  * Deduplicates concurrent system-proxy lookups and reuses a short-lived result
- * across CLI and native-repo host launches. Failures are never cached.
+ * across CLI and native-repo host launches. Failures and timeouts are never cached.
  */
 export async function resolveSystemProxyEnvCached(
   probeUrls: readonly string[] = DEFAULT_SYSTEM_PROXY_PROBE_URLS,
@@ -130,17 +150,19 @@ export async function resolveSystemProxyEnvCached(
   const now = Date.now()
   const cached = cachedSystemProxyByKey.get(key)
   if (cached && cached.expiresAt > now) {
-    return cached.value
+    return { ...cached.value }
   }
   const existing = inFlightSystemProxyByKey.get(key)
   if (existing) {
-    return await existing
+    return { ...(await existing) }
   }
   const ttlMs = options.ttlMs ?? SYSTEM_PROXY_CACHE_TTL_MS
-  const request = resolveSystemProxyEnv(probeUrls, options)
-    .then((value) => {
-      cachedSystemProxyByKey.set(key, { value, expiresAt: Date.now() + ttlMs })
-      return value
+  const request = resolveSystemProxyEnvDetailed(probeUrls, options)
+    .then(({ env, authoritative }) => {
+      if (authoritative) {
+        cachedSystemProxyByKey.set(key, { value: env, expiresAt: Date.now() + ttlMs })
+      }
+      return env
     })
     .finally(() => {
       if (inFlightSystemProxyByKey.get(key) === request) {
@@ -148,7 +170,7 @@ export async function resolveSystemProxyEnvCached(
       }
     })
   inFlightSystemProxyByKey.set(key, request)
-  return await request
+  return { ...(await request) }
 }
 
 export function parseResolvedProxyRules(rules: string): string | undefined {

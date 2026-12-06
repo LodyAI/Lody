@@ -413,10 +413,10 @@ export function useSessionFileActions({
 
   const launcherProbes = useMemo(
     () =>
-      isElectronRenderer && workspacePath && launcherCandidates
+      isElectronRenderer && isLocalMachine && workspacePath && launcherCandidates
         ? buildPathLauncherProbes(launcherCandidates, workspacePath, platform)
         : null,
-    [isElectronRenderer, launcherCandidates, platform, workspacePath]
+    [isElectronRenderer, isLocalMachine, launcherCandidates, platform, workspacePath]
   );
 
   // Built-ins need an availability probe. Custom launchers stay reachable so

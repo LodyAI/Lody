@@ -574,6 +574,7 @@ export class AuthService {
       waiters: number
     }
   >()
+  private sessionCookieErrorSeq = 0
   private identityListeners = new Set<() => void>()
 
   subscribeCachedSessionIdentity(listener: () => void): () => void {
@@ -845,8 +846,13 @@ export class AuthService {
     signal?.throwIfAborted()
     const generation = this.authGeneration
     const parsedOptions = parseSessionQueryOptions(options)
-    const cookieAtStart = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
-    const dedupeKey = `${generation}\0${parsedOptions?.fetchOptions?.headers?.Authorization ?? ''}\0${cookieAtStart ?? ''}`
+    let cookieKey = ''
+    try {
+      cookieKey = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) ?? ''
+    } catch {
+      cookieKey = `unreadable:${++this.sessionCookieErrorSeq}`
+    }
+    const dedupeKey = `${generation}\0${parsedOptions?.fetchOptions?.headers?.Authorization ?? ''}\0${cookieKey}`
     let entry = this.inFlightSessionRequests.get(dedupeKey)
     if (!entry) {
       const controller = new AbortController()
@@ -929,7 +935,12 @@ export class AuthService {
   ) {
     const answerRevision = this.sessionAnswerRevision
     const onLateResult = (late: unknown) => {
-      const cookie = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
+      let cookie: string | null = null
+      try {
+        cookie = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
+      } catch {
+        cookie = null
+      }
       this.commitLateSession(
         generation,
         answerRevision,

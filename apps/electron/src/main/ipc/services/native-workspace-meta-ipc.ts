@@ -553,8 +553,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
           (event) => {
             if (!sender.isDestroyed()) sender.send(NATIVE_DOC_CHANNEL, { observationId, event })
           },
-          since,
-          isNativeTodayDocId(docId) ? { coldSync: 'background' } : undefined
+          since
         )
         return {
           release: () => void observation.release().catch(() => {}),

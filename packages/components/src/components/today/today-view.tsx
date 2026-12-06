@@ -21,8 +21,6 @@ import { formatKeyBinding, isMac } from '@/lib/commands';
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { todayFullWidthAtom } from '@/atoms/sidebar-state';
 import {
-  Suspense,
-  lazy,
   useCallback,
   useContext,
   useEffect,
@@ -102,9 +100,23 @@ import {
 import { TodaySelectionBar } from './today-selection-bar';
 import { TodayMentionStatusMenuHost } from './today-mention-status-menu';
 
-const LazyTodayConvertDialog = lazy(() =>
-  import('./today-convert-dialog').then((module) => ({ default: module.TodayConvertDialog }))
-);
+type LoadedTodayConvertDialog = typeof import('./today-convert-dialog').TodayConvertDialog;
+let todayConvertDialogLoading: Promise<LoadedTodayConvertDialog> | undefined;
+let todayConvertDialogLoaded: LoadedTodayConvertDialog | undefined;
+
+function loadTodayConvertDialog(): Promise<LoadedTodayConvertDialog> {
+  if (todayConvertDialogLoaded) return Promise.resolve(todayConvertDialogLoaded);
+  return (todayConvertDialogLoading ??= import('./today-convert-dialog').then(
+    (module) => {
+      todayConvertDialogLoaded = module.TodayConvertDialog;
+      return module.TodayConvertDialog;
+    },
+    (error: unknown) => {
+      todayConvertDialogLoading = undefined;
+      throw error;
+    }
+  ));
+}
 import {
   TodayMobileAncestorSheet,
   TodayMobileBatchBar,
@@ -1320,6 +1332,27 @@ export function TodayNodeActions(props: {
       controller.onNodeMenu = null;
     };
   }, [controller]);
+  const [LoadedConvertDialog, setLoadedConvertDialog] = useState<LoadedTodayConvertDialog | null>(
+    () => todayConvertDialogLoaded ?? null
+  );
+  useEffect(() => {
+    if (CustomConvertDialog || converting === null || LoadedConvertDialog) return undefined;
+    let cancelled = false;
+    void loadTodayConvertDialog().then(
+      (component) => {
+        if (!cancelled) setLoadedConvertDialog(() => component);
+      },
+      (error: unknown) => {
+        if (cancelled) return;
+        setConverting(null);
+        controller?.clearBlockSelection();
+        toast.error(error instanceof Error ? error.message : t('common.error', 'Error'));
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [CustomConvertDialog, LoadedConvertDialog, controller, converting, t]);
   const convert = (store: TodayPageStore, nodeId: TodayNodeId) => {
     const [fragment] = store.outline.extract([nodeId]);
     const text = store.outline.getText(nodeId);
@@ -1429,10 +1462,8 @@ export function TodayNodeActions(props: {
       ) : null}
       {CustomConvertDialog ? (
         <CustomConvertDialog {...convertDialogProps} />
-      ) : converting !== null ? (
-        <Suspense fallback={null}>
-          <LazyTodayConvertDialog {...convertDialogProps} />
-        </Suspense>
+      ) : converting !== null && LoadedConvertDialog ? (
+        <LoadedConvertDialog {...convertDialogProps} />
       ) : null}
     </>
   );

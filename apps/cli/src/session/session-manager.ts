@@ -1020,19 +1020,61 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       await this.archiveObservations.get(config.sessionId)?.done;
       signal?.throwIfAborted();
     }
+    const requestedResumeSessionId = agentStart?.resumeSessionId;
+    const requestedForkSessionId = agentStart?.forkSessionId;
+    const requestedForkSessionTurnId = agentStart?.forkSessionTurnId;
+    if (requestedResumeSessionId && requestedForkSessionId) {
+      throw new Error('ACP resume and fork startup hints are mutually exclusive');
+    }
     const credentials = await this.prepareGitHubRepoSessionConfig(config);
     let session: Session | undefined;
     let usageState: 'starting' | 'active' | 'failed' = 'starting';
     const pendingUsage: Parameters<CreateAgentConfig['onUsageUpdate']>[] = [];
     // Overlap ACP runtime binary resolution (fs/metadata check or download) with
     // worktree creation, git fetch, setup scripts, and git-identity resolution.
+    // Scope its AbortController to this attempt so an earlier startup failure
+    // cancels any unconsumed download and silences late presence callbacks.
     const launchResolutionStartedAt = performance.now();
     let managedRuntimeReadyLogged = false;
+    let inAgentRuntimeStage = false;
+    let latestManagedRuntimeDetail: string | undefined;
+    let launchSettled = false;
+    const launchAbortController = new AbortController();
+    const forwardParentAbort = () => {
+      launchAbortController.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal?.aborted) {
+      forwardParentAbort();
+    } else {
+      signal?.addEventListener('abort', forwardParentAbort, { once: true });
+    }
     const isPluginProvider = Boolean(config.agentConfigId?.startsWith('plugin:'));
+    const onManagedRuntimeProgress = (
+      event: Parameters<
+        NonNullable<Parameters<typeof resolveACPProcessLaunchAsync>[0]['onManagedRuntimeProgress']>
+      >[0]
+    ) => {
+      if (launchAbortController.signal.aborted) return;
+      const detail = formatManagedRuntimeProgressDetail(event);
+      if (event.phase === 'complete') {
+        latestManagedRuntimeDetail = undefined;
+        if (!managedRuntimeReadyLogged) {
+          managedRuntimeReadyLogged = true;
+          this.logger.debug(
+            `[${config.sessionId}] Managed runtime ready in ${Math.round(performance.now() - launchResolutionStartedAt)}ms (runtime=${event.runtimeName})`
+          );
+        }
+      } else {
+        latestManagedRuntimeDetail = detail;
+      }
+      if (inAgentRuntimeStage) {
+        config.onPresencePhase?.('managed-runtime', detail);
+      }
+    };
     const prestartedLaunchPromise: Promise<ResolvedAcpProcessLaunch> | undefined = isPluginProvider
       ? undefined
       : resolveACPProcessLaunchAsync({
-          signal,
+          signal: launchAbortController.signal,
           agentConfigId: config.agentConfigId,
           magpieGatewayUrl: config.magpieGatewayUrl,
           cliType: config.agentCliType,
@@ -1040,26 +1082,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           customAcp: config.customAcp,
           runtimeOverrides: config.runtimeOverrides,
           env: config.env,
-          onManagedRuntimeProgress: (event) => {
-            config.onPresencePhase?.('managed-runtime', formatManagedRuntimeProgressDetail(event));
-            if (event.phase === 'complete' && !managedRuntimeReadyLogged) {
-              managedRuntimeReadyLogged = true;
-              this.logger.debug(
-                `[${config.sessionId}] Managed runtime ready in ${Math.round(performance.now() - launchResolutionStartedAt)}ms (runtime=${event.runtimeName})`
-              );
-            }
-          },
+          onManagedRuntimeProgress,
         });
     // Observe early rejections while worktree setup is still running so an earlier
     // failure never triggers an unhandled rejection from the overlapped launch leg.
     void prestartedLaunchPromise?.catch(() => {});
     try {
-      const requestedResumeSessionId = agentStart?.resumeSessionId;
-      const requestedForkSessionId = agentStart?.forkSessionId;
-      const requestedForkSessionTurnId = agentStart?.forkSessionTurnId;
-      if (requestedResumeSessionId && requestedForkSessionId) {
-        throw new Error('ACP resume and fork startup hints are mutually exclusive');
-      }
       this.logger.debug(
         `[${config.sessionId}] Creating session (cliType=${config.agentCliType} agentType=${config.agentType} assumeDocExisting=${
           config.assumeDocExisting ? 'yes' : 'no'
@@ -1134,10 +1162,14 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           return bind(spawn);
         };
       }
+      inAgentRuntimeStage = true;
+      if (latestManagedRuntimeDetail) {
+        config.onPresencePhase?.('managed-runtime', latestManagedRuntimeDetail);
+      }
       const launch: ResolvedAcpProcessLaunch = await (
         prestartedLaunchPromise ??
         resolveACPProcessLaunchAsync({
-          signal,
+          signal: launchAbortController.signal,
           agentConfigId: config.agentConfigId,
           magpieGatewayUrl: config.magpieGatewayUrl,
           cliType: config.agentCliType,
@@ -1145,48 +1177,45 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           customAcp: config.customAcp,
           runtimeOverrides: config.runtimeOverrides,
           env: config.env,
-          onManagedRuntimeProgress: (event) => {
-            config.onPresencePhase?.('managed-runtime', formatManagedRuntimeProgressDetail(event));
-            if (event.phase === 'complete' && !managedRuntimeReadyLogged) {
-              managedRuntimeReadyLogged = true;
-              this.logger.debug(
-                `[${sessionId}] Managed runtime ready in ${Math.round(performance.now() - launchResolutionStartedAt)}ms (runtime=${event.runtimeName})`
-              );
-            }
-          },
+          onManagedRuntimeProgress,
         })
-      ).catch((error: unknown) => {
-        if (error instanceof ManagedRuntimeError) {
-          const runtimeName = resolveManagedRuntimeNameForBuiltin(config.agentType);
-          const runtimeDiagnostics = runtimeName
-            ? getManagedAgentRuntimeManager().getDiagnostics(runtimeName)
-            : undefined;
-          captureCli(
-            'managed_runtime/install_failed',
-            {
-              workspace_id: config.workspaceId,
-              session_id: sessionId,
-              machine_id: config.machineId,
-              agent_type: config.agentType,
-              ...(runtimeName ? { runtime_name: runtimeName } : {}),
-              ...(runtimeDiagnostics
-                ? {
-                    runtime_version: runtimeDiagnostics.version,
-                    platform_arch: runtimeDiagnostics.platformArch,
-                    proxy_env_present: runtimeDiagnostics.proxyEnvPresent,
-                    proxy_configured_for_runtime_url:
-                      runtimeDiagnostics.proxyConfiguredForRuntimeUrl,
-                  }
-                : {}),
-              source: 'session_start',
-              reason: classifyManagedRuntimeFailureReason(error),
-              error_message: truncateAnalyticsString(formatManagedRuntimeFailureMessage(error)),
-            },
-            { tier: 'A' }
-          );
-        }
-        throw error;
-      });
+      )
+        .finally(() => {
+          launchSettled = true;
+          inAgentRuntimeStage = false;
+        })
+        .catch((error: unknown) => {
+          if (error instanceof ManagedRuntimeError) {
+            const runtimeName = resolveManagedRuntimeNameForBuiltin(config.agentType);
+            const runtimeDiagnostics = runtimeName
+              ? getManagedAgentRuntimeManager().getDiagnostics(runtimeName)
+              : undefined;
+            captureCli(
+              'managed_runtime/install_failed',
+              {
+                workspace_id: config.workspaceId,
+                session_id: sessionId,
+                machine_id: config.machineId,
+                agent_type: config.agentType,
+                ...(runtimeName ? { runtime_name: runtimeName } : {}),
+                ...(runtimeDiagnostics
+                  ? {
+                      runtime_version: runtimeDiagnostics.version,
+                      platform_arch: runtimeDiagnostics.platformArch,
+                      proxy_env_present: runtimeDiagnostics.proxyEnvPresent,
+                      proxy_configured_for_runtime_url:
+                        runtimeDiagnostics.proxyConfiguredForRuntimeUrl,
+                    }
+                  : {}),
+                source: 'session_start',
+                reason: classifyManagedRuntimeFailureReason(error),
+                error_message: truncateAnalyticsString(formatManagedRuntimeFailureMessage(error)),
+              },
+              { tier: 'A' }
+            );
+          }
+          throw error;
+        });
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const publishAcpStep = (step: 'spawn' | 'initialize' | 'new-session') => {
         if (step === 'new-session' && requestedResumeSessionId) {
@@ -1304,6 +1333,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.logger.debug(`[${sessionId}] createSessionInnerWithAgent returning session`);
       return session;
     } catch (error) {
+      inAgentRuntimeStage = false;
+      if (!launchSettled && !launchAbortController.signal.aborted) {
+        launchAbortController.abort(
+          error instanceof Error ? error : new Error('Session initialization failed before launch')
+        );
+      }
       usageState = 'failed';
       pendingUsage.length = 0;
       // Cleanup runs to the end and never replaces the start failure: callers
@@ -1324,6 +1359,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         );
       });
       throw error;
+    } finally {
+      signal?.removeEventListener('abort', forwardParentAbort);
     }
   }
 

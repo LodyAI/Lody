@@ -205,8 +205,16 @@ type CachedPathLauncherProbe = {
 const pathLauncherProbeCache = new Map<string, CachedPathLauncherProbe>();
 const pathLauncherProbeInFlight = new Map<string, Promise<ReadonlySet<string>>>();
 
+function pathRootKind(targetPath: string): string {
+  if (targetPath.startsWith('/')) return 'posix-abs';
+  if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(targetPath)) return 'win-abs';
+  return `other:${targetPath}`;
+}
+
 function pathLauncherProbeCacheKey(launchers: readonly PathLauncherRequest[]): string {
-  return launchers.map((item) => `${item.launcherId}:${item.targetKind}`).join('\0');
+  return launchers
+    .map((item) => `${item.launcherId}:${item.targetKind}:${pathRootKind(item.targetPath)}`)
+    .join('\0');
 }
 
 /**

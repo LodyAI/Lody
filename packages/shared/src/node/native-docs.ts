@@ -254,15 +254,9 @@ export async function observeNativeDoc(
   namespace: string,
   docId: string,
   listener: Parameters<typeof observeLoroDoc>[3],
-  since?: Readonly<Record<string, number>>,
-  options?: { coldSync?: 'blocking' | 'background' }
+  since?: Readonly<Record<string, number>>
 ) {
   await createDocRoom(client, namespace, docId);
-  if (options?.coldSync === 'background') {
-    const observation = observeLoroDoc(client, namespace, docRoom(docId), listener, since);
-    void syncNativeColdRooms(client, namespace, [docRoom(docId)], { once: true }).catch(() => {});
-    return observation;
-  }
   await syncNativeColdRooms(client, namespace, [docRoom(docId)], { once: true });
   return observeLoroDoc(client, namespace, docRoom(docId), listener, since);
 }

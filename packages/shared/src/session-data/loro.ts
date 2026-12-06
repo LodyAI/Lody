@@ -401,20 +401,22 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
         return row?.state === 'ready' ? row.turnId : readIdentity(list.get(position))?.turnId;
       });
     if (hi === list.length && lo < hi) {
+      const pending = doc.getPendingTxnLength() > 0;
       const fresh =
         !identityDirty &&
         indexedLength === list.length &&
-        (doc.getPendingTxnLength() === 0 || indexedOpCount === doc.opCount());
+        (pending ? indexedOpCount === doc.opCount() : identitySynced === stamp);
       if (!fresh) {
         positions.clear();
         scannedFrom = list.length;
         indexedLength = list.length;
         indexedOpCount = doc.opCount();
+        identitySynced = stamp ?? '';
         identityDirty = false;
       }
       for (let position = hi - 1; position >= lo; position -= 1) {
         const row = rows[position - lo];
-        const id = row?.state === 'ready' ? row.turnId : undefined;
+        const id = row?.state === 'ready' ? row.turnId : readIdentity(list.get(position))?.turnId;
         if (id !== undefined && !positions.has(id)) positions.set(id, position);
       }
       if (lo < scannedFrom) scannedFrom = lo;
@@ -531,6 +533,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
   const positions = new Map<string, number>();
   let scannedFrom = 0;
   let identityDirty = true;
+  let identitySynced = historyStateStamp(doc);
   let indexedLength = -1;
   let indexedOpCount = -1;
   const unsubscribeDirectoryRows = doc.subscribe((batch) => {
@@ -608,6 +611,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       )
     )
       identityDirty = true;
+    identitySynced = historyStateStamp(doc);
   });
   const locate = (turnId: string): number | undefined => {
     // Only consult the shared full-history index if it is ALREADY warm and fresh.
@@ -622,21 +626,31 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       ids.invalidate();
     }
     // Pending writes are readable before subscription delivery. Reuse the scan
-    // until another op arrives; merely having a pending transaction is not a change.
-    // opCount includes pending ops and does not restart at commit, unlike pending length.
+    // until another op arrives; committed reads also verify `identitySynced`.
+    const stamp = historyStateStamp(doc);
+    const pending = doc.getPendingTxnLength() > 0;
     const fresh =
       !identityDirty &&
       indexedLength === list.length &&
-      (doc.getPendingTxnLength() === 0 || indexedOpCount === doc.opCount());
+      (pending ? indexedOpCount === doc.opCount() : identitySynced === stamp);
     if (!fresh) {
       positions.clear();
       scannedFrom = list.length;
       indexedLength = list.length;
       indexedOpCount = doc.opCount();
+      identitySynced = stamp;
       identityDirty = false;
     }
     const known = positions.get(turnId);
-    if (known !== undefined) return known;
+    if (known !== undefined) {
+      if (readIdentity(list.get(known))?.turnId === turnId) return known;
+      positions.clear();
+      scannedFrom = list.length;
+      indexedLength = list.length;
+      indexedOpCount = doc.opCount();
+      identitySynced = stamp;
+      identityDirty = false;
+    }
     while (scannedFrom > 0) {
       scannedFrom -= 1;
       const id = readIdentity(list.get(scannedFrom))?.turnId;

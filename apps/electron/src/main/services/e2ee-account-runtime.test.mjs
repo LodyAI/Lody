@@ -346,6 +346,56 @@ void test('a stalled system proxy lookup counts as direct after its bound', asyn
   assert.deepEqual(probes, ['https://relay-a.example', 'https://relay-b.example'])
 })
 
+void test('resolveSystemProxyEnvCached never negative-caches timed-out or failing lookups', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { resolveSystemProxyEnvCached, SYSTEM_PROXY_LOOKUP_TIMEOUT_MS } = await load(
+    './system-proxy-env.ts',
+    { electron: { session: {} }, '@lody/shared/proxy-env': proxyEnv },
+    globalThis.console,
+    {},
+    { process: { env: {} } }
+  )
+  let attempt = 0
+  const resolveProxy = () => {
+    attempt += 1
+    if (attempt === 1) return new Promise(() => {})
+    if (attempt === 2) return Promise.reject(new Error('transient pac failure'))
+    return Promise.resolve('PROXY recovered:8080')
+  }
+
+  const firstPromise = resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  await Promise.resolve()
+  t.mock.timers.tick(SYSTEM_PROXY_LOOKUP_TIMEOUT_MS)
+  assert.deepEqual({ ...(await firstPromise) }, {})
+
+  const second = await resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  assert.deepEqual({ ...second }, {})
+
+  const third = await resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  assert.deepEqual(
+    { ...third },
+    {
+      HTTP_PROXY: 'http://recovered:8080',
+      HTTPS_PROXY: 'http://recovered:8080',
+      ALL_PROXY: 'http://recovered:8080',
+      NO_PROXY: proxyEnv.DEFAULT_NO_PROXY
+    }
+  )
+  // Authoritative result is now cached and isolated from caller mutation.
+  third.HTTP_PROXY = 'http://mutated:9999'
+  const fourth = await resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  assert.equal(attempt, 3)
+  assert.equal(fourth.HTTP_PROXY, 'http://recovered:8080')
+})
+
 void test('a cold iroh open waiting on the system proxy never holds other workspaces', async () => {
   const identity = { userId: 'acc1', generation: 1 }
   const lookups = []

@@ -43,6 +43,8 @@ type ActiveRun = {
   generation: number;
   handle: LaunchHandle;
   settled: Promise<CliRunResult>;
+  startedAtMs: number;
+  hasObservedRuntime: boolean;
 };
 
 function isChildProcessRunning(child: ChildProcess | null): boolean {
@@ -426,7 +428,13 @@ export class CliSupervisor {
       await this.waitForChildExit(handle.child);
       return result;
     });
-    const run = { generation, handle, settled } satisfies ActiveRun;
+    const run = {
+      generation,
+      handle,
+      settled,
+      startedAtMs: Date.now(),
+      hasObservedRuntime: false,
+    } satisfies ActiveRun;
     this.activeRun = run;
     this.latestRuntimeState = null;
     this.externalRuntimeState = null;
@@ -805,14 +813,24 @@ export class CliSupervisor {
     });
   }
 
-  private currentProbeIntervalMs(): number {
+  private isWithinStartupProbeGrace(): boolean {
     if (
-      this.startupProbeIntervalMs < this.probeIntervalMs &&
-      this.desiredState === 'running' &&
-      !this.latestRuntimeState &&
-      !this.externalRuntimeState &&
-      this.activeRun !== null
+      this.startupProbeIntervalMs >= this.probeIntervalMs ||
+      this.desiredState !== 'running' ||
+      this.latestRuntimeState !== null ||
+      this.externalRuntimeState !== null ||
+      this.activeRun === null ||
+      this.activeRun.hasObservedRuntime ||
+      this.probeUnavailable
     ) {
+      return false;
+    }
+    const startupGraceMs = this.probeIntervalMs * this.probeFailureThreshold;
+    return Date.now() - this.activeRun.startedAtMs < startupGraceMs;
+  }
+
+  private currentProbeIntervalMs(): number {
+    if (this.isWithinStartupProbeGrace()) {
       return this.startupProbeIntervalMs;
     }
     return this.probeIntervalMs;
@@ -931,6 +949,7 @@ export class CliSupervisor {
       this.probeFailureCount = 0;
       this.probeUnavailable = false;
       if (activePid !== undefined && runtime.pid === activePid) {
+        if (this.activeRun) this.activeRun.hasObservedRuntime = true;
         this.latestRuntimeState = runtime;
         this.externalRuntimeState = null;
         this.lastStateMessage = undefined;
@@ -956,7 +975,9 @@ export class CliSupervisor {
     }
 
     this.probeFailureCount += 1;
-    if (this.probeFailureCount < this.probeFailureThreshold) return;
+    if (this.probeFailureCount < this.probeFailureThreshold || this.isWithinStartupProbeGrace()) {
+      return;
+    }
 
     this.latestRuntimeState = null;
     this.probeUnavailable = true;
