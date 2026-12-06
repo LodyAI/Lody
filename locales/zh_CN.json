@@ -5919,6 +5919,7 @@
   "sharing.error.copy": "无法将链接写入剪贴板。请允许剪贴板访问后重试，或打开分享页面，从地址栏复制完整链接。",
   "sharing.error.reset": "暂时无法确认链接是否已重置。请重新打开分享窗口查看状态后再试。",
   "sharing.error.revoke": "暂时无法确认是否已停止分享。请重新打开分享窗口查看状态后再试。",
+  "sharing.error.upgradeRequired": "此加密工作区需要更新版本的 Lody 才能继续分享。请更新 Lody 后重试。",
   "sharing.manager.failed": "无法更新分享。请检查当前设置后重试。",
   "sharing.renderError": "无法显示此对话",
   "sharing.renderErrorDetail": "分享文档可能包含暂不支持的内容，请尝试重新加载页面。",

@@ -219,6 +219,8 @@ export type WorkspaceRuntime = {
   ) => Promise<import('@lody/shared/automations').RemoteAutomationResult>;
   /** Local document access is independent of permission to transmit content. */
   waitForContentAdmission?: (signal?: AbortSignal) => Promise<void>;
+  /** Encrypted workspaces only: rejects when outbound operations are halted (e.g. upgrade-required). */
+  admitSend?: () => Promise<void>;
   /**
    * The workspace slug used for caching the (slug, id) mapping.
    */

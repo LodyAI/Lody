@@ -5744,6 +5744,7 @@
   "sharing.error.copy": "No se pudo copiar el enlace al portapapeles. Permite el acceso al portapapeles e inténtalo de nuevo, o copia el enlace completo desde la barra de direcciones de la página publicada.",
   "sharing.error.reset": "No se pudo confirmar si se restableció el enlace. Vuelve a abrir la opción de compartir para comprobar su estado antes de intentarlo de nuevo.",
   "sharing.error.revoke": "No se pudo confirmar si se dejó de compartir. Vuelve a abrir la opción de compartir para comprobar su estado antes de intentarlo de nuevo.",
+  "sharing.error.upgradeRequired": "Este espacio de trabajo cifrado requiere una versión más reciente de Lody para continuar compartiendo. Actualiza Lody e inténtalo de nuevo.",
   "sharing.manager.failed": "No se pudo actualizar la configuración para compartir. Revisa los ajustes actuales e inténtalo de nuevo.",
   "sharing.renderError": "No se pudo mostrar esta conversación",
   "sharing.renderErrorDetail": "Es posible que el documento compartido contenga contenido no compatible. Intenta recargar la página.",

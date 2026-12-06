@@ -5744,6 +5744,7 @@
   "sharing.error.copy": "Impossible de copier le lien dans le presse-papiers. Autorisez l'accès au presse-papiers et réessayez, ou copiez le lien complet depuis la barre d'adresse de la page publiée.",
   "sharing.error.reset": "Impossible de confirmer si le lien a été réinitialisé. Rouvrez le partage pour vérifier son statut avant de réessayer.",
   "sharing.error.revoke": "Impossible de confirmer si le partage a été arrêté. Rouvrez le partage pour vérifier son statut avant de réessayer.",
+  "sharing.error.upgradeRequired": "Cet espace de travail chiffré nécessite une version plus récente de Lody pour poursuivre le partage. Mettez à jour Lody et réessayez.",
   "sharing.manager.failed": "Impossible de mettre à jour le partage. Vérifiez les paramètres actuels et réessayez.",
   "sharing.renderError": "Impossible d'afficher cette conversation",
   "sharing.renderErrorDetail": "Le document partagé contient peut-être du contenu non pris en charge. Essayez de recharger la page.",

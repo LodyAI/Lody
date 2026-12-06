@@ -5917,6 +5917,7 @@
   "sharing.error.copy": "無法將連結複製到剪貼簿。請允許剪貼簿存取權限後再試一次，或從已發佈頁面的網址列複製完整連結。",
   "sharing.error.reset": "無法確認連結是否已重設。請重新開啟分享視窗查看狀態後再試一次。",
   "sharing.error.revoke": "無法確認是否已停止分享。請重新開啟分享視窗查看狀態後再試一次。",
+  "sharing.error.upgradeRequired": "此加密工作區需要更新版本的 Lody 才能繼續分享。請更新 Lody 後再試一次。",
   "sharing.manager.failed": "無法更新分享設定。請檢查目前設定後再試一次。",
   "sharing.renderError": "無法顯示此對話",
   "sharing.renderErrorDetail": "分享的文件可能包含不支援的內容，請嘗試重新載入頁面。",

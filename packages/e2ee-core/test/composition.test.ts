@@ -317,12 +317,12 @@ describe('E2eeWorkflows composition', () => {
       }),
     };
     const subtle = globalThis.crypto.subtle;
-    const originalVerify = subtle.verify.bind(subtle);
+    const originalImportKey = subtle.importKey.bind(subtle);
     let failVerify = false;
-    subtle.verify = (async (...args: Parameters<SubtleCrypto['verify']>) => {
-      if (failVerify) throw new Error('simulated subtle.verify failure');
-      return await originalVerify(...args);
-    }) as SubtleCrypto['verify'];
+    subtle.importKey = (async (...args: Parameters<SubtleCrypto['importKey']>) => {
+      if (failVerify) throw new Error('simulated subtle.importKey failure');
+      return await originalImportKey(...args);
+    }) as SubtleCrypto['importKey'];
     const beforeAll = openEncryptionHandleCountForTests();
     try {
       await Effect.runPromise(
@@ -364,7 +364,7 @@ describe('E2eeWorkflows composition', () => {
         )
       );
     } finally {
-      subtle.verify = originalVerify;
+      subtle.importKey = originalImportKey;
     }
     expect(openEncryptionHandleCountForTests()).toBe(beforeAll);
   });

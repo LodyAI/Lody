@@ -35,6 +35,29 @@ export function getAuthSessionToken(): string | null {
   return typeof token === 'string' && token ? token : null;
 }
 
+export async function getConvexAuthToken(signal?: AbortSignal): Promise<string | null> {
+  try {
+    const response = await authClient.convex.token(
+      signal ? { fetchOptions: { signal } } : undefined
+    );
+    const token =
+      response && typeof response === 'object'
+        ? 'data' in response &&
+          response.data &&
+          typeof response.data === 'object' &&
+          'token' in response.data &&
+          typeof response.data.token === 'string'
+          ? response.data.token
+          : 'token' in response && typeof response.token === 'string'
+            ? response.token
+            : null
+        : null;
+    return token && token.length > 0 ? token : null;
+  } catch {
+    return null;
+  }
+}
+
 export function subscribeAuthUserId(listener: (userId: string | null) => void): () => void {
   return session.subscribe(() => listener(getAuthUserId()));
 }
