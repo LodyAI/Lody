@@ -148,10 +148,11 @@ import { queueTask } from './message-queue/queue-task';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import {
   MessageQueueDisplay,
+  resolveNativeSteerSupport,
   type ScheduledQueueItem,
-  shouldRequestNativeQueueSteer,
   useHasPendingQueueRecords,
 } from './message-queue';
+import type { HistorySendDelivery } from '@/lib/session-send-delivery';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import type {
@@ -234,6 +235,7 @@ import {
   currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
   queuedMessageBehaviorAtom,
+  steerForceInterruptAtom,
   userAtom,
 } from '@/atoms';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
@@ -3187,10 +3189,11 @@ export const SessionChatInterface = memo(
     const steerCapability = effectiveAgentConfigId
       ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(effectiveAgentConfigId)]
       : undefined;
-    const nativeSteerAvailable =
-      !switchesCommittedAgent &&
-      !rpcReason &&
-      shouldRequestNativeQueueSteer(capabilityAuthority, steerCapability);
+    const nativeSteerSupport =
+      !switchesCommittedAgent && !rpcReason
+        ? resolveNativeSteerSupport(capabilityAuthority, steerCapability)
+        : 'unknown';
+    const nativeSteerAvailable = nativeSteerSupport === 'supported';
     const { selectedModeId, selectedModelId, configOptionValues } =
       useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
         cliType: effectiveCliType,
@@ -3644,6 +3647,7 @@ export const SessionChatInterface = memo(
     const lastSearchAnalyticsKeyRef = useRef<string | null>(null);
 
     const queuedMessageBehavior = useAtomValue(queuedMessageBehaviorAtom);
+    const steerForceInterrupt = useAtomValue(steerForceInterruptAtom);
     const {
       markSessionRead,
       acknowledgeSessionFailure,
@@ -5350,8 +5354,7 @@ export const SessionChatInterface = memo(
       resolveHistoryLiveSync(sessionDocSyncState, browserOnline),
       session.id
     );
-    const presenceLastOutputAtServerMs =
-      resolveSessionPresenceLastOutputAtMs(liveSessionPresence);
+    const presenceLastOutputAtServerMs = resolveSessionPresenceLastOutputAtMs(liveSessionPresence);
     const presenceLastOutputAt =
       presenceLastOutputAtServerMs !== null
         ? presenceLastOutputAtServerMs - getServerTimeOffset()
@@ -5508,12 +5511,9 @@ export const SessionChatInterface = memo(
     const enqueueInputBlocks = useCallback(
       async (
         inputBlocks: SessionInputBlock[],
-        options?: {
+        options: {
+          delivery: HistorySendDelivery;
           attachments?: SessionAttachmentDraft[];
-          createHistory?: boolean;
-          existingUserTurnId?: string;
-          requestDispatch?: boolean;
-          guideExpectedTurnId?: string;
           modeIdOverride?: string | null;
           modelIdOverride?: string | null;
           configOptionValuesOverride?: Record<string, AcpConfigOptionValue>;
@@ -5523,56 +5523,69 @@ export const SessionChatInterface = memo(
         }
       ): Promise<boolean> => {
         try {
+          const { delivery } = options;
           const { inputConfig, onAccepted } = buildTurnInputConfig(inputBlocks, options);
           const derivedUserId =
             (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ??
             currentUser?.id ??
             session.userId;
 
-          let userTurnId = options?.existingUserTurnId?.trim() || null;
-          if (!userTurnId && options?.createHistory) {
-            const pendingHistoryEntry = buildDraftUserHistoryEntry(
-              {
-                userId: derivedUserId,
-                userName: ownDisplayName(currentUser, derivedUserId),
-                inputBlocks,
-                timestamp: new Date().toISOString(),
-                inputConfig,
-                status: options?.guideExpectedTurnId ? 'pending_apply' : 'pending',
-              },
-              options?.attachments
-            );
-            if (!pendingHistoryEntry) {
-              return false;
-            }
-            if (!guardNewBillableTurn()) {
-              return false;
-            }
-            const { entry: historyEntry } = await addSessionHistory(pendingHistoryEntry, {
-              dispatch: options?.requestDispatch === true,
-              guideExpectedTurnId: options?.guideExpectedTurnId,
-              attachments: options?.attachments,
-              onAccepted,
-            });
-            userTurnId = historyEntry.id;
-            touchSessionActivity(session.id).catch((err: unknown) => {
-              console.warn('Failed to update session lastMessageAt/lastReadAt', err);
-            });
-          } else if (userTurnId) {
-            await updateHistoryEntry(userTurnId, (entry) => ({
-              ...entry,
-              status: 'pending',
+          const pendingHistoryEntry = buildDraftUserHistoryEntry(
+            {
+              userId: derivedUserId,
+              userName: ownDisplayName(currentUser, derivedUserId),
+              inputBlocks,
+              timestamp: new Date().toISOString(),
               inputConfig,
-              read: false,
-            }));
-            onAccepted?.();
+              status: delivery.kind === 'guide' ? 'pending_apply' : 'pending',
+            },
+            options.attachments
+          );
+          if (!pendingHistoryEntry) {
+            return false;
           }
+          if (!guardNewBillableTurn()) {
+            return false;
+          }
+          const { entry: historyEntry, accepted } = await addSessionHistory(pendingHistoryEntry, {
+            delivery,
+            attachments: options.attachments,
+            onAccepted,
+          });
+          const userTurnId = historyEntry.id;
+          touchSessionActivity(session.id).catch((err: unknown) => {
+            console.warn('Failed to update session lastMessageAt/lastReadAt', err);
+          });
 
           // Track CRDT sync to server for this message
-          if (userTurnId) {
-            trackMessageSend(userTurnId);
-          }
-          if (options?.requestDispatch && userTurnId) {
+          trackMessageSend(userTurnId);
+
+          if (delivery.kind === 'dispatch') {
+            if (delivery.interruptTurnId && accepted !== 'pending') {
+              setInputActionState('ready');
+              pendingUserInterruptRef.current = true;
+              try {
+                await requestSessionCancel(session.id, delivery.interruptTurnId, {
+                  interrupt: true,
+                });
+                captureSessionEvent('session/message_interrupt_and_queue_requested', {
+                  active_assistant_turn_id: delivery.interruptTurnId,
+                  user_turn_id: userTurnId,
+                });
+              } catch (error) {
+                console.error('Failed to interrupt active turn for follow-up', error);
+                pendingUserInterruptRef.current = false;
+                captureSessionEvent('session/message_interrupt_and_queue_failed', {
+                  active_assistant_turn_id: delivery.interruptTurnId,
+                  user_turn_id: userTurnId,
+                  error_name: error instanceof Error ? error.name : typeof error,
+                  error_message: getErrorMessage(error),
+                });
+                toast.error(t('sessions.interruptFailed', 'Failed to interrupt current task'), {
+                  description: getErrorMessage(error),
+                });
+              }
+            }
             void requestSessionDispatch(session.id, userTurnId, {
               inputConfig,
               machineId: session.machineId,
@@ -5589,8 +5602,8 @@ export const SessionChatInterface = memo(
               setInputActionState('ready');
               toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
             });
-          } else if (options?.guideExpectedTurnId && userTurnId) {
-            void guideHistoryEntry(userTurnId, options.guideExpectedTurnId)
+          } else if (delivery.kind === 'guide') {
+            void guideHistoryEntry(userTurnId, delivery.expectedTurnId)
               .then((applied) => {
                 captureSessionEvent('session/message_guide_result', {
                   user_turn_id: userTurnId,
@@ -5603,7 +5616,7 @@ export const SessionChatInterface = memo(
               });
           }
 
-          if (userTurnId && !options?.guideExpectedTurnId) anchorChatToMessage(userTurnId);
+          if (delivery.kind !== 'guide') anchorChatToMessage(userTurnId);
           return true;
         } catch (err) {
           console.error('Failed to queue session message', err);
@@ -5626,13 +5639,13 @@ export const SessionChatInterface = memo(
         currentUser,
         guardNewBillableTurn,
         guideHistoryEntry,
+        requestSessionCancel,
         requestSessionDispatch,
         session.id,
         session.machineId,
         session.userId,
         touchSessionActivity,
         trackMessageSend,
-        updateHistoryEntry,
         t,
       ]
     );
@@ -5701,36 +5714,6 @@ export const SessionChatInterface = memo(
       ]
     );
 
-    const directDispatchInputBlocks = useCallback(
-      async (
-        inputBlocks: SessionInputBlock[],
-        options?: Pick<
-          DispatchInputBlocksOptions,
-          | 'modeIdOverride'
-          | 'modelIdOverride'
-          | 'configOptionValuesOverride'
-          | 'agentConfigOverride'
-          | 'agentRole'
-          | 'attachments'
-          | 'mcpServerIds'
-        >
-      ): Promise<boolean> => {
-        const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
-        return await enqueueInputBlocks(inputBlocks, {
-          createHistory: true,
-          requestDispatch: true,
-          modeIdOverride: options?.modeIdOverride,
-          modelIdOverride: options?.modelIdOverride,
-          configOptionValuesOverride: turnConfigOptionValues,
-          agentConfigOverride: options?.agentConfigOverride,
-          agentRole: options?.agentRole,
-          attachments: options?.attachments,
-          mcpServerIds: options?.mcpServerIds,
-        });
-      },
-      [configOptionValues, enqueueInputBlocks]
-    );
-
     const dispatchInputBlocksUnchecked = useCallback(
       async (
         inputBlocks: SessionInputBlock[],
@@ -5757,7 +5740,8 @@ export const SessionChatInterface = memo(
           isPromptBusy: isAgentBusy,
           hasUnfinishedAssistantTurn: activeAssistantTurnId != null,
           queuedMessageBehavior,
-          nativeSteerAvailable,
+          nativeSteerSupport,
+          steerForceInterrupt,
         });
         const startedAtMs = getPerformanceNowMs();
         const inputSummary = summarizeInputBlocksForAnalytics(normalized);
@@ -5788,16 +5772,17 @@ export const SessionChatInterface = memo(
           model_id: turnModelId ?? null,
           config_option_count: Object.keys(turnConfigOptionValues).length,
         });
+        const sharedTurnOptions = {
+          modeIdOverride: turnModeId,
+          modelIdOverride: turnModelId,
+          configOptionValuesOverride: turnConfigOptionValues,
+          agentConfigOverride: options?.agentConfigOverride,
+          agentRole: options?.agentRole,
+          attachments: options?.attachments,
+          mcpServerIds: options?.mcpServerIds,
+        };
         if (submitRoute.type === 'queue') {
-          const accepted = await queueInputBlocks(normalized, {
-            modeIdOverride: turnModeId,
-            modelIdOverride: turnModelId,
-            configOptionValuesOverride: turnConfigOptionValues,
-            agentConfigOverride: options?.agentConfigOverride,
-            agentRole: options?.agentRole,
-            attachments: options?.attachments,
-            mcpServerIds: options?.mcpServerIds,
-          });
+          const accepted = await queueInputBlocks(normalized, sharedTurnOptions);
           captureSessionEvent(
             accepted ? 'session/message_queued' : 'session/message_submit_failed',
             {
@@ -5810,17 +5795,29 @@ export const SessionChatInterface = memo(
           return accepted;
         }
 
+        if (submitRoute.type === 'interrupt_and_queue' && activeAssistantTurnId) {
+          const accepted = await enqueueInputBlocks(normalized, {
+            delivery: { kind: 'dispatch', interruptTurnId: activeAssistantTurnId },
+            ...sharedTurnOptions,
+          });
+          captureSessionEvent(
+            accepted
+              ? 'session/message_interrupt_and_queue_dispatched'
+              : 'session/message_submit_failed',
+            {
+              ...inputSummary,
+              submit_route: 'interrupt_and_queue',
+              active_assistant_turn_id: activeAssistantTurnId,
+              duration_ms: getDurationSinceMs(startedAtMs),
+            }
+          );
+          return accepted;
+        }
+
         if (submitRoute.type === 'guide' && activeAssistantTurnId) {
           const accepted = await enqueueInputBlocks(normalized, {
-            createHistory: true,
-            guideExpectedTurnId: activeAssistantTurnId,
-            modeIdOverride: turnModeId,
-            modelIdOverride: turnModelId,
-            configOptionValuesOverride: turnConfigOptionValues,
-            agentConfigOverride: options?.agentConfigOverride,
-            agentRole: options?.agentRole,
-            attachments: options?.attachments,
-            mcpServerIds: options?.mcpServerIds,
+            delivery: { kind: 'guide', expectedTurnId: activeAssistantTurnId },
+            ...sharedTurnOptions,
           });
           captureSessionEvent(
             accepted ? 'session/message_guide_requested' : 'session/message_submit_failed',
@@ -5845,14 +5842,9 @@ export const SessionChatInterface = memo(
         directDispatchInFlightRef.current = true;
         setInputActionState('dispatching');
 
-        const accepted = await directDispatchInputBlocks(normalized, {
-          modeIdOverride: turnModeId,
-          modelIdOverride: turnModelId,
-          configOptionValuesOverride: turnConfigOptionValues,
-          agentConfigOverride: options?.agentConfigOverride,
-          agentRole: options?.agentRole,
-          attachments: options?.attachments,
-          mcpServerIds: options?.mcpServerIds,
+        const accepted = await enqueueInputBlocks(normalized, {
+          delivery: { kind: 'dispatch' },
+          ...sharedTurnOptions,
         });
         // A held send (attachments still preparing) dispatches itself later;
         // the composer is free again now.
@@ -5876,7 +5868,6 @@ export const SessionChatInterface = memo(
         session.id,
         captureSessionEvent,
         configOptionValues,
-        directDispatchInputBlocks,
         activeAssistantTurnId,
         enqueueInputBlocks,
         isExternalHistoryRefreshing,
@@ -5884,10 +5875,12 @@ export const SessionChatInterface = memo(
         isAgentBusy,
         queueInputBlocks,
         queuedMessageBehavior,
-        nativeSteerAvailable,
+        nativeSteerSupport,
         sessionDocReady,
         selectedModeId,
         selectedModelId,
+        steerForceInterrupt,
+        t,
       ]
     );
 
@@ -7568,25 +7561,32 @@ export const SessionChatInterface = memo(
           // distinct, stable id so retries cannot revive or duplicate the old input.
           const userTurnId = item.paused ? `queue-resend:${originalTurnId}` : originalTurnId;
           const queuedAuthor = !item.paused ? readMessageAuthor(item.author) : undefined;
-          const { entry } = await addSessionHistory(
+          const delivery: HistorySendDelivery =
+            guide && targetTurnId
+              ? { kind: 'guide', expectedTurnId: targetTurnId }
+              : {
+                  kind: 'dispatch',
+                  ...(targetTurnId ? { interruptTurnId: targetTurnId } : {}),
+                };
+          const { entry, accepted } = await addSessionHistory(
             {
               ...pendingHistoryEntry,
               id: userTurnId,
               ...(queuedAuthor ? { author: queuedAuthor } : {}),
             },
-            guide && targetTurnId ? { guideExpectedTurnId: targetTurnId } : { dispatch: true }
+            { delivery }
           );
           await removeMessageQueueItem(item.$cid);
           trackMessageSend(entry.id);
           void touchSessionActivity(session.id).catch((error: unknown) => {
             console.warn('Failed to update session activity for queued send', error);
           });
-          if (guide && targetTurnId) {
-            await guideHistoryEntry(entry.id, targetTurnId);
+          if (delivery.kind === 'guide') {
+            await guideHistoryEntry(entry.id, delivery.expectedTurnId);
           } else {
-            if (targetTurnId) {
+            if (delivery.interruptTurnId && accepted !== 'pending') {
               pendingUserInterruptRef.current = true;
-              await requestSessionCancel(session.id, targetTurnId, { interrupt: true });
+              await requestSessionCancel(session.id, delivery.interruptTurnId, { interrupt: true });
             }
             await requestSessionDispatch(session.id, entry.id, {
               inputConfig,
