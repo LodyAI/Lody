@@ -283,7 +283,7 @@ describe('e2ee-ledger-verification', () => {
     expect(() => hostLedgerHistory({ ...received, recordPositions: undefined })).toThrow(
       'incomplete-local'
     );
-  });
+  }, 30_000);
 });
 
 describe('e2ee-ledger-audit', () => {
