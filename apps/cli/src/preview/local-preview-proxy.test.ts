@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import http, { type AddressInfo } from 'node:http';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { Agent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
+import { Agent, fetch as undiciFetch, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   DEFAULT_PREVIEW_RESOURCE_LIMITS,
@@ -16,6 +16,8 @@ import { verifyPreviewTunnelRoundTrip } from './preview-tunnel-readiness';
 
 const prevDispatcher = getGlobalDispatcher();
 const viewerDispatcher = new Agent({ connect: { lookup: previewTestLookup } });
+const viewerFetch: typeof fetch = (input, init) =>
+  undiciFetch(input, { ...init, dispatcher: viewerDispatcher });
 beforeAll(() => setGlobalDispatcher(viewerDispatcher));
 afterAll(async () => {
   setGlobalDispatcher(prevDispatcher);
@@ -109,7 +111,7 @@ describe('LocalPreviewProxyManager', () => {
           })
           .end(comp);
       });
-      const res = await fetch(ep.viewerUrl, {
+      const res = await viewerFetch(ep.viewerUrl, {
         headers: {
           accept: html ? 'text/html' : 'application/json',
           'accept-encoding': 'gzip, br',
@@ -151,7 +153,7 @@ describe('LocalPreviewProxyManager', () => {
           .end(html),
       { maxResponseBodyBytes: Buffer.byteLength(html) }
     );
-    const ok = await fetch(exact.viewerUrl);
+    const ok = await viewerFetch(exact.viewerUrl);
     expect(await ok.text()).toBe(html);
     expect(ok.headers.get('x-lody-preview-runtime')).toBeNull();
     expect(ok.headers.get('content-security-policy')).toBe("script-src 'self'");
@@ -162,7 +164,7 @@ describe('LocalPreviewProxyManager', () => {
         maxResponseBodyBytes: Buffer.byteLength(html) - 1,
       }
     );
-    const rej = await fetch(small.viewerUrl);
+    const rej = await viewerFetch(small.viewerUrl);
     expect(rej.status).toBe(502);
     expect(await rej.text()).toMatch(/Preview response exceeds \d+ byte limit/);
 
@@ -173,7 +175,7 @@ describe('LocalPreviewProxyManager', () => {
       const ep = await fixture((_q, res) =>
         res.writeHead(status, { 'content-type': 'text/html', etag: '"u"' }).end()
       );
-      const res = await fetch(ep.viewerUrl, { method });
+      const res = await viewerFetch(ep.viewerUrl, { method });
       expect({
         status: res.status,
         text: await res.text(),
@@ -201,9 +203,14 @@ describe('LocalPreviewProxyManager', () => {
     );
     const bytes = Buffer.from([0, 128, 255]);
     expect(
-      Buffer.from(await (await fetch(up.viewerUrl, { method: 'POST', body: bytes })).arrayBuffer())
+      Buffer.from(
+        await (await viewerFetch(up.viewerUrl, { method: 'POST', body: bytes })).arrayBuffer()
+      )
     ).toEqual(bytes);
-    const big = await fetch(up.viewerUrl, { method: 'POST', body: Buffer.from([0, 128, 255, 1]) });
+    const big = await viewerFetch(up.viewerUrl, {
+      method: 'POST',
+      body: Buffer.from([0, 128, 255, 1]),
+    });
     expect(big.status).toBe(502);
     expect(await big.text()).toContain('Preview request body exceeds 3 byte limit');
     expect(received).toEqual([bytes]);
@@ -244,18 +251,20 @@ describe('LocalPreviewProxyManager', () => {
       ).viewerUrl
     ).toBe('https://fast-preview.trycloudflare.com/');
     const base = new URL(ep.viewerUrl).origin;
-    const js = await fetch(`${base}/deps/react.js`);
+    const js = await viewerFetch(`${base}/deps/react.js`);
     expect(js.headers.get('cache-control')).toBe('private, max-age=31536000, immutable');
     expect(js.headers.get('set-cookie')).toBeNull();
     expect(await js.text()).toBe('export const x=1;');
-    const reval = await fetch(`${base}/deps/react.js`, { headers: { 'if-none-match': '"v1"' } });
+    const reval = await viewerFetch(`${base}/deps/react.js`, {
+      headers: { 'if-none-match': '"v1"' },
+    });
     expect({ status: reval.status, cc: reval.headers.get('cache-control') }).toEqual({
       status: 304,
       cc: 'private, max-age=31536000, immutable',
     });
 
     const before = upstreamReqs;
-    const health = await fetch(`${base}/__lody_preview_health`);
+    const health = await viewerFetch(`${base}/__lody_preview_health`);
     expect({
       status: health.status,
       cors: health.headers.get('access-control-allow-origin'),
@@ -269,11 +278,11 @@ describe('LocalPreviewProxyManager', () => {
     });
     expect(await health.json()).toEqual({ ok: true, endpointId: 'ep-fast-remote', expiresAt });
     expect(renewals.at(-1)).toBe(false);
-    expect((await fetch(`${base}/__lody_preview_health?renew=1`)).status).toBe(200);
+    expect((await viewerFetch(`${base}/__lody_preview_health?renew=1`)).status).toBe(200);
     expect(renewals.at(-1)).toBe(true);
     expect(upstreamReqs).toBe(before);
     alive = false;
-    const expired = await fetch(`${base}/__lody_preview_health`);
+    const expired = await viewerFetch(`${base}/__lody_preview_health`);
     expect({
       status: expired.status,
       mk: expired.headers.get('x-lody-preview-proxy'),
@@ -302,7 +311,7 @@ describe('LocalPreviewProxyManager', () => {
           },
           { maxResponseBodyBytes: 3 }
         );
-        const reader = (await fetch(ep.viewerUrl)).body!.getReader();
+        const reader = (await viewerFetch(ep.viewerUrl)).body!.getReader();
         expect((await reader.read()).done).toBe(false);
         if (mode === 'viewer-cancel') await reader.cancel();
         else (overflow(), await expect(reader.read()).rejects.toThrow());
@@ -373,7 +382,7 @@ describe('LocalPreviewProxyManager', () => {
       undefined,
     ]) {
       const headers = origin ? { origin } : {};
-      const res = await fetch(ep.viewerUrl, { method: 'POST', headers });
+      const res = await viewerFetch(ep.viewerUrl, { method: 'POST', headers });
       expect(res.status, origin).toBe(origin === viewerOrigin ? 200 : 403);
       expect(await res.json()).toEqual({
         origin: origin === viewerOrigin ? localOrigin : (origin ?? null),
@@ -421,21 +430,24 @@ describe('LocalPreviewProxyManager', () => {
     });
 
     const asset = new URL('/styles.css?q=1', ep.viewerUrl);
-    expect((await fetch(asset)).status).toBe(403);
+    expect((await viewerFetch(asset)).status).toBe(403);
     expect(
-      (await fetch(asset, { headers: { referer: new URL('/main.tsx', ep.viewerUrl).toString() } }))
-        .status
+      (
+        await viewerFetch(asset, {
+          headers: { referer: new URL('/main.tsx', ep.viewerUrl).toString() },
+        })
+      ).status
     ).toBe(403);
-    const page = await fetch(ep.viewerUrl);
+    const page = await viewerFetch(ep.viewerUrl);
     expect(await page.text()).toContain('window.__lodyVisualCommentInspector');
     const ref = Object.assign(new URL(ep.viewerUrl), { pathname: '/App.vue', hash: 'sec' });
-    expect((await fetch(asset, { headers: { referer: ref.href } })).status).toBe(200);
+    expect((await viewerFetch(asset, { headers: { referer: ref.href } })).status).toBe(200);
     expect(refs).toEqual([`http://127.0.0.1:${target.port}/App.vue#sec`]);
     await verifyPreviewTunnelRoundTrip({ publicUrl: ep.viewerUrl });
     const cookie = page.headers.getSetCookie().at(-1)?.split(';')[0] ?? '';
-    expect((await fetch(asset, { headers: { cookie } })).status).toBe(200);
+    expect((await viewerFetch(asset, { headers: { cookie } })).status).toBe(200);
     expect(
-      (await fetch(asset, { headers: { referer: 'https://attacker.example/app' } })).status
+      (await viewerFetch(asset, { headers: { referer: 'https://attacker.example/app' } })).status
     ).toBe(403);
 
     const reused = await local.acquire({
@@ -451,7 +463,7 @@ describe('LocalPreviewProxyManager', () => {
       remote: true,
     });
     const pub = remote.bindViewerOrigin(sid, 'https://test-preview.trycloudflare.com');
-    const redir = await fetch(rEp.viewerUrl, { redirect: 'manual' });
+    const redir = await viewerFetch(rEp.viewerUrl, { redirect: 'manual' });
     const loc = new URL(redir.headers.get('location')!);
     expect({ status: redir.status, origin: loc.origin }).toEqual({
       status: 302,
@@ -459,7 +471,7 @@ describe('LocalPreviewProxyManager', () => {
     });
     expect(
       await (
-        await fetch(new URL(loc.pathname + loc.search, rEp.viewerUrl), {
+        await viewerFetch(new URL(loc.pathname + loc.search, rEp.viewerUrl), {
           headers: { referer: pub.viewerUrl },
         })
       ).text()
@@ -468,9 +480,9 @@ describe('LocalPreviewProxyManager', () => {
       sessionId: 'ext' as SessionId,
       target: { ...target, path: '/external-redirect' },
     });
-    expect((await fetch(ext.viewerUrl, { redirect: 'manual' })).status).toBe(502);
+    expect((await viewerFetch(ext.viewerUrl, { redirect: 'manual' })).status).toBe(502);
 
-    const root = await fetch(new URL(`/${new URL(rEp.viewerUrl).search}`, rEp.viewerUrl));
+    const root = await viewerFetch(new URL(`/${new URL(rEp.viewerUrl).search}`, rEp.viewerUrl));
     expect(root.headers.getSetCookie()).toHaveLength(3);
     expect(root.headers.get('x-preview-values')).toBe('first, second');
     expect(root.headers.get('cache-control')).toBe('no-store');
@@ -480,14 +492,14 @@ describe('LocalPreviewProxyManager', () => {
       { referer: ep.viewerUrl },
       { cookie: 'lody_preview=%ZZ' },
     ])
-      expect((await fetch(bare, { headers })).status).toBe(403);
+      expect((await viewerFetch(bare, { headers })).status).toBe(403);
     const crossed = new URL(rEp.viewerUrl);
     crossed.search = new URL(ep.viewerUrl).search;
-    expect((await fetch(crossed)).status).toBe(403);
+    expect((await viewerFetch(crossed)).status).toBe(403);
     await remote.closeSession(sid, 'revoked');
-    expect((await fetch(ep.viewerUrl)).status).toBe(200);
+    expect((await viewerFetch(ep.viewerUrl)).status).toBe(200);
     await local.release(sid, ep.endpointId);
-    await expect(fetch(ep.viewerUrl)).rejects.toThrow();
+    await expect(viewerFetch(ep.viewerUrl)).rejects.toThrow();
   });
 
   it('isolates cookies across sessions, reopens, large jars, and HTTP/WS', async () => {
@@ -532,7 +544,7 @@ describe('LocalPreviewProxyManager', () => {
     expect(new URL(eps[0]!.viewerUrl).hostname).not.toBe(new URL(eps[1]!.viewerUrl).hostname);
     const jars: string[][] = [];
     for (const ep of eps) {
-      const res = await fetch(ep.viewerUrl);
+      const res = await viewerFetch(ep.viewerUrl);
       expect(res.headers.get('content-security-policy')).toBe("default-src 'self'");
       const sc = res.headers.getSetCookie();
       expect(sc).toHaveLength(3);
@@ -548,12 +560,14 @@ describe('LocalPreviewProxyManager', () => {
     ).join('; ');
     for (const [i, ep] of eps.entries()) {
       const u = new URL('/asset.js', ep.viewerUrl);
-      const ok = await fetch(u, { headers: { cookie: `${stale}; ${allC}` } });
+      const ok = await viewerFetch(u, { headers: { cookie: `${stale}; ${allC}` } });
       expect(await ok.text()).toBe(`session=${i === 0 ? 'one' : 'two'}; other=value`);
-      expect((await fetch(u, { headers: { cookie: jars[1 - i]!.join('; ') } })).status).toBe(403);
+      expect((await viewerFetch(u, { headers: { cookie: jars[1 - i]!.join('; ') } })).status).toBe(
+        403
+      );
       expect(
         (
-          await fetch(u, {
+          await viewerFetch(u, {
             method: 'POST',
             headers: { cookie: allC, origin: 'https://foreign.example' },
           })
@@ -567,8 +581,11 @@ describe('LocalPreviewProxyManager', () => {
       true
     );
     expect(
-      (await fetch(eps[0]!.viewerUrl, { headers: { cookie: `big=${'x'.repeat(1024 * 1024)}` } }))
-        .status
+      (
+        await viewerFetch(eps[0]!.viewerUrl, {
+          headers: { cookie: `big=${'x'.repeat(1024 * 1024)}` },
+        })
+      ).status
     ).toBe(431);
 
     await mgr.release('one' as SessionId, eps[0]!.endpointId);
@@ -579,12 +596,12 @@ describe('LocalPreviewProxyManager', () => {
     expect(new URL(reopened.viewerUrl).hostname).toBe(new URL(eps[0]!.viewerUrl).hostname);
     expect(
       (
-        await fetch(new URL('/asset', reopened.viewerUrl), {
+        await viewerFetch(new URL('/asset', reopened.viewerUrl), {
           headers: { cookie: jars[0]!.join('; ') },
         })
       ).status
     ).toBe(403);
-    const rc = (await fetch(reopened.viewerUrl)).headers
+    const rc = (await viewerFetch(reopened.viewerUrl)).headers
       .getSetCookie()
       .map((c) => c.split(';')[0] ?? '');
     expect(rc.map((p) => p.split('=')[0])).toEqual(jars[0]!.map((p) => p.split('=')[0]));
@@ -605,9 +622,9 @@ describe('LocalPreviewProxyManager', () => {
       });
       expect(bound).toBe('EADDRINUSE');
       const v6 = Object.assign(new URL(ep.viewerUrl), { hostname: '[::1]' });
-      expect((await fetch(v6)).status).toBe(200);
+      expect((await viewerFetch(v6)).status).toBe(200);
       await mgr.release('dual' as SessionId, ep.endpointId);
-      await expect(fetch(v6)).rejects.toThrow();
+      await expect(viewerFetch(v6)).rejects.toThrow();
 
       const occupied = http.createServer((_q, s) => s.end('x'));
       servers.push(occupied);
@@ -617,7 +634,7 @@ describe('LocalPreviewProxyManager', () => {
         target,
       });
       expect(Number(new URL(retryEp.viewerUrl).port)).not.toBe(occPort);
-      expect((await fetch(retryEp.viewerUrl)).status).toBe(200);
+      expect((await viewerFetch(retryEp.viewerUrl)).status).toBe(200);
     }
     for (const code of ['EADDRNOTAVAIL', 'EAFNOSUPPORT'] as const) {
       const mgr = makeManager({
@@ -628,7 +645,7 @@ describe('LocalPreviewProxyManager', () => {
       });
       const ep = await mgr.acquire({ sessionId: `nv6-${code}` as SessionId, target });
       const v4 = Object.assign(new URL(ep.viewerUrl), { hostname: '127.0.0.1' });
-      expect((await fetch(v4)).status).toBe(200);
+      expect((await viewerFetch(v4)).status).toBe(200);
       await mgr.release(`nv6-${code}` as SessionId, ep.endpointId);
     }
     for (const code of ['EACCES', 'EADDRINUSE'] as const) {
@@ -670,7 +687,7 @@ describe('LocalPreviewProxyManager', () => {
 
   it('preserves WS subprotocol, text/binary frames, token auth, and revokes both sockets on release', async () => {
     const { mgr, ep, upReady } = await startWsPair('ws-proto', 'second');
-    await (await fetch(ep.viewerUrl)).text();
+    await (await viewerFetch(ep.viewerUrl)).text();
     const noTok = Object.assign(new URL(ep.viewerUrl), { search: '', protocol: 'ws:' });
     const denied = new WebSocket(noTok, {
       lookup: previewTestLookup,

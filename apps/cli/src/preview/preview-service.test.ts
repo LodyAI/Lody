@@ -32,6 +32,8 @@ vi.mock('./preview-tunnel-readiness', async (orig) => ({
 
 const prevDispatcher = getGlobalDispatcher();
 const viewerDispatcher = new Agent({ connect: { lookup: previewTestLookup } });
+const viewerFetch: typeof fetch = (input, init) =>
+  directFetch(input, { ...init, dispatcher: viewerDispatcher });
 beforeAll(() => setGlobalDispatcher(viewerDispatcher));
 afterAll(async () => {
   setGlobalDispatcher(prevDispatcher);
@@ -424,7 +426,9 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     );
     expect(stopTargetProcess).not.toHaveBeenCalled();
     await expect(fetch(proxyOrigin)).rejects.toThrow();
-    expect(await (await fetch(local.endpoint?.viewerUrl ?? '')).text()).toBe('development server');
+    expect(await (await viewerFetch(local.endpoint?.viewerUrl ?? '')).text()).toBe(
+      'development server'
+    );
 
     expect(
       (await service.revokePreview({ ...req, type: 'session/preview-revoke', stopProcess: true }))
@@ -434,7 +438,7 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     expect(stopTargetProcess).toHaveBeenCalledWith(
       expect.objectContaining({ protocol: 'http', host: '127.0.0.1', port })
     );
-    await expect(fetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
+    await expect(viewerFetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
   });
 
   it('observes status without extending, renews matching endpoint for authorized callers, permits restart, and expires', async () => {
