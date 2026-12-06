@@ -1,7 +1,17 @@
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Effect } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
 import { ContentError, inspectContentFrame } from '@lody/e2ee-core/protocol';
+import type { CloudE2eePort } from '@lody/platform';
+import { leaseE2eeIdentity } from '@lody/shared/node/e2ee-identity';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { CloudE2eeDeviceRevoked, CloudE2eeMemberRemoved } from '../cloud-e2ee-errors';
+import { makeCliE2eeCustody } from './custody';
+import { openCliE2eeWorkspaceLegacy, retainCliE2eeWorkspaceBinding } from './workspace-legacy';
+import { execute, hex, noKeyring, page, setup } from '../../../tests/e2ee-runtime-helpers';
 import {
   LEDGER_LOOKAHEAD_EPOCHS,
   RECEIVE_KEY_COOLDOWN_MS,
@@ -217,6 +227,302 @@ describe('CLI content ledger catch-up (skew-convex-slow parity)', () => {
       expect(catchUps).toBe(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('supports roost-update ledger catch-up and rejects snapshot frames on roost rooms fail-closed', async () => {
+    const sample = makeWireFrame(2);
+    expect(inspectContentFrame(sample.sealed, 'roost-update')._tag).toBe('Success');
+
+    let verifiedEpoch = 0;
+    let catchUps = 0;
+    const guard = makeContentLedgerCatchUp({
+      isClosed: () => false,
+      keyPending: classifyLag(
+        () => verifiedEpoch,
+        (e) => e <= verifiedEpoch
+      ),
+      catchUp: async () => {
+        catchUps++;
+        verifiedEpoch = 2;
+      },
+      cooldownMs: 0,
+    });
+
+    const opened = await guard.openWithCatchUp('roost', sample, () =>
+      Effect.runPromise(
+        verifiedEpoch >= 2
+          ? Effect.succeed('roost-epoch-2')
+          : Effect.fail(new ContentError({ code: 'unauthorized' }))
+      )
+    );
+    expect(opened).toBe('roost-epoch-2');
+    expect(catchUps).toBe(1);
+
+    const snapshotRequest = {
+      ...sample,
+      context: {
+        protocol: 'loro-streams-crdt-payload-protection' as const,
+        version: 2 as const,
+        kind: 'snapshot' as const,
+      },
+    };
+    await expect(
+      guard.openWithCatchUp('roost', snapshotRequest, () =>
+        Effect.runPromise(Effect.fail(new ContentError({ code: 'unauthorized' })))
+      )
+    ).rejects.toMatchObject({ code: 'unauthorized' });
+    expect(catchUps).toBe(1);
+  });
+
+  it('keeps leaseE2eeIdentity held and skips roost wipe when onRemoved throws during removal or revocation', async () => {
+    for (const kind of ['device-revoked', 'member-removed'] as const) {
+      const directory = await mkdtemp(join(tmpdir(), `cli-e2ee-hold-lease-${kind}-`));
+      vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));
+      const accountId = `hold-lease-${kind}`;
+      const root = join(
+        getLodyDataDir(),
+        'e2ee',
+        createHash('sha256').update(accountId).digest('hex'),
+        'workspace'
+      );
+      let host: Awaited<ReturnType<typeof openCliE2eeWorkspaceLegacy>> | undefined;
+      try {
+        const fixture = await execute(setup(directory, 2, join(root, 'custody')));
+        const binding = {
+          workspaceId: 'workspace',
+          genesisHash: hex(fixture.genesis.toBytes()),
+          genesisRecordHex: hex(fixture.genesisRecord),
+        };
+        await retainCliE2eeWorkspaceBinding(accountId, binding);
+        const key = await execute(
+          Effect.gen(function* () {
+            const custody = yield* makeCliE2eeCustody({
+              directory: join(root, 'custody'),
+              keyring: noKeyring,
+            });
+            return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
+          })
+        );
+        await writeFile(
+          join(root, 'activation.json'),
+          JSON.stringify({ genesisHash: binding.genesisHash, signingPublicKey: key })
+        );
+        let revoked = false;
+        const drainFailure = new Error(`unconfirmed-roost-drain-${kind}`);
+        host = await openCliE2eeWorkspaceLegacy({
+          accountId,
+          ...binding,
+          keyring: noKeyring,
+          onUnavailable: () => {},
+          onRemoved: async () => {
+            throw drainFailure;
+          },
+          cloud: {
+            getHistory: async () => {
+              if (revoked) throw new Error('unauthorized');
+              return page(fixture.records);
+            },
+            getContentToken: async () => {
+              if (revoked) {
+                throw kind === 'device-revoked'
+                  ? new CloudE2eeDeviceRevoked()
+                  : new CloudE2eeMemberRemoved();
+              }
+              return {
+                token: 'tok',
+                expiresIn: 900,
+                expiresAt: Date.now() + 900_000,
+                gatewayBaseUrl: 'https://synthetic.invalid',
+                bucketId: 'lody-ec',
+              };
+            },
+            mailboxCall: async (method: string) => {
+              if (method === 'fetch') return { items: [], next: null };
+              throw new Error('unavailable');
+            },
+          } as unknown as CloudE2eePort,
+        });
+        await host.refresh();
+        const connectionListeners = new Set<(state: string) => void>();
+        let keyringInstalls = 0;
+        let activeConnectionListeners = 0;
+        const fakeClient = {
+          createRoom: async () => {},
+          flockBatch: async () => {},
+          beginFlockChangesSubscription: () => ({
+            handle: { release: async () => {} },
+            ready: Promise.resolve(),
+          }),
+          registerAuthProvider: async () => {},
+          configureRemote: async () => {},
+          removeRemote: async () => {},
+          dropNamespace: async () => {},
+          setSnapshotPolicy: async () => {},
+          setLiveTransport: async () => {},
+          getRemoteStatus: async () => [],
+          subscribeRemoteStatus: async () => ({ unsubscribe: async () => {} }),
+          keyringConfigure: async () => {
+            keyringInstalls += 1;
+          },
+          keyringAdmitDevices: async () => {},
+          keyringInstallEpoch: async () => {},
+          keyringSetSealEpoch: async () => {},
+          keyringSetDeviceSigner: async () => {},
+          keyringHoldSealing: async () => {},
+          keyringReleaseSealing: async () => {},
+          keyringRemoveSigner: async () => {},
+          onConnectionStateChange: (listener: (state: string) => void) => {
+            connectionListeners.add(listener);
+            activeConnectionListeners += 1;
+            return () => {
+              if (connectionListeners.delete(listener)) activeConnectionListeners -= 1;
+            };
+          },
+        };
+        await host.attachNativeEngine(fakeClient as never, join(directory, 'native-engine'));
+        const installsBeforeRemoval = keyringInstalls;
+        expect(activeConnectionListeners).toBeGreaterThan(0);
+
+        const roostFile = join(host.repositoryDirectory, 'roost', 'history.sqlite3');
+        await mkdir(join(host.repositoryDirectory, 'roost'), { recursive: true });
+        await writeFile(roostFile, 'synthetic-roost');
+
+        revoked = true;
+        await host.refresh();
+        await expect(host.removalCleanup()).rejects.toBe(drainFailure);
+        expect(host.isExecutionOpen()).toBe(false);
+        expect(activeConnectionListeners).toBe(0);
+        for (const listener of connectionListeners) listener('connected');
+        await Promise.resolve();
+        expect(keyringInstalls).toBe(installsBeforeRemoval);
+        expect((await stat(roostFile)).isFile()).toBe(true);
+        const receiptName = kind === 'device-revoked' ? 'revoked-device.json' : 'removed.json';
+        expect(JSON.parse(await readFile(join(root, receiptName), 'utf8'))).toMatchObject({
+          genesisHash: binding.genesisHash,
+          signingPublicKey: key,
+        });
+        await expect(
+          Effect.runPromise(Effect.scoped(leaseE2eeIdentity(root, true)))
+        ).rejects.toThrow();
+
+        await host.close();
+        host = undefined;
+        await Effect.runPromise(Effect.scoped(leaseE2eeIdentity(root, true)));
+      } finally {
+        await host?.close().catch(() => undefined);
+        vi.unstubAllEnvs();
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('fires subscribeEpochReady when receiveKeys installs a missing key and when epochTransition advances to a new epoch', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-epoch-ready-'));
+    vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));
+    const accountId = 'epoch-ready-account';
+    const root = join(
+      getLodyDataDir(),
+      'e2ee',
+      createHash('sha256').update(accountId).digest('hex'),
+      'workspace'
+    );
+    let host: Awaited<ReturnType<typeof openCliE2eeWorkspaceLegacy>> | undefined;
+    try {
+      const fixture = await execute(setup(directory, 2, join(root, 'custody'), true, true));
+      const binding = {
+        workspaceId: 'workspace',
+        genesisHash: hex(fixture.genesis.toBytes()),
+        genesisRecordHex: hex(fixture.genesisRecord),
+      };
+      await retainCliE2eeWorkspaceBinding(accountId, binding);
+      const device = await execute(
+        Effect.gen(function* () {
+          const custody = yield* makeCliE2eeCustody({
+            directory: join(root, 'custody'),
+            keyring: noKeyring,
+          });
+          const opened = yield* custody.openDevice(fixture.genesis);
+          return {
+            transportKey: hex(opened.publicKey.toBytes()),
+            deviceId: hex(opened.ledgerSigner.deviceId),
+          };
+        })
+      );
+      await writeFile(
+        join(root, 'activation.json'),
+        JSON.stringify({
+          genesisHash: binding.genesisHash,
+          signingPublicKey: device.transportKey,
+        })
+      );
+      const epoch1Envelope = fixture.stagedGroup!.envelopes.find(
+        (envelope) => envelope.recipient === device.deviceId
+      )!.frame;
+      let activeRecords = fixture.records;
+      let mailboxItems: Array<{ sender: string; frameHex: string }> = [];
+      host = await openCliE2eeWorkspaceLegacy({
+        accountId,
+        ...binding,
+        keyring: noKeyring,
+        onUnavailable: () => {},
+        cloud: {
+          getHistory: async () => page(activeRecords),
+          getContentToken: async () => ({
+            token: 'tok',
+            expiresIn: 900,
+            expiresAt: Date.now() + 900_000,
+            gatewayBaseUrl: 'https://synthetic.invalid',
+            bucketId: 'lody-ec',
+          }),
+          mailboxCall: async (method: string, input?: { slot?: Record<string, unknown> }) => {
+            if (method === 'fetch') return { items: mailboxItems, next: null };
+            if (method === 'status') {
+              return { ...(input?.slot ?? {}), revision: 0, status: 'EnvelopeStored' };
+            }
+            if (method === 'report') return null;
+            throw new Error(`unexpected mailbox method ${method}`);
+          },
+        } as unknown as CloudE2eePort,
+      });
+      await host.settleRefresh();
+      let readyEvents = 0;
+      const unsubscribe = host.subscribeEpochReady(() => {
+        readyEvents += 1;
+      });
+      await host.refresh();
+      expect(readyEvents).toBe(0);
+
+      mailboxItems = [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }];
+      await host.refresh();
+      expect((await host.status()).hasCurrentKey).toBe(true);
+      expect(readyEvents).toBe(1);
+
+      mailboxItems = [];
+      await host.refresh();
+      expect(readyEvents).toBe(1);
+
+      activeRecords = [...fixture.records, ...fixture.rotationSuffix];
+      await host.refresh();
+      expect((await host.status()).epochPhase).toBe('waiting-key');
+      expect(readyEvents).toBe(1);
+
+      mailboxItems = [{ sender: fixture.senderDeviceId, frameHex: hex(epoch1Envelope) }];
+      await host.refresh();
+      expect(await host.status()).toMatchObject({
+        epoch: 1,
+        hasCurrentKey: true,
+        epochPhase: 'ready',
+      });
+      expect(readyEvents).toBe(2);
+
+      unsubscribe();
+      await host.close();
+      host = undefined;
+    } finally {
+      await host?.close().catch(() => undefined);
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
     }
   });
 });

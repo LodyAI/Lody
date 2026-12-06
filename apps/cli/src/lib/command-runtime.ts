@@ -775,7 +775,8 @@ export async function withWorkspaceManager<T>(
   auth: AuthContext,
   workspace: WorkspaceSummary,
   loggerName: string,
-  fn: (manager: LoroDocumentManager) => Promise<T>
+  fn: (manager: LoroDocumentManager) => Promise<T>,
+  options?: { offline?: boolean }
 ): Promise<T> {
   if (
     workspace.contentMode !== undefined &&
@@ -836,8 +837,11 @@ export async function withWorkspaceManager<T>(
                 genesisHash: workspace.genesisHash ?? '',
                 cloud: createCloudE2eePort({ token: commandAuth.token, authBaseUrl, logger }),
                 onUnavailable: () => logger.debug('e2ee_background_unavailable'),
-                onRemoved: async () => {
-                  await (await removalOwner)?.cleanUp();
+                onRemoved: async (_reason, recorded) => {
+                  const owner = await removalOwner;
+                  if (!owner) return;
+                  if (recorded) await owner.drainForEncryptedRemoval(() => owner.cleanUp());
+                  else await owner.cleanUp();
                 },
               })
               .catch((error: unknown) => {
@@ -878,10 +882,11 @@ export async function withWorkspaceManager<T>(
       });
       resolveRemovalOwner(manager);
       // E2EE local acceptance never waits for a token or network connection.
-      if (e2ee)
+      if (e2ee && options?.offline !== true) {
         void manager
           .attachRemoteStreamsTransport()
           .catch(() => logger.debug('e2ee_background_unavailable'));
+      }
       return manager;
     },
     (manager) =>

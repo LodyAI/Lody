@@ -220,9 +220,13 @@ export class Lody {
           if (recorded) owner.clientLossReceipt?.loss(owner.encryptedRevocation);
           try {
             await owner.startReceipt?.catch(() => undefined);
-            if (options.onEncryptedAccessLost) await options.onEncryptedAccessLost(owner, reason);
-            else await owner.cleanup();
-            if (!owner.startReceipt) await owner.documentManager.cleanUp();
+            const stop = async () => {
+              if (options.onEncryptedAccessLost) await options.onEncryptedAccessLost(owner, reason);
+              else await owner.cleanup();
+              if (!owner.startReceipt) await owner.documentManager.cleanUp();
+            };
+            if (recorded) await owner.documentManager.drainForEncryptedRemoval(stop);
+            else await stop();
             owner.clientLossReceipt?.retired();
           } catch (cause) {
             owner.clientLossReceipt?.failed();
@@ -399,7 +403,7 @@ export class Lody {
       throw error;
     });
     const lody = new Lody(options, manager, encryptedExecution);
-    if (!e2ee && options.cloudPort.streamsTokens) {
+    if (e2ee?.tokens ?? options.cloudPort.streamsTokens) {
       manager.enableRoostCloudHistory(options.machineId);
     }
     lody.encryptedWorkspace = e2ee;
