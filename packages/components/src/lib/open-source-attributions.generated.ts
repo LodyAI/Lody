@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-05T12:57:50.270Z",
+  "generatedAt": "2026-12-06T08:03:30.725Z",
   "entries": [
     {
       "id": "bundled-theme-ayu",
@@ -409,7 +409,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Anthropic",
       "description": "SDK for building AI agents with Claude Code's capabilities. Programmatically interact with Claude to build autonomous agents that can understand codebases, edit files, and execute workflows.",
       "versions": [
-        "0.3.333"
+        "0.3.337"
       ]
     },
     {
@@ -421,7 +421,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk-darwin-arm64",
       "description": "Native CLI binary for @anthropic-ai/claude-agent-sdk on darwin-arm64",
       "versions": [
-        "0.3.333"
+        "0.3.337"
       ]
     },
     {
@@ -3218,6 +3218,54 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-loro-dev-json-patch-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/json-patch",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/json-patch",
+      "description": "Standalone Loro JSON Patch state engine, diff/apply/compact, dual codecs, and optional LoroDoc bridge.",
+      "versions": [
+        "0.2.0-next.6"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-loro-repo-client-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/loro-repo-client",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-client",
+      "description": "Slim Loro Repo TypeScript client built on @loro-dev/json-patch and monotonic txId causality.",
+      "versions": [
+        "0.2.0-next.6"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-loro-repo-engine-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/loro-repo-engine",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-engine",
+      "description": "The loro-repo engine, prebuilt as a Node-API addon. Source is not public (D3).",
+      "versions": [
+        "0.2.0-next.6"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-loro-repo-engine-darwin-arm64-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/loro-repo-engine-darwin-arm64",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-engine-darwin-arm64",
+      "description": "Prebuilt loro-repo engine for darwin-arm64.",
+      "versions": [
+        "0.2.0-next.6"
+      ]
+    },
+    {
       "id": "pkg-loro-dev-roost-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -3263,7 +3311,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Loro Team",
       "description": "Single-node SQLite-backed Durable Streams dev server for local CRDT development.",
       "versions": [
-        "0.3.0"
+        "0.5.0"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-sqlite-riverrun-darwin-arm64-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/sqlite-riverrun-darwin-arm64",
+      "license": "MIT",
+      "homepage": "https://github.com/loro-dev/loro-streams#readme",
+      "description": "Native SQLite Riverrun server for macOS arm64",
+      "versions": [
+        "0.5.0"
       ]
     },
     {
@@ -3479,6 +3539,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "This library uses an abstract syntax tree to parse schema.prisma files into an object in JavaScript. It is similar to [@prisma/sdk](https://github.com/prisma/prisma/tree/master/src/packages/sdk) except that it preserves comments and model attributes.",
       "versions": [
         "0.13.1"
+      ]
+    },
+    {
+      "id": "pkg-msgpack-msgpack-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@msgpack/msgpack",
+      "license": "ISC",
+      "homepage": "https://msgpack.org/",
+      "author": "The MessagePack community",
+      "description": "MessagePack for ECMA-262/JavaScript/TypeScript",
+      "versions": [
+        "3.1.3"
       ]
     },
     {
@@ -3719,8 +3792,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/openai/codex#readme",
       "description": "Codex CLI is a coding agent from OpenAI that runs locally on your computer.",
       "versions": [
-        "0.172.0",
-        "0.172.0-darwin-arm64"
+        "0.174.0",
+        "0.174.0-darwin-arm64"
       ]
     },
     {
