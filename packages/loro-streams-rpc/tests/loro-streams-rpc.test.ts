@@ -4384,4 +4384,93 @@ describe('LoroStreamsMachineRpcClient proxyCall and callRaw', () => {
       dispatcher.stop();
     }
   });
+
+  it('wake() aborts a half-open live read and resolves in-flight RPCs on the renewed connection', async () => {
+    let readCalls = 0;
+    let firstAborted = false;
+    let pendingRequestId: string | undefined;
+    let markFirstReadStarted: () => void = () => {};
+    const firstReadStarted = new Promise<void>((resolve) => {
+      markFirstReadStarted = resolve;
+    });
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: vi.fn(async () => {}),
+      appendJson: vi.fn(async (_streamId, payload) => {
+        pendingRequestId = (payload as { id: string }).id;
+        return '1';
+      }),
+      readJsonLive: vi.fn(async (_streamId, _state, onBatch, options) => {
+        readCalls += 1;
+        if (readCalls === 1) {
+          markFirstReadStarted();
+          await new Promise<void>((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              'abort',
+              () => {
+                firstAborted = true;
+                reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+              },
+              { once: true }
+            );
+          });
+          return;
+        }
+        await onBatch({
+          messages: [
+            {
+              jsonrpc: '2.0',
+              id: pendingRequestId,
+              rpcVersion: '1',
+              machineId: 'machine-remote',
+              method: 'machine/preview-control',
+              result: {
+                type: 'machine/preview-control_response',
+                machineId: 'machine-remote',
+                success: true,
+                runtimeNonce: '00000000-0000-4000-8000-000000000099',
+              },
+            },
+          ],
+          nextOffset: '2',
+          upToDate: true,
+        });
+        await new Promise<void>((_resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new Error('stopped')), {
+            once: true,
+          });
+        });
+      }),
+    };
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      streamClient,
+      responseStreamId: 'workspace-1:rpc:res:wake-test',
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: 'workspace-1',
+      machineId: 'machine-remote',
+      streamClient,
+      responseDispatcher: dispatcher,
+    });
+
+    try {
+      const responsePromise = client.requestPreviewControl({ timeoutMs: 5_000 });
+      await firstReadStarted;
+      await vi.waitFor(() => {
+        expect(pendingRequestId).toBeDefined();
+      });
+      dispatcher.wake();
+      await expect(responsePromise).resolves.toMatchObject({
+        type: 'machine/preview-control_response',
+        machineId: 'machine-remote',
+        success: true,
+        runtimeNonce: '00000000-0000-4000-8000-000000000099',
+      });
+      expect(firstAborted).toBe(true);
+      expect(readCalls).toBeGreaterThanOrEqual(2);
+    } finally {
+      client.stop();
+      dispatcher.stop();
+    }
+  });
 });

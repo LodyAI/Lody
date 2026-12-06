@@ -38,6 +38,7 @@ import { isElectronRenderer } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { hasUsableManagedPreviewUrl } from '@/lib/managed-preview-connection';
+import { probePreviewHealthDirect } from '@/lib/preview-health-probe';
 import { protectedPreviewControlDeniedMessage } from '@/lib/workspace-feature';
 import {
   buildManagedViewerUrl,
@@ -396,11 +397,17 @@ function SessionBrowserPanelController({
     !isLocalDesktopSession && currentAddress?.engine === 'managed-preview' && viewerUrl
       ? remoteConnection?.endpointId
       : undefined;
-  const previewDocumentRevision = (sessionDoc.doc.preview as SessionPreviewDocState | undefined)
-    ?.connection?.updatedAt;
+  const docPreviewConnection = (sessionDoc.doc.preview as SessionPreviewDocState | undefined)
+    ?.connection;
+  const docPreviewConnectionRef = useRef(docPreviewConnection);
+  docPreviewConnectionRef.current = docPreviewConnection;
+  const remoteConnectionRef = useRef(remoteConnection);
+  remoteConnectionRef.current = remoteConnection;
+  const machineOnlineRef = useRef(machineOnline);
+  machineOnlineRef.current = machineOnline;
+  const previewDocumentRevision = docPreviewConnection?.updatedAt;
   // Persisted targets are navigation hints, never evidence that a capability is still live.
-  const persistedPreviewTarget = (sessionDoc.doc.preview as SessionPreviewDocState | undefined)
-    ?.connection?.target;
+  const persistedPreviewTarget = docPreviewConnection?.target;
   const statusTimeoutMessage = t(
     'sessions.browser.errors.timeout',
     'Remote preview request timed out.'
@@ -469,11 +476,47 @@ function SessionBrowserPanelController({
     };
   }, [active, runtime, session.id, session.machineId, user?.id]);
 
+  const readyToRefreshPreview = sessionDoc.ready || hasUsableManagedPreviewUrl(remoteConnection);
+
   useEffect(() => {
-    if (!active || !runtime || !user?.id) return undefined;
+    if (!active || !runtime || !user?.id || !readyToRefreshPreview) return undefined;
     let disposed = false;
     let requestSequence = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let activeProbeAbort: AbortController | undefined;
+    const applyObservedConnection = (
+      connection: PreviewConnection | undefined,
+      reportedExpiresAt?: number
+    ) => {
+      const publicUrl =
+        connection && hasUsableManagedPreviewUrl(connection) ? connection.publicUrl : undefined;
+      const nextExpiresAt =
+        connection && publicUrl
+          ? resolveRemotePreviewExpiresAt(connection, reportedExpiresAt)
+          : null;
+      setRemoteConnection(connection);
+      setRemoteExpiresAt(nextExpiresAt);
+      rememberSessionRemotePreview(session.id, connection, nextExpiresAt ?? reportedExpiresAt);
+      setPreviewStatusError(null);
+      const current = currentAddressRef.current;
+      if (!localEndpointRef.current && current?.engine === 'managed-preview') {
+        if (
+          current.target &&
+          connection &&
+          publicUrl &&
+          samePreviewTargetOrigin(connection.target, current.target)
+        ) {
+          const existingViewer = viewerUrlRef.current;
+          if (!existingViewer || !sameManagedCapabilityEndpoint(existingViewer, publicUrl)) {
+            setViewerUrl(
+              resolveManagedViewerUrl(session.id, publicUrl, current.target, current.logicalUrl)
+            );
+          }
+        } else {
+          setViewerUrl(null);
+        }
+      }
+    };
     const refresh = async (renew: boolean) => {
       if (disposed || document.hidden) return;
       if (previewControlInFlight.current) {
@@ -482,8 +525,61 @@ function SessionBrowserPanelController({
       }
       const sequence = ++requestSequence;
       const epoch = previewObservationEpoch.current;
+      const probeAbort = new AbortController();
+      activeProbeAbort = probeAbort;
+      let directClosedFallback: PreviewConnection | undefined;
       if (!renew) setCheckingPreview(true);
       try {
+        const directCandidate = hasUsableManagedPreviewUrl(remoteConnectionRef.current)
+          ? remoteConnectionRef.current
+          : hasUsableManagedPreviewUrl(docPreviewConnectionRef.current)
+            ? docPreviewConnectionRef.current
+            : undefined;
+        if (directCandidate) {
+          const shouldRenew =
+            renew &&
+            Boolean(
+              foregroundEndpointRef.current &&
+              foregroundEndpointRef.current === directCandidate.endpointId
+            );
+          const direct = await probePreviewHealthDirect(directCandidate.publicUrl, {
+            renew: shouldRenew,
+            signal: probeAbort.signal,
+          });
+          if (disposed || sequence !== requestSequence || epoch !== previewObservationEpoch.current)
+            return;
+          if (direct.kind === 'alive') {
+            if (!direct.endpointId || direct.endpointId === directCandidate.endpointId) {
+              applyObservedConnection(directCandidate, direct.expiresAt);
+              return;
+            }
+          } else if (direct.kind === 'closed') {
+            directClosedFallback = {
+              ...directCandidate,
+              status: 'closed',
+              closedReason: direct.reason === 'expired' ? 'idle_timeout' : 'revoked',
+              publicUrl: undefined,
+            };
+            if (machineOnlineRef.current === 'offline') {
+              applyObservedConnection(directClosedFallback);
+              return;
+            }
+          } else if (
+            direct.kind === 'tunnel-unavailable' &&
+            machineOnlineRef.current === 'offline'
+          ) {
+            applyObservedConnection({
+              ...directCandidate,
+              status: 'closed',
+              closedReason: 'revoked',
+              publicUrl: undefined,
+            });
+            return;
+          }
+        }
+        if (machineOnlineRef.current === 'offline') {
+          return;
+        }
         const response = await runtime.requestSessionPreviewStatus(
           session.machineId,
           session.id,
@@ -495,47 +591,24 @@ function SessionBrowserPanelController({
         if (disposed || sequence !== requestSequence || epoch !== previewObservationEpoch.current)
           return;
         if (!response?.success) throw new Error(response?.message ?? statusTimeoutMessage);
-        const connection = response.connection;
-        const publicUrl =
-          connection && hasUsableManagedPreviewUrl(connection) ? connection.publicUrl : undefined;
-        const nextExpiresAt =
-          connection && publicUrl
-            ? resolveRemotePreviewExpiresAt(connection, response.expiresAt)
-            : null;
-        setRemoteConnection(connection);
-        setRemoteExpiresAt(nextExpiresAt);
-        rememberSessionRemotePreview(session.id, connection, nextExpiresAt ?? response.expiresAt);
-        setPreviewStatusError(null);
-        const current = currentAddressRef.current;
-        if (!localEndpointRef.current && current?.engine === 'managed-preview') {
-          if (
-            current.target &&
-            connection &&
-            publicUrl &&
-            samePreviewTargetOrigin(connection.target, current.target)
-          ) {
-            const existingViewer = viewerUrlRef.current;
-            if (!existingViewer || !sameManagedCapabilityEndpoint(existingViewer, publicUrl)) {
-              setViewerUrl(
-                resolveManagedViewerUrl(session.id, publicUrl, current.target, current.logicalUrl)
-              );
-            }
-          } else {
-            setViewerUrl(null);
-          }
-        }
+        applyObservedConnection(response.connection, response.expiresAt);
       } catch (statusError) {
         if (
           !disposed &&
           sequence === requestSequence &&
           epoch === previewObservationEpoch.current
         ) {
+          if (directClosedFallback) {
+            applyObservedConnection(directClosedFallback);
+            return;
+          }
           setPreviewStatusError(errorMessage(statusError));
           // A control-plane timeout does not revoke the viewer capability.
           // Keep the current page; only an authoritative endpoint state above
           // may invalidate it. Returning to the panel must not reload it.
         }
       } finally {
+        if (activeProbeAbort === probeAbort) activeProbeAbort = undefined;
         if (!disposed && sequence === requestSequence) {
           setCheckingPreview(false);
           if (!document.hidden) timer = setTimeout(() => void refresh(true), 60_000);
@@ -544,6 +617,7 @@ function SessionBrowserPanelController({
     };
     const visibilityChanged = () => {
       clearTimeout(timer);
+      activeProbeAbort?.abort();
       requestSequence += 1;
       if (!document.hidden) void refresh(false);
     };
@@ -552,10 +626,13 @@ function SessionBrowserPanelController({
     return () => {
       disposed = true;
       clearTimeout(timer);
+      activeProbeAbort?.abort();
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
   }, [
     active,
+    machineOnline,
+    readyToRefreshPreview,
     runtime,
     session.id,
     session.machineId,

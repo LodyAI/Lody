@@ -460,8 +460,8 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     expect(remote.connection?.status).toBe('active');
     const publicUrl = new URL(remote.connection?.publicUrl ?? '');
     expect(publicUrl.origin).toBe('https://synthetic-preview.trycloudflare.com');
-    expect(publicUrl.searchParams.get(PREVIEW_ACCESS_TOKEN_QUERY_PARAM)).toBeTruthy();
-    expect((await fetch(proxyOrigin)).status).toBe(403);
+    expect(publicUrl.searchParams.get(PREVIEW_ACCESS_TOKEN_QUERY_PARAM)).toBeNull();
+    expect(await (await fetch(proxyOrigin)).text()).toBe('development server');
     expect(LocalSessionControlResponseSchema.safeParse(remote).success).toBe(true);
     const revoked = await service.revokePreview({ ...request, type: 'session/preview-revoke' });
     expect(revoked.success).toBe(true);
@@ -588,51 +588,61 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     await expect(fetch(proxyOrigin)).rejects.toThrow();
   });
 
-  it('reports a broken public route despite a live child, preserves local access, and permits explicit restore', async () => {
+  it('returns active status immediately without blocking on a public internet probe and permits explicit restore', async () => {
     const { service } = setup();
     const request = createRequest();
     const local = await service.acquireEndpoint(request);
     const created = await service.createPreview(request);
-    vi.mocked(verifyPreviewTunnelRoundTrip).mockRejectedValueOnce(
-      new Error('Public route disconnected')
-    );
+    const verifyCallsAfterCreate = vi.mocked(verifyPreviewTunnelRoundTrip).mock.calls.length;
     const observed = await service.getStatus({
       ...request,
       type: 'session/preview-status',
       renewEndpointId: created.connection?.endpointId,
     });
     expect(observed.success).toBe(true);
-    expect(observed.connection?.status).toBe('failed');
-    expect(observed.connection?.error?.message).toContain('Public route disconnected');
-    expect(observed.connection?.publicUrl).toBeUndefined();
-    await expect(fetch(proxyOrigin)).rejects.toThrow();
+    expect(observed.connection?.status).toBe('active');
+    expect(vi.mocked(verifyPreviewTunnelRoundTrip).mock.calls.length).toBe(verifyCallsAfterCreate);
     expect(await (await fetch(local.endpoint?.viewerUrl ?? '')).text()).toBe('development server');
     const restored = await service.createPreview({ ...request, restart: true });
     expect(restored.connection?.status).toBe('active');
     expect(restored.connection?.endpointId).not.toBe(created.connection?.endpointId);
-    expect(restored.connection?.publicUrl).not.toBe(created.connection?.publicUrl);
   });
 
-  it('does not report an old health result over an explicit replacement', async () => {
-    const { service } = setup();
-    const request = createRequest();
-    const created = await service.createPreview(request);
-    const oldProxyOrigin = proxyOrigin;
-    const entered = Promise.withResolvers<void>();
-    const checked = Promise.withResolvers<void>();
-    vi.mocked(verifyPreviewTunnelRoundTrip).mockImplementationOnce(async () => {
-      entered.resolve();
-      await checked.promise;
+  it('allows workspace members when skipAccessCheck is set while always enforcing access on stopProcess', async () => {
+    const stopTargetProcess = vi.fn(async () => undefined);
+    const { service } = setup(workspaceId, undefined, stopTargetProcess);
+    const memberRequest = createRequest({
+      requestedByUserId: 'workspace-member',
+      approval: {
+        source: 'browser_address',
+        targetClass: 'loopback',
+        target: { protocol: 'http', host: '127.0.0.1', port },
+        confirmedByUserId: 'workspace-member',
+        confirmedAt: Date.now(),
+      },
     });
-    const observing = service.getStatus({ ...request, type: 'session/preview-status' });
-    await entered.promise;
-    const restored = await service.createPreview({ ...request, restart: true });
-    checked.resolve();
-    const observed = await observing;
-    expect(observed.connection?.status).toBe('active');
-    expect(observed.connection?.endpointId).toBe(restored.connection?.endpointId);
-    expect(observed.connection?.endpointId).not.toBe(created.connection?.endpointId);
-    await expect(fetch(oldProxyOrigin)).rejects.toThrow();
+    const created = await service.createPreview(memberRequest, { skipAccessCheck: true });
+    expect(created.success).toBe(true);
+    const status = await service.getStatus(
+      { ...memberRequest, type: 'session/preview-status' },
+      { skipAccessCheck: true }
+    );
+    expect(status.success).toBe(true);
+    expect(status.connection?.status).toBe('active');
+
+    const deniedStop = await service.revokePreview(
+      { ...memberRequest, type: 'session/preview-revoke', stopProcess: true },
+      { skipAccessCheck: true }
+    );
+    expect(deniedStop.success).toBe(false);
+    expect(deniedStop.error).toBe('grant_denied');
+    expect(stopTargetProcess).not.toHaveBeenCalled();
+
+    const revoked = await service.revokePreview(
+      { ...memberRequest, type: 'session/preview-revoke' },
+      { skipAccessCheck: true }
+    );
+    expect(revoked.success).toBe(true);
   });
 
   it.each(['127.0.0.1', '::1'])(

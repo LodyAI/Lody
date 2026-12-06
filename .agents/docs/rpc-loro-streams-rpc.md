@@ -67,7 +67,8 @@ retained; further overload is logged and left to the caller's timeout/recovery.
 No overload result proves the outcome of an earlier duplicate dispatched write.
 
 The plaintext client repeats a request append after a gateway 502/503/504 only
-for the pure reads `machine/status` and `machine/ping`, using the shared short
+for the pure reads `machine/status`, `machine/ping`, `machine/preview-control`,
+and `session/preview-status`, using the shared short
 backoff in `@lody/shared/transient-gateway` while the request deadline allows.
 Every other method fails at once: a 502/504 can follow an append that was
 delivered, and the plaintext server does not deduplicate requests. The backoff
@@ -183,10 +184,13 @@ Stable shard selection exists for the same kind of reason: a randomly picked
 write shard re-runs the cross-origin CORS preflight on every append, while a
 stable one reuses the warm connection and the cached preflight.
 
-### Foreground input receipt recovery
+### Foreground input and control receipt recovery
 
 The browser dispatcher also renews a response read when an appended
-`accept_input`/`accept_input_and_dispatch` has no response after two seconds.
+`accept_input`/`accept_input_and_dispatch`, `machine/preview-control`,
+`machine/automation-control`, or `session/preview-status` has no response after
+two seconds, and exposes `wake()` so visibility-wake and `online` events can
+proactively abort half-open live reads without dropping pending calls or offsets.
 The shared live-mode policy moves SSE to long-poll; a stalled long-poll connection
 is renewed too. One timer covers overlapping inputs and each pending input gets
 one renewal. Normal replies, request deadlines, owner cancellation and dispatcher

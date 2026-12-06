@@ -2,8 +2,9 @@ import { Resolver } from 'node:dns/promises';
 
 // Give fresh records time to publish without making local/split DNS a hard
 // requirement for a proxy-backed HTTP route. Leave most of the 90s startup
-// deadline for the existing authenticated public probe.
-const DNS_PUBLICATION_BUDGET_MS = 10_000;
+// deadline for the existing public readiness probe.
+export const DNS_PUBLICATION_BUDGET_MS = 3_000;
+const PREVIEW_RETRY_DELAYS_MS = [100, 150, 200, 300, 500] as const;
 
 /** Check publication without populating the OS/proxy's hostname negative cache.
  * Uses the configured DNS servers; never pins the HTTP destination or changes SNI.
@@ -14,12 +15,13 @@ export async function waitForPreviewDns(
   onDiagnostic?: (message: string) => void
 ): Promise<void> {
   signal.throwIfAborted();
-  const resolver = new Resolver({ timeout: 2_000, tries: 1 });
+  const resolver = new Resolver({ timeout: 1_500, tries: 1 });
   const deadline = new AbortController();
   const dnsSignal = AbortSignal.any([signal, deadline.signal]);
   const timer = setTimeout(() => deadline.abort(), DNS_PUBLICATION_BUDGET_MS);
   const cancel = () => resolver.cancel();
   dnsSignal.addEventListener('abort', cancel, { once: true });
+  let attempt = 0;
   try {
     while (true) {
       dnsSignal.throwIfAborted();
@@ -46,7 +48,8 @@ export async function waitForPreviewDns(
         }
       }
       onDiagnostic?.(`dns host=${hostname}; published=false`);
-      await waitForPreviewRetry(dnsSignal);
+      await waitForPreviewRetry(dnsSignal, attempt);
+      attempt += 1;
     }
   } catch (error) {
     signal.throwIfAborted();
@@ -59,8 +62,11 @@ export async function waitForPreviewDns(
   }
 }
 
-export function waitForPreviewRetry(signal: AbortSignal): Promise<void> {
+export function waitForPreviewRetry(signal: AbortSignal, attempt = 0): Promise<void> {
   signal.throwIfAborted();
+  const delayMs =
+    PREVIEW_RETRY_DELAYS_MS[Math.min(Math.max(0, attempt), PREVIEW_RETRY_DELAYS_MS.length - 1)] ??
+    500;
   return new Promise((resolve, reject) => {
     const abort = () => {
       clearTimeout(timer);
@@ -69,7 +75,7 @@ export function waitForPreviewRetry(signal: AbortSignal): Promise<void> {
     const timer = setTimeout(() => {
       signal.removeEventListener('abort', abort);
       resolve();
-    }, 500);
+    }, delayMs);
     signal.addEventListener('abort', abort, { once: true });
   });
 }

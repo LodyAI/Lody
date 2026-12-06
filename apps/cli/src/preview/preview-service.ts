@@ -40,7 +40,7 @@ import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { LocalPreviewProxyManager } from './local-preview-proxy';
 import { QuickTunnelSession, type PreviewCloseReason } from './quick-tunnel-session';
-import { createPreviewTargetTransport, fetchPreviewTarget } from './preview-target-transport';
+import { createPreviewTargetTransport } from './preview-target-transport';
 import { stopPreviewTargetProcess } from './preview-process';
 
 const PreviewSessionProject = z
@@ -269,46 +269,91 @@ const probeTcp = async (target: PreviewTarget): Promise<ValidationFailure | null
       };
 };
 
+const PORT_NOT_LISTENING_CODES = new Set([
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+  'EAFNOSUPPORT',
+]);
+
 const probeHttpHost = async (
   target: PreviewTarget,
-  host: string
-): Promise<{ ok: true } | { ok: false; error: unknown }> => {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), PREVIEW_HTTP_TIMEOUT_MS);
-  const { dispatcher } = createPreviewTargetTransport(target, host);
+  host: string,
+  signal: AbortSignal
+): Promise<{ ok: true; connectionAddress: string } | { ok: false; error: unknown }> => {
+  const transport = createPreviewTargetTransport(target, host);
   try {
-    const response = await fetchPreviewTarget(buildLocalPreviewUrl(target), {
-      method: 'GET',
-      redirect: 'manual',
-      signal: controller.signal,
-      dispatcher,
+    const response = await transport.request(new URL(buildLocalPreviewUrl(target)), {
+      method: 'HEAD',
+      signal,
     });
-    await response.body?.cancel();
-    return { ok: true };
+    response.destroy();
+    return { ok: true, connectionAddress: host };
   } catch (error) {
     return { ok: false, error };
   } finally {
-    clearTimeout(timeout);
-    await dispatcher.destroy();
+    await transport.destroy();
   }
 };
 
-const probeHttp = async (
+const probeLoopbackHttp = async (
   target: PreviewTarget
 ): Promise<ValidationFailure | { connectionAddress: string }> => {
-  let lastError: unknown;
-  for (const host of probeHosts(target.host)) {
-    const result = await probeHttpHost(target, host);
-    if (result.ok) {
-      return { connectionAddress: host };
-    }
-    lastError = result.error;
+  const hosts = probeHosts(target.host);
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(new Error('HTTP probe timed out')),
+    PREVIEW_HTTP_TIMEOUT_MS
+  );
+  timeout.unref?.();
+  try {
+    const errors: unknown[] = [];
+    return await new Promise<ValidationFailure | { connectionAddress: string }>((resolve) => {
+      let remaining = hosts.length;
+      let settled = false;
+      for (const host of hosts) {
+        void probeHttpHost(target, host, controller.signal).then((result) => {
+          if (settled) return;
+          if (result.ok) {
+            settled = true;
+            controller.abort();
+            resolve({ connectionAddress: result.connectionAddress });
+            return;
+          }
+          errors.push(result.error);
+          remaining -= 1;
+          if (remaining === 0) {
+            settled = true;
+            const allNotListening =
+              errors.length > 0 &&
+              errors.every((error) => {
+                const code =
+                  error instanceof Error && 'code' in error && typeof error.code === 'string'
+                    ? error.code
+                    : undefined;
+                return code !== undefined && PORT_NOT_LISTENING_CODES.has(code);
+              });
+            if (allNotListening) {
+              resolve({
+                code: 'port_not_listening',
+                message: `No local server is listening on ${target.host}:${target.port}.`,
+                retryable: true,
+              });
+            } else {
+              resolve({
+                code: 'local_server_unreachable',
+                message: `Local preview server did not respond over HTTP: ${formatErrorMessage(errors.at(-1))}`,
+                retryable: true,
+              });
+            }
+          }
+        });
+      }
+    });
+  } finally {
+    clearTimeout(timeout);
   }
-  return {
-    code: 'local_server_unreachable',
-    message: `Local preview server did not respond over HTTP: ${formatErrorMessage(lastError)}`,
-    retryable: true,
-  };
 };
 
 const shouldMarkPreviewClosedForCleanup = (connection: PreviewConnection | undefined): boolean =>
@@ -512,7 +557,7 @@ export class PreviewService {
 
   async createPreview(
     request: SessionPreviewCreateRequest,
-    options?: { accessRequesterUserId?: string }
+    options?: { accessRequesterUserId?: string; skipAccessCheck?: boolean }
   ): Promise<SessionPreviewCreateResponse> {
     // A Browser click joins agent-started acquisition, then goes through the
     // normal caller/target approval checks and reuses the resulting endpoint.
@@ -545,7 +590,8 @@ export class PreviewService {
         request,
         cancellation.signal,
         'user',
-        options?.accessRequesterUserId
+        options?.accessRequesterUserId,
+        options?.skipAccessCheck
       )
     ).finally(() => this.cancelled.delete(request.sessionId));
   }
@@ -556,7 +602,8 @@ export class PreviewService {
     },
     signal: AbortSignal,
     source: 'user' | 'agent-report' = 'user',
-    accessRequesterUserId = request.requestedByUserId
+    accessRequesterUserId = request.requestedByUserId,
+    skipAccessCheck = false
   ): Promise<SessionPreviewCreateResponse> {
     const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
     if (scopeFailure) {
@@ -575,13 +622,15 @@ export class PreviewService {
       return this.failCreate(request.sessionId, session.failure, now);
     }
 
-    const accessFailure = await this.verifySessionAccess(
-      request.sessionId,
-      accessRequesterUserId,
-      session.meta
-    );
-    if (accessFailure) {
-      return this.failCreate(request.sessionId, accessFailure, now);
+    if (!skipAccessCheck) {
+      const accessFailure = await this.verifySessionAccess(
+        request.sessionId,
+        accessRequesterUserId,
+        session.meta
+      );
+      if (accessFailure) {
+        return this.failCreate(request.sessionId, accessFailure, now);
+      }
     }
 
     if (
@@ -682,12 +731,14 @@ export class PreviewService {
     try {
       signal.throwIfAborted();
       const handle = new QuickTunnelSession({
+        endpointId,
         sessionId: request.sessionId,
         target: validation.normalizedTarget,
         connectionAddress: validation.connectionAddress,
         runtimeBaseUrl,
         logger: this.deps.logger,
         now: () => this.now(),
+        requireToken: false,
       });
       this.activeTunnels.set(request.sessionId, handle);
       const endpoint = await handle.ready;
@@ -915,7 +966,7 @@ export class PreviewService {
 
   async revokePreview(
     request: SessionPreviewRevokeRequest,
-    options?: { accessRequesterUserId?: string }
+    options?: { accessRequesterUserId?: string; skipAccessCheck?: boolean }
   ): Promise<SessionPreviewRevokeResponse> {
     const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
     if (scopeFailure) {
@@ -935,19 +986,21 @@ export class PreviewService {
       return this.revokeResponse(request.sessionId, false, connection, session.failure);
     }
 
-    const accessFailure = await this.verifySessionAccess(
-      request.sessionId,
-      options?.accessRequesterUserId ?? request.requestedByUserId,
-      session.meta
-    );
-    if (accessFailure)
-      return {
-        type: 'session/preview-revoke_response',
-        sessionId: request.sessionId,
-        success: false,
-        error: accessFailure.code,
-        message: accessFailure.message,
-      };
+    if (!options?.skipAccessCheck || request.stopProcess) {
+      const accessFailure = await this.verifySessionAccess(
+        request.sessionId,
+        options?.accessRequesterUserId ?? request.requestedByUserId,
+        session.meta
+      );
+      if (accessFailure)
+        return {
+          type: 'session/preview-revoke_response',
+          sessionId: request.sessionId,
+          success: false,
+          error: accessFailure.code,
+          message: accessFailure.message,
+        };
+    }
     this.candidateReports.delete(request.sessionId);
     this.reportedStarts.get(request.sessionId)?.cancellation.abort(new Error('Preview revoked'));
     this.cancelled.get(request.sessionId)?.abort(new Error('Preview revoked'));
@@ -1046,7 +1099,7 @@ export class PreviewService {
 
   async getStatus(
     request: SessionPreviewStatusRequest,
-    options?: { accessRequesterUserId?: string }
+    options?: { accessRequesterUserId?: string; skipAccessCheck?: boolean }
   ): Promise<SessionPreviewStatusResponse> {
     const base = { type: 'session/preview-status_response' as const, sessionId: request.sessionId };
     const scopeFailure = this.validateRequestScope(request.machineId, request.workspaceId);
@@ -1060,18 +1113,20 @@ export class PreviewService {
         error: session.failure.code,
         message: session.failure.message,
       };
-    const accessFailure = await this.verifySessionAccess(
-      request.sessionId,
-      options?.accessRequesterUserId ?? request.requestedByUserId,
-      session.meta
-    );
-    if (accessFailure)
-      return {
-        ...base,
-        success: false,
-        error: accessFailure.code,
-        message: accessFailure.message,
-      };
+    if (!options?.skipAccessCheck) {
+      const accessFailure = await this.verifySessionAccess(
+        request.sessionId,
+        options?.accessRequesterUserId ?? request.requestedByUserId,
+        session.meta
+      );
+      if (accessFailure)
+        return {
+          ...base,
+          success: false,
+          error: accessFailure.code,
+          message: accessFailure.message,
+        };
+    }
     const current = session.meta.previewConnection;
     const handle = this.activeTunnels.get(request.sessionId);
     if (!handle) {
@@ -1089,26 +1144,6 @@ export class PreviewService {
       return { ...base, success: true, connection };
     }
     if (current?.status === 'creating') return { ...base, success: true, connection: current };
-    await handle.checkHealth();
-    // A replacement/revoke can finish while the public check is pending. Never
-    // publish the checked owner's result over a different endpoint's state.
-    if (this.activeTunnels.get(request.sessionId) !== handle) {
-      await this.operations.get(request.sessionId);
-      const latest = await this.getSessionMeta(request.sessionId);
-      if (!latest.ok)
-        return {
-          ...base,
-          success: false,
-          error: latest.failure.code,
-          message: latest.failure.message,
-        };
-      return {
-        ...base,
-        success: true,
-        connection: latest.meta.previewConnection,
-        expiresAt: this.activeTunnels.get(request.sessionId)?.expiresAt,
-      };
-    }
     if (request.renewEndpointId && request.renewEndpointId === current?.endpointId)
       handle.activity(true);
     if (handle.active)
@@ -1141,12 +1176,7 @@ export class PreviewService {
       return { failure: normalized };
     }
 
-    const tcpFailure = await probeTcp(normalized);
-    if (tcpFailure) {
-      return { failure: tcpFailure };
-    }
-
-    const httpProbe = await probeHttp(normalized);
+    const httpProbe = await probeLoopbackHttp(normalized);
     if ('code' in httpProbe) {
       return { failure: httpProbe };
     }

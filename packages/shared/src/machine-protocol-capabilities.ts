@@ -163,7 +163,10 @@ export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ATTACHMENTS_PROTOCOL_VERSION = 1;
 export const LOCAL_FILE_RESOURCES_PROTOCOL_VERSION = 1;
 export const ACP_PROTOCOL_AUTHENTICATION_VERSION = 2;
-export const PREVIEW_CONTROL_PROTOCOL_VERSION = 1;
+/** v1: dedicated preview-control handshake. v2: direct workspace Web preview create/status/revoke without handshake. */
+export const PREVIEW_CONTROL_HANDSHAKE_PROTOCOL_VERSION = 1;
+export const PREVIEW_CONTROL_DIRECT_WEB_PROTOCOL_VERSION = 2;
+export const PREVIEW_CONTROL_PROTOCOL_VERSION = PREVIEW_CONTROL_DIRECT_WEB_PROTOCOL_VERSION;
 export const IOS_SIMULATOR_PROTOCOL_VERSION = 1;
 export const IOS_SIMULATOR_CONTROLS_PROTOCOL_VERSION = 2;
 export const PI_EXTENSIONS_PROTOCOL_VERSION = 1;
@@ -511,14 +514,25 @@ export function machineSupportsSubagentEvents(
   );
 }
 
-/** Whether the daemon supports the dedicated Quick Tunnel control handshake. */
+/** Whether the daemon supports Quick Tunnel remote preview control (v1+ handshake or v2 direct Web preview). */
 export function machineSupportsPreviewControlProtocol(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.previewControl,
-    PREVIEW_CONTROL_PROTOCOL_VERSION
+    PREVIEW_CONTROL_HANDSHAKE_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon accepts Web preview create/status/revoke directly over workspace RPC without a proof handshake. */
+export function machineSupportsDirectWebPreviewControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.previewControl,
+    PREVIEW_CONTROL_DIRECT_WEB_PROTOCOL_VERSION
   );
 }
 

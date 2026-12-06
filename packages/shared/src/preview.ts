@@ -266,9 +266,9 @@ export type SessionPreviewStatusResponse = {
 };
 
 export const DEFAULT_PREVIEW_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
-export const DEFAULT_PREVIEW_MAX_ACTIVE_TUNNELS_PER_MACHINE = 3;
+export const DEFAULT_PREVIEW_MAX_ACTIVE_TUNNELS_PER_MACHINE = 8;
 export const PREVIEW_CREATE_RATE_LIMIT_WINDOW_MS = 60 * 1000;
-export const PREVIEW_CREATE_RATE_LIMIT_MAX = 5;
+export const PREVIEW_CREATE_RATE_LIMIT_MAX = 15;
 export const DEFAULT_PREVIEW_RESOURCE_LIMITS: PreviewResourceLimits = {
   maxRequestBodyBytes: 10 * 1024 * 1024,
   maxResponseBodyBytes: 100 * 1024 * 1024,
@@ -276,6 +276,8 @@ export const DEFAULT_PREVIEW_RESOURCE_LIMITS: PreviewResourceLimits = {
 };
 export const PREVIEW_ACCESS_TOKEN_QUERY_PARAM = '__lody_preview_token';
 export const PREVIEW_ACCESS_TOKEN_COOKIE = 'lody_preview';
+/** Lightweight proxy-handled health & keepalive path (never hits the user dev server). */
+export const PREVIEW_HEALTH_PATH = '/__lody_preview_health';
 /** Validate an endpoint returned by the CLI, not an arbitrary URL to auto-trust. */
 export const isQuickTunnelViewerUrl = (value: string | undefined): value is string => {
   if (!value) return false;
@@ -287,7 +289,8 @@ export const isQuickTunnelViewerUrl = (value: string | undefined): value is stri
       !url.password &&
       !url.port &&
       /^[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.com$/.test(url.hostname) &&
-      Boolean(url.searchParams.get(PREVIEW_ACCESS_TOKEN_QUERY_PARAM))
+      (!url.searchParams.has(PREVIEW_ACCESS_TOKEN_QUERY_PARAM) ||
+        Boolean(url.searchParams.get(PREVIEW_ACCESS_TOKEN_QUERY_PARAM)))
     );
   } catch {
     return false;

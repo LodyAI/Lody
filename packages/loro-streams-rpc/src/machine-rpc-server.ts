@@ -208,6 +208,7 @@ const CONTROL_METHODS: ReadonlySet<string> = new Set([
   'session/terminate',
   'session/dispatch-turn',
   'session/history-unsubscribe',
+  'session/preview-status',
 ]);
 const REQUEST_LOOP_RETRY_DELAY_MS = 1000;
 const REQUEST_LOOP_REPEAT_WARN_INTERVAL_MS = 30_000;
@@ -652,13 +653,13 @@ type RpcServerDeps = {
   getSessionPreviewStatus?: (args: {
     sessionId: SessionId;
     requestedByUserId: string;
-    proof: PreviewControlProof;
+    proof?: PreviewControlProof;
     renewEndpointId?: string;
   }) => Promise<import('@lody/shared').SessionPreviewStatusResponse>;
   createSessionPreview?: (args: {
     sessionId: SessionId;
     requestedByUserId: string;
-    proof: PreviewControlProof;
+    proof?: PreviewControlProof;
     target: PreviewTarget;
     approval: PreviewTargetApproval;
     restart?: boolean;
@@ -666,7 +667,7 @@ type RpcServerDeps = {
   revokeSessionPreview?: (args: {
     sessionId: SessionId;
     requestedByUserId: string;
-    proof: PreviewControlProof;
+    proof?: PreviewControlProof;
     reason?: string;
     stopProcess?: boolean;
   }) => Promise<SessionPreviewRevokeResponse>;
