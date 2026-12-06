@@ -2,7 +2,7 @@ import type { NativeSteerSupport } from './message-queue/queued-message-steer';
 
 export type SessionMessageSubmitRoute =
   | { type: 'direct_dispatch' }
-  | { type: 'guide'; forceInterruptOnUnsupported: boolean }
+  | { type: 'guide' }
   | { type: 'interrupt_and_queue' }
   | { type: 'queue'; reason: 'forced' | 'prompt_busy' | 'unfinished_assistant_turn' };
 
@@ -49,8 +49,6 @@ export function resolveSessionMessageSubmitRoute({
       ? 'queue'
       : 'guide'
     : queuedMessageBehavior;
-  const allowForceInterrupt =
-    !forceQueue && !invertBehavior && queuedMessageBehavior === 'guide' && steerForceInterrupt;
   if (
     !forceQueue &&
     nativeSteerSupport === 'supported' &&
@@ -58,10 +56,13 @@ export function resolveSessionMessageSubmitRoute({
     effectiveBehavior === 'guide' &&
     hasUnfinishedAssistantTurn
   ) {
-    return { type: 'guide', forceInterruptOnUnsupported: allowForceInterrupt };
+    return { type: 'guide' };
   }
   if (
-    allowForceInterrupt &&
+    !forceQueue &&
+    !invertBehavior &&
+    queuedMessageBehavior === 'guide' &&
+    steerForceInterrupt &&
     nativeSteerSupport === 'unsupported' &&
     isPromptBusy &&
     hasUnfinishedAssistantTurn

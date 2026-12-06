@@ -941,7 +941,7 @@ describe('useSessionActions', () => {
 
     await expect(
       actions.requestSessionSteer(sessionId, 'assistant:older', userTurnId)
-    ).resolves.toBe('not_applied');
+    ).resolves.toBe(false);
 
     const [turn] = await readHistory(runtime, sessionId);
     expect(turn).toMatchObject({ id: userTurnId, status: 'pending' });
@@ -1047,16 +1047,10 @@ describe('useSessionActions', () => {
       const actions = await renderActions(runtime);
 
       // Uncertain and daemon-owned outcomes resolve without a send failure;
-      // applied and unsupported are distinguished by return outcome.
+      // only an applied guide reports true.
       await expect(
         actions.requestSessionSteer(sessionId, 'assistant:user-1', userTurnId, { machineId })
-      ).resolves.toBe(
-        disposition === 'applied'
-          ? 'applied'
-          : disposition === 'unsupported'
-            ? 'unsupported'
-            : 'not_applied'
-      );
+      ).resolves.toBe(disposition === 'applied');
 
       if (!repair) {
         // An applied guide still awaiting its verdict is recorded as running.
@@ -1145,7 +1139,7 @@ describe('useSessionActions', () => {
 
       await expect(
         actions.requestSessionSteer(sessionId, 'assistant:user-1', userTurnId, { machineId })
-      ).resolves.toBe('not_applied');
+      ).resolves.toBe(false);
 
       expect(history[0]).toMatchObject({ status: statusAfterRpc });
       expect(setState).not.toHaveBeenCalled();

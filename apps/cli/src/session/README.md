@@ -1058,8 +1058,7 @@ still directly name a turn. Persist `cancelRequest` before publishing the marker
 never await whole-Repo `flush()`. Stop writes `pauseInbox: undefined` (which
 `loro-mirror` treats as absent, preserving legacy Stop semantics for older peers),
 while interrupt writes `pauseInbox: false` only when the target machine advertises
-`sessionCancelPolicy` (`planSessionCancel`); daemons lacking `sessionCancelPolicy`
-receive only the immediate interrupt RPC and never a raw `lastCanceledTurn` marker
+`sessionCancelPolicy`; daemons lacking `sessionCancelPolicy` receive only the immediate interrupt RPC and never a raw `lastCanceledTurn` marker
 that could pause queued input. The watcher waits for matching control data and checks
 control arrivals on its separate cancellation chain. RPC uses the same ID, so a late
 fallback cannot pause fresh input again; a second click gets a new ID even for the

@@ -88,7 +88,7 @@ import {
   type CreateSessionResult,
   type StartSessionResult,
 } from '@/lib/session-submission';
-import { cancelSessionTurn, type SteerTurnOutcome } from '@/lib/session-send-delivery';
+import { cancelSessionTurn } from '@/lib/session-send-delivery';
 
 const log = debug('lody:session-actions');
 
@@ -285,7 +285,7 @@ export type SessionActions = {
     expectedTurnId: string,
     userTurnId: string,
     options?: { machineId?: MachineId | null }
-  ) => Promise<SteerTurnOutcome>;
+  ) => Promise<boolean>;
   /**
    * Run a goal action through the agent's control extension.
    *

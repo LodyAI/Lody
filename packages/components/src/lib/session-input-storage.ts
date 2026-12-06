@@ -33,11 +33,7 @@ const sendSchema = z
       z.object({ kind: z.literal('history') }),
       z.object({ kind: z.literal('dispatch'), interruptTurnId: z.string().min(1).optional() }),
       z.object({ kind: z.literal('queue') }),
-      z.object({
-        kind: z.literal('guide'),
-        expectedTurnId: z.string().min(1),
-        forceInterruptOnUnsupported: z.boolean().optional(),
-      }),
+      z.object({ kind: z.literal('guide'), expectedTurnId: z.string().min(1) }),
     ]),
     attachments: z.array(
       z.object({

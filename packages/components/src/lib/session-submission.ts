@@ -347,7 +347,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     expectedTurnId: string,
     userTurnId: string,
     options?: { machineId?: MachineId | null }
-  ) => {
+  ): Promise<boolean> => {
     if (!runtime) {
       throw new Error('Runtime not ready');
     }
@@ -356,7 +356,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
       runtime.pendingSends?.has(userTurnId) ||
       runtime.pendingSends?.ownsDelivery?.(userTurnId, 'guide')
     )
-      return 'not_applied' as const;
+      return false;
     await ports.assertSessionEditable?.(sessionId);
     return steerUserTurn(runtime, sessionId, expectedTurnId, userTurnId, {
       machineId: options?.machineId,

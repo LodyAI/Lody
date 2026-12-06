@@ -368,7 +368,7 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
           onAppliedCalled = true;
         },
       })
-    ).toBe('applied');
+    ).toBe(true);
     expect(onAppliedCalled).toBe(true);
     expect(applied.steerCalls).toHaveLength(1);
     expect(applied.historyActions).toEqual([]);
@@ -380,7 +380,7 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
     });
     expect(
       await steerUserTurn(rejected.runtime, 'sess-roost' as SessionId, 'a-running', turn.id)
-    ).toBe('not_applied');
+    ).toBe(false);
     expect(rejected.historyActions).toEqual([]);
     expect(rejected.dispatchCalls).toEqual([]);
 
@@ -391,7 +391,7 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
     });
     expect(
       await steerUserTurn(unreachable.runtime, 'sess-roost' as SessionId, 'a-running', turn.id)
-    ).toBe('not_applied');
+    ).toBe(false);
     expect(unreachable.steerCalls).toEqual([]);
     expect(unreachable.historyActions).toEqual([]);
     expect(unreachable.dispatchCalls).toEqual([]);
@@ -411,7 +411,7 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
           entry: turn,
         }
       )
-    ).toBe('applied');
+    ).toBe(true);
     expect(missingInReader.steerCalls).toHaveLength(1);
   });
 
@@ -464,7 +464,7 @@ describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', 
           return neverSettlingUpload;
         },
       })
-    ).toBe('applied');
+    ).toBe(true);
     expect(appliedSteer.steerCalls).toHaveLength(1);
     expect(ackSignalAborted).toBe(true);
 

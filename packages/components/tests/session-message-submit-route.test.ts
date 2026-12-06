@@ -50,7 +50,7 @@ describe('resolveSessionMessageSubmitRoute', () => {
         isPromptBusy: true,
         hasUnfinishedAssistantTurn: true,
       })
-    ).toEqual({ type: 'guide', forceInterruptOnUnsupported: false });
+    ).toEqual({ type: 'guide' });
   });
 
   it('inverts a guide default into a queued busy submission', () => {
@@ -95,11 +95,7 @@ describe('resolveSessionMessageSubmitRoute', () => {
           invertBehavior,
           nativeSteerSupport: resolveNativeSteerSupport(authority, capability),
         })
-      ).toEqual(
-        type === 'guide'
-          ? { type, forceInterruptOnUnsupported: false }
-          : { type, reason: 'prompt_busy' }
-      );
+      ).toEqual(type === 'guide' ? { type } : { type, reason: 'prompt_busy' });
     });
   });
 
@@ -134,16 +130,6 @@ describe('resolveSessionMessageSubmitRoute', () => {
         }),
       })
     ).toEqual({ type: 'interrupt_and_queue' });
-
-    expect(
-      resolve({
-        isPromptBusy: true,
-        hasUnfinishedAssistantTurn: true,
-        queuedMessageBehavior: 'guide',
-        steerForceInterrupt: true,
-        nativeSteerSupport: 'supported',
-      })
-    ).toEqual({ type: 'guide', forceInterruptOnUnsupported: true });
   });
 
   it.each([

@@ -2,17 +2,20 @@ import { requestFailureCode } from './e2ee-actionable-failure';
 import { commitSessionState } from './session-store-commit';
 import {
   getMachineRoomId,
+  getSessionCancelRequestMarker,
   RoostCloudHistoryRequestError,
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isSessionHistoryStatusAwaitingStart,
   isSessionHistoryPendingForDispatch,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsProtocolCapability,
+  machineSupportsSessionCancelPolicy,
   normalizeSessionTurnInputConfig,
-  planSessionCancel,
+  OPERATION_INBOX_PROTOCOL_VERSION,
   queuedInputEvidence,
   type MachineId,
   type MessageQueueItem,
-  type SessionCancelMode,
   type SessionHistory,
   type SessionId,
   type SessionMeta,
@@ -41,11 +44,9 @@ export type SessionSendDelivery =
   | { kind: 'history' }
   | { kind: 'queue' }
   | { kind: 'dispatch'; interruptTurnId?: string }
-  | { kind: 'guide'; expectedTurnId: string; forceInterruptOnUnsupported?: boolean };
+  | { kind: 'guide'; expectedTurnId: string };
 
 export type HistorySendDelivery = Exclude<SessionSendDelivery, { kind: 'queue' }>;
-
-export type SteerTurnOutcome = 'applied' | 'unsupported' | 'not_applied';
 
 export type UserTurnSend = {
   sessionId: SessionId;
@@ -658,7 +659,7 @@ export async function steerUserTurn(
     waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>;
     signal?: AbortSignal;
   }
-): Promise<SteerTurnOutcome> {
+): Promise<boolean> {
   const ackAbort = new AbortController();
   const onParentAbort = () => ackAbort.abort();
   if (options?.signal?.aborted) ackAbort.abort();
@@ -693,18 +694,18 @@ export async function steerUserTurn(
     throwIfSendAborted(options?.signal);
     if (!entry || !inputConfig || !userId || !machineId) {
       await throwSettledFatalUploadError();
-      return 'not_applied';
+      return false;
     }
     if (runtime.isMachineRpcUnreachable?.(machineId)) {
       // Roost steer turns stay `pending_apply` when undelivered; only the
       // execution machine owns steer state transitions (never auto-promote).
       if (isRoost) {
         await throwSettledFatalUploadError();
-        return 'not_applied';
+        return false;
       }
       // The request is never sent, so it provably cannot have been applied.
       await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
-      return 'not_applied';
+      return false;
     }
     const response = await runtime.requestSessionSteer(machineId, {
       sessionId,
@@ -727,13 +728,11 @@ export async function steerUserTurn(
         );
       }
       options?.onApplied?.();
-      return 'applied';
+      return true;
     }
-    const outcome: SteerTurnOutcome =
-      response?.disposition === 'unsupported' ? 'unsupported' : 'not_applied';
     if (isRoost) {
       await throwSettledFatalUploadError();
-      return outcome;
+      return false;
     }
     if (
       !response?.recoveryOwned &&
@@ -743,7 +742,7 @@ export async function steerUserTurn(
     ) {
       await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
       log('steer became an ordinary follow-up for %s/%s', sessionId, userTurnId);
-      return outcome;
+      return false;
     }
     // `recoveryOwned`: the daemon requeues or settles the turn itself. Anything
     // else (delivery-unknown, timeout, transport error) is uncertain: leave the
@@ -754,7 +753,7 @@ export async function steerUserTurn(
         userTurnId,
         disposition: response?.disposition ?? 'timeout',
       });
-    return outcome;
+    return false;
   } finally {
     ackAbort.abort();
     options?.signal?.removeEventListener('abort', onParentAbort);
@@ -762,16 +761,19 @@ export async function steerUserTurn(
 }
 
 /**
- * Cancel an active turn with explicit `stop` (pauses local drafts and Inbox) or
+ * Cancel an active turn with explicit `stop` (pauses drafts and Inbox) or
  * `interrupt` (leaves queued input eligible to run next) semantics.
  *
- * Awaits local control-plane and metadata commits only — never `repo.flush()`.
+ * Invariants:
+ * - Never writes a raw `lastCanceledTurn` marker for `interrupt` on daemons
+ *   lacking `sessionCancelPolicy` (older daemons treat raw markers as Stop).
+ * - Awaits local commits only, never `repo.flush()`.
  */
 export async function cancelSessionTurn(
   runtime: SessionSendRuntime,
   sessionId: SessionId,
   turnId: string,
-  options: { mode: SessionCancelMode; machineId?: MachineId | null }
+  options: { mode: 'stop' | 'interrupt'; machineId?: MachineId | null }
 ): Promise<void> {
   const roomId = getSessionRoomId(sessionId);
   const existing = await runtime.repo.getDocMeta(roomId);
@@ -781,14 +783,23 @@ export async function cancelSessionTurn(
   const machine = resolvedMachineId
     ? await runtime.repo.getDocMeta(getMachineRoomId(resolvedMachineId))
     : undefined;
-  const plan = planSessionCancel(machine?.meta, turnId, options.mode);
+  const isInterrupt = options.mode === 'interrupt';
+  const supportsInbox = machineSupportsProtocolCapability(
+    machine?.meta,
+    MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
+    OPERATION_INBOX_PROTOCOL_VERSION
+  );
+  const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
+  const persistControlRequest = Boolean(
+    cancelId && (!isInterrupt || machineSupportsSessionCancelPolicy(machine?.meta))
+  );
 
   if (resolvedMachineId && runtime.requestSessionCancel) {
-    // RPC and the durable control request share an identity, even if either arrives late.
     void runtime
       .requestSessionCancel(resolvedMachineId, sessionId, turnId, {
         timeoutMs: 2_000,
-        ...plan.rpc,
+        ...(cancelId ? { cancelId } : {}),
+        ...(isInterrupt && supportsInbox ? { pauseInbox: false } : {}),
       })
       .then((response) => {
         if (response && !response.success) {
@@ -806,24 +817,25 @@ export async function cancelSessionTurn(
       });
   }
 
-  if (plan.pauseLocalDrafts || plan.durable.kind === 'control-request') {
-    const cancelRequest =
-      plan.durable.kind === 'control-request' ? plan.durable.cancelRequest : undefined;
+  if (!isInterrupt || persistControlRequest) {
     await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
       sessionStore.setState((draft: SessionDocDraft) => {
-        if (plan.pauseLocalDrafts) {
+        if (!isInterrupt) {
           for (const item of draft.mq ?? []) item.paused = true;
         }
-        if (cancelRequest) {
-          draft.cancelRequest = cancelRequest;
+        if (persistControlRequest && cancelId) {
+          draft.cancelRequest = {
+            id: cancelId,
+            turnId,
+            // Mirror keeps optional keys present as undefined, which diffed data treats as absent.
+            pauseInbox: isInterrupt ? false : undefined,
+          };
         }
       });
     });
-  }
-
-  if (plan.durable.kind !== 'none') {
     await runtime.writer.upsertDocMeta(roomId, {
-      lastCanceledTurn: plan.durable.lastCanceledTurn,
+      lastCanceledTurn:
+        persistControlRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
     } as Partial<SessionMeta>);
   }
 }
@@ -859,9 +871,9 @@ export async function deliverUserTurn(
       ...(deliveryOptions?.signal ? { signal: deliveryOptions.signal } : {}),
     });
   } else if (send.delivery.kind === 'guide') {
-    const { expectedTurnId, forceInterruptOnUnsupported } = send.delivery;
+    const { expectedTurnId } = send.delivery;
     onGuideOutcome?.(send.sessionId, send.entry.id, expectedTurnId, undefined);
-    const outcome = await steerUserTurn(runtime, send.sessionId, expectedTurnId, send.entry.id, {
+    const applied = await steerUserTurn(runtime, send.sessionId, expectedTurnId, send.entry.id, {
       machineId: send.targetMachineId ?? null,
       entry: send.entry,
       ...(deliveryOptions?.waitForUploadAck
@@ -869,12 +881,6 @@ export async function deliverUserTurn(
         : {}),
       ...(deliveryOptions?.signal ? { signal: deliveryOptions.signal } : {}),
     });
-    if (outcome === 'unsupported' && forceInterruptOnUnsupported) {
-      await cancelSessionTurn(runtime, send.sessionId, expectedTurnId, {
-        mode: 'interrupt',
-        machineId: send.targetMachineId ?? null,
-      });
-    }
-    onGuideOutcome?.(send.sessionId, send.entry.id, expectedTurnId, outcome === 'applied');
+    onGuideOutcome?.(send.sessionId, send.entry.id, expectedTurnId, applied);
   }
 }

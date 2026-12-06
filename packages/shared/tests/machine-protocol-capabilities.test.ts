@@ -4,14 +4,12 @@ import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   MACHINE_PROTOCOL_CAPABILITIES,
   MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION,
-  OPERATION_INBOX_PROTOCOL_VERSION,
   machineSupportsManagedCloudSchedules,
   machineSupportsSchedulesProtocol,
   negotiatedAcpCapabilitiesRefreshForce,
   negotiatedAcpModelOptionsRead,
   resolveNewSessionHistoryBackend,
 } from '../src/machine-protocol-capabilities';
-import { getSessionCancelRequestMarker, planSessionCancel } from '../src/session-cancel-request';
 import {
   MachineAcpCapabilitiesRefreshRequestSchema,
   safeParseLocalSessionControlRequest,
@@ -136,60 +134,5 @@ describe('managed cloud schedules protocol capability', () => {
     expect(machineSupportsSchedulesProtocol(preUpgradeDaemon)).toBe(true);
     expect(machineSupportsManagedCloudSchedules(preUpgradeDaemon)).toBe(false);
     expect(machineSupportsManagedCloudSchedules(undefined)).toBe(false);
-  });
-});
-
-describe('planSessionCancel', () => {
-  const fixedId = () => 'cancel-1';
-
-  it('persists durable interrupt policy only when the machine advertises sessionCancelPolicy', () => {
-    const currentMachine = { protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES };
-    expect(planSessionCancel(currentMachine, 'assistant-1', 'interrupt', fixedId)).toEqual({
-      rpc: { cancelId: 'cancel-1', pauseInbox: false },
-      durable: {
-        kind: 'control-request',
-        cancelRequest: { id: 'cancel-1', turnId: 'assistant-1', pauseInbox: false },
-        lastCanceledTurn: getSessionCancelRequestMarker('cancel-1'),
-      },
-      pauseLocalDrafts: false,
-    });
-
-    // Older inbox-capable daemon without sessionCancelPolicy: RPC only, never a raw marker.
-    const prePolicyMachine = {
-      protocolCapabilities: {
-        [MACHINE_PROTOCOL_CAPABILITIES.operationInbox]: OPERATION_INBOX_PROTOCOL_VERSION,
-      },
-    };
-    expect(planSessionCancel(prePolicyMachine, 'assistant-1', 'interrupt', fixedId)).toEqual({
-      rpc: { cancelId: 'cancel-1', pauseInbox: false },
-      durable: { kind: 'none' },
-      pauseLocalDrafts: false,
-    });
-
-    // Legacy daemon without operationInbox: immediate RPC only, no durable Stop marker.
-    expect(planSessionCancel(undefined, 'assistant-1', 'interrupt', fixedId)).toEqual({
-      rpc: {},
-      durable: { kind: 'none' },
-      pauseLocalDrafts: false,
-    });
-  });
-
-  it('pauses local drafts and persists Stop semantics with absent pauseInbox', () => {
-    const currentMachine = { protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES };
-    expect(planSessionCancel(currentMachine, 'assistant-1', 'stop', fixedId)).toEqual({
-      rpc: { cancelId: 'cancel-1' },
-      durable: {
-        kind: 'control-request',
-        cancelRequest: { id: 'cancel-1', turnId: 'assistant-1', pauseInbox: undefined },
-        lastCanceledTurn: getSessionCancelRequestMarker('cancel-1'),
-      },
-      pauseLocalDrafts: true,
-    });
-
-    expect(planSessionCancel(undefined, 'assistant-1', 'stop', fixedId)).toEqual({
-      rpc: {},
-      durable: { kind: 'legacy-turn-marker', lastCanceledTurn: 'assistant-1' },
-      pauseLocalDrafts: true,
-    });
   });
 });

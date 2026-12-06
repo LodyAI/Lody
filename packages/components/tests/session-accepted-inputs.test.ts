@@ -954,31 +954,17 @@ describe('locally accepted Roost input', () => {
     await storage.close();
   });
 
-  it('persists force-interrupt delivery policy fields for recovered Roost inputs', async () => {
+  it('persists interruptTurnId for recovered Roost inputs', async () => {
     const storage = createSessionInputStorage('input-account', 'input-workspace', new IDBFactory());
     await storage.save(
       send('interrupt', {
         delivery: { kind: 'dispatch', interruptTurnId: 'assistant-interrupt' },
       })
     );
-    await storage.save(
-      send('guide-force', {
-        delivery: {
-          kind: 'guide',
-          expectedTurnId: 'assistant-guide',
-          forceInterruptOnUnsupported: true,
-        },
-      })
-    );
 
     expect((await storage.get('interrupt'))?.send.delivery).toEqual({
       kind: 'dispatch',
       interruptTurnId: 'assistant-interrupt',
-    });
-    expect((await storage.get('guide-force'))?.send.delivery).toEqual({
-      kind: 'guide',
-      expectedTurnId: 'assistant-guide',
-      forceInterruptOnUnsupported: true,
     });
     await storage.close();
   });

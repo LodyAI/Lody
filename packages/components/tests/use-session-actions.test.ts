@@ -1198,6 +1198,16 @@ describe('useSessionActions', () => {
         getSessionCancelRequestMarker(cancelRequest!.id)
       );
       expect(flush).not.toHaveBeenCalled();
+
+      // Older daemon lacking sessionCancelPolicy receives RPC only (no durable Stop marker).
+      metaRepo.setMeta(getMachineRoomId('machine-1'), {
+        protocolCapabilities: { operationInbox: 2 },
+      });
+      await actions.requestSessionCancel(sessionId, 'assistant-legacy', { interrupt: true });
+      expect(control.getState().cancelRequest?.turnId).toBe('assistant-running');
+      expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe(
+        getSessionCancelRequestMarker(cancelRequest!.id)
+      );
     } finally {
       control.dispose();
     }

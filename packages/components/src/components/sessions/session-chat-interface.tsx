@@ -5410,58 +5410,13 @@ export const SessionChatInterface = memo(
       chatStreamRef.current?.anchorMessage(messageId);
     }, []);
 
-    const interruptTurnForFollowUp = useCallback(
-      async (
-        turnId: string,
-        userTurnId: string,
-        source: 'interrupt_and_queue' | 'guide_fallback'
-      ) => {
-        setInputActionState('ready');
-        pendingUserInterruptRef.current = true;
-        const eventPrefix =
-          source === 'guide_fallback'
-            ? 'session/guide_force_interrupt'
-            : 'session/message_interrupt_and_queue';
-        const turnField =
-          source === 'guide_fallback' ? 'expected_turn_id' : 'active_assistant_turn_id';
-        try {
-          await requestSessionCancel(session.id, turnId, { interrupt: true });
-          captureSessionEvent(
-            source === 'guide_fallback' ? `${eventPrefix}_succeeded` : `${eventPrefix}_requested`,
-            { [turnField]: turnId, user_turn_id: userTurnId }
-          );
-        } catch (error) {
-          console.error('Failed to interrupt active turn for follow-up', error);
-          pendingUserInterruptRef.current = false;
-          captureSessionEvent(`${eventPrefix}_failed`, {
-            [turnField]: turnId,
-            user_turn_id: userTurnId,
-            error_name: error instanceof Error ? error.name : typeof error,
-            error_message: getErrorMessage(error),
-          });
-          toast.error(t('sessions.interruptFailed', 'Failed to interrupt current task'), {
-            description: getErrorMessage(error),
-          });
-        }
-      },
-      [captureSessionEvent, requestSessionCancel, session.id, t]
-    );
-
     const guideHistoryEntry = useCallback(
-      async (
-        userTurnId: string,
-        expectedTurnId: string,
-        options?: { forceInterruptOnUnsupported?: boolean }
-      ): Promise<boolean> => {
-        const outcome = await requestSessionSteer(session.id, expectedTurnId, userTurnId, {
+      async (userTurnId: string, expectedTurnId: string): Promise<boolean> => {
+        return await requestSessionSteer(session.id, expectedTurnId, userTurnId, {
           machineId: session.machineId,
         });
-        if (outcome === 'unsupported' && options?.forceInterruptOnUnsupported) {
-          await interruptTurnForFollowUp(expectedTurnId, userTurnId, 'guide_fallback');
-        }
-        return outcome === 'applied';
       },
-      [interruptTurnForFollowUp, requestSessionSteer, session.id, session.machineId]
+      [requestSessionSteer, session.id, session.machineId]
     );
 
     /** One Turn's frozen config, shared across direct dispatch, steer, and queue rows. */
@@ -5607,11 +5562,29 @@ export const SessionChatInterface = memo(
 
           if (delivery.kind === 'dispatch') {
             if (delivery.interruptTurnId && accepted !== 'pending') {
-              await interruptTurnForFollowUp(
-                delivery.interruptTurnId,
-                userTurnId,
-                'interrupt_and_queue'
-              );
+              setInputActionState('ready');
+              pendingUserInterruptRef.current = true;
+              try {
+                await requestSessionCancel(session.id, delivery.interruptTurnId, {
+                  interrupt: true,
+                });
+                captureSessionEvent('session/message_interrupt_and_queue_requested', {
+                  active_assistant_turn_id: delivery.interruptTurnId,
+                  user_turn_id: userTurnId,
+                });
+              } catch (error) {
+                console.error('Failed to interrupt active turn for follow-up', error);
+                pendingUserInterruptRef.current = false;
+                captureSessionEvent('session/message_interrupt_and_queue_failed', {
+                  active_assistant_turn_id: delivery.interruptTurnId,
+                  user_turn_id: userTurnId,
+                  error_name: error instanceof Error ? error.name : typeof error,
+                  error_message: getErrorMessage(error),
+                });
+                toast.error(t('sessions.interruptFailed', 'Failed to interrupt current task'), {
+                  description: getErrorMessage(error),
+                });
+              }
             }
             void requestSessionDispatch(session.id, userTurnId, {
               inputConfig,
@@ -5630,9 +5603,7 @@ export const SessionChatInterface = memo(
               toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
             });
           } else if (delivery.kind === 'guide') {
-            void guideHistoryEntry(userTurnId, delivery.expectedTurnId, {
-              forceInterruptOnUnsupported: delivery.forceInterruptOnUnsupported,
-            })
+            void guideHistoryEntry(userTurnId, delivery.expectedTurnId)
               .then((applied) => {
                 captureSessionEvent('session/message_guide_result', {
                   user_turn_id: userTurnId,
@@ -5668,7 +5639,7 @@ export const SessionChatInterface = memo(
         currentUser,
         guardNewBillableTurn,
         guideHistoryEntry,
-        interruptTurnForFollowUp,
+        requestSessionCancel,
         requestSessionDispatch,
         session.id,
         session.machineId,
@@ -5845,13 +5816,7 @@ export const SessionChatInterface = memo(
 
         if (submitRoute.type === 'guide' && activeAssistantTurnId) {
           const accepted = await enqueueInputBlocks(normalized, {
-            delivery: {
-              kind: 'guide',
-              expectedTurnId: activeAssistantTurnId,
-              ...(submitRoute.forceInterruptOnUnsupported
-                ? { forceInterruptOnUnsupported: true }
-                : {}),
-            },
+            delivery: { kind: 'guide', expectedTurnId: activeAssistantTurnId },
             ...sharedTurnOptions,
           });
           captureSessionEvent(
