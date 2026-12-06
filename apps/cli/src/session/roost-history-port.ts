@@ -28,7 +28,26 @@ export function adaptRoostProjectedMessages(
 }
 
 /** Validated optional fields use undefined for absence; JSON storage omits them. */
-const storageJson = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
+function storageJson(value: unknown): unknown {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (value === null || typeof value !== 'object') return value;
+  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    return storageJson((value as { toJSON(): unknown }).toJSON());
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item === undefined || typeof item === 'function' ? null : storageJson(item)
+    );
+  }
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(
+        ([, item]) => item !== undefined && typeof item !== 'function' && typeof item !== 'symbol'
+      )
+      .map(([key, item]) => [key, storageJson(item)])
+  );
+}
 
 export function encodeRoostContent(value: unknown) {
   return fromApplicationJson(storageJson(value));

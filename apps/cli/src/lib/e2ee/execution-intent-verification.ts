@@ -28,7 +28,10 @@ type LedgerDevice = {
 };
 type LedgerState = {
   readonly devices: ReadonlyMap<string, LedgerDevice>;
-  readonly members: ReadonlyMap<string, { readonly userId: { toBytes(): Uint8Array } }>;
+  readonly members: ReadonlyMap<
+    string,
+    { readonly userId: { toBytes(): Uint8Array }; readonly role?: string }
+  >;
 };
 type OpenedDispatch = {
   readonly args: { sessionId: string; userTurnId: string };
@@ -256,4 +259,57 @@ export function makeVerifiedExecutionIntent(options: {
         ...(derivedFrom?.success ? { derivedFrom: derivedFrom.data } : {}),
       };
     });
+}
+
+export function verifyEncryptedUserPrimaryContent(input: {
+  readonly state: LedgerState;
+  readonly genesis: Bytes.GenesisHash;
+  readonly workspaceId: string;
+  readonly targetMachineId: string;
+  readonly sessionId: string;
+  readonly businessId: string;
+  readonly content: Record<string, unknown>;
+}): boolean {
+  try {
+    if (input.content.role !== 'user') return false;
+    const decoded = decodeE2eeIntentRecord(input.content.e2eeIntent);
+    if (
+      !decoded ||
+      (decoded.kind !== E2EE_INTENT_KIND.memberInput &&
+        decoded.kind !== E2EE_INTENT_KIND.machineInput)
+    ) {
+      return false;
+    }
+    const digest = turnExecutionDigest({
+      inputConfig: input.content.inputConfig,
+      derivedFrom: input.content.derivedFrom,
+      scheduleRun: input.content.scheduleRun,
+    });
+    if (!digest) return false;
+    const ledgerHead = Bytes.recordHash(decoded.ledgerHead);
+    if (Result.isFailure(ledgerHead)) return false;
+    const device = input.state.devices.get(hex(decoded.signerDeviceId));
+    if (!device || device.kind === 'recovery') return false;
+    const member = input.state.members.get(hex(device.membershipId.toBytes()));
+    if (!member || member.role === 'guest') return false;
+    return Result.isSuccess(
+      verifyExecutionIntent(
+        {
+          kind: decoded.kind,
+          genesis: input.genesis,
+          workspaceId: input.workspaceId,
+          targetMachineId: input.targetMachineId,
+          scope: input.sessionId,
+          messageId: input.businessId,
+          contentDigest: Buffer.from(digest, 'hex'),
+          ledgerPosition: decoded.ledgerPosition,
+          ledgerHead: ledgerHead.success,
+        },
+        device.keyBundle.signingPublicKey,
+        decoded.signature
+      )
+    );
+  } catch {
+    return false;
+  }
 }
