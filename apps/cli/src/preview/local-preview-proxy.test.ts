@@ -1,7 +1,7 @@
 import http, { type AddressInfo } from 'node:http';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { Agent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
+import { Agent, fetch as undiciFetch, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { previewTestLookup } from './preview-test-lookup';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -15,6 +15,8 @@ import { verifyPreviewTunnelRoundTrip } from './preview-tunnel-readiness';
 
 const previousDispatcher = getGlobalDispatcher();
 const viewerDispatcher = new Agent({ connect: { lookup: previewTestLookup } });
+const viewerFetch: typeof fetch = (input, init) =>
+  undiciFetch(input, { ...init, dispatcher: viewerDispatcher });
 beforeAll(() => setGlobalDispatcher(viewerDispatcher));
 afterAll(async () => {
   setGlobalDispatcher(previousDispatcher);
@@ -243,7 +245,7 @@ describe('LocalPreviewProxyManager', () => {
       });
       response.end(compressed);
     });
-    const response = await fetch(endpoint.viewerUrl, {
+    const response = await viewerFetch(endpoint.viewerUrl, {
       headers: {
         'accept-encoding': 'gzip, br',
         'if-none-match': '"cached"',
@@ -286,7 +288,7 @@ describe('LocalPreviewProxyManager', () => {
         });
         response.end();
       });
-      const response = await fetch(endpoint.viewerUrl, { method });
+      const response = await viewerFetch(endpoint.viewerUrl, { method });
       expect(upstreamMethod).toBe(method);
       expect(response.status).toBe(status);
       expect(await response.text()).toBe('');
@@ -312,10 +314,10 @@ describe('LocalPreviewProxyManager', () => {
       { maxRequestBodyBytes: 3 }
     );
     const bytes = Buffer.from([0, 128, 255]);
-    const accepted = await fetch(endpoint.viewerUrl, { method: 'POST', body: bytes });
+    const accepted = await viewerFetch(endpoint.viewerUrl, { method: 'POST', body: bytes });
     expect(accepted.status).toBe(200);
     expect(Buffer.from(await accepted.arrayBuffer())).toEqual(bytes);
-    const rejected = await fetch(endpoint.viewerUrl, {
+    const rejected = await viewerFetch(endpoint.viewerUrl, {
       method: 'POST',
       body: Buffer.from([0, 128, 255, 1]),
     });
@@ -346,7 +348,7 @@ describe('LocalPreviewProxyManager', () => {
       },
       { maxResponseBodyBytes: 3 }
     );
-    const response = await fetch(endpoint.viewerUrl);
+    const response = await viewerFetch(endpoint.viewerUrl);
     const reader = response.body?.getReader();
     if (!reader) throw new Error('Missing streaming body');
     const first = await reader.read();
@@ -446,7 +448,7 @@ describe('LocalPreviewProxyManager', () => {
       undefined,
     ]) {
       const headers = origin ? { origin } : {};
-      const response = await fetch(endpoint.viewerUrl, { method: 'POST', headers });
+      const response = await viewerFetch(endpoint.viewerUrl, { method: 'POST', headers });
       expect(response.status, origin).toBe(origin === viewerOrigin ? 200 : 403);
       expect(await response.json()).toEqual({
         origin: origin === viewerOrigin ? localOrigin : (origin ?? null),
@@ -486,27 +488,27 @@ describe('LocalPreviewProxyManager', () => {
       '/@tanstack-start/styles.css?routes=__root__%2C%2F',
       endpoint.viewerUrl
     );
-    const lockedAssetResponse = await fetch(assetUrl, {
+    const lockedAssetResponse = await viewerFetch(assetUrl, {
       headers: {
         referer: new URL('/src/main.tsx', endpoint.viewerUrl).toString(),
       },
     });
     expect(lockedAssetResponse.status).toBe(403);
 
-    const response = await fetch(endpoint.viewerUrl);
+    const response = await viewerFetch(endpoint.viewerUrl);
     const html = await response.text();
     expect(response.status).toBe(200);
     expect(html).toContain('data-lody-visual-annotation-runtime="true"');
     expect(html).toContain('window.__lodyVisualCommentInspector');
 
-    const unauthenticatedAssetResponse = await fetch(assetUrl);
+    const unauthenticatedAssetResponse = await viewerFetch(assetUrl);
     expect(unauthenticatedAssetResponse.status).toBe(403);
 
     const referer = new URL(endpoint.viewerUrl);
     referer.pathname = '/DownloadPage.vue';
     referer.search = `?vue&type=style&index=0&lang.css&${referer.search.slice(1)}`;
     referer.hash = 'section';
-    const refererAuthorizedAssetResponse = await fetch(assetUrl, {
+    const refererAuthorizedAssetResponse = await viewerFetch(assetUrl, {
       headers: {
         referer: referer.href,
       },
@@ -527,7 +529,7 @@ describe('LocalPreviewProxyManager', () => {
     ).resolves.toBeUndefined();
 
     const reactRefreshUrl = new URL('/@react-refresh', endpoint.viewerUrl);
-    const moduleChainAssetResponse = await fetch(reactRefreshUrl, {
+    const moduleChainAssetResponse = await viewerFetch(reactRefreshUrl, {
       headers: {
         referer: new URL('/src/main.tsx', endpoint.viewerUrl).toString(),
       },
@@ -535,7 +537,7 @@ describe('LocalPreviewProxyManager', () => {
     expect(moduleChainAssetResponse.status).toBe(403);
     const cookie = response.headers.get('set-cookie')?.split(';')[0];
     expect(cookie).toBeTruthy();
-    const cookieAuthorizedAsset = await fetch(reactRefreshUrl, {
+    const cookieAuthorizedAsset = await viewerFetch(reactRefreshUrl, {
       headers: { cookie: cookie ?? '' },
     });
     expect(cookieAuthorizedAsset.status).toBe(200);
@@ -545,14 +547,14 @@ describe('LocalPreviewProxyManager', () => {
       '/DownloadPage.vue?vue&type=style&index=0&lang.css',
       endpoint.viewerUrl
     );
-    const viteStyleResponse = await fetch(viteStyleUrl, {
+    const viteStyleResponse = await viewerFetch(viteStyleUrl, {
       headers: { referer: endpoint.viewerUrl },
     });
     expect(viteStyleResponse.status).toBe(200);
     expect(await viteStyleResponse.text()).toContain('.download');
     expect(requestUrls).toContain('/DownloadPage.vue?vue&type=style&index=0&lang.css');
 
-    const crossSiteAssetResponse = await fetch(reactRefreshUrl, {
+    const crossSiteAssetResponse = await viewerFetch(reactRefreshUrl, {
       headers: {
         referer: 'https://attacker.example/app',
       },
@@ -560,7 +562,7 @@ describe('LocalPreviewProxyManager', () => {
     expect(crossSiteAssetResponse.status).toBe(403);
 
     await manager.release('session-preview-proxy' as SessionId, endpoint.endpointId);
-    await expect(fetch(endpoint.viewerUrl)).rejects.toThrow();
+    await expect(viewerFetch(endpoint.viewerUrl)).rejects.toThrow();
   });
 
   it('keeps module requests authenticated for two loopback previews sharing a cookie jar', async () => {
@@ -575,7 +577,7 @@ describe('LocalPreviewProxyManager', () => {
     for (const sessionId of ['first-preview', 'second-preview']) {
       const endpoint = await manager.acquire({ sessionId: sessionId as SessionId, target });
       endpoints.push(endpoint);
-      const page = await fetch(endpoint.viewerUrl);
+      const page = await viewerFetch(endpoint.viewerUrl);
       expect(page.status).toBe(200);
       await page.text();
       const setCookie = page.headers.get('set-cookie') ?? '';
@@ -590,10 +592,10 @@ describe('LocalPreviewProxyManager', () => {
     for (const endpoint of endpoints) {
       const resource = new URL('/@react-refresh', endpoint.viewerUrl);
       const referer = new URL('/src/nested-module.js', endpoint.viewerUrl).href;
-      const response = await fetch(resource, { headers: { cookie, referer } });
+      const response = await viewerFetch(resource, { headers: { cookie, referer } });
       expect(response.status).toBe(200);
       expect(await response.text()).toContain('RefreshRuntime');
-      const denied = await fetch(resource, { headers: { referer } });
+      const denied = await viewerFetch(resource, { headers: { referer } });
       expect(denied.status).toBe(403);
       await denied.text();
       // Another endpoint's cookie cannot authenticate this listener.
@@ -602,7 +604,7 @@ describe('LocalPreviewProxyManager', () => {
         .filter(([, value]) => value !== ownToken)
         .map(([name, value]) => `${name}=${value}`)
         .join('; ');
-      const crossed = await fetch(resource, { headers: { cookie: foreignCookies, referer } });
+      const crossed = await viewerFetch(resource, { headers: { cookie: foreignCookies, referer } });
       expect(crossed.status).toBe(403);
       await crossed.text();
     }
@@ -636,7 +638,7 @@ describe('LocalPreviewProxyManager', () => {
     });
 
     await manager.release(sessionId, first.endpointId);
-    await expect(fetch(second.viewerUrl)).rejects.toThrow();
+    await expect(viewerFetch(second.viewerUrl)).rejects.toThrow();
   });
 
   it('isolates application cookies across endpoints and forwards them over HTTP and WebSocket', async () => {
@@ -692,7 +694,7 @@ describe('LocalPreviewProxyManager', () => {
     );
     const jars: string[][] = [];
     for (const endpoint of endpoints) {
-      const response = await fetch(endpoint.viewerUrl);
+      const response = await viewerFetch(endpoint.viewerUrl);
       expect(response.headers.get('content-security-policy')).toBe("default-src 'self'");
       const cookies = response.headers.getSetCookie();
       expect(cookies).toHaveLength(3);
@@ -711,10 +713,10 @@ describe('LocalPreviewProxyManager', () => {
     const allCookies = jars.flat().join('; ');
     for (const [index, endpoint] of endpoints.entries()) {
       const url = new URL('/asset.js', endpoint.viewerUrl);
-      const response = await fetch(url, { headers: { cookie: allCookies } });
+      const response = await viewerFetch(url, { headers: { cookie: allCookies } });
       expect(response.status).toBe(200);
       expect(await response.text()).toBe(`session=${index === 0 ? 'one' : 'two'}; other=value`);
-      const foreign = await fetch(url, {
+      const foreign = await viewerFetch(url, {
         method: 'POST',
         headers: { cookie: allCookies, origin: 'https://foreign.example' },
       });
@@ -748,19 +750,19 @@ describe('LocalPreviewProxyManager', () => {
     managers.push(manager);
     const sessionId = 'reopened-preview' as SessionId;
     const first = await manager.acquire({ sessionId, target });
-    const firstPage = await fetch(first.viewerUrl);
+    const firstPage = await viewerFetch(first.viewerUrl);
     const firstCookies = firstPage.headers.getSetCookie().map((value) => value.split(';')[0] ?? '');
     await firstPage.text();
     await manager.release(sessionId, first.endpointId);
     const second = await manager.acquire({ sessionId, target });
     expect(second.endpointId).not.toBe(first.endpointId);
     expect(new URL(second.viewerUrl).hostname).toBe(new URL(first.viewerUrl).hostname);
-    const oldTokenRequest = await fetch(new URL('/asset', second.viewerUrl), {
+    const oldTokenRequest = await viewerFetch(new URL('/asset', second.viewerUrl), {
       headers: { cookie: firstCookies.join('; ') },
     });
     expect(oldTokenRequest.status).toBe(403);
     await oldTokenRequest.text();
-    const secondPage = await fetch(second.viewerUrl);
+    const secondPage = await viewerFetch(second.viewerUrl);
     const secondCookies = secondPage.headers
       .getSetCookie()
       .map((value) => value.split(';')[0] ?? '');
@@ -771,7 +773,7 @@ describe('LocalPreviewProxyManager', () => {
     expect(secondCookies[1]).not.toEqual(firstCookies[1]);
     const forwarded: Array<string | undefined> = [];
     server.prependListener('request', (request) => forwarded.push(request.headers.cookie));
-    const response = await fetch(new URL('/asset', second.viewerUrl), {
+    const response = await viewerFetch(new URL('/asset', second.viewerUrl), {
       headers: { cookie: `${firstCookies[0]}; ${secondCookies[1]}` },
     });
     expect(response.status).toBe(200);
@@ -787,7 +789,7 @@ describe('LocalPreviewProxyManager', () => {
       otherResponse.setHeader('set-cookie', 'session=other; Path=/');
     });
     const otherEndpoint = await manager.acquire({ sessionId, target: other.target });
-    const otherPage = await fetch(otherEndpoint.viewerUrl);
+    const otherPage = await viewerFetch(otherEndpoint.viewerUrl);
     expect(otherPage.headers.getSetCookie()[0]?.split('=')[0]).not.toEqual(
       firstCookies[0]?.split('=')[0]
     );
@@ -810,14 +812,14 @@ describe('LocalPreviewProxyManager', () => {
     const manager = new LocalPreviewProxyManager({ logger: createLogger() });
     managers.push(manager);
     const endpoint = await manager.acquire({ sessionId: 'large-cookie-jar' as SessionId, target });
-    const page = await fetch(endpoint.viewerUrl);
+    const page = await viewerFetch(endpoint.viewerUrl);
     const cookies = page.headers.getSetCookie().map((value) => value.split(';')[0] ?? '');
     await page.text();
     const staleCookies = Array.from(
       { length: 180 },
       (_, index) => `lody_app_old${index}_session=${'x'.repeat(3500)}`
     ).join('; ');
-    const response = await fetch(new URL('/asset', endpoint.viewerUrl), {
+    const response = await viewerFetch(new URL('/asset', endpoint.viewerUrl), {
       headers: { cookie: `${staleCookies}; ${cookies.join('; ')}` },
     });
     expect(response.status).toBe(200);
@@ -835,7 +837,7 @@ describe('LocalPreviewProxyManager', () => {
     socket.terminate();
     expect(received).toEqual([undefined, 'session=active', 'session=active']);
     wsServer.close();
-    const tooLarge = await fetch(endpoint.viewerUrl, {
+    const tooLarge = await viewerFetch(endpoint.viewerUrl, {
       headers: { cookie: `oversized=${'x'.repeat(1024 * 1024)}` },
     });
     expect(tooLarge.status).toBe(431);
@@ -867,12 +869,12 @@ describe('LocalPreviewProxyManager', () => {
     expect(bound).toBe('EADDRINUSE');
     const ipv6 = new URL(endpoint.viewerUrl);
     ipv6.hostname = '[::1]';
-    const response = await fetch(ipv6);
+    const response = await viewerFetch(ipv6);
     expect(response.status).toBe(200);
     await response.text();
     const denied = new URL(ipv6);
     denied.search = '';
-    expect((await fetch(denied)).status).toBe(403);
+    expect((await viewerFetch(denied)).status).toBe(403);
     const socketUrl = new URL(ipv6);
     socketUrl.protocol = 'ws:';
     socketUrl.pathname = '/socket';
@@ -884,10 +886,10 @@ describe('LocalPreviewProxyManager', () => {
     const closed = observeClose(socket);
     await manager.release(sessionId, endpoint.endpointId);
     await closed;
-    await expect(fetch(ipv6)).rejects.toThrow();
+    await expect(viewerFetch(ipv6)).rejects.toThrow();
     const ipv4 = new URL(ipv6);
     ipv4.hostname = '127.0.0.1';
-    await expect(fetch(ipv4)).rejects.toThrow();
+    await expect(viewerFetch(ipv4)).rejects.toThrow();
   });
 
   it('retries on an occupied IPv6 port before publishing the local viewer', async () => {
@@ -923,8 +925,8 @@ describe('LocalPreviewProxyManager', () => {
     expect(boundIPv4Ports[0]).toBe(address.port);
     expect(boundIPv4Ports.at(-1)).toBe(Number(new URL(endpoint.viewerUrl).port));
     expect(Number(new URL(endpoint.viewerUrl).port)).not.toBe(address.port);
-    expect((await fetch(endpoint.viewerUrl)).status).toBe(200);
-    const original = await fetch(`http://[::1]:${address.port}/`);
+    expect((await viewerFetch(endpoint.viewerUrl)).status).toBe(200);
+    const original = await viewerFetch(`http://[::1]:${address.port}/`);
     expect(await original.text()).toBe('unrelated');
   });
 
@@ -946,9 +948,9 @@ describe('LocalPreviewProxyManager', () => {
       const endpoint = await manager.acquire({ sessionId, target: upstream.target });
       const ipv4 = new URL(endpoint.viewerUrl);
       ipv4.hostname = '127.0.0.1';
-      expect((await fetch(ipv4)).status).toBe(200);
+      expect((await viewerFetch(ipv4)).status).toBe(200);
       await manager.release(sessionId, endpoint.endpointId);
-      await expect(fetch(ipv4)).rejects.toThrow();
+      await expect(viewerFetch(ipv4)).rejects.toThrow();
     }
   );
 
@@ -978,7 +980,7 @@ describe('LocalPreviewProxyManager', () => {
     await new Promise<void>((resolve) => probe.close(() => resolve()));
     failIPv6 = false;
     const endpoint = await manager.acquire({ sessionId, target: upstream.target });
-    expect((await fetch(endpoint.viewerUrl)).status).toBe(200);
+    expect((await viewerFetch(endpoint.viewerUrl)).status).toBe(200);
   });
 
   it('bounds repeated IPv6 port conflicts and releases each IPv4 reservation', async () => {
@@ -1027,13 +1029,16 @@ describe('LocalPreviewProxyManager', () => {
       remote: true,
     });
     const viewer = manager.bindViewerOrigin(sessionId, 'https://test-preview.trycloudflare.com');
-    const redirect = await fetch(endpoint.viewerUrl, { redirect: 'manual' });
+    const redirect = await viewerFetch(endpoint.viewerUrl, { redirect: 'manual' });
     expect(redirect.status).toBe(302);
     const location = new URL(redirect.headers.get('location')!);
     expect(location.origin).toBe(new URL(viewer.viewerUrl).origin);
-    const asset = await fetch(new URL(location.pathname + location.search, endpoint.viewerUrl), {
-      headers: { referer: viewer.viewerUrl },
-    });
+    const asset = await viewerFetch(
+      new URL(location.pathname + location.search, endpoint.viewerUrl),
+      {
+        headers: { referer: viewer.viewerUrl },
+      }
+    );
     expect(asset.status).toBe(200);
     expect(await asset.text()).toBe('export default 42');
   });
@@ -1048,7 +1053,7 @@ describe('LocalPreviewProxyManager', () => {
       sessionId: 'session-preview-external-redirect' as SessionId,
       target: { ...target, path: '/external-redirect' },
     });
-    const response = await fetch(endpoint.viewerUrl, { redirect: 'manual' });
+    const response = await viewerFetch(endpoint.viewerUrl, { redirect: 'manual' });
 
     expect(response.status).toBe(502);
     expect(await response.text()).toContain('Preview proxy error');
@@ -1071,7 +1076,7 @@ describe('LocalPreviewProxyManager', () => {
       sessionId,
       'https://test-preview.trycloudflare.com'
     );
-    const response = await fetch(remoteEndpoint.viewerUrl);
+    const response = await viewerFetch(remoteEndpoint.viewerUrl);
     expect(response.status).toBe(200);
     await response.text();
     expect(response.headers.get('set-cookie')).toContain('Secure; SameSite=None; Partitioned');
@@ -1088,21 +1093,21 @@ describe('LocalPreviewProxyManager', () => {
       { referer: localEndpoint.viewerUrl },
       { cookie: 'lody_preview=%ZZ' },
     ]) {
-      const denied = await fetch(bare, { headers });
+      const denied = await viewerFetch(bare, { headers });
       expect(denied.status).toBe(403);
       await denied.text();
     }
     const crossed = new URL(remoteEndpoint.viewerUrl);
     crossed.search = new URL(localEndpoint.viewerUrl).search;
-    expect((await fetch(crossed)).status).toBe(403);
+    expect((await viewerFetch(crossed)).status).toBe(403);
     expect(requestUrls).toEqual(['/']);
-    const asset = await fetch(new URL('/asset.js', remoteEndpoint.viewerUrl), {
+    const asset = await viewerFetch(new URL('/asset.js', remoteEndpoint.viewerUrl), {
       headers: { referer: publicEndpoint.viewerUrl },
     });
     expect(asset.status).toBe(200);
     await asset.text();
     await remote.closeSession(sessionId, 'revoked');
-    const stillLocal = await fetch(localEndpoint.viewerUrl);
+    const stillLocal = await viewerFetch(localEndpoint.viewerUrl);
     expect(stillLocal.status).toBe(200);
     await stillLocal.text();
   });
@@ -1129,7 +1134,7 @@ describe('LocalPreviewProxyManager', () => {
       sessionId: 'session-streaming' as SessionId,
       target: { protocol: 'http', host: '127.0.0.1', port: address.port },
     });
-    const response = await fetch(endpoint.viewerUrl);
+    const response = await viewerFetch(endpoint.viewerUrl);
     const reader = response.body?.getReader();
     if (!reader) throw new Error('Missing streaming response');
     const first = await reader.read();
@@ -1239,7 +1244,7 @@ describe('LocalPreviewProxyManager WebSocket close forwarding', () => {
       sessionId: 'session-ws-auth' as SessionId,
       target: upstream.target,
     });
-    const page = await fetch(endpoint.viewerUrl);
+    const page = await viewerFetch(endpoint.viewerUrl);
     expect(page.status).toBe(200);
     await page.text();
     const address = new URL(endpoint.viewerUrl);

@@ -42,6 +42,8 @@ vi.mock('./preview-tunnel-readiness', async (original) => ({
 
 const previousViewerDispatcher = getGlobalDispatcher();
 const viewerDispatcher = new Agent({ connect: { lookup: previewTestLookup } });
+const viewerFetch: typeof fetch = (input, init) =>
+  directFetch(input, { ...init, dispatcher: viewerDispatcher });
 beforeAll(() => setGlobalDispatcher(viewerDispatcher));
 afterAll(async () => {
   setGlobalDispatcher(previousViewerDispatcher);
@@ -467,7 +469,9 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     expect(revoked.success).toBe(true);
     expect(state().connection?.status).toBe('closed');
     await expect(fetch(proxyOrigin)).rejects.toThrow();
-    expect(await (await fetch(local.endpoint?.viewerUrl ?? '')).text()).toBe('development server');
+    expect(await (await viewerFetch(local.endpoint?.viewerUrl ?? '')).text()).toBe(
+      'development server'
+    );
     expect(await (await fetch(`http://127.0.0.1:${port}`)).text()).toBe('development server');
   });
 
@@ -606,7 +610,9 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     expect(observed.connection?.error?.message).toContain('Public route disconnected');
     expect(observed.connection?.publicUrl).toBeUndefined();
     await expect(fetch(proxyOrigin)).rejects.toThrow();
-    expect(await (await fetch(local.endpoint?.viewerUrl ?? '')).text()).toBe('development server');
+    expect(await (await viewerFetch(local.endpoint?.viewerUrl ?? '')).text()).toBe(
+      'development server'
+    );
     const restored = await service.createPreview({ ...request, restart: true });
     expect(restored.connection?.status).toBe('active');
     expect(restored.connection?.endpointId).not.toBe(created.connection?.endpointId);
@@ -715,7 +721,9 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     });
     expect(normalRevoke.success).toBe(true);
     expect(stopTargetProcess).not.toHaveBeenCalled();
-    expect(await (await fetch(local.endpoint?.viewerUrl ?? '')).text()).toBe('development server');
+    expect(await (await viewerFetch(local.endpoint?.viewerUrl ?? '')).text()).toBe(
+      'development server'
+    );
 
     // Explicit stopProcess closes local proxy too and stops the exact validated loopback target.
     const fullRevoke = await service.revokePreview({
@@ -729,7 +737,7 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     expect(stopTargetProcess).toHaveBeenCalledWith(
       expect.objectContaining({ protocol: 'http', host: '127.0.0.1', port })
     );
-    await expect(fetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
+    await expect(viewerFetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
   });
 
   it('allows authorized team members to remotely view and manage previews while enforcing resolved localProjectId and denying unauthorized members', async () => {
