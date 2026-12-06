@@ -9,6 +9,7 @@ export type BuiltinPathLauncherId =
   | 'zed'
   | 'sublime'
   | 'warp'
+  | 'ghostty'
   | 'delta'
   | 'xcode';
 export type CustomPathLauncher = { id: string; label: string; commandTemplate: string };
@@ -308,6 +309,21 @@ export function buildPathLauncherLaunchInput(
       kind: 'command',
       command: { command: '/usr/bin/xed', args: [targetPath] },
       fallbackCommands: [{ command: 'xed', args: [targetPath] }],
+      targetPath,
+      label: launcher.label,
+    };
+  }
+
+  if (launcher.id === 'ghostty') {
+    const directory =
+      targetKind === 'file' ? targetPath.slice(0, targetPath.lastIndexOf('/')) || '/' : targetPath;
+    const workingDirectory = `--working-directory=${directory}`;
+    return {
+      kind: 'command',
+      command:
+        platform === 'darwin'
+          ? { command: '/usr/bin/open', args: ['-a', 'Ghostty', '-n', '--args', workingDirectory] }
+          : { command: 'ghostty', args: [workingDirectory] },
       targetPath,
       label: launcher.label,
     };

@@ -57,6 +57,13 @@ export const BUILTIN_PATH_LAUNCHERS: readonly BuiltinPathLauncher[] = [
   { kind: 'builtin', id: 'zed', label: 'Zed', requiresElectron: true },
   { kind: 'builtin', id: 'sublime', label: 'Sublime Text', requiresElectron: true },
   { kind: 'builtin', id: 'warp', label: 'Warp', requiresElectron: true },
+  {
+    kind: 'builtin',
+    id: 'ghostty',
+    label: 'Ghostty',
+    platforms: ['darwin', 'linux'],
+    requiresElectron: true,
+  },
   { kind: 'builtin', id: 'delta', label: 'Delta', requiresElectron: true },
   {
     kind: 'builtin',
