@@ -4,9 +4,9 @@ import { LodyHistory, toApplicationJson } from '@loro-dev/roost/lody-history';
 import { ExplicitSync, type WorkScope } from '@loro-dev/roost/sync';
 import type { WorkspaceId } from '@lody/shared';
 
-import { ROOST_HISTORY_REPLICA_DB_PREFIX } from './db-names';
+import { ROOST_HISTORY_REPLICA_DB_PREFIX, encryptedRoostReplicaDbName } from './db-names';
 
-export { ROOST_HISTORY_REPLICA_DB_PREFIX };
+export { ROOST_HISTORY_REPLICA_DB_PREFIX, encryptedRoostReplicaDbName };
 const ROOST_DEVICE_IDENTITY_STORAGE_KEY = 'lody:roost-device-identity-v1';
 
 export const EXPLICIT_CURSOR_TABLE = 'lody_streams_explicit_cursor_v1';
@@ -109,6 +109,9 @@ export type OpenedLocalReplica = {
   readonly history: LodyHistory;
   readonly explicitSync: ExplicitSync;
   readonly scope: WorkScope;
+  readonly bucketId: string;
+  readonly encrypted: boolean;
+  readonly localOwnerHex: string;
   readonly remoteId: Uint8Array;
   readonly physicalStreamId: string;
 };
