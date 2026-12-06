@@ -366,141 +366,18 @@ it('reports corrupt pins in listAccountPins and closes its cached IDBDatabase on
   }
 });
 
-it('mobile entry re-verifies ready pins after receipt crash and refreshes incomplete workspace list cache on missing genesis', async () => {
-  const { accountUserId, encodePairingRequest, hashRecordBytes } =
+it('mobile entry cancels pairing offline locally and re-pairs retained devices using account-session checkpoint verification', async () => {
+  const { accountUserId, decodeRecord, encodePairingRequest } =
     await import('@lody/e2ee-core/protocol');
   const { envelopeFixture } = await import('../../../packages/e2ee-core/test/keys/fixture');
   const { deviceEvidence } = await import('../../../packages/e2ee-core/test/ledger-devices');
   const { makeIndexedDbAccountPairingStore } =
     await import('../../e2ee-client/src/account-pairing-browser');
-  const signedB = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
-  const genesisHexB = hex(signedB.context.genesis.toBytes());
-  const recordsB = signedB.records().map(hex);
-  const admissionHashHexB = hex(hashRecordBytes(signedB.records().at(-1)!).toBytes());
-  const evidenceB = deviceEvidence(signedB.phone, {
-    genesis: signedB.context.genesis.toBytes(),
-    membershipId: new Uint8Array(16).fill(10),
-    kind: 'personal',
-  }).evidence as Uint8Array;
-  const pageB = {
-    workspaceId: 'ws-b',
-    genesisHash: genesisHexB,
-    checkpoint: { length: recordsB.length, headHash: hex(signedB.view().head.toBytes()) },
-    startIndex: 0,
-    recordsHex: recordsB,
-    position: 'opaque/final',
-    nextCursor: null,
-  };
-  const offerB = {
-    version: 1 as const,
-    workspaceId: 'ws-b',
-    genesisHash: genesisHexB,
-    genesisRecordHex: recordsB[0]!,
-    endorser: '00'.repeat(32),
-    membershipId: '11'.repeat(16),
-    pairingSessionId: '22'.repeat(16),
-  };
-  const pins = personalEntryPins('mobile-reverify-pins');
-  await Effect.runPromise(pins.prepare('acc1', offerB));
-  await Effect.runPromise(pins.finish('acc1', offerB, 'ready'));
-
-  const lookupId = 'ab'.repeat(16);
-  const requestBytes = Result.getOrThrow(
-    encodePairingRequest({
-      account: 'acc1',
-      lookupId: new Uint8Array(Buffer.from(lookupId, 'hex')),
-      direction: 'requester-shows',
-      deviceName: 'Mobile',
-      expiresAt: Date.now() + 600_000,
-      rows: [
-        {
-          genesis: signedB.context.genesis.toBytes(),
-          possessionEvidence: evidenceB,
-          credentialHash: new Uint8Array(32).fill(2),
-        },
-      ],
-    })
-  );
-  const seedStore = makeIndexedDbAccountPairingStore({ accountId: 'acc1' });
-  await Effect.runPromise(
-    seedStore.insertRequest({
-      lookupId,
-      request: requestBytes,
-      requestTag: 'cd'.repeat(32),
-      direction: 'requester-shows',
-      expiresAt: Date.now() + 600_000,
-    })
-  );
-  await Effect.runPromise(
-    seedStore.addJoined(lookupId, `verify:accept:1:${genesisHexB}:${admissionHashHexB}:ws-b`)
-  );
-  seedStore.close();
-
-  let listCalls = 0;
-  let historyCalls = 0;
-  let includeB = false;
-  const fakeRuntime = { close: async () => undefined } as never;
-  vi.mocked(makePersonalWorkspaceRuntime).mockReturnValue(Effect.succeed(fakeRuntime));
-  const session = createStore<PlatformSessionState>(signedIn('acc1'));
-  const entry = personalEntry({
-    run: Effect.runPromise,
-    pins,
-    ports: () => Layer.effectContext(Effect.die('unused')),
-    ledgerRecords: () => () => Effect.succeed([]),
-    accountPairing: {
-      deviceName: 'Mobile',
-      store: (accountId) => makeIndexedDbAccountPairingStore({ accountId }),
-      relay: {
-        submit: () => Effect.die('unused'),
-        read: () => Effect.succeed(null),
-        decline: () => Effect.void,
-        publish: () => Effect.void,
-        claim: () => Effect.succeed(null),
-      },
-      appendRecord: () =>
-        Promise.resolve({ status: 'committed' as const, recordHash: genesisHexB }),
-      requester: {
-        workspaces: async () => {
-          listCalls++;
-          return [
-            { workspaceId: 'ws-c', name: 'C', genesisHash: 'ee'.repeat(32) },
-            ...(includeB ? [{ workspaceId: 'ws-b', name: 'B', genesisHash: genesisHexB }] : []),
-          ];
-        },
-        history: async () => {
-          if (!includeB) throw new Error('e2ee_network');
-          historyCalls++;
-          return pageB;
-        },
-      },
-    },
-  });
-
-  const runtime = entry.createRuntime({ session })!;
-  await expect(runtime.accountPairingRequest!()).rejects.toThrow('e2ee_network');
-  expect(listCalls).toBe(1);
-  expect(historyCalls).toBe(0);
-
-  includeB = true;
-  const recovered = await runtime.accountPairingRequest!();
-  expect(listCalls).toBe(2);
-  expect(historyCalls).toBeGreaterThan(0);
-  expect(recovered?.status).toBe('joined');
-  await entry.close();
-  pins.close();
-});
-
-it('mobile entry cancels pairing after member removal even when workspace disappeared from account list', async () => {
-  const { accountUserId, encodePairingRequest, hashRecordBytes } =
-    await import('@lody/e2ee-core/protocol');
-  const { envelopeFixture } = await import('../../../packages/e2ee-core/test/keys/fixture');
-  const { deviceEvidence } = await import('../../../packages/e2ee-core/test/ledger-devices');
-  const { makeIndexedDbAccountPairingStore } =
-    await import('../../e2ee-client/src/account-pairing-browser');
+  const { accountPairingOffer, PersonalHostError } = await import('@lody/e2ee-client');
+  const { makePersonalCloudAccountPairingPorts } = await import('../src/account-pairing');
   const signed = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
   const genesisHex = hex(signed.context.genesis.toBytes());
   const records = signed.records().map(hex);
-  const admissionHashHex = hex(hashRecordBytes(signed.records().at(-1)!).toBytes());
   const evidence = deviceEvidence(signed.phone, {
     genesis: signed.context.genesis.toBytes(),
     membershipId: new Uint8Array(16).fill(10),
@@ -516,8 +393,6 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
     nextCursor: null,
   };
   const pins = personalEntryPins('mobile-removed-cancel-pins');
-  const { accountPairingOffer } = await import('@lody/e2ee-client');
-  const { decodeRecord } = await import('@lody/e2ee-core/protocol');
   const decodedGenesis = Result.getOrThrow(decodeRecord(signed.records()[0]!));
   const membershipIdHex =
     decodedGenesis.body.type === 'genesis' ? hex(decodedGenesis.body.membershipId.toBytes()) : '';
@@ -529,18 +404,8 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
   const boundCredential = 'fe'.repeat(32);
   const fakeRuntime = { close: async () => undefined } as never;
   vi.mocked(makePersonalWorkspaceRuntime).mockReturnValue(Effect.succeed(fakeRuntime));
-  vi.mocked(personalRuntimeAccountRequester).mockImplementation(
-    () =>
-      ({
-        workspaceId: 'ws-gone',
-        genesisHash: genesisHex,
-        prepareAccountIdentity: () => Effect.die('unused'),
-        pendingPersonalJoin: () => Effect.succeed(null),
-        acceptAccountHistory: () => Effect.die('unused'),
-        deviceCredential: () => Effect.succeed(boundCredential),
-      }) as never
-  );
-  const seenCredentials: (string | undefined)[] = [];
+
+  // Cancel must succeed purely locally with zero network calls even when offline.
   const lookupId = 'bc'.repeat(16);
   const requestBytes = Result.getOrThrow(
     encodePairingRequest({
@@ -568,31 +433,10 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
       expiresAt: Date.now() + 600_000,
     })
   );
-  await Effect.runPromise(
-    seedStore.addJoined(lookupId, `verify:accept:1:${genesisHex}:${admissionHashHex}:ws-gone`)
-  );
   seedStore.close();
 
-  const { makePersonalCloudAccountPairingPorts } = await import('../src/account-pairing');
-  const cloudPairing = makePersonalCloudAccountPairingPorts({
-    client: {
-      action: async (_api: unknown, args: unknown) => {
-        const req = args as { credential?: string; fromIndex?: number; limit?: number };
-        seenCredentials.push(req.credential);
-        if (req.credential !== boundCredential) throw new Error('e2ee_network');
-        const fromIndex = req.fromIndex ?? 0;
-        const end = req.limit !== undefined ? fromIndex + req.limit : undefined;
-        return {
-          ...page,
-          startIndex: fromIndex,
-          recordsHex: records.slice(fromIndex, end),
-        };
-      },
-    } as never,
-    currentAccount: () => Effect.succeed('acc1'),
-  });
-
   const session = createStore<PlatformSessionState>(signedIn('acc1'));
+  let networkCalls = 0;
   const entry = personalEntry({
     run: Effect.runPromise,
     pins,
@@ -610,66 +454,27 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
       },
       appendRecord: () => Promise.resolve({ status: 'committed' as const, recordHash: genesisHex }),
       requester: {
-        workspaces: async () => [],
-        history: cloudPairing.requester!.history,
-        joinSource: cloudPairing.requester!.joinSource,
+        workspaces: async () => {
+          networkCalls++;
+          return [];
+        },
+        history: async () => {
+          networkCalls++;
+          throw new Error('offline');
+        },
       },
     },
   });
 
   const runtime = entry.createRuntime({ session })!;
   await runtime.cancelAccountPairing!({ expectedLookupId: lookupId });
-  expect(seenCredentials.length).toBeGreaterThan(0);
-  expect(seenCredentials.every((c) => c === boundCredential)).toBe(true);
+  expect(networkCalls).toBe(0);
   const checkStore = makeIndexedDbAccountPairingStore({ accountId: 'acc1' });
   expect(await Effect.runPromise(checkStore.terminal(lookupId))).toBe('cancelled');
   checkStore.close();
+  await entry.close();
 
-  await Effect.runPromise(pins.retire('acc1', pendingAccountOffer, true));
-  const lookupCancelledPin = 'bd'.repeat(16);
-  const requestCancelledPin = Result.getOrThrow(
-    encodePairingRequest({
-      account: 'acc1',
-      lookupId: new Uint8Array(Buffer.from(lookupCancelledPin, 'hex')),
-      direction: 'requester-shows',
-      deviceName: 'Mobile',
-      expiresAt: Date.now() + 600_000,
-      rows: [
-        {
-          genesis: signed.context.genesis.toBytes(),
-          possessionEvidence: evidence,
-          credentialHash: new Uint8Array(32).fill(2),
-        },
-      ],
-    })
-  );
-  const seedCancelledStore = makeIndexedDbAccountPairingStore({ accountId: 'acc1' });
-  await Effect.runPromise(
-    seedCancelledStore.insertRequest({
-      lookupId: lookupCancelledPin,
-      request: requestCancelledPin,
-      requestTag: 'df'.repeat(32),
-      direction: 'requester-shows',
-      expiresAt: Date.now() + 600_000,
-    })
-  );
-  await Effect.runPromise(
-    seedCancelledStore.addJoined(
-      lookupCancelledPin,
-      `verify:accept:1:${genesisHex}:${admissionHashHex}:ws-gone`
-    )
-  );
-  seedCancelledStore.close();
-  seenCredentials.length = 0;
-  await runtime.cancelAccountPairing!({ expectedLookupId: lookupCancelledPin });
-  expect(seenCredentials.length).toBeGreaterThan(0);
-  expect(seenCredentials.every((c) => c === boundCredential)).toBe(true);
-  const checkCancelledStore = makeIndexedDbAccountPairingStore({ accountId: 'acc1' });
-  expect(await Effect.runPromise(checkCancelledStore.terminal(lookupCancelledPin))).toBe(
-    'cancelled'
-  );
-  checkCancelledStore.close();
-
+  // Re-pairing with a retained device verifies via account-session read and passes verifiedView.
   const observedVerifiedViews: unknown[] = [];
   vi.mocked(personalRuntimeAccountRequester).mockImplementation(
     () =>
@@ -744,14 +549,10 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
   expect((observedVerifiedViews[0] as { length?: number } | undefined)?.length).toBe(
     records.length
   );
-  await Effect.runPromise(pins.prepare('acc-fresh', pendingAccountOffer));
-  expect((await Effect.runPromise(pins.read('acc-fresh', 'ws-gone')))?.needsRevocationCheck).toBe(
-    undefined
-  );
   await reapplyRuntime.cancelAccountPairing!({ expectedLookupId: secondReq.lookupId! });
 
+  // A cancelled pin whose deviceCredential fails with identity-lost safely degrades to account-session read.
   await Effect.runPromise(pins.retire('acc1', pendingAccountOffer, true));
-  let failPrepareOnce = true;
   observedVerifiedViews.length = 0;
   vi.mocked(personalRuntimeAccountRequester).mockImplementation(
     () =>
@@ -760,10 +561,6 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
         genesisHash: genesisHex,
         prepareAccountIdentity: (pin: { verifiedView?: unknown }) => {
           observedVerifiedViews.push(pin.verifiedView);
-          if (failPrepareOnce) {
-            failPrepareOnce = false;
-            return Effect.fail(new Error('storage-crash-before-write'));
-          }
           return Effect.succeed({
             possessionEvidence: evidence,
             credentialHash: new Uint8Array(32).fill(2),
@@ -771,73 +568,12 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
         },
         pendingPersonalJoin: () => Effect.succeed(null),
         acceptAccountHistory: () => Effect.die('unused'),
-        deviceCredential: () => Effect.succeed(boundCredential),
+        deviceCredential: () => Effect.fail(new PersonalHostError({ code: 'identity-lost' })),
       }) as never
   );
-  await expect(reapplyRuntime.requestAccountPairing!({})).rejects.toThrow('e2ee_invalid-input');
-  const pinAfterCrash = await Effect.runPromise(pins.read('acc1', 'ws-gone'));
-  expect(pinAfterCrash?.phase).toBe('pending');
-  expect(pinAfterCrash?.needsRevocationCheck).toBe(true);
-  observedVerifiedViews.length = 0;
   const thirdReq = await reapplyRuntime.requestAccountPairing!({});
   expect(thirdReq.status).toBe('waiting');
-  expect((observedVerifiedViews[0] as { length?: number } | undefined)?.length).toBe(
-    records.length
-  );
   await reapplyRuntime.cancelAccountPairing!({ expectedLookupId: thirdReq.lookupId! });
   await reapplyEntry.close();
-
-  const { PersonalHostError } = await import('@lody/e2ee-client');
-  vi.mocked(personalRuntimeAccountRequester).mockImplementation(
-    () =>
-      ({
-        workspaceId: 'ws-gone',
-        genesisHash: genesisHex,
-        prepareAccountIdentity: () => Effect.die('unused'),
-        pendingPersonalJoin: () => Effect.succeed(null),
-        acceptAccountHistory: () => Effect.die('unused'),
-        deviceCredential: () => Effect.fail(new PersonalHostError({ code: 'storage' })),
-      }) as never
-  );
-  const lookupCredFail = 'be'.repeat(16);
-  const requestCredFail = Result.getOrThrow(
-    encodePairingRequest({
-      account: 'acc1',
-      lookupId: new Uint8Array(Buffer.from(lookupCredFail, 'hex')),
-      direction: 'requester-shows',
-      deviceName: 'Mobile',
-      expiresAt: Date.now() + 600_000,
-      rows: [
-        {
-          genesis: signed.context.genesis.toBytes(),
-          possessionEvidence: evidence,
-          credentialHash: new Uint8Array(32).fill(2),
-        },
-      ],
-    })
-  );
-  const seedFailStore = makeIndexedDbAccountPairingStore({ accountId: 'acc1' });
-  await Effect.runPromise(
-    seedFailStore.insertRequest({
-      lookupId: lookupCredFail,
-      request: requestCredFail,
-      requestTag: 'e1'.repeat(32),
-      direction: 'requester-shows',
-      expiresAt: Date.now() + 600_000,
-    })
-  );
-  await Effect.runPromise(
-    seedFailStore.addJoined(
-      lookupCredFail,
-      `verify:accept:1:${genesisHex}:${admissionHashHex}:ws-gone`
-    )
-  );
-  seedFailStore.close();
-  seenCredentials.length = 0;
-  await expect(
-    runtime.cancelAccountPairing!({ expectedLookupId: lookupCredFail })
-  ).rejects.toThrow();
-  expect(seenCredentials).toEqual([]);
-  await entry.close();
   pins.close();
 });

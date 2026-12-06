@@ -441,6 +441,15 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       });
     return preopened ? Effect.scoped(body(preopened)) : withIdentity(p, body);
   };
+  const isLegacyUpgradeReceipt = (row: { readonly receipt: Uint8Array | null } | null) =>
+    Effect.gen(function* () {
+      if (!row?.receipt) return false;
+      const decoded = yield* parse<{ kind?: unknown }>(row.receipt).pipe(
+        Effect.catch(() => Effect.succeed(null))
+      );
+      return decoded?.kind === 'upgrade-required';
+    });
+  const memberUpgradeRequired = new Set<string>();
   const acceptCheckpointWithIdentity = (
     p: PreparedPersonalIdentity,
     identity: Effect.Success<ReturnType<typeof openPreparedIdentity>>,
@@ -520,7 +529,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         const row = yield* pairings.load(slot);
         if (!row || toHex(row.original) !== toHex(encode(original))) return yield* fail('conflict');
         let response: PersonalExchangeResponse;
-        if (row.receipt) response = yield* parse<PersonalExchangeResponse>(row.receipt);
+        if (row.receipt && !(yield* isLegacyUpgradeReceipt(row)))
+          response = yield* parse<PersonalExchangeResponse>(row.receipt);
         else {
           yield* guard;
           response = yield* bounded(exchange({ ...original, action }));
@@ -599,7 +609,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             yield* guard;
             yield* acceptCheckpointWithIdentity(p, identity, joined);
           }
-          if (!row.receipt) {
+          if (!row.receipt || (yield* isLegacyUpgradeReceipt(row))) {
             yield* pairings.compareAndSet(slot, row.revision, {
               ...row,
               revision: row.revision + 1,
@@ -608,7 +618,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           }
           return { status: 'approved' as const };
         }
-        if (!row.receipt) {
+        if (!row.receipt || (yield* isLegacyUpgradeReceipt(row))) {
           yield* pairings.compareAndSet(slot, row.revision, {
             ...row,
             revision: row.revision + 1,
@@ -1167,19 +1177,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     offer: E2eeMemberOffer;
     keyPackageHex: string;
   };
-  const isUpgradeRequiredReceipt = (row: { readonly receipt: Uint8Array | null } | null) =>
-    Effect.gen(function* () {
-      if (!row?.receipt) return false;
-      const decoded = yield* parse<{ kind?: unknown }>(row.receipt).pipe(
-        Effect.catch(() => Effect.succeed(null))
-      );
-      return decoded?.kind === 'upgrade-required';
-    });
   const memberOriginal = (p: PreparedPersonalIdentity) =>
     Effect.gen(function* () {
       const row = yield* pairings.load(key(p, 'claim'));
       // A settled join (its terminal receipt written) is over: never pending or claimable.
-      if (!row || (row.receipt && !(yield* isUpgradeRequiredReceipt(row)))) return null;
+      if (!row || (row.receipt && !(yield* isLegacyUpgradeReceipt(row)))) return null;
       const saved = yield* parse<MemberOriginal>(row.original);
       if (saved.version !== 1 || saved.kind !== 'member') return yield* fail('conflict');
       return saved;
@@ -1200,7 +1202,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           if (
             entry.key.purpose !== 'claim' ||
             entry.key.pairingSessionId === keep ||
-            entry.value.receipt
+            (entry.value.receipt && !(yield* isLegacyUpgradeReceipt(entry.value)))
           )
             continue;
           const saved = yield* parse<{ kind?: string } & Partial<MemberOriginal>>(
@@ -1236,6 +1238,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
               status: 'cancelled',
             }),
           });
+          memberUpgradeRequired.delete(entry.key.pairingSessionId);
         }
         if (listed.next === null) break;
         if (listed.next === cursor) return yield* fail('corrupt');
@@ -1368,13 +1371,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       if (!found || found.p.offer.pairingSessionId !== requestId)
         return yield* fail('approval-required');
       const { p, saved } = found;
-      const claimRow = yield* pairings.load(key(p, 'claim'));
-      if (claimRow?.receipt) {
-        const receipt = yield* parse<{ kind?: unknown }>(claimRow.receipt).pipe(
-          Effect.catch(() => Effect.succeed(null))
-        );
-        if (receipt?.kind === 'upgrade-required') return yield* fail('upgrade-required');
-      }
       if (yield* pairings.load(key(p, 'approval'))) {
         yield* loadApproval(p);
         return { state: 'committed' as const };
@@ -1432,19 +1428,13 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           ).pipe(
             Effect.tapError((error) =>
               (error as { code?: unknown }).code === 'upgrade-required'
-                ? Effect.gen(function* () {
-                    const row = yield* pairings.load(key(p, 'claim'));
-                    if (row && !row.receipt) {
-                      yield* pairings.compareAndSet(key(p, 'claim'), row.revision, {
-                        ...row,
-                        revision: row.revision + 1,
-                        receipt: encode({ version: 1, kind: 'upgrade-required' }),
-                      });
-                    }
-                  }).pipe(Effect.ignore)
+                ? Effect.sync(() => {
+                    memberUpgradeRequired.add(requestId);
+                  })
                 : Effect.void
             )
           );
+          memberUpgradeRequired.delete(requestId);
           yield* guard;
           return result;
         })
@@ -1495,8 +1485,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           // accepted from the verified history. It is a display hint for a reopened page,
           // which still claims once; it grants nothing.
           const joined = !!(yield* pairings.load(key(found.p, 'approval')));
-          const claimRow = yield* pairings.load(key(found.p, 'claim'));
-          const upgradeRequired = yield* isUpgradeRequiredReceipt(claimRow);
+          const upgradeRequired = memberUpgradeRequired.has(found.p.offer.pairingSessionId);
           return {
             offer: found.saved.offer,
             requestId: found.p.offer.pairingSessionId,

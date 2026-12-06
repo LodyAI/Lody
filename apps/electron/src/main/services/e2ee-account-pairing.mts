@@ -33,7 +33,6 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
   db.exec('PRAGMA busy_timeout = 50')
   db.exec(`
     CREATE TABLE IF NOT EXISTS account_pairing_terminal(lookup_id TEXT PRIMARY KEY,role TEXT NOT NULL CHECK(role IN('requester','approver')),state TEXT NOT NULL CHECK(state IN('approved','declined','expired','cancelled')),settled_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS account_pairing_upgrade_halts(lookup_id TEXT PRIMARY KEY,halted_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS account_pairing_requests(lookup_id TEXT PRIMARY KEY,request BLOB NOT NULL,request_tag TEXT NOT NULL,direction TEXT NOT NULL,expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS account_pairing_joined(lookup_id TEXT NOT NULL,workspace_id TEXT NOT NULL,PRIMARY KEY(lookup_id,workspace_id));
     CREATE TABLE IF NOT EXISTS account_pairing_approved_requests(lookup_id TEXT PRIMARY KEY,request BLOB NOT NULL,request_tag TEXT NOT NULL);
@@ -87,36 +86,6 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
         db.prepare(
           'INSERT OR IGNORE INTO account_pairing_terminal(lookup_id,role,state,settled_at) VALUES(?,?,?,?)'
         ).run(lookupId, role, state, at)
-      }),
-    isUpgradeHalted: (lookupId) =>
-      sql(() =>
-        Boolean(
-          db.prepare('SELECT 1 FROM account_pairing_upgrade_halts WHERE lookup_id=?').get(lookupId)
-        )
-      ),
-    recordUpgradeHalt: (lookupId, at) =>
-      sql(() => {
-        db.prepare(
-          'INSERT OR IGNORE INTO account_pairing_upgrade_halts(lookup_id,halted_at) VALUES(?,?)'
-        ).run(lookupId, at)
-      }),
-    recordUpgradeHaltWithEntries: (lookupId, at, entries) =>
-      sql(() => {
-        const haltStmt = db.prepare(
-          'INSERT OR IGNORE INTO account_pairing_upgrade_halts(lookup_id,halted_at) VALUES(?,?)'
-        )
-        const joinedStmt = db.prepare(
-          'INSERT OR IGNORE INTO account_pairing_joined(lookup_id,workspace_id) VALUES(?,?)'
-        )
-        db.exec('BEGIN IMMEDIATE')
-        try {
-          haltStmt.run(lookupId, at)
-          for (const entry of entries) joinedStmt.run(entry.lookupId, entry.workspaceId)
-          db.exec('COMMIT')
-        } catch (error) {
-          db.exec('ROLLBACK')
-          throw error
-        }
       }),
     latestRequest: () =>
       sql(() => {
@@ -175,21 +144,6 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
         db.prepare(
           'INSERT OR IGNORE INTO account_pairing_joined(lookup_id,workspace_id) VALUES(?,?)'
         ).run(lookupId, workspaceId)
-      }),
-    addJoinedBatch: (entries) =>
-      sql(() => {
-        if (entries.length === 0) return
-        const stmt = db.prepare(
-          'INSERT OR IGNORE INTO account_pairing_joined(lookup_id,workspace_id) VALUES(?,?)'
-        )
-        db.exec('BEGIN IMMEDIATE')
-        try {
-          for (const { lookupId, workspaceId } of entries) stmt.run(lookupId, workspaceId)
-          db.exec('COMMIT')
-        } catch (error) {
-          db.exec('ROLLBACK')
-          throw error
-        }
       }),
     approvedRequest: (lookupId) =>
       sql(() => {
@@ -260,9 +214,6 @@ export function makeDesktopAccountPairing(input: {
     hints?: readonly { workspaceId: string; name: string; genesisHash: string }[],
     filter?: AccountPairingRequesterFilter
   ) => Effect.Effect<readonly AccountPairingRequesterWorkspace[], unknown>
-  locallyJoinedWorkspaces?: (
-    geneses: ReadonlySet<string>
-  ) => Effect.Effect<readonly { workspaceId: string; genesisHex: string }[], unknown>
   now?: () => number
   random?: (size: number) => Uint8Array
 }) {
