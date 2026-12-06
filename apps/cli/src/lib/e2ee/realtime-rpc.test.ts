@@ -1843,3 +1843,54 @@ it('protects interaction progress from another workspace member and binds both d
     target.decrypt(input, e2eeAcpInteractionInputContext({ ...identity, interactionId: 'other' }))
   ).rejects.toThrow();
 });
+
+it('returns an explicit e2ee_machine_not_owned refusal for non-owner machine/list-fork-conflicts queries', async () => {
+  const { makeEncryptedFeatureReceiver } = await import('./feature-rpc');
+  const f = fixture();
+  const streams = memoryStreams();
+  const input = {
+    requestId: '66'.repeat(16),
+    request: {
+      workspaceId: f.workspaceId,
+      machineId: f.machineId,
+      method: 'machine/list-fork-conflicts' as const,
+      params: {},
+    },
+  };
+  const original = await Effect.runPromise(f.sender.prepareFeature(input));
+  const envelope = { id: original.requestId, frame: original.frameHex };
+  let handled = 0;
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const receive = yield* makeEncryptedFeatureReceiver({
+          workspaceId: f.workspaceId,
+          genesis: Buffer.from(f.ledger.context.genesis.toBytes()).toString('hex'),
+          machineId: f.machineId,
+          native: f.nativeReceiver,
+          journal: () => f.receipts,
+          authorize: () => Effect.succeed({ _tag: 'Denied' as const, reason: 'not-authorized' }),
+          authorizeRead: () =>
+            Effect.succeed({ _tag: 'Denied' as const, reason: 'e2ee_machine_not_owned' }),
+          isOpen: () => true,
+          handle: async () => {
+            handled += 1;
+            return { ok: true, result: { type: 'machine/ping', pong: true } };
+          },
+          client: streams.client,
+        });
+        yield* receive(envelope);
+        yield* streams.waitResponse(original.requestId, 1);
+      })
+    )
+  );
+  expect(handled).toBe(0);
+  const reply = streams.writes.filter((write) => write.stream.includes(':res:')).at(-1)?.value as {
+    frame: string;
+  };
+  expect(await Effect.runPromise(f.sender.acceptFeatureResponse(input, reply.frame))).toEqual({
+    ok: false,
+    code: 'e2ee_machine_not_owned',
+    error: 'Machine owner required',
+  });
+});

@@ -234,6 +234,7 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
       opened.input.request.method === 'ios-simulator/control' ||
       opened.input.request.method === 'android-emulator/control';
     const sharedWork = target.kind === 'session' || target.kind === 'project';
+    const ownerOnlyRead = read && e2eeRpcPolicy(opened.input.request.method)?.ownerOnly === true;
     const refused = Effect.succeed({ _tag: 'Denied' as const, reason: 'not-authorized' as const });
     const plugin = isPluginMachineRequest(opened.input.request) ? opened.input.request : undefined;
     const invocation = plugin && 'scope' in plugin.params ? plugin.params : undefined;
@@ -284,7 +285,7 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
                       target.localProjectId
                     ) ?? refused
                 : read
-                  ? e2eeRpcPolicy(opened.input.request.method)?.ownerOnly
+                  ? ownerOnlyRead
                     ? (workspaceId, requesterDevice) =>
                         options
                           .authorizeRead(workspaceId, requesterDevice)
@@ -357,22 +358,26 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
       const authority = yield* authorize(options.workspaceId, opened.requesterDevice);
       const authoritySignal = options.authoritySignal?.();
       if (
-        (sharedWork || plugin) &&
+        (sharedWork || plugin || ownerOnlyRead) &&
         authority._tag === 'Denied' &&
         (authority.reason === 'e2ee_machine_not_shared' ||
-          (plugin?.method === 'plugin/control' && authority.reason === 'e2ee_machine_not_owned')) &&
+          ((plugin?.method === 'plugin/control' || ownerOnlyRead) &&
+            authority.reason === 'e2ee_machine_not_owned')) &&
         options.isOpen() &&
         (yield* Clock.currentTimeMillis) < opened.expiresAt
       ) {
-        // A verified member refused by the sharing policy (machine or project) gets a
-        // definite answer instead of waiting out its deadline. It reveals only what that
-        // member's sharing view shows, and runs nothing.
+        // A verified member refused by the sharing policy (machine or project) or an
+        // owner-only read gets a definite answer instead of waiting out its deadline.
         yield* options.native.retainFeatureRequest(options.machineId, opened);
         const refusal = yield* options.native.sealFeatureResult(options.machineId, opened, {
           ok: false,
-          code: plugin?.method === 'plugin/control' ? 'forbidden' : 'e2ee_machine_not_shared',
+          code: ownerOnlyRead
+            ? 'e2ee_machine_not_owned'
+            : plugin?.method === 'plugin/control'
+              ? 'forbidden'
+              : 'e2ee_machine_not_shared',
           error:
-            plugin?.method === 'plugin/control'
+            ownerOnlyRead || plugin?.method === 'plugin/control'
               ? 'Machine owner required'
               : 'This machine or one of its projects is not shared with you.',
         });

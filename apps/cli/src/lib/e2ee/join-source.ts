@@ -495,10 +495,6 @@ export function makeCliLedgerJoinSource(options: {
               return yield* new LedgerLogError({ cause: fetched.failure });
             }
             const chunk = fetched.success;
-            const charged = active.download.charge(chunk.byteLength);
-            if (Result.isFailure(charged)) {
-              return yield* new LedgerLogError({ cause: failed('oversize') });
-            }
             const accepted = active.download.accept(index, chunk);
             if (Result.isFailure(accepted)) {
               active.retries += 1;
@@ -506,6 +502,10 @@ export function makeCliLedgerJoinSource(options: {
               return yield* new LedgerLogError({
                 cause: failed('invalid', accepted.failure.code),
               });
+            }
+            const charged = active.download.charge(chunk.byteLength);
+            if (Result.isFailure(charged)) {
+              return yield* new LedgerLogError({ cause: failed('oversize') });
             }
             persistChunk(digestHex, index, chunk);
           }
