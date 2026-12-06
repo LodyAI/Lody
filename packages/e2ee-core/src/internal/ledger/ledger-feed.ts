@@ -36,11 +36,6 @@ import {
   type LedgerTip,
   type LedgerView,
 } from './index';
-import {
-  verifyLedgerSnapshot,
-  type SnapshotTrust,
-  type VerifiedViewSnapshotTrust,
-} from './snapshot';
 
 const fail = (code: LedgerFeedError['code']) => new LedgerFeedError({ code });
 const fromStore = (error: LocalStoreError) =>
@@ -70,18 +65,6 @@ const toLedgerError = (error: {
   });
 
 /**
- * An endorsed snapshot a feed starts from instead of genesis. `trust` qualifies
- * the endorser and is supplied independently on every open; stored bytes and
- * transport offsets never select an endorser or grant authority.
- */
-export interface SnapshotFeedOrigin {
-  readonly bytes: Uint8Array;
-  readonly trust: SnapshotTrust | VerifiedViewSnapshotTrust;
-  /** Source offset right after the snapshot's last record. */
-  readonly offset: string;
-}
-
-/**
  * A checkpoint a feed starts from instead of genesis (specs/e2ee/snapshot-join.md): the join
  * input whose anchor the entry path authenticated, verified again on every open, and the source
  * offset right after the checkpoint record. Stored bytes and offsets never select the anchor.
@@ -95,7 +78,7 @@ export interface CheckpointFeedOrigin {
   readonly suffixBudget?: { readonly maxRecords: number; readonly maxBytes: number };
 }
 
-/** Where a {@link LedgerFeed} starts: genesis, a checkpoint join, an endorsed snapshot, or this caller's retained state and source position. */
+/** Where a {@link LedgerFeed} starts: genesis, a checkpoint join, or this caller's retained state and source position. */
 export type LedgerFeedOrigin =
   | {
       readonly kind: 'genesis';
@@ -105,7 +88,6 @@ export type LedgerFeedOrigin =
       readonly suffixBudget?: { readonly maxRecords: number; readonly maxBytes: number };
     }
   | { readonly kind: 'checkpoint'; readonly checkpoint: CheckpointFeedOrigin }
-  | { readonly kind: 'snapshot'; readonly snapshot: SnapshotFeedOrigin }
   | { readonly kind: 'retained'; readonly state: RetainedLedgerState; readonly offset: string };
 
 /** Options of {@link LedgerFeed.layer}. */
@@ -261,48 +243,7 @@ const verifyOrigin = (
           bootstrap: false,
         };
       }
-      const source = origin.snapshot;
-      if (
-        !(source.bytes instanceof Uint8Array) ||
-        source.bytes.length < 1 ||
-        source.bytes.length > maxBytes ||
-        !validLedgerOffset(source.offset)
-      )
-        throw fail('invalid-frame');
-      const bytes = new Uint8Array(source.bytes);
-      const trustSource = source.trust;
-      // A genuine token has private identity. Rebuilding its public shape would
-      // discard provenance; external facts instead receive independent copies.
-      const trust =
-        trustSource.source === 'verified-view'
-          ? trustSource
-          : Object.freeze({
-              source: trustSource.source,
-              genesis: Result.getOrThrow(Bytes.genesisHash(trustSource.genesis.toBytes())),
-              endorser: Result.getOrThrow(Bytes.signingPublicKey(trustSource.endorser.toBytes())),
-              head: Result.getOrThrow(Bytes.recordHash(trustSource.head.toBytes())),
-              length: trustSource.length,
-              headSignature: Result.getOrThrow(
-                Bytes.signature(trustSource.headSignature.toBytes())
-              ),
-              membershipId: Result.getOrThrow(
-                Bytes.membershipId(trustSource.membershipId.toBytes())
-              ),
-              role: trustSource.role,
-              kind: trustSource.kind,
-              ...(trustSource.stateDigest
-                ? {
-                    stateDigest: Result.getOrThrow(
-                      Bytes.recordHash(trustSource.stateDigest.toBytes())
-                    ),
-                  }
-                : {}),
-            });
-      const view = Result.getOrThrow(
-        verifyLedgerSnapshot({ snapshot: bytes, trust, budget: maxBytes })
-      );
-      if (!anchor.equals(view.genesis)) throw fail('wrong-parent');
-      return { bytes, view, offset: source.offset, bootstrap: false };
+      throw fail('invalid-frame');
     },
     catch: (error) =>
       error instanceof LedgerFeedError

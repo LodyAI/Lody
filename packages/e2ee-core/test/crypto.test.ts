@@ -2235,28 +2235,11 @@ describe('ledger-bound signed document workflows', () => {
     const frame = await Effect.runPromise(Documents.sealDocument(input));
     f.append([5, f.phone.deviceId.toBytes()]);
     const full = f.view();
-    const produced = await Effect.runPromise(
-      Snapshots.signLedgerSnapshot({
-        signer: f.owner.signer,
-        ledger: () => Effect.succeed(full),
-      })
+    const imported = read(
+      Snapshots.restoreVerifiedState(read(Snapshots.exportVerifiedState(full)))
     );
-    const device = deviceByTransportKey(full.inspectState(), f.owner.raw)!;
-    const trust: Snapshots.SnapshotTrust = {
-      source: 'external-confirmation',
-      genesis: full.genesis,
-      endorser: f.owner.publicKey,
-      head: full.head,
-      length: full.length,
-      headSignature: produced.headSignature,
-      membershipId: device.membershipId,
-      role: 'owner',
-      kind: 'personal',
-    };
-    const imported = read(Snapshots.verifyLedgerSnapshot({ snapshot: produced.snapshot, trust }));
     const opened = read(await openDocP(imported, f.scope, f.key, frame));
     expect(opened.plaintext).toEqual(new Uint8Array([4, 5]));
-    // The qualified endorsement carries the full device history.
     const original = read(await openDocP(full, f.scope, f.key, frame)).author;
     expect(opened.author.kind).toBe('personal');
     expect(opened.author.actor.toBytes()).toEqual(original.actor.toBytes());

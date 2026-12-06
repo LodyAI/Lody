@@ -81,7 +81,7 @@ it does not release resources merely because five seconds passed.
 | `./content-session`, `src/platform/flock-session.ts`                     | Loro/Flock adapters sharing one document lifecycle and atomic native-state/cursor storage                                                         |
 | `./host`, `./http-identity`                                              | Synthetic challenge/bearer HTTP, signed genesis discovery, joins, mailbox and bounded control/content transport                                   |
 | `./driver`, `./actions`, `./scenarios`                                   | Native Effect permits, finite actions, real process crashes and measured evidence                                                                 |
-| `./snapshot-cache`, `./reference-model`, `./replay`                      | Reverified ledger snapshot bytes, independent predictions and inert-material comparison                                                           |
+| `./reference-model`, `./replay`                                          | Independent predictions and inert-material comparison                                                                                             |
 
 The receiver owns one protected installed-key store. The distributor and full
 session borrow its `installedEpochKeys`; they do not reopen duplicate owners.

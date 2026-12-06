@@ -30,7 +30,6 @@
     "./key-round": "./src/platform/key-round.ts",
     "./http-identity": "./src/platform/http-identity.ts",
     "./workspace-session": "./src/platform/workspace-session.ts",
-    "./snapshot-cache": "./src/platform/snapshot-cache.ts",
     "./synthetic-protection": "./src/platform/synthetic-protection.ts",
     "./full-session": "./src/platform/full-session.ts",
     "./actions": "./src/platform/action-executor.ts",

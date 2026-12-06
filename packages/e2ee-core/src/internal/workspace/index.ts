@@ -35,7 +35,6 @@ export {
   WorkspaceKeyRoundError,
   WorkspaceKeyRoundFailure,
 } from './key-round';
-export * from './invitation';
 export { verifyRetainedWorkspaceGenesis } from './creation';
 /**
  * A workspace call was refused: `closed`, `configuration` (bad document id or
