@@ -6954,5 +6954,102 @@ describe('checkpoint joins for member invitations and account pairing', () => {
       expect(joinedByLookup.get(lookupId)?.has(`verify:inactive:1:${genesisHex}`)).toBe(true);
       expect(joinedByLookup.get(lookupId)?.has('ws-removed')).toBe(false);
     }
+
+    {
+      const { store, joinedByLookup } = makeStore();
+      const genesisHex = toHex(f.genesis.toBytes());
+      const admissionHashHex = toHex(hashRecordBytes(f.admissionRecord).toBytes());
+      const snapshots = new Map([[toHex(f.stateDigest.toBytes()), f.snapshotBytes]]);
+      const liveRecords = [...f.records];
+      const lookupId = '99'.repeat(16);
+      const requestBytes = ok(
+        encodePairingRequest({
+          account: 'acct1111',
+          lookupId: new Uint8Array(Buffer.from(lookupId, 'hex')),
+          direction: 'requester-shows',
+          deviceName: 'Mobile',
+          expiresAt: Date.now() + 600_000,
+          rows: [
+            {
+              genesis: f.genesis.toBytes(),
+              possessionEvidence: f.newDeviceAdmission.evidence,
+              credentialHash: new Uint8Array(32).fill(5),
+            },
+          ],
+        })
+      );
+      await Effect.runPromise(
+        store.insertRequest({
+          lookupId,
+          request: requestBytes,
+          requestTag: 'aa'.repeat(32),
+          direction: 'requester-shows',
+          expiresAt: Date.now() + 600_000,
+        })
+      );
+      await Effect.runPromise(
+        store.addJoined(lookupId, `verify:accept:1:${genesisHex}:${admissionHashHex}:ws-cap`)
+      );
+
+      let failLocalOnce = true;
+      const requester = makePortableAccountPairingRequester({
+        accountId: 'acct1111',
+        workspaces: () => [{ workspaceId: 'ws-cap', name: 'Cap', genesisHash: genesisHex }],
+        history: () => Effect.die('should use joinSource'),
+        joinSource: () => makeMemoryJoinSource(liveRecords, snapshots),
+        host: () =>
+          Effect.succeed({
+            workspaceId: 'ws-cap',
+            genesisHash: genesisHex,
+            pendingPersonalJoin: () => Effect.succeed(null),
+            prepareAccountIdentity: () => Effect.die('should not prepare'),
+            acceptAccountHistory: () => Effect.die('should not accept'),
+            activate: () => Effect.die('should not activate'),
+          }),
+      });
+      const cold = makeAccountPairing({
+        account: 'acct1111',
+        store: store as never,
+        relay: {
+          submit: () => Effect.die('unused'),
+          read: () => Effect.succeed(null),
+          decline: () => Effect.void,
+          publish: () => Effect.void,
+          claim: () => Effect.succeed(null),
+        },
+        deviceName: 'Mobile',
+        approverWorkspaces: () => Effect.succeed([]),
+        requesterWorkspaces: requester,
+        locallyJoinedWorkspaces: () =>
+          Effect.suspend(() => {
+            if (failLocalOnce) {
+              failLocalOnce = false;
+              return Effect.fail(new Error('transient local read'));
+            }
+            return Effect.succeed([{ workspaceId: 'ws-cap', genesisHex }]);
+          }),
+      });
+
+      await expect(Effect.runPromise(cold.accountPairingRequest())).rejects.toThrow(
+        'transient local read'
+      );
+
+      const { encodeCbor } = await import('../../e2ee-core/src/internal/foundation/cbor');
+      const { RECORD_SIGNATURE_CONTEXT } =
+        await import('../../e2ee-core/src/internal/ledger/records');
+      const capTuple = [f.view.head.toBytes(), f.owner.deviceId.toBytes(), [9, [1, 3]]];
+      const capBody = ok(encodeCbor(capTuple));
+      const capSig = await Effect.runPromise(
+        f.owner.ledgerSigner.signControl(RECORD_SIGNATURE_CONTEXT, capBody)
+      );
+      const capRecord = ok(encodeCbor([capTuple, capSig]));
+      liveRecords.push(capRecord);
+
+      const second = await Effect.runPromise(cold.accountPairingRequest());
+      expect(second?.status).toBe('upgrade-required');
+      expect(joinedByLookup.get('upgrade-halt:workspace')?.has(`halt:${genesisHex}:ws-cap`)).toBe(
+        true
+      );
+    }
   }, 30_000);
 });

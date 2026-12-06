@@ -2575,6 +2575,43 @@ void test('desktop account pairing host recovers locally activated sibling on co
     Effect.runPromise(workspacesWithStatusError.locallyJoinedWorkspaces(new Set([genesisHex]))),
     /sqlite status read failed/
   )
+
+  const workspacesWithUnrelatedB = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [
+      { workspaceId: f.workspaceId, name: 'Target A', genesisHash: genesisHex },
+      { workspaceId: 'ws-unrelated-missing', name: 'Missing B', genesisHash: otherGenesis },
+      { workspaceId: 'ws-unrelated-broken', name: 'Broken B2', genesisHash: 'ee'.repeat(32) }
+    ],
+    localWorkspaceIds: () => [f.workspaceId, 'ws-unrelated-missing', 'ws-unrelated-broken'],
+    cloud,
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: {
+            ...newDevice.host,
+            status: (id) =>
+              id === 'ws-unrelated-missing'
+                ? Effect.fail(new Error('e2ee_missing-binding'))
+                : id === 'ws-unrelated-broken'
+                  ? Effect.fail(new Error('unrelated sqlite error'))
+                  : newDevice.host.status(id)
+          },
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  assert.deepEqual(
+    await Effect.runPromise(
+      workspacesWithUnrelatedB.locallyJoinedWorkspaces(new Set([genesisHex]))
+    ),
+    [{ workspaceId: f.workspaceId, genesisHex }]
+  )
 })
 
 void test('SQLite pairing store retries through brief cross-connection write lock and atomically persists upgrade halt with workspace entries', async (t) => {

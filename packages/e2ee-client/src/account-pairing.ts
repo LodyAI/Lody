@@ -783,10 +783,22 @@ export function makeAccountPairing(input: {
       const decoded = decodePairingRequest(row.request);
       if (Result.isFailure(decoded)) return;
       const geneses = new Set(unfinished.items.map((item) => item.genesisHex));
-      const workspaces = yield* requesterWorkspaces(undefined, { geneses, includeJoined: true });
+      const walHints = unfinished.items.map((item) => ({
+        workspaceId: item.workspaceId,
+        name: item.workspaceId,
+        genesisHash: item.genesisHex,
+      }));
+      const workspaces = yield* requesterWorkspaces(walHints, { geneses, includeJoined: true });
+      const needsBulkLocalLookup =
+        input.locallyJoinedWorkspaces !== undefined &&
+        unfinished.items.some((item) => {
+          if (item.kind !== 'accept') return false;
+          const ws = workspaces.find((w) => hex(w.genesis) === item.genesisHex);
+          return ws !== undefined && ws.isLocallyJoined === undefined;
+        });
       const localJoinedGeneses = new Set<string>();
       let localJoinedReadFailure: unknown = undefined;
-      if (input.locallyJoinedWorkspaces) {
+      if (needsBulkLocalLookup && input.locallyJoinedWorkspaces) {
         const localJoinedRes = yield* Effect.result(input.locallyJoinedWorkspaces(geneses));
         if (Result.isFailure(localJoinedRes)) {
           localJoinedReadFailure = localJoinedRes.failure;

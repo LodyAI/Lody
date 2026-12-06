@@ -311,6 +311,7 @@ export interface AccountPairingIdentityHost {
   }): Effect.Effect<void, unknown>;
   /** Optional: open and receive keys from a preview before refreshing if needed. */
   activate?(preview?: E2eeAccountPairingMailboxPreview): Effect.Effect<void, unknown>;
+  isLocallyJoined?(): Effect.Effect<boolean, unknown>;
 }
 
 /** The portable personal device host of one workspace, as account pairing uses it.
@@ -448,7 +449,15 @@ export function makePortableAccountPairingRequester(input: {
       view = yield* extendLedgerEffect(view, response.records, {
         head: hashRecordBytes(response.records.at(-1)!),
         length: nextLength,
-      }).pipe(Effect.mapError(() => fail('invalid-ledger')));
+      }).pipe(
+        Effect.mapError((error) => {
+          const code =
+            error && typeof error === 'object' && 'code' in error
+              ? (error as { code: unknown }).code
+              : null;
+          return code === 'upgrade-required' ? fail('upgrade-required') : fail('invalid-ledger');
+        })
+      );
       appended.push(...response.records);
       lastOffset = response.nextOffset;
       if (view.length >= response.tip.length) {
@@ -694,6 +703,7 @@ export function makePortableAccountPairingRequester(input: {
         name: hint.name,
         genesis: fromHex(hint.genesisHash),
         ...(!input.joinSource && prepareHistoryBatch ? { prepareHistoryBatch } : {}),
+        ...(host.isLocallyJoined ? { isLocallyJoined: host.isLocallyJoined } : {}),
         identity: () =>
           Effect.gen(function* () {
             if (input.joinSource) {

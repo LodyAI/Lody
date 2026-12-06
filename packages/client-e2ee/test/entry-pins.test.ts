@@ -455,6 +455,7 @@ it('mobile entry re-verifies ready pins after receipt crash and refreshes incomp
           ];
         },
         history: async () => {
+          if (!includeB) throw new Error('e2ee_network');
           historyCalls++;
           return pageB;
         },
@@ -472,6 +473,102 @@ it('mobile entry re-verifies ready pins after receipt crash and refreshes incomp
   expect(listCalls).toBe(2);
   expect(historyCalls).toBeGreaterThan(0);
   expect(recovered?.status).toBe('joined');
+  await entry.close();
+  pins.close();
+});
+
+it('mobile entry cancels pairing after member removal even when workspace disappeared from account list', async () => {
+  const { accountUserId, encodePairingRequest, hashRecordBytes } =
+    await import('@lody/e2ee-core/protocol');
+  const { envelopeFixture } = await import('../../../packages/e2ee-core/test/keys/fixture');
+  const { deviceEvidence } = await import('../../../packages/e2ee-core/test/ledger-devices');
+  const { makeIndexedDbAccountPairingStore } =
+    await import('../../e2ee-client/src/account-pairing-browser');
+  const signed = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
+  const genesisHex = hex(signed.context.genesis.toBytes());
+  const records = signed.records().map(hex);
+  const admissionHashHex = hex(hashRecordBytes(signed.records().at(-1)!).toBytes());
+  const evidence = deviceEvidence(signed.phone, {
+    genesis: signed.context.genesis.toBytes(),
+    membershipId: new Uint8Array(16).fill(10),
+    kind: 'personal',
+  }).evidence as Uint8Array;
+  const page = {
+    workspaceId: 'ws-gone',
+    genesisHash: genesisHex,
+    checkpoint: { length: records.length, headHash: hex(signed.view().head.toBytes()) },
+    startIndex: 0,
+    recordsHex: records,
+    position: 'opaque/final',
+    nextCursor: null,
+  };
+  const pins = personalEntryPins('mobile-removed-cancel-pins');
+  const lookupId = 'bc'.repeat(16);
+  const requestBytes = Result.getOrThrow(
+    encodePairingRequest({
+      account: 'acc1',
+      lookupId: new Uint8Array(Buffer.from(lookupId, 'hex')),
+      direction: 'requester-shows',
+      deviceName: 'Mobile',
+      expiresAt: Date.now() + 600_000,
+      rows: [
+        {
+          genesis: signed.context.genesis.toBytes(),
+          possessionEvidence: evidence,
+          credentialHash: new Uint8Array(32).fill(2),
+        },
+      ],
+    })
+  );
+  const seedStore = makeIndexedDbAccountPairingStore({ accountId: 'acc1' });
+  await Effect.runPromise(
+    seedStore.insertRequest({
+      lookupId,
+      request: requestBytes,
+      requestTag: 'de'.repeat(32),
+      direction: 'requester-shows',
+      expiresAt: Date.now() + 600_000,
+    })
+  );
+  await Effect.runPromise(
+    seedStore.addJoined(lookupId, `verify:accept:1:${genesisHex}:${admissionHashHex}:ws-gone`)
+  );
+  seedStore.close();
+
+  let historyCalls = 0;
+  const session = createStore<PlatformSessionState>(signedIn('acc1'));
+  const entry = personalEntry({
+    run: Effect.runPromise,
+    pins,
+    ports: () => Layer.effectContext(Effect.die('unused')),
+    ledgerRecords: () => () => Effect.succeed([]),
+    accountPairing: {
+      deviceName: 'Mobile',
+      store: (accountId) => makeIndexedDbAccountPairingStore({ accountId }),
+      relay: {
+        submit: () => Effect.die('unused'),
+        read: () => Effect.succeed(null),
+        decline: () => Effect.void,
+        publish: () => Effect.void,
+        claim: () => Effect.succeed(null),
+      },
+      appendRecord: () => Promise.resolve({ status: 'committed' as const, recordHash: genesisHex }),
+      requester: {
+        workspaces: async () => [],
+        history: async () => {
+          historyCalls++;
+          return page;
+        },
+      },
+    },
+  });
+
+  const runtime = entry.createRuntime({ session })!;
+  await runtime.cancelAccountPairing!({ expectedLookupId: lookupId });
+  expect(historyCalls).toBeGreaterThan(0);
+  const checkStore = makeIndexedDbAccountPairingStore({ accountId: 'acc1' });
+  expect(await Effect.runPromise(checkStore.terminal(lookupId))).toBe('cancelled');
+  checkStore.close();
   await entry.close();
   pins.close();
 });

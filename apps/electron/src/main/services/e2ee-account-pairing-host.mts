@@ -278,7 +278,10 @@ export function makeDesktopAccountPairingWorkspaces(
           error && typeof error === 'object' && 'code' in error
             ? (error as { code: unknown }).code
             : null
-        return code === 'missing-binding' ? Effect.succeed(null) : Effect.fail(error)
+        const isMissingBinding =
+          code === 'missing-binding' ||
+          (error instanceof Error && error.message === 'e2ee_missing-binding')
+        return isMissingBinding ? Effect.succeed(null) : Effect.fail(error)
       })
     )
   const statusOf = (workspaceId: string) =>
@@ -624,7 +627,15 @@ export function makeDesktopAccountPairingWorkspaces(
           : Effect.fail(fail('invalid-ledger')),
       // Like the per-workspace claim: open, refresh and install current keys now. Best
       // effort: the shared requester only records a failure, and opening repeats this.
-      activate: (preview) => Effect.asVoid(activate(workspaceId, preview))
+      activate: (preview) => Effect.asVoid(activate(workspaceId, preview)),
+      isLocallyJoined: () =>
+        Effect.map(rawStatusOf(workspaceId), (status) =>
+          Boolean(
+            status?.deviceKind === 'personal' &&
+            status.hasCurrentKey &&
+            status.genesisHash?.toLowerCase() === hint.genesisHash.toLowerCase()
+          )
+        )
     }
   }
 
@@ -651,9 +662,12 @@ export function makeDesktopAccountPairingWorkspaces(
       )
   })
   /** Routing hints come only from this account's workspace list, never from the caller. */
-  const requesterWorkspaces = (_hints?: unknown, filter?: AccountPairingRequesterFilter) => {
+  const requesterWorkspaces = (
+    hints?: readonly { workspaceId: string; name: string; genesisHash: string }[],
+    filter?: AccountPairingRequesterFilter
+  ) => {
     activeFilter = filter
-    return portableRequester(undefined, filter).pipe(
+    return portableRequester(filter?.includeJoined ? hints : undefined, filter).pipe(
       Effect.ensuring(
         Effect.sync(() => {
           activeFilter = undefined
@@ -670,22 +684,36 @@ export function makeDesktopAccountPairingWorkspaces(
       const results = yield* Effect.forEach(
         [...candidateIds],
         (workspaceId) =>
-          rawStatusOf(workspaceId).pipe(
-            Effect.map((status) => {
-              const verifiedGenesis = status?.genesisHash?.toLowerCase()
-              return status?.deviceKind === 'personal' &&
-                status.hasCurrentKey &&
-                verifiedGenesis &&
-                geneses.has(verifiedGenesis)
-                ? { workspaceId, genesisHex: verifiedGenesis }
-                : null
-            })
+          Effect.result(
+            rawStatusOf(workspaceId).pipe(
+              Effect.map((status) => {
+                const verifiedGenesis = status?.genesisHash?.toLowerCase()
+                return status?.deviceKind === 'personal' &&
+                  status.hasCurrentKey &&
+                  verifiedGenesis &&
+                  geneses.has(verifiedGenesis)
+                  ? { workspaceId, genesisHex: verifiedGenesis }
+                  : null
+              })
+            )
           ),
         { concurrency: 4 }
       )
-      return results.filter(
-        (item): item is { workspaceId: string; genesisHex: string } => item !== null
-      )
+      const matched: { workspaceId: string; genesisHex: string }[] = []
+      const matchedGeneses = new Set<string>()
+      let firstFailure: unknown = undefined
+      for (const res of results) {
+        if (Result.isFailure(res)) {
+          if (firstFailure === undefined) firstFailure = res.failure
+        } else if (res.success !== null) {
+          matched.push(res.success)
+          matchedGeneses.add(res.success.genesisHex)
+        }
+      }
+      if (firstFailure !== undefined && [...geneses].some((g) => !matchedGeneses.has(g))) {
+        return yield* Effect.fail(firstFailure)
+      }
+      return matched
     })
 
   return { approverWorkspaces, requesterWorkspaces, locallyJoinedWorkspaces }
