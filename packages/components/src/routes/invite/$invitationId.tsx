@@ -29,6 +29,7 @@ function isEmailVerificationRequiredError(
   error: { code?: string; message?: string } | null | undefined
 ) {
   return (
+    error?.code === 'EMAIL_VERIFICATION_REQUIRED_FOR_INVITATION' ||
     error?.code === 'EMAIL_VERIFICATION_REQUIRED_BEFORE_ACCEPTING_OR_REJECTING_INVITATION' ||
     error?.message?.toLowerCase().includes('email verification required') === true
   );
@@ -132,6 +133,10 @@ export function AcceptInvitationComponent() {
         if (error || !invitationData) {
           if (isRecipientMismatchError(error)) {
             if (!cancelled) setStatus('account_mismatch');
+            return;
+          }
+          if (isEmailVerificationRequiredError(error)) {
+            if (!cancelled) setStatus('verification_required');
             return;
           }
           if (!cancelled)
