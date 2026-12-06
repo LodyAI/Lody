@@ -131,7 +131,7 @@ export function PairPanel({
     setPairedId(machineId);
     setPhase('done');
     harness.select(machineId);
-    window.setTimeout(() => onPaired?.(machineId), 1150);
+    window.setTimeout(() => onPaired?.(machineId), 400);
   };
 
   const localAvailable = !!localMachine;
@@ -286,7 +286,7 @@ function LocalPair({
   // the "working" beat is only long enough to let the check draw in.
   useEffect(() => {
     if (phase !== 'working' || !machine) return;
-    const timer = window.setTimeout(() => onDone(machine.id), 1300);
+    const timer = window.setTimeout(() => onDone(machine.id), 450);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, machine?.id]);
@@ -441,7 +441,7 @@ function RemotePair({
         if (!cancelled && !doneRef.current) timer = window.setTimeout(tick, POLL_MS);
       }
     };
-    timer = window.setTimeout(tick, POLL_MS);
+    void tick();
     return () => {
       cancelled = true;
       if (timer) window.clearTimeout(timer);

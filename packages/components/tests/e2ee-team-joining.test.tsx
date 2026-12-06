@@ -213,10 +213,10 @@ describe('encrypted team joining', () => {
     expect(claims).toBe(3);
     await act(async () => vi.advanceTimersByTimeAsync(2000));
     expect(claims).toBe(4);
-    // The fast cadence is bounded; after two minutes it returns to 10 s.
+    // The fast cadence is bounded; after two minutes it returns to 5 s.
     await act(async () => vi.advanceTimersByTimeAsync(120_500 - 3500));
     const slow = claims;
-    await act(async () => vi.advanceTimersByTimeAsync(9999));
+    await act(async () => vi.advanceTimersByTimeAsync(4999));
     expect(claims).toBe(slow);
     await act(async () => vi.advanceTimersByTimeAsync(1));
     expect(claims).toBe(slow + 1);

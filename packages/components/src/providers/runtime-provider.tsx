@@ -137,7 +137,8 @@ type SavedMode = {
   pendingCreation: boolean;
   error: unknown;
 };
-const FIRST_KEY_RECEPTION_RETRY_MS = [1_000, 2_000, 4_000] as const;
+const FIRST_KEY_RECEPTION_RETRY_MS = [1_000, 1_500, 2_000, 3_000, 5_000, 8_000] as const;
+const FIRST_KEY_RECEPTION_STEADY_MS = 10_000;
 const styles = stylex.create({
   waitingPage: {
     display: 'flex',
@@ -883,8 +884,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         firstKeyPollTimer !== undefined
       )
         return;
-      const delay = FIRST_KEY_RECEPTION_RETRY_MS[firstKeyPollAttempts];
-      if (delay === undefined) return;
+      const delay =
+        FIRST_KEY_RECEPTION_RETRY_MS[firstKeyPollAttempts] ?? FIRST_KEY_RECEPTION_STEADY_MS;
       firstKeyPollTimer = setTimeout(() => {
         firstKeyPollTimer = undefined;
         // A manual check or ledger hint may have started a check in the meantime.
