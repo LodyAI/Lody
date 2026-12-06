@@ -108,23 +108,28 @@ const clearProcessNativeHaltTimerIfEmpty = () => {
     processNativeHaltRetryTimer = undefined;
   }
 };
+const runProcessHaltAttempt = (entry: ProcessPendingHaltEntry) => {
+  void entry.handle.haltSealing().then(
+    () => {
+      if (processPendingHaltEntries.delete(entry)) {
+        entry.handle.close();
+        clearProcessNativeHaltTimerIfEmpty();
+      }
+    },
+    (cause) => {
+      getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
+      if (processPendingHaltEntries.has(entry)) {
+        scheduleProcessNativeHaltRetry();
+      }
+    }
+  );
+};
 const scheduleProcessNativeHaltRetry = () => {
   if (processNativeHaltRetryTimer !== undefined || processPendingHaltEntries.size === 0) return;
   processNativeHaltRetryTimer = setTimeout(() => {
     processNativeHaltRetryTimer = undefined;
     for (const entry of [...processPendingHaltEntries]) {
-      void entry.handle.haltSealing().then(
-        () => {
-          if (processPendingHaltEntries.delete(entry)) {
-            entry.handle.close();
-            clearProcessNativeHaltTimerIfEmpty();
-          }
-        },
-        (cause) => {
-          getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
-          scheduleProcessNativeHaltRetry();
-        }
-      );
+      runProcessHaltAttempt(entry);
     }
   }, 1_000);
   processNativeHaltRetryTimer.unref?.();
@@ -133,16 +138,25 @@ const handOffPendingHaltHandle = (
   client: RepoClient,
   workspaceId: string,
   writer: string,
-  handle: NativeEncryptedWorkspace
+  handle: NativeEncryptedWorkspace,
+  options?: { readonly immediate?: boolean }
 ) => {
+  let entry: ProcessPendingHaltEntry | undefined;
   for (const existing of processPendingHaltEntries) {
     if (existing.handle === handle) {
-      scheduleProcessNativeHaltRetry();
-      return;
+      entry = existing;
+      break;
     }
   }
-  processPendingHaltEntries.add({ client, workspaceId, writer, handle });
-  scheduleProcessNativeHaltRetry();
+  if (!entry) {
+    entry = { client, workspaceId, writer, handle };
+    processPendingHaltEntries.add(entry);
+  }
+  if (options?.immediate) {
+    runProcessHaltAttempt(entry);
+  } else {
+    scheduleProcessNativeHaltRetry();
+  }
 };
 const cancelPendingHaltForIdentity = (client: RepoClient, workspaceId: string, writer: string) => {
   for (const entry of [...processPendingHaltEntries]) {
@@ -3187,7 +3201,8 @@ async function openWorkspaceOwned(
           closingEngine.client,
           closingEngine.workspaceId,
           closingEngine.writer,
-          closingEngine.handle
+          closingEngine.handle,
+          { immediate: true }
         );
       } else {
         closingEngine.handle.close();

@@ -7185,7 +7185,15 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               yield* Effect.promise(() => vi.advanceTimersByTimeAsync(1_100));
               expect(closeRetryHoldCalls).toBe(callsAfterReattach);
               expect(callsAfterOverlapClose).toBeGreaterThan(callsBeforeClose);
+              const closeStopDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+              closeStopDb
+                .prepare(
+                  'INSERT OR IGNORE INTO upgrade_halts(genesis_hash, position, head_hash, required_version, required_capabilities) VALUES(?,?,?,?,?)'
+                )
+                .run(fx.genesisHex, 200, 'dd'.repeat(32), 0, '');
+              closeStopDb.close();
               yield* Effect.promise(() => recoveredWs2.close());
+              expect(closeRetryHoldCalls).toBeGreaterThan(callsAfterReattach);
             } finally {
               vi.useRealTimers();
               const cleanLateStopDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));

@@ -531,9 +531,11 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     () =>
       db
         .prepare(
-          'SELECT cache_name,target_length,target_head FROM pending_recovery_meta WHERE id=1'
+          'SELECT batch_id,cache_name,target_length,target_head FROM pending_recovery_meta WHERE id=1'
         )
-        .get() as { cache_name: string; target_length: number; target_head: Uint8Array } | undefined
+        .get() as
+        | { batch_id: string; cache_name: string; target_length: number; target_head: Uint8Array }
+        | undefined
   );
   if (pendingMeta) {
     if (
@@ -541,7 +543,12 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       pin.length === Number(pendingMeta.target_length) &&
       hex(pin.head.toBytes()) === hex(new Uint8Array(pendingMeta.target_head))
     ) {
-      yield* sql(() => promoteStagedRecovery());
+      yield* sql(() =>
+        promoteStagedRecovery(pendingMeta.batch_id, {
+          length: pin.length,
+          head: pin.head,
+        })
+      );
     } else if (pin && pin.length >= Number(pendingMeta.target_length)) {
       yield* sql(() => {
         db.exec('BEGIN IMMEDIATE');
