@@ -429,6 +429,34 @@ describe('composite control signature (RFC 10073 id-MLDSA65-ECDSA-P384-SHA512)',
     ).toBe(true);
   });
 
+  it('reuses cached P-384 CryptoKeys across distinct messages and hits the verifiedComposite cache on repeat async verification', async () => {
+    const k = await keys();
+    const m1 = text('cached-key-msg-1');
+    const m2 = text('cached-key-msg-2');
+    const s1 = await Effect.runPromise(
+      signComposite({ signatureSeed: SEED, controlP384Key: k.controlP384Key }, LEDGER_CTX, m1)
+    );
+    const s2 = await Effect.runPromise(
+      signComposite({ signatureSeed: SEED, controlP384Key: k.controlP384Key }, LEDGER_CTX, m2)
+    );
+    const subtle = globalThis.crypto.subtle;
+    const importSpy = vi.spyOn(subtle, 'importKey');
+    const verifySpy = vi.spyOn(subtle, 'verify');
+    try {
+      await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, m1, s1));
+      const importsAfterFirst = importSpy.mock.calls.length;
+      const verifiesAfterFirst = verifySpy.mock.calls.length;
+      await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, m2, s2));
+      expect(importSpy.mock.calls.length).toBe(importsAfterFirst);
+      expect(verifySpy.mock.calls.length).toBe(verifiesAfterFirst + 1);
+      await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, m2, s2));
+      expect(verifySpy.mock.calls.length).toBe(verifiesAfterFirst + 1);
+    } finally {
+      importSpy.mockRestore();
+      verifySpy.mockRestore();
+    }
+  });
+
   it('signs over M′ with the label as ML-DSA context and verifies only intact signatures', async () => {
     const k = await keys();
     const message = text('ledger record body');

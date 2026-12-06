@@ -137,6 +137,8 @@ const verifyOwnedComposite = (
       return yield* Effect.fail(new ValidationError({ code: 'bad-signature' }));
     const representative = compositeMessageRepresentative(ctx, message);
     if (!representative) return yield* Effect.fail(new ValidationError({ code: 'bad-signature' }));
+    const id = tupleId(controlPublicKey, ctx, message, signature);
+    if (verifiedComposites.has(id)) return undefined;
     const mldsa = wasmMlDsa65Verify(
       controlPublicKey.subarray(0, MLDSA65_PUBLIC_KEY_BYTES),
       signature.subarray(0, MLDSA65_SIGNATURE_BYTES),
@@ -151,7 +153,7 @@ const verifyOwnedComposite = (
       representative,
       signature.subarray(MLDSA65_SIGNATURE_BYTES)
     );
-    remember(tupleId(controlPublicKey, ctx, message, signature));
+    remember(id);
   });
 
 /**

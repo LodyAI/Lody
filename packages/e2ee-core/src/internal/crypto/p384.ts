@@ -197,19 +197,20 @@ export function verifyP384(
   signature: unknown
 ): Effect.Effect<void, ValidationError | NativeSignatureError> {
   return Effect.suspend(() => {
-    if (!p384PublicKeyValid(publicKey))
+    if (!(publicKey instanceof Uint8Array))
+      return Effect.fail(new ValidationError({ code: 'invalid-key' }));
+    const key = new Uint8Array(publicKey);
+    if (!deviceVerifyKeys.has(hexOf(key)) && !p384PublicKeyValid(key))
       return Effect.fail(new ValidationError({ code: 'invalid-key' }));
     if (!p384SignatureValid(signature))
       return Effect.fail(new ValidationError({ code: 'bad-signature' }));
-    const key = new Uint8Array(publicKey as Uint8Array);
     const sig = new Uint8Array(signature as Uint8Array);
     const data = new Uint8Array(message);
     return Effect.uninterruptible(
       Effect.tryPromise({
         try: async () => {
-          const native = subtle();
-          const imported = await native.importKey('raw', key, ECDSA_P384, false, ['verify']);
-          if ((await native.verify(ECDSA_SHA384, imported, sig, data)) !== true)
+          const imported = await deviceVerifyKey(key);
+          if ((await subtle().verify(ECDSA_SHA384, imported, sig, data)) !== true)
             throw new ValidationError({ code: 'bad-signature' });
         },
         catch: nativeFailure,
