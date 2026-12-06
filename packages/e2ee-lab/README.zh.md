@@ -266,7 +266,7 @@ occupied 元组，也不能删除别人的组。
 
 每个动作执行前记录独立预测，执行后比较真实结果；网络或存储失败不能证明权限拒绝，缺测保持 unavailable。`explore <目录> <目标和actors.json>` 为手动工具，使用 `OPENAI_API_KEY`、`E2EE_LAB_MODEL`，仅发送显式合成目标、角色配置和动作 schema，不进 CI。模型自报期望被丢弃；真实性质违规须经新进程确定性重放才计入发现。测试使用录制回复，不调用模型网络，接口见 [Responses JSON mode](https://developers.openai.com/api/docs/guides/structured-outputs)。
 
-快照准入使用后端 `record-boundary` HTTP 扩展，不再读内部表；SQLite 0.3.0 精确依赖补丁承载相同的上游改动，不称已发布包原本具备此能力。
+快照准入使用 Riverrun 0.5.0 的原生反向读取，最多读取一字节。末尾分片证明请求位置是否对齐记录边界。到达保留下限时，使用原生快照的已存位置作为证据。即使保留下限已推进，已接纳原件在重新认证后仍可取回原回执。
 
 ## 合成出口 canary
 
@@ -280,7 +280,7 @@ occupied 元组，也不能删除别人的组。
 命令检查 UTF-8、hex 和 base64，只报告字段名、来源和偏移，不输出正文。退出码：
 0 无发现；2 明文泄漏或缺少出口观察；64 输入不合法。空观察不会通过。这是有限的
 canary 检查，不能证明压缩、任意编码或未捕获路由的安全性。`test/canary.test.ts`
-使用真实的加密 Loro/Flock 对端和本地 HTTP，扫描请求体及 Riverrun 原始存储，并验证
+使用真实的加密 Loro/Flock 对端和本地 HTTP，扫描请求体、Riverrun 条目和独立存放的快照文件，并验证
 主动注入明文会失败。完整产品验收仍须在真实应用操作中捕获全部 Convex、Worker、Streams 请求。
 
 控制账本网关在 `quotaPath` 的独立 SQLite 文件中预留每成员实例的自助配额（滚动 10/小时、30/天）。未知 CAS 结果保留预留，同一原件重试不重复计数；管理记录不计入。HTTP 超额返回 429、`self-service-rate-limited` 和 `retryAt`。这不是私有 Cloud 部署证据。

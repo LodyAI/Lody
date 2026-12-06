@@ -95,8 +95,9 @@ a detected fork; compare only externally qualified exact observations.
 Staged epoch plans reuse original pre-dispatch groups and candidate inputs, never
 recorded terminal results, installed keys, documents or cursors. Replay reexecutes
 real native imports, HTTP, validation and persistence. Backend confidentiality
-observations read bounded actual entries/snapshots without changing retention or
-using SQLite to select authority. Missing property observations stay unavailable.
+observations read bounded entries and snapshot bodies, including payload files
+outside SQLite. Preserve retention and use backend storage only for observation.
+Missing property observations stay unavailable.
 
 Opaque staging storage does not verify an occupied claim against the ledger.
 The HTTP boundary authenticates the original record signer for stage/delete,
