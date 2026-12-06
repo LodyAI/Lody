@@ -140,7 +140,7 @@ export class ReviewPage {
     const block = this.diffBlock(path);
     const trigger = block.locator('[aria-expanded]').first();
     await expect(trigger).toHaveAttribute('aria-expanded', 'false');
-    await trigger.click();
+    await block.getByTitle(path, { exact: true }).click();
     const viewer = block.locator('[data-section-id="diff-viewer"]');
     await expect(viewer).toHaveCount(1, { timeout: 60_000 });
     await expect(viewer.locator('[aria-expanded]').first()).toHaveAttribute(
