@@ -48,6 +48,78 @@ export function stripSkippedPostinstallPackages(workspaceYaml) {
   };
 }
 
+export function extractYamlStringList(workspaceYaml, key) {
+  const lines = String(workspaceYaml ?? '').split(/\r?\n/u);
+  const pattern = new RegExp(`^${key}:\\s*(?:#.*)?$`, 'u');
+  let inSection = false;
+  const items = [];
+
+  for (const line of lines) {
+    if (pattern.test(line)) {
+      inSection = true;
+      continue;
+    }
+    if (!inSection) continue;
+    if (line.trim() === '' || /^\s*#/u.test(line)) continue;
+    if (!/^\s/u.test(line)) {
+      inSection = false;
+      continue;
+    }
+    const match = /^\s*-\s*(?:'([^']+)'|"([^"]+)"|([^#\s]+))\s*(?:#.*)?$/u.exec(line);
+    const value = match?.[1] ?? match?.[2] ?? match?.[3];
+    if (value) items.push(value);
+  }
+  return items;
+}
+
+export function mergeMinimumReleaseAgeExcludes(targetWorkspaceYaml, sourceWorkspaceYaml) {
+  const sourceItems = extractYamlStringList(sourceWorkspaceYaml, 'minimumReleaseAgeExclude');
+  if (sourceItems.length === 0) {
+    return { changed: false, content: targetWorkspaceYaml, added: [] };
+  }
+  const existing = new Set(extractYamlStringList(targetWorkspaceYaml, 'minimumReleaseAgeExclude'));
+  const added = sourceItems.filter((item) => !existing.has(item));
+  if (added.length === 0) {
+    return { changed: false, content: targetWorkspaceYaml, added: [] };
+  }
+
+  const lines = targetWorkspaceYaml.split(/\r?\n/u);
+  const newline = targetWorkspaceYaml.includes('\r\n') ? '\r\n' : '\n';
+  const formatted = added.map((item) => `  - '${item.replace(/'/gu, "''")}'`);
+  const sectionIdx = lines.findIndex((line) => /^minimumReleaseAgeExclude:\s*(?:#.*)?$/u.test(line));
+
+  if (sectionIdx === -1) {
+    const trimmed = targetWorkspaceYaml.endsWith(newline)
+      ? targetWorkspaceYaml
+      : `${targetWorkspaceYaml}${newline}`;
+    return {
+      changed: true,
+      content: `${trimmed}minimumReleaseAgeExclude:${newline}${formatted.join(newline)}${newline}`,
+      added,
+    };
+  }
+
+  let insertIdx = sectionIdx + 1;
+  while (insertIdx < lines.length) {
+    const line = lines[insertIdx];
+    if (line.trim() === '' || /^\s*#/u.test(line) || /^\s/u.test(line)) {
+      insertIdx += 1;
+      continue;
+    }
+    break;
+  }
+  while (insertIdx > sectionIdx + 1 && lines[insertIdx - 1].trim() === '') {
+    insertIdx -= 1;
+  }
+
+  const output = [...lines.slice(0, insertIdx), ...formatted, ...lines.slice(insertIdx)];
+  return {
+    changed: true,
+    content: output.join(newline),
+    added,
+  };
+}
+
 export function isOutdatedLockfileError(output) {
   return /\bERR_PNPM_OUTDATED_LOCKFILE\b/u.test(String(output ?? ''));
 }
@@ -113,10 +185,33 @@ export async function installSelfhostWorkspace({
 
   if (existsSync(workspaceYamlPath)) {
     const rawBytes = readFileSync(workspaceYamlPath);
-    const { changed, content } = stripSkippedPostinstallPackages(rawBytes.toString('utf8'));
+    let nextContent = rawBytes.toString('utf8');
+    let changed = false;
+
+    const stripped = stripSkippedPostinstallPackages(nextContent);
+    if (stripped.changed) {
+      nextContent = stripped.content;
+      changed = true;
+    }
+
+    const ossWorkspaceYamlPath = join(workspaceDir, 'lody-oss', 'pnpm-workspace.yaml');
+    if (existsSync(ossWorkspaceYamlPath)) {
+      const merged = mergeMinimumReleaseAgeExcludes(
+        nextContent,
+        readFileSync(ossWorkspaceYamlPath, 'utf8')
+      );
+      if (merged.changed) {
+        nextContent = merged.content;
+        changed = true;
+        console.warn(
+          `${logPrefix} Temporarily merged ${merged.added.length} minimumReleaseAgeExclude entry(ies) from lody-oss/pnpm-workspace.yaml`
+        );
+      }
+    }
+
     if (changed) {
       originalWorkspaceYaml = rawBytes;
-      writeFileSync(workspaceYamlPath, content, 'utf8');
+      writeFileSync(workspaceYamlPath, nextContent, 'utf8');
     }
   }
 
