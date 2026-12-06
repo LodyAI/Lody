@@ -23,7 +23,8 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayProtocolVersion, RelayUrl,
+    SecretKey,
     endpoint::{
         Connection, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
     },
@@ -235,6 +236,11 @@ impl LodyEndpoint {
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret)
             .clear_address_lookup()
+            // Relay protocol v3 binds the handshake signature to the dialed relay URL.
+            // Older versions let any relay this endpoint authenticates to replay the
+            // signature at its home relay and evict it there (GHSA-6c8f-xpqm-ff3v), so
+            // relays without v3 (iroh-relay before 1.6.0) are refused, never downgraded to.
+            .min_relay_protocol_version(RelayProtocolVersion::V3)
             // UDP segmentation offload stays off. When a NIC refuses a segmented send,
             // noq-udp lowers the socket's limit, but iroh 1.4.1 caches the limit at
             // sender creation, so open connections keep sending batches that fail
