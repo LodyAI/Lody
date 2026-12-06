@@ -234,3 +234,13 @@ have a consumed Inbox tombstone in the finish transaction: no intent, no future
 human batch, and no duplicate/restart replay, while normal retention still works.
 Partial batches deliver the remaining targets. Requester cancellation, failed
 turns and timeouts do not acquire a user-stop cause.
+
+## Standalone fire-and-forget creates
+
+When a single or batch `lody_session_create` item specifies `standalone: true`, the
+coordinator marks the item terminal (`status: 'succeeded', standalone: true`, without
+`assistantTurnId` per the XOR schema) as soon as its target input is durable, without
+waiting for an assistant reply or inserting an Inbox wake-up receipt. `OperationStore.finish`
+atomically persists the terminal `items_json` snapshot alongside `completion_json` so
+reconciliation stops polling, and `operation_progress` maps standalone terminal items to
+`'created'` (settled once published) rather than prematurely reporting `'succeeded'`.

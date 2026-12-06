@@ -214,7 +214,12 @@ through its captured writer. UI projection lag cannot change the target set.
 Later-created Sessions fall outside that snapshot, and accepted writes are not
 rolled back after a later failure. Exact deletion and ordinary Tab close bypass
 discovery. The [relation Spec](../../../../specs/session-relations.md) owns cascade
-and failure semantics.
+and failure semantics. `setSessionParentConversation` enforces `assertCanManageSessions`,
+walks the candidate ancestor chain fresh through `runtime.repo.getDocMeta` via
+`resolveSessionTreeParentId` so stale UI caches cannot hide a cycle, validates with
+`validateSetParentConversation`, and writes explicit `null` for detach. `markSessionUnread`
+lifts `unreadMessageAt` alongside `lastReadAt` when marking a quiet Agent-consumed session
+unread, leaving `lastMessageAt` untouched so sidebar ordering does not jump.
 
 ## Default conversation draft
 

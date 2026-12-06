@@ -2205,5 +2205,7 @@ export type SessionTurnInputConfig = Partial<ACPTurnConfig> & {
   _lodyAutomation?: import('./automations/contracts').AutomationOrigin;
   /** An accepted steer has no independently editable provider turn boundary. */
   _lodyDeliveryKind?: import('./message-schemas').SessionHistoryDeliveryKind;
+  /** Standalone fire-and-forget creation: no completion receipt returns to the creator, so completion alerts the human. */
+  _lodyStandaloneCreate?: true;
 };
 import type { OperationCompletionContent, OperationProgressContent } from './session-orchestration';

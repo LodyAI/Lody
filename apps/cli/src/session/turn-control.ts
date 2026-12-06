@@ -48,10 +48,13 @@ export interface TurnHandle<T> {
   readonly isReleased: boolean;
   readonly pendingInputOnCancel: PendingInputCancellationPolicy;
   readonly interruptedByProcessEnd: boolean;
+  /** True only when `settle` was armed for the current `turnId` (cleared on steer `advanceTurn`). */
+  readonly settleOnCompletion: boolean;
   readonly awaitStop: Effect.Effect<TurnStopReason>;
   readonly awaitReleased: Effect.Effect<void>;
   readonly setPhase: (phase: ActiveTurnPhase) => Effect.Effect<boolean>;
   readonly advanceTurn: (nextTurnId: string) => Effect.Effect<boolean>;
+  readonly markSettleOnCompletion: () => Effect.Effect<boolean>;
   readonly stop: (expectedTurnId: string, reason: TurnStopReason) => Effect.Effect<TurnStopVerdict>;
   readonly stopAnyTurn: (reason: TurnStopReason) => Effect.Effect<TurnStopVerdict>;
   readonly escalateShutdown: (interruptedByProcessEnd: boolean) => Effect.Effect<TurnStopVerdict>;
@@ -148,6 +151,7 @@ export const makeTurnRegistry = <T>(): Effect.Effect<TurnRegistry<T>> =>
       let currentPhase: TurnPhase = 'preparing';
       let recordedStopReason: TurnStopReason | undefined;
       let pendingInputOverride: PendingInputCancellationPolicy | undefined;
+      let settleOnCompletionTurnId: string | undefined;
       let payload!: T;
 
       const signalReason = Effect.fnUntraced(function* (
@@ -205,6 +209,9 @@ export const makeTurnRegistry = <T>(): Effect.Effect<TurnRegistry<T>> =>
             recordedStopReason.interruptedByProcessEnd
           );
         },
+        get settleOnCompletion() {
+          return settleOnCompletionTurnId === currentTurnId;
+        },
         awaitStop: Deferred.await(stopReasonDeferred),
         awaitReleased: Deferred.await(releasedDeferred),
         setPhase: (phase) =>
@@ -217,6 +224,13 @@ export const makeTurnRegistry = <T>(): Effect.Effect<TurnRegistry<T>> =>
           Effect.sync(() => {
             if (currentPhase === 'released') return false;
             currentTurnId = nextTurnId;
+            settleOnCompletionTurnId = undefined;
+            return true;
+          }),
+        markSettleOnCompletion: () =>
+          Effect.sync(() => {
+            if (currentPhase === 'released') return false;
+            settleOnCompletionTurnId = currentTurnId;
             return true;
           }),
         stop: (expectedTurnId, reason) => signalReason(reason, expectedTurnId),

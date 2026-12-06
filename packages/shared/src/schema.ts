@@ -694,7 +694,7 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   userId: string;
   status?: SessionStatus;
   isArchived?: boolean;
-  /** User-owned tree execution barrier; inherited through containment and precise opener links. */
+  /** User-owned tree execution barrier; inherited through containment and logical-parent links. */
   collaborationStopped?: boolean;
   /** Turns and queued items from a bundle import that never run in `workspaceId`. */
   importFence?: SessionImportFence;
@@ -746,6 +746,27 @@ export type SessionMeta = SessionPullRequestRecordFields & {
    * metadata has not synced yet.
    */
   openedByRootSessionId?: SessionId;
+  /**
+   * Mutable logical parent conversation for sidebar grouping and tree actions
+   * (Archive / Settle / Snooze / Collaboration Stop), distinct from physical
+   * workspace containment (`parentSessionId`) and immutable creation provenance
+   * (`openedBySessionId`).
+   *
+   * - `undefined`: legacy/default fallback to `openedBySessionId`.
+   * - `null`: explicitly standalone top-level conversation.
+   * - `SessionId`: explicitly attached under that logical parent conversation.
+   */
+  parentConversationId?: SessionId | null;
+  /**
+   * Latest message timestamp (epoch ms) that should trigger human unread state.
+   * `lastMessageAt` still advances on every turn completion for ordering, PR
+   * polling, and inactivity settling.
+   *
+   * - `undefined`: legacy fallback to `lastMessageAt`.
+   * - `null`: explicitly quiet (e.g. only Agent-consumed turns have run).
+   * - `number`: latest human-alertable completion or explicit Mark-as-unread anchor.
+   */
+  unreadMessageAt?: number | null;
   /** Project binding for this session (GitHub repo or local project). */
   project?: ProjectRef;
   projectRun?: SessionProjectRun;
