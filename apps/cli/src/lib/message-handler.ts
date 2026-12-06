@@ -477,10 +477,8 @@ import {
 import { listSessionDirectory } from '@/lib/file-preview/session-directory-listing';
 import {
   CodeCollabV2DiffStore,
-  getCodeCollabV2DiffStoreDbPath,
   type CodeCollabV2DiffStoreEvent,
 } from '@/lib/code-collab/code-collab-v2-diff-store';
-import { systemBackupExcluder, type BackupExcluder } from '@lody/shared/node/backup-exclusion';
 import {
   mergePendingDiffStoreEvents,
   pendingEventFromAgentEditEvidence,
@@ -803,8 +801,6 @@ export interface MessageHandlerConfig {
     }) => Promise<import('@lody/shared/automations').RemoteAutomationRpcResult>;
   };
   encryptedWorkspace?: boolean;
-  /** Keeps an encrypted workspace's turn diffs out of system backups. */
-  backupExcluder?: BackupExcluder;
   encryptedExecution?: EncryptedAgentExecution;
   token: string;
   workspaceId: WorkspaceId;
@@ -1049,7 +1045,6 @@ export class MessageHandler {
     return this.tonboHold ?? noopTonboHoldHandle;
   }
   private readonly encryptedAttachments: boolean;
-  private readonly backupExcluder: BackupExcluder;
   private notificationService: CloudNotificationsPort | null;
   private usageTrackingService: CloudUsagePort | null;
   private readonly turnTokenUsage = new TurnTokenUsageLedger();
@@ -2429,7 +2424,6 @@ export class MessageHandler {
 
     const attachmentsDir = path.join(workspaceRoot, ATTACHMENTS_DIR_RELATIVE);
     await fs.promises.mkdir(attachmentsDir, { recursive: true });
-    if (this.encryptedAttachments) void this.backupExcluder.exclude(attachmentsDir);
 
     // Keep `.lody/` out of git's untracked set so attachments don't pollute the
     // working tree (worktree-safe via `--git-path`). Best-effort.
@@ -3883,7 +3877,6 @@ export class MessageHandler {
     this.sorbetCredentials = config.sorbetCredentials;
     this.refreshSorbetStoreMirror = config.refreshSorbetStoreMirror;
     this.encryptedAttachments = config.encryptedWorkspace === true;
-    this.backupExcluder = config.backupExcluder ?? systemBackupExcluder();
     // Create a child logger with workspace context for file logging
     this.logger = logger.child({
       workspaceName: config.workspaceSlug || config.workspaceId,
@@ -3943,10 +3936,6 @@ export class MessageHandler {
     this.usageTrackingService = this.cloudPort.usage;
     this.localProjectControlService = new LocalProjectControlService(this.logger);
     this.codeCollabV2DiffStore = new CodeCollabV2DiffStore(this.workspaceId);
-    if (config.encryptedWorkspace)
-      void this.backupExcluder.exclude(
-        path.dirname(getCodeCollabV2DiffStoreDbPath(this.workspaceId))
-      );
     const workspaceGitService = new WorkspaceGitService({
       logger: this.logger,
       workspaceDocument: this.workspaceDocument,
