@@ -7279,7 +7279,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     withScheduleStore: async <T>(
       id: string,
       fn: (store: ScheduleDocStore) => Promise<T> | T,
-      options?: { create?: boolean }
+      options?: { create?: boolean; deletion?: boolean }
     ): Promise<T> => {
       // A provisional ordinary Repo is for local input/read access, not for
       // accepting a scheduled body into a namespace that E2EE may retire.

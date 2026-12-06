@@ -549,6 +549,63 @@ describe('schedule-write-sync', () => {
     expect(await pending).toBe('paused');
     await cache.disposeAll();
   });
+  it('waits for a stale cached replica to hydrate before mutating it', async () => {
+    const hydrate = deferred();
+    const stale = { definition: { activationId: 'stale' } };
+    const cache = createManagedStoreCache({
+      releaseDelayMs: 60_000,
+      create: async () => ({
+        dispose() {},
+        getState: () => stale,
+        firstSynced: hydrate.promise,
+        waitUntilSynced: async () => {},
+      }),
+    });
+    const write = vi.fn(() => 'paused');
+    const pending = withScheduleWrite(cache, 'schedule', write);
+    await cache.get('schedule');
+    expect(write).not.toHaveBeenCalled();
+    hydrate.resolve();
+    expect(await pending).toBe('paused');
+    expect(write).toHaveBeenCalledOnce();
+    await cache.disposeAll();
+  });
+  it('fails an update instead of writing a stale replica when first sync outlives the wait', async () => {
+    vi.useFakeTimers();
+    const cache = createManagedStoreCache({
+      releaseDelayMs: 60_000,
+      create: async () => ({
+        dispose() {},
+        getState: () => ({ definition: { activationId: 'stale' } }),
+        firstSynced: new Promise<void>(() => {}),
+        waitUntilSynced: async () => {},
+      }),
+    });
+    const write = vi.fn(() => 'paused');
+    const pending = withScheduleWrite(cache, 'schedule', write);
+    await cache.get('schedule');
+    const rejection = expect(pending).rejects.toThrow('Try again in a moment');
+    await vi.advanceTimersByTimeAsync(5_000);
+    await rejection;
+    expect(write).not.toHaveBeenCalled();
+    vi.useRealTimers();
+    await cache.disposeAll();
+  });
+  it('allows an explicit deletion without waiting for a stale cached replica', async () => {
+    const cache = createManagedStoreCache({
+      releaseDelayMs: 60_000,
+      create: async () => ({
+        dispose() {},
+        getState: () => ({ definition: { activationId: 'stale' } }),
+        firstSynced: new Promise<void>(() => {}),
+        waitUntilSynced: async () => {},
+      }),
+    });
+    const write = vi.fn(() => 'deleted');
+    expect(await withScheduleWrite(cache, 'schedule', write, { deletion: true })).toBe('deleted');
+    expect(write).toHaveBeenCalledOnce();
+    await cache.disposeAll();
+  });
   it('creates a new definition offline without waiting for remote hydration', async () => {
     const cache = createManagedStoreCache({
       releaseDelayMs: 60_000,
