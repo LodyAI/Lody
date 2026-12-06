@@ -5920,6 +5920,7 @@
   "sharing.error.copy": "Could not copy the link to the clipboard. Allow clipboard access and try again, or copy the full link from the published page’s address bar.",
   "sharing.error.reset": "Could not confirm whether the link was reset. Reopen sharing to check its status before trying again.",
   "sharing.error.revoke": "Could not confirm whether sharing was stopped. Reopen sharing to check its status before trying again.",
+  "sharing.error.upgradeRequired": "This encrypted workspace requires a newer version of Lody before sharing can continue. Update Lody and try again.",
   "sharing.manager.failed": "Could not update sharing. Check the current settings and try again.",
   "sharing.renderError": "This conversation could not be displayed",
   "sharing.renderErrorDetail": "The shared document may contain unsupported content. Try reloading the page.",
