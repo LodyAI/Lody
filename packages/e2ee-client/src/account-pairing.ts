@@ -740,7 +740,8 @@ export function makeAccountPairing(input: {
       const persistedFlag = store.isUpgradeHalted
         ? yield* sql(store.isUpgradeHalted(row.lookup_id))
         : false;
-      if (!persistedFlag) return;
+      const unfinished = parseUnfinishedVerifications(row.lookup_id, entries);
+      if (!persistedFlag && !unfinished.hasAny) return;
       const decoded = decodePairingRequest(row.request);
       if (Result.isFailure(decoded)) return;
       const joinedGeneses = new Set<string>();
@@ -750,7 +751,6 @@ export function makeAccountPairing(input: {
         }
       }
       const persistedHalts = parseHaltEntries(yield* sql(store.joined(WORKSPACE_HALT_SCOPE)));
-      const unfinished = parseUnfinishedVerifications(row.lookup_id, entries);
       const toPersist: { lookupId: string; workspaceId: string }[] = [];
       for (const item of decoded.success.rows) {
         const genesisHex = hex(item.genesis);
@@ -867,6 +867,12 @@ export function makeAccountPairing(input: {
         const genesisHex = hex(item.genesis);
         const wsId = workspaceHalts.byGenesis.get(genesisHex);
         if (wsId !== undefined && !haltedIdByGenesis.has(genesisHex)) {
+          haltedIdByGenesis.set(genesisHex, wsId);
+        }
+      }
+      if (haltedIdByGenesis.size === 0) {
+        const unfinished = parseUnfinishedVerifications(row.lookup_id, joined);
+        for (const [genesisHex, wsId] of unfinished.byGenesis) {
           haltedIdByGenesis.set(genesisHex, wsId);
         }
       }
@@ -1038,6 +1044,13 @@ export function makeAccountPairing(input: {
         for (const genesisHex of rowGeneses) {
           const wsId = workspaceHalts.byGenesis.get(genesisHex);
           if (wsId !== undefined) {
+            haltedGeneses.add(genesisHex);
+            haltedWorkspaceIds.add(wsId);
+          }
+        }
+        if (haltedGeneses.size === 0) {
+          const unfinished = parseUnfinishedVerifications(row.lookup_id, joined);
+          for (const [genesisHex, wsId] of unfinished.byGenesis) {
             haltedGeneses.add(genesisHex);
             haltedWorkspaceIds.add(wsId);
           }

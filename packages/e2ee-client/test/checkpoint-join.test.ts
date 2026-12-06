@@ -4990,21 +4990,62 @@ describe('checkpoint joins for member invitations and account pairing', () => {
       'e2ee_storage'
     );
 
+    let coldSubmitCalls = 0;
     const coldRestart = makeAccountPairing({
       account: 'acct1111',
       store: store as never,
-      relay: makeRelay() as never,
+      relay: {
+        ...makeRelay(),
+        submit: (req: { lookupId: string; requestHex: string }) =>
+          Effect.sync(() => {
+            coldSubmitCalls++;
+            submitted = { lookupId: req.lookupId, requestHex: req.requestHex };
+          }),
+      } as never,
       deviceName: 'Test Device',
       approverWorkspaces: () => Effect.succeed([]),
       requesterWorkspaces: makeOmittedWorkspaces,
     });
-    await Effect.runPromise(coldRestart.cancelAccountPairing({ expectedLookupId: req2.lookupId }));
+    const { makeAutomaticPairingRuntime } = await import('../src/automatic-pairing-runtime');
+    const autoB = makeAutomaticPairingRuntime({
+      account: () => 'acct1111',
+      workspaces: () => [
+        { workspaceId: 'ws-a', name: 'Halted A', genesisHash: toHex(genesisA) },
+        { workspaceId: 'ws-b', name: 'Omitted B', genesisHash: toHex(genesisB) },
+      ],
+      deviceName: 'Test Device',
+      canPresent: () => true,
+      accessLoss: () => null,
+      crypto: globalThis.crypto,
+      run: Effect.runPromise,
+      runtime: {
+        accountPairingRequest: () => Effect.runPromise(coldRestart.accountPairingRequest()),
+        requestAccountPairing: (opts: Record<string, unknown>) =>
+          Effect.runPromise(coldRestart.requestAccountPairing(opts as never)),
+        cancelAccountPairing: (opts?: { expectedLookupId: string }) =>
+          Effect.runPromise(coldRestart.cancelAccountPairing(opts)),
+      } as never,
+      relay: {
+        exchange: (req: Record<string, unknown>) =>
+          Effect.succeed({ ...req, state: 'pending' as const }),
+        read: () => Effect.succeed(null),
+        pending: () => Effect.succeed([]),
+      } as never,
+    });
+    const startedB = await autoB.startAutomaticPairing('ws-b');
+    expect(startedB.phase).toBe('waiting');
+    expect(coldSubmitCalls).toBe(1);
+    expect(joinedByLookup.get('upgrade-halt:workspace')?.has(`halt:${toHex(genesisA)}:ws-a`)).toBe(
+      true
+    );
     expect(joinedByLookup.get('upgrade-halt:workspace')?.has(`halt:${toHex(genesisB)}:ws-b`)).toBe(
-      undefined
+      false
     );
-    const pairB = await Effect.runPromise(
-      coldRestart.requestAccountPairing({ workspaceId: 'ws-b' })
+
+    const selectAAfterCancel = await Effect.runPromise(
+      coldRestart.requestAccountPairing({ workspaceId: 'ws-a' })
     );
-    expect(pairB.status).toBe('waiting');
+    expect(selectAAfterCancel.status).toBe('upgrade-required');
+    expect(coldSubmitCalls).toBe(1);
   });
 });
