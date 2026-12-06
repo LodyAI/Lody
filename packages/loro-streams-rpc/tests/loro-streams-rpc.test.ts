@@ -2467,6 +2467,43 @@ describe('createLoroStreamsJsonStreamClient', () => {
     expect(new URL(String(instance.options.url)).hostname).toMatch(/^api-[ab]\.streams\.invalid$/);
   });
 
+  it('caches ensured JSON streams across calls and re-ensures after append returns 404', async () => {
+    streamsClientMockFns.create.mockResolvedValue({
+      ok: true,
+      result: {
+        created: true,
+        contentType: 'application/json',
+        nextOffset: '-1',
+        closed: false,
+      },
+    });
+    streamsClientMockFns.append.mockResolvedValueOnce({
+      ok: false,
+      result: {
+        code: 'not_found',
+        status: 404,
+        message: 'stream expired',
+      },
+    });
+
+    const client = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+    });
+
+    await client.ensureJsonStream('workspace-1:rpc:req:machine-1', 3600);
+    await client.ensureJsonStream('workspace-1:rpc:req:machine-1', 3600);
+    expect(streamsClientMockFns.create).toHaveBeenCalledTimes(1);
+
+    await expect(
+      client.appendJson('workspace-1:rpc:req:machine-1', { id: 'msg-1' })
+    ).rejects.toThrow(LoroStreamsGatewayError);
+
+    await client.ensureJsonStream('workspace-1:rpc:req:machine-1', 3600);
+    expect(streamsClientMockFns.create).toHaveBeenCalledTimes(2);
+  });
+
   it('routes hot JSON RPC appends and live reads through shard origins', async () => {
     streamsClientMockFns.append.mockResolvedValue({
       ok: true,

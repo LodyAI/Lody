@@ -25,7 +25,7 @@ import { TodayMentionDecorators } from './editor/today-mention-decorators';
 import { TODAY_INDENT_PX, type TodayEditorController } from './editor/today-editor-controller';
 import { offsetFromPoint } from './editor/caret-geometry';
 import { TodayMention, todayMentionGaps } from './today-session-mention';
-import { todayEmbedFor } from './today-links';
+import { findTodayLinks, todayEmbedFor } from './today-links';
 import {
   openTodayLink,
   TodayEmbedView,
@@ -1240,10 +1240,12 @@ const TodayRow = memo(function TodayRow(props: {
 function TodayStaticText(props: { node: TodayNodeView }) {
   const { text, mentions } = props.node;
   if (!text) return '\u200b';
+  // Compute links once per row instead of once per text segment between mentions.
+  const links = findTodayLinks(text);
   const parts: ReactNode[] = [];
   let cursor = 0;
   const run = (end: number) => (
-    <TodayLinkedText text={text.slice(cursor, end)} offset={cursor} full={text} />
+    <TodayLinkedText text={text.slice(cursor, end)} offset={cursor} full={text} links={links} />
   );
   for (const mention of mentions) {
     if (mention.start > cursor) parts.push(run(mention.start));
@@ -1269,7 +1271,10 @@ function useNearViewportPage(
 ): { store: TodayPageStore | undefined; failed: boolean; retry: () => void } {
   const [near, setNear] = useState(() => typeof IntersectionObserver === 'undefined');
   const shouldAcquire = eager || near;
-  const [store, setStore] = useState<TodayPageStore | undefined>(() => cache.peek(docId));
+  const [acquiredState, setAcquiredState] = useState<{
+    docId: string;
+    store: TodayPageStore | undefined;
+  }>(() => ({ docId, store: cache.peek(docId) }));
   const [failed, setFailed] = useState(false);
   // Bumped by Retry: a failed open is not cached, so acquiring again starts over.
   const [attempt, setAttempt] = useState(0);
@@ -1288,6 +1293,12 @@ function useNearViewportPage(
     let cancelled = false;
     let held = false;
     setFailed(false);
+    const peeked = cache.peek(docId);
+    if (peeked) {
+      setAcquiredState((prev) =>
+        prev.docId === docId && prev.store === peeked ? prev : { docId, store: peeked }
+      );
+    }
     cache.acquire(docId).then(
       (acquired) => {
         if (cancelled) {
@@ -1295,7 +1306,9 @@ function useNearViewportPage(
           return;
         }
         held = true;
-        setStore(acquired);
+        setAcquiredState((prev) =>
+          prev.docId === docId && prev.store === acquired ? prev : { docId, store: acquired }
+        );
       },
       (error: unknown) => {
         console.warn('Today page failed to open', { docId, error });
@@ -1304,10 +1317,12 @@ function useNearViewportPage(
     );
     return () => {
       cancelled = true;
-      setStore(undefined);
       if (held) cache.releaseRef(docId);
     };
   }, [attempt, cache, docId, shouldAcquire]);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
+  // On warm cache hits, expose `cache.peek(docId)` immediately during render so
+  // switching dates never flashes a blank placeholder frame.
+  const store = acquiredState.docId === docId ? acquiredState.store : cache.peek(docId);
   return { store, failed, retry };
 }

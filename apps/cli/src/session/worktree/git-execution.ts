@@ -36,6 +36,7 @@ export interface WorktreeGitCommand {
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly input?: string | Buffer;
   readonly timeout?: number;
 }
 export interface CredentialHelperProbe {
@@ -89,6 +90,7 @@ export const WorktreeGitLive = Layer.effect(
             args: command.args,
             cwd: command.cwd,
             env,
+            ...(command.input !== undefined ? { input: command.input } : {}),
             timeout: command.timeout ?? WORKTREE_GIT_TIMEOUT_MS,
             maxOutputBytes: GIT_MAX_OUTPUT_BYTES,
           }).pipe(

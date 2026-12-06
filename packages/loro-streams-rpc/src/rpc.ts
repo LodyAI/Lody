@@ -1390,6 +1390,23 @@ export function createLoroStreamsJsonStreamClient(options: {
 }): LoroStreamsJsonStreamClient {
   const fetchImpl = options.fetchImpl ?? fetch;
   const wsEnabled = options.webSocket?.enabled === true;
+  const STREAM_CLIENT_CACHE_LIMIT = 128;
+  const ENSURED_STREAM_CACHE_LIMIT = 256;
+  const ENSURED_STREAM_MAX_TTL_MS = 5 * 60_000;
+  const streamClientCache = new Map<string, StreamsClient>();
+  const ensuredStreams = new Map<
+    string,
+    { readonly streamId: string; readonly expiresAt: number }
+  >();
+  const inFlightEnsures = new Map<string, Promise<void>>();
+
+  const evictEnsuredStream = (streamId: string): void => {
+    for (const [key, entry] of ensuredStreams) {
+      if (entry.streamId === streamId) {
+        ensuredStreams.delete(key);
+      }
+    }
+  };
 
   const getStreamUrl = (streamId: string, operation: JsonStreamOperation = 'ensure'): string => {
     const baseUrl = normalizeLoroGatewayBaseUrl(options.getBaseUrl?.() ?? options.baseUrl);
@@ -1417,8 +1434,13 @@ export function createLoroStreamsJsonStreamClient(options: {
           url: options.webSocket?.url ?? baseUrl,
         } as StreamsClientWebSocketOptions)
       : undefined;
-    return {
-      client: new StreamsClient({
+    const cacheKey = `${operation}\0${url}\0${resolvedWebSocket?.url ?? ''}`;
+    let client = streamClientCache.get(cacheKey);
+    if (client) {
+      streamClientCache.delete(cacheKey);
+      streamClientCache.set(cacheKey, client);
+    } else {
+      client = new StreamsClient({
         url,
         auth: options.auth
           ? async (context) => {
@@ -1438,7 +1460,15 @@ export function createLoroStreamsJsonStreamClient(options: {
                   options.timeout?.uploadTimeoutMs ?? options.timeout?.connectTimeoutMs ?? 10_000,
               }
             : options.timeout,
-      }),
+      });
+      if (streamClientCache.size >= STREAM_CLIENT_CACHE_LIMIT) {
+        const oldestKey = streamClientCache.keys().next().value;
+        if (oldestKey !== undefined) streamClientCache.delete(oldestKey);
+      }
+      streamClientCache.set(cacheKey, client);
+    }
+    return {
+      client,
       context: {
         operation: `json.${operation}`,
         method: operation === 'ensure' ? 'PUT' : method,
@@ -1453,49 +1483,83 @@ export function createLoroStreamsJsonStreamClient(options: {
     ensureJsonStream: async (streamId: string, retentionSeconds?: number): Promise<void> => {
       const { client: streamClient, context } = getStreamClient(streamId);
       const requestedTtlSeconds = normalizeRetentionSeconds(retentionSeconds);
-      const createResult = await streamClient.create({
-        contentType: JSON_STREAM_CONTENT_TYPE,
-        ttlSeconds: requestedTtlSeconds,
-      });
-
-      if (createResult.ok) {
+      const ensureKey = `${context.url}\0${requestedTtlSeconds ?? 'none'}`;
+      const now = Date.now();
+      const cached = ensuredStreams.get(ensureKey);
+      if (cached && cached.expiresAt > now) {
         return;
       }
-
-      if ('status' in createResult.result && createResult.result.status === 409) {
-        const headResult = await streamClient.head();
-        if (
-          headResult.ok &&
-          isCompatibleExistingJsonStream(headResult.result, requestedTtlSeconds)
-        ) {
-          return;
-        }
-
-        if (!headResult.ok) {
-          throw toLoroGatewayError('inspect existing stream', streamId, headResult.result, {
-            ...context,
-            operation: 'json.ensure.head',
-            method: 'HEAD',
-          });
-        }
+      const existingInFlight = inFlightEnsures.get(ensureKey);
+      if (existingInFlight) {
+        return await existingInFlight;
       }
 
-      throw toLoroGatewayError('ensure stream', streamId, createResult.result, context);
+      const promise = (async () => {
+        const createResult = await streamClient.create({
+          contentType: JSON_STREAM_CONTENT_TYPE,
+          ttlSeconds: requestedTtlSeconds,
+        });
+
+        if (!createResult.ok) {
+          let compatibleExisting = false;
+          if ('status' in createResult.result && createResult.result.status === 409) {
+            const headResult = await streamClient.head();
+            if (
+              headResult.ok &&
+              isCompatibleExistingJsonStream(headResult.result, requestedTtlSeconds)
+            ) {
+              compatibleExisting = true;
+            } else if (!headResult.ok) {
+              throw toLoroGatewayError('inspect existing stream', streamId, headResult.result, {
+                ...context,
+                operation: 'json.ensure.head',
+                method: 'HEAD',
+              });
+            }
+          }
+          if (!compatibleExisting) {
+            throw toLoroGatewayError('ensure stream', streamId, createResult.result, context);
+          }
+        }
+
+        const cacheTtlMs =
+          requestedTtlSeconds !== undefined
+            ? Math.min(ENSURED_STREAM_MAX_TTL_MS, Math.max(1_000, Math.floor((requestedTtlSeconds * 1000) / 2)))
+            : ENSURED_STREAM_MAX_TTL_MS;
+        if (ensuredStreams.size >= ENSURED_STREAM_CACHE_LIMIT && !ensuredStreams.has(ensureKey)) {
+          const oldestKey = ensuredStreams.keys().next().value;
+          if (oldestKey !== undefined) ensuredStreams.delete(oldestKey);
+        }
+        ensuredStreams.set(ensureKey, {
+          streamId,
+          expiresAt: Date.now() + cacheTtlMs,
+        });
+      })().finally(() => {
+        if (inFlightEnsures.get(ensureKey) === promise) {
+          inFlightEnsures.delete(ensureKey);
+        }
+      });
+
+      inFlightEnsures.set(ensureKey, promise);
+      return await promise;
     },
 
     appendJson: async (streamId: string, value: unknown): Promise<string | undefined> => {
       const { client: streamClient, context } = getStreamClient(streamId, 'append');
-      const result = unwrapStreamResult(
-        'append to stream',
-        streamId,
-        await streamClient.append({
-          part: {
-            contentType: JSON_STREAM_CONTENT_TYPE,
-            body: JSON.stringify(value),
-          },
-        }),
-        context
-      );
+      const appendResult = await streamClient.append({
+        part: {
+          contentType: JSON_STREAM_CONTENT_TYPE,
+          body: JSON.stringify(value),
+        },
+      });
+      if (
+        !appendResult.ok &&
+        'status' in appendResult.result &&
+        (appendResult.result.status === 404 || appendResult.result.status === 410)
+      ) {
+        evictEnsuredStream(streamId);
+      }
+      const result = unwrapStreamResult('append to stream', streamId, appendResult, context);
 
       return result.nextOffset;
     },
@@ -1586,6 +1650,12 @@ export function createLoroStreamsJsonStreamClient(options: {
             case 'reconnected':
               break;
             case 'error':
+              if (
+                'status' in event.error &&
+                (event.error.status === 404 || event.error.status === 410)
+              ) {
+                evictEnsuredStream(streamId);
+              }
               throw toLoroGatewayError('read live updates from', streamId, event.error, context);
           }
         }

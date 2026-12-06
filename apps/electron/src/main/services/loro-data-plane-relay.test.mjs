@@ -235,3 +235,100 @@ void test('a socket dropped for a protocol error does not fail requests on its s
   assert.deepEqual(await second, [])
   relay.destroy()
 })
+
+void test('wake() cancels backoff delay and dials immediately', async () => {
+  const { relay, sockets, sender } = createRelayHarness()
+  relay.attachSender(sender)
+  assert.equal(sockets.length, 1)
+  sockets[0].emit('error', new Error('cli still booting'))
+  sockets[0].emit('close')
+  await settle()
+  assert.equal(sockets.length, 1)
+
+  relay.wake()
+  assert.equal(sockets.length, 2)
+  sockets[1].emit('connect')
+  sockets[1].emit('data', Buffer.from('{"type":"authenticated"}\n'))
+  assert.equal(relay.isConnected(), true)
+  relay.destroy()
+})
+
+void test('unicasts peer-addressed server frames to the owning sender and broadcasts unaddressed frames', async () => {
+  const sockets = []
+  const makeSender = () => {
+    const messages = []
+    return {
+      messages,
+      isDestroyed: () => false,
+      send: (channel, value) => {
+        if (channel === 'loro.event') messages.push(value)
+      },
+      once() {},
+      on() {}
+    }
+  }
+  const senderA = makeSender()
+  const senderB = makeSender()
+  const relay = new LoroDataPlaneRelay(
+    () => ({ socketPath: '/unused/local-data-plane.sock', token: 'a'.repeat(64) }),
+    () => {
+      const socket = createControlledSocket()
+      sockets.push(socket)
+      return socket
+    }
+  )
+  relay.attachSender(senderA)
+  relay.attachSender(senderB)
+  sockets[0].emit('connect')
+  sockets[0].emit('data', Buffer.from('{"type":"authenticated"}\n'))
+  await settle()
+
+  relay.send(
+    {
+      type: 'subscribe',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'peer-a'
+    },
+    senderA
+  )
+  relay.send(
+    {
+      type: 'subscribe',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'peer-b'
+    },
+    senderB
+  )
+
+  const peerFrame = {
+    type: 'room-status',
+    protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+    workspaceId: 'ws-1',
+    peerId: 'peer-a',
+    room: { scope: 'meta' },
+    status: 'joined'
+  }
+  const broadcastFrame = {
+    type: 'presence',
+    protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+    workspaceId: 'ws-1',
+    dataBase64: 'AA=='
+  }
+  sockets[0].emit(
+    'data',
+    Buffer.from(`${JSON.stringify(peerFrame)}\n${JSON.stringify(broadcastFrame)}\n`)
+  )
+  await settle()
+
+  assert.deepEqual(
+    senderA.messages.map((m) => m.type),
+    ['room-status', 'presence']
+  )
+  assert.deepEqual(
+    senderB.messages.map((m) => m.type),
+    ['presence']
+  )
+  relay.destroy()
+})

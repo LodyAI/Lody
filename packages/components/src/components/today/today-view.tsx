@@ -21,6 +21,8 @@ import { formatKeyBinding, isMac } from '@/lib/commands';
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { todayFullWidthAtom } from '@/atoms/sidebar-state';
 import {
+  Suspense,
+  lazy,
   useCallback,
   useContext,
   useEffect,
@@ -97,9 +99,12 @@ import {
   todayOutline,
   todaySurfaceMarker,
 } from './outline.stylex';
-import { TodayConvertDialog } from './today-convert-dialog';
 import { TodaySelectionBar } from './today-selection-bar';
 import { TodayMentionStatusMenuHost } from './today-mention-status-menu';
+
+const LazyTodayConvertDialog = lazy(() =>
+  import('./today-convert-dialog').then((module) => ({ default: module.TodayConvertDialog }))
+);
 import {
   TodayMobileAncestorSheet,
   TodayMobileBatchBar,
@@ -461,19 +466,12 @@ export function TodayView(props: {
 
   useMobileBackHandler(handleMobileBack, { enabled: isMobile, layer: 'page' });
 
-  const { shortcuts: globalShortcuts } = useGlobalShortcuts();
-  const toggleWindowEntry = globalShortcuts.find((entry) => entry.id === 'today.toggleWindow');
-  const toggleWindowBinding = toggleWindowEntry
-    ? toggleWindowEntry.binding
-    : GLOBAL_SHORTCUT_DEFAULTS['today.toggleWindow'];
-
   if (!runtime || !userId) return null;
   const toolbarSurface: TodayToolbarSurface = standalone
     ? 'standalone'
     : pinnedColumn
       ? 'pinned'
       : 'page';
-  const openWindowLabel = t('today.openWindow', 'Open in new window');
   // Keep Toggle aria-label static to match aria-pressed; the tooltip states the next action.
   const pinControlLabel = standalone
     ? t('today.pinWindow', 'Keep on top')
@@ -558,37 +556,11 @@ export function TodayView(props: {
                     }
                   />
                   {!standalone && workspaceSlug && isElectronRenderer() ? (
-                    <Tooltip.Root>
-                      <Tooltip.Trigger
-                        render={
-                          <Button
-                            variant="ghost"
-                            size="small"
-                            icon
-                            aria-label={openWindowLabel}
-                            onClick={() =>
-                              openTodayWindow({
-                                workspace: workspaceSlug,
-                                member: props.target.member,
-                                date: props.target.date,
-                              })
-                            }
-                          >
-                            <PictureInPicture2 size={16} strokeWidth={1.5} />
-                          </Button>
-                        }
-                      />
-                      <Tooltip.Content side="bottom">
-                        {toggleWindowBinding ? (
-                          <span {...stylex.props(styles.tooltipWithShortcut)}>
-                            {openWindowLabel}
-                            <Kbd>{formatKeyBinding(toggleWindowBinding)}</Kbd>
-                          </span>
-                        ) : (
-                          openWindowLabel
-                        )}
-                      </Tooltip.Content>
-                    </Tooltip.Root>
+                    <TodayOpenWindowButton
+                      workspaceSlug={workspaceSlug}
+                      member={props.target.member}
+                      date={props.target.date}
+                    />
                   ) : null}
                   {props.onTogglePin ? (
                     <Tooltip.Root>
@@ -1324,7 +1296,7 @@ export function TodayNodeActions(props: {
   const { t } = useTranslation();
   const controller = useTodayEditor();
   const mobile = useContext(TodayMobileContext);
-  const ConvertDialog = props.ConvertDialog ?? TodayConvertDialog;
+  const CustomConvertDialog = props.ConvertDialog;
   const [converting, setConverting] = useState<{
     store: TodayPageStore;
     nodeId: TodayNodeId;
@@ -1373,6 +1345,44 @@ export function TodayNodeActions(props: {
       snapshot: readTodayText(text),
     });
   };
+  const convertDialogProps = {
+    open: converting !== null,
+    prompt: converting?.prompt ?? '',
+    promptWithAncestors: converting?.promptWithAncestors ?? null,
+    onPresented: () => controller?.deactivate(),
+    onOpenChange: (open: boolean) => {
+      if (!open) {
+        setConverting(null);
+        controller?.clearBlockSelection();
+      }
+    },
+    onAccepted: (sessionId: SessionId) => {
+      const target = converting;
+      if (!target) return;
+      const { store, nodeId, snapshot } = target;
+      const mention = { kind: 'session', id: sessionId };
+      const converted = store.undo.structural(() =>
+        store.outline.convertToMention(nodeId, mention, snapshot)
+      );
+      if (!converted) {
+        store.undo.structural(() =>
+          store.outline.insertMentionNode(
+            { parentId: null, index: Number.MAX_SAFE_INTEGER },
+            mention
+          )
+        );
+      }
+      if (props.pinned) controller?.onOpenSession?.(sessionId);
+      else if (mobile) {
+        toast.success(t('today.mobile.converted', 'Converted to task'), {
+          action: {
+            label: t('today.mobile.openMention', 'Open'),
+            onClick: () => controller?.onOpenSession?.(sessionId),
+          },
+        });
+      }
+    },
+  };
   return (
     <>
       {mobile ? (
@@ -1417,46 +1427,79 @@ export function TodayNodeActions(props: {
           />
         )
       ) : null}
-      <ConvertDialog
-        open={converting !== null}
-        prompt={converting?.prompt ?? ''}
-        promptWithAncestors={converting?.promptWithAncestors ?? null}
-        onPresented={() => controller?.deactivate()}
-        onOpenChange={(open) => {
-          if (!open) {
-            setConverting(null);
-            controller?.clearBlockSelection();
-          }
-        }}
-        onAccepted={(sessionId) => {
-          const target = converting;
-          if (!target) return;
-          const { store, nodeId, snapshot } = target;
-          const mention = { kind: 'session', id: sessionId };
-          const converted = store.undo.structural(() =>
-            store.outline.convertToMention(nodeId, mention, snapshot)
-          );
-          if (!converted) {
-            store.undo.structural(() =>
-              store.outline.insertMentionNode(
-                { parentId: null, index: Number.MAX_SAFE_INTEGER },
-                mention
-              )
-            );
-          }
-          if (props.pinned) controller?.onOpenSession?.(sessionId);
-          else if (mobile) {
-            toast.success(t('today.mobile.converted', 'Converted to task'), {
-              action: {
-                label: t('today.mobile.openMention', 'Open'),
-                onClick: () => controller?.onOpenSession?.(sessionId),
-              },
-            });
-          }
-        }}
-      />
+      {CustomConvertDialog ? (
+        <CustomConvertDialog {...convertDialogProps} />
+      ) : converting !== null ? (
+        <Suspense fallback={null}>
+          <LazyTodayConvertDialog {...convertDialogProps} />
+        </Suspense>
+      ) : null}
     </>
   );
+}
+
+function TodayOpenWindowButton(props: {
+  workspaceSlug: string;
+  member?: string;
+  date?: string;
+}) {
+  const { t } = useTranslation();
+  const { shortcuts: globalShortcuts } = useGlobalShortcuts();
+  const toggleWindowEntry = globalShortcuts.find((entry) => entry.id === 'today.toggleWindow');
+  const toggleWindowBinding = toggleWindowEntry
+    ? toggleWindowEntry.binding
+    : GLOBAL_SHORTCUT_DEFAULTS['today.toggleWindow'];
+  const openWindowLabel = t('today.openWindow', 'Open in new window');
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        render={
+          <Button
+            variant="ghost"
+            size="small"
+            icon
+            aria-label={openWindowLabel}
+            onClick={() =>
+              openTodayWindow({
+                workspace: props.workspaceSlug,
+                member: props.member,
+                date: props.date,
+              })
+            }
+          >
+            <PictureInPicture2 size={16} strokeWidth={1.5} />
+          </Button>
+        }
+      />
+      <Tooltip.Content side="bottom">
+        {toggleWindowBinding ? (
+          <span {...stylex.props(styles.tooltipWithShortcut)}>
+            {openWindowLabel}
+            <Kbd>{formatKeyBinding(toggleWindowBinding)}</Kbd>
+          </span>
+        ) : (
+          openWindowLabel
+        )}
+      </Tooltip.Content>
+    </Tooltip.Root>
+  );
+}
+
+const calendarFormattersCache = new Map<
+  string,
+  { weekday: Intl.DateTimeFormat; month: Intl.DateTimeFormat }
+>();
+
+function getCalendarFormatters(locale: string) {
+  let cached = calendarFormattersCache.get(locale);
+  if (!cached) {
+    cached = {
+      weekday: new Intl.DateTimeFormat(locale, { weekday: 'narrow' }),
+      month: new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'long' }),
+    };
+    calendarFormattersCache.set(locale, cached);
+  }
+  return cached;
 }
 
 function TodayCalendar(props: {
@@ -1471,13 +1514,9 @@ function TodayCalendar(props: {
   const [month, setMonth] = useState(() => todayDateToLocalDate(props.selected));
   const marked = useMemo(() => new Set(props.registered), [props.registered]);
   const cells = useMemo(() => monthCells(month), [month]);
-  const weekdayFormat = new Intl.DateTimeFormat(toIntlLocaleOrEn(props.language), {
-    weekday: 'narrow',
-  });
-  const monthFormat = new Intl.DateTimeFormat(toIntlLocaleOrEn(props.language), {
-    year: 'numeric',
-    month: 'long',
-  });
+  const { weekday: weekdayFormat, month: monthFormat } = getCalendarFormatters(
+    toIntlLocaleOrEn(props.language)
+  );
   const calendarLabel = t('today.calendar', 'Pick a date');
   return (
     <Popover.Root

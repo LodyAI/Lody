@@ -388,10 +388,11 @@ export class WorktreeManager {
     args: string[],
     cwd: string,
     env?: NodeJS.ProcessEnv,
-    timeout?: number
+    timeout?: number,
+    input?: string
   ): Promise<string> {
     return worktreeGitLegacy.run(
-      { args, cwd, env, timeout },
+      { args, cwd, env, timeout, ...(input !== undefined ? { input } : {}) },
       { logger: this.logger, logPrefix: `[${this.repoId}]`, nodeProcess: this.nodeProcess }
     );
   }
@@ -745,6 +746,10 @@ export class WorktreeManager {
       if (await this.isRepoEmpty()) {
         this.logger.debug(`[${this.repoId}] Remote repository is empty, creating initial commit`);
         await this.createInitialCommit();
+      } else {
+        // Populate `refs/remotes/origin/*` locally from the freshly cloned `refs/heads/*`
+        // so `createWorktree` does not have to run a redundant second network `git fetch`.
+        await this.populateOriginRefsFromBareClone();
       }
       return;
     }
@@ -762,32 +767,7 @@ export class WorktreeManager {
         buildBrokerAuthEnv(brokerAuth),
         fetchMode === 'best-effort' ? BEST_EFFORT_FETCH_TIMEOUT_MS : undefined
       );
-      let originHead: string | null = null;
-      let originMain: string | null = null;
-      let originMaster: string | null = null;
-      try {
-        originHead = await this.runGit(['rev-parse', 'origin/HEAD'], this.bareGitDir);
-      } catch (error) {
-        rethrowWorktreeGitInfrastructureFailure(error);
-        originHead = null;
-      }
-      try {
-        originMain = await this.runGit(['rev-parse', 'origin/main'], this.bareGitDir);
-      } catch (error) {
-        rethrowWorktreeGitInfrastructureFailure(error);
-        originMain = null;
-      }
-      try {
-        originMaster = await this.runGit(['rev-parse', 'origin/master'], this.bareGitDir);
-      } catch (error) {
-        rethrowWorktreeGitInfrastructureFailure(error);
-        originMaster = null;
-      }
-      this.logger.debug(
-        `[${this.repoId}] Fetch completed (origin/HEAD=${originHead ?? 'unknown'} origin/main=${
-          originMain ?? 'unknown'
-        } origin/master=${originMaster ?? 'unknown'})`
-      );
+      this.logger.debug(`[${this.repoId}] Fetch completed`);
     } catch (error) {
       // A bare timeout is projected only after the process Scope released.
       // Mixed timeout/release failures retain ProcessCleanupFailed and still escape.
@@ -1230,18 +1210,62 @@ export class WorktreeManager {
     );
   }
 
+  private async populateOriginRefsFromBareClone(): Promise<void> {
+    try {
+      // Mirror cloned heads into `refs/remotes/origin/*` locally via `update-ref`
+      // without invoking `git fetch` or hitting the network again.
+      const headsOutput = await this.runGit(['show-ref', '--heads'], this.bareGitDir);
+      const commands: string[] = [];
+      for (const rawLine of headsOutput.split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const spaceIdx = line.indexOf(' ');
+        if (spaceIdx <= 0) continue;
+        const sha = line.slice(0, spaceIdx);
+        const ref = line.slice(spaceIdx + 1);
+        if (!ref.startsWith('refs/heads/')) continue;
+        const branch = ref.slice('refs/heads/'.length);
+        commands.push(`update refs/remotes/origin/${branch}\0${sha}\0\0`);
+      }
+      if (commands.length > 0) {
+        await this.runGit(
+          ['update-ref', '--stdin', '-z'],
+          this.bareGitDir,
+          undefined,
+          undefined,
+          commands.join('')
+        );
+      }
+      const headSymref = (
+        await this.runGit(['symbolic-ref', '--quiet', 'HEAD'], this.bareGitDir).catch(() => '')
+      ).trim();
+      if (headSymref.startsWith('refs/heads/')) {
+        const defaultBranch = headSymref.slice('refs/heads/'.length);
+        await this.runGit(
+          ['symbolic-ref', 'refs/remotes/origin/HEAD', `refs/remotes/origin/${defaultBranch}`],
+          this.bareGitDir
+        ).catch(() => {});
+      }
+    } catch (error) {
+      rethrowWorktreeGitInfrastructureFailure(error);
+      this.logger.debug(
+        `[${this.repoId}] Local bare-clone origin ref mirror failed: ${formatErrorMessage(error)}`
+      );
+    }
+  }
+
   private async runFreshWorktreeAddWithPruneRetry(
     sessionId: SessionId,
     worktreePath: string,
     startPoint: string,
     cwd: string,
     env: NodeJS.ProcessEnv
-  ): Promise<void> {
+  ): Promise<string> {
     const branchName = await this.resolveAvailableSessionBranchName(sessionId);
     const createArgs = ['worktree', 'add', '-b', branchName, worktreePath, startPoint];
     try {
       await this.runGit(createArgs, cwd, env);
-      return;
+      return branchName;
     } catch (error) {
       rethrowWorktreeGitInfrastructureFailure(error);
       if (!this.isLikelyStaleWorktreeError(error)) {
@@ -1274,7 +1298,7 @@ export class WorktreeManager {
             cwd,
             env
           );
-          return;
+          return branchName;
         }
       }
 
@@ -1286,11 +1310,17 @@ export class WorktreeManager {
         cwd,
         env
       );
+      return retryBranchName;
     }
   }
 
   private async resolveAvailableSessionBranchName(sessionId: SessionId): Promise<string> {
     const baseName = this.getDefaultSessionBranchName(sessionId);
+    // Fast O(1) check avoids scanning every branch in large repositories when the
+    // default session branch name does not collide (the overwhelmingly common case).
+    if (!(await this.hasLocalBranch(baseName))) {
+      return baseName;
+    }
     const output = await this.runGit(
       ['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads'],
       this.getGitAdminCwd()
@@ -1340,23 +1370,29 @@ export class WorktreeManager {
       }
 
       // A lost cache must be cloned before validating a persisted restore branch.
-      // Existing caches are fetched only once below; first clones also need that
-      // fetch to populate origin/* after installing the bare-clone refspec.
+      // Fresh clones mirror `refs/heads/*` into `refs/remotes/origin/*` locally,
+      // avoiding a redundant second network `git fetch origin --prune`.
+      let freshlyCloned = false;
       if (!this.isLocalSharedSource() && !fs.existsSync(this.bareGitDir)) {
         await this.ensureRepoLocked('skip', brokerAuth);
+        freshlyCloned = true;
       }
       const gitEnv = buildBrokerAuthEnv(brokerAuth);
       const existingBranchName = await this.resolveRestoreBranchName(restoreBranchName);
 
-      // Cutting a fresh branch needs up-to-date origin refs for its base, so the
-      // fetch is required there. Restoring from an existing local branch only
-      // needs local refs; fetch best-effort so an unreachable origin (offline,
-      // dead proxy) does not block the restore.
-      await this.ensureRepoLocked(
-        this.repoUrl ? (existingBranchName ? 'best-effort' : 'required') : 'skip',
-        brokerAuth
-      );
+      // Cutting a fresh branch on an existing cache needs up-to-date origin refs
+      // for its base, so the fetch is required there. Restoring from an existing
+      // local branch only needs local refs; fetch best-effort so an unreachable
+      // origin (offline, dead proxy) does not block the restore.
+      if (!freshlyCloned) {
+        await this.ensureRepoLocked(
+          this.repoUrl ? (existingBranchName ? 'best-effort' : 'required') : 'skip',
+          brokerAuth
+        );
+      }
 
+      let createdBranch: string;
+      let knownHeadSha: string | undefined;
       if (existingBranchName) {
         if (exactStartPoint) {
           const existingHead = await this.runGit(
@@ -1369,6 +1405,7 @@ export class WorktreeManager {
               `[${this.repoId}] Existing fork branch HEAD ${existingHead} does not match captured fork HEAD ${exactStartPoint}`
             );
           }
+          knownHeadSha = existingHead;
         }
         // Worktree missing but branch exists - create worktree from existing branch
         this.logger.debug(
@@ -1379,6 +1416,7 @@ export class WorktreeManager {
           gitAdminCwd,
           gitEnv
         );
+        createdBranch = existingBranchName;
       } else {
         if (exactStartPoint) {
           const verifiedStartPoint = await this.runGit(
@@ -1391,10 +1429,11 @@ export class WorktreeManager {
               `[${this.repoId}] Captured fork HEAD did not resolve exactly: ${exactStartPoint}`
             );
           }
+          knownHeadSha = verifiedStartPoint;
           this.logger.debug(
             `[${this.repoId}] Creating fork worktree from captured HEAD (sessionId=${sessionId} head=${exactStartPoint})`
           );
-          await this.runFreshWorktreeAddWithPruneRetry(
+          createdBranch = await this.runFreshWorktreeAddWithPruneRetry(
             sessionId,
             worktreePath,
             exactStartPoint,
@@ -1419,7 +1458,7 @@ export class WorktreeManager {
           this.logger.debug(
             `[${this.repoId}] Creating new worktree (sessionId=${sessionId} base=${resolvedBase}): ${worktreePath}`
           );
-          await this.runFreshWorktreeAddWithPruneRetry(
+          createdBranch = await this.runFreshWorktreeAddWithPruneRetry(
             sessionId,
             worktreePath,
             resolvedBase,
@@ -1430,7 +1469,24 @@ export class WorktreeManager {
       }
 
       this.ensureWorktreeGitdirIsRelative(sessionId);
-      const info = await this.getWorktreeInfo(sessionId);
+      const headSha =
+        knownHeadSha ??
+        ((
+          await this.runGit(['rev-parse', '--verify', 'HEAD^{commit}'], worktreePath).catch(
+            (error) => {
+              rethrowWorktreeGitInfrastructureFailure(error);
+              return '';
+            }
+          )
+        ).trim() ||
+          null);
+      const info: WorktreeInfo = {
+        sessionId,
+        hostPath: this.getWorktreeHostPath(sessionId),
+        branch: createdBranch,
+        isClean: true,
+        headSha,
+      };
       this.logger.debug(
         `[${this.repoId}] Worktree ready (sessionId=${sessionId} branch=${info.branch} head=${info.headSha ?? 'unknown'}): host=${info.hostPath}`
       );

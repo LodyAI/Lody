@@ -273,7 +273,12 @@ export type SessionActions = {
   requestSessionDispatch: (
     sessionId: SessionId,
     userTurnId: string,
-    options?: { inputConfig?: SessionTurnInputConfig; machineId?: MachineId | null }
+    options?: {
+      entry?: SessionHistory;
+      inputConfig?: SessionTurnInputConfig;
+      machineId?: MachineId | null;
+      receiptPersisted?: boolean;
+    }
   ) => Promise<void>;
   /**
    * Stop by default. `interrupt` only ends the turn so queued input runs next

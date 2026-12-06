@@ -400,6 +400,25 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
         const row = rows[position];
         return row?.state === 'ready' ? row.turnId : readIdentity(list.get(position))?.turnId;
       });
+    if (hi === list.length && lo < hi) {
+      const fresh =
+        !identityDirty &&
+        indexedLength === list.length &&
+        (doc.getPendingTxnLength() === 0 || indexedOpCount === doc.opCount());
+      if (!fresh) {
+        positions.clear();
+        scannedFrom = list.length;
+        indexedLength = list.length;
+        indexedOpCount = doc.opCount();
+        identityDirty = false;
+      }
+      for (let position = hi - 1; position >= lo; position -= 1) {
+        const row = rows[position - lo];
+        const id = row?.state === 'ready' ? row.turnId : undefined;
+        if (id !== undefined && !positions.has(id)) positions.set(id, position);
+      }
+      if (lo < scannedFrom) scannedFrom = lo;
+    }
     return rows;
   };
   const invalidateDirectoryRows = (events: LoroEventBatch['events']) => {
@@ -591,7 +610,11 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       identityDirty = true;
   });
   const locate = (turnId: string): number | undefined => {
-    const indexed = ids.positionsOf(turnId);
+    // Only consult the shared full-history index if it is ALREADY warm and fresh.
+    // On a cold tail-paged open, calling `ids.positionsOf` would synchronously scan
+    // every element `0..list.length-1` across WASM (~130–650 ms on large sessions)
+    // just to look up a turn at the tail that `positions` already holds in O(1).
+    const indexed = ids.peekPositionsOf(turnId);
     if (indexed) {
       const last = indexed.at(-1);
       if (last === undefined) return undefined;
