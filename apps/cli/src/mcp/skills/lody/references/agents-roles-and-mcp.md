@@ -41,7 +41,7 @@ Every Lody-managed session connects to the built-in `lody` MCP server over loopb
 ### Workspace MCP & Project Default MCP
 
 - **Types**: **Command** servers (spawned locally with `command`, `args`, `env`, `envPassthrough`) and **HTTP** servers (`url`, `bearerToken`, `headers`, or local OAuth).
-- **Defaults and overrides**: Configure per-machine defaults in **Settings -> MCP** (falling back to workspace `--default` / `--no-default` when a machine has not customized its defaults), override defaults per project in **Settings -> Projects -> \<project\> -> Default MCP** (`project > machine > workspace`), or override per session/turn (`--mcp-server-ids '[]'` disables all external MCP servers).
+- **Defaults and overrides**: Set workspace-wide default selection (`--default` / `--no-default`), override defaults per project in **Settings -> Projects -> \<project\> -> Default MCP**, or override per session/turn (`--mcp-server-ids '[]'` disables all external MCP servers).
 - **Strict secret boundary**:
   - Workspace MCP definitions sync across the workspace, so **literal secrets are rejected** in `--env`, `--bearer-token`, `--header`, and credentialed URLs.
   - Shared entries may contain only exact `${VAR}` references (resolved from the executing machine owner's environment) or `--env-passthrough` variable names.
