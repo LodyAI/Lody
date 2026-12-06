@@ -1,8 +1,14 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import {
   RoostCloudHistoryTransportError,
   SESSION_HISTORY_READ_MAX_PAGE,
   buildReplayPromptFromHistory,
+  getMachineRoomId,
+  machineSupportsE2eeRoostStreams,
   resolveLatestSessionGoalFromHistory,
+  type MachineMeta,
   type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
@@ -38,7 +44,13 @@ import {
   type VisibleMessageEntry,
   type VisiblePrimaryPage,
 } from '@loro-dev/roost/lody-history';
-import type { SessionDocument } from '@/lib/loro/doc';
+import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import { acquireRoostStreamsSyncOwner, createRoostNodeSessionServices } from './roost-node-session';
+import {
+  RoostStreamsSyncLegacy,
+  isRoostHandleReleaseUnconfirmed,
+  pendingRoostHandleRelease,
+} from './roost-streams-sync';
 import {
   createRoostSessionBackendFactory,
   type RoostSessionBackendServices,
@@ -943,4 +955,241 @@ export function createDaemonRemoteRoostSessionHistoryFactory(
   return createRoostSessionBackendFactory((doc, meta) =>
     createRoostRemoteReadSessionServices(doc, syncSource, writeFallbackFactory, meta, options)
   );
+}
+
+/**
+ * Direct `lody-ec` write backend for remote-owned (or one-shot command) encrypted Roost sessions.
+ * Isolates writes in an ephemeral SQLite store inside `<encryptedRepositoryDirectory>/roost/`,
+ * syncs current `lody-ec` state before mutating, seals and confirms upload on `lody-ec`, and
+ * erases the ephemeral files on dispose.
+ */
+export function createEncryptedRoostDirectWriteFactory(
+  getManager: () => Pick<LoroDocumentManager, 'repo' | 'resolveEncryptedRoostDirectWriteConfig'>
+): SessionBackendFactory {
+  return createRoostSessionBackendFactory(async (doc) => {
+    const manager = getManager();
+    const sessionMeta = await doc.getMetaState?.();
+    if (!sessionMeta?.machineId) {
+      throw new Error('Session history owner is unavailable');
+    }
+    const ownerDoc = await manager.repo.getDocMeta(getMachineRoomId(sessionMeta.machineId));
+    const ownerMachine = ownerDoc?.meta as MachineMeta | undefined;
+    if (!machineSupportsE2eeRoostStreams(ownerMachine)) {
+      throw new Error('Update Lody on the conversation machine to use encrypted Roost history.');
+    }
+    const initialConfig = await manager.resolveEncryptedRoostDirectWriteConfig();
+    const dbPath = join(
+      initialConfig.repositoryDirectory,
+      'roost',
+      `remote-write-${randomUUID()}.sqlite3`
+    );
+    const cleanupDbFiles = async () => {
+      const files = [
+        dbPath,
+        `${dbPath}-wal`,
+        `${dbPath}-shm`,
+        `${dbPath}.identity.sqlite3`,
+        `${dbPath}.identity.sqlite3-wal`,
+        `${dbPath}.identity.sqlite3-shm`,
+      ];
+      await Promise.allSettled(files.map((file) => rm(file, { force: true })));
+    };
+    await mkdir(dirname(dbPath), { recursive: true });
+    let baseServices: RoostSessionBackendServices | undefined;
+    let activeSync: RoostStreamsSyncLegacy | undefined;
+    let untrackSync: (() => void) | undefined;
+    const detachedSyncs = new Set<RoostStreamsSyncLegacy>();
+    const detachedDrainPromises = new Set<Promise<void>>();
+    const pendingReleases = new Map<Promise<boolean>, unknown>();
+    const observedReleases = new WeakSet<Promise<boolean>>();
+    let releaseFailure: unknown;
+    let reportDrainFailure: ((error: unknown) => void) | undefined =
+      initialConfig.reportDrainFailure;
+
+    const recordReleaseFailure = (error: unknown): void => {
+      if (!isRoostHandleReleaseUnconfirmed(error)) return;
+      const failure = error ?? new Error('Encrypted Roost write handles did not release');
+      const settled = pendingRoostHandleRelease(error);
+      if (settled) {
+        if (observedReleases.has(settled)) return;
+        observedReleases.add(settled);
+        pendingReleases.set(settled, failure);
+        const finish = (released: boolean) => {
+          pendingReleases.delete(settled);
+          if (!released) releaseFailure ??= failure;
+        };
+        void settled.then(finish, () => finish(false));
+      } else {
+        releaseFailure ??= failure;
+      }
+      reportDrainFailure?.(error);
+    };
+
+    const observeDrain = (close: Promise<void>): void => {
+      const observed = close.catch(recordReleaseFailure).finally(() => {
+        detachedDrainPromises.delete(observed);
+      });
+      detachedDrainPromises.add(observed);
+    };
+
+    const drainDetachedSyncs = async (): Promise<void> => {
+      while (detachedSyncs.size > 0 || detachedDrainPromises.size > 0) {
+        for (const sync of detachedSyncs) observeDrain(sync.close());
+        detachedSyncs.clear();
+        await Promise.all(detachedDrainPromises);
+      }
+    };
+    const currentReleaseFailure = () => releaseFailure ?? pendingReleases.values().next().value;
+
+    const createTrackedSync = (
+      config: Awaited<ReturnType<typeof manager.resolveEncryptedRoostDirectWriteConfig>>
+    ): RoostStreamsSyncLegacy => {
+      if (config.reportDrainFailure) reportDrainFailure = config.reportDrainFailure;
+      const sync = new RoostStreamsSyncLegacy({
+        workspaceId: config.workspaceId,
+        streamsBaseUrl: config.streamsBaseUrl,
+        bucketId: config.bucketId,
+        payloadProtection: config.payloadProtection,
+        ...(config.shardHostSuffix !== undefined
+          ? { shardHostSuffix: config.shardHostSuffix }
+          : {}),
+        webSocketEnabled: false,
+        auth: config.auth,
+        isOwned: async () => true,
+        isSessionActive: () => false,
+        acquireOwner: () => acquireRoostStreamsSyncOwner({ dbPath }),
+        ...(config.fetch ? { fetch: config.fetch } : {}),
+        logger: config.logger,
+      });
+      let detach: () => void;
+      try {
+        detach = config.trackSync(sync, (drainPromise) => {
+          if (activeSync === sync) {
+            activeSync = undefined;
+            untrackSync = undefined;
+          }
+          if (drainPromise) {
+            observeDrain(drainPromise);
+          } else detachedSyncs.add(sync);
+        });
+      } catch (error) {
+        observeDrain(sync.close());
+        throw error;
+      }
+      activeSync = sync;
+      untrackSync = detach;
+      return sync;
+    };
+    const ensureActiveSync = async (): Promise<RoostStreamsSyncLegacy> => {
+      for (;;) {
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        if (activeSync) return activeSync;
+        await drainDetachedSyncs();
+        const drainFailure = currentReleaseFailure();
+        if (drainFailure !== undefined) throw drainFailure;
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        if (activeSync) return activeSync;
+        const freshConfig = await manager.resolveEncryptedRoostDirectWriteConfig();
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        if (activeSync) return activeSync;
+        if (detachedSyncs.size > 0 || detachedDrainPromises.size > 0) continue;
+        const lateFailure = currentReleaseFailure();
+        if (lateFailure !== undefined) throw lateFailure;
+        return createTrackedSync(freshConfig);
+      }
+    };
+    let disposed = false;
+    let disposePromise: Promise<void> | undefined;
+    const releaseResources = async (): Promise<void> => {
+      const pendingSync = activeSync;
+      activeSync = undefined;
+      const releaseTrack = untrackSync;
+      untrackSync = undefined;
+      let serviceFailure: unknown;
+      try {
+        await baseServices?.dispose?.();
+      } catch (error) {
+        serviceFailure = error ?? new Error('Encrypted Roost write store did not close');
+        reportDrainFailure?.(serviceFailure);
+      }
+      if (pendingSync) await pendingSync.close().catch(recordReleaseFailure);
+      await drainDetachedSyncs();
+      releaseTrack?.();
+      const failure = serviceFailure ?? currentReleaseFailure();
+      if (failure === undefined) await cleanupDbFiles();
+      else {
+        if (serviceFailure === undefined && releaseFailure === undefined && pendingReleases.size) {
+          void Promise.allSettled(pendingReleases.keys()).then(async () => {
+            if (currentReleaseFailure() === undefined) await cleanupDbFiles();
+          });
+        }
+        throw failure;
+      }
+    };
+    try {
+      createTrackedSync(initialConfig);
+      baseServices = await createRoostNodeSessionServices(doc, {
+        dbPath,
+        overrideEncryptedDbPath: true,
+      });
+    } catch (error) {
+      disposed = true;
+      await releaseResources().catch(() => {});
+      throw error;
+    }
+
+    const activeServices = baseServices;
+    let writeSerial: Promise<void> = Promise.resolve();
+    const runWrite = <T>(work: () => Promise<T>): Promise<T> => {
+      const next = writeSerial.then(async () => {
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        const syncForWrite = await ensureActiveSync();
+        const pulled = await syncForWrite.syncSession(doc.sessionId);
+        if (!pulled) {
+          throw new Error('Encrypted Roost history stream is unavailable; retry when online.');
+        }
+        const result = await work();
+        await activeServices.flushLocalWrites?.();
+        const pushed = await syncForWrite.syncSession(doc.sessionId);
+        if (!pushed) {
+          throw new Error('Encrypted Roost history write was not confirmed by Loro Streams.');
+        }
+        return result;
+      });
+      writeSerial = next.then(
+        () => undefined,
+        () => undefined
+      );
+      return next;
+    };
+
+    const baseCommands = activeServices.sessionData.commands;
+    return {
+      ...activeServices,
+      disableAutoRead: true,
+      sessionData: {
+        ...activeServices.sessionData,
+        commands: {
+          ...baseCommands,
+          appendTurn: (entry) => runWrite(() => baseCommands.appendTurn(entry)),
+          replaceTurn: (turnId, entry) => runWrite(() => baseCommands.replaceTurn(turnId, entry)),
+          applyHistoryAction: (action) => runWrite(() => baseCommands.applyHistoryAction(action)),
+          respondPermission: (requestId, outcome, options) =>
+            runWrite(() => baseCommands.respondPermission(requestId, outcome, options)),
+          applyHistoryImport: (input) => runWrite(() => baseCommands.applyHistoryImport(input)),
+        },
+      },
+      waitUntilSynced: async (options) => {
+        await writeSerial;
+        const syncForWait = await ensureActiveSync();
+        return await syncForWait.syncSession(doc.sessionId, options);
+      },
+      dispose: () => {
+        if (disposePromise) return disposePromise;
+        disposed = true;
+        disposePromise = writeSerial.then(releaseResources);
+        return disposePromise;
+      },
+    };
+  });
 }
