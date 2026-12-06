@@ -327,7 +327,15 @@ const shellStyles = stylex.create({
     paddingInlineEnd: 'calc(12px + var(--safe-area-right))',
   },
   /** The scroll area's own column. */
-  scrollColumn: { minHeight: 0, flexGrow: 1, flexShrink: 1, flexBasis: '0%' },
+  scrollColumn: {
+    minHeight: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    // Keep internal row and sticky-header z-indices inside the scroll list so
+    // they never paint over sibling sidebar chrome (such as floating banners).
+    isolation: 'isolate',
+  },
   scrollColumnDesktop: { marginTop: themeSpace[3] },
   scrollColumnMobile: {
     marginTop: themeSpace[4],
