@@ -215,12 +215,11 @@ const admissionIn = (
  * evidence must verify for that membership; its digest may differ from the record's when
  * an admission still in force is delivered again for a newer request.
  */
-const admitsIdentity = (
+const isRequestedDeviceActive = (
   view: LedgerView,
   decoded: DecodedRecord,
   membershipId: string,
-  requested: { readonly possessionEvidence: Uint8Array },
-  identity: AccountPairingIdentity
+  requested: { readonly possessionEvidence: Uint8Array }
 ): boolean => {
   const body = decoded.body;
   if (
@@ -230,14 +229,9 @@ const admitsIdentity = (
   )
     return false;
   const asked = evidenceKeyBundle(requested.possessionEvidence);
-  const retained = evidenceKeyBundle(identity.possessionEvidence);
-  if (Result.isFailure(asked) || Result.isFailure(retained)) return false;
+  if (Result.isFailure(asked)) return false;
   const admittedId = toHex(deviceIdOf(body.operation.keyBundle));
-  if (
-    admittedId !== toHex(deviceIdOf(asked.success)) ||
-    admittedId !== toHex(deviceIdOf(retained.success))
-  )
-    return false;
+  if (admittedId !== toHex(deviceIdOf(asked.success))) return false;
   const device = view.inspectState().devices.get(deviceIdHex(fromHex(admittedId)));
   if (device?.kind !== 'personal' || toHex(device.membershipId.toBytes()) !== membershipId)
     return false;
@@ -250,6 +244,21 @@ const admitsIdentity = (
       possessionDigest: possessionDigestOf(requested.possessionEvidence),
     })
   );
+};
+
+const admitsIdentity = (
+  view: LedgerView,
+  decoded: DecodedRecord,
+  membershipId: string,
+  requested: { readonly possessionEvidence: Uint8Array },
+  identity: AccountPairingIdentity
+): boolean => {
+  if (!isRequestedDeviceActive(view, decoded, membershipId, requested)) return false;
+  const body = decoded.body;
+  if (body.type !== 'ordinary' || body.operation.type !== 'admitDevice') return false;
+  const retained = evidenceKeyBundle(identity.possessionEvidence);
+  if (Result.isFailure(retained)) return false;
+  return toHex(deviceIdOf(body.operation.keyBundle)) === toHex(deviceIdOf(retained.success));
 };
 
 /** The account-pairing identity of one workspace on this device. */
@@ -751,6 +760,23 @@ export function makePortableAccountPairingRequester(input: {
             if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary')
               return yield* Effect.fail(fail('invalid-ledger'));
             return decoded.success.body.signer.toBytes();
+          }),
+        verifyActiveAdmission: (admissionRecordHash, requested) =>
+          Effect.gen(function* () {
+            if (input.joinSource) {
+              const joined = yield* admissionJoin(hint, admissionRecordHash);
+              const membershipId = yield* membership(joined.view);
+              const decoded = decodeRecord(joined.admissionRecord);
+              if (Result.isFailure(decoded)) return false;
+              return isRequestedDeviceActive(joined.view, decoded.success, membershipId, requested);
+            }
+            const checked = yield* verified(hint);
+            const membershipId = yield* membership(checked.view);
+            const record = admissionIn(checked.history, admissionRecordHash);
+            if (!record) return false;
+            const decoded = decodeRecord(record);
+            if (Result.isFailure(decoded)) return false;
+            return isRequestedDeviceActive(checked.view, decoded.success, membershipId, requested);
           }),
         acceptHistory: (admissionRecordHash, requested, hints) =>
           Effect.gen(function* () {

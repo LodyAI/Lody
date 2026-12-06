@@ -359,12 +359,18 @@ it('mobile entry re-verifies ready pins after receipt crash and refreshes incomp
   const { accountUserId, encodePairingRequest, hashRecordBytes } =
     await import('@lody/e2ee-core/protocol');
   const { envelopeFixture } = await import('../../../packages/e2ee-core/test/keys/fixture');
+  const { deviceEvidence } = await import('../../../packages/e2ee-core/test/ledger-devices');
   const { makeIndexedDbAccountPairingStore } =
     await import('../../e2ee-client/src/account-pairing-browser');
   const signedB = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
   const genesisHexB = hex(signedB.context.genesis.toBytes());
   const recordsB = signedB.records().map(hex);
   const admissionHashHexB = hex(hashRecordBytes(signedB.records().at(-1)!).toBytes());
+  const evidenceB = deviceEvidence(signedB.phone, {
+    genesis: signedB.context.genesis.toBytes(),
+    membershipId: new Uint8Array(16).fill(10),
+    kind: 'personal',
+  }).evidence as Uint8Array;
   const pageB = {
     workspaceId: 'ws-b',
     genesisHash: genesisHexB,
@@ -398,7 +404,7 @@ it('mobile entry re-verifies ready pins after receipt crash and refreshes incomp
       rows: [
         {
           genesis: signedB.context.genesis.toBytes(),
-          possessionEvidence: new Uint8Array(32).fill(1),
+          possessionEvidence: evidenceB,
           credentialHash: new Uint8Array(32).fill(2),
         },
       ],

@@ -344,6 +344,10 @@ export interface AccountPairingRequesterWorkspace {
    * verified history; fails when the history holds no such ordinary record. The new
    * device requires it to equal the approval's `approverDeviceId` for the first row. */
   admissionSigner(admissionRecordHash: Uint8Array): Effect.Effect<Uint8Array, unknown>;
+  verifyActiveAdmission?(
+    admissionRecordHash: Uint8Array,
+    requested: Omit<PairingRequestRow, 'genesis'>
+  ): Effect.Effect<boolean, unknown>;
   /** Prefetch required full-history rows in one transport round before acceptance. */
   prepareHistoryBatch?(workspaceIds: readonly string[]): Effect.Effect<void, unknown>;
   isLocallyJoined?(): Effect.Effect<boolean, unknown>;
@@ -781,11 +785,14 @@ export function makeAccountPairing(input: {
       const geneses = new Set(unfinished.items.map((item) => item.genesisHex));
       const workspaces = yield* requesterWorkspaces(undefined, { geneses, includeJoined: true });
       const localJoinedGeneses = new Set<string>();
+      let localJoinedReadFailure: unknown = undefined;
       if (input.locallyJoinedWorkspaces) {
-        const localJoined = yield* input
-          .locallyJoinedWorkspaces(geneses)
-          .pipe(Effect.catch(() => Effect.succeed([])));
-        for (const item of localJoined) localJoinedGeneses.add(item.genesisHex);
+        const localJoinedRes = yield* Effect.result(input.locallyJoinedWorkspaces(geneses));
+        if (Result.isFailure(localJoinedRes)) {
+          localJoinedReadFailure = localJoinedRes.failure;
+        } else {
+          for (const item of localJoinedRes.success) localJoinedGeneses.add(item.genesisHex);
+        }
       }
       const forceReadOnly = reverifyOptions?.readOnly === true;
       const confirmedHalted: AccountPairingRequesterWorkspace[] = [];
@@ -802,32 +809,78 @@ export function makeAccountPairing(input: {
           hasMissingWorkspace = true;
           continue;
         }
-        const locallyInstalled =
-          localJoinedGeneses.has(item.genesisHex) ||
-          (workspace.isLocallyJoined
-            ? yield* workspace.isLocallyJoined().pipe(Effect.catch(() => Effect.succeed(false)))
-            : false);
+        let locallyInstalled = localJoinedGeneses.has(item.genesisHex);
+        let localCheckFailed =
+          item.kind === 'accept' && localJoinedReadFailure !== undefined && !locallyInstalled;
+        if (!locallyInstalled && item.kind === 'accept' && workspace.isLocallyJoined) {
+          const localRes = yield* Effect.result(workspace.isLocallyJoined());
+          if (Result.isFailure(localRes)) {
+            localCheckFailed = true;
+            if (unresolvedFailure === undefined) unresolvedFailure = localRes.failure;
+          } else {
+            locallyInstalled = localRes.success;
+          }
+        }
+        if (
+          localCheckFailed &&
+          localJoinedReadFailure !== undefined &&
+          unresolvedFailure === undefined
+        ) {
+          unresolvedFailure = localJoinedReadFailure;
+        }
         if (
           item.kind === 'signer' ||
           forceReadOnly ||
           now() >= row.expires_at ||
-          locallyInstalled
+          locallyInstalled ||
+          localCheckFailed
         ) {
-          const res = yield* Effect.result(
-            workspace.admissionSigner(raw(item.admissionRecordHashHex))
-          );
-          if (Result.isFailure(res)) {
-            if (isUpgradeRequiredFailure(res.failure)) {
-              confirmedHalted.push(workspace);
-            } else if (isTerminalInstallFailure(res.failure)) {
+          const requested =
+            item.kind === 'accept'
+              ? decoded.success.rows.find((r) => hex(r.genesis) === item.genesisHex)
+              : undefined;
+          if (
+            item.kind === 'accept' &&
+            locallyInstalled &&
+            !localCheckFailed &&
+            workspace.verifyActiveAdmission &&
+            requested
+          ) {
+            const res = yield* Effect.result(
+              workspace.verifyActiveAdmission(raw(item.admissionRecordHashHex), requested)
+            );
+            if (Result.isFailure(res)) {
+              if (isUpgradeRequiredFailure(res.failure)) {
+                confirmedHalted.push(workspace);
+              } else if (isTerminalInstallFailure(res.failure)) {
+                verifiedReadOnly.push(item);
+              } else if (unresolvedFailure === undefined) {
+                unresolvedFailure = res.failure;
+              }
+            } else if (res.success) {
+              confirmedJoined.push({ item, workspace });
+            } else {
               verifiedReadOnly.push(item);
-            } else if (unresolvedFailure === undefined) {
-              unresolvedFailure = res.failure;
             }
-          } else if (item.kind === 'accept' && locallyInstalled) {
-            confirmedJoined.push({ item, workspace });
           } else {
-            verifiedReadOnly.push(item);
+            const res = yield* Effect.result(
+              workspace.admissionSigner(raw(item.admissionRecordHashHex))
+            );
+            if (Result.isFailure(res)) {
+              if (isUpgradeRequiredFailure(res.failure)) {
+                confirmedHalted.push(workspace);
+              } else if (isTerminalInstallFailure(res.failure)) {
+                verifiedReadOnly.push(item);
+              } else if (unresolvedFailure === undefined) {
+                unresolvedFailure = res.failure;
+              }
+            } else if (localCheckFailed) {
+              continue;
+            } else if (item.kind === 'accept' && locallyInstalled) {
+              confirmedJoined.push({ item, workspace });
+            } else {
+              verifiedReadOnly.push(item);
+            }
           }
         } else {
           const requested = decoded.success.rows.find((r) => hex(r.genesis) === item.genesisHex);
