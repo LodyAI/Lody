@@ -8,7 +8,15 @@ import { clearGitHubTokenEnv } from '@/lib/gh-token-env';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import { prependGhShimBinDirToPath } from '@/lib/gh-shim-script';
 import { applyRyugiHostsConfigEnv } from '@/lib/ryugi-host';
-import { ACPSessionId, getServerNow, MachineId, SessionId } from '@lody/shared';
+import {
+  ACPSessionId,
+  type AgentConfigCliType,
+  type AgentConfigId,
+  type AgentType,
+  getServerNow,
+  MachineId,
+  SessionId,
+} from '@lody/shared';
 import type { CreateAgentConfig, ISession, SessionMonitorRuntimeInfo } from './session-manager';
 import {
   SessionConfig,
@@ -467,6 +475,18 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         codexAuth: config.codexAuth,
         magpieGatewayUrl: config.magpieGatewayUrl,
       }),
+    };
+  }
+
+  getAgentIdentity(): {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: AgentType;
+  } {
+    return {
+      ...(this.config.agentConfigId ? { agentConfigId: this.config.agentConfigId } : {}),
+      cliType: this.config.agentCliType,
+      agentType: this.config.agentType,
     };
   }
 

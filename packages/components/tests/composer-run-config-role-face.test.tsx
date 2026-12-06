@@ -337,10 +337,10 @@ describe('DesktopRunConfigMenu role face', () => {
   });
 
   it.each([
-    { allowedMachineIds: [] as MachineId[], agentLocked: false },
-    { allowedMachineIds: [machineId], agentLocked: true },
+    { allowedMachineIds: [] as MachineId[], agentLockMode: 'unlocked' as const },
+    { allowedMachineIds: [machineId], agentLockMode: 'locked' as const },
   ])(
-    'keeps Agent selection locked for scope/lock $agentLocked $allowedMachineIds',
+    'keeps Agent selection locked for scope/lock $agentLockMode $allowedMachineIds',
     async (props) => {
       getDefaultStore().set(agentConfigMetaCacheAtom, { [agentConfig.id]: agentConfig });
       const view = await render({ ...props, availableAgentConfigs: undefined });

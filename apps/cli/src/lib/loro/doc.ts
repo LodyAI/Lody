@@ -496,7 +496,8 @@ export type LoroRepoPersistReason =
   | 'session-fork-commit'
   | 'session-fork-rollback'
   | 'session-edit-and-resend-commit'
-  | 'session-edit-and-resend-rollback';
+  | 'session-edit-and-resend-rollback'
+  | 'agent-switch-handover';
 
 /**
  * Upper bound for keeping a transient read's room joined while its first sync
@@ -4754,11 +4755,39 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     }
   }
 
-  async setACPSessionId(acpSessionId: ACPSessionId) {
+  async clearAcpRuntimeConfig(
+    preserveAcpSessionId?: ACPSessionId,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const next = this.acpRuntimeConfigPatchSerial.then(async () => {
+      if (signal?.aborted || !this.mirror || !this.handle) return;
+      const state = this.mirror.getState();
+      const current = state?.acpRuntimeConfig;
+      if (!current || Object.keys(current).length === 0) return;
+      if (preserveAcpSessionId && current.acpSessionId === preserveAcpSessionId) {
+        return;
+      }
+      this.handle.doc.getMap('acpRuntimeConfig').clear();
+      this.handle.doc.commit();
+    });
+    this.acpRuntimeConfigPatchSerial = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  private async upsertMetaIfAlive(
+    patch: Partial<SessionMeta>,
+    label: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<void> {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
     }
-    this.logger.debug(`[${this.sessionId}] setACPSessionId: getting current doc meta`);
+    if (options?.signal?.aborted) {
+      return;
+    }
     const current = await withSlowOperationWarning(
       this.repo.getDocMeta(this.roomId),
       this.logger,
@@ -4766,22 +4795,52 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       this.sessionId
     );
     if (isLoroRepoDocDeleted(current)) {
-      this.logger.debug(`[${this.sessionId}] setACPSessionId: doc deleted, skipping`);
+      this.logger.debug(`[${this.sessionId}] ${label}: doc deleted, skipping`);
       return;
     }
-    this.logger.debug(
-      `[${this.sessionId}] setACPSessionId: calling upsertDocMeta (acpSessionId=${acpSessionId})`
-    );
+    if (options?.signal?.aborted) {
+      return;
+    }
     await withSlowOperationWarning(
-      this.repo.upsertDocMeta(this.roomId, {
-        acpSessionId,
-        pendingAcpFork: undefined,
-      }),
+      this.repo.upsertDocMeta(this.roomId, patch),
       this.logger,
-      'repo.upsertDocMeta(acpSessionId)',
+      `repo.upsertDocMeta(${label})`,
       this.sessionId
     );
-    this.logger.debug(`[${this.sessionId}] setACPSessionId: upsertDocMeta complete`);
+  }
+
+  async commitAgentSwitch(
+    args: {
+      agentConfigId?: AgentConfigId;
+      cliType: AgentConfigCliType;
+      agentType: AgentType;
+      acpSessionId: ACPSessionId;
+      pendingAgentSwitchHandover?: SessionMeta['pendingAgentSwitchHandover'];
+    },
+    signal?: AbortSignal
+  ): Promise<void> {
+    await this.upsertMetaIfAlive(
+      {
+        ...(args.agentConfigId !== undefined ? { agentConfigId: args.agentConfigId } : {}),
+        cliType: args.cliType,
+        agentType: args.agentType,
+        acpSessionId: args.acpSessionId,
+        pendingAcpFork: undefined,
+        pendingAgentSwitchHandover: args.pendingAgentSwitchHandover,
+      },
+      'commitAgentSwitch',
+      { signal }
+    );
+  }
+
+  async setACPSessionId(acpSessionId: ACPSessionId) {
+    await this.upsertMetaIfAlive(
+      {
+        acpSessionId,
+        pendingAcpFork: undefined,
+      },
+      'acpSessionId'
+    );
   }
 
   async setTitle(title: string, source?: SessionTitleSource) {
@@ -5445,6 +5504,37 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     this.mirror?.dispose();
     this.mirror = null;
     this.handle = null;
+  }
+
+  async persistScopedWrites(
+    scope: 'meta' | 'doc' | 'all' = 'all',
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (signal?.aborted) {
+      return;
+    }
+    if (scope !== 'meta') {
+      if (!this.handle) {
+        throw new Error('SessionDocument not initialized');
+      }
+      await withSlowOperationWarning(
+        this.repo.persistDocNow(this.roomId, this.handle.doc),
+        this.logger,
+        `repo.persistDocNow(${this.roomId})`,
+        this.sessionId
+      );
+      if (signal?.aborted) {
+        return;
+      }
+    }
+    if (scope !== 'doc') {
+      await withSlowOperationWarning(
+        this.repo.persistMetaNow(),
+        this.logger,
+        `repo.persistMetaNow(${this.roomId})`,
+        this.sessionId
+      );
+    }
   }
 
   async flushLocalWrites(): Promise<void> {

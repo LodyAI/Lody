@@ -70,6 +70,7 @@ Ownership: [README.md](README.md).
   has no footer.
 - Streaming replies use a direct Copy action and turn-config info (set at open);
   Fork controls and loading need a finished turn.
+- Post-switch fork blocking (`lastAgentSwitchedTurnIndex`) reverse-scans hydrated `message` and unhydrated `placeholder` rows using `@lody/shared`'s `isAgentSwitchedEntry`, rendering `AgentSwitchedMeta` notices.
 - `ConversationColumn` owns the gutter; row shells add no horizontal pad. EVERY
   row shares one rail: prose, process labels/steps, live status and the mobile
   footer sit at `conversation.railInset`; thought prose aligns with its label.

@@ -1,6 +1,6 @@
 # Desktop E2E specs
 
-The active suite contains 30 scenarios: 6 `@P0` smoke journeys and 24 `@P1` deeper journeys.
+The active suite contains 31 scenarios: 6 `@P0` smoke journeys and 25 `@P1` deeper journeys.
 
 Every spec runs against the real built OSS Electron desktop and bundled CLI via Playwright Test ([`playwright.config.ts`](../../playwright.config.ts)). Non-onboarding scenarios enter the workspace directly (`forceOnboarding: false`) and seed prerequisite agents/projects through the unpackaged `LODY_E2E=1` bridge (`window.__LODY_E2E_BRIDGE__`) backed by production atoms/commands, while simulating only external ACP wires through [`ScriptedAcpServer`](../harness/scripted-acp-server.ts).
 
@@ -16,6 +16,7 @@ Every spec runs against the real built OSS Electron desktop and bundled CLI via 
 | [`onboarding.spec.ts`](./onboarding.spec.ts)                               | `LODY-ONBOARDING-001` (`@P0`) first-run onboarding and cold restart cache isolation         |
 | [`project-lifecycle.spec.ts`](./project-lifecycle.spec.ts)                 | `LODY-PROJECT-001` add local project folder and safely remove from catalog                  |
 | [`project-reopen.spec.ts`](./project-reopen.spec.ts)                       | `LODY-PROJECT-002` switch projects and preserve identity on reopen                          |
+| [`session-agent-switch.spec.ts`](./session-agent-switch.spec.ts)           | `LODY-SWITCH-001` in-place mid-Session Agent switch, sanitized handover, and action gates   |
 | [`session-follow-up.spec.ts`](./session-follow-up.spec.ts)                 | `LODY-SESSION-005` (`@P0`) follow-up message in an idle Session                             |
 | [`session-fork.spec.ts`](./session-fork.spec.ts)                           | `LODY-FORK-001` fork completed Session to an independent git worktree                       |
 | [`session-goal.spec.ts`](./session-goal.spec.ts)                           | `LODY-GOAL-001` Session goal state machine, controls, and isolation                         |

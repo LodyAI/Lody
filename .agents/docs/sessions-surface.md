@@ -105,6 +105,10 @@ unchanged. These client checks do not replace hosted metadata/body authorization
   use `useResolvedMachineMeta()` so machine Flock capability rows override
   legacy machine meta; never read `acpCapabilities` from the raw machine atom.
   The composer is controlled and must not recompute ACP selector options itself.
+  `useSessionDocSyncState` derives `forkBlockedByAgentSwitch` directly from
+  `ConversationView` index rows via `isLatestAssistantForkBlockedByAgentSwitch`
+  so `SessionDetail` and toolbar Fork actions never mirror view state through a
+  React effect.
 - **The message-list renderer is `../ai-gui/view.tsx`** (markdown/tool calls/terminal);
   most rendering changes land there, not here. `chat_failed` system notices render
   as compact left-aligned Coding Agent errors with no divider or persistent card;
