@@ -660,8 +660,32 @@ export function makeAccountPairing(input: {
       yield* writeHaltAtomically(lookupId, pending);
       pendingHaltWrites.delete(lookupId);
     });
+  const hasUnfinishedVerification = (entries: ReadonlySet<string>) => {
+    const started = new Set<string>();
+    const done = new Set<string>();
+    for (const entry of entries) {
+      if (entry.startsWith('verify:start:')) started.add(entry.slice(13));
+      else if (entry.startsWith('verify:done:')) done.add(entry.slice(12));
+    }
+    for (const key of started) {
+      if (!done.has(key)) return true;
+    }
+    return false;
+  };
+  const nextVerifyKey = (entries: ReadonlySet<string>) => {
+    let count = 0;
+    for (const entry of entries) {
+      if (entry.startsWith('verify:start:')) count++;
+    }
+    return String(count);
+  };
   const preserveHaltedWorkspacesBeforeCancel = (row: RequestRow) =>
     Effect.gen(function* () {
+      const pending = pendingHaltWrites.get(row.lookup_id);
+      if (pending && pending.size > 0) {
+        yield* writeHaltAtomically(row.lookup_id, pending);
+        pendingHaltWrites.delete(row.lookup_id);
+      }
       if (!(yield* isHalted(row.lookup_id, row.request))) return;
       const decoded = decodePairingRequest(row.request);
       if (Result.isFailure(decoded)) return;
@@ -673,11 +697,11 @@ export function makeAccountPairing(input: {
           joinedGeneses.add(entry.slice(8, 72));
         }
       }
-      const workspaceHalts = yield* persistedWorkspaceHalts();
+      const persistedHalts = parseHaltEntries(yield* sql(store.joined(WORKSPACE_HALT_SCOPE)));
       const toPersist: { lookupId: string; workspaceId: string }[] = [];
       for (const item of decoded.success.rows) {
         const genesisHex = hex(item.genesis);
-        if (joinedGeneses.has(genesisHex) || workspaceHalts.byGenesis.has(genesisHex)) continue;
+        if (joinedGeneses.has(genesisHex) || persistedHalts.byGenesis.has(genesisHex)) continue;
         const wsId = listedByGenesis.get(genesisHex)?.workspaceId ?? genesisHex;
         inMemoryWorkspaceHalts.set(genesisHex, wsId);
         toPersist.push({
@@ -698,7 +722,7 @@ export function makeAccountPairing(input: {
         return true;
       }
       const entries = yield* sql(store.joined(lookupId));
-      if (parseHaltEntries(entries).byGenesis.size > 0) {
+      if (parseHaltEntries(entries).byGenesis.size > 0 || hasUnfinishedVerification(entries)) {
         upgradeHalted.add(lookupId);
         if (store.recordUpgradeHalt) {
           yield* Effect.result(sql(store.recordUpgradeHalt(lookupId, now())));
@@ -708,7 +732,7 @@ export function makeAccountPairing(input: {
       if (requestBytes) {
         const decoded = decodePairingRequest(requestBytes);
         if (Result.isSuccess(decoded)) {
-          const workspaceHalts = yield* persistedWorkspaceHalts();
+          let workspaceHalts = yield* persistedWorkspaceHalts();
           const matched: [string, string][] = [];
           for (const item of decoded.success.rows) {
             const genesisHex = hex(item.genesis);
@@ -778,7 +802,7 @@ export function makeAccountPairing(input: {
     const settled = (yield* terminal(row.lookup_id))?.state;
     const halted = settled !== 'cancelled' && (yield* isHalted(row.lookup_id, row.request));
     if (halted) {
-      const workspaceHalts = yield* persistedWorkspaceHalts();
+      let workspaceHalts = yield* persistedWorkspaceHalts();
       for (const item of request.rows) {
         const genesisHex = hex(item.genesis);
         const wsId = workspaceHalts.byGenesis.get(genesisHex);
@@ -934,7 +958,7 @@ export function makeAccountPairing(input: {
             withKeys(secret, (keys) => Effect.succeed(hex(keys.lookupId) === current.lookup_id))
           )
         : false;
-    const workspaceHalts = yield* persistedWorkspaceHalts();
+    let workspaceHalts = yield* persistedWorkspaceHalts();
     const haltedMatchesTarget = (row: RequestRow) =>
       Effect.gen(function* () {
         if (!targetWorkspaceId) return true;
@@ -1053,6 +1077,7 @@ export function makeAccountPairing(input: {
       return yield* Effect.fail(fail('pairing-elsewhere'));
     if (current && open) {
       yield* preserveHaltedWorkspacesBeforeCancel(current);
+      workspaceHalts = yield* persistedWorkspaceHalts();
       yield* settle(current.lookup_id, 'requester', 'cancelled');
     }
     const secret =
@@ -1260,6 +1285,8 @@ export function makeAccountPairing(input: {
               (item) => hex(item.genesis) === hex(first.genesis)
             );
             if (!firstWorkspace) continue;
+            const signerVerifyKey = nextVerifyKey(yield* sql(joinedSet(row.lookup_id)));
+            yield* sql(store.addJoined(row.lookup_id, `verify:start:${signerVerifyKey}`));
             const signer = yield* Effect.result(
               firstWorkspace.admissionSigner(first.admissionRecordHash)
             );
@@ -1269,8 +1296,10 @@ export function makeAccountPairing(input: {
                 yield* persistHaltBatch(row.lookup_id, [firstWorkspace]);
                 return;
               }
+              yield* sql(store.addJoined(row.lookup_id, `verify:done:${signerVerifyKey}`));
               continue;
             }
+            yield* sql(store.addJoined(row.lookup_id, `verify:done:${signerVerifyKey}`));
             signerHex = hex(signer.success);
             verified.set(signerKey, signerHex);
             verifiedSigners.set(row.lookup_id, verified);
@@ -1331,6 +1360,10 @@ export function makeAccountPairing(input: {
             seenWorkspaces.add(workspace.workspaceId);
             tasks.push({ workspace, install });
           }
+          const acceptVerifyKey = tasks.length > 0 ? nextVerifyKey(alreadyJoined) : null;
+          if (acceptVerifyKey !== null) {
+            yield* sql(store.addJoined(row.lookup_id, `verify:start:${acceptVerifyKey}`));
+          }
           // A failure here affects only that workspace; the next poll retries it.
           const installed = yield* Effect.forEach(
             tasks,
@@ -1368,6 +1401,8 @@ export function makeAccountPairing(input: {
           }
           if (haltedWorkspaces.length > 0) {
             yield* persistHaltBatch(row.lookup_id, haltedWorkspaces);
+          } else if (acceptVerifyKey !== null) {
+            yield* sql(store.addJoined(row.lookup_id, `verify:done:${acceptVerifyKey}`));
           }
           for (const workspace of succeededWorkspaces) {
             blocked.get(row.lookup_id)?.delete(workspace.workspaceId);
