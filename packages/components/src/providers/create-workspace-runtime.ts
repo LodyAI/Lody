@@ -94,6 +94,7 @@ import {
   machineSupportsProtocolCapability,
 } from '@lody/shared';
 import type { StreamsTransportAdapter } from 'loro-repo/transport/streams';
+import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import { createLoroDocAdapter } from '@loro-dev/streams-crdt/loro';
 import { createStreamsCrdt } from '@lody/shared/streams-crdt-factory';
 import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
@@ -307,6 +308,9 @@ export type WorkspaceE2eeTransport = {
     get(): 'owner' | 'admin' | 'member' | 'guest' | null;
     subscribe(listener: () => void): () => void;
   };
+  epochReady?: {
+    subscribe(listener: () => void): () => void;
+  };
   attachmentToken?: () => Promise<string>;
   /** Rejects while the host is halted after `upgrade-required`; checked at every actual send. */
   admitSend?: () => Promise<void>;
@@ -315,6 +319,7 @@ export type WorkspaceE2eeTransport = {
     signal: AbortSignal
   ): ReturnType<typeof createLoroStreamsTokenProviderLegacy>;
   bucketId(): string | null;
+  resolveRoost?: (sessionId: SessionId) => PayloadProtectionProvider;
   prepareFeatureRpc?: (
     input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput
   ) => Promise<import('@lody/shared/e2ee-rpc').E2eePreparedDispatch>;
@@ -338,6 +343,9 @@ export type WorkspaceE2eeTransport = {
     readonly claimedHeadHex: string;
     readonly requestIdHex?: string;
   }) => Promise<{ readonly envelopeHex: string }>;
+  signPermissionResponse?: (
+    input: import('@lody/platform').SignPermissionResponseInput
+  ) => Promise<string>;
   acceptDispatchResponse?: (
     machineId: string,
     args: import('@lody/shared/e2ee-rpc').E2eeDispatchInput,
