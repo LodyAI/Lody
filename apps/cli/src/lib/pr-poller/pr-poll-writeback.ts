@@ -113,6 +113,10 @@ export function planAssociation(args: {
   /** Exact-branch discovery candidates — the only PRs eligible for a NEW association. */
   discovered: readonly PrObservation[];
   runtimeBranch: string | null;
+  /** Repository whose exact branch-discovery query produced `discovered`. */
+  discoveryRepoFullName: string;
+  /** Repository default branch observed with this discovery response. */
+  defaultBranch: string | null;
   /** Omit locally; hosted confirmation is independent of session metadata. */
   confirmedAssociationUrls?: ReadonlySet<string>;
 }): PrAssociationPlan | null {
@@ -135,7 +139,20 @@ export function planAssociation(args: {
     }
   }
   const eligible = new Map<string, PrObservation>();
+  const isDefaultBranchContext =
+    args.runtimeBranch !== null &&
+    typeof args.defaultBranch === 'string' &&
+    args.runtimeBranch === args.defaultBranch;
   for (const pr of args.discovered) {
+    const alreadyAssociated = associatedUrls.has(pr.url);
+    if (!alreadyAssociated) {
+      if (pr.status !== 'open' && pr.status !== 'draft') continue;
+      // Discovery evidence is fail-closed: without a valid default branch and
+      // repository identity, branch-name similarity is not association evidence.
+      if (typeof args.defaultBranch !== 'string' || args.defaultBranch.length === 0) continue;
+      if (isDefaultBranchContext) continue;
+      if (pr.headRepository?.toLowerCase() !== args.discoveryRepoFullName.toLowerCase()) continue;
+    }
     // An unlinked PR stays unlinked: branch discovery never adds it back.
     if (isPullRequestUnlinked(args.meta, pr.url)) continue;
     if (
