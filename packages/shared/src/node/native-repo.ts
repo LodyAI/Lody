@@ -675,15 +675,11 @@ function observe<U extends Update>(
     for (const opening of [...pendingReleases]) {
       try {
         const result = await opening.handle.release();
-        if (result.status !== 'acknowledged' && client.connectionState === 'connected')
+        if (result.status !== 'acknowledged' && result.status !== 'disconnected')
           throw new Error('native_repo_release_unconfirmed');
         pendingReleases.delete(opening);
       } catch (error) {
-        if (client.connectionState !== 'connected') {
-          pendingReleases.delete(opening);
-        } else if (firstError === undefined) {
-          firstError = error;
-        }
+        if (firstError === undefined) firstError = error;
       }
     }
     if (firstError !== undefined) throw firstError;

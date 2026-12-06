@@ -6447,6 +6447,9 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           r17Client.connectionState = 'reconnecting';
           r17ConnListener?.('reconnecting');
           r17Client.connectionState = 'connected';
+          yield* Effect.promise(() =>
+            expect(r17Handle.haltSealing()).rejects.toThrow('release_fail_online')
+          );
           r17ReleaseMode = 'disconnected';
           yield* Effect.promise(() => r17Handle.haltSealing());
           r17Handle.close();
