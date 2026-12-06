@@ -2351,6 +2351,8 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
+        let chunk0Calls = 0
+        let chunk1Calls = 0
         const tightCloud = yield* build(
           async (url) => {
             const path = new URL(String(url)).pathname
@@ -2361,13 +2363,21 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
               })
             }
             if (path.endsWith('/chunks/0')) {
+              chunk0Calls++
               return new Response(chunk0, {
                 status: 200,
                 headers: { 'content-length': String(chunk0.byteLength) }
               })
             }
             if (path.endsWith('/chunks/1')) {
-              return new Response(chunk1.subarray(0, 32), {
+              chunk1Calls++
+              if (chunk1Calls <= 3) {
+                return new Response(chunk1.subarray(0, 32), {
+                  status: 200,
+                  headers: { 'content-length': String(chunk1.byteLength) }
+                })
+              }
+              return new Response(chunk1, {
                 status: 200,
                 headers: { 'content-length': String(chunk1.byteLength) }
               })
@@ -2386,18 +2396,13 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
           tightCloud.joinSource('workspace', genesis).readSnapshot(tightDigest, exactBudget)
         )
         assert.equal(Result.isFailure(first), true)
-        const retry = yield* Effect.result(
-          tightCloud.joinSource('workspace', genesis).readSnapshot(tightDigest, exactBudget)
-        )
-        assert.equal(Result.isFailure(retry), true)
-        assert.equal(retry.failure?.cause?.code, 'snapshot-budget-exceeded')
-        const withDeviceCred = yield* Effect.result(
-          tightCloud
-            .joinSource('workspace', genesis, { credential: 'ab'.repeat(32) })
-            .readSnapshot(tightDigest, exactBudget)
-        )
-        assert.equal(Result.isFailure(withDeviceCred), true)
-        assert.notEqual(withDeviceCred.failure?.cause?.code, 'snapshot-budget-exceeded')
+        assert.equal(first.failure?.cause?.code, 'truncated')
+        // Retry must not be permanently locked out and must resume from cached verified chunk 0.
+        const retry = yield* tightCloud
+          .joinSource('workspace', genesis)
+          .readSnapshot(tightDigest, exactBudget)
+        assert.deepEqual(retry, fullSnapshot)
+        assert.equal(chunk0Calls, 1)
       })
     )
   )

@@ -252,3 +252,9 @@ The approved scope covers:
 
 Ordinary cloud workspaces stay backed up as recommended. The layout changes for the stores not yet covered are follow-ups, listed in the [backup exclusion explanation](../../../docs/e2ee-backup-exclusion.md#to-do). Approval records intent only, not implementation or real-device acceptance.
 
+## Native engine Prompt Shortcuts, Code Collab and Today
+
+On 2026-12-06, owner Zixuan Chen (zxch3n) approved §9 of the [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md#9-prompt-shortcuts-the-code-collab-file-index-and-today-pages) at revision `b866c7b857607469164425d6def351a6e6860f25` (English blob `20daa87a419b493cf0ca6fac329371d9710230f2`, Chinese blob `88d18a9831cc1d0925b4b61dc05dac4c3b470f3e`) in the [handover coordinating session](lody://session/887b3ffa-0af5-4c5f-9c07-21a476caa773?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm). Lody history verified human message `adad1feb-c193-4085-83c0-d2be77f52234` at `2026-12-06T05:10:09.661Z`, “都批准” (approve both), replying to `assistant:inbox:completion:2855`.
+
+The approved scope covers §9 of the native engine Spec: moving Prompt Shortcuts, the Code Collab file index, and Today pages onto the native engine under the same default-off switch, keeping existing stream IDs and wire formats for Web/mobile interoperability, preserving workspace-member read and write-role checks in main, keeping device-local Shortcut rooms local with handoff-file write-back, enforcing 180-day file index room expiry, and routing Today pages via fixed-tail stream mapping. Approval records intent only; user-facing enablement switches and default-on rollout remain gated separately.
+

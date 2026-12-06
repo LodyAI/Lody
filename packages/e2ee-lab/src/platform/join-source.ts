@@ -50,30 +50,18 @@ export const labJoinSource = (input: {
       const reader = yield* makeLedgerStreamReader({ read: sdk.read.bind(sdk) });
       const offsets: number[] = [0];
       const hashes: Bytes.RecordHash[] = [];
-      type ActiveLabDownload =
-        | {
-            readonly exhausted: false;
-            readonly manifest: ReturnType<typeof decodeSnapshotManifest> extends Result.Result<
-              infer M,
-              unknown
-            >
-              ? M
-              : never;
-            readonly download: ReturnType<typeof makeSnapshotDownload> extends Result.Result<
-              infer D,
-              unknown
-            >
-              ? D
-              : never;
-            readonly budget: number;
-          }
-        | { readonly exhausted: true; readonly consumed: number; readonly budget: number };
-      const snapshotDownloads = new Map<string, ActiveLabDownload>();
+      type CachedManifest =
+        ReturnType<typeof decodeSnapshotManifest> extends Result.Result<infer M, unknown>
+          ? M
+          : never;
+      const verifiedChunks = new Map<
+        string,
+        { readonly manifest: CachedManifest; readonly chunks: Map<number, Uint8Array> }
+      >();
       const snapshotInFlight = new Map<
         string,
         {
-          minBudget: number;
-          readonly onTighten: Set<() => void>;
+          readonly budget: number;
           readonly done: Deferred.Deferred<Uint8Array, LedgerLogError>;
         }
       >();
@@ -128,16 +116,14 @@ export const labJoinSource = (input: {
         );
       const fetchBody = (
         path: string,
-        maxBytes: number | (() => number),
+        maxBytes: number,
         options?: {
           readonly exactLength?: boolean;
           readonly onChunk?: (byteLength: number) => void;
-          readonly watchCap?: (notify: () => void) => () => void;
         }
       ) =>
         Effect.tryPromise({
           try: async (signal) => {
-            const cap = () => (typeof maxBytes === 'function' ? maxBytes() : maxBytes);
             const response = await transport(new URL(path, origin), {
               method: 'GET',
               redirect: 'error',
@@ -167,19 +153,10 @@ export const labJoinSource = (input: {
             if (encoding !== null && encoding.trim().toLowerCase() !== 'identity')
               throw fail('encoded');
             if (declared < 0) throw fail('missing-length');
-            const limit = cap();
-            if (declared > limit) throw fail('oversize');
-            if (options?.exactLength && declared !== limit) throw fail('truncated');
+            if (declared > maxBytes) throw fail('oversize');
+            if (options?.exactLength && declared !== maxBytes) throw fail('truncated');
             const bytes = response.body
-              ? await readBoundedBody(
-                  response.body,
-                  () => {
-                    const current = cap();
-                    return declared > current ? -1 : Math.min(declared, current);
-                  },
-                  options?.onChunk,
-                  options?.watchCap
-                )
+              ? await readBoundedBody(response.body, declared, options?.onChunk)
               : new Uint8Array();
             if (bytes === undefined) throw refused(200, 'oversize');
             if (bytes.length !== declared) throw refused(200, 'truncated');
@@ -206,115 +183,73 @@ export const labJoinSource = (input: {
             const digest = stateDigest.toBytes(),
               digestHex = hex(digest);
             const running = snapshotInFlight.get(digestHex);
-            if (running) {
-              if (budget < running.minBudget) {
-                running.minBudget = budget;
-                for (const notify of running.onTighten) notify();
-              }
+            if (running && running.budget >= budget) {
               const bytes = yield* Deferred.await(running.done);
               if (bytes.byteLength > budget) return yield* refused(null, 'oversize');
               return bytes;
             }
-            const done = Deferred.makeUnsafe<Uint8Array, LedgerLogError>();
-            const entry = { minBudget: budget, onTighten: new Set<() => void>(), done };
-            snapshotInFlight.set(digestHex, entry);
             const step = <A>(result: Result.Result<A, { readonly code: string }>) =>
               Effect.fromResult(Result.mapError(result, (error) => refused(null, error.code)));
-            const currentCap = () => Math.min(budget, entry.minBudget);
-            const watchCap = (notify: () => void) => {
-              entry.onTighten.add(notify);
-              return () => {
-                entry.onTighten.delete(notify);
-              };
-            };
             const work = Effect.gen(function* () {
-              let active = snapshotDownloads.get(digestHex);
-              if (active?.exhausted) {
-                if (currentCap() <= active.budget) return yield* refused(null, 'oversize');
+              const cached = verifiedChunks.get(digestHex);
+              let manifest: CachedManifest;
+              if (cached) {
+                if (cached.manifest.totalBytes > budget) return yield* refused(null, 'oversize');
+                manifest = cached.manifest;
+              } else {
                 const manifestBytes = yield* fetchBody(
                   e2eeSnapshotManifestPath(workspace, digestHex),
-                  () => maxSnapshotManifestBytes(currentCap()),
-                  { watchCap }
+                  maxSnapshotManifestBytes(budget)
                 );
-                const manifestCap = currentCap();
-                if (manifestBytes.length > maxSnapshotManifestBytes(manifestCap))
-                  return yield* refused(null, 'oversize');
-                const manifest = yield* step(decodeSnapshotManifest(manifestBytes, manifestCap));
-                const download = yield* step(makeSnapshotDownload(manifest, digest, manifestCap));
-                if (active.consumed > 0) yield* step(download.charge(active.consumed));
-                active = { exhausted: false, manifest, download, budget: manifestCap };
-                snapshotDownloads.set(digestHex, active);
-              } else if (!active) {
-                const manifestBytes = yield* fetchBody(
-                  e2eeSnapshotManifestPath(workspace, digestHex),
-                  () => maxSnapshotManifestBytes(currentCap()),
-                  { watchCap }
-                );
-                const manifestCap = currentCap();
-                if (manifestBytes.length > maxSnapshotManifestBytes(manifestCap))
-                  return yield* refused(null, 'oversize');
-                const manifest = yield* step(decodeSnapshotManifest(manifestBytes, manifestCap));
-                const download = yield* step(makeSnapshotDownload(manifest, digest, manifestCap));
-                active = { exhausted: false, manifest, download, budget: manifestCap };
-                snapshotDownloads.set(digestHex, active);
+                manifest = yield* step(decodeSnapshotManifest(manifestBytes, budget));
               }
-              const { manifest, download } = active;
-              const markExhaustedIfNeeded = () => {
-                const nextIndex = download.next();
-                if (
-                  nextIndex < manifest.totalChunks &&
-                  download.remaining() < download.chunkLength(nextIndex)
-                ) {
-                  snapshotDownloads.set(digestHex, {
-                    exhausted: true,
-                    consumed: download.consumed(),
-                    budget: active.budget,
-                  });
+              const download = yield* step(makeSnapshotDownload(manifest, digest, budget));
+              if (cached) {
+                while (download.next() < manifest.totalChunks) {
+                  const hit = cached.chunks.get(download.next());
+                  if (!hit) break;
+                  const accepted = download.accept(download.next(), hit);
+                  if (Result.isFailure(accepted)) {
+                    verifiedChunks.delete(digestHex);
+                    break;
+                  }
                 }
-              };
+              }
               while (download.next() < manifest.totalChunks) {
-                const cap = currentCap();
                 const index = download.next();
                 const expected = download.chunkLength(index);
-                if (
-                  manifest.totalBytes > cap ||
-                  download.consumed() + expected > cap ||
-                  download.remaining() < expected
-                ) {
-                  markExhaustedIfNeeded();
-                  return yield* refused(null, 'oversize');
-                }
-                const fetched = yield* Effect.result(
-                  fetchBody(e2eeSnapshotChunkPath(workspace, digestHex, index), expected, {
+                if (download.remaining() < expected) return yield* refused(null, 'oversize');
+                const fetched = yield* fetchBody(
+                  e2eeSnapshotChunkPath(workspace, digestHex, index),
+                  expected,
+                  {
                     exactLength: true,
                     onChunk: (byteLength) => {
                       const charged = download.charge(byteLength);
                       if (Result.isFailure(charged)) throw refused(null, charged.failure.code);
                     },
-                  })
+                  }
                 );
-                if (Result.isFailure(fetched)) {
-                  markExhaustedIfNeeded();
-                  return yield* fetched.failure;
+                yield* step(download.accept(index, fetched));
+                let entry = verifiedChunks.get(digestHex);
+                if (!entry) {
+                  entry = { manifest, chunks: new Map() };
+                  verifiedChunks.set(digestHex, entry);
                 }
-                const accepted = yield* Effect.result(
-                  step(download.accept(index, fetched.success))
-                );
-                if (Result.isFailure(accepted)) {
-                  markExhaustedIfNeeded();
-                  return yield* accepted.failure;
-                }
+                entry.chunks.set(index, fetched);
               }
-              if (manifest.totalBytes > Math.min(budget, entry.minBudget))
-                return yield* refused(null, 'oversize');
               const completed = yield* step(download.complete());
-              snapshotDownloads.delete(digestHex);
+              verifiedChunks.delete(digestHex);
               return completed;
             });
+            if (running) return yield* work;
+            const done = Deferred.makeUnsafe<Uint8Array, LedgerLogError>();
+            const entry = { budget, done };
+            snapshotInFlight.set(digestHex, entry);
             return yield* work.pipe(
               Effect.onExit((exit) =>
                 Effect.sync(() => {
-                  snapshotInFlight.delete(digestHex);
+                  if (snapshotInFlight.get(digestHex) === entry) snapshotInFlight.delete(digestHex);
                   Deferred.doneUnsafe(done, exit);
                 })
               )

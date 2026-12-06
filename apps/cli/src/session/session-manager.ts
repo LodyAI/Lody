@@ -40,6 +40,7 @@ import {
   ACPSessionId,
   type AcpSessionNotification,
   type AgentConfigCliType,
+  type AgentType,
   type MessageContent,
   SessionStatusFactory,
   MachineId,
@@ -253,6 +254,11 @@ export interface ISession {
   getAcpCapabilities?(): AcpCapabilitiesResult | null;
   getAcpCapabilitySourceVersion?(): string | null;
   getProviderBinding?(): import('./automation-observations').ProviderBinding | undefined;
+  getAgentIdentity?(): {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: AgentType;
+  };
   getMemoryBinding?(): SessionConfig['memory'];
   getMcpServerIds?(): Readonly<SessionConfig['mcpServerIds']>;
   getMcpMount?(): SessionMcpMount | undefined;

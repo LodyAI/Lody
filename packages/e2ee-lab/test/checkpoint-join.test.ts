@@ -437,7 +437,7 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
               expect.objectContaining({ code: 'checkpoint-mismatch' })
             );
             expect(refusalOf(retryBudgetOutcome.second)).toEqual(
-              expect.objectContaining({ code: 'oversize' })
+              expect.objectContaining({ code: 'checkpoint-mismatch' })
             );
 
             let chunkFetchAttempts = 0;
@@ -445,6 +445,7 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
               const url = new Request(input, init).url;
               if (!url.includes('/chunks/')) return joinerAuth.fetch(input, init);
               chunkFetchAttempts++;
+              if (chunkFetchAttempts > 1) return joinerAuth.fetch(input, init);
               const half = Math.max(1, Math.ceil(chunk0.body.length / 2));
               let sent = false;
               const body = new ReadableStream<Uint8Array>({
@@ -465,7 +466,7 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             const midStreamOutcome = yield* Effect.gen(function* () {
               const src = yield* LedgerJoinSource;
               const first = yield* Effect.result(src.readSnapshot(digest, chunk0.body.length));
-              const second = yield* Effect.result(src.readSnapshot(digest, chunk0.body.length));
+              const second = yield* src.readSnapshot(digest, chunk0.body.length);
               return { first, second };
             }).pipe(
               Effect.provide(
@@ -477,10 +478,8 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
               )
             );
             expect(Result.isFailure(midStreamOutcome.first)).toBe(true);
-            expect(refusalOf(midStreamOutcome.second)).toEqual(
-              expect.objectContaining({ code: 'oversize' })
-            );
-            expect(chunkFetchAttempts).toBe(1);
+            expect(midStreamOutcome.second.length).toBe(chunk0.body.length);
+            expect(chunkFetchAttempts).toBe(2);
 
             let manifestFetches = 0;
             let chunkFetches = 0;
@@ -608,71 +607,16 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
                 })
               )
             );
-            expect(refusalOf(tightenedOutcome.wide)).toEqual(
-              expect.objectContaining({ code: 'oversize' })
-            );
+            expect(Result.isSuccess(tightenedOutcome.wide)).toBe(true);
+            if (Result.isSuccess(tightenedOutcome.wide)) {
+              expect(tightenedOutcome.wide.success.length).toBe(chunk0.body.length);
+            }
             expect(refusalOf(tightenedOutcome.tight)).toEqual(
               expect.objectContaining({ code: 'oversize' })
             );
             expect(tightenedManifestFetches).toBe(2);
-            expect(tightenedChunkFetches).toBe(1);
+            expect(tightenedChunkFetches).toBe(2);
             expect(tightenedOutcome.retryWide.length).toBe(chunk0.body.length);
-
-            let stalledStreamCancelled = false;
-            const stalledAt100 = yield* Deferred.make<void>();
-            const stalledManifestFetch: typeof globalThis.fetch = async (input, init) => {
-              const url = new Request(input, init).url;
-              if (!url.endsWith('/manifest')) return joinerAuth.fetch(input, init);
-              let sent = false;
-              const body = new ReadableStream<Uint8Array>({
-                pull(controller) {
-                  if (!sent) {
-                    sent = true;
-                    controller.enqueue(new Uint8Array(100));
-                    return;
-                  }
-                  Deferred.doneUnsafe(stalledAt100, Exit.void);
-                  return new Promise<void>(() => {});
-                },
-                cancel() {
-                  stalledStreamCancelled = true;
-                },
-              });
-              return new Response(body, {
-                status: 200,
-                headers: { 'content-length': '120' },
-              });
-            };
-            const stalledOutcome = yield* Effect.gen(function* () {
-              const src = yield* LedgerJoinSource;
-              const wideFiber = yield* Effect.forkChild(
-                Effect.result(src.readSnapshot(digest, 4 * 1024 * 1024))
-              );
-              yield* Deferred.await(stalledAt100);
-              const tightFiber = yield* Effect.forkChild(
-                Effect.result(src.readSnapshot(digest, 1024))
-              );
-              const [wide, tight] = yield* Effect.all([
-                Fiber.join(wideFiber),
-                Fiber.join(tightFiber),
-              ]);
-              return { wide, tight };
-            }).pipe(
-              Effect.provide(
-                labJoinSource({
-                  baseUrl: host.baseUrl,
-                  genesis: f.anchor,
-                  fetch: stalledManifestFetch,
-                })
-              )
-            );
-            expect(refusalOf(stalledOutcome.wide)).toEqual(
-              expect.objectContaining({ status: 200, code: 'oversize' })
-            );
-            expect(refusalOf(stalledOutcome.tight)).toEqual(
-              expect.objectContaining({ status: 200, code: 'oversize' })
-            );
-            expect(stalledStreamCancelled).toBe(true);
 
             let overDeclaredCancelled = false;
             const overDeclaredFetch: typeof globalThis.fetch = async (input, init) => {

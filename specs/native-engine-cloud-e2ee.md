@@ -1,6 +1,6 @@
 # Cloud sync and encrypted workspaces on the native engine
 
-Status: draft · §6 system backup exclusion, approved by the owner on 2026-12-05 in the coordinating session ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#encrypted-workspaces-out-of-system-backups)) · whitepaper 0.21 post-quantum content frame and signing-key revision ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021); section 9 awaits approval
+Status: approved · §6 system backup exclusion, approved by the owner on 2026-12-05 in the coordinating session ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#encrypted-workspaces-out-of-system-backups)) · whitepaper 0.21 post-quantum content frame and signing-key revision ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021) · §9 Prompt Shortcuts, Code Collab file index and Today pages, approved by the owner on 2026-12-06 ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#native-engine-prompt-shortcuts-code-collab-and-today))
 Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
 Translation: current
 
@@ -482,8 +482,8 @@ None.
     recorded on [#2955](https://github.com/LodyAI/Lody/pull/2955).
   - The owner approved the previous revision (`f4bd8d1c0`) on 2026-11-20 ([record](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)).
   - Section 9: owner decisions of 2026-12-05 in the coordinating session (the
-    three data kinds, their shapes and Shortcut visibility); awaiting approval
-    on its PR.
+    three data kinds, their shapes and Shortcut visibility), approved by the
+    owner on 2026-12-06 ([record](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#native-engine-prompt-shortcuts-code-collab-and-today)).
 - **Inspected.**
   - The native stack: draft PRs #2902–#2942 (top `native-desktop-acceptance-fixes`
     @ `840f6d05`) and its design doc `.agents/docs/native-workspace-meta.md`.
