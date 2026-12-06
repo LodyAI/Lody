@@ -5961,7 +5961,10 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               removeRemoteCalls++;
             },
             createRoom: async () => undefined,
-            holdRoomInterest: async () => ({ release: async () => undefined }),
+            beginFlockChangesSubscription: () => ({
+              ready: Promise.resolve(),
+              handle: { release: async () => ({ status: 'acknowledged' }) },
+            }),
             subscribeRemoteStatus: async () => ({ unsubscribe: async () => undefined }),
             onConnectionStateChange: () => () => undefined,
             keyringHoldSealing: async () => {
@@ -6252,6 +6255,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           let interestReleaseAttempts = 0;
           let failInterestReleaseOnce = true;
           const subStatusGate = Promise.withResolvers<void>();
+          let liveRoomSubCount = 0;
           let earlyHandle: Awaited<ReturnType<typeof attachNativeEncryptedWorkspace>> | undefined;
           let holdGateForGen: ReturnType<typeof Promise.withResolvers<void>> | null = null;
           const r14Client = {
@@ -6261,15 +6265,22 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             configureRemote: async () => undefined,
             removeRemote: async () => undefined,
             createRoom: async () => undefined,
-            holdRoomInterest: async () => ({
-              release: async () => {
-                interestReleaseAttempts++;
-                if (failInterestReleaseOnce) {
-                  failInterestReleaseOnce = false;
-                  throw new Error('interest_release_busy');
-                }
-              },
-            }),
+            beginFlockChangesSubscription: () => {
+              liveRoomSubCount++;
+              return {
+                ready: Promise.resolve(),
+                handle: {
+                  release: async () => {
+                    interestReleaseAttempts++;
+                    if (failInterestReleaseOnce) {
+                      failInterestReleaseOnce = false;
+                      throw new Error('interest_release_busy');
+                    }
+                    return { status: 'acknowledged' };
+                  },
+                },
+              };
+            },
             subscribeRemoteStatus: async () => {
               await subStatusGate.promise;
               return { unsubscribe: async () => undefined };
@@ -6326,7 +6337,8 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             expect(r14Handle.haltSealing()).rejects.toThrow('interest_release_busy')
           );
           yield* Effect.promise(() => r14Handle.haltSealing());
-          expect(interestReleaseAttempts).toBe(2);
+          expect(liveRoomSubCount).toBeGreaterThan(0);
+          expect(interestReleaseAttempts).toBe(liveRoomSubCount + 1);
 
           holdGateForGen = Promise.withResolvers<void>();
           const staleHaltFlight = r14Handle.haltSealing();
@@ -6362,9 +6374,13 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             },
             removeRemote: async () => undefined,
             createRoom: async () => undefined,
-            holdRoomInterest: async () => ({
-              release: async () => {
-                haltOrder.push('releaseInterest');
+            beginFlockChangesSubscription: () => ({
+              ready: Promise.resolve(),
+              handle: {
+                release: async () => {
+                  haltOrder.push('releaseInterest');
+                  return { status: 'acknowledged' };
+                },
               },
             }),
             subscribeRemoteStatus: async () => ({ unsubscribe: async () => undefined }),
@@ -7070,7 +7086,10 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               configureRemote: async () => undefined,
               removeRemote: async () => undefined,
               createRoom: async () => undefined,
-              holdRoomInterest: async () => ({ release: async () => undefined }),
+              beginFlockChangesSubscription: () => ({
+                ready: Promise.resolve(),
+                handle: { release: async () => ({ status: 'acknowledged' }) },
+              }),
               subscribeRemoteStatus: async () => ({ unsubscribe: async () => undefined }),
               onConnectionStateChange: () => () => undefined,
               setAuthToken: async () => undefined,

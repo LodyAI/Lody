@@ -515,33 +515,43 @@ export async function attachNativeEncryptedWorkspace(
   let syncEpoch = 0;
   let myIdentityGen = bumpIdentityGeneration(client, workspaceId, options.writer);
   let slot: { source?: TokenSource } | undefined;
-  let interest: Promise<{ release(): Promise<void> } | undefined> | undefined;
-  const pendingInterestReleases = new Set<Promise<{ release(): Promise<void> } | undefined>>();
+  let interest: Promise<void> | undefined;
+  const activeLiveRoomHandles = new Set<{ release(): Promise<{ status: string } | void> }>();
   let pendingWatch: { unsubscribe(): Promise<void> } | undefined;
   let offState: (() => void) | undefined;
   const isCurrentIdentityGen = () =>
     myIdentityGen === currentIdentityGeneration(client, workspaceId, options.writer);
   const isEffectivelyHalted = () => halted || (options.isHalted?.() ?? false);
-  const drainInterestReleases = async () => {
-    if (interest) {
-      pendingInterestReleases.add(interest);
-      interest = undefined;
-    }
+  const releaseLiveRoomHandles = async () => {
     let firstError: unknown;
-    for (const entry of [...pendingInterestReleases]) {
+    for (const h of [...activeLiveRoomHandles]) {
       try {
-        const held = await entry;
-        if (held) await held.release();
-        pendingInterestReleases.delete(entry);
+        const result = await h.release();
+        if (
+          result &&
+          typeof result === 'object' &&
+          'status' in result &&
+          result.status !== 'acknowledged' &&
+          client.connectionState === 'connected'
+        ) {
+          throw new Error('native_repo_release_unconfirmed');
+        }
+        activeLiveRoomHandles.delete(h);
       } catch (error) {
         if (client.connectionState !== 'connected') {
-          pendingInterestReleases.delete(entry);
+          activeLiveRoomHandles.delete(h);
         } else if (firstError === undefined) {
           firstError = error;
         }
       }
     }
     if (firstError !== undefined) throw firstError;
+  };
+  const drainInterestReleases = async () => {
+    const opening = interest;
+    interest = undefined;
+    if (opening) await opening.catch(() => {});
+    await releaseLiveRoomHandles();
   };
   const pauseRemoteAndSealing = async (pauseOptions: {
     preservePending: boolean;
@@ -576,9 +586,16 @@ export async function attachNativeEncryptedWorkspace(
   };
   const holdLiveRooms = async () => {
     const rooms = nativeLiveRooms(workspaceId, options.machineId);
-    for (const room of rooms)
+    for (const room of rooms) {
+      if (closed || isEffectivelyHalted()) break;
       await client.createRoom(workspaceId, room, nativeRoomEncryption(client, workspaceId));
-    return client.holdRoomInterest(workspaceId, rooms);
+      if (closed || isEffectivelyHalted()) break;
+      const opening = client.beginFlockChangesSubscription(workspaceId, room, [], () => {}, {
+        snapshot: false,
+      });
+      activeLiveRoomHandles.add(opening.handle);
+      await opening.ready;
+    }
   };
   const install = async () => {
     const myEpoch = syncEpoch;
@@ -641,7 +658,6 @@ export async function attachNativeEncryptedWorkspace(
     if (remoteConfigured)
       interest ??= holdLiveRooms().catch(() => {
         interest = undefined;
-        return undefined;
       });
   };
   const stopServing = () => {
