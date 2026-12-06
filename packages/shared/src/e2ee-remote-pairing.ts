@@ -224,7 +224,9 @@ export function encodeRemoteMachineCommandPayload(
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-export const verifyRemoteMachineCommandV2 = (input: unknown) =>
+export const verifyRemoteMachineCommandV2 = (
+  input: unknown
+): Effect.Effect<RemoteMachineCommandV2 | null, Error> =>
   Effect.gen(function* () {
     if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
     const record = input as Record<string, unknown>;
