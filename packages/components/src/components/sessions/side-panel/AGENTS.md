@@ -6,6 +6,7 @@
 
 - `SIDE_PANEL_REGISTRY` (`registry.ts`) is the single source of truth for panel cardinality (`singleton`, `keyed`, `multi`), split eligibility, detachability, `keepMounted`, persistence, `redockOnDetachedClose`, and detached window defaults. Derive kind subsets and persistence schemas from it rather than duplicating hardcoded kind sets.
 - Use `parseSidePanelTabId`, `createSidePanelInstance`, and `normalizeSidePanelInstance` so singleton kinds always use their canonical bare ID (`files`, `changes`, `pr`), multi-instance kinds use bare or `<kind>:<token>` IDs, and `SidePanelTabSplit` only holds two distinct, open, docked, splittable tab IDs.
+- Keep the desktop side-panel shell (`desktopPanelShell` in `session-detail.tsx`) free of trapping stacking contexts (such as `isolation: 'isolate'` at `z-index: auto`) so `SessionSidePanelTabBar`'s `z-index: 20` header rises above `WebWorkspaceLayout`'s `z-index: 10` Electron `WindowDragStrip` and remains clickable.
 
 ## Detached windows and destructive-close safety
 

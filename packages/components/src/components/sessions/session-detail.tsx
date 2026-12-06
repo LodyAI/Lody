@@ -751,7 +751,6 @@ const detailStyles = stylex.create({
     flexDirection: 'column',
     overflow: 'hidden',
     position: 'relative',
-    isolation: 'isolate',
     backgroundColor: 'hsl(var(--background))',
     // Seam hairline: Chromium rounds a 0.5px border up to 1px, so scale a 1px line.
     '::after': {
@@ -759,7 +758,7 @@ const detailStyles = stylex.create({
       position: 'absolute',
       insetBlock: 0,
       left: 0,
-      zIndex: 100,
+      zIndex: 21,
       width: '1px',
       pointerEvents: 'none',
       backgroundColor: 'hsl(var(--border) / 0.7)',
