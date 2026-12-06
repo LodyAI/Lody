@@ -544,4 +544,88 @@ describe('SQLite Loro repo store', () => {
       await repo.destroy();
     }
   });
+
+  it('excludes compaction candidates whose snapshot plus updates exceed the memory budget', async () => {
+    const workspaceId = 'ws-compaction-budget' as WorkspaceId;
+    const store = await createCliSqliteRepoStore(workspaceId);
+    openStores.add(store.sqliteStore);
+    const repo = await LoroRepo.create({ storageAdapter: store.storageAdapter });
+    const db = Reflect.get(store.sqliteStore, 'db') as Database.Database;
+    try {
+      const smallRoomId = getSessionRoomId('sess-small' as SessionId);
+      const oversizedRoomId = getSessionRoomId('sess-oversized' as SessionId);
+      for (const [roomId, text] of [
+        [smallRoomId, 'x'.repeat(128)],
+        [oversizedRoomId, 'x'.repeat(4096)],
+      ] as const) {
+        const handle = await repo.openPersistedDoc(roomId);
+        handle.doc.getText('payload').insert(0, text);
+        handle.doc.commit();
+        await repo.flush();
+        db.prepare('UPDATE doc_updates SET created_at = ? WHERE doc_id = ?').run(
+          1_800_000_000_000 - 1_000,
+          roomId
+        );
+      }
+      const maintenanceStore = createSqliteRepoMaintenanceStore(store, 'shared-durable');
+      const candidates = maintenanceStore.listCompactionCandidates(
+        1,
+        0,
+        1_800_000_000_000 - 2_000,
+        1024,
+        10
+      );
+      expect(candidates).toEqual([smallRoomId]);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('stops a compaction pass when Loro reports global memory pressure', async () => {
+    const attempted: string[] = [];
+    const memoryError = Object.assign(
+      new Error('Unknown Error (MemoryLimitExceeded:kind=global_budget,used=600,limit=512)'),
+      { name: 'MemoryLimitExceededError', kind: 'GlobalBudget' }
+    );
+    const maintenanceStore: SqliteRepoMaintenanceStore = {
+      workspaceId: 'ws-memory-stop' as WorkspaceId,
+      dbPath: '/tmp/lody-memory-stop.sqlite3',
+      isOpen: () => true,
+      listStoredDocIds: () => [],
+      listStoredFlockDocIds: () => [],
+      listCompactionCandidates: () => ['memory-limited', 'normal'],
+      purgeStoredDoc: async () => {},
+      compactStoredDoc: async (docId) => {
+        attempted.push(docId);
+        if (docId === 'memory-limited') throw memoryError;
+      },
+      readSpaceStats: () => ({
+        pageSize: 4096,
+        pageCount: 0,
+        freelistCount: 0,
+        autoVacuum: 'none',
+      }),
+      upgradeToIncrementalAndVacuum: () => 0,
+      runIncrementalVacuumStep: () => 0,
+      runWalCheckpoint: () => {},
+    };
+
+    const report = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(1_800_000_000_000);
+          const maintenance = yield* makeSqliteRepoMaintenance({
+            repo: {} as LoroRepo,
+            store: maintenanceStore,
+            logger: getLogger(),
+            isDocActive: () => false,
+            policy: { initialDelayMs: 0, intervalMs: 60_000 },
+          });
+          return yield* maintenance.runOnce;
+        })
+      ).pipe(Effect.provide(TestClock.layer()))
+    );
+    expect(attempted).toEqual(['memory-limited']);
+    expect(report.docsCompacted).toBe(0);
+  });
 });

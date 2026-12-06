@@ -5678,7 +5678,9 @@ export class MessageHandler {
       this.iosSimulatorService.closeSession(sessionId),
       this.androidEmulatorService.closeSession(sessionId),
     ]);
-    await this.finalizeACPState(sessionId);
+    if (this.store.has(sessionId) || this.store.getCurrentACPUpdateTarget(sessionId)) {
+      await this.finalizeACPState(sessionId);
+    }
     await this.previewService.closeSessionPreviewForCleanup(sessionId, 'Session archived');
     await this.terminateActiveChildSessions(sessionId, 'Parent session archived');
 
