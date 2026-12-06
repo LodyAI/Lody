@@ -101,6 +101,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     originalEnv = { ...process.env };
     process.env.LODY_PLATFORM = 'cloud';
     process.env.LODY_AUTH_URL = 'https://daemon-fixture.convex.cloud';
+    delete process.env.LODY_NATIVE_WORKSPACE_META;
     loadEnv();
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-daemon-tools-'));
     process.env.LODY_DATA_DIR = path.join(tempDir, '.lody');
