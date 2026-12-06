@@ -22,7 +22,11 @@ type Event = {
 // text, workspace groups, screen/viewport/timezone fingerprints, legacy person
 // updates, or replay/network payloads). The shared property denylist still applies,
 // and exceptions keep fixed redacted categories.
-const deniedProperties = new Set(POSTHOG_PROPERTY_DENYLIST);
+let deniedProperties: ReadonlySet<string> | undefined;
+const getDeniedProperties = (): ReadonlySet<string> => {
+  deniedProperties ??= new Set(POSTHOG_PROPERTY_DENYLIST);
+  return deniedProperties;
+};
 const sdkFields = new Set([
   'token',
   'distinct_id',
@@ -65,7 +69,7 @@ function projectEvent(event: Event): Event | null {
       }
       continue;
     }
-    if (value === undefined || deniedProperties.has(key)) continue;
+    if (value === undefined || getDeniedProperties().has(key)) continue;
     if (event.event === '$exception' && key !== 'user_id') continue;
     properties[key] = value;
   }
