@@ -134,6 +134,7 @@ const memberRequest = z.object({
   // Passed through unparsed: the public session verifies the endorsement itself, and a
   // malformed relay copy must only cost automatic admission, never explicit approval.
   offer: z.custom<E2eeMemberOffer>(() => true),
+  requestMac: hash.optional(),
 });
 const failure = (reason: BackendError['reason'] = 'invalid-response') =>
   new BackendError({ service: 'PersonalCloudHost', reason });
@@ -1368,12 +1369,13 @@ export function makePersonalCloudNetwork(
       ),
     /** Joining side, under the account login: this device has no admitted credential yet.
      * Replies are untrusted until the host compares them with its retained original. */
-    submit: (input: { token: string; keyPackageHex: string }) =>
+    submit: (input: { token: string; keyPackageHex: string; requestMac?: string }) =>
       request(
         () =>
           client.mutation(api.e2eeMembers.submit, {
             token: input.token,
             keyPackageHex: input.keyPackageHex,
+            ...(input.requestMac === undefined ? {} : { requestMac: input.requestMac }),
           }),
         memberRequest
       ).pipe(Effect.flatMap(sameWorkspace)),
