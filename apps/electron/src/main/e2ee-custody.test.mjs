@@ -7,7 +7,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { Effect, Exit, Fiber, Scope } from 'effect'
-import { Bytes, verifySignature } from '@lody/e2ee-core/protocol'
+import {
+  Bytes,
+  signDeviceCredentialBinding,
+  verifyDeviceCredentialBinding
+} from '@lody/e2ee-core/protocol'
 import { DesktopSafeStorageLockedError, makeDesktopE2eeCustody } from './e2ee-custody.mts'
 import { classifySafeStorageFailure } from './safe-storage-classification.ts'
 
@@ -567,8 +571,9 @@ void test('a competing KEK rewrap refuses safely while the first native replacem
 })
 void test('opaque personal/machine identity persists; native keys are nonextractable; recovery cannot persist', async (t) => {
   const directory = await fixture(t)
-  const challenge = new Uint8Array([1, 3, 5, 7])
-  let original, encryption
+  const sessionId = new Uint8Array(16).fill(3)
+  const credentialHash = new Uint8Array(32).fill(5)
+  let original, encryption, signingPublicKey, deviceId
   await execute(
     Effect.gen(function* () {
       const owner = yield* makeDesktopE2eeCustody({
@@ -579,8 +584,22 @@ void test('opaque personal/machine identity persists; native keys are nonextract
       const device = yield* owner.createDevice(hash())
       original = device.publicKey.toBytes()
       encryption = device.enc.toBytes()
-      const signature = yield* device.sign(challenge)
-      assert.equal(verifySignature(original, challenge, signature.toBytes())._tag, 'Success')
+      signingPublicKey = device.ledgerSigner.keyBundle.signingPublicKey
+      deviceId = Bytes.deviceId(device.ledgerSigner.deviceId).success
+      const signature = yield* signDeviceCredentialBinding({
+        genesis: hash(),
+        pairingSessionId: sessionId,
+        credentialHash,
+        signer: device.ledgerSigner
+      })
+      assert.equal(
+        verifyDeviceCredentialBinding(
+          { genesis: hash(), pairingSessionId: sessionId, deviceId, credentialHash },
+          signingPublicKey,
+          signature
+        )._tag,
+        'Success'
+      )
       assert.equal(device.encryption.privateKey.extractable, false)
       const same = yield* owner.createDevice(hash())
       assert.deepEqual(same.publicKey.toBytes(), original)
@@ -600,8 +619,18 @@ void test('opaque personal/machine identity persists; native keys are nonextract
       const device = yield* owner.openDevice(hash())
       assert.deepEqual(device.publicKey.toBytes(), original)
       assert.deepEqual(device.enc.toBytes(), encryption)
+      const reopenedSig = yield* signDeviceCredentialBinding({
+        genesis: hash(),
+        pairingSessionId: sessionId,
+        credentialHash,
+        signer: device.ledgerSigner
+      })
       assert.equal(
-        verifySignature(original, challenge, (yield* device.sign(challenge)).toBytes())._tag,
+        verifyDeviceCredentialBinding(
+          { genesis: hash(), pairingSessionId: sessionId, deviceId, credentialHash },
+          signingPublicKey,
+          reopenedSig
+        )._tag,
         'Success'
       )
     })
@@ -735,6 +764,7 @@ void test('another OS process reopens encrypted identity and epoch data without 
     return originalWrap(value)
   }
   const body = installedBody()
+  let signingPublicKey, retainedDeviceId
   await execute(
     Effect.gen(function* () {
       const owner = yield* makeDesktopE2eeCustody({
@@ -744,7 +774,12 @@ void test('another OS process reopens encrypted identity and epoch data without 
       })
       const unused = yield* owner.prepareDevice()
       yield* owner.discardDevice(unused)
-      assert.equal((yield* Effect.result(unused.sign(new Uint8Array([1]))))._tag, 'Failure')
+      assert.equal(
+        (yield* Effect.result(
+          unused.ledgerSigner.signDevice(new Uint8Array([1]), new Uint8Array([1]))
+        ))._tag,
+        'Failure'
+      )
       assert.deepEqual(
         (yield* Effect.promise(() => readdir(directory))).filter((name) =>
           name.endsWith('.device')
@@ -756,11 +791,18 @@ void test('another OS process reopens encrypted identity and epoch data without 
       genesisHex = Buffer.from(created.genesis.toBytes()).toString('hex')
       const retained = yield* owner.retainDevice(created.genesis, prepared)
       publicKey = retained.publicKey.toBytes()
+      signingPublicKey = retained.ledgerSigner.keyBundle.signingPublicKey
+      retainedDeviceId = Bytes.deviceId(retained.ledgerSigner.deviceId).success
       assert.deepEqual(
         (yield* owner.retainDevice(created.genesis, prepared)).publicKey.toBytes(),
         publicKey
       )
-      assert.equal((yield* Effect.result(prepared.sign(new Uint8Array([1]))))._tag, 'Failure')
+      assert.equal(
+        (yield* Effect.result(
+          prepared.ledgerSigner.signDevice(new Uint8Array([1]), new Uint8Array([1]))
+        ))._tag,
+        'Failure'
+      )
       const prefix = Buffer.from('lody-e2ee/local-epoch-key/v1\0')
       body.set(created.genesis.toBytes(), prefix.length)
       body.set(publicKey, prefix.length + 32)
@@ -777,7 +819,7 @@ void test('another OS process reopens encrypted identity and epoch data without 
     import { createCipheriv, createDecipheriv, createHash } from 'node:crypto';
     import { readFile } from 'node:fs/promises';
     import { Effect } from 'effect';
-    import { Bytes } from '@lody/e2ee-core/protocol';
+    import { Bytes, signDeviceCredentialBinding } from '@lody/e2ee-core/protocol';
     import { makeDesktopE2eeCustody } from ${JSON.stringify(entry)};
     const native = {
       isEncryptionAvailable: () => true, isAsyncEncryptionAvailable: async () => true,
@@ -791,10 +833,14 @@ void test('another OS process reopens encrypted identity and epoch data without 
     };
     const result = await Effect.runPromise(Effect.scoped(Effect.gen(function*(){
       const owner = yield* makeDesktopE2eeCustody({ directory: process.argv[1], platform:'linux', safeStorage:native });
-      const device = yield* owner.openDevice(Bytes.genesisHash(new Uint8Array(Buffer.from(process.argv[2],'hex'))).success);
+      const genesis = Bytes.genesisHash(new Uint8Array(Buffer.from(process.argv[2],'hex'))).success;
+      const device = yield* owner.openDevice(genesis);
       const blob = yield* Effect.promise(() => readFile(process.argv[1]+'/epoch.blob'));
       const opened = yield* Effect.promise(() => owner.installed.unprotect(blob));
-      try {return {pid:process.pid,key:Buffer.from(device.publicKey.toBytes()).toString('hex'),signature:Buffer.from((yield*device.sign(new Uint8Array([1,2,3]))).toBytes()).toString('hex'),digest:createHash('sha256').update(opened).digest('hex')};}
+      try {
+        const sig = yield* signDeviceCredentialBinding({ genesis, pairingSessionId: new Uint8Array(16).fill(9), credentialHash: new Uint8Array(32).fill(7), signer: device.ledgerSigner });
+        return {pid:process.pid,key:Buffer.from(device.publicKey.toBytes()).toString('hex'),signature:Buffer.from(sig).toString('hex'),digest:createHash('sha256').update(opened).digest('hex')};
+      }
       finally{opened.fill(0)}
     })));
     console.log(JSON.stringify(result));
@@ -813,8 +859,16 @@ void test('another OS process reopens encrypted identity and epoch data without 
   assert.notEqual(response.pid, process.pid)
   assert.equal(response.key, Buffer.from(publicKey).toString('hex'))
   assert.equal(
-    verifySignature(publicKey, new Uint8Array([1, 2, 3]), Buffer.from(response.signature, 'hex'))
-      ._tag,
+    verifyDeviceCredentialBinding(
+      {
+        genesis: Bytes.genesisHash(new Uint8Array(Buffer.from(genesisHex, 'hex'))).success,
+        pairingSessionId: new Uint8Array(16).fill(9),
+        deviceId: retainedDeviceId,
+        credentialHash: new Uint8Array(32).fill(7)
+      },
+      signingPublicKey,
+      Buffer.from(response.signature, 'hex')
+    )._tag,
     'Success'
   )
   const { createHash } = await import('node:crypto')

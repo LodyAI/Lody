@@ -8,7 +8,6 @@ import { LedgerFeedError } from '@lody/e2ee-core';
 import { validLedgerOffset } from '@lody/e2ee-core/protocol';
 import { verifyLedgerSnapshot, snapshotTrustFromView } from '@lody/e2ee-core/protocol';
 import type { SnapshotFeedOrigin } from '@lody/e2ee-core';
-import type { DeviceSigner } from '@lody/e2ee-core';
 import { makeLabHttpIdentity } from './http-identity';
 import { makeLabLedgerActor } from './ledger-actor';
 import { makeLabInvitationOrigin } from './invitation-store';
@@ -22,7 +21,10 @@ export const openLabExistingWorkspace = Effect.fnUntraced(function* (input: {
   readonly baseUrl: string;
   readonly genesis: Bytes.GenesisHash;
   /** Transport identity for credentials; its `ledgerSigner` signs records. */
-  readonly signer: DeviceSigner & { readonly ledgerSigner: DeviceKeySigner };
+  readonly signer: {
+    readonly publicKey: Bytes.SigningPublicKey;
+    readonly ledgerSigner: DeviceKeySigner;
+  };
   readonly path: string;
   readonly journalPath: string;
   readonly mode: 'create' | 'open';
@@ -46,7 +48,6 @@ export const openLabExistingWorkspace = Effect.fnUntraced(function* (input: {
   const genesis = yield* Effect.fromResult(Bytes.genesisHash(input.genesis.toBytes()));
   const signer = Object.freeze({
     publicKey: yield* Effect.fromResult(Bytes.signingPublicKey(input.signer.publicKey.toBytes())),
-    sign: input.signer.sign.bind(input.signer),
     ledgerSigner: input.signer.ledgerSigner,
   });
   const ledgerSigner = input.signer.ledgerSigner;

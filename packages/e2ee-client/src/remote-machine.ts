@@ -11,7 +11,6 @@ import {
   prepareLedgerCommand,
   signLedgerRecord,
   type DeviceKeySigner,
-  type DeviceSigner,
   deviceByTransportKey,
   deviceIdHex,
   deviceIdOf,
@@ -90,7 +89,7 @@ export function makeRemoteMachinePairing(
     genesisRecordHex: string;
     credential: string;
     /** Ed25519 transport key that finds this device in the verified state. */
-    signer: DeviceSigner;
+    signer: { readonly publicKey: Bytes.SigningPublicKey };
     /** Signs the command (P-384 device key) and the admission record (composite). */
     ledgerSigner: DeviceKeySigner;
     current(): Effect.Effect<LedgerView, unknown>;

@@ -6,10 +6,14 @@ import {
   deriveXWingPublicKey,
   openDeviceKeySigner,
 } from '@lody/e2ee-core/internal';
-import { verifySignature, type DeviceKeySigner } from '@lody/e2ee-core/protocol';
+import { type DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import { type DeviceSigner } from '@lody/e2ee-core';
 import { nativeDeviceSigner } from '@lody/e2ee-core/services';
-import { labPossessionMessage } from './credentials';
+import {
+  LAB_POSSESSION_DOMAIN,
+  labPossessionMessage,
+  verifyLabPossessionSignature,
+} from './credentials';
 
 export class LabDeviceError extends Data.TaggedError('LabDeviceError')<{
   readonly code: 'invalid-fixture' | 'native-crypto';
@@ -217,17 +221,18 @@ export function importDevice(raw: string) {
 export function possessionProof(account: string, value: DemoDevice, nonce: string) {
   return Effect.flatMap(
     Effect.fromResult(labPossessionMessage(account, value.publicKey, nonce)),
-    value.sign
+    (message) => value.ledgerSigner.signDevice(LAB_POSSESSION_DOMAIN, message)
   );
 }
 export function verifyPossession(
   account: string,
   publicKey: Bytes.SigningPublicKey,
+  signingPublicKey: Uint8Array,
   nonce: string,
-  signature: Bytes.Signature
+  signature: Uint8Array
 ) {
   return Effect.gen(function* () {
     const message = yield* Effect.fromResult(labPossessionMessage(account, publicKey, nonce));
-    return Result.isSuccess(verifySignature(publicKey.toBytes(), message, signature.toBytes()));
+    return verifyLabPossessionSignature(signingPublicKey, message, signature);
   });
 }

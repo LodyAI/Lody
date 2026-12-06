@@ -427,12 +427,17 @@ export function makeLabHttpHost(input: {
         }
         if (path === '/v1/credentials/challenge') {
           const value = yield* json(request);
-          const device = yield* Effect.try({
-            try: () => Result.getOrThrow(Bytes.signingPublicKey(hex(value.deviceHex, 32))),
+          const { device, signingPublicKey } = yield* Effect.try({
+            try: () => ({
+              device: Result.getOrThrow(Bytes.signingPublicKey(hex(value.deviceHex, 32))),
+              signingPublicKey: hex(value.signingPublicKeyHex, 97),
+            }),
             catch: () => reject(400),
           });
           if (typeof value.account !== 'string') return yield* reject(400);
-          return { nonce: yield* credentials.issueChallenge(value.account, device) };
+          return {
+            nonce: yield* credentials.issueChallenge(value.account, device, signingPublicKey),
+          };
         }
         if (path === '/v1/credentials') {
           const value = yield* json(request);
@@ -448,7 +453,7 @@ export function makeLabHttpHost(input: {
                 account: value.account,
                 nonce: value.nonce,
                 device: Result.getOrThrow(Bytes.signingPublicKey(hex(value.deviceHex, 32))),
-                signature: Result.getOrThrow(Bytes.signature(hex(value.signature, 64))),
+                signature: hex(value.signature, 96),
                 genesis:
                   value.genesisHex == null
                     ? null
