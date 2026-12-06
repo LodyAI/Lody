@@ -61,9 +61,9 @@ Web 和手机 webview 上没有。设置里可以关闭；关闭时删除本机�
 - 删除时把被删内容在文件里清零（FTS5 `secure-delete` 加 SQLite `secure_delete`，再做一次截断 WAL 的
   checkpoint）。owner 决定索引文件和引擎数据库都开启 SQLite `secure_delete`。
 
-**系统备份。** 由另行派出的引擎层工作负责，不在本 Spec 范围内。排除出系统备份（Time Machine、
-iCloud、Android 备份）只适用于加密工作区的明文存储。本地工作区的数据只存在这台电脑上，系统备份
-可能是用户唯一的副本，不能排除。
+**系统备份。** 按[原生引擎 Spec §6](native-engine-cloud-e2ee.zh.md#6-明文只在本地新增的泄露面)
+中 owner 于 2026-12-06 的决定，本地存储与搜索索引（包括加密工作区）均保留在操作系统备份（如
+Time Machine）中，不做排除。
 
 ## 未决问题
 

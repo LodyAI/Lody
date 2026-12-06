@@ -1,6 +1,6 @@
 # Cloud sync and encrypted workspaces on the native engine
 
-Status: approved · §6 system backup exclusion, approved by the owner on 2026-12-05 in the coordinating session ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#encrypted-workspaces-out-of-system-backups)) · whitepaper 0.21 post-quantum content frame and signing-key revision ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021) · §9 Prompt Shortcuts, Code Collab file index and Today pages, approved by the owner on 2026-12-06 ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#native-engine-prompt-shortcuts-code-collab-and-today))
+Status: approved · §6 system backups kept enabled, approved by the owner on 2026-12-06 ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#encrypted-workspaces-kept-in-system-backups)) · whitepaper 0.21 post-quantum content frame and signing-key revision ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021) · §9 Prompt Shortcuts, Code Collab file index and Today pages, approved by the owner on 2026-12-06 ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#native-engine-prompt-shortcuts-code-collab-and-today))
 Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
 Translation: current
 
@@ -324,22 +324,11 @@ channel.
 [Whitepaper §1.2](e2ee/whitepaper.md#12-scope-and-assumptions) keeps local
 content in existing storage, so this is not a new at-rest exposure.
 
-"Local plaintext" covers more than the database files. It includes SQLite
-write-ahead logs (`-wal`, `-shm`) and any system backup that copies them. A
-backup keeps content after it is deleted on the device, or after the device
-loses access. So an encrypted workspace's local stores are kept out of system
-backups (owner decision, approved on 2026-12-05):
-
-- **macOS.** Lody sets the sticky Time Machine exclusion on each store's
-  directory, so files created in it later are covered too.
-- **Windows and Linux.** There is no system-wide mechanism; their backup tools
-  keep their own exclusion lists.
-- **Local workspaces are never excluded.** On a device with no cloud copy, the
-  system backup is the only other copy.
-- **Stores that share a directory with other data cannot be excluded on their
-  own yet.** The renderer's IndexedDB is one example. The
-  [backup exclusion explanation](../.agents/docs/e2ee-backup-exclusion.md) lists
-  which stores are covered and the layout change that would cover the rest.
+**System backups.** Local stores — including encrypted workspaces — are **not**
+excluded from OS system backups such as Time Machine (owner decision on
+2026-12-06, superseding the 2026-12-05 exclusion). E2EE protects data in transit
+and against cloud compromise or MITM, not against a compromised user device;
+local data availability and recoverability from user backups take precedence.
 
 The design adds two local surfaces.
 
