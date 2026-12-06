@@ -5309,6 +5309,37 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     this.handle = null;
   }
 
+  async persistScopedWrites(
+    scope: 'meta' | 'doc' | 'all' = 'all',
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (signal?.aborted) {
+      return;
+    }
+    if (scope !== 'meta') {
+      if (!this.handle) {
+        throw new Error('SessionDocument not initialized');
+      }
+      await withSlowOperationWarning(
+        this.repo.persistDocNow(this.roomId, this.handle.doc),
+        this.logger,
+        `repo.persistDocNow(${this.roomId})`,
+        this.sessionId
+      );
+      if (signal?.aborted) {
+        return;
+      }
+    }
+    if (scope !== 'doc') {
+      await withSlowOperationWarning(
+        this.repo.persistMetaNow(),
+        this.logger,
+        `repo.persistMetaNow(${this.roomId})`,
+        this.sessionId
+      );
+    }
+  }
+
   async flushLocalWrites(): Promise<void> {
     await this.repo.flush();
   }

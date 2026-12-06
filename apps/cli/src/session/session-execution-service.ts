@@ -3469,8 +3469,31 @@ export class SessionExecutionService {
           await sessionDoc.clearAcpRuntimeConfig(preserveAcpSessionId, signal);
         }
       },
-      persistPendingChanges: async (signal) => {
+      persistPendingChanges: async (signal, scope = 'all') => {
         if (signal?.aborted) return;
+        if (typeof sessionDoc.persistScopedWrites === 'function') {
+          await sessionDoc.persistScopedWrites(scope, signal);
+          return;
+        }
+        const repo = this.deps.workspaceDocument.repo;
+        let usedScopedRepoPersist = false;
+        if (
+          scope !== 'meta' &&
+          sessionDoc.handle?.doc &&
+          typeof repo?.persistDocNow === 'function'
+        ) {
+          usedScopedRepoPersist = true;
+          await repo.persistDocNow(
+            sessionDoc.roomId || getSessionRoomId(sessionId),
+            sessionDoc.handle.doc
+          );
+          if (signal?.aborted) return;
+        }
+        if (scope !== 'doc' && typeof repo?.persistMetaNow === 'function') {
+          usedScopedRepoPersist = true;
+          await repo.persistMetaNow();
+        }
+        if (usedScopedRepoPersist) return;
         await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
       },
       logWarn: (message) => {

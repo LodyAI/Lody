@@ -1150,20 +1150,22 @@ In-place mid-session agent switching runs through the Effect v4 handover workflo
 - **Unified fenced prompt execution (`runPromptWithHandover`, `makeHandoverWriteFence`)**: Acquires
   a per-session `AbortController` lease (`HandoverWriteFence`) composed with each step's timeout
   and Stop signal via `AbortSignal.any([leaseSignal, stepSignal])`:
-  1. **Commit**: `commitSwitchedAgentMeta` and durable `persistPendingChanges` (both interruptible inside
-     `restore(...)` with 10-second timeouts) run **first** before best-effort 5-second
+  1. **Commit**: `commitSwitchedAgentMeta` and scoped `persistPendingChanges` (both interruptible
+     inside `restore(...)` with 10-second timeouts) run **first** before best-effort 5-second
      `clearAcpRuntimeConfig` (guarded by `AbortSignal` inside `acpRuntimeConfigPatchSerial`),
      10-second `upsertNoticeTurn`, and the post-notice `persistPendingChanges` flush, so an orphan
-     `agent_switched` notice is never written without committed switched metadata. During any window
-     where committed `pendingAgentSwitchHandover` is persisted before the notice lands, Fork and
-     Edit & Resend treat that pending switch boundary as switching too.
+     `agent_switched` notice is never written without committed switched metadata. `persistPendingChanges`
+     delegates to `SessionDocument.persistScopedWrites` (`persistMetaNow` / `persistDocNow`) rather
+     than workspace-wide `repo.flush()` so unrelated document write failures never block an agent
+     switch. During any window where committed `pendingAgentSwitchHandover` is persisted before the
+     notice lands, Fork and Edit & Resend treat that pending switch boundary as switching too.
   2. **Prompt fence & durable non-submission revert**: Marks `stage = 'prompt_submitted'` and
      flushes (both interruptible, 10-second bounded) before `runPrompt`, disabling stale-ACP
      auto-retry on active handovers and `transport_ambiguous` outcomes. On pre-start failure or
      first-attempt `rejected_before_insert`, `onExit` runs three independent 2-second bounded
      best-effort steps (without skipping Loro durability after a forward flush failure/timeout):
      revert `stage = 'committed'`, append `acpSessionId` to `notSubmittedAcpSessionIds` on
-     `agent-switched:<turnId>`, and flush `persistPendingChanges`.
+     `agent-switched:<turnId>`, and flush scoped `persistPendingChanges` (`meta` or `all`).
   3. **Completion**: Strictly after `runPrompt` succeeds, clears `pendingAgentSwitchHandover` in a
      bounded 5-second `Effect<void, never>` step.
 - **Runtime retirement (`shouldRetireMountedSessionForAgentIdentity`)**: Retires any mounted ACP

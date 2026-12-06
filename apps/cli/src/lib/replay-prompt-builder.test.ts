@@ -1484,5 +1484,118 @@ describe('buildReplayPromptFromHistory', () => {
       expect(switchedResume.promptText).toContain('Step 127');
       expect(switchedResume.promptText).toContain('Follow up');
     });
+
+    it('redacts quoted-first fallbacks, space-free/multiline ternaries, nested HAR after failing siblings, multiline YAML properties, and counts anchor in budget', () => {
+      const secretMarkers = [
+        'quoted_or_fallback_sec',
+        'empty_nullish_fallback_sec',
+        'quoted_ternary_true_sec',
+        'quoted_ternary_false_sec',
+        'header_quoted_fallback_sec',
+        'tight_ternary_true_sec',
+        'tight_ternary_false_sec',
+        'half_tight_ternary_true_sec',
+        'half_tight_ternary_false_sec',
+        'call_ternary_true_sec',
+        'call_ternary_false_sec',
+        'ml_ternary_true_sec',
+        'ml_ternary_false_sec',
+        'ml_trailing_or_sec',
+        'earlyNestedHarSecret',
+        'valueFieldNestedHarSecret',
+        'unclosedValueNestedHarSec',
+        'ML_YAML_SEC_1',
+        'ML_YAML_SEC_2',
+        'ML_YAML_SEC_3',
+        'ML_YAML_QUOTED_SEC',
+        'ML_YAML_PLAIN_SEC_12345',
+        'NESTED_MAP_SECRET',
+        'URL_QUERY_SECRET_12345',
+      ];
+      const payload = [
+        'Quoted OR: apiKey = "$ENV_KEY" || "quoted_or_fallback_sec"',
+        'Empty nullish: apiKey = "" ?? "empty_nullish_fallback_sec"',
+        'Quoted ternary: apiKey = "a" ? "quoted_ternary_true_sec" : "quoted_ternary_false_sec"',
+        'Authorization: "$ENV_AUTH" || "Bearer header_quoted_fallback_sec"',
+        'Tight ternary: apiKey = flag?"tight_ternary_true_sec":"tight_ternary_false_sec"',
+        'Mixed ternary: apiKey = flag ? "half_tight_ternary_true_sec":"half_tight_ternary_false_sec"',
+        'Call ternary: apiKey = isProd()?"call_ternary_true_sec":"call_ternary_false_sec"',
+        'Env ternary: apiKey = flag?process.env.PRIMARY_KEY:"tight_ternary_false_sec"',
+        'ML ternary:\napiKey = flag\n  ? "ml_ternary_true_sec"\n  : "ml_ternary_false_sec"',
+        'ML trailing OR:\napiKey = process.env.PRIMARY_KEY ||\n  "ml_trailing_or_sec"',
+        'Prose Q: Did you set api_key="$SAFE_REF"? Authentication still enabled.',
+        'URL ref: auth_url = https://example.com/oauth?scope=read&mode=code api_key = https://example.com/oauth?token=URL_QUERY_SECRET_12345',
+        'HAR sibling array: {"tags": [\'{"value":"earlyNestedHarSecret","name":"X-API-Key"}\', {"nested": 1}], "name": "Other"}',
+        'HAR in value: {"value": \'{"name":"X-API-Key","value":"valueFieldNestedHarSecret"}\', "name": "Content-Type"}',
+        "HAR unclosed value: {\"value\": \"{'name':'X-API-Key','value':'unclosedValueNestedHarSec'}",
+        'api_key: &prod\n  |- # production multiline\n  ML_YAML_SEC_1\n  ML_YAML_SEC_2\nsafe_after_ml_yaml: ok',
+        'api_key: # comment\n  &prod\n  !secret\n  |-\n  ML_YAML_SEC_3\nsafe_after_comment_yaml: ok',
+        'api_key: &prod\n  "ML_YAML_QUOTED_SEC"',
+        'api_key: &prod\n  ML_YAML_PLAIN_SEC_12345',
+        'api_key: &prod\n  sub_secret: NESTED_MAP_SECRET',
+      ].join('\n');
+
+      for (const res of runBothCrossProviderModes([msg('u-r17-edge', 'user', payload)])) {
+        for (const marker of secretMarkers) {
+          expect(res.promptText).not.toContain(marker);
+        }
+        expect(res.promptText).toContain('Authentication still enabled.');
+        expect(res.promptText).toContain('flag?process.env.PRIMARY_KEY:"***"');
+        expect(res.promptText).toContain('safe_after_ml_yaml: ok');
+        expect(res.promptText).toContain('safe_after_comment_yaml: ok');
+        expect(res.promptText).toContain('auth_url = https://example.com/oauth');
+        expect(res.promptText).toContain('api_key = ***');
+      }
+
+      const splitCases = [
+        `HEAD_TAG\napiKey = "$ENV_KEY" || "HEAD_QUOTED_OR_SPLIT_SEC\n${'x '.repeat(40_000)}\nTAIL_QUOTED_OR_SPLIT_SEC"\nTAIL_SAFE`,
+        `HEAD_TAG\napiKey = flag?"HEAD_TIGHT_TERNARY_SEC\n${'y '.repeat(40_000)}\nTAIL_TIGHT_TERNARY_SEC":process.env.FALLBACK\nTAIL_SAFE`,
+        `HEAD_TAG\n{"tags": ['{"value":"HEAD_HAR_NEST_SPLIT_SEC\n${'z '.repeat(40_000)}\nTAIL_HAR_NEST_SPLIT_SEC","name":"X-API-Key"}', {"nested": 1}]}\nTAIL_SAFE`,
+        `HEAD_TAG\napi_key: &prod\n  |-\n  HEAD_ML_YAML_SPLIT_SEC\n${'  LINE_ML_YAML_SEC\n'.repeat(5_000)}  TAIL_ML_YAML_SPLIT_SEC\nsafe: TAIL_SAFE`,
+      ];
+      const splitForbidden = [
+        'HEAD_QUOTED_OR_SPLIT_SEC',
+        'TAIL_QUOTED_OR_SPLIT_SEC',
+        'HEAD_TIGHT_TERNARY_SEC',
+        'TAIL_TIGHT_TERNARY_SEC',
+        'HEAD_HAR_NEST_SPLIT_SEC',
+        'TAIL_HAR_NEST_SPLIT_SEC',
+        'HEAD_ML_YAML_SPLIT_SEC',
+        'LINE_ML_YAML_SEC',
+        'TAIL_ML_YAML_SPLIT_SEC',
+      ];
+      for (const hugeCase of splitCases) {
+        for (const splitResult of runBothCrossProviderModes([
+          msg('u-r17-split', 'user', hugeCase),
+        ])) {
+          expect(splitResult.promptText).toContain('HEAD_TAG');
+          expect(splitResult.promptText).toContain('TAIL_SAFE');
+          for (const leaked of splitForbidden) {
+            expect(splitResult.promptText).not.toContain(leaked);
+          }
+          expect(splitResult.stats.truncated).toBe(true);
+        }
+      }
+
+      const builderWithHeavyAnchor = createReplayPromptBuilder({
+        mode: 'agent_switch',
+        maxChars: 1_500,
+      });
+      builderWithHeavyAnchor.add(
+        msg('u-anchor', 'user', `ANCHOR_HEAD api_key = "${'a'.repeat(11_000)}"`)
+      );
+      for (let idx = 1; idx <= 4; idx += 1) {
+        builderWithHeavyAnchor.add(
+          msg(`a-fill-${idx}`, 'assistant', `MSG_${idx} api_key = "${'b'.repeat(5_000)}"`)
+        );
+      }
+      const budgeted = builderWithHeavyAnchor.finish();
+      expect(budgeted.promptText).toContain('ANCHOR_HEAD');
+      expect(budgeted.promptText).toContain('MSG_3');
+      expect(budgeted.promptText).toContain('MSG_4');
+      expect(budgeted.promptText).not.toContain('MSG_1');
+      expect(budgeted.promptText).not.toContain('MSG_2');
+      expect(budgeted.stats.messagesOmitted).toBeGreaterThanOrEqual(2);
+    });
   });
 });

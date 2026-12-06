@@ -128,6 +128,8 @@ export type TurnHandoverPreparePorts = {
   readonly buildAgentSwitchReplay: (excludeTurnId?: string) => Promise<ReplayPromptResult>;
 };
 
+export type HandoverPersistScope = 'meta' | 'doc' | 'all';
+
 export type TurnHandoverCommitPorts = {
   readonly sessionId: SessionId;
   readonly now: () => number;
@@ -156,7 +158,10 @@ export type TurnHandoverCommitPorts = {
     preserveAcpSessionId: ACPSessionId,
     signal?: AbortSignal
   ) => Promise<void>;
-  readonly persistPendingChanges: (signal?: AbortSignal) => Promise<void>;
+  readonly persistPendingChanges: (
+    signal?: AbortSignal,
+    scope?: HandoverPersistScope
+  ) => Promise<void>;
   readonly logWarn: (message: string) => void;
 };
 
@@ -730,7 +735,7 @@ const commitHandoverInternal = (args: {
           ports.sessionId,
           leaseSignal,
           'persisting committed agent switch metadata',
-          (s) => ports.persistPendingChanges(s)
+          (s) => ports.persistPendingChanges(s, 'meta')
         )
       );
 
@@ -776,7 +781,7 @@ const commitHandoverInternal = (args: {
             ports.sessionId,
             leaseSignal,
             'persisting pending agent switch changes',
-            (s) => ports.persistPendingChanges(s)
+            (s) => ports.persistPendingChanges(s, 'doc')
           )
         );
       }
@@ -824,7 +829,7 @@ const withPromptSubmittedFenceInternal = <A, E, R>(args: {
           ports.sessionId,
           leaseSignal,
           'persisting prompt_submitted handover stage',
-          (s) => ports.persistPendingChanges(s)
+          (s) => ports.persistPendingChanges(s, 'meta')
         )
       );
 
@@ -853,6 +858,7 @@ const withPromptSubmittedFenceInternal = <A, E, R>(args: {
             (s) => ports.updatePendingHandover(committed, s),
             HANDOVER_REVERT_STEP_TIMEOUT
           );
+          let noticeWriteAttempted = false;
           if (ports.readTurn) {
             const readTurn = ports.readTurn;
             const noticeTurnId = formatAgentSwitchedTurnId(committed.triggerUserTurnId);
@@ -869,6 +875,7 @@ const withPromptSubmittedFenceInternal = <A, E, R>(args: {
                   committed.acpSessionId
                 );
                 if (!updated || s.aborted) return;
+                noticeWriteAttempted = true;
                 await ports.upsertNoticeTurn(updated, undefined, s);
               },
               HANDOVER_REVERT_STEP_TIMEOUT
@@ -879,7 +886,7 @@ const withPromptSubmittedFenceInternal = <A, E, R>(args: {
             leaseSignal,
             'persisting reverted handover stage',
             ports.logWarn,
-            (s) => ports.persistPendingChanges(s),
+            (s) => ports.persistPendingChanges(s, noticeWriteAttempted ? 'all' : 'meta'),
             HANDOVER_REVERT_STEP_TIMEOUT
           );
         });

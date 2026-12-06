@@ -16,6 +16,7 @@ import {
   type RawTextSlot,
   type SanitizedCrossProviderText,
   captureRawForCap,
+  detachString,
   formatLabeledSanitizedBlock,
   middleTruncateSanitized,
   redactSensitiveTokens,
@@ -522,6 +523,34 @@ function entryRetainedChars(entry: CapturedAgentSwitchEntry): number {
   return slotRetainedChars(entry.proseSlot) + slotRetainedChars(entry.toolSlot);
 }
 
+type AgentSwitchRetentionState = {
+  anchoredFirstUser: CapturedAgentSwitchEntry | null;
+  recentBuffer: CapturedAgentSwitchEntry[];
+  retainedChars: number;
+};
+
+function pushCapturedAgentSwitchEntry(
+  state: AgentSwitchRetentionState,
+  captured: CapturedAgentSwitchEntry,
+  caps: Pick<AgentSwitchCaps, 'maxSourceMessages' | 'maxRetainedChars'>
+): void {
+  if (!state.anchoredFirstUser && captured.role === 'user') {
+    state.anchoredFirstUser = captured;
+  }
+  state.retainedChars += entryRetainedChars(captured);
+  state.recentBuffer.push(captured);
+  while (
+    state.recentBuffer.length > 1 &&
+    (state.recentBuffer.length > caps.maxSourceMessages ||
+      state.retainedChars > caps.maxRetainedChars)
+  ) {
+    const removed = state.recentBuffer.shift()!;
+    if (removed !== state.anchoredFirstUser) {
+      state.retainedChars -= entryRetainedChars(removed);
+    }
+  }
+}
+
 function resolveAgentSwitchCaps(
   rawMaxChars?: number,
   rawMaxSourceMessages?: number,
@@ -541,9 +570,10 @@ function resolveAgentSwitchCaps(
     Math.min(DEFAULT_AGENT_SWITCH_PER_MESSAGE_MAX_CHARS, maxChars)
   );
   const toolCaptureCap = Math.min(perMessageMaxChars, Math.max(toolEvidenceMaxChars, 1024));
+  const effectiveMaxChars = Number.isFinite(maxChars) ? maxChars : DEFAULT_AGENT_SWITCH_MAX_CHARS;
   const maxRetainedChars = Math.min(
     1_048_576,
-    Math.max(262_144, (Number.isFinite(maxChars) ? maxChars : DEFAULT_AGENT_SWITCH_MAX_CHARS) * 4)
+    Math.max(perMessageMaxChars * 16, effectiveMaxChars * 4)
   );
   return {
     maxChars,
@@ -632,10 +662,12 @@ function createAgentSwitchReplayBuilder(
   const includeMessagesOmitted = options.includeMessagesOmitted ?? true;
 
   const rawPaths = seed ? new Map<string, PathKind>(seed.rawPaths) : new Map<string, PathKind>();
-  const recentBuffer: CapturedAgentSwitchEntry[] = seed ? [...seed.recentBuffer] : [];
-  let anchoredFirstUser: CapturedAgentSwitchEntry | null = seed?.anchoredFirstUser ?? null;
+  const retentionState: AgentSwitchRetentionState = {
+    anchoredFirstUser: seed?.anchoredFirstUser ?? null,
+    recentBuffer: seed ? [...seed.recentBuffer] : [],
+    retainedChars: seed?.retainedChars ?? 0,
+  };
   let totalEligibleMessages = seed?.totalEligibleMessages ?? 0;
-  let retainedChars = seed?.retainedChars ?? 0;
   let reachedExcludeBoundary = false;
   let rawToolContentOmitted = seed?.rawToolContentOmitted ?? false;
 
@@ -660,16 +692,7 @@ function createAgentSwitchReplayBuilder(
           : null,
         toolSlot: built.rawTool ? captureRawForCap(built.rawTool, caps.toolCaptureCap) : null,
       };
-      if (!anchoredFirstUser && entry.role === 'user') anchoredFirstUser = captured;
-      retainedChars += entryRetainedChars(captured);
-      recentBuffer.push(captured);
-      while (
-        recentBuffer.length > 1 &&
-        (recentBuffer.length > caps.maxSourceMessages || retainedChars > caps.maxRetainedChars)
-      ) {
-        const removed = recentBuffer.shift()!;
-        retainedChars -= entryRetainedChars(removed);
-      }
+      pushCapturedAgentSwitchEntry(retentionState, captured, caps);
     },
 
     finish(): ReplayPromptResult {
@@ -678,6 +701,7 @@ function createAgentSwitchReplayBuilder(
         recordCollectedPath(paths, sanitizeCrossProviderInline(rawPath), kind);
       }
 
+      const { anchoredFirstUser, recentBuffer } = retentionState;
       const firstInBuffer = recentBuffer[0];
       const rawRetained: CapturedAgentSwitchEntry[] =
         anchoredFirstUser && (!firstInBuffer || anchoredFirstUser.seq < firstInBuffer.seq)
@@ -751,13 +775,16 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
   let reachedExclude = false;
   let preSwitchEligibleCount = 0;
   let preSwitchRawToolOmitted = false;
-  let preSwitchRetainedChars = 0;
-  let preSwitchAnchoredFirstUser: CapturedAgentSwitchEntry | null = null;
-  const preSwitchRecent: CapturedAgentSwitchEntry[] = [];
+  const preSwitchRetention: AgentSwitchRetentionState = {
+    anchoredFirstUser: null,
+    recentBuffer: [],
+    retainedChars: 0,
+  };
 
   const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
   const terminalTailChars = options.terminalTailChars ?? DEFAULT_TERMINAL_TAIL_CHARS;
   const capacity = Number.isFinite(maxChars) ? Math.max(0, Math.ceil(maxChars)) : Infinity;
+  let tailDroppedChars = 0;
   const candidates = [
     { includeTerminal: true, includeThinking: true, terminalTailChars },
     { includeTerminal: false, includeThinking: true, terminalTailChars },
@@ -769,12 +796,24 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
     if (candidate.length <= capacity) candidate.head += text;
     else candidate.head = '';
     if (candidate === candidates[2]) {
-      candidate.tail =
-        capacity === Infinity
-          ? candidate.tail + text
-          : text.length >= capacity
-            ? text.slice(-capacity || text.length)
-            : (candidate.tail + text).slice(-capacity || text.length);
+      if (capacity === Infinity) {
+        candidate.tail += text;
+      } else if (capacity === 0) {
+        candidate.tail = '';
+      } else if (text.length >= capacity) {
+        candidate.tail = detachString(text.slice(-capacity));
+        tailDroppedChars = 0;
+      } else if (candidate.tail.length + text.length > capacity) {
+        const dropped = candidate.tail.length + text.length - capacity;
+        candidate.tail = (candidate.tail + text).slice(-capacity);
+        tailDroppedChars += dropped;
+        if (tailDroppedChars >= capacity) {
+          candidate.tail = detachString(candidate.tail);
+          tailDroppedChars = 0;
+        }
+      } else {
+        candidate.tail += text;
+      }
     }
   };
   for (const candidate of candidates) {
@@ -806,16 +845,16 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
               rawPaths: paths,
               totalEligibleMessages: preSwitchEligibleCount,
               rawToolContentOmitted: preSwitchRawToolOmitted,
-              anchoredFirstUser: preSwitchAnchoredFirstUser,
-              recentBuffer: preSwitchRecent,
-              retainedChars: preSwitchRetainedChars,
+              anchoredFirstUser: preSwitchRetention.anchoredFirstUser,
+              recentBuffer: preSwitchRetention.recentBuffer,
+              retainedChars: preSwitchRetention.retainedChars,
             }
           );
           candidates.length = 0;
           paths.clear();
-          preSwitchRecent.length = 0;
-          preSwitchAnchoredFirstUser = null;
-          preSwitchRetainedChars = 0;
+          preSwitchRetention.recentBuffer.length = 0;
+          preSwitchRetention.anchoredFirstUser = null;
+          preSwitchRetention.retainedChars = 0;
         }
         return;
       }
@@ -836,19 +875,7 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
                 ? captureRawForCap(built.rawTool, preSwitchCaps.toolCaptureCap)
                 : null,
             };
-            if (!preSwitchAnchoredFirstUser && entry.role === 'user') {
-              preSwitchAnchoredFirstUser = captured;
-            }
-            preSwitchRetainedChars += entryRetainedChars(captured);
-            preSwitchRecent.push(captured);
-            while (
-              preSwitchRecent.length > 1 &&
-              (preSwitchRecent.length > preSwitchCaps.maxSourceMessages ||
-                preSwitchRetainedChars > preSwitchCaps.maxRetainedChars)
-            ) {
-              const removed = preSwitchRecent.shift()!;
-              preSwitchRetainedChars -= entryRetainedChars(removed);
-            }
+            pushCapturedAgentSwitchEntry(preSwitchRetention, captured, preSwitchCaps);
           }
         }
       }

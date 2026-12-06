@@ -1,8 +1,16 @@
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from '@effect/vitest';
+import { LoroRepo, type StorageAdapter, type StorageSavePayload } from 'loro-repo';
+import { SessionDocument } from '@/lib/loro/doc';
+import { createCliSqliteRepoStore } from '@/lib/loro/sqlite-repo-store';
+import { getLogger } from '@/utils/logger';
 import {
   appendNotSubmittedAcpSessionIdToNoticeTurn,
   buildAgentSwitchedHistoryEntry,
   buildReplayPromptFromHistory,
+  getSessionRoomId,
   type ACPSessionId,
   type AgentConfigId,
   type AgentSwitchedMeta,
@@ -164,6 +172,7 @@ function makeCommitHarness(overrides: Partial<TurnHandoverCommitPorts> = {}) {
   let committedMeta: Parameters<TurnHandoverCommitPorts['commitSwitchedAgentMeta']>[0] | undefined;
   let clearRuntimeConfigCalls = 0;
   let persistCalls = 0;
+  const persistScopes: Array<'meta' | 'doc' | 'all' | undefined> = [];
 
   const ports: TurnHandoverCommitPorts = {
     sessionId,
@@ -198,8 +207,9 @@ function makeCommitHarness(overrides: Partial<TurnHandoverCommitPorts> = {}) {
       events.push('clearRuntimeConfig');
       clearRuntimeConfigCalls += 1;
     },
-    async persistPendingChanges() {
-      events.push('persist');
+    async persistPendingChanges(_signal, scope) {
+      events.push(`persist(${scope ?? 'default'})`);
+      persistScopes.push(scope);
       persistCalls += 1;
     },
     logWarn(message) {
@@ -213,6 +223,7 @@ function makeCommitHarness(overrides: Partial<TurnHandoverCommitPorts> = {}) {
     notices,
     events,
     handoverStages,
+    persistScopes,
     warnings,
     get currentHandover() {
       return currentHandover;
@@ -526,14 +537,15 @@ describe('session-agent-switch', () => {
         expect(happyHarness.persistCalls).toBe(3);
         expect(happyHarness.events).toEqual([
           'commitMeta',
-          'persist',
+          'persist(meta)',
           'clearRuntimeConfig',
           'upsertNotice',
-          'persist',
+          'persist(doc)',
           'updatePendingHandover(prompt_submitted)',
-          'persist',
+          'persist(meta)',
           'prompt',
         ]);
+        expect(happyHarness.persistScopes).toEqual(['meta', 'doc', 'meta']);
         expect(happyHarness.handoverStages.map((s) => (s === 'cleared' ? s : s?.stage))).toEqual([
           'committed',
           'prompt_submitted',
@@ -607,6 +619,7 @@ describe('session-agent-switch', () => {
         );
         expect(Exit.isFailure(rejectedExit)).toBe(true);
         expect(rejectedHarness.currentHandover?.stage).toBe('committed');
+        expect(rejectedHarness.persistScopes).toEqual(['meta', 'doc', 'meta', 'all']);
         const noticeMeta = rejectedHarness.notices.get('agent-switched:u-2')?.items[0]
           ?.meta as AgentSwitchedMeta;
         expect(noticeMeta.notSubmittedAcpSessionIds).toEqual([acpId]);
@@ -707,6 +720,7 @@ describe('session-agent-switch', () => {
         const hungStep1Entered = new Promise<void>((resolve) => {
           resolveHungStep1Entered = resolve;
         });
+        const revertScopes: Array<string | undefined> = [];
         let revertPersistAfterHungStep1 = 0;
         let stepCalls = 0;
         const boundedRevertFiber = yield* Effect.forkChild(
@@ -726,7 +740,8 @@ describe('session-agent-switch', () => {
                 async readTurn() {
                   throw new Error('readTurn unavailable');
                 },
-                async persistPendingChanges() {
+                async persistPendingChanges(_signal, scope) {
+                  revertScopes.push(scope);
                   revertPersistAfterHungStep1 += 1;
                 },
               }).ports,
@@ -739,6 +754,7 @@ describe('session-agent-switch', () => {
         const boundedExit = yield* Fiber.await(boundedRevertFiber);
         expect(Exit.isFailure(boundedExit)).toBe(true);
         expect(revertPersistAfterHungStep1).toBe(4);
+        expect(revertScopes).toEqual(['meta', 'doc', 'meta', 'meta']);
       })
   );
 
@@ -768,4 +784,254 @@ describe('session-agent-switch', () => {
     expect(replay.promptText).toContain('Provider A finished auth setup.');
     expect(replay.promptText).not.toContain('secret-token-1234567890');
   });
+
+  it.effect(
+    'isolates scoped switch persistence from unrelated workspace doc errors while failing closed on own errors',
+    () =>
+      Effect.gen(function* () {
+        const baseDir = yield* Effect.promise(() =>
+          fs.mkdtemp(path.join(os.tmpdir(), 'lody-switch-scoped-'))
+        );
+        const store = yield* Effect.promise(() =>
+          createCliSqliteRepoStore(workspaceId, undefined, baseDir)
+        );
+        const brokenSessionId = 'session-broken' as SessionId;
+        const brokenRoomId = getSessionRoomId(brokenSessionId);
+        const brokenFlockId = 'flock-broken';
+        const targetSessionId = 'session-scoped-target' as SessionId;
+        const targetRoomId = getSessionRoomId(targetSessionId);
+
+        let failTargetDoc = false;
+        let failTargetMeta = false;
+        const shouldFailPayload = (payload: StorageSavePayload): string | null => {
+          if (
+            (payload.type === 'doc-snapshot' || payload.type === 'doc-update') &&
+            payload.docId === brokenRoomId
+          ) {
+            return 'Injected unrelated broken doc failure';
+          }
+          if (
+            (payload.type === 'flock-doc-snapshot' || payload.type === 'flock-doc-update') &&
+            payload.flockDocId === brokenFlockId
+          ) {
+            return 'Injected unrelated broken flock failure';
+          }
+          if (
+            failTargetDoc &&
+            (payload.type === 'doc-snapshot' || payload.type === 'doc-update') &&
+            payload.docId === targetRoomId
+          ) {
+            return 'Injected target doc failure';
+          }
+          if (
+            failTargetMeta &&
+            (payload.type === 'meta-snapshot' || payload.type === 'meta-update')
+          ) {
+            return 'Injected target meta failure';
+          }
+          return null;
+        };
+
+        const inner = store.storageAdapter;
+        const wrappedStorage: StorageAdapter = {
+          ...inner,
+          async save(payload) {
+            const msg = shouldFailPayload(payload);
+            if (msg) throw new Error(msg);
+            return await inner.save(payload);
+          },
+          ...(inner.saveMany
+            ? {
+                async saveMany(payloads) {
+                  for (const payload of payloads) {
+                    const msg = shouldFailPayload(payload);
+                    if (msg) throw new Error(msg);
+                  }
+                  return await inner.saveMany!(payloads);
+                },
+              }
+            : {}),
+        };
+
+        const repo = yield* Effect.promise(() =>
+          LoroRepo.create({
+            storageAdapter: wrappedStorage,
+            metaDebounceCommitMs: 0,
+            metaPersistDebounceMs: 60_000,
+          })
+        );
+        const sessionDoc = new SessionDocument(
+          repo,
+          targetSessionId,
+          async (docId) => repo.unloadDoc(docId),
+          getLogger('test')
+        );
+
+        try {
+          const brokenDoc = yield* Effect.promise(() => repo.openPersistedDoc(brokenRoomId));
+          brokenDoc.doc.getText('dirty').insert(0, 'broken');
+          brokenDoc.doc.commit();
+          const brokenFlock = yield* Effect.promise(() => repo.openFlockDoc(brokenFlockId));
+          brokenFlock.flock.put(['k'], 'broken-flock');
+          brokenFlock.flock.commit();
+
+          const flushExit = yield* Effect.exit(Effect.promise(() => repo.flush()));
+          expect(Exit.isFailure(flushExit)).toBe(true);
+
+          yield* Effect.promise(() =>
+            repo.upsertDocMeta(targetRoomId, {
+              ...baseMeta,
+              id: targetSessionId,
+            })
+          );
+          yield* Effect.promise(() =>
+            sessionDoc.initOffline({
+              history: [
+                {
+                  id: 'u-1',
+                  role: 'user',
+                  timestamp: '2026-10-01T00:00:00.000Z',
+                  fileDiff: [],
+                  items: [{ type: 'text', text: 'Earlier prompt' }],
+                },
+              ],
+            })
+          );
+          yield* Effect.promise(() =>
+            sessionDoc.applyAcpRuntimeConfigPatch('u-1', {
+              acpSessionId: 'acp-codex-1' as ACPSessionId,
+              modelId: 'old-model',
+            })
+          );
+
+          const makePorts = (): TurnHandoverCommitPorts => {
+            const backend = sessionDoc.getSessionBackend();
+            if (!backend) {
+              throw new Error('Session backend not initialized');
+            }
+            return {
+              sessionId: targetSessionId,
+              now: () => Date.parse('2026-10-01T00:01:00.000Z'),
+              readTurn: async (turnId) => await backend.readTurn(turnId),
+              upsertNoticeTurn: async (entry, beforeTurnId) => {
+                await backend.applyHistoryAction({
+                  kind: 'upsert-turn',
+                  turn: entry,
+                  ...(beforeTurnId !== undefined ? { beforeTurnId } : {}),
+                });
+              },
+              commitSwitchedAgentMeta: async (args, signal) => {
+                await sessionDoc.commitAgentSwitch(args, signal);
+              },
+              updatePendingHandover: async (handover, signal) => {
+                if (signal?.aborted) return;
+                await repo.upsertDocMeta(targetRoomId, { pendingAgentSwitchHandover: handover });
+              },
+              clearPendingHandover: async (signal) => {
+                if (signal?.aborted) return;
+                await repo.upsertDocMeta(targetRoomId, { pendingAgentSwitchHandover: undefined });
+              },
+              clearRuntimeConfig: async (preserveAcpSessionId, signal) => {
+                await sessionDoc.clearAcpRuntimeConfig(preserveAcpSessionId, signal);
+              },
+              persistPendingChanges: async (signal, scope) => {
+                await sessionDoc.persistScopedWrites(scope, signal);
+              },
+              logWarn: () => {},
+            };
+          };
+
+          const switchedAcp = 'acp-claude-scoped' as ACPSessionId;
+          let promptRan = 0;
+          yield* runPromptWithHandover({
+            plan: makeSwitchPlan({ triggerUserTurnId: 'u-2' }),
+            acpSessionId: switchedAcp,
+            promptState: { hasPromptStarted: () => false },
+            ports: makePorts(),
+            runPrompt: Effect.sync(() => {
+              promptRan += 1;
+            }),
+          });
+          expect(promptRan).toBe(1);
+
+          const persistedDoc = yield* Effect.promise(() => wrappedStorage.loadDoc(targetRoomId));
+          expect(persistedDoc).toBeDefined();
+          const persistedMetaFlock = yield* Effect.promise(() => wrappedStorage.loadMeta());
+          expect(persistedMetaFlock).toBeDefined();
+
+          const verifyRepo = yield* Effect.promise(() =>
+            LoroRepo.create({ storageAdapter: wrappedStorage, metaDebounceCommitMs: 0 })
+          );
+          try {
+            const reloadedMeta = yield* Effect.promise(() => verifyRepo.getDocMeta(targetRoomId));
+            expect(reloadedMeta?.meta?.agentType).toBe('claude');
+            expect(reloadedMeta?.meta?.acpSessionId).toBe(switchedAcp);
+            const verifyDoc = new SessionDocument(
+              verifyRepo,
+              targetSessionId,
+              async (docId) => verifyRepo.unloadDoc(docId),
+              getLogger('test')
+            );
+            try {
+              yield* Effect.promise(() => verifyDoc.initOffline());
+              expect(verifyDoc.mirror?.getState().acpRuntimeConfig?.modelId).toBeUndefined();
+              const verifyBackend = verifyDoc.getSessionBackend();
+              if (!verifyBackend) {
+                throw new Error('Verify backend not initialized');
+              }
+              const noticeRead = yield* Effect.promise(() =>
+                verifyBackend.readTurn('agent-switched:u-2')
+              );
+              expect(noticeRead.state).toBe('ready');
+            } finally {
+              yield* Effect.promise(() => verifyDoc.destroy());
+            }
+          } finally {
+            yield* Effect.promise(() => verifyRepo.destroy());
+          }
+
+          failTargetDoc = true;
+          let promptAfterDocFail = 0;
+          const docFailExit = yield* Effect.exit(
+            runPromptWithHandover({
+              plan: makeSwitchPlan({ triggerUserTurnId: 'u-3' }),
+              acpSessionId: 'acp-claude-doc-fail' as ACPSessionId,
+              promptState: { hasPromptStarted: () => false },
+              ports: makePorts(),
+              runPrompt: Effect.sync(() => {
+                promptAfterDocFail += 1;
+              }),
+            })
+          );
+          expect(Exit.isFailure(docFailExit)).toBe(true);
+          expect(Cause.squash(docFailExit.cause)).toBeInstanceOf(AgentSwitchCommitError);
+          expect(promptAfterDocFail).toBe(0);
+          failTargetDoc = false;
+
+          failTargetMeta = true;
+          let promptAfterMetaFail = 0;
+          const metaFailExit = yield* Effect.exit(
+            runPromptWithHandover({
+              plan: makeSwitchPlan({ triggerUserTurnId: 'u-4' }),
+              acpSessionId: 'acp-claude-meta-fail' as ACPSessionId,
+              promptState: { hasPromptStarted: () => false },
+              ports: makePorts(),
+              runPrompt: Effect.sync(() => {
+                promptAfterMetaFail += 1;
+              }),
+            })
+          );
+          expect(Exit.isFailure(metaFailExit)).toBe(true);
+          expect(Cause.squash(metaFailExit.cause)).toBeInstanceOf(AgentSwitchCommitError);
+          expect(promptAfterMetaFail).toBe(0);
+        } finally {
+          failTargetDoc = false;
+          failTargetMeta = false;
+          yield* Effect.promise(() => sessionDoc.destroy().catch(() => {}));
+          yield* Effect.promise(() => repo.destroy().catch(() => {}));
+          store.sqliteStore.close();
+          yield* Effect.promise(() => fs.rm(baseDir, { recursive: true, force: true }));
+        }
+      })
+  );
 });
