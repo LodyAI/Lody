@@ -6,6 +6,28 @@ import { installDesktopLog } from './desktop-log'
 import { enableRendererHangStacks } from './renderer-hang-diagnostics'
 import { registerLocalFileResourceScheme } from './services/local-file-resource-protocol'
 import { initialDevbarControl } from './services/devbar/control'
+import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
+
+// Keep hidden unpackaged E2E runs from activating in the macOS Dock or
+// pulling focus away from the user's foreground window.
+if (
+  process.platform === 'darwin' &&
+  resolveProcessMainWindowRuntimePolicy(app.isPackaged).suppressAppActivation
+) {
+  app.dock?.hide()
+  app.setActivationPolicy?.('prohibited')
+}
+
+// When dev/E2E explicitly opts into plaintext auth storage, also keep
+// Chromium's native OSCrypt off the macOS Keychain so it never triggers a
+// modal "Keychain Not Found" or access-approval prompt.
+if (
+  process.platform === 'darwin' &&
+  !app.isPackaged &&
+  process.env['LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE'] === '1'
+) {
+  app.commandLine.appendSwitch('use-mock-keychain')
+}
 
 // This module must be the first main entry import: auth/onboarding modules open
 // stores during module evaluation, before index.ts's own statements execute.
