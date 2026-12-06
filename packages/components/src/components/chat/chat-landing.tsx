@@ -1682,19 +1682,26 @@ function WorkspaceChatLanding({
   machinesRef.current = machines;
   const selectedLocalProjectMachineId = selectedLocalProject?.machineId ?? null;
   const activeLocalProjectId = selectedLocalProject?.localProjectId ?? null;
-  // A new conversation starts from its target project's defaults. Branch and
-  // worktree are not part of the project's identity, so they are left out.
+  const defaultMcpMachineId =
+    contextType === 'local'
+      ? (selectedLocalProjectMachineId ?? selectedMachineId ?? selectedAgent?.machineId ?? null)
+      : (selectedMachineId ?? selectedAgent?.machineId ?? null);
+  // A new conversation starts from its target project's or machine's defaults.
+  // Branch and worktree are not part of the project's identity, so they are left out.
   const mcpSelection = useSessionMcpSelection(undefined, {
     disabled: submitting,
     defaultsTarget:
       contextType === 'local' && activeLocalProjectId
         ? {
             project: { kind: 'local', localProjectId: activeLocalProjectId },
-            machineId: selectedLocalProjectMachineId,
+            machineId: defaultMcpMachineId,
           }
         : contextType === 'github' && selectedRepo
-          ? { project: { kind: 'github', repoFullName: selectedRepo, branch: '' } }
-          : { project: null },
+          ? {
+              project: { kind: 'github', repoFullName: selectedRepo, branch: '' },
+              machineId: defaultMcpMachineId,
+            }
+          : { project: null, machineId: defaultMcpMachineId },
   });
   const hasWorkspaceRuntime = Boolean(runtime);
   const canUseSelectedLocalProjectDesktopControl = useMemo(

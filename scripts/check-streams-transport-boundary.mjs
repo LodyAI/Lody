@@ -46,6 +46,7 @@ const MACHINE_FLOCK_OPEN_ALLOWLIST = new Set([
   'packages/components/src/hooks/use-machine-flock-rows.ts',
   'packages/components/src/hooks/use-session-actions.ts',
   'packages/components/src/lib/memory-association-write.ts',
+  'packages/components/src/lib/workspace-catalog-write.ts',
   'packages/components/src/providers/create-workspace-runtime.ts',
   'apps/cli/src/commands/agent-config.ts',
   'apps/cli/src/commands/machine.ts',
@@ -60,6 +61,7 @@ const MACHINE_FLOCK_OPEN_ALLOWLIST = new Set([
   'apps/cli/src/lib/resource-discovery-runtime.ts',
   'apps/cli/src/lib/schedules/schedule-command-service.ts',
   'apps/cli/src/lib/schedules/schedule-workspace.ts',
+  'apps/cli/src/lib/workspace-mcp-store.ts',
   'apps/cli/src/mcp/lody-mcp-server.ts',
   'apps/cli/src/session/session-launch-config-resolver.ts',
 ]);

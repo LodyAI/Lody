@@ -26,14 +26,12 @@ import {
 } from 'lucide-react';
 import { Input, Select } from '@lody/ui';
 
-import { describeMcpServer, getServerNow, type WorkspaceMcpServerMeta } from '@lody/shared';
+import { describeMcpServer, type MachineId, type WorkspaceMcpServerMeta } from '@lody/shared';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { SearchableSelect } from '@/components/shared/searchable-select';
-import {
-  useWorkspaceMcpCatalog,
-  useWorkspaceMcpCatalogActions,
-} from '@/hooks/use-workspace-mcp-catalog';
+import { useScopedMcpDefaults } from '@/hooks/use-scoped-mcp-defaults';
+import { useWorkspaceMcpCatalog } from '@/hooks/use-workspace-mcp-catalog';
 import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication-panel';
 
 import {
@@ -1182,23 +1180,22 @@ const SORBET_BUILTIN_PLUGINS = [
 /**
  * What a new conversation starts with besides the model: the workspace's MCP
  * servers it attaches by default, and the plugins Lody Agent brings itself.
- * MCP defaults are workspace-wide — the same switches as Settings › MCP.
+ * In device scope, switches update that machine's own default list; in profile
+ * scope, they update the workspace-wide fallback.
  */
-export function PluginsPanel() {
+export function PluginsPanel({ scope = 'profile' }: { scope?: Scope } = {}) {
   const { servers, synced } = useWorkspaceMcpCatalog();
-  const { upsert } = useWorkspaceMcpCatalogActions();
-  const [pending, setPending] = useState<string | null>(null);
+  const deviceMachineId =
+    scope !== 'profile' && scope.device ? (scope.device as MachineId) : null;
+  const defaults = useScopedMcpDefaults(servers, deviceMachineId);
   const [error, setError] = useState('');
 
   const toggle = async (server: WorkspaceMcpServerMeta, enabledByDefault: boolean) => {
-    setPending(server.id);
     setError('');
     try {
-      await upsert({ ...server, enabledByDefault, updatedAt: getServerNow() });
+      await defaults.setServerDefault(server, enabledByDefault);
     } catch {
       setError(`Could not update ${server.name}.`);
-    } finally {
-      setPending(null);
     }
   };
 
@@ -1208,7 +1205,9 @@ export function PluginsPanel() {
         <header {...stylex.props(ps.plugroupHead)}>
           <h4 {...stylex.props(ps.plugroupTitle)}>MCP servers</h4>
           <span {...stylex.props(ps.plugroupHint)}>
-            Attached to new conversations · whole workspace
+            {deviceMachineId
+              ? `Attached to new conversations · ${defaults.machine?.name || deviceMachineId}`
+              : 'Attached to new conversations · whole workspace'}
           </span>
         </header>
         {error ? (
@@ -1219,7 +1218,7 @@ export function PluginsPanel() {
         {servers.length ? (
           <div {...stylex.props(ps.plugs)}>
             {servers.map((server) => {
-              const on = server.enabledByDefault === true;
+              const on = defaults.isDefaultEnabled(server.id);
               return (
                 <div key={server.id} {...stylex.props(ps.plug, on && ps.plugOn)}>
                   <div {...stylex.props(ps.plugText)}>
@@ -1237,7 +1236,7 @@ export function PluginsPanel() {
                     <Switch
                       label={`Attach ${server.name} by default`}
                       checked={on}
-                      disabled={pending === server.id}
+                      disabled={defaults.saving || !defaults.canManage || defaults.status !== 'ready'}
                       onChange={(value) => void toggle(server, value)}
                     />
                   </div>
