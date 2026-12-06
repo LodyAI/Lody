@@ -40,6 +40,7 @@ import type {
 } from '@lody/shared';
 import { LoroStreamsTokenAuthError } from '@lody/shared';
 import {
+  createEncryptedCodeCollabV2RpcResponseMeasurer,
   decryptCodeCollabV2RpcPayload,
   encryptCodeCollabV2RpcPayload,
   encryptRpcSecret,
@@ -5510,5 +5511,285 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
     await expect(
       v1.decrypt(await encryptRpcSecret(v1.publicKey, 'viewer-url', 'context-a'), 'context-a')
     ).resolves.toBe('viewer-url');
+  });
+});
+
+describe('Code Collab on-demand queries, rootId forwarding, and O(1) envelope measurement', () => {
+  const workspaceId = 'workspace-1' as WorkspaceId;
+  const machineId = 'machine-1' as MachineId;
+
+  const wirePair = () => {
+    const requests = createFakeStreamClient();
+    const responses = createFakeStreamClient();
+    const sent: Array<{ method?: string; params?: unknown }> = [];
+    const replies: unknown[] = [];
+    const forward =
+      (destination: ReturnType<typeof createFakeStreamClient>, log: unknown[]) =>
+      async (_streamId: string, value: unknown) => {
+        log.push(value);
+        destination.pushBatch({ messages: [value], nextOffset: '1', upToDate: true });
+        return '1';
+      };
+    return {
+      sent,
+      replies,
+      serverStream: { ...requests.streamClient, appendJson: forward(responses, replies) },
+      clientStream: {
+        ...responses.streamClient,
+        appendJson: forward(requests, sent as unknown[]),
+      },
+    };
+  };
+
+  it('matches exact serialized encrypted envelope byte length in O(1) across payload sizes', async () => {
+    const ownerSessionId = 'session-owner' as SessionId;
+    const measure = createEncryptedCodeCollabV2RpcResponseMeasurer({
+      id: 'req-measure-1',
+      method: 'code-collab/open-diff-manifest',
+      rpcVersion: '1',
+      machineId,
+      ownerSessionId,
+    });
+    const samples: unknown[] = [
+      { status: 'ok', entries: [], nextCursor: null },
+      { status: 'ok', text: 'hello 中文 🚀', count: 42 },
+      { status: 'ok', data: 'a'.repeat(1), pad: '' },
+      { status: 'ok', data: 'a'.repeat(2), pad: '' },
+      { status: 'ok', data: 'a'.repeat(3), pad: '' },
+      { status: 'ok', data: '合成数据'.repeat(4096) },
+    ];
+    for (const payload of samples) {
+      const envelope = await encryptCodeCollabV2RpcPayload(ownerSessionId, payload);
+      const actualBytes = new TextEncoder().encode(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'req-measure-1',
+          method: 'code-collab/open-diff-manifest',
+          rpcVersion: '1',
+          machineId,
+          result: envelope,
+        })
+      ).byteLength;
+      expect(measure(payload)).toBe(actualBytes);
+    }
+  });
+
+  it('round-trips encrypted on-demand query RPCs and enforces owner authorization', async () => {
+    const { sent, replies, serverStream, clientStream } = wirePair();
+    const seenRoots: Record<string, string | undefined> = {};
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: serverStream,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+      resolveCodeCollabOwnerSessionId: async () => 'session-parent' as SessionId,
+      searchCodeCollabFiles: async (params) => {
+        seenRoots.search = params.rootId;
+        return {
+          status: 'ok',
+          paths: ['secret/alpha.ts'],
+          truncated: false,
+        };
+      },
+      listCodeCollabDirectory: async (params) => {
+        seenRoots.listDir = params.rootId;
+        return {
+          status: 'ok',
+          path: params.path,
+          entries: [{ name: 'alpha.ts', kind: 'file' }],
+          truncated: false,
+        };
+      },
+      checkCodeCollabPaths: async (params) => {
+        seenRoots.checkPaths = params.rootId;
+        return {
+          status: 'ok',
+          existing: ['secret/alpha.ts'],
+          directories: ['secret'],
+        };
+      },
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: clientStream,
+    });
+    await server.start();
+    try {
+      const ownerSessionId = 'session-parent' as SessionId;
+      const search = await client.requestCodeCollabSearchFiles({
+        sessionId: 'child',
+        ownerSessionId,
+        rootId: 'member:docs',
+        query: 'alpha',
+        limit: 20,
+      });
+      const listed = await client.requestCodeCollabListDir({
+        sessionId: 'child',
+        ownerSessionId,
+        rootId: 'member:docs',
+        path: 'secret',
+        limit: 50,
+      });
+      const checked = await client.requestCodeCollabCheckPaths({
+        sessionId: 'child',
+        ownerSessionId,
+        rootId: 'member:docs',
+        paths: ['secret/alpha.ts', 'missing.ts'],
+      });
+
+      expect(search).toEqual({ status: 'ok', paths: ['secret/alpha.ts'], truncated: false });
+      expect(listed).toEqual({
+        status: 'ok',
+        path: 'secret',
+        entries: [{ name: 'alpha.ts', kind: 'file' }],
+        truncated: false,
+      });
+      expect(checked).toEqual({
+        status: 'ok',
+        existing: ['secret/alpha.ts'],
+        directories: ['secret'],
+      });
+      expect(seenRoots).toEqual({
+        search: 'member:docs',
+        listDir: 'member:docs',
+        checkPaths: 'member:docs',
+      });
+      expect(JSON.stringify([sent, replies])).not.toContain('secret/alpha.ts');
+
+      const denied = await client.requestCodeCollabSearchFiles({
+        sessionId: 'child',
+        ownerSessionId: 'wrong-owner' as SessionId,
+        query: 'alpha',
+      });
+      expect(denied).toMatchObject({ status: 'error', code: 'permission_denied' });
+    } finally {
+      client.stop();
+      server.stop();
+    }
+  });
+
+  it('forwards rootId on all multi-root Code Collab RPC handlers', async () => {
+    const { serverStream, clientStream } = wirePair();
+    const capturedRoots: Record<string, string | undefined> = {};
+    const emptyText = { encoding: 'plain' as const, text: '', rawBytes: 0 };
+    const digest = `sha256:${'a'.repeat(64)}`;
+    const nextDigest = `sha256:${'b'.repeat(64)}`;
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: serverStream,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+      resolveCodeCollabOwnerSessionId: async () => 'session-parent' as SessionId,
+      openCodeCollabText: async (params) => {
+        capturedRoots.openText = params.rootId;
+        return { status: 'ok', path: params.path, digest, text: emptyText, sizeBytes: 0 };
+      },
+      refreshCodeCollabText: async (params) => {
+        capturedRoots.refreshText = params.rootId;
+        return {
+          status: 'up_to_date',
+          path: params.path,
+          digest,
+        };
+      },
+      saveCodeCollabText: async (params) => {
+        capturedRoots.saveText = params.rootId;
+        return { status: 'ok', path: params.path, digest: nextDigest, rawBytes: 0 };
+      },
+      openCodeCollabCurrentDiff: async (params) => {
+        capturedRoots.openCurrentDiff = params.rootId;
+        return { status: 'unavailable', path: params.path, reason: 'not_changed' };
+      },
+      openCodeCollabAllChangesDiff: async (params) => {
+        capturedRoots.openAllChangesDiff = params.rootId;
+        return { status: 'ok', base: 'HEAD', entries: [], truncated: false };
+      },
+      openCodeCollabTurnDiff: async (params) => {
+        capturedRoots.openTurnDiff = params.rootId;
+        return {
+          status: 'unavailable',
+          path: params.path,
+          turnId: params.turnId,
+          reason: 'not_changed',
+        };
+      },
+      initCodeCollabDirectory: async (params) => {
+        capturedRoots.initDirectory = params.rootId;
+        return { status: 'ok', path: params.path, publishedEntries: 0 };
+      },
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: clientStream,
+    });
+    await server.start();
+    try {
+      const ownerSessionId = 'session-parent' as SessionId;
+      const rootId = 'member:extra';
+      await client.requestCodeCollabOpenText({
+        sessionId: 'child',
+        ownerSessionId,
+        rootId,
+        path: 'a.ts',
+      });
+      await client.requestCodeCollabRefreshText({
+        sessionId: 'child',
+        ownerSessionId,
+        rootId,
+        path: 'a.ts',
+        digest,
+      });
+      await client.requestCodeCollabSaveText({
+        sessionId: 'child',
+        ownerSessionId,
+        rootId,
+        path: 'a.ts',
+        requestedByUserId: 'user-1',
+        baseDigest: digest,
+        text: emptyText,
+      });
+      await client.requestCodeCollabOpenCurrentDiff({
+        sessionId: 'child',
+        ownerSessionId,
+        rootId,
+        path: 'a.ts',
+      });
+      await client.requestCodeCollabOpenAllChangesDiff({
+        sessionId: 'child',
+        ownerSessionId,
+        rootId,
+      });
+      await client.requestCodeCollabOpenTurnDiff({
+        sessionId: 'child',
+        ownerSessionId,
+        rootId,
+        turnId: 'turn-1',
+        path: 'a.ts',
+      });
+      await client.requestCodeCollabInitDirectory({
+        sessionId: 'child',
+        ownerSessionId,
+        rootId,
+        path: 'src',
+      });
+      expect(capturedRoots).toEqual({
+        openText: rootId,
+        refreshText: rootId,
+        saveText: rootId,
+        openCurrentDiff: rootId,
+        openAllChangesDiff: rootId,
+        openTurnDiff: rootId,
+        initDirectory: rootId,
+      });
+    } finally {
+      client.stop();
+      server.stop();
+    }
   });
 });

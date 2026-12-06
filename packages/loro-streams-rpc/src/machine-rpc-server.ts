@@ -59,8 +59,12 @@ import {
 } from '@lody/shared';
 import type {
   AgentConfigId,
+  CodeCollabV2CheckPathsOk,
+  CodeCollabV2CheckPathsRequest,
   CodeCollabV2InitDirectoryOk,
   CodeCollabV2InitDirectoryRequest,
+  CodeCollabV2ListDirOk,
+  CodeCollabV2ListDirRequest,
   CodeCollabV2Error,
   CodeCollabV2LspUnsupported,
   CodeCollabV2OpenAllChangesDiffRequest,
@@ -75,6 +79,8 @@ import type {
   CodeCollabV2RefreshTextResponse,
   CodeCollabV2SaveTextRequest,
   CodeCollabV2SaveTextResponse,
+  CodeCollabV2SearchFilesOk,
+  CodeCollabV2SearchFilesRequest,
   LocalProjectControlRequest,
   LocalProjectControlResponse,
   LocalProjectId,
@@ -126,9 +132,11 @@ import {
   type LocalMachineRpcResponse,
 } from '@lody/shared/local-machine-rpc';
 import {
+  CodeCollabV2CheckPathsRequestSchema,
   CodeCollabV2ErrorCodeSchema,
   normalizeSessionTurnInputConfig,
   CodeCollabV2InitDirectoryRequestSchema,
+  CodeCollabV2ListDirRequestSchema,
   CodeCollabV2OpenAllChangesDiffRequestSchema,
   CodeCollabV2OpenCurrentDiffRequestSchema,
   CodeCollabV2OpenTextRequestSchema,
@@ -136,6 +144,7 @@ import {
   CodeCollabV2RefreshTextRequestSchema,
   CodeCollabV2RpcContentEnvelopeSchema,
   CodeCollabV2SaveTextRequestSchema,
+  CodeCollabV2SearchFilesRequestSchema,
   FilePreviewV3RequestSchema,
   FilePreviewV3ErrorCodeSchema,
   filePreviewV3Error,
@@ -144,6 +153,7 @@ import {
 } from '@lody/shared';
 import {
   CodeCollabV2LspRpcParamsSchema,
+  createEncryptedCodeCollabV2RpcResponseMeasurer,
   decryptCodeCollabV2RpcPayload,
   encryptCodeCollabV2RpcPayload,
   isOwnerScopedEncryptedRpcMethod,
@@ -627,6 +637,11 @@ type RpcServerDeps = {
   initCodeCollabDirectory?: (
     args: CodeCollabV2InitDirectoryRequest
   ) => Promise<CodeCollabV2InitDirectoryOk>;
+  searchCodeCollabFiles?: (
+    args: CodeCollabV2SearchFilesRequest
+  ) => Promise<CodeCollabV2SearchFilesOk>;
+  listCodeCollabDirectory?: (args: CodeCollabV2ListDirRequest) => Promise<CodeCollabV2ListDirOk>;
+  checkCodeCollabPaths?: (args: CodeCollabV2CheckPathsRequest) => Promise<CodeCollabV2CheckPathsOk>;
   getCodeCollabLspDefinition?: (args: {
     sessionId: SessionId;
     path: string;
@@ -2204,6 +2219,7 @@ export class LoroStreamsMachineRpcServer {
           const response = await this.deps.openCodeCollabText({
             sessionId: params.sessionId as SessionId,
             path: params.path,
+            ...(params.rootId === undefined ? {} : { rootId: params.rootId }),
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response, {
             codeCollabOwnerSessionId: decoded.ownerSessionId,
@@ -2226,6 +2242,7 @@ export class LoroStreamsMachineRpcServer {
             sessionId: params.sessionId as SessionId,
             path: params.path,
             digest: params.digest,
+            ...(params.rootId === undefined ? {} : { rootId: params.rootId }),
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response, {
             codeCollabOwnerSessionId: decoded.ownerSessionId,
@@ -2250,6 +2267,7 @@ export class LoroStreamsMachineRpcServer {
             path: params.path,
             baseDigest: params.baseDigest,
             text: params.text,
+            ...(params.rootId === undefined ? {} : { rootId: params.rootId }),
             ...(params.format === undefined ? {} : { format: params.format }),
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response, {
@@ -2270,21 +2288,16 @@ export class LoroStreamsMachineRpcServer {
             });
             return;
           }
+          const measureBytes = createEncryptedCodeCollabV2RpcResponseMeasurer({
+            id: request.id,
+            method: request.method,
+            rpcVersion: this.deps.rpcVersion ?? LORO_STREAMS_RPC_VERSION,
+            machineId: this.deps.machineId,
+            ownerSessionId: decoded.ownerSessionId,
+          });
           const response = await handler(params, {
             plane: 'remote',
-            measureResponse: async (value) => {
-              const result = await encryptCodeCollabV2RpcPayload(decoded.ownerSessionId, value);
-              return new TextEncoder().encode(
-                JSON.stringify({
-                  jsonrpc: JSON_RPC_VERSION,
-                  id: request.id,
-                  method: request.method,
-                  rpcVersion: this.deps.rpcVersion ?? LORO_STREAMS_RPC_VERSION,
-                  machineId: this.deps.machineId,
-                  result,
-                })
-              ).byteLength;
-            },
+            measureResponse: async (value) => measureBytes(value),
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response, {
             codeCollabOwnerSessionId: decoded.ownerSessionId,
@@ -2304,21 +2317,16 @@ export class LoroStreamsMachineRpcServer {
             });
             return;
           }
+          const measureBytes = createEncryptedCodeCollabV2RpcResponseMeasurer({
+            id: request.id,
+            method: request.method,
+            rpcVersion: this.deps.rpcVersion ?? LORO_STREAMS_RPC_VERSION,
+            machineId: this.deps.machineId,
+            ownerSessionId: decoded.ownerSessionId,
+          });
           const response = await handler(params, {
             plane: 'remote',
-            measureResponse: async (value) => {
-              const result = await encryptCodeCollabV2RpcPayload(decoded.ownerSessionId, value);
-              return new TextEncoder().encode(
-                JSON.stringify({
-                  jsonrpc: JSON_RPC_VERSION,
-                  id: request.id,
-                  method: request.method,
-                  rpcVersion: this.deps.rpcVersion ?? LORO_STREAMS_RPC_VERSION,
-                  machineId: this.deps.machineId,
-                  result,
-                })
-              ).byteLength;
-            },
+            measureResponse: async (value) => measureBytes(value),
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response, {
             codeCollabOwnerSessionId: decoded.ownerSessionId,
@@ -2340,6 +2348,7 @@ export class LoroStreamsMachineRpcServer {
           const response = await this.deps.openCodeCollabCurrentDiff({
             sessionId: params.sessionId as SessionId,
             path: params.path,
+            ...(params.rootId === undefined ? {} : { rootId: params.rootId }),
             ...(params.scope === undefined ? {} : { scope: params.scope }),
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response, {
@@ -2361,6 +2370,7 @@ export class LoroStreamsMachineRpcServer {
           }
           const response = await this.deps.openCodeCollabAllChangesDiff({
             sessionId: params.sessionId as SessionId,
+            ...(params.rootId === undefined ? {} : { rootId: params.rootId }),
             ...(params.focusPath === undefined ? {} : { focusPath: params.focusPath }),
             ...(params.scope === undefined ? {} : { scope: params.scope }),
           });
@@ -2385,6 +2395,7 @@ export class LoroStreamsMachineRpcServer {
             sessionId: params.sessionId as SessionId,
             turnId: params.turnId,
             path: params.path,
+            ...(params.rootId === undefined ? {} : { rootId: params.rootId }),
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response, {
             codeCollabOwnerSessionId: decoded.ownerSessionId,
@@ -2406,7 +2417,62 @@ export class LoroStreamsMachineRpcServer {
           const response = await this.deps.initCodeCollabDirectory({
             sessionId: params.sessionId as SessionId,
             path: params.path,
+            ...(params.rootId === undefined ? {} : { rootId: params.rootId }),
           });
+          await appendResultResponse(request.replyTo, request.id, request.method, response, {
+            codeCollabOwnerSessionId: decoded.ownerSessionId,
+          });
+          return;
+        }
+        case 'code-collab/search-files': {
+          const decoded = await this.decryptCodeCollabV2RequestParams(request.params);
+          codeCollabOwnerSessionId = decoded.ownerSessionId;
+          const params = CodeCollabV2SearchFilesRequestSchema.parse(decoded.payload);
+          await this.verifyCodeCollabV2OwnerSession(decoded.ownerSessionId, params.sessionId);
+          if (!this.deps.searchCodeCollabFiles) {
+            await appendErrorResponse(request.replyTo, request.id, request.method, {
+              code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
+              message: 'Code Collab search-files is not available on this machine.',
+            });
+            return;
+          }
+          const response = await this.deps.searchCodeCollabFiles(params);
+          await appendResultResponse(request.replyTo, request.id, request.method, response, {
+            codeCollabOwnerSessionId: decoded.ownerSessionId,
+          });
+          return;
+        }
+        case 'code-collab/list-dir': {
+          const decoded = await this.decryptCodeCollabV2RequestParams(request.params);
+          codeCollabOwnerSessionId = decoded.ownerSessionId;
+          const params = CodeCollabV2ListDirRequestSchema.parse(decoded.payload);
+          await this.verifyCodeCollabV2OwnerSession(decoded.ownerSessionId, params.sessionId);
+          if (!this.deps.listCodeCollabDirectory) {
+            await appendErrorResponse(request.replyTo, request.id, request.method, {
+              code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
+              message: 'Code Collab list-dir is not available on this machine.',
+            });
+            return;
+          }
+          const response = await this.deps.listCodeCollabDirectory(params);
+          await appendResultResponse(request.replyTo, request.id, request.method, response, {
+            codeCollabOwnerSessionId: decoded.ownerSessionId,
+          });
+          return;
+        }
+        case 'code-collab/check-paths': {
+          const decoded = await this.decryptCodeCollabV2RequestParams(request.params);
+          codeCollabOwnerSessionId = decoded.ownerSessionId;
+          const params = CodeCollabV2CheckPathsRequestSchema.parse(decoded.payload);
+          await this.verifyCodeCollabV2OwnerSession(decoded.ownerSessionId, params.sessionId);
+          if (!this.deps.checkCodeCollabPaths) {
+            await appendErrorResponse(request.replyTo, request.id, request.method, {
+              code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
+              message: 'Code Collab check-paths is not available on this machine.',
+            });
+            return;
+          }
+          const response = await this.deps.checkCodeCollabPaths(params);
           await appendResultResponse(request.replyTo, request.id, request.method, response, {
             codeCollabOwnerSessionId: decoded.ownerSessionId,
           });
@@ -2875,6 +2941,9 @@ export class LoroStreamsMachineRpcServer {
       | CodeCollabV2OpenAllChangesDiffResponse
       | CodeCollabV2OpenTurnDiffResponse
       | CodeCollabV2InitDirectoryOk
+      | CodeCollabV2SearchFilesOk
+      | CodeCollabV2ListDirOk
+      | CodeCollabV2CheckPathsOk
       | CodeCollabV2LspUnsupported
       | FilePreviewV3Response
       | FileDownloadResponse
