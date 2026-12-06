@@ -332,7 +332,6 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   ) => void;
   /** The formats-v1 §4.5 halt was recorded: running turns must stop. */
   onUpgradeRequired?: () => void;
-  checkWorkspaceUpgradeHalt?: () => number | null;
   staging?: Pick<EpochStagingStore['Service'], 'readGroup'>;
 }) {
   const genesisRecord = options.genesisRecord ? new Uint8Array(options.genesisRecord) : undefined;
@@ -357,7 +356,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       const connection = new DatabaseSync(join(options.directory, 'history.sqlite'));
       try {
         connection.exec(
-          "PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT); CREATE TABLE IF NOT EXISTS origin_chunks(chunk_index INTEGER PRIMARY KEY,data BLOB NOT NULL); CREATE TABLE IF NOT EXISTS pending_recovery(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS pending_recovery_meta(id INTEGER PRIMARY KEY CHECK(id=1),batch_id TEXT NOT NULL DEFAULT '',cache_name TEXT NOT NULL,start_position INTEGER NOT NULL DEFAULT 0,record_count INTEGER NOT NULL DEFAULT 0,target_length INTEGER NOT NULL,target_head BLOB NOT NULL CHECK(length(target_head)=32))"
+          'PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT); CREATE TABLE IF NOT EXISTS origin_chunks(chunk_index INTEGER PRIMARY KEY,data BLOB NOT NULL)'
         );
       } catch (error) {
         connection.close();
@@ -420,149 +419,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     })
   ).pipe(Layer.provideMerge(base));
   const local = yield* Layer.buildWithScope(stores, scope).pipe(Effect.mapError(pinFailure));
-  const promoteStagedRecovery = (
-    expectedBatchId?: string,
-    expectedTarget?: { readonly length: number; readonly head: Bytes.RecordHash }
-  ) => {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const meta = db
-        .prepare(
-          'SELECT batch_id,cache_name,start_position,record_count,target_length,target_head FROM pending_recovery_meta WHERE id=1'
-        )
-        .get() as
-        | {
-            batch_id: string;
-            cache_name: string;
-            start_position: number;
-            record_count: number;
-            target_length: number;
-            target_head: Uint8Array;
-          }
-        | undefined;
-      if (!meta) {
-        if (expectedTarget) {
-          const latest = db
-            .prepare('SELECT position,record FROM records ORDER BY position DESC LIMIT 1')
-            .get() as { position?: unknown; record?: unknown } | undefined;
-          if (
-            latest &&
-            typeof latest.position === 'number' &&
-            latest.record instanceof Uint8Array &&
-            latest.position + 1 >= expectedTarget.length
-          ) {
-            const atTarget =
-              latest.position + 1 === expectedTarget.length
-                ? latest.record
-                : (
-                    db
-                      .prepare('SELECT record FROM records WHERE position=?')
-                      .get(expectedTarget.length - 1) as { record?: unknown } | undefined
-                  )?.record;
-            if (
-              atTarget instanceof Uint8Array &&
-              hex(hashRecordBytes(atTarget).toBytes()) === hex(expectedTarget.head.toBytes())
-            ) {
-              db.exec('COMMIT');
-              return;
-            }
-          }
-        }
-        throw failure('local-evidence-conflict');
-      }
-      if (expectedBatchId !== undefined && meta.batch_id !== expectedBatchId) {
-        throw failure('local-evidence-conflict');
-      }
-      const startPosition = Number(meta.start_position);
-      const expectedCount = Number(meta.record_count);
-      const targetLength = Number(meta.target_length);
-      const targetHeadHex = hex(new Uint8Array(meta.target_head));
-      let count = 0;
-      let lastRecord: Uint8Array | undefined;
-      const iter = db
-        .prepare('SELECT position,record,locator FROM pending_recovery ORDER BY position ASC')
-        .iterate() as IterableIterator<HistoryRow>;
-      for (const row of iter) {
-        if (row.position !== startPosition + count || !(row.record instanceof Uint8Array)) {
-          throw failure('local-evidence-conflict');
-        }
-        const prior = db.prepare('SELECT record FROM records WHERE position=?').get(row.position);
-        if (
-          prior &&
-          (!(prior.record instanceof Uint8Array) || hex(prior.record) !== hex(row.record))
-        ) {
-          throw failure('local-evidence-conflict');
-        }
-        db.prepare('INSERT OR IGNORE INTO records(position,record,locator) VALUES(?,?,?)').run(
-          row.position,
-          row.record,
-          row.locator
-        );
-        if (row.locator !== null) {
-          db.prepare('UPDATE records SET locator=? WHERE position=?').run(
-            row.locator,
-            row.position
-          );
-        }
-        lastRecord = row.record;
-        count++;
-      }
-      if (count !== expectedCount || startPosition + count !== targetLength) {
-        throw failure('local-evidence-conflict');
-      }
-      if (
-        count > 0 &&
-        (!lastRecord || hex(hashRecordBytes(lastRecord).toBytes()) !== targetHeadHex)
-      ) {
-        throw failure('local-evidence-conflict');
-      }
-      db.prepare('UPDATE cache SET name=? WHERE id=1').run(meta.cache_name);
-      db.prepare('DELETE FROM pending_recovery').run();
-      db.prepare('DELETE FROM pending_recovery_meta').run();
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
-  };
   const pins = Context.get(local, LedgerPinStore);
   const pin = yield* pins.read().pipe(Effect.mapError(pinFailure));
-  const pendingMeta = yield* sql(
-    () =>
-      db
-        .prepare(
-          'SELECT batch_id,cache_name,target_length,target_head FROM pending_recovery_meta WHERE id=1'
-        )
-        .get() as
-        | { batch_id: string; cache_name: string; target_length: number; target_head: Uint8Array }
-        | undefined
-  );
-  if (pendingMeta) {
-    if (
-      pin &&
-      pin.length === Number(pendingMeta.target_length) &&
-      hex(pin.head.toBytes()) === hex(new Uint8Array(pendingMeta.target_head))
-    ) {
-      yield* sql(() =>
-        promoteStagedRecovery(pendingMeta.batch_id, {
-          length: pin.length,
-          head: pin.head,
-        })
-      );
-    } else if (pin && pin.length >= Number(pendingMeta.target_length)) {
-      yield* sql(() => {
-        db.exec('BEGIN IMMEDIATE');
-        try {
-          db.prepare('DELETE FROM pending_recovery').run();
-          db.prepare('DELETE FROM pending_recovery_meta').run();
-          db.exec('COMMIT');
-        } catch (error) {
-          db.exec('ROLLBACK');
-          throw error;
-        }
-      });
-    }
-  }
   const lastOriginal = yield* sql(
     () =>
       db
@@ -873,14 +731,18 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const history = Context.get(context, InstalledEpochHistory);
   // A durably recorded upgrade stop still opens the owner offline: status reports it and
   // every authority read keeps refusing until an upgraded client verifies past it.
-  if ((yield* verified.upgradeRequired()) === null) {
-    const initialVerifiedView = yield* verified.current();
+  const initialVerified = yield* Effect.result(verified.current());
+  let cachedUpgradeRequired: number | null = yield* verified.upgradeRequired();
+  let upgradeHaltNotified = cachedUpgradeRequired !== null;
+  if (Result.isSuccess(initialVerified)) {
     if (typeof cache.origin !== 'string' && options.checkpointJoin) {
       const origin = yield* feed.rebase().pipe(Effect.provideService(VerifiedLedger, verified));
       yield* sql(() => saveRetainedOrigin(db, origin));
       compactedAt = origin.state.length;
     }
-    options.onVerifiedLedger?.(initialVerifiedView, executionGeneration);
+    options.onVerifiedLedger?.(initialVerified.success, executionGeneration);
+  } else if (cachedUpgradeRequired === null) {
+    return yield* initialVerified.failure;
   }
   // Key maintenance journals open on first use, in a child scope created here so they
   // still close after the fence below, as when they were built eagerly.
@@ -951,137 +813,32 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     );
   const guard = () => (closed ? Effect.fail(failure('closed')) : Effect.void);
   let retainedWriteEpoch: number | undefined;
-  let pendingDeferredCompaction = false;
-  const pinDbPath = join(options.directory, 'ledger-pin.sqlite');
-  const atomicVerifyAndAdvancePin = (view: import('@lody/e2ee-core/protocol').LedgerView) =>
-    sql(() => {
-      if (!existsSync(pinDbPath)) return;
-      const pinDb = new DatabaseSync(pinDbPath);
-      try {
-        pinDb.exec('BEGIN IMMEDIATE');
-        try {
-          const hasTable = pinDb
-            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upgrade_halts'")
-            .get();
-          if (hasTable) {
-            const rows = pinDb
-              .prepare('SELECT position, head FROM upgrade_halts ORDER BY position ASC')
-              .all() as Array<{ position: number; head: Uint8Array }>;
-            for (const row of rows) {
-              const headHash = Bytes.recordHash(new Uint8Array(row.head));
-              if (Result.isFailure(headHash)) throw failure('upgrade-required');
-              const verifiedPast = hasVerifiedTip(view, {
-                head: headHash.success,
-                length: Number(row.position) + 1,
-              });
-              if (Result.isFailure(verifiedPast) || !verifiedPast.success) {
-                throw failure('upgrade-required');
-              }
-            }
-            const del = pinDb.prepare('DELETE FROM upgrade_halts WHERE position=? AND head=?');
-            for (const row of rows) {
-              del.run(row.position, row.head);
-            }
-          }
-          const currentPin = pinDb
-            .prepare('SELECT genesis, count, head FROM ledger_pin WHERE id=1')
-            .get() as { genesis?: unknown; count?: unknown; head?: unknown } | undefined;
-          if (currentPin) {
-            if (
-              typeof currentPin.genesis !== 'string' ||
-              currentPin.genesis !== hex(genesis.toBytes())
-            ) {
-              throw failure('local-evidence-conflict');
-            }
-            if (currentPin.head === null && currentPin.count === null) {
-              pinDb
-                .prepare('UPDATE ledger_pin SET count=?, head=? WHERE id=1')
-                .run(view.length, view.head.toBytes());
-            } else {
-              if (
-                typeof currentPin.count !== 'number' ||
-                !Number.isSafeInteger(currentPin.count) ||
-                currentPin.count < 1 ||
-                !(currentPin.head instanceof Uint8Array)
-              ) {
-                throw failure('local-evidence-conflict');
-              }
-              const oldHead = Bytes.recordHash(new Uint8Array(currentPin.head));
-              if (Result.isFailure(oldHead)) throw failure('local-evidence-conflict');
-              if (view.length < currentPin.count) throw failure('local-evidence-conflict');
-              const continuesPin = hasVerifiedTip(view, {
-                length: currentPin.count,
-                head: oldHead.success,
-              });
-              if (Result.isFailure(continuesPin) || !continuesPin.success) {
-                throw failure('local-evidence-conflict');
-              }
-              if (view.length > currentPin.count) {
-                pinDb
-                  .prepare('UPDATE ledger_pin SET count=?, head=? WHERE id=1')
-                  .run(view.length, view.head.toBytes());
-              }
-            }
-          }
-          pinDb.exec('COMMIT');
-        } catch (error) {
-          pinDb.exec('ROLLBACK');
-          throw error;
-        }
-      } finally {
-        pinDb.close();
-      }
-    });
-  const readPinUpgradeHaltSync = (): number | null => {
-    if (!existsSync(pinDbPath)) return null;
+  const notifyUpgradeRequired = (position: number) => {
+    cachedUpgradeRequired =
+      cachedUpgradeRequired === null ? position : Math.min(cachedUpgradeRequired, position);
+    if (upgradeHaltNotified) return;
+    upgradeHaltNotified = true;
+    executionGeneration += 1;
+    executionAuthority.abort(new Error('e2ee_upgrade_required'));
+    executionAuthority = new AbortController();
     try {
-      const pinDb = new DatabaseSync(pinDbPath, { readOnly: true });
-      try {
-        const hasTable = pinDb
-          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upgrade_halts'")
-          .get();
-        if (!hasTable) return null;
-        const row = pinDb.prepare('SELECT MIN(position) AS pos FROM upgrade_halts').get() as
-          | { pos?: number | null }
-          | undefined;
-        return typeof row?.pos === 'number' ? row.pos : null;
-      } finally {
-        pinDb.close();
-      }
+      options.onUpgradeRequired?.();
     } catch {
-      return 0;
+      undefined;
     }
-  };
-  let externalHaltNotified = false;
-  const checkExternalUpgradeHalt = (): number | null => {
-    const external = options.checkWorkspaceUpgradeHalt?.() ?? null;
-    const pin = readPinUpgradeHaltSync();
-    const stop = external === null ? pin : pin === null ? external : Math.min(external, pin);
-    if (stop === null) {
-      externalHaltNotified = false;
-      return null;
-    }
-    if (!externalHaltNotified) {
-      externalHaltNotified = true;
-      executionGeneration += 1;
-      executionAuthority.abort(new Error('e2ee_upgrade_required'));
-      executionAuthority = new AbortController();
-      try {
-        options.onUpgradeRequired?.();
-      } catch {
-        undefined;
-      }
-    }
-    return stop;
   };
   const effectiveUpgradeRequired = () =>
     verified.upgradeRequired().pipe(
-      Effect.map((pinStop) => {
-        const external = checkExternalUpgradeHalt();
-        if (pinStop === null) return external;
-        if (external === null) return pinStop;
-        return Math.min(pinStop, external);
-      })
+      Effect.tap((stop) =>
+        Effect.sync(() => {
+          if (stop === null) {
+            cachedUpgradeRequired = null;
+            upgradeHaltNotified = false;
+          } else {
+            notifyUpgradeRequired(stop);
+          }
+        })
+      )
     );
   const status = Effect.fnUntraced(function* () {
     yield* guard();
@@ -1158,7 +915,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     status: () => serial.withPermit(status()),
     /** The durable `upgrade-required` stop position, or null; while set nothing is authorized. */
     upgradeRequired: () => effectiveUpgradeRequired(),
-    hasExternalUpgradeHalt: () => checkExternalUpgradeHalt() !== null,
+    hasExternalUpgradeHalt: () => cachedUpgradeRequired !== null,
     /** Current verified authority only; execution freshness must come from an authenticated read. */
     executionLedger: () =>
       serial.withPermit(
@@ -1249,269 +1006,6 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           };
         })
       ),
-    pendingPinUpgradeStops: () =>
-      serial.withPermit(
-        Effect.gen(function* () {
-          yield* guard();
-          return yield* sql(() => {
-            const pinDb = new DatabaseSync(join(options.directory, 'ledger-pin.sqlite'), {
-              readOnly: true,
-            });
-            try {
-              const hasTable = pinDb
-                .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upgrade_halts'")
-                .get();
-              if (!hasTable) return [];
-              const rows = pinDb
-                .prepare('SELECT position, head FROM upgrade_halts ORDER BY position ASC')
-                .all() as Array<{ position: number; head: Uint8Array }>;
-              return rows.map((row) => ({
-                position: Number(row.position),
-                headHex: hex(new Uint8Array(row.head)),
-              }));
-            } finally {
-              pinDb.close();
-            }
-          });
-        })
-      ),
-    commitVerifiedRecoveryPages: (
-      readPages: () => Iterable<{
-        startIndex: number;
-        recordsHex: readonly string[];
-        position: string;
-        nextCursor: string | null;
-        checkpoint: { length: number; headHash: string };
-      }>
-    ) =>
-      serial.withPermit(
-        Effect.gen(function* () {
-          yield* guard();
-          const startState = yield* feed.current();
-          const startOrigin = yield* feed.rebase().pipe(
-            Effect.provideService(VerifiedLedger, {
-              ...verified,
-              current: () => Effect.succeed(startState.view),
-              ensureCurrent: () => Effect.void,
-            })
-          );
-          const batchId = randomUUID();
-          const tempName = `ledger-feed-${randomUUID()}.sqlite`;
-          const tempScope = yield* Scope.make();
-          let committed = false;
-          let pinAdvanced = false;
-          const cleanupTemp = () =>
-            Effect.gen(function* () {
-              yield* sql(() => {
-                db.exec('BEGIN IMMEDIATE');
-                try {
-                  const meta = db
-                    .prepare('SELECT batch_id FROM pending_recovery_meta WHERE id=1')
-                    .get() as { batch_id?: string } | undefined;
-                  if (meta?.batch_id === batchId) {
-                    db.prepare('DELETE FROM pending_recovery').run();
-                    db.prepare('DELETE FROM pending_recovery_meta').run();
-                  }
-                  db.exec('COMMIT');
-                } catch (error) {
-                  db.exec('ROLLBACK');
-                  throw error;
-                }
-              }).pipe(Effect.ignoreCause);
-              yield* Effect.forEach(['', '-wal', '-shm'], (suffix) =>
-                Effect.tryPromise({
-                  try: () => unlink(join(options.directory, tempName + suffix)),
-                  catch: () => undefined,
-                }).pipe(Effect.ignoreCause)
-              );
-            });
-          yield* Effect.gen(function* () {
-            const tempFeed = yield* openFeed(
-              tempName,
-              startOrigin,
-              { length: startState.view.length, head: startState.view.head },
-              false,
-              tempScope
-            );
-            let tempCompactedAt = startState.view.length;
-            let expectedStart = startState.view.length;
-            let currentOffset = startState.offset;
-            for (const page of readPages()) {
-              if (
-                !Number.isSafeInteger(page.startIndex) ||
-                page.startIndex < 0 ||
-                page.startIndex > expectedStart ||
-                page.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS ||
-                !page.position.startsWith(
-                  `p1:${options.workspaceId}:${page.startIndex + page.recordsHex.length}:`
-                )
-              )
-                return yield* failure('invalid-input');
-              const records = yield* sql(() => page.recordsHex.map(unhex));
-              const length = page.startIndex + records.length;
-              if (
-                length > page.checkpoint.length ||
-                (page.nextCursor === null) !== (length === page.checkpoint.length)
-              )
-                return yield* failure('invalid-input');
-              const overlap = Math.max(0, Math.min(length, expectedStart) - page.startIndex);
-              if (length <= expectedStart) continue;
-              const head = hashRecordBytes(records.at(-1)!);
-              if (
-                length === page.checkpoint.length &&
-                hex(head.toBytes()) !== page.checkpoint.headHash
-              )
-                return yield* failure('local-evidence-conflict');
-              yield* tempFeed.accept(
-                {
-                  requestOffset: currentOffset,
-                  nextOffset: page.position,
-                  records: records.slice(overlap),
-                  upToDate: page.nextCursor === null,
-                },
-                { length, head }
-              );
-              expectedStart = length;
-              currentOffset = page.position;
-              if (length - tempCompactedAt >= 64) {
-                const acceptedView = (yield* tempFeed.current()).view;
-                yield* tempFeed
-                  .rebase()
-                  .pipe(
-                    Effect.provideService(VerifiedLedger, {
-                      ...verified,
-                      current: () => Effect.succeed(acceptedView),
-                      ensureCurrent: () => Effect.void,
-                    })
-                  )
-                  .pipe(Effect.ignoreCause);
-                tempCompactedAt = length;
-              }
-            }
-            const candidateFinalState = yield* tempFeed.current();
-            const finalOrigin = yield* tempFeed.rebase().pipe(
-              Effect.provideService(VerifiedLedger, {
-                ...verified,
-                current: () => Effect.succeed(candidateFinalState.view),
-                ensureCurrent: () => Effect.void,
-              })
-            );
-            yield* Scope.close(tempScope, Exit.void);
-            yield* sql(() => {
-              db.exec('BEGIN IMMEDIATE');
-              try {
-                db.prepare('DELETE FROM pending_recovery').run();
-                db.prepare('DELETE FROM pending_recovery_meta').run();
-                let expectedPos = startState.view.length;
-                let stagedCount = 0;
-                for (const page of readPages()) {
-                  const records = page.recordsHex.map(unhex);
-                  const overlap = Math.max(
-                    0,
-                    Math.min(page.startIndex + records.length, expectedPos) - page.startIndex
-                  );
-                  for (let i = overlap; i < records.length; i++) {
-                    const pos = page.startIndex + i;
-                    const prior = db
-                      .prepare('SELECT record FROM records WHERE position=?')
-                      .get(pos);
-                    if (
-                      prior &&
-                      (!(prior.record instanceof Uint8Array) ||
-                        hex(prior.record) !== hex(records[i]!))
-                    ) {
-                      throw failure('local-evidence-conflict');
-                    }
-                    db.prepare(
-                      'INSERT OR REPLACE INTO pending_recovery(position,record,locator) VALUES(?,?,?)'
-                    ).run(pos, records[i]!, null);
-                    stagedCount++;
-                  }
-                  const endPos = page.startIndex + records.length;
-                  if (endPos > expectedPos) {
-                    db.prepare('UPDATE pending_recovery SET locator=? WHERE position=?').run(
-                      page.position,
-                      endPos - 1
-                    );
-                    expectedPos = endPos;
-                  }
-                }
-                db.prepare(
-                  'INSERT OR REPLACE INTO pending_recovery_meta(id,batch_id,cache_name,start_position,record_count,target_length,target_head) VALUES(1,?,?,?,?,?,?)'
-                ).run(
-                  batchId,
-                  tempName,
-                  startState.view.length,
-                  stagedCount,
-                  candidateFinalState.view.length,
-                  candidateFinalState.view.head.toBytes()
-                );
-                db.exec('COMMIT');
-              } catch (error) {
-                db.exec('ROLLBACK');
-                throw error;
-              }
-            });
-            yield* atomicVerifyAndAdvancePin(candidateFinalState.view);
-            pinAdvanced = true;
-            const oldCacheRow = yield* sql(() =>
-              db.prepare('SELECT name FROM cache WHERE id=1').get()
-            );
-            yield* sql(() =>
-              promoteStagedRecovery(batchId, {
-                length: candidateFinalState.view.length,
-                head: candidateFinalState.view.head,
-              })
-            );
-            yield* sql(() => saveRetainedOrigin(db, finalOrigin));
-            const promotedFeed = yield* openFeed(
-              tempName,
-              finalOrigin,
-              { length: candidateFinalState.view.length, head: candidateFinalState.view.head },
-              true,
-              scope
-            );
-            feed = promotedFeed;
-            compactedAt = candidateFinalState.view.length;
-            pendingDeferredCompaction = false;
-            committed = true;
-            executionGeneration++;
-            executionAuthority.abort();
-            executionAuthority = new AbortController();
-            const updatedVerifiedView = yield* verified.current();
-            options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
-            const oldName = oldCacheRow?.name ? String(oldCacheRow.name) : '';
-            if (oldName && oldName !== tempName) {
-              for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(oldName)
-                ? ['', '-wal', '-shm']
-                : [])
-                yield* Effect.tryPromise({
-                  try: () => unlink(join(options.directory, oldName + suffix)),
-                  catch: () => undefined,
-                }).pipe(Effect.ignoreCause);
-            }
-          }).pipe(
-            Effect.ensuring(
-              Effect.gen(function* () {
-                yield* Scope.close(tempScope, Exit.void);
-                if (!committed && !pinAdvanced) {
-                  yield* cleanupTemp();
-                }
-              })
-            )
-          );
-        })
-      ),
-    reconcilePinUpgradeStops: () =>
-      serial.withPermit(
-        Effect.gen(function* () {
-          yield* guard();
-          const currentView = (yield* feed.current()).view;
-          yield* atomicVerifyAndAdvancePin(currentView);
-          const updatedVerifiedView = yield* verified.current();
-          options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
-        })
-      ),
     /** The caller supplies raw, bounded cloud DTO pages. Every suffix is verified locally.
      * `local-handoff` admits one same-user desktop page of at most 2048 untrusted records,
      * verified identically; verification precedes persistence, so a rejection keeps nothing. */
@@ -1523,11 +1017,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         nextCursor: string | null;
         checkpoint: { length: number; headHash: string };
       },
-      source: 'cloud' | 'local-handoff' = 'cloud',
-      ingestOptions?: {
-        readonly deferVerifiedCheck?: boolean;
-        readonly atomicPinHaltCheck?: boolean;
-      }
+      source: 'cloud' | 'local-handoff' = 'cloud'
     ) =>
       serial.withPermit(
         Effect.gen(function* () {
@@ -1599,7 +1089,10 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           // A concurrent refresh may have already accepted exactly these bytes.
           if (!state.bootstrap && length <= start) {
             if (page.nextCursor === null) {
-              options.onVerifiedLedger?.(yield* verified.current(), executionGeneration);
+              const currentVerified = yield* verified.current();
+              cachedUpgradeRequired = null;
+              upgradeHaltNotified = false;
+              options.onVerifiedLedger?.(currentVerified, executionGeneration);
             }
             return yield* status();
           }
@@ -1626,55 +1119,24 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                           console.warn('[E2EE] Update Lody to keep using this workspace', {
                             code: 'e2ee_upgrade_required',
                           });
-                          options.onUpgradeRequired?.();
+                          notifyUpgradeRequired(halt.position);
                         }).pipe(Effect.ignoreCause)
                       )
                     )
                   : Effect.void;
               })
             );
-          if (!ingestOptions?.deferVerifiedCheck) {
-            if (ingestOptions?.atomicPinHaltCheck) {
-              const candidateFinalView = (yield* feed.current()).view;
-              yield* atomicVerifyAndAdvancePin(candidateFinalView);
-            }
-            const updatedVerifiedView = yield* verified.current();
-            options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
-          }
+          const updatedVerifiedView = yield* verified.current();
+          cachedUpgradeRequired = null;
+          upgradeHaltNotified = false;
+          options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
           if (length - compactedAt >= 64) {
             const compacted = yield* Effect.result(
               Effect.gen(function* () {
-                const rebaseVerified = ingestOptions?.deferVerifiedCheck
-                  ? (() => {
-                      let acceptedView: import('@lody/e2ee-core/protocol').LedgerView | undefined;
-                      return {
-                        prepare: () =>
-                          feed.current().pipe(
-                            Effect.map((s) => {
-                              acceptedView = s.view;
-                            })
-                          ),
-                        service: {
-                          ...verified,
-                          current: () =>
-                            acceptedView
-                              ? Effect.succeed(acceptedView)
-                              : Effect.fail(new VerifiedLedgerError({ reason: 'storage' })),
-                          ensureCurrent: () => Effect.void,
-                        },
-                      };
-                    })()
-                  : undefined;
-                if (rebaseVerified) yield* rebaseVerified.prepare();
                 const origin = yield* feed
                   .rebase()
-                  .pipe(Effect.provideService(VerifiedLedger, rebaseVerified?.service ?? verified));
-                if (!ingestOptions?.deferVerifiedCheck) {
-                  yield* sql(() => saveRetainedOrigin(db, origin));
-                  pendingDeferredCompaction = false;
-                } else {
-                  pendingDeferredCompaction = true;
-                }
+                  .pipe(Effect.provideService(VerifiedLedger, verified));
+                yield* sql(() => saveRetainedOrigin(db, origin));
               })
             );
             if (Result.isFailure(compacted)) {
@@ -1684,19 +1146,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                   code: 'e2ee_ledger_compaction_pending',
                 })
               ).pipe(Effect.ignoreCause);
-            }
-            compactedAt = length;
-          } else if (!ingestOptions?.deferVerifiedCheck && pendingDeferredCompaction) {
-            const originAfterDeferred = yield* Effect.result(
-              Effect.gen(function* () {
-                const origin = yield* feed
-                  .rebase()
-                  .pipe(Effect.provideService(VerifiedLedger, verified));
-                yield* sql(() => saveRetainedOrigin(db, origin));
-              })
-            );
-            if (Result.isSuccess(originAfterDeferred)) {
-              pendingDeferredCompaction = false;
+            } else {
               compactedAt = length;
             }
           }

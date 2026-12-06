@@ -55,6 +55,7 @@ export type E2eeRpcPolicy = {
   readonly lane: 'read' | 'write';
   readonly scope: 'machine' | 'session-read' | 'session' | 'project';
   readonly remoteControl?: true;
+  readonly ownerOnly?: true;
 };
 const machineRead = { lane: 'read', scope: 'machine' } as const;
 const machineWrite = { lane: 'write', scope: 'machine' } as const;
@@ -77,7 +78,7 @@ export const E2EE_RPC_POLICIES = {
   'machine/status': machineRead,
   'machine/ping': machineRead,
   'machine/resolve-fork-claim': machineRead,
-  'machine/list-fork-conflicts': machineRead,
+  'machine/list-fork-conflicts': { ...machineRead, ownerOnly: true },
   'machine/acp-binary-status': machineRead,
   'file/preview': machineRead,
   'file/download-chunk': machineRead,

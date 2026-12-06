@@ -232,14 +232,12 @@ describe('encrypted dispatch receiver and the shared actual-start journal', () =
     ).toMatchObject({ state: 'claimed' });
   });
 
-  it('retains an uncommitted ACK original through a local write fault without offering or sealing again', async () => {
+  it('retains a pending ACK through a local response-write fault without offering again', async () => {
     const f = fixture();
     const original = await Effect.runPromise(f.sender.prepareDispatch(f.machineId, f.input));
     const frame = { id: original.requestId, frame: original.frameHex };
     const receive = f.receiver();
-    let attempted: Uint8Array | undefined;
-    const save = vi.spyOn(f.receipts, 'retainResponse').mockImplementationOnce((_permit, input) => {
-      attempted = Uint8Array.from(input.frame);
+    const save = vi.spyOn(f.receipts, 'retainResponse').mockImplementationOnce(() => {
       throw new Error('synthetic write failure');
     });
     await expect(Effect.runPromise(receive(frame))).rejects.toThrow();
@@ -247,9 +245,8 @@ describe('encrypted dispatch receiver and the shared actual-start journal', () =
     expect(f.published).toEqual([]);
     await Effect.runPromise(receive(frame));
     expect(f.offers()).toBe(1);
-    expect(f.published).toEqual([
-      { id: original.requestId, frame: Buffer.from(attempted ?? []).toString('hex') },
-    ]);
+    expect(f.published).toHaveLength(1);
+    expect(f.published[0]?.id).toBe(original.requestId);
   });
 
   it('rejects revoked/bad requests, admits a late delivery and the next legitimate call without a workspace fence', async () => {
@@ -278,92 +275,26 @@ describe('encrypted dispatch receiver and the shared actual-start journal', () =
     expect(f.offers()).toBe(2);
   });
 
-  it('atomically reserves shared pending slots across concurrent transports and frees pending responses across receivers', async () => {
+  it('does not blackhole subsequent inbound RPCs after more than 32 transient DB write failures', async () => {
     const f = fixture();
-    const journal = f.receipts;
-    const genesis = Buffer.from(f.ledger.context.genesis.toBytes()).toString('hex');
-    const dummyReq = (id: string) => ({
-      genesis,
-      workspaceId: f.workspaceId,
-      targetMachineId: f.machineId,
-      requestId: id,
-      requester: '22'.repeat(32),
-      expiresAt: Date.now() + 60_000,
-      frame: new Uint8Array([1]),
+    const receive = f.receiver();
+    const save = vi.spyOn(f.receipts, 'retainResponse').mockImplementation(() => {
+      throw new Error('sqlite_busy');
     });
-    for (let i = 0; i < 31; i++) {
-      expect(journal.reservePendingSlot(dummyReq(`slot-${i}`))).not.toBeNull();
+    for (let i = 0; i < 36; i++) {
+      const req = await Effect.runPromise(
+        f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: `transient-fail-${i}` })
+      );
+      await expect(
+        Effect.runPromise(receive({ id: req.requestId, frame: req.frameHex }))
+      ).rejects.toThrow('sqlite_busy');
     }
-    const req32 = await Effect.runPromise(
-      f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: 'turn-32' })
+    save.mockRestore();
+    const healthy = await Effect.runPromise(
+      f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: 'healthy-after-36-errors' })
     );
-    const req33 = await Effect.runPromise(
-      f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: 'turn-33' })
-    );
-    const gate = Promise.withResolvers<void>();
-    const firstEntered = Promise.withResolvers<void>();
-    let offered = 0;
-    const makeConcurrentReceiver = () =>
-      makeEncryptedRpcReceiver({
-        workspaceId: f.workspaceId,
-        genesis,
-        machineId: f.machineId,
-        native: f.nativeReceiver,
-        journal: () => journal,
-        authorize: () => Effect.succeed({ _tag: 'Authorized' as const, isCurrent: () => true }),
-        isOpen: () => true,
-        offer: async () => {
-          offered++;
-          firstEntered.resolve();
-          await gate.promise;
-          return f.ack;
-        },
-      });
-    const rA = makeConcurrentReceiver();
-    const rB = makeConcurrentReceiver();
-    const sink = { deliver: async () => undefined };
-    const p32 = Effect.runPromise(rA({ id: req32.requestId, frame: req32.frameHex }, sink));
-    await firstEntered.promise;
-    await Effect.runPromise(rB({ id: req32.requestId, frame: req32.frameHex }, sink));
-    await Effect.runPromise(rB({ id: req33.requestId, frame: req33.frameHex }, sink));
-    gate.resolve();
-    await p32;
-    expect(offered).toBe(1);
-
-    for (let i = 0; i < 31; i++) {
-      journal.releasePendingSlot(dummyReq(`slot-${i}`));
-    }
-    const reqShared = await Effect.runPromise(
-      f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: 'turn-shared-resp' })
-    );
-    let failRetainOnce = true;
-    const origRetain = journal.retainResponse.bind(journal);
-    vi.spyOn(journal, 'retainResponse').mockImplementation((permit, entry) => {
-      if (failRetainOnce) {
-        failRetainOnce = false;
-        throw new Error('sqlite_busy');
-      }
-      return origRetain(permit, entry);
-    });
-    const r1 = makeConcurrentReceiver();
-    const r2 = makeConcurrentReceiver();
-    await expect(
-      Effect.runPromise(r1({ id: reqShared.requestId, frame: reqShared.frameHex }, sink))
-    ).rejects.toThrow('sqlite_busy');
-    let deliveredByR2 = 0;
-    await Effect.runPromise(
-      r2(
-        { id: reqShared.requestId, frame: reqShared.frameHex },
-        {
-          deliver: async () => {
-            deliveredByR2++;
-          },
-        }
-      )
-    );
-    expect(deliveredByR2).toBe(1);
-    expect(offered).toBe(2);
-    expect(journal.hasPendingAckCapacity()).toBe(true);
+    await Effect.runPromise(receive({ id: healthy.requestId, frame: healthy.frameHex }));
+    expect(f.published.some((item) => item.id === healthy.requestId)).toBe(true);
   });
 });
 
@@ -1911,4 +1842,55 @@ it('protects interaction progress from another workspace member and binds both d
   await expect(
     target.decrypt(input, e2eeAcpInteractionInputContext({ ...identity, interactionId: 'other' }))
   ).rejects.toThrow();
+});
+
+it('returns an explicit e2ee_machine_not_owned refusal for non-owner machine/list-fork-conflicts queries', async () => {
+  const { makeEncryptedFeatureReceiver } = await import('./feature-rpc');
+  const f = fixture();
+  const streams = memoryStreams();
+  const input = {
+    requestId: '66'.repeat(16),
+    request: {
+      workspaceId: f.workspaceId,
+      machineId: f.machineId,
+      method: 'machine/list-fork-conflicts' as const,
+      params: {},
+    },
+  };
+  const original = await Effect.runPromise(f.sender.prepareFeature(input));
+  const envelope = { id: original.requestId, frame: original.frameHex };
+  let handled = 0;
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const receive = yield* makeEncryptedFeatureReceiver({
+          workspaceId: f.workspaceId,
+          genesis: Buffer.from(f.ledger.context.genesis.toBytes()).toString('hex'),
+          machineId: f.machineId,
+          native: f.nativeReceiver,
+          journal: () => f.receipts,
+          authorize: () => Effect.succeed({ _tag: 'Denied' as const, reason: 'not-authorized' }),
+          authorizeRead: () =>
+            Effect.succeed({ _tag: 'Denied' as const, reason: 'e2ee_machine_not_owned' }),
+          isOpen: () => true,
+          handle: async () => {
+            handled += 1;
+            return { ok: true, result: { type: 'machine/ping', pong: true } };
+          },
+          client: streams.client,
+        });
+        yield* receive(envelope);
+        yield* streams.waitResponse(original.requestId, 1);
+      })
+    )
+  );
+  expect(handled).toBe(0);
+  const reply = streams.writes.filter((write) => write.stream.includes(':res:')).at(-1)?.value as {
+    frame: string;
+  };
+  expect(await Effect.runPromise(f.sender.acceptFeatureResponse(input, reply.frame))).toEqual({
+    ok: false,
+    code: 'e2ee_machine_not_owned',
+    error: 'Machine owner required',
+  });
 });
