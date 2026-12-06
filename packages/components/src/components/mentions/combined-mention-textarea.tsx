@@ -908,7 +908,11 @@ export const CombinedMentionTextarea = React.forwardRef<
 
     const [filesRequested, setFilesRequested] = React.useState(false);
     const activateFiles = React.useCallback(() => setFilesRequested(true), []);
-    const filesActive = filesRequested || value.includes(MENTION_TRIGGER);
+    const hasMentionTrigger = value.includes(MENTION_TRIGGER);
+    React.useEffect(() => {
+      if (!hasMentionTrigger) setFilesRequested(false);
+    }, [hasMentionTrigger]);
+    const filesActive = hasMentionTrigger || filesRequested;
     const { fileData, initializeLazyDirectory, getKnownFileTokens, searchRemoteFiles } =
       useMentionProjectFiles(mentionSource, { active: filesActive, hydrationText: value });
     // `initializeLazyDirectory` is async, but the menu's `onLazyDirectoryOpen`

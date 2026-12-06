@@ -14,16 +14,20 @@ import { createLocalPagedFileSource } from './paged-file-source';
 import {
   CODE_COLLAB_V2_TEXT_LIMITS,
   CODE_COLLAB_LIMITS,
+  codeCollabAllChangesValuesEqual,
   type CodeCollabAllChangesScope,
   type CodeCollabFileSourceState,
   type CodeCollabRole,
   type CodeCollabV2AllChangesState,
+  type CodeCollabV2CheckPathsOk,
   type CodeCollabV2DiffSnapshot,
   type CodeCollabV2EncodedTextPayload,
   type CodeCollabV2Error,
   type CodeCollabV2FileDigest,
   type CodeCollabV2FileTreeState,
   type CodeCollabV2FileTreeValue,
+  type CodeCollabV2ListDirEntry,
+  type CodeCollabV2ListDirOk,
   type CodeCollabV2LspUnsupported,
   type CodeCollabV2OpenAllChangesDiffResponse,
   type CodeCollabV2OpenCurrentDiffResponse,
@@ -31,6 +35,7 @@ import {
   type CodeCollabV2OpenTurnDiffResponse,
   type CodeCollabV2RefreshTextResponse,
   type CodeCollabV2SaveTextResponse,
+  type CodeCollabV2SearchFilesOk,
   type CodeCollabV2TextFormat,
   type FilePreviewV3Digest,
   type FilePreviewV3ErrorCode,
@@ -108,6 +113,23 @@ export type CodeCollabSessionFileProviderRuntime = {
     turnId: string
   ): Promise<CodeCollabV2OpenTurnDiffResponse | CodeCollabV2Error | null>;
   initDirectory(path: string): Promise<{ readonly status: 'ok' } | CodeCollabV2Error | null>;
+  /**
+   * Present as one cohesive capability bundle when the target machine advertises
+   * `codeCollabOnDemandQueries`. Absence means legacy Flock-backed browsing only.
+   */
+  readonly onDemandQueries?: {
+    searchFiles(
+      query: string,
+      limit?: number
+    ): Promise<CodeCollabV2SearchFilesOk | CodeCollabV2Error | null>;
+    listDir(
+      path: string,
+      options?: { readonly cursor?: string; readonly limit?: number }
+    ): Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null>;
+    checkPaths(
+      paths: readonly string[]
+    ): Promise<CodeCollabV2CheckPathsOk | CodeCollabV2Error | null>;
+  };
   lspDefinition(
     path: string,
     position: { readonly line: number; readonly character: number }
@@ -151,6 +173,7 @@ export type CodeCollabSessionFileProviderOptions = {
   readonly role?: CodeCollabRole;
   readonly sourceState?: CodeCollabFileSourceState;
   readonly files?: readonly SessionFileProviderEntry[];
+  readonly filesByPath?: ReadonlyMap<string, SessionFileProviderEntry>;
   readonly fileTree?: CodeCollabV2FileTreeState;
   readonly allChanges?: CodeCollabV2AllChangesState;
   readonly generations?: Readonly<Record<string, string>>;
@@ -159,6 +182,14 @@ export type CodeCollabSessionFileProviderOptions = {
   readonly cache?: CodeCollabSessionFileProviderCache;
   readonly textState?: CodeCollabSessionFileProviderTextState;
   readonly message?: string;
+};
+
+export type CodeCollabSessionFileProviderSnapshotUpdate = {
+  readonly files: readonly SessionFileProviderEntry[];
+  readonly filesByPath?: ReadonlyMap<string, SessionFileProviderEntry>;
+  readonly allChanges: CodeCollabV2AllChangesState;
+  readonly generations?: Readonly<Record<string, string>>;
+  readonly updatedAtMs?: number;
 };
 
 export type CodeCollabSessionOpenTextCacheEntry = {
@@ -304,6 +335,9 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     );
   }
   readonly supportsHistoricalDiffs: boolean;
+  get supportsOnDemandQueries(): boolean {
+    return this.runtime?.onDemandQueries !== undefined;
+  }
   private readonly runtime?: CodeCollabSessionFileProviderRuntime;
   private readonly diffBlobCache: DiffBlobCache;
   private readonly diffCacheEpoch: number;
@@ -311,8 +345,19 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   private readonly role: CodeCollabRole;
   private readonly sourceState: CodeCollabFileSourceState;
   private readonly message?: string;
-  private readonly files: readonly SessionFileProviderEntry[];
-  private readonly allChanges: CodeCollabV2AllChangesState;
+  private readonly cache?: CodeCollabSessionFileProviderCache;
+  private indexedFiles: readonly SessionFileProviderEntry[];
+  private effectiveFiles: readonly SessionFileProviderEntry[];
+  private filesByPath: ReadonlyMap<string, SessionFileProviderEntry>;
+  private allChanges: CodeCollabV2AllChangesState;
+  private generations?: Readonly<Record<string, string>>;
+  private readonly onDemandDirEntries = new Map<
+    NormalizedDirKey,
+    readonly SessionFileProviderEntry[]
+  >();
+  private readonly fileSubscribers = new Set<
+    (files: readonly SessionFileProviderEntry[]) => void
+  >();
   private branchChangeFiles?: readonly SessionFileChangeEntry[];
   private branchChangesRequest = 0;
   private readonly changedFileSubscribers = new Set<() => void>();
@@ -327,21 +372,137 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     this.sourceState =
       options.sourceState ?? resolveCodeCollabSessionFileProviderSourceState(this.role);
     this.message = options.message;
-    this.files =
+    this.cache = options.cache;
+    this.indexedFiles =
       options.files ??
       codeCollabFileTreeToSessionFileEntries(options.fileTree ?? {}, this.sourceState);
+    this.effectiveFiles = this.indexedFiles;
+    this.filesByPath = options.filesByPath ?? buildEntriesByPathMap(this.indexedFiles);
     this.allChanges = options.allChanges ?? {};
+    this.generations = options.generations;
     const textState = options.textState ?? createCodeCollabSessionFileProviderTextState();
     this.diffBlobCache = textState.diffBlobCache;
     this.diffCacheEpoch = this.diffBlobCache.epoch;
     this.openCache = textState.openCache;
     this.conflictCache = textState.conflictCache;
     this.textSubscribers = textState.textSubscribers;
-    options.cache?.setMetadata({
-      files: this.files,
+    this.cache?.setMetadata({
+      files: this.effectiveFiles,
       sourceState: this.sourceState,
       updatedAtMs: options.updatedAtMs,
     });
+  }
+
+  updateSnapshot(next: CodeCollabSessionFileProviderSnapshotUpdate): void {
+    const filesChanged = !areProviderFileEntryListsEqual(this.indexedFiles, next.files);
+    const changesChanged =
+      !areAllChangesStatesEqual(this.allChanges, next.allChanges) ||
+      !areOptionalStringRecordsEqual(this.generations, next.generations);
+    if (!filesChanged && !changesChanged) return;
+
+    const previousIndexedFiles = this.indexedFiles;
+    this.indexedFiles = next.files;
+    this.allChanges = next.allChanges;
+    this.generations = next.generations;
+
+    if (filesChanged) {
+      if (this.onDemandDirEntries.size === 0) {
+        this.effectiveFiles = next.files;
+        this.filesByPath = next.filesByPath ?? buildEntriesByPathMap(next.files);
+      } else {
+        this.pruneDeletedOnDemandEntries(previousIndexedFiles, next.files);
+        this.rebuildEffectiveFiles();
+      }
+      this.cache?.setMetadata({
+        files: this.effectiveFiles,
+        sourceState: this.sourceState,
+        updatedAtMs: next.updatedAtMs,
+      });
+      for (const subscriber of this.fileSubscribers) {
+        subscriber(this.effectiveFiles);
+      }
+    }
+
+    if (changesChanged) {
+      this.branchChangeFiles = undefined;
+      for (const listener of this.changedFileSubscribers) {
+        listener();
+      }
+    }
+  }
+
+  private pruneDeletedOnDemandEntries(
+    previousIndexedFiles: readonly SessionFileProviderEntry[],
+    nextIndexedFiles: readonly SessionFileProviderEntry[]
+  ): void {
+    const nextPaths = new Set<string>();
+    for (const entry of nextIndexedFiles) {
+      nextPaths.add(entry.path);
+    }
+    const removedPaths = new Set<string>();
+    const removedDirs = new Set<NormalizedDirKey>();
+    for (const prev of previousIndexedFiles) {
+      if (nextPaths.has(prev.path)) continue;
+      if (prev.entryType === 'lazy-directory') {
+        removedDirs.add(normalizeDirectoryKey(prev.path));
+      } else {
+        removedPaths.add(prev.path);
+      }
+    }
+    if (removedPaths.size === 0 && removedDirs.size === 0) return;
+
+    for (const dirKey of [...this.onDemandDirEntries.keys()]) {
+      if (
+        removedDirs.has(dirKey) ||
+        (dirKey !== '' &&
+          [...removedDirs].some((removedDir) => dirKey.startsWith(`${removedDir}/`)))
+      ) {
+        this.onDemandDirEntries.delete(dirKey);
+        continue;
+      }
+      const entries = this.onDemandDirEntries.get(dirKey);
+      if (!entries) continue;
+      const filtered = entries.filter((entry) => {
+        if (removedPaths.has(entry.path)) return false;
+        const normalizedEntry = normalizeDirectoryKey(entry.path);
+        if (removedDirs.has(normalizedEntry)) return false;
+        return true;
+      });
+      if (filtered.length !== entries.length) {
+        this.onDemandDirEntries.set(dirKey, filtered);
+      }
+    }
+  }
+
+  private rebuildEffectiveFiles(): void {
+    const merged = new Map<string, SessionFileProviderEntry>();
+    for (const entry of this.indexedFiles) {
+      if (
+        entry.entryType === 'lazy-directory' &&
+        this.onDemandDirEntries.has(normalizeDirectoryKey(entry.path))
+      ) {
+        continue;
+      }
+      merged.set(entry.path, entry);
+    }
+    for (const dirEntries of this.onDemandDirEntries.values()) {
+      for (const entry of dirEntries) {
+        if (
+          entry.entryType === 'lazy-directory' &&
+          this.onDemandDirEntries.has(normalizeDirectoryKey(entry.path))
+        ) {
+          continue;
+        }
+        const existing = merged.get(entry.path);
+        if (!existing || existing.entryType === 'lazy-directory') {
+          merged.set(entry.path, entry);
+        }
+      }
+    }
+    this.filesByPath = merged;
+    this.effectiveFiles = [...merged.values()].sort((left, right) =>
+      left.path.localeCompare(right.path)
+    );
   }
 
   getState(): SessionFileProviderState {
@@ -354,18 +515,47 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   }
 
   async listFiles(): Promise<readonly SessionFileProviderEntry[]> {
-    return this.files;
+    return this.effectiveFiles;
   }
 
   subscribeFiles(callback: (files: readonly SessionFileProviderEntry[]) => void): () => void {
-    callback(this.files);
-    return () => undefined;
+    this.fileSubscribers.add(callback);
+    callback(this.effectiveFiles);
+    return () => {
+      this.fileSubscribers.delete(callback);
+    };
   }
 
   async searchFiles(query: string): Promise<readonly SessionFileProviderEntry[]> {
+    if (this.runtime?.onDemandQueries) {
+      const response = await this.runtime.onDemandQueries.searchFiles(query);
+      if (!response) {
+        throw new Error('Code Collab file search request timed out.');
+      }
+      if (isCodeCollabV2Error(response)) {
+        throw new Error(response.message ?? response.code);
+      }
+      return response.paths.map(
+        (filePath) => this.filesByPath.get(filePath) ?? textEntry(filePath, this.sourceState)
+      );
+    }
     const normalized = query.trim().toLowerCase();
-    if (!normalized) return this.files;
-    return this.files.filter((file) => file.path.toLowerCase().includes(normalized));
+    if (!normalized) return this.effectiveFiles;
+    return this.effectiveFiles.filter((file) => file.path.toLowerCase().includes(normalized));
+  }
+
+  async checkPaths(paths: readonly string[]): Promise<{
+    readonly existing: readonly string[];
+    readonly directories?: readonly string[];
+  } | null> {
+    if (!this.runtime?.onDemandQueries) return null;
+    if (paths.length === 0) return { existing: [] };
+    const response = await this.runtime.onDemandQueries.checkPaths(paths);
+    if (!response || isCodeCollabV2Error(response)) return null;
+    return {
+      existing: response.existing,
+      ...(response.directories === undefined ? {} : { directories: response.directories }),
+    };
   }
 
   async getFile(pathOrFileId: string): Promise<SessionFileProviderEntry | null> {
@@ -550,8 +740,27 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     if (!this.runtime) {
       throw new Error(this.message ?? CODE_COLLAB_V2_UNAVAILABLE_MESSAGE);
     }
-    const path = this.resolvePath(directoryId);
-    const response = await this.runtime.initDirectory(path);
+    const dirPath = this.resolvePath(directoryId);
+    if (this.runtime.onDemandQueries) {
+      const response = await this.runtime.onDemandQueries.listDir(dirPath);
+      if (!response) {
+        throw new Error('Code Collab directory request timed out.');
+      }
+      if (isCodeCollabV2Error(response)) {
+        throw new Error(response.message ?? response.code);
+      }
+      const dirKey = normalizeDirectoryKey(dirPath);
+      const mapped = response.entries.map((entry) =>
+        listDirEntryToSessionFileEntry(dirKey, entry, this.sourceState)
+      );
+      this.onDemandDirEntries.set(dirKey, mapped);
+      this.rebuildEffectiveFiles();
+      for (const subscriber of this.fileSubscribers) {
+        subscriber(this.effectiveFiles);
+      }
+      return;
+    }
+    const response = await this.runtime.initDirectory(dirPath);
     if (!response) {
       throw new Error('Code Collab directory request timed out.');
     }
@@ -1266,9 +1475,12 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   }
 
   private findFile(pathOrFileId: string): SessionFileProviderEntry | null {
-    return (
-      this.files.find((file) => file.path === pathOrFileId || file.fileId === pathOrFileId) ?? null
-    );
+    const direct = this.filesByPath.get(pathOrFileId);
+    if (direct) return direct;
+    for (const file of this.effectiveFiles) {
+      if (file.fileId === pathOrFileId) return file;
+    }
+    return null;
   }
 
   private resolvePath(pathOrFileId: string): string {
@@ -1363,6 +1575,106 @@ function textEntry(path: string, sourceState: CodeCollabFileSourceState): Sessio
     sourceState,
     readonly: sourceState !== 'live-collaborative',
   };
+}
+
+type NormalizedDirKey = string & { readonly __brand: 'NormalizedDirKey' };
+
+function normalizeDirectoryKey(dirPath: string): NormalizedDirKey {
+  const trimmed = dirPath.trim().replace(/^\/+|\/+$/gu, '');
+  return (trimmed === '.' ? '' : trimmed) as NormalizedDirKey;
+}
+
+function listDirEntryToSessionFileEntry(
+  parentDirKey: NormalizedDirKey,
+  entry: CodeCollabV2ListDirEntry,
+  sourceState: CodeCollabFileSourceState
+): SessionFileProviderEntry {
+  const childPath = parentDirKey ? `${parentDirKey}/${entry.name}` : entry.name;
+  if (entry.kind === 'dir') {
+    return {
+      entryType: 'lazy-directory',
+      directoryId: childPath,
+      path: childPath,
+      kind: 'special',
+      sourceState,
+      readonly: true,
+      unavailableReason: 'metadata-only',
+    };
+  }
+  if (entry.kind === 'file') {
+    return textEntry(childPath, sourceState);
+  }
+  return {
+    entryType: 'file',
+    fileId: childPath,
+    path: childPath,
+    kind: entry.kind === 'symlink' ? 'symlink' : 'special',
+    sourceState,
+    readonly: true,
+    unavailableReason: 'unsupported-special',
+  };
+}
+
+function buildEntriesByPathMap(
+  files: readonly SessionFileProviderEntry[]
+): ReadonlyMap<string, SessionFileProviderEntry> {
+  const map = new Map<string, SessionFileProviderEntry>();
+  for (const entry of files) map.set(entry.path, entry);
+  return map;
+}
+
+function areProviderFileEntryListsEqual(
+  left: readonly SessionFileProviderEntry[],
+  right: readonly SessionFileProviderEntry[]
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index]!;
+    const b = right[index]!;
+    if (
+      a !== b &&
+      (a.path !== b.path ||
+        a.entryType !== b.entryType ||
+        a.kind !== b.kind ||
+        a.directoryId !== b.directoryId ||
+        a.readonly !== b.readonly ||
+        a.sizeBytes !== b.sizeBytes ||
+        a.unavailableReason !== b.unavailableReason)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areAllChangesStatesEqual(
+  left: CodeCollabV2AllChangesState,
+  right: CodeCollabV2AllChangesState
+): boolean {
+  if (left === right) return true;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!codeCollabAllChangesValuesEqual(left[key], right[key])) return false;
+  }
+  return true;
+}
+
+function areOptionalStringRecordsEqual(
+  left: Readonly<Record<string, string>> | undefined,
+  right: Readonly<Record<string, string>> | undefined
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (left[key] !== right[key]) return false;
+  }
+  return true;
 }
 
 function unavailable(

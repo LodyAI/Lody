@@ -228,6 +228,7 @@ describe('MessageHandler machine registration', () => {
         providerRateLimitsRefresh: 1,
         codeCollabAllChangesScope: 1,
         codeCollabDiffBlobs: 1,
+        codeCollabOnDemandQueries: 1,
         magpieImport: 1,
         magpieCodexSkills: 1,
         dshProviderIsolation: 1,

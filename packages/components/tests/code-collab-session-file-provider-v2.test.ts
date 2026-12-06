@@ -1,20 +1,8 @@
-import { createHash, webcrypto } from 'node:crypto';
-import { Blob as NodeBlob } from 'node:buffer';
-import { gzipSync } from 'node:zlib';
-import { IDBFactory } from 'fake-indexeddb';
-import { DiffBlobCache, DIFF_BLOB_CACHE_DB } from '../src/lib/diff-blob-cache';
-import { readDiffBlob } from '../src/lib/diff-blob-client';
-import { hydratePartialDiff } from '@pierre/diffs';
 import type {
-  CodeCollabDiffManifestEntry,
-  CodeCollabOpenDiffManifestResponse,
-  CodeCollabDiffBlobKey,
   CodeCollabV2FileDigest,
-  CodeCollabV2OpenTextOk,
   CodeCollabV2RefreshTextResponse,
   CodeCollabV2SaveTextResponse,
   FilePreviewV3Ok,
-  FilePreviewV3Response,
   SessionId,
 } from '@lody/shared';
 import { describe, expect, it, vi } from 'vitest';
@@ -45,55 +33,19 @@ import {
   LocalProjectRpcFileProvider,
   type LocalProjectFileTransport,
 } from '../src/lib/local-project-rpc-file-provider';
+import {
+  createCodeCollabRuntime,
+  previewOk,
+  TEST_DIGEST_1,
+  TEST_DIGEST_2,
+  TEST_SESSION_ID,
+  textResult,
+} from './code-collab-test-helpers';
 
 describe('code-collab-session-file-provider-v2', () => {
-  const SESSION_ID = 'session-v2' as SessionId;
-  const DIGEST_1 = `sha256:${'1'.repeat(64)}` as CodeCollabV2FileDigest;
-  const DIGEST_2 = `sha256:${'2'.repeat(64)}` as CodeCollabV2FileDigest;
-
-  function textResult(
-    status: 'ok' | 'updated',
-    text: string,
-    digest: CodeCollabV2FileDigest,
-    path = 'src/app.ts'
-  ): CodeCollabV2OpenTextOk | Extract<CodeCollabV2RefreshTextResponse, { status: 'updated' }> {
-    return {
-      status,
-      path,
-      digest,
-      text: {
-        encoding: 'plain',
-        text,
-        rawBytes: new TextEncoder().encode(text).byteLength,
-      },
-      format: {
-        encoding: 'utf8',
-        eol: 'lf',
-      },
-    };
-  }
-
-  function previewOk(
-    text: string,
-    digest: CodeCollabV2FileDigest,
-    path = 'src/app.ts'
-  ): FilePreviewV3Ok {
-    return {
-      status: 'ok',
-      v: 3,
-      path,
-      digest,
-      kind: 'text',
-      content: {
-        encoding: 'utf8-plain',
-        text,
-        rawBytes: new TextEncoder().encode(text).byteLength,
-      },
-      format: { eol: 'lf' },
-      sizeBytes: new TextEncoder().encode(text).byteLength,
-      readonly: true,
-    };
-  }
+  const SESSION_ID: SessionId = TEST_SESSION_ID;
+  const DIGEST_1 = TEST_DIGEST_1;
+  const DIGEST_2 = TEST_DIGEST_2;
 
   function previewBinary(path: string, bytes: Uint8Array, mimeType: string): FilePreviewV3Ok {
     return {
@@ -113,718 +65,7 @@ describe('code-collab-session-file-provider-v2', () => {
     };
   }
 
-  function createRuntime(
-    overrides: Partial<CodeCollabSessionFileProviderRuntime> = {}
-  ): CodeCollabSessionFileProviderRuntime {
-    return {
-      sessionId: SESSION_ID,
-      previewFile: vi.fn(async (path: string, knownDigest?: string) =>
-        knownDigest === DIGEST_1
-          ? ({
-              status: 'unchanged',
-              v: 3,
-              path,
-              digest: DIGEST_1,
-              sizeBytes: 4,
-            } satisfies FilePreviewV3Response)
-          : previewOk('one\n', DIGEST_1, path)
-      ),
-      openText: vi.fn(async () => textResult('ok', 'one\n', DIGEST_1) as CodeCollabV2OpenTextOk),
-      refreshText: vi.fn(async () => ({
-        status: 'up_to_date',
-        path: 'src/app.ts',
-        digest: DIGEST_1,
-      })),
-      saveText: vi.fn(async () => ({
-        status: 'ok',
-        path: 'src/app.ts',
-        digest: DIGEST_2,
-        rawBytes: 0,
-      })),
-      openCurrentDiff: vi.fn(async () => ({
-        status: 'ok',
-        path: 'src/app.ts',
-        oldSnapshot: {
-          kind: 'text',
-          text: {
-            encoding: 'plain',
-            text: 'one\n',
-            rawBytes: 4,
-          },
-        },
-        newSnapshot: {
-          kind: 'text',
-          text: {
-            encoding: 'plain',
-            text: 'one\ntwo\n',
-            rawBytes: 8,
-          },
-        },
-        add: 1,
-        del: 0,
-      })),
-      openTurnDiff: vi.fn(async () => ({
-        status: 'ok',
-        path: 'src/app.ts',
-        turnId: 'turn-1',
-        oldSnapshot: {
-          kind: 'text',
-          text: {
-            encoding: 'plain',
-            text: 'turn old\n',
-            rawBytes: 9,
-          },
-        },
-        newSnapshot: {
-          kind: 'text',
-          text: {
-            encoding: 'plain',
-            text: 'turn new\n',
-            rawBytes: 9,
-          },
-        },
-        add: 1,
-        del: 1,
-      })),
-      lspDefinition: vi.fn(async () => ({ status: 'unsupported', code: 'lsp_not_wired' })),
-      lspReferences: vi.fn(async () => ({ status: 'unsupported', code: 'lsp_not_wired' })),
-      ...overrides,
-    };
-  }
-
-  describe('Content-addressed diff transport', () => {
-    it.each([false, true])(
-      'keeps an unavailable historical turn unavailable with blob transport %s',
-      async (supported) => {
-        const message = 'Historical contents are unavailable';
-        const provider = new CodeCollabSessionFileProvider({
-          runtime: createRuntime({
-            diffBlobTransportOptions: async () => ({
-              supported,
-              scope: 'synthetic',
-              persist: false,
-            }),
-            openTurnDiff: async (path, turnId) => ({
-              status: 'unavailable',
-              path,
-              turnId,
-              reason: 'turn_unavailable',
-              message,
-            }),
-            openDiffManifest: async (args) => {
-              expect(args.turnId).toBe('turn-2');
-              return { status: 'unavailable', reason: 'turn_unavailable', message };
-            },
-            readDiffBlob: async () => {
-              throw new Error('An unavailable turn has no readable body.');
-            },
-          }),
-        });
-        // The runtime's current comparison is readable and includes later edits.
-        // Returning it here would change this result into a ready diff.
-        expect(await provider.getDiff('src/app.ts', 'turn-2')).toEqual({
-          status: 'unavailable',
-          path: 'src/app.ts',
-          reason: 'metadata-only',
-          message,
-        });
-      }
-    );
-
-    it('retains permission refusals for both single-file and All Changes blob reads', async () => {
-      const provider = new CodeCollabSessionFileProvider({
-        runtime: createRuntime({
-          diffBlobTransportOptions: async () => ({
-            supported: true,
-            scope: 'synthetic',
-            persist: false,
-          }),
-          openDiffManifest: async () => ({
-            status: 'error',
-            code: 'permission_denied',
-            message: 'Guest diff access is unavailable.',
-          }),
-          readDiffBlob: async () => {
-            throw new Error('A refused manifest must not read bodies.');
-          },
-        }),
-      });
-      expect(await provider.getDiff('a.ts')).toMatchObject({
-        status: 'unavailable',
-        reason: 'permission-denied',
-        message: 'Guest diff access is unavailable.',
-      });
-      expect(await provider.getAllChangesDiff()).toMatchObject({
-        status: 'unavailable',
-        reason: 'permission-denied',
-        message: 'Guest diff access is unavailable.',
-      });
-    });
-
-    it('loads a legacy daemon’s complete list when file bodies exceed the inline budget', async () => {
-      let truncated = false;
-      const provider = new CodeCollabSessionFileProvider({
-        runtime: createRuntime({
-          openAllChangesDiff: async () => ({
-            status: 'ok',
-            base: 'base',
-            entries: [
-              { path: truncated ? 'large.ts' : 'live.ts', status: 'deferred', add: 1, del: 0 },
-            ],
-            truncated,
-          }),
-        }),
-      });
-      expect(await provider.refreshChangedFiles()).toMatchObject({ files: [{ path: 'live.ts' }] });
-      truncated = true;
-      expect(await provider.refreshChangedFiles()).toMatchObject({ files: [{ path: 'large.ts' }] });
-      expect(await provider.listChangedFiles()).toMatchObject({ files: [{ path: 'large.ts' }] });
-    });
-
-    it('requests a large file patch when opened after loading its change-list metadata', async () => {
-      let patchBytes = 0;
-      const patch = '--- large.ts\n+++ large.ts\n@@ -1,1 +1,1 @@\n-before\n+after\n';
-      const provider = new CodeCollabSessionFileProvider({
-        runtime: createRuntime({
-          diffBlobTransportOptions: async () => ({
-            supported: true,
-            scope: 'test',
-            persist: false,
-          }),
-          openDiffManifest: async (request) => {
-            if (request.path) patchBytes += Buffer.byteLength(patch);
-            return {
-              status: 'ok',
-              entries: [
-                {
-                  path: 'large.ts',
-                  status: 'ok',
-                  base: { key: DIGEST_1, rawBytes: 300_000, format: { encoding: 'utf8' } },
-                  head: { key: DIGEST_2, rawBytes: 300_000, format: { encoding: 'utf8' } },
-                  add: 1,
-                  del: 1,
-                  ...(request.path ? { hunks: patch } : {}),
-                },
-              ],
-              nextCursor: null,
-            };
-          },
-          readDiffBlob: async () => {
-            throw new Error('The bounded patch is sufficient.');
-          },
-        }),
-      });
-      expect(await provider.refreshChangedFiles()).toMatchObject({
-        files: [{ path: 'large.ts', add: 1, del: 1 }],
-      });
-      expect(patchBytes).toBe(0);
-      expect(await provider.getDiff('large.ts')).toMatchObject({
-        status: 'ready-parsed',
-        newTextLength: 300_000,
-      });
-      expect(patchBytes).toBe(Buffer.byteLength(patch));
-    });
-
-    it('uses the first complete list while a newer comparison is pending', async () => {
-      let firstRequest = true;
-      const firstReply = Promise.withResolvers<CodeCollabOpenDiffManifestResponse>();
-      const nextReply = Promise.withResolvers<CodeCollabOpenDiffManifestResponse>();
-      const firstEntered = Promise.withResolvers<void>();
-      const nextEntered = Promise.withResolvers<void>();
-      const provider = new CodeCollabSessionFileProvider({
-        allChanges: { 'partial-index.ts': true },
-        runtime: createRuntime({
-          diffBlobTransportOptions: async () => ({
-            supported: true,
-            scope: 'test',
-            persist: false,
-          }),
-          openDiffManifest: () => {
-            if (firstRequest) {
-              firstRequest = false;
-              firstEntered.resolve();
-              return firstReply.promise;
-            }
-            nextEntered.resolve();
-            return nextReply.promise;
-          },
-          readDiffBlob: async () => {
-            throw new Error('No bodies needed.');
-          },
-        }),
-      });
-      const first = provider.refreshChangedFiles();
-      await firstEntered.promise;
-      const next = provider.getAllChangesDiff();
-      await nextEntered.promise;
-      firstReply.resolve({
-        status: 'ok',
-        entries: [{ path: 'full.ts', status: 'binary', base: null, head: null }],
-        nextCursor: null,
-      });
-      expect(await first).toMatchObject({ files: [{ path: 'full.ts' }] });
-      nextReply.resolve({ status: 'ok', entries: [], nextCursor: null });
-      await next;
-      expect(await provider.listChangedFiles()).toMatchObject({ files: [] });
-    });
-
-    it('publishes only a complete successful Branch list and fences late or failed comparisons', async () => {
-      let resolveOld: ((value: unknown) => void) | undefined;
-      let markEntered!: () => void;
-      const entered = new Promise<void>((resolve) => {
-        markEntered = resolve;
-      });
-      let request = 0;
-      let mode: 'ready' | 'failed' | 'partial-failure' = 'ready';
-      const provider = new CodeCollabSessionFileProvider({
-        allChanges: { 'stale-index.ts': { diff: [1, 1] } },
-        runtime: createRuntime({
-          diffBlobTransportOptions: async () => ({
-            supported: true,
-            scope: 'synthetic',
-            persist: false,
-          }),
-          openDiffManifest: async (input) => {
-            request++;
-            if (request === 1)
-              return (await new Promise((resolve) => {
-                resolveOld = resolve;
-                markEntered();
-              })) as never;
-            if (mode === 'partial-failure' && !input.cursor)
-              return { status: 'ok', entries: [], nextCursor: 'next-page' };
-            if (mode === 'failed' || mode === 'partial-failure')
-              return { status: 'error', code: 'permission_denied' };
-            return {
-              status: 'ok',
-              base: 'base',
-              entries:
-                input.scope === 'uncommitted'
-                  ? []
-                  : [{ path: 'live.ts', status: 'binary', base: null, head: null, add: 1, del: 0 }],
-              nextCursor: null,
-            };
-          },
-          readDiffBlob: async () => {
-            throw new Error('No bodies needed.');
-          },
-        }),
-      });
-      let observed: Awaited<ReturnType<typeof provider.listChangedFiles>> | undefined;
-      const unsubscribe = provider.subscribeChangedFiles(() => {
-        void provider.listChangedFiles().then((value) => {
-          observed = value;
-        });
-      });
-      expect(await provider.listChangedFiles()).toMatchObject({
-        files: [{ path: 'stale-index.ts' }],
-      });
-      const old = provider.getAllChangesDiff();
-      await entered;
-      expect(await provider.getAllChangesDiff()).toMatchObject({
-        status: 'ready',
-        entries: [{ path: 'live.ts' }],
-      });
-      expect(await provider.listChangedFiles()).toMatchObject({
-        files: [{ path: 'live.ts', add: 1, del: 0 }],
-      });
-      expect(observed).toMatchObject({ files: [{ path: 'live.ts' }] });
-      resolveOld!({ status: 'ok', entries: [], nextCursor: null });
-      await old;
-      expect(await provider.listChangedFiles()).toMatchObject({ files: [{ path: 'live.ts' }] });
-      await provider.getAllChangesDiff(undefined, 'uncommitted');
-      expect(await provider.listChangedFiles()).toMatchObject({ files: [{ path: 'live.ts' }] });
-      mode = 'partial-failure';
-      expect(await provider.getAllChangesDiff()).toMatchObject({ status: 'unavailable' });
-      expect(await provider.listChangedFiles()).toMatchObject({ files: [{ path: 'live.ts' }] });
-      mode = 'failed';
-      await provider.getAllChangesDiff();
-      expect(await provider.listChangedFiles()).toMatchObject({ files: [{ path: 'live.ts' }] });
-      unsubscribe();
-    });
-
-    it.each(['expired', 'edited', 'reverted', 'base-changed'])(
-      'renews hydration handles with consistent context after %s',
-      async (mode) => {
-        const changed = mode === 'edited';
-        vi.stubGlobal('crypto', webcrypto);
-        vi.stubGlobal('Blob', NodeBlob);
-        try {
-          const blobs = new Map<CodeCollabDiffBlobKey, Buffer>();
-          const blob = (text: string) => {
-            const bytes = Buffer.from(text);
-            const key =
-              `sha256:${createHash('sha256').update(bytes).digest('hex')}` as CodeCollabDiffBlobKey;
-            blobs.set(key, bytes);
-            return { key, rawBytes: bytes.length, format: { encoding: 'utf8' as const } };
-          };
-          const before = Array.from({ length: 100 }, (_, i) => `line ${i}\n`).join('');
-          let after = before.replace('line 50', 'first50');
-          let base = blob(before);
-          let head = blob(after);
-          const authorized = new Set<CodeCollabDiffBlobKey>();
-          const provider = new CodeCollabSessionFileProvider({
-            runtime: createRuntime({
-              diffBlobTransportOptions: async () => ({
-                supported: true,
-                scope: 'synthetic',
-                persist: false,
-              }),
-              openDiffManifest: async () => {
-                authorized.add(base.key);
-                authorized.add(head.key);
-                return {
-                  status: 'ok',
-                  entries: [
-                    {
-                      path: 'a.ts',
-                      status: after === before ? 'not_changed' : 'ok',
-                      base,
-                      head,
-                      hunks: after.includes('later80')
-                        ? '--- a.ts\n+++ a.ts\n@@ -80,3 +80,3 @@\n line 79\n-line 80\n+later80\n line 81\n'
-                        : '--- a.ts\n+++ a.ts\n@@ -50,3 +50,3 @@\n line 49\n-line 50\n+first50\n line 51\n',
-                    },
-                  ],
-                  nextCursor: null,
-                };
-              },
-              readDiffBlob: async (key, offset) => {
-                if (!authorized.has(key)) return { status: 'error', code: 'stale' };
-                const bytes = blobs.get(key)!;
-                return {
-                  offset,
-                  length: bytes.length - offset,
-                  totalBytes: bytes.length,
-                  encoding: 'gzip-base64',
-                  data: gzipSync(bytes.subarray(offset)).toString('base64'),
-                };
-              },
-            }),
-          });
-          const partial = await provider.getDiff(
-            'a.ts',
-            mode === 'expired' ? 'immutable-turn' : undefined
-          );
-          if (partial.status !== 'ready-parsed' || !partial.loadDiffFiles)
-            throw new Error('Expected partial.');
-          authorized.clear(); // Same effect as handle TTL expiry or a daemon restart.
-          if (changed) {
-            after = before.replace('line 80', 'later80');
-            head = blob(after);
-          }
-          if (mode === 'base-changed') base = blob(before.replace('line 80', 'baseline80'));
-          if (mode === 'reverted') {
-            after = before;
-            head = base;
-          }
-          if (mode !== 'expired') {
-            await expect(partial.loadDiffFiles(partial.fileDiff)).rejects.toMatchObject({
-              code: 'diff_changed',
-            });
-            // The originally displayed patch must keep its original coordinates.
-            expect(partial.fileDiff.hunks[0]?.additionStart).toBe(50);
-          } else {
-            const files = await partial.loadDiffFiles(partial.fileDiff);
-            hydratePartialDiff('merge', partial.fileDiff, files);
-            expect(files.newFile.contents).toBe(after);
-            expect(partial.fileDiff.additionLines.join('')).toBe(after);
-            expect(
-              partial.fileDiff.hunks.some(
-                (hunk) => hunk.additionStart <= 51 && hunk.additionStart + hunk.additionCount > 51
-              )
-            ).toBe(true);
-          }
-          expect(await provider.getDiff('a.ts')).toMatchObject({
-            status: mode === 'reverted' ? 'unavailable' : 'ready-parsed',
-          });
-        } finally {
-          vi.unstubAllGlobals();
-        }
-      }
-    );
-    it('revalidates live metadata despite unchanged index generations and transfers only changed bodies', async () => {
-      vi.stubGlobal('crypto', webcrypto);
-      vi.stubGlobal('Blob', NodeBlob);
-      try {
-        const textState = createCodeCollabSessionFileProviderTextState();
-        const contents = new Map<CodeCollabDiffBlobKey, Buffer>();
-        const blob = (text: string) => {
-          const bytes = Buffer.from(text);
-          const key =
-            `sha256:${createHash('sha256').update(bytes).digest('hex')}` as CodeCollabDiffBlobKey;
-          contents.set(key, bytes);
-          return { key, rawBytes: bytes.length, format: { encoding: 'utf8' as const } };
-        };
-        const old = blob('原始🙂\r\n');
-        let current = blob('第一🙂\r\n');
-        const other = blob('other\n');
-        const entries = (): CodeCollabDiffManifestEntry[] => [
-          { path: 'a.ts', status: 'ok', base: old, head: current, add: 1, del: 1 },
-          { path: 'b.ts', status: 'ok', base: null, head: other, add: 1, del: 0 },
-          {
-            path: 'blocked.ts',
-            status: 'unavailable',
-            base: null,
-            head: null,
-            error: {
-              status: 'error',
-              code: 'permission_denied',
-              message: 'Synthetic file refusal.',
-            },
-          },
-          { path: 'link', status: 'binary', base: null, head: null },
-        ];
-        let sentBytes = 0;
-        const manifestRequests: (string | undefined)[] = [];
-        const runtime = createRuntime({
-          diffBlobTransportOptions: async () => ({
-            supported: true,
-            scope: 'workspace',
-            persist: false,
-          }),
-          openDiffManifest: async (request) => {
-            manifestRequests.push(request.path);
-            return {
-              status: 'ok',
-              base: 'base',
-              entries: entries().filter(
-                (entry) => request.path === undefined || entry.path === request.path
-              ),
-              nextCursor: null,
-            };
-          },
-          readDiffBlob: async (key, offset) => {
-            const bytes = contents.get(key);
-            if (!bytes) throw new Error('Unknown blob.');
-            const page = bytes.subarray(offset, offset + 3);
-            sentBytes += page.length;
-            return {
-              offset,
-              length: page.length,
-              totalBytes: bytes.length,
-              encoding: 'gzip-base64',
-              data: gzipSync(page).toString('base64'),
-            };
-          },
-        });
-        const options = {
-          runtime,
-          textState,
-          allChanges: {
-            'a.ts': { diff: [1, 1] as [number, number] },
-            'b.ts': { diff: [1, 0] as [number, number] },
-          },
-          generations: { 'a.ts': '1', 'b.ts': '1' },
-        };
-        const first = new CodeCollabSessionFileProvider(options);
-        const manifest = await first.getAllChangesDiff();
-        expect(manifest).toMatchObject({
-          status: 'ready',
-          entries: [
-            { path: 'a.ts', diff: { status: 'deferred' } },
-            { path: 'b.ts', diff: { status: 'deferred' } },
-            {
-              path: 'blocked.ts',
-              diff: {
-                status: 'unavailable',
-                reason: 'permission-denied',
-                message: 'Synthetic file refusal.',
-              },
-            },
-            {
-              path: 'link',
-              diff: {
-                status: 'ready',
-                oldSnapshot: { kind: 'binary' },
-                newSnapshot: { kind: 'binary' },
-              },
-            },
-          ],
-        });
-        expect(sentBytes).toBe(0);
-        expect(await first.getDiff('a.ts')).toMatchObject({
-          status: 'ready',
-          oldSnapshot: { text: '原始🙂\r\n' },
-          newSnapshot: { text: '第一🙂\r\n' },
-        });
-        const firstBytes = old.rawBytes + current.rawBytes;
-        expect(sentBytes).toBe(firstBytes);
-        await first.getDiff('a.ts');
-        expect(sentBytes).toBe(firstBytes);
-        current = blob('第二🙂\r\n');
-        // The publisher can be offline or its watch expired; unchanged hints are not proof.
-        const next = new CodeCollabSessionFileProvider(options);
-        const refreshed = await next.getAllChangesDiff();
-        expect(refreshed).toMatchObject({
-          status: 'ready',
-          entries: [{ path: 'a.ts' }, { path: 'b.ts' }, { path: 'blocked.ts' }, { path: 'link' }],
-        });
-        expect(manifestRequests).toEqual([undefined, 'a.ts', undefined]);
-        const changed = await next.getDiff('a.ts');
-        expect(changed).toMatchObject({ status: 'ready', newSnapshot: { text: '第二🙂\r\n' } });
-        expect(sentBytes).toBe(firstBytes + current.rawBytes);
-      } finally {
-        vi.unstubAllGlobals();
-      }
-    });
-
-    it('persists ordinary remote blobs within a byte bound, while protected reads stay in memory', async () => {
-      const factory = new IDBFactory();
-      vi.stubGlobal('indexedDB', factory);
-      vi.useFakeTimers({ toFake: ['Date'] });
-      try {
-        const first = new DiffBlobCache();
-        const bytes = new Uint8Array(10 * 1024 * 1024).fill(17);
-        for (let i = 0; i < 7; i++) {
-          vi.setSystemTime(i + 1);
-          await first.put('ordinary', `blob-${i}`, bytes, true);
-        }
-        const reopened = new DiffBlobCache();
-        expect(await reopened.get('ordinary', 'blob-0', true)).toBeUndefined();
-        const retained = await reopened.get('ordinary', 'blob-1', true);
-        expect(retained?.byteLength).toBe(bytes.byteLength);
-        expect(retained?.[retained.length - 1]).toBe(17);
-        const secret = new Uint8Array([21, 22, 23]);
-        await first.put('protected', 'secret', secret, false);
-        expect(await first.get('protected', 'secret', false)).toEqual(secret);
-        first.clear();
-        expect(await first.get('protected', 'secret', false)).toBeUndefined();
-        expect(await reopened.get('protected', 'secret', true)).toBeUndefined();
-        expect(await reopened.get('another-workspace', 'blob-1', true)).toBeUndefined();
-        expect((await factory.databases()).map((row) => row.name)).toEqual([DIFF_BLOB_CACHE_DB]);
-        vi.stubGlobal('indexedDB', undefined);
-        await first.put('ordinary', 'memory-after-disk-failure', secret, true);
-        expect(await first.get('ordinary', 'memory-after-disk-failure', true)).toEqual(secret);
-      } finally {
-        vi.useRealTimers();
-        vi.unstubAllGlobals();
-      }
-    });
-
-    it('rejects corrupt cached content, verifies its replacement, and stops paging after cancellation', async () => {
-      vi.stubGlobal('crypto', webcrypto);
-      vi.stubGlobal('Blob', NodeBlob);
-      try {
-        const bytes = Buffer.from('合成🙂content');
-        const key =
-          `sha256:${createHash('sha256').update(bytes).digest('hex')}` as CodeCollabDiffBlobKey;
-        const blob = { key, rawBytes: bytes.length, format: { encoding: 'utf8' as const } };
-        const cache = new DiffBlobCache();
-        await cache.put('workspace', key, new Uint8Array(bytes.length).fill(1), false);
-        let transferred = 0;
-        const read = async (_key: string, offset: number) => {
-          const chunk = bytes.subarray(offset, offset + 3);
-          transferred += chunk.length;
-          return {
-            offset,
-            length: chunk.length,
-            totalBytes: bytes.length,
-            encoding: 'gzip-base64' as const,
-            data: gzipSync(chunk).toString('base64'),
-          };
-        };
-        const request = { blob, scope: 'workspace', persist: false, cache, read };
-        expect(await readDiffBlob(request)).toEqual(new Uint8Array(bytes));
-        expect(transferred).toBe(bytes.length);
-        await readDiffBlob(request);
-        expect(transferred).toBe(bytes.length);
-        cache.clear();
-        transferred = 0;
-        const controller = new AbortController();
-        await expect(
-          readDiffBlob({
-            ...request,
-            signal: controller.signal,
-            read: async (...args) => {
-              const page = await read(...args);
-              controller.abort();
-              return page;
-            },
-          })
-        ).rejects.toThrow();
-        expect(transferred).toBe(3);
-        expect(await cache.get('workspace', key, false)).toBeUndefined();
-        expect(await readDiffBlob(request)).toEqual(new Uint8Array(bytes));
-        cache.clear();
-        expect(
-          await readDiffBlob({
-            ...request,
-            read: async (...args) => {
-              const page = await read(...args);
-              cache.clear();
-              return page;
-            },
-          })
-        ).toEqual(new Uint8Array(bytes));
-        expect(await cache.get('workspace', key, false)).toBeUndefined();
-      } finally {
-        vi.unstubAllGlobals();
-      }
-    });
-
-    it('opens a partial remote patch without blob traffic and hydrates verified complete files on expansion', async () => {
-      vi.stubGlobal('crypto', webcrypto);
-      vi.stubGlobal('Blob', NodeBlob);
-      try {
-        const before =
-          Array.from({ length: 100 }, (_, i) => (i === 50 ? 'before' : `line ${i}`)).join('\n') +
-          '\n';
-        const after = before.replace('before', 'after');
-        const data = new Map<CodeCollabDiffBlobKey, Buffer>();
-        const blob = (text: string) => {
-          const bytes = Buffer.from(text);
-          const key =
-            `sha256:${createHash('sha256').update(bytes).digest('hex')}` as CodeCollabDiffBlobKey;
-          data.set(key, bytes);
-          return { key, rawBytes: bytes.length, format: { encoding: 'utf8' as const } };
-        };
-        const entry: CodeCollabDiffManifestEntry = {
-          path: 'a.ts',
-          status: 'ok',
-          base: blob(before),
-          head: blob(after),
-          hunks: '--- a.ts\n+++ a.ts\n@@ -50,3 +50,3 @@\n line 49\n-before\n+after\n line 51\n',
-        };
-        let sentBytes = 0;
-        const provider = new CodeCollabSessionFileProvider({
-          runtime: createRuntime({
-            diffBlobTransportOptions: async () => ({
-              supported: true,
-              scope: 'workspace',
-              persist: false,
-            }),
-            openDiffManifest: async () => ({ status: 'ok', entries: [entry], nextCursor: null }),
-            readDiffBlob: async (key, offset) => {
-              const bytes = data.get(key);
-              if (!bytes) throw new Error('Unknown blob.');
-              const chunk = bytes.subarray(offset);
-              sentBytes += chunk.length;
-              return {
-                offset,
-                length: chunk.length,
-                totalBytes: bytes.length,
-                encoding: 'gzip-base64',
-                data: gzipSync(chunk).toString('base64'),
-              };
-            },
-          }),
-        });
-        const partial = await provider.getDiff('a.ts');
-        expect(partial.status).toBe('ready-parsed');
-        if (partial.status !== 'ready-parsed' || !partial.loadDiffFiles)
-          throw new Error('Expected a partial diff.');
-        expect(partial.fileDiff.isPartial).toBe(true);
-        expect(sentBytes).toBe(0);
-        const loaded = await partial.loadDiffFiles(partial.fileDiff);
-        expect(loaded.oldFile?.contents).toBe(before);
-        expect(loaded.newFile.contents).toBe(after);
-        expect(sentBytes).toBe(Buffer.byteLength(before) + Buffer.byteLength(after));
-      } finally {
-        vi.unstubAllGlobals();
-      }
-    });
-  });
+  const createRuntime = createCodeCollabRuntime;
 
   describe('CodeCollabSessionFileProvider v2', () => {
     it('marks an external preview readonly so the editor cannot offer an impossible save', async () => {
@@ -908,7 +149,9 @@ describe('code-collab-session-file-provider-v2', () => {
           rawBytes: 5,
         } satisfies CodeCollabV2SaveTextResponse);
       const runtime = createRuntime({
-        refreshText: vi.fn(async () => textResult('updated', 'disk\n', DIGEST_2)),
+        refreshText: vi.fn<CodeCollabSessionFileProviderRuntime['refreshText']>(async () =>
+          textResult('updated', 'disk\n', DIGEST_2)
+        ),
         saveText,
       });
       const provider = new CodeCollabSessionFileProvider({
@@ -936,7 +179,7 @@ describe('code-collab-session-file-provider-v2', () => {
 
     it('keeps user text on save conflict and can discard to disk text', async () => {
       const runtime = createRuntime({
-        saveText: vi.fn(async () => ({
+        saveText: vi.fn<CodeCollabSessionFileProviderRuntime['saveText']>(async () => ({
           status: 'conflict',
           reason: 'digest_mismatch',
           path: 'src/app.ts',
@@ -1052,7 +295,7 @@ describe('code-collab-session-file-provider-v2', () => {
       const runtime = createRuntime({
         previewFile: vi.fn(async () => previewOk('one\n', DIGEST_1, 'README.md')),
         refreshText,
-        saveText: vi.fn(async () => ({
+        saveText: vi.fn<CodeCollabSessionFileProviderRuntime['saveText']>(async () => ({
           status: 'ok',
           path: 'README.md',
           digest: savedDigest,
@@ -1415,28 +658,27 @@ describe('local-project-rpc-file-provider', () => {
     overrides: Partial<LocalProjectFileTransport> = {}
   ): LocalProjectFileTransport {
     return {
-      listDir: vi.fn(async () => ({ entries: [], truncated: false })),
-      listFiles: vi.fn(async () => ({ paths: [], truncated: false })),
-      readFile: vi.fn(async () => null),
+      listDir: vi.fn<LocalProjectFileTransport['listDir']>(async () => ({
+        entries: [],
+        truncated: false,
+      })),
+      listFiles: vi.fn<LocalProjectFileTransport['listFiles']>(async () => ({
+        paths: [],
+        truncated: false,
+      })),
+      searchFiles: vi.fn<LocalProjectFileTransport['searchFiles']>(async () => ({
+        paths: [],
+        truncated: false,
+      })),
+      readFile: vi.fn<LocalProjectFileTransport['readFile']>(async () => null),
       ...overrides,
     };
-  }
-
-  function deferred<T>() {
-    let resolve: ((value: T) => void) | undefined;
-    const promise = new Promise<T>((resolvePromise) => {
-      resolve = resolvePromise;
-    });
-    if (!resolve) {
-      throw new Error('Failed to create deferred promise.');
-    }
-    return { promise, resolve };
   }
 
   describe('LocalProjectRpcFileProvider', () => {
     it('emits after lazy directory load failures without degrading the root provider', async () => {
       const transport = createTransport({
-        listDir: vi.fn(async ({ relativePath }) => {
+        listDir: vi.fn<LocalProjectFileTransport['listDir']>(async ({ relativePath }) => {
           if (!relativePath) {
             return { entries: [{ name: 'src', type: 'directory' }], truncated: false };
           }
