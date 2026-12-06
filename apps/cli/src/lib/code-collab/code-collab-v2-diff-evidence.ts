@@ -1,4 +1,9 @@
-import { encodeSessionFilePath, type SessionFileRoot } from '@lody/shared';
+import {
+  CODE_COLLAB_LIMITS,
+  CODE_COLLAB_V2_TEXT_LIMITS,
+  encodeSessionFilePath,
+  type SessionFileRoot,
+} from '@lody/shared';
 import { resolveProjectFileTarget } from '@/session/worktree/project-member-access';
 import fs from 'fs';
 
@@ -260,13 +265,29 @@ function reconstructOldTextFromSingleReplacement(options: {
 }
 
 async function readUtf8TextIfExists(absolutePath: string): Promise<string | null> {
+  let handle: fs.promises.FileHandle | undefined;
   try {
-    return await fs.promises.readFile(absolutePath, 'utf8');
+    handle = await fs.promises.open(absolutePath, 'r');
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes) {
+      return null;
+    }
+    const bytes = await handle.readFile();
+    if (bytes.byteLength > CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes) {
+      return null;
+    }
+    const sniffEnd = Math.min(bytes.byteLength, CODE_COLLAB_LIMITS.binarySniffPrefixBytes);
+    if (bytes.subarray(0, sniffEnd).includes(0)) {
+      return null;
+    }
+    return bytes.toString('utf8');
   } catch (error) {
     if (isNodeErrorCode(error, 'ENOENT') || isNodeErrorCode(error, 'EISDIR')) {
       return null;
     }
     throw error;
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
 }
 

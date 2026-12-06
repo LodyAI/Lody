@@ -39,6 +39,8 @@ export function startWorkspaceWatchWorker(options: {
 }): { close: () => void } {
   /** One entry per watched ROOT; each holds the handles its plan produced. */
   const watchers = new Map<string, FSWatcher[]>();
+  /** Exact planned target directories per root so top-level file edits skip unnecessary watcher rebuilds. */
+  const plannedTargetKeys = new Map<string, string>();
   const watchFactory = options.watchFactory ?? watch;
   const readDirectory = options.readDirectory ?? defaultReadDirectory;
   const startedAtMs = Date.now();
@@ -49,6 +51,7 @@ export function startWorkspaceWatchWorker(options: {
   const closeRoot = (root: string): void => {
     for (const watcher of watchers.get(root) ?? []) watcher.close();
     watchers.delete(root);
+    plannedTargetKeys.delete(root);
   };
 
   const close = (): void => {
@@ -112,7 +115,11 @@ export function startWorkspaceWatchWorker(options: {
       reportRootError(root, error);
     };
 
-    for (const target of planWorkspaceWatchTargets(root, entries)) {
+    const plan = planWorkspaceWatchTargets(root, entries);
+    const planKey = plan
+      .map((target) => `${target.recursive ? 'r' : 'n'}:${target.directory}`)
+      .join('\0');
+    for (const target of plan) {
       const isRootWatch = target.directory === root;
       const targetPrefix = isRootWatch
         ? ''
@@ -153,11 +160,12 @@ export function startWorkspaceWatchWorker(options: {
       }
     }
     watchers.set(root, handles);
+    plannedTargetKeys.set(root, planKey);
   };
 
   const replanScheduled = new Set<string>();
 
-  /** Rebuild a root's watch plan once, after the current callback unwinds. */
+  /** Rebuild a root's watch plan once, only if the watched directory set actually changed. */
   const scheduleReplan = (root: string): void => {
     if (replanScheduled.has(root)) return;
     replanScheduled.add(root);
@@ -165,6 +173,15 @@ export function startWorkspaceWatchWorker(options: {
       replanScheduled.delete(root);
       // The root may have been dropped by a reconfiguration in the meantime.
       if (closed || !watchers.has(root)) return;
+      try {
+        const nextEntries = readDirectory(root);
+        const nextPlanKey = planWorkspaceWatchTargets(root, nextEntries)
+          .map((target) => `${target.recursive ? 'r' : 'n'}:${target.directory}`)
+          .join('\0');
+        if (plannedTargetKeys.get(root) === nextPlanKey) return;
+      } catch {
+        // Let installRoot report the read error uniformly.
+      }
       closeRoot(root);
       installRoot(root);
     }, 0);

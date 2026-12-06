@@ -85,7 +85,7 @@ async function initPool(): Promise<TinypoolInstance | null> {
     pool = new Tinypool({
       filename: WORKER_FILENAME,
       minThreads: 0,
-      maxThreads: 1,
+      maxThreads: 2,
       idleTimeout: 30_000,
       ...tinypoolRuntimeOptions(),
     });
@@ -93,6 +93,15 @@ async function initPool(): Promise<TinypoolInstance | null> {
   } catch (error) {
     markInlineFallback('pool_init_failed', error);
     return null;
+  }
+}
+
+export async function destroyFileIndexScanPool(): Promise<void> {
+  const current = pool;
+  pool = null;
+  initPromise = null;
+  if (current) {
+    await current.destroy();
   }
 }
 

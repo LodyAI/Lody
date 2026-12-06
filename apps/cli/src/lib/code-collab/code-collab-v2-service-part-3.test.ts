@@ -1,6 +1,6 @@
 import { encodeSessionFilePath, type CodeCollabV2FileIndexState } from '@lody/shared';
 import * as processCommands from '@lody/shared/node/process';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -745,5 +745,199 @@ describe('CodeCollabV2Service All Changes scope', () => {
         }
       });
     }
+  });
+});
+
+describe('CodeCollabV2Service on-demand queries and batched manifest generation', () => {
+  it('serves searchFiles, listDir, and checkPaths as pure reads without starting watchers or publishing Flock', async () => {
+    await withWorkspace(async (workspaceRoot) => {
+      await initGitRepoWithCommit(workspaceRoot);
+      await mkdir(path.join(workspaceRoot, 'src', 'nested'), { recursive: true });
+      await mkdir(path.join(workspaceRoot, 'ignored-dir'), { recursive: true });
+      await writeFile(path.join(workspaceRoot, '.gitignore'), 'ignored-dir/\n*.log\n');
+      await writeFile(path.join(workspaceRoot, 'src', 'alpha.ts'), 'export const a = 1;\n');
+      await writeFile(
+        path.join(workspaceRoot, 'src', 'nested', 'beta.ts'),
+        'export const b = 2;\n'
+      );
+      await writeFile(path.join(workspaceRoot, 'ignored-dir', 'skip.ts'), 'ignored\n');
+      await writeFile(path.join(workspaceRoot, 'debug.log'), 'ignored\n');
+      await gitCommitAll(workspaceRoot, 'seed');
+
+      let watchSubscribes = 0;
+      let publishCount = 0;
+      const service = new CodeCollabV2Service({
+        resolveWorkspace: makeResolver(workspaceRoot),
+        workspaceWatchCoordinator: {
+          subscribe: async ({ workspaceRoot: root }) => {
+            watchSubscribes += 1;
+            return { canonicalRoot: root, release: () => {} };
+          },
+        },
+        publishFileIndex: async () => {
+          publishCount += 1;
+        },
+      });
+      try {
+        const searchInitial = await service.searchFiles({
+          sessionId: SESSION_ID,
+          query: 'alpha',
+          limit: 10,
+        });
+        expect(searchInitial).toMatchObject({
+          status: 'ok',
+          paths: ['src/alpha.ts'],
+          truncated: false,
+        });
+        const searchIgnored = await service.searchFiles({
+          sessionId: SESSION_ID,
+          query: 'skip',
+          limit: 10,
+        });
+        expect(searchIgnored.paths).toEqual([]);
+
+        const page1 = await service.listDir({
+          sessionId: SESSION_ID,
+          path: '.',
+          limit: 1,
+        });
+        expect(page1.status).toBe('ok');
+        expect(page1.entries).toHaveLength(1);
+        expect(page1.nextCursor).toBeTruthy();
+        const page2 = await service.listDir({
+          sessionId: SESSION_ID,
+          path: '.',
+          limit: 20,
+          cursor: page1.nextCursor,
+        });
+        const allRootEntries = [...page1.entries, ...page2.entries].map(
+          (e) => `${e.kind}:${e.name}`
+        );
+        expect(allRootEntries).toContain('dir:src');
+        expect(allRootEntries).not.toContain('dir:ignored-dir');
+        expect(allRootEntries).not.toContain('file:debug.log');
+
+        const outsideDir = await mkdtemp(path.join(tmpdir(), 'code-collab-escape-'));
+        try {
+          await writeFile(path.join(outsideDir, 'secret.txt'), 'outside\n');
+          await symlink(outsideDir, path.join(workspaceRoot, 'escape'));
+
+          const checked = await service.checkPaths({
+            sessionId: SESSION_ID,
+            paths: [
+              'src/alpha.ts',
+              'src/nested',
+              'missing/file.ts',
+              '../outside.txt',
+              'escape/secret.txt',
+              '.git/HEAD',
+            ],
+          });
+          expect(checked).toEqual({
+            status: 'ok',
+            existing: ['src/alpha.ts'],
+            directories: ['src/nested'],
+          });
+
+          await expect(
+            service.listDir({ sessionId: SESSION_ID, path: '../outside' })
+          ).rejects.toThrow();
+          await expect(service.listDir({ sessionId: SESSION_ID, path: '.git' })).rejects.toThrow();
+          await expect(
+            service.listDir({ sessionId: SESSION_ID, path: 'escape' })
+          ).rejects.toThrow();
+        } finally {
+          await rm(path.join(workspaceRoot, 'escape'), { force: true });
+          await rm(outsideDir, { recursive: true, force: true });
+        }
+
+        // None of the pure-read queries should have booted watchers or published a Flock index.
+        expect(watchSubscribes).toBe(0);
+        expect(publishCount).toBe(0);
+
+        // Write a new file on disk while the search cache is warm: cache still serves the prior index
+        // until saveText invalidates the workspace root.
+        await writeFile(path.join(workspaceRoot, 'src', 'gamma.ts'), 'export const g = 3;\n');
+        expect(
+          (await service.searchFiles({ sessionId: SESSION_ID, query: 'gamma', limit: 10 })).paths
+        ).toEqual([]);
+
+        const opened = await service.openText({ sessionId: SESSION_ID, path: 'src/alpha.ts' });
+        const saved = await service.saveText({
+          sessionId: SESSION_ID,
+          path: 'src/alpha.ts',
+          requestedByUserId: 'user-1',
+          baseDigest: opened.digest,
+          text: { encoding: 'plain', text: 'export const a = 2;\n', rawBytes: 20 },
+        });
+        expect(saved.status).toBe('ok');
+        const searchAfterSave = await service.searchFiles({
+          sessionId: SESSION_ID,
+          query: 'gamma',
+          limit: 10,
+        });
+        expect(searchAfterSave.paths).toEqual(['src/gamma.ts']);
+      } finally {
+        await service.dispose();
+      }
+    });
+  });
+
+  it('batches multi-file Git base blobs and tags manifest entries with getPublishedDiffGeneration', async () => {
+    await withWorkspace(async (workspaceRoot) => {
+      await initGitRepoWithCommit(workspaceRoot);
+      await writeFile(path.join(workspaceRoot, 'one.txt'), 'one-old\n');
+      await writeFile(path.join(workspaceRoot, 'two.txt'), 'two-old\n');
+      await gitCommitAll(workspaceRoot, 'base');
+      await writeFile(path.join(workspaceRoot, 'one.txt'), 'one-new\n');
+      await writeFile(path.join(workspaceRoot, 'two.txt'), 'two-new\n');
+
+      let currentGen = 7;
+      const service = new CodeCollabV2Service({
+        readOnly: true,
+        resolveWorkspace: makeResolver(workspaceRoot),
+        getPublishedDiffGeneration: () => currentGen,
+      });
+      try {
+        const manifest = await service.openDiffManifest({ sessionId: SESSION_ID });
+        expect(manifest.status).toBe('ok');
+        if (manifest.status !== 'ok') return;
+        expect(manifest.entries).toHaveLength(2);
+        for (const entry of manifest.entries) {
+          expect(entry.status).toBe('ok');
+          expect(entry.version).toBe(7);
+        }
+        const one = manifest.entries.find((e) => e.path === 'one.txt');
+        const two = manifest.entries.find((e) => e.path === 'two.txt');
+        expect(one?.base?.key).toMatch(/^git:[0-9a-f]{40}$/);
+        expect(one?.head?.key).toBe(digestText('one-new\n'));
+        expect(two?.base?.key).toMatch(/^git:[0-9a-f]{40}$/);
+        expect(two?.head?.key).toBe(digestText('two-new\n'));
+
+        const blobOne = await service.readBlob({
+          sessionId: SESSION_ID,
+          key: one!.base!.key,
+          offset: 0,
+          length: 1024,
+        });
+        const blobTwo = await service.readBlob({
+          sessionId: SESSION_ID,
+          key: two!.base!.key,
+          offset: 0,
+          length: 1024,
+        });
+        expect(gunzipSync(Buffer.from(blobOne.data, 'base64')).toString('utf8')).toBe('one-old\n');
+        expect(gunzipSync(Buffer.from(blobTwo.data, 'base64')).toString('utf8')).toBe('two-old\n');
+
+        currentGen = 8;
+        const nextManifest = await service.openDiffManifest({ sessionId: SESSION_ID });
+        expect(nextManifest.status).toBe('ok');
+        if (nextManifest.status === 'ok') {
+          expect(nextManifest.entries.every((e) => e.version === 8)).toBe(true);
+        }
+      } finally {
+        await service.dispose();
+      }
+    });
   });
 });

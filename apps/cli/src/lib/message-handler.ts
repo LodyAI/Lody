@@ -4012,6 +4012,9 @@ export class MessageHandler {
       diffStore: this.diffBlobStoreReader,
       readOnly: true,
       resolveWorkspace: this.resolveEncryptedCodeCollabV2Workspace,
+      getPublishedDiffGeneration: (ownerSessionId, fileKey) =>
+        this.codeCollabV2Service.getPublishedDiffGeneration(ownerSessionId, fileKey),
+      searchCache: this.codeCollabV2Service.getSharedSearchCache(),
     });
     if (config.encryptedWorkspace) {
       this.encryptedCodeCollabReader = this.diffBlobReader;
@@ -4789,6 +4792,9 @@ export class MessageHandler {
             await this.codeCollabV2Service.openTurnDiff(request),
           initCodeCollabDirectory: async (request) =>
             await this.codeCollabV2Service.initDirectory(request),
+          searchCodeCollabFiles: async (request) => await this.diffBlobReader.searchFiles(request),
+          listCodeCollabDirectory: async (request) => await this.diffBlobReader.listDir(request),
+          checkCodeCollabPaths: async (request) => await this.diffBlobReader.checkPaths(request),
           getCodeCollabLspDefinition: async (request) => await codeReader.lspDefinition(request),
           getCodeCollabLspReferences: async (request) => await codeReader.lspReferences(request),
           controlIosSimulator: async ({ proof, responseKey, ...request }) =>
@@ -6894,6 +6900,33 @@ export class MessageHandler {
     }
   }
 
+  private appendPendingCodeCollabTurnDiffEvent(
+    key: string,
+    event: CodeCollabV2PendingDiffStoreEvent
+  ): void {
+    // Fold repeated edits to the same path incrementally during a turn so a loop of
+    // 30 edits to a large file retains 1 merged pair instead of 30 full copies in RAM.
+    const existing = this.codeCollabV2TurnDiffs.get(key);
+    if (!existing) {
+      this.codeCollabV2TurnDiffs.set(key, [event]);
+      return;
+    }
+    const priorIndex = existing.findIndex((item) => item.path === event.path);
+    if (priorIndex < 0) {
+      existing.push(event);
+      return;
+    }
+    const prior = existing[priorIndex]!;
+    const shouldReplaceOldText =
+      prior.oldTextEvidence === 'standard-null' && event.oldTextEvidence === 'strong';
+    existing[priorIndex] = {
+      path: event.path,
+      oldText: shouldReplaceOldText ? event.oldText : prior.oldText,
+      newText: event.newText,
+      oldTextEvidence: shouldReplaceOldText ? event.oldTextEvidence : prior.oldTextEvidence,
+    };
+  }
+
   private async collectCodeCollabStandardDiffs(
     sessionId: SessionId,
     turnId: string,
@@ -6913,7 +6946,6 @@ export class MessageHandler {
       return;
     }
     const key = this.codeCollabTurnDiffKey(sessionId, turnId);
-    const existing = this.codeCollabV2TurnDiffs.get(key) ?? [];
     for (const diff of diffs) {
       const event = await pendingEventFromStandardDiffEvidence({
         workspaceRoot: resolved.workspaceRoot,
@@ -6921,11 +6953,8 @@ export class MessageHandler {
         diff,
       });
       if (event) {
-        existing.push(event);
+        this.appendPendingCodeCollabTurnDiffEvent(key, event);
       }
-    }
-    if (existing.length > 0) {
-      this.codeCollabV2TurnDiffs.set(key, existing);
     }
   }
 
@@ -6951,9 +6980,7 @@ export class MessageHandler {
     // loss because this event is delivered only once.
     const event = pendingEventFromWriteTextFileEvidence(evidence);
     const key = this.codeCollabTurnDiffKey(sessionId, turnId);
-    const existing = this.codeCollabV2TurnDiffs.get(key) ?? [];
-    existing.push(event);
-    this.codeCollabV2TurnDiffs.set(key, existing);
+    this.appendPendingCodeCollabTurnDiffEvent(key, event);
   }
 
   private collectCodeCollabEditEvidence(
@@ -6993,25 +7020,67 @@ export class MessageHandler {
         coveredRelativePaths.add(resolved.relativePath);
       }
     }
-    // Dedup edits per path; the converter reads the file's final on-disk state, so the last
-    // edit to a path in the turn subsumes earlier ones.
-    const latestEditByPath = new Map<string, AcpAgentEditEvidence>();
+    // Dedup edits per canonical workspace path; the converter reads the file's final
+    // on-disk state, so the last edit to a path in the turn subsumes earlier ones.
+    const latestEditByRelativePath = new Map<
+      string,
+      {
+        readonly edit: AcpAgentEditEvidence;
+        readonly resolved: { readonly absolutePath: string; readonly relativePath: string };
+      }
+    >();
     for (const edit of editEvidence) {
-      latestEditByPath.set(edit.path, edit);
-    }
-    const gapEvents: CodeCollabV2PendingDiffStoreEvent[] = [];
-    for (const edit of latestEditByPath.values()) {
-      signal?.throwIfAborted();
       const resolved = resolveCodeCollabV2EvidencePath(workspaceRoot, edit.path, fileRoots);
       if (!resolved || coveredRelativePaths.has(resolved.relativePath)) {
         continue;
       }
+      latestEditByRelativePath.set(resolved.relativePath, { edit, resolved });
+    }
+    const gapEvents: CodeCollabV2PendingDiffStoreEvent[] = [];
+    for (const { edit, resolved } of latestEditByRelativePath.values()) {
+      signal?.throwIfAborted();
       const normalizedEdit = {
         path: edit.path,
         changeType: edit.changeType,
         contentOldText: edit.contentOldText,
         oldString: edit.oldString,
         newString: edit.newString,
+      };
+      // Cache the disk read for this path so falling back from direct evidence to
+      // `getLatestText` does not read the entire file a second time.
+      let cachedDiskRead: Promise<string | null> | undefined;
+      const readCurrentTextOnce = async (absolutePath: string): Promise<string | null> => {
+        if (!cachedDiskRead) {
+          cachedDiskRead = (async () => {
+            let handle: fs.promises.FileHandle | undefined;
+            try {
+              handle = await fs.promises.open(absolutePath, 'r');
+              const stat = await handle.stat();
+              if (!stat.isFile() || stat.size > CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes) {
+                return null;
+              }
+              const bytes = await handle.readFile();
+              if (bytes.byteLength > CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes) {
+                return null;
+              }
+              const sniffEnd = Math.min(bytes.byteLength, 8 * 1024);
+              if (bytes.subarray(0, sniffEnd).includes(0)) {
+                return null;
+              }
+              return bytes.toString('utf8');
+            } catch (error) {
+              const code =
+                typeof error === 'object' && error !== null && 'code' in error
+                  ? (error as { readonly code?: unknown }).code
+                  : undefined;
+              if (code === 'ENOENT' || code === 'EISDIR') return null;
+              throw error;
+            } finally {
+              await handle?.close().catch(() => undefined);
+            }
+          })();
+        }
+        return cachedDiskRead;
       };
       const hasDirectOldEvidence =
         typeof edit.contentOldText === 'string' ||
@@ -7023,6 +7092,7 @@ export class MessageHandler {
             fileRoots,
             edit: normalizedEdit,
             latestText,
+            readCurrentText: readCurrentTextOnce,
           })
         : null;
       if (!event) {
@@ -7037,6 +7107,7 @@ export class MessageHandler {
           fileRoots,
           edit: normalizedEdit,
           latestText,
+          readCurrentText: readCurrentTextOnce,
         });
       }
       signal?.throwIfAborted();
@@ -9641,6 +9712,15 @@ export class MessageHandler {
       case 'code-collab/init-directory':
         await assertOwner(request.params.sessionId as SessionId);
         return await this.codeCollabV2Service.initDirectory(request.params);
+      case 'code-collab/search-files':
+        await assertOwner(request.params.sessionId as SessionId);
+        return await this.diffBlobReader.searchFiles(request.params);
+      case 'code-collab/list-dir':
+        await assertOwner(request.params.sessionId as SessionId);
+        return await this.diffBlobReader.listDir(request.params);
+      case 'code-collab/check-paths':
+        await assertOwner(request.params.sessionId as SessionId);
+        return await this.diffBlobReader.checkPaths(request.params);
       case 'code-collab/lsp-definition':
         await assertOwner(request.params.sessionId as SessionId);
         return await this.codeCollabV2Service.lspDefinition(request.params);
@@ -9830,8 +9910,19 @@ export class MessageHandler {
           localProjectId: request.params.localProjectId as LocalProjectId,
           requestedByUserId: request.params.requestedByUserId,
         });
-      // Encrypted ingress serves these through `readEncryptedMachineRequest`.
       case 'file/list-dir':
+        await assertOwner(request.params.sessionId as SessionId);
+        return await listSessionDirectory(
+          {
+            resolveWorkspace: this.resolveFilePreviewWorkspace,
+            listDirectory: async (rootPath, relativePath, limit) =>
+              await this.localProjectControlService.listProjectDirectory(rootPath, relativePath, {
+                limit,
+              }),
+          },
+          request.params
+        );
+      // Encrypted ingress serves these through `readEncryptedMachineRequest`.
       case 'session/withdraw-input':
       case 'local-project/control':
       case 'machine/acp-binary-install':
@@ -13819,9 +13910,13 @@ export class MessageHandler {
       return {
         ok: true,
         type: 'local-project/read-file',
-        result: this.localProjectControlService.readProjectFile(rootPath, request.relativePath, {
-          maxBytes: request.maxBytes,
-        }),
+        result: await this.localProjectControlService.readProjectFileAsync(
+          rootPath,
+          request.relativePath,
+          {
+            maxBytes: request.maxBytes,
+          }
+        ),
       };
     } catch (error) {
       return this.toLocalProjectControlError(

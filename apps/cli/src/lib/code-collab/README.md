@@ -67,6 +67,13 @@ See the [decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-21-c
   `workspace-watch-worker-core.ts` — Fleet-level best-effort invalidation: the
   coordinator shares one child and one recursive watcher per canonical root, and
   the child core owns the native `fs.watch` handles.
+- `git-batch-reader.ts` — batched Git base-blob reads (`git ls-tree -r -l -z` + bounded
+  `git cat-file --batch`) used by `openDiffManifest` and `openAllChangesDiff` to avoid
+  per-file Git process spawns.
+- `workspace-file-query.ts` — capability-gated pure-read on-demand query helpers
+  (`WorkspaceFileSearchCache`, `listWorkspaceDirectoryOnDemand`,
+  `checkWorkspacePathsOnDemand`) backing `code-collab/search-files`,
+  `code-collab/list-dir`, and `code-collab/check-paths`.
 - `code-collab-v2-service.test.ts` — path validation, digest conflicts, refresh
   behavior, compression limits, shared state publishing, current diff opening, and
   unsupported LSP responses.
