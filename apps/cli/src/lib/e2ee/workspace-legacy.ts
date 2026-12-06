@@ -3198,6 +3198,12 @@ async function openWorkspaceOwned(
           })),
     refresh: () => refreshInBackground(),
     attachNativeEngine,
+    settleRejectedMachineAccess: async () => {
+      opened.executionAuthorization.invalidate();
+      clearAuthorityCheck();
+      await refreshInBackground();
+      await removalReceipt;
+    },
     /** Actual terminal cleanup receipt; owner close itself never waits for its caller. */
     removalCleanup: () => removalReceipt ?? Promise.resolve(),
     close,
