@@ -1754,6 +1754,41 @@ describe('session command helpers', () => {
     expect(upsertDocMeta).not.toHaveBeenCalledWith(parentRoomId, expect.anything());
   });
 
+  it('preserves prior human unread state and read receipts on delegated quiet activity updates', async () => {
+    const parentId = 'parent-session' as SessionId;
+    const childId = 'child-session' as SessionId;
+    const parentRoomId = getSessionRoomId(parentId);
+    const childRoomId = getSessionRoomId(childId);
+    const metaByRoom = new Map<string, Partial<SessionMeta>>([
+      [childRoomId, { parentSessionId: parentId, lastMessageAt: 1_000, lastReadAt: 500 }],
+      [parentRoomId, { lastMessageAt: 1_000, lastReadAt: 500 }],
+    ]);
+
+    await updateSessionActivityTimestamps(
+      {
+        repo: {
+          getDocMeta: vi.fn(async (roomId: string) => ({ meta: metaByRoom.get(roomId) })),
+          upsertDocMeta: vi.fn(async (roomId: string, patch: Partial<SessionMeta>) => {
+            metaByRoom.set(roomId, { ...metaByRoom.get(roomId), ...patch });
+          }),
+        },
+      },
+      childId,
+      { skipReadReceipt: true, alertUser: false }
+    );
+
+    expect(metaByRoom.get(childRoomId)).toMatchObject({
+      unreadMessageAt: 1_000,
+      lastReadAt: 500,
+    });
+    expect(metaByRoom.get(childRoomId)?.lastMessageAt).toBeGreaterThan(1_000);
+    expect(metaByRoom.get(parentRoomId)).toMatchObject({
+      unreadMessageAt: 1_000,
+      lastReadAt: 500,
+    });
+    expect(metaByRoom.get(parentRoomId)?.lastMessageAt).toBeGreaterThan(1_000);
+  });
+
   it('builds transcript entries from visible user and assistant content only', () => {
     expect(
       toSessionTranscriptEntries([

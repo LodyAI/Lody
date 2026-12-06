@@ -1,6 +1,9 @@
 import type { SessionMeta } from '@lody/shared';
-import { resolveSidebarLogicalParentRowId } from '@/components/sessions/session-list-rows';
-import { buildOpenedBySessionTree, type OpenedBySessionTreeNode } from './session-opened-by-tree';
+import {
+  buildOpenedBySessionTree,
+  resolveSidebarLogicalParentRowId,
+  type OpenedBySessionTreeNode,
+} from './session-opened-by-tree';
 
 export function buildArchivedSessionTree(
   sessions: readonly SessionMeta[]

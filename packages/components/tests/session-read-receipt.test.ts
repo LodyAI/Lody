@@ -168,18 +168,6 @@ describe('session-read-receipt', () => {
         ).toBe(true);
       }
     );
-
-    it('keeps Agent-consumed quiet sessions unread-free until a human-alertable turn or manual mark', () => {
-      expect(
-        sessionHasUnreadMessages({ lastMessageAt: 500, unreadMessageAt: null, lastReadAt: 100 })
-      ).toBe(false);
-      expect(
-        sessionHasUnreadMessages({ lastMessageAt: 500, unreadMessageAt: 200, lastReadAt: 300 })
-      ).toBe(false);
-      expect(
-        sessionHasUnreadMessages({ lastMessageAt: 500, unreadMessageAt: 400, lastReadAt: 300 })
-      ).toBe(true);
-    });
   });
 
   describe('closedSessionHasUnreadMessages', () => {

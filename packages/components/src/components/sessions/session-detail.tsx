@@ -111,10 +111,7 @@ import {
   RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
-import {
-  ParentConversationPickerDialog,
-  type ParentConversationPickerTarget,
-} from '@/components/sessions/parent-conversation-picker-dialog';
+import { useOpenParentConversationPicker } from '@/components/sessions/parent-conversation-picker-dialog';
 import { ChatShareImageDialog } from '@/components/sessions/chat-share-image-dialog';
 import {
   DraftSessionChatInterface,
@@ -3291,8 +3288,7 @@ const SessionDetail = ({
   const [renameDialogTarget, setRenameDialogTarget] = useState<RenameSessionDialogTarget | null>(
     null
   );
-  const [parentPickerTarget, setParentPickerTarget] =
-    useState<ParentConversationPickerTarget | null>(null);
+  const openParentPicker = useOpenParentConversationPicker();
 
   // Share-as-image preview target: the selected tab's session plus the plain-text
   // conversation snapshot pulled from its chat surface when the menu item fires.
@@ -6581,10 +6577,9 @@ const SessionDetail = ({
           ? t('sessions.contextMenu.changeParentConversation', 'Change parent conversation…')
           : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…'),
         onClick: () => {
-          setParentPickerTarget({
+          openParentPicker({
             sessionId: activeTabSession.id,
             sessionTitle: activeTabSession.title ?? '',
-            currentParentId,
           });
         },
       });
@@ -7276,11 +7271,6 @@ const SessionDetail = ({
           <RenameSessionDialog
             target={renameDialogTarget}
             onClose={() => setRenameDialogTarget(null)}
-          />
-          <ParentConversationPickerDialog
-            target={parentPickerTarget}
-            onClose={() => setParentPickerTarget(null)}
-            onSelectParent={setSessionParentConversation}
           />
           <ChatShareImageDialog
             open={shareImageTarget != null}

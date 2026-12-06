@@ -700,7 +700,6 @@ export function SessionRowStatusIndicator({
   prMergePhase,
   prMergeLabel,
   statusLabel,
-  foldedChildrenLabel,
 }: {
   isWaitingPermission?: boolean;
   /** Something Lody ran for this session stopped and needs the person (Auto delivery). */
@@ -719,11 +718,10 @@ export function SessionRowStatusIndicator({
   prMergeLabel?: string;
   /** Fallback accessible label & hover title (e.g. folded children summary). */
   statusLabel?: string;
-  /** Summary of hidden child activity when this opener row is folded. */
-  foldedChildrenLabel?: string;
 }) {
   let icon: ReactNode = null;
   let label: string | undefined;
+  let showingFailedTurn = false;
 
   if (sendState === 'failed') {
     icon = <CircleAlert {...stylex.props(rowParts.destructiveGlyph)} strokeWidth={2.25} />;
@@ -757,6 +755,7 @@ export function SessionRowStatusIndicator({
   } else if (hasFailedTurn === true) {
     icon = <CircleAlert {...stylex.props(rowParts.destructiveGlyph)} strokeWidth={2.25} />;
     label = statusLabel;
+    showingFailedTurn = true;
   } else if (hasUnreadMessages === true) {
     icon = <WorkingStatusMark working={false} unread={true} {...stylex.props(rowParts.primary)} />;
     label = statusLabel;
@@ -769,8 +768,7 @@ export function SessionRowStatusIndicator({
       data-session-row-indicator=""
       data-session-send-state={sendState ?? undefined}
       data-session-pr-merge-phase={prMergePhase ?? undefined}
-      data-session-failed-turn={hasFailedTurn === true && isWorking !== true ? '' : undefined}
-      data-folded-children-activity={foldedChildrenLabel ?? undefined}
+      data-session-failed-turn={showingFailedTurn ? '' : undefined}
       role={label ? 'img' : undefined}
       aria-label={label}
       title={label}
@@ -1368,38 +1366,42 @@ export function SidebarRowEndSlot({
   fadeClassName?: string;
 }) {
   const foldedDescription = useSidebarGroupActivityDescription(foldedChildrenActivity);
-  const foldedWaiting = (foldedChildrenActivity?.waiting ?? 0) > 0;
-  const foldedWorking = (foldedChildrenActivity?.working ?? 0) > 0;
-  const foldedFailedTurn = (foldedChildrenActivity?.failedTurn ?? 0) > 0;
-  const foldedUnread = (foldedChildrenActivity?.unread ?? 0) > 0;
-  const foldedSendState: SessionSendState | null = foldedChildrenActivity?.failed
-    ? 'failed'
-    : foldedChildrenActivity?.sending
-      ? 'sending'
-      : null;
+  const foldedFlags = sidebarGroupActivityToStatusFlags(foldedChildrenActivity);
 
-  const effectiveWaiting = isWaitingPermission === true || foldedWaiting;
-  const effectiveWorking = isWorking === true || foldedWorking;
-  const effectiveFailedTurn = hasFailedTurn === true || foldedFailedTurn;
-  const effectiveUnread = hasUnreadMessages === true || foldedUnread;
+  const effectiveWaiting = isWaitingPermission === true || foldedFlags.isWaitingPermission;
+  const effectiveWorking = isWorking === true || foldedFlags.isWorking;
+  const effectiveFailedTurn = hasFailedTurn === true || foldedFlags.hasFailedTurn;
+  const effectiveUnread = hasUnreadMessages === true || foldedFlags.hasUnreadMessages;
 
   // The end slot outlives the status mark, so the hand-over hold lives here.
-  const drawWorking =
-    useWorkingHandOver(effectiveWorking, effectiveUnread && !effectiveFailedTurn) &&
-    (effectiveWorking || !effectiveFailedTurn);
+  const drawWorking = useWorkingHandOver(effectiveWorking, effectiveUnread, effectiveFailedTurn);
   const sendStatus = useAtomValue(sessionSendStatusAtomFamily(sessionId ?? ''));
   const prMergeStatus = useAtomValue(sessionPrMergeStatusAtomFamily(sessionId ?? ''));
   const shortcut = useSidebarRowShortcut(sessionId);
   const sendLabel = useSessionSendLabel(sendStatus);
   const prMergeLabel = useSessionPrMergeLabel(prMergeStatus);
   const effectiveSendState: SessionSendState | null =
-    sendStatus?.state === 'failed' || foldedSendState === 'failed'
+    sendStatus?.state === 'failed' || foldedFlags.sendState === 'failed'
       ? 'failed'
-      : (sendStatus?.state ?? foldedSendState);
+      : (sendStatus?.state ?? foldedFlags.sendState);
   const activePrMergePhase =
     prMergeStatus?.phase === 'merging' || prMergeStatus?.phase === 'failed'
       ? prMergeStatus.phase
       : null;
+  // Only attribute the indicator's hover/aria label to folded children when their
+  // winning priority matches or outranks the parent's own mark.
+  const ownPriority = sessionRowStatusPriority({
+    isWaitingPermission,
+    isWorking,
+    hasFailedTurn,
+    hasUnreadMessages,
+    sendState: sendStatus?.state ?? null,
+  });
+  const foldedPriority = sessionRowStatusPriority(foldedFlags);
+  const statusLabel =
+    foldedDescription && foldedPriority > 0 && foldedPriority >= ownPriority
+      ? foldedDescription
+      : undefined;
   const showStatus =
     !shortcut &&
     hasSessionRowStatus({
@@ -1429,8 +1431,7 @@ export function SidebarRowEndSlot({
       sendLabel={sendLabel}
       prMergePhase={activePrMergePhase}
       prMergeLabel={prMergeLabel}
-      statusLabel={foldedDescription ?? undefined}
-      foldedChildrenLabel={foldedDescription ?? undefined}
+      statusLabel={statusLabel}
     />
   ) : prMergeStatus?.phase === 'merged' ? (
     <SessionPrIcon compact prStatus="merged" />
@@ -1526,26 +1527,65 @@ export const EMPTY_SIDEBAR_GROUP_ACTIVITY: SidebarGroupActivity = Object.freeze(
   unread: 0,
 });
 
-/**
- * Joins each row with the local send state of its session. Group summaries take
- * the progress-free `sessionSendStatesAtom` map, so a layout-level group
- * re-renders on send start, failure and completion, never on upload progress.
- */
-export function withSessionSendStates<Row extends SessionRowStatusFlags>(
-  rows: Iterable<Row>,
-  getSessionId: (row: Row) => string,
-  sendStates: Readonly<Record<string, SessionSendState>>
-): Row[] {
-  const joined: Row[] = [];
-  for (const row of rows) {
-    const sendState = sendStates[getSessionId(row)];
-    joined.push(sendState ? { ...row, sendState } : row);
-  }
-  return joined;
+export type ResolvedSessionRowStatusFlags = {
+  isWaitingPermission: boolean;
+  isWorking: boolean;
+  hasFailedTurn: boolean;
+  hasUnreadMessages: boolean;
+  sendState: SessionSendState | null;
+};
+
+/** Single authoritative conversion from aggregated counts to row status flags. */
+export function sidebarGroupActivityToStatusFlags(
+  activity: SidebarGroupActivity | null | undefined
+): ResolvedSessionRowStatusFlags {
+  return {
+    isWaitingPermission: (activity?.waiting ?? 0) > 0,
+    isWorking: (activity?.working ?? 0) > 0,
+    hasFailedTurn: (activity?.failedTurn ?? 0) > 0,
+    hasUnreadMessages: (activity?.unread ?? 0) > 0,
+    sendState: activity?.failed ? 'failed' : activity?.sending ? 'sending' : null,
+  };
 }
 
-export function summarizeSidebarGroupActivity(
-  rows: Iterable<SessionRowStatusFlags>
+function sessionRowStatusPriority(flags: SessionRowStatusFlags): number {
+  if (flags.sendState === 'failed') return 6;
+  if (flags.isWaitingPermission) return 5;
+  if (flags.isWorking) return 4;
+  if (flags.sendState === 'sending') return 3;
+  if (flags.hasFailedTurn) return 2;
+  if (flags.hasUnreadMessages) return 1;
+  return 0;
+}
+
+export function mergeSidebarGroupActivities(
+  ...activities: ReadonlyArray<SidebarGroupActivity | null | undefined>
+): SidebarGroupActivity {
+  let failed = 0;
+  let waiting = 0;
+  let working = 0;
+  let sending = 0;
+  let failedTurn = 0;
+  let unread = 0;
+  for (const activity of activities) {
+    if (!activity) continue;
+    failed += activity.failed;
+    waiting += activity.waiting;
+    working += activity.working;
+    sending += activity.sending;
+    failedTurn += activity.failedTurn;
+    unread += activity.unread;
+  }
+  if (!failed && !waiting && !working && !sending && !failedTurn && !unread) {
+    return EMPTY_SIDEBAR_GROUP_ACTIVITY;
+  }
+  return { failed, waiting, working, sending, failedTurn, unread };
+}
+
+export function summarizeSidebarGroupActivity<Row extends SessionRowStatusFlags>(
+  rows: Iterable<Row>,
+  sendStates?: Readonly<Record<string, SessionSendState>>,
+  getSessionId?: (row: Row) => string
 ): SidebarGroupActivity {
   let failed = 0;
   let waiting = 0;
@@ -1554,10 +1594,12 @@ export function summarizeSidebarGroupActivity(
   let failedTurn = 0;
   let unread = 0;
   for (const row of rows) {
-    if (row.sendState === 'failed') failed += 1;
+    const sendState =
+      sendStates && getSessionId ? (sendStates[getSessionId(row)] ?? row.sendState) : row.sendState;
+    if (sendState === 'failed') failed += 1;
     else if (row.isWaitingPermission) waiting += 1;
     else if (row.isWorking) working += 1;
-    else if (row.sendState === 'sending') sending += 1;
+    else if (sendState === 'sending') sending += 1;
     else if (row.hasFailedTurn) failedTurn += 1;
     else if (row.hasUnreadMessages) unread += 1;
   }
@@ -1565,6 +1607,35 @@ export function summarizeSidebarGroupActivity(
     return EMPTY_SIDEBAR_GROUP_ACTIVITY;
   }
   return { failed, waiting, working, sending, failedTurn, unread };
+}
+
+/**
+ * Summarizes hidden children for every collapsed opener node in a tree into a
+ * memoizable map (`openerId -> SidebarGroupActivity`) without allocating fresh
+ * objects during per-row render (preserving `React.memo` on row components).
+ */
+export function buildFoldedChildrenActivityMap<
+  Item,
+  Row extends SessionRowStatusFlags = SessionRowStatusFlags,
+>(
+  nodes: ReadonlyArray<{ id: string; expanded: boolean; collapsedChildren?: readonly Item[] }>,
+  toRow: (item: Item) => Row,
+  sendStates?: Readonly<Record<string, SessionSendState>>,
+  getSessionId?: (row: Row) => string
+): Map<string, SidebarGroupActivity> {
+  const result = new Map<string, SidebarGroupActivity>();
+  for (const node of nodes) {
+    if (node.expanded || !node.collapsedChildren?.length) continue;
+    const summary = summarizeSidebarGroupActivity(
+      node.collapsedChildren.map(toRow),
+      sendStates,
+      getSessionId
+    );
+    if (hasSidebarGroupActivity(summary)) {
+      result.set(node.id, summary);
+    }
+  }
+  return result;
 }
 
 export function hasSidebarGroupActivity(activity: SidebarGroupActivity | null | undefined) {
@@ -1640,18 +1711,9 @@ export function SidebarGroupActivityMark({
   describe?: boolean;
 }) {
   const description = useSidebarGroupActivityDescription(activity);
-  const isWaitingPermission = (activity?.waiting ?? 0) > 0;
-  const hasFailedTurn = (activity?.failedTurn ?? 0) > 0;
-  const hasUnreadMessages = (activity?.unread ?? 0) > 0;
-  const isWorking = (activity?.working ?? 0) > 0;
-  const drawWorking =
-    useWorkingHandOver(isWorking, hasUnreadMessages && !hasFailedTurn) &&
-    (isWorking || !hasFailedTurn);
-  const sendState: SessionSendState | null = activity?.failed
-    ? 'failed'
-    : activity?.sending
-      ? 'sending'
-      : null;
+  const { isWaitingPermission, isWorking, hasFailedTurn, hasUnreadMessages, sendState } =
+    sidebarGroupActivityToStatusFlags(activity);
+  const drawWorking = useWorkingHandOver(isWorking, hasUnreadMessages, hasFailedTurn);
   const hasStatus = hasSessionRowStatus({
     isWaitingPermission,
     isWorking: drawWorking,

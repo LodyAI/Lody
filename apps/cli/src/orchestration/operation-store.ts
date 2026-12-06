@@ -225,13 +225,11 @@ const boundCompletionFreeText = (
           error: boundError(item.error),
         };
       }
-      if (item.status === 'succeeded' && item.output) {
-        const rebounded = item.assistantTurnId
-          ? reboundOutputPreview(item.output, maxBytesPerText, {
-              sessionId: item.target.sessionId,
-              turnId: item.assistantTurnId,
-            })
-          : undefined;
+      if (item.status === 'succeeded' && !item.standalone && item.output) {
+        const rebounded = reboundOutputPreview(item.output, maxBytesPerText, {
+          sessionId: item.target.sessionId,
+          turnId: item.assistantTurnId,
+        });
         if (rebounded) {
           omittedBytes +=
             Buffer.byteLength(item.output.text, 'utf8') - Buffer.byteLength(rebounded.text, 'utf8');
@@ -852,13 +850,29 @@ export class LodyOperationStore {
 
       if (!durableCompletion) throw new Error('Finished Operation is missing its completion.');
       if (current.state === 'active') {
-        this.db
-          .prepare(
-            `UPDATE operations
-             SET state = 'finished', completion_json = ?, finished_at = ?
-             WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
-          )
-          .run(JSON.stringify(terminal), finishedAt, requesterSessionId, operationId);
+        if (terminal.type === 'result') {
+          this.db
+            .prepare(
+              `UPDATE operations
+               SET state = 'finished', items_json = ?, completion_json = ?, finished_at = ?
+               WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+            )
+            .run(
+              JSON.stringify(terminal.value.items),
+              JSON.stringify(terminal),
+              finishedAt,
+              requesterSessionId,
+              operationId
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE operations
+               SET state = 'finished', completion_json = ?, finished_at = ?
+               WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+            )
+            .run(JSON.stringify(terminal), finishedAt, requesterSessionId, operationId);
+        }
       }
       this.inbox.indexCompletion({
         ...current,

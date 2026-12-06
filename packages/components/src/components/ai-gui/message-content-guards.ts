@@ -61,11 +61,11 @@ const isOperationItem = (value: unknown): boolean => {
     return value.target !== undefined && typeof value.inputDurable === 'boolean';
   }
   if (value.status === 'succeeded') {
-    return (
-      value.target !== undefined &&
-      (value.assistantTurnId === undefined || typeof value.assistantTurnId === 'string') &&
-      (value.standalone === undefined || value.standalone === true)
-    );
+    if (value.target === undefined) return false;
+    if (value.standalone === true) {
+      return value.assistantTurnId === undefined && value.output === undefined;
+    }
+    return value.standalone === undefined && typeof value.assistantTurnId === 'string';
   }
   if (value.status === 'failed') return isLodyError(value.error);
   return value.status === 'cancelled';

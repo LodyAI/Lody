@@ -42,7 +42,7 @@ export type StatusViewSession = {
   snoozedUntil: number | null;
   settledAt: number | null;
   focusRestoredAt: number | null;
-  /** The row this one nests under: the opener, or the opener Tab's owner. */
+  /** The logical parent row this one nests under (retains JSON field name `openedById` for native parity). */
   openedById: string | null;
   isWorking: boolean;
   isWaitingPermission: boolean;
@@ -73,7 +73,7 @@ export type StatusViewRowTier = 'pinned' | StatusViewTier;
 export type StatusViewRow = {
   id: string;
   tier: StatusViewRowTier;
-  /** Opened-by children rendered under this row. */
+  /** Logical child rows rendered under this row. */
   children: StatusViewRow[];
   /** `max(activityAt, expired snoozedUntil)`. */
   activityAt: number;

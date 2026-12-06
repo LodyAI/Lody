@@ -79,6 +79,7 @@ import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
 import { toast } from '@/lib/toast';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { resolveSidebarRowParentId } from '@/lib/session-opened-by-tree';
 import {
   pinnedDropIndexAt,
   SidebarUpdatedSessionList,
@@ -272,10 +273,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
       let cursor: SidebarUpdatedItem | undefined = item;
       while (cursor && !cursor.isPinned && !seen.has(cursor.id)) {
         seen.add(cursor.id);
-        const parentId: string | null | undefined =
-          cursor.openedByRowSessionId !== undefined
-            ? cursor.openedByRowSessionId
-            : cursor.openedBySessionId;
+        const parentId = resolveSidebarRowParentId(cursor);
         cursor = parentId ? items.get(parentId) : undefined;
       }
       return cursor?.isPinned ? cursor.id : null;

@@ -67,8 +67,8 @@ worker 监督、状态聚合、未读及权限路由、worker 面板和交接行
 ## 证据
 
 客户端入口为 `packages/components/src/hooks/use-session-actions.ts`，CLI 入口为
-`apps/cli/src/commands/session.ts`；MCP 归档调用 CLI。共享归档选择器为
-`packages/shared/src/session-archive-targets.ts`。两端已有的 action/command 测试覆盖行为。
+`apps/cli/src/commands/session.ts`；MCP 归档调用 CLI。共享关系与归档选择器为
+`packages/shared/src/session-relations.ts`。两端已有的 action/command 测试覆盖行为。
 反向导航由 `packages/components/src/lib/session-navigation.ts` 负责。
 
 #569 实现了原本仅按包含关系操作的基线；

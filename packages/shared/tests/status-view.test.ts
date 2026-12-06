@@ -5,10 +5,10 @@ import {
   buildOpenedBySessionTree,
   buildSnoozePresets,
   buildStatusViewLayout,
+  computeActivityWatermarkPatch,
   formatSnoozeCountdown,
   planStatusViewCommand,
   statusViewSessionsFromMetas,
-  statusViewUnread,
   type StatusViewCommand,
   type StatusViewLayout,
   type StatusViewLayoutInput,
@@ -124,73 +124,100 @@ describe('Later countdown and presets', () => {
   });
 });
 
-describe('logical parent and quiet unread behavior in status view', () => {
-  it('suppresses unread when unreadMessageAt is null while still waking on expired snooze', () => {
-    expect(
-      statusViewUnread({ lastMessageAt: NOW, unreadMessageAt: null, lastReadAt: null }, NOW)
-    ).toBe(false);
-    expect(
-      statusViewUnread(
-        {
-          lastMessageAt: NOW,
-          unreadMessageAt: null,
-          lastReadAt: NOW - 1000,
-          snoozedUntil: NOW - 10,
-        },
-        NOW
-      )
-    ).toBe(true);
-    expect(
-      statusViewUnread(
-        { lastMessageAt: NOW, unreadMessageAt: NOW - 500, lastReadAt: NOW - 1000 },
-        NOW
-      )
-    ).toBe(true);
-    expect(
-      statusViewUnread(
-        { lastMessageAt: NOW, unreadMessageAt: NOW - 500, lastReadAt: NOW - 500 },
-        NOW
-      )
-    ).toBe(false);
-    // Legacy metadata without unreadMessageAt still falls back to lastMessageAt.
-    expect(statusViewUnread({ lastMessageAt: NOW, lastReadAt: null }, NOW)).toBe(true);
-  });
-
-  it('uses parentConversationId over openedBySessionId in statusViewSessionsFromMetas and preserves collapsedChildren', () => {
+describe('logical parent, quiet unread, and watermark planning', () => {
+  it('routes quiet unreadMessageAt through buildStatusViewLayout without losing activity or snooze wake', () => {
     const metas: SessionMeta[] = [
       {
-        id: 'root-a' as SessionId,
-        title: 'A',
-        lastMessageAt: NOW,
-        createdAt: '2026-01-01T00:00:00Z',
-      } as SessionMeta,
-      {
-        id: 'root-b' as SessionId,
-        title: 'B',
-        lastMessageAt: NOW,
-        createdAt: '2026-01-01T00:00:00Z',
-      } as SessionMeta,
-      {
-        id: 'detached' as SessionId,
-        title: 'Detached',
-        openedBySessionId: 'root-a' as SessionId,
-        parentConversationId: null,
-        lastMessageAt: NOW,
-        unreadMessageAt: NOW,
-      } as SessionMeta,
-      {
-        id: 'reparented' as SessionId,
-        title: 'Reparented',
-        openedBySessionId: 'root-a' as SessionId,
-        parentConversationId: 'root-b' as SessionId,
+        id: 'quiet',
+        title: 'Quiet',
         lastMessageAt: NOW,
         unreadMessageAt: null,
+        lastReadAt: null,
+      } as unknown as SessionMeta,
+      {
+        id: 'quiet-woken',
+        title: 'Quiet woken',
+        lastMessageAt: NOW - 5_000,
+        unreadMessageAt: null,
+        lastReadAt: NOW - 1_000,
+        snoozedUntil: NOW - 10,
+      } as unknown as SessionMeta,
+      {
+        id: 'human-prior-unread',
+        title: 'Prior human unread',
+        lastMessageAt: NOW,
+        unreadMessageAt: NOW - 500,
+        lastReadAt: NOW - 1_000,
+      } as unknown as SessionMeta,
+      {
+        id: 'legacy-fallback',
+        title: 'Legacy',
+        lastMessageAt: NOW,
+        unreadMessageAt: undefined,
+      } as unknown as SessionMeta,
+    ];
+    const sessions = statusViewSessionsFromMetas(metas);
+    expect('unreadMessageAt' in sessions.find((s) => s.id === 'legacy-fallback')!).toBe(false);
+
+    const layout = buildStatusViewLayout({
+      sessions,
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: NOW,
+    });
+    const byId = new Map(layout.focus.map((row) => [row.id, row]));
+    expect(byId.get('quiet')).toMatchObject({ unread: false, activityAt: NOW });
+    expect(byId.get('quiet-woken')).toMatchObject({ unread: true, woken: true });
+    expect(byId.get('human-prior-unread')).toMatchObject({ unread: true });
+    expect(byId.get('legacy-fallback')).toMatchObject({ unread: true });
+  });
+
+  it('resolves archived/tab logical ancestors in statusViewSessionsFromMetas and collects collapsed grandchildren', () => {
+    const metas: SessionMeta[] = [
+      { id: 'root-a' as SessionId, title: 'A', lastMessageAt: NOW } as SessionMeta,
+      { id: 'root-b' as SessionId, title: 'B', lastMessageAt: NOW } as SessionMeta,
+      {
+        id: 'root-b-tab' as SessionId,
+        parentSessionId: 'root-b' as SessionId,
+        lastMessageAt: NOW,
+      } as SessionMeta,
+      {
+        id: 'archived-mid' as SessionId,
+        isArchived: true,
+        parentConversationId: 'root-b' as SessionId,
+      } as SessionMeta,
+      {
+        id: 'archived-detached' as SessionId,
+        isArchived: true,
+        openedBySessionId: 'root-a' as SessionId,
+        parentConversationId: null,
+      } as SessionMeta,
+      {
+        id: 'via-archived' as SessionId,
+        parentConversationId: 'archived-mid' as SessionId,
+        lastMessageAt: NOW,
+      } as SessionMeta,
+      {
+        id: 'via-archived-detached' as SessionId,
+        parentConversationId: 'archived-detached' as SessionId,
+        lastMessageAt: NOW,
+      } as SessionMeta,
+      {
+        id: 'via-tab' as SessionId,
+        parentConversationId: 'root-b-tab' as SessionId,
+        lastMessageAt: NOW,
+      } as SessionMeta,
+      {
+        id: 'grandchild' as SessionId,
+        parentConversationId: 'via-tab' as SessionId,
+        lastMessageAt: NOW,
       } as SessionMeta,
     ];
     const rows = statusViewSessionsFromMetas(metas);
-    expect(rows.find((r) => r.id === 'detached')?.openedById).toBeNull();
-    expect(rows.find((r) => r.id === 'reparented')?.openedById).toBe('root-b');
-    expect(rows.find((r) => r.id === 'reparented')?.unreadMessageAt).toBeNull();
+    expect(rows.find((r) => r.id === 'via-archived')?.openedById).toBe('root-b');
+    expect(rows.find((r) => r.id === 'via-archived-detached')?.openedById).toBeNull();
+    expect(rows.find((r) => r.id === 'via-tab')?.openedById).toBe('root-b');
 
     const tree = buildOpenedBySessionTree(rows, {
       getId: (r) => r.id,
@@ -199,7 +226,46 @@ describe('logical parent and quiet unread behavior in status view', () => {
     });
     const rootBNode = tree.find((node) => node.id === 'root-b');
     expect(rootBNode?.expanded).toBe(false);
-    expect(rootBNode?.collapsedChildren?.map((c) => c.id)).toEqual(['reparented']);
-    expect(tree.some((node) => node.id === 'reparented')).toBe(false);
+    if (rootBNode && !rootBNode.expanded) {
+      expect(rootBNode.collapsedChildren.map((c) => c.id)).toEqual([
+        'via-archived',
+        'via-tab',
+        'grandchild',
+      ]);
+    }
+    const rootANode = tree.find((node) => node.id === 'root-a');
+    expect(rootANode?.expanded).toBe(true);
+    expect(rootANode?.collapsedChildren).toBeUndefined();
+  });
+
+  it('computes monotonic activity/unread/settle watermarks without clobbering newer activity or future snoozes', () => {
+    expect(
+      computeActivityWatermarkPatch({ lastMessageAt: 1_000 }, 2_000, { alertUser: false })
+    ).toEqual({ lastMessageAt: 2_000, unreadMessageAt: 1_000 });
+    expect(
+      computeActivityWatermarkPatch({ lastMessageAt: 2_000, unreadMessageAt: null }, 3_000, {
+        alertUser: true,
+      })
+    ).toEqual({ lastMessageAt: 3_000, unreadMessageAt: 3_000 });
+    // Clock skew where settle wrote 5_000 before turn completed at 4_100 must never lower settledAt.
+    expect(
+      computeActivityWatermarkPatch({ lastMessageAt: 4_000, settledAt: 5_000 }, 4_100, {
+        alertUser: false,
+        settleIfLatest: true,
+      })
+    ).toEqual({ lastMessageAt: 4_100, unreadMessageAt: 4_000 });
+    // Newer activity or a future snooze blocks stale completion from re-settling or wiping snoozedUntil.
+    expect(
+      computeActivityWatermarkPatch({ lastMessageAt: 6_000, snoozedUntil: 9_000 }, 5_000, {
+        alertUser: false,
+        settleIfLatest: true,
+      })
+    ).toEqual({});
+    expect(
+      computeActivityWatermarkPatch({ lastMessageAt: 4_000, snoozedUntil: 9_000 }, 5_000, {
+        alertUser: false,
+        settleIfLatest: true,
+      })
+    ).toEqual({ lastMessageAt: 5_000, unreadMessageAt: 4_000 });
   });
 });

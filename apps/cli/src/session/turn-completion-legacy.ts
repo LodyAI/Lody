@@ -25,7 +25,7 @@ export const awaitNativeWorkSettlementLegacy = (
 export const publishTurnCompletionLegacy = (options: {
   completedAt: number;
   alertUser?: boolean;
-  settleOnCompletion?: boolean;
+  shouldSettleOnCompletion?: () => boolean;
   sessionDoc: SessionDocument;
   workspaceDocument: Pick<LoroDocumentManager, 'getRemoteStreamsGeneration'> &
     Partial<Pick<LoroDocumentManager, 'getOrCreateSessionDoc' | 'isSessionDocCleaning' | 'repo'>>;
@@ -100,14 +100,8 @@ export const publishTurnCompletionLegacy = (options: {
           if (!targetDoc) return;
           await targetDoc.setLastMessageAt(options.completedAt, {
             alertUser: options.alertUser,
+            settleIfLatest: options.shouldSettleOnCompletion?.() === true,
           });
-          if (options.settleOnCompletion && workspaceDocument.repo?.upsertDocMeta) {
-            const roomId = targetDoc.roomId || getSessionRoomId(targetDoc.sessionId);
-            await workspaceDocument.repo.upsertDocMeta(roomId, {
-              settledAt: options.completedAt,
-              snoozedUntil: undefined,
-            });
-          }
         }),
         notify: fromPromise(() => {
           if (!currentDoc) return Promise.resolve();

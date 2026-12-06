@@ -37,10 +37,14 @@ route so "Go to Opener Session" and the conversation's "Opened by" entry keep la
 exact Tab that created the Session even after detachment or reparenting.
 
 Manually collapsed opener rows aggregate the highest-priority status of their hidden children
-(`Waiting > Working > Failed > Unread`) into the parent row's single trailing status mark via
-`SidebarRowEndSlot`'s `foldedChildrenActivity`, matching `SidebarGroupActivityMark` without
-inline count badges. Changing a root conversation's parent uses row/header menus and the
-searchable `ParentConversationPickerDialog` (sidebar drag-to-reparent is deferred).
+(`sendFailed > waiting > working > sending > failedTurn > unread`) into the parent row's single
+trailing status mark via memoized `buildFoldedChildrenActivityMap` and
+`sidebarGroupActivityToStatusFlags` in `SidebarRowEndSlot` (`foldedChildrenActivity`), matching
+`SidebarGroupActivityMark` without inline count badges. Changing a root conversation's parent
+opens the workspace-singleton `<ParentConversationPickerHost />` (via
+`useOpenParentConversationPicker`, deriving live root parent and candidates from
+`allActiveSessionsAtom`) and runs inline detaches through `detachSessionParentWithToast`
+(sidebar drag-to-reparent is deferred).
 
 The resolver needs `allActiveSessions` because that is the only view that still contains
 child Tabs; a list that re-derives the set from its own rows cannot resolve openers that

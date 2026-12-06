@@ -22,13 +22,17 @@ import {
 } from './tool-help';
 import { CATALOG_COLLAPSE_KEY, HELP_SECTION_KEY } from './tool-signature';
 import { resolveSessionPullRequests } from '@lody/shared';
-import { turnNotificationAudience } from '@/lib/notifications/turn-notification-audience';
+import {
+  resolveEffectiveTurnAudience,
+  turnNotificationAudience,
+} from '@/lib/notifications/turn-notification-audience';
 import { registerAgentRoleTools } from './agent-role-tools';
 import { proposeAgentRole } from '@/lib/agent-role-proposal';
 import { batchPage } from '@/orchestration/inbox/batch-page';
 import {
   isSessionCollaborationStopped,
   resolveSessionLogicalParentId,
+  resolveSessionRootConversationId,
   validateSetParentConversation,
 } from '@lody/shared';
 import {
@@ -669,15 +673,43 @@ const SessionCreateLegacyEnvelopeShape = {
     .describe('Wait timeout in seconds, up to one hour.'),
 };
 
+const findCreatePlacementConflict = (value: {
+  standalone?: boolean;
+  parentConversationId?: string | null;
+  useCurrentSessionAsParent?: boolean;
+}): { field: 'standalone' | 'parentConversationId'; message: string } | undefined => {
+  if (value.standalone === true && value.useCurrentSessionAsParent === true) {
+    return {
+      field: 'standalone',
+      message: 'standalone cannot be combined with useCurrentSessionAsParent=true',
+    };
+  }
+  if (value.standalone === true && value.parentConversationId !== undefined) {
+    return {
+      field: 'parentConversationId',
+      message: 'parentConversationId cannot be combined with standalone=true',
+    };
+  }
+  if (value.parentConversationId !== undefined && value.useCurrentSessionAsParent === true) {
+    return {
+      field: 'parentConversationId',
+      message: 'parentConversationId cannot be combined with useCurrentSessionAsParent=true',
+    };
+  }
+  return undefined;
+};
+
 const sessionCreateCommandSchemas = [
   // Parent creation is a distinct schema branch, so clients can discover that
-  // workContext is forbidden before sending a multi-kilobyte prompt.
+  // workContext/standalone/parentConversationId are forbidden before sending a prompt.
   z
     .object({
       ...SessionCreateCommandInputShape,
       ...SessionCreateAsyncEnvelopeShape,
       useCurrentSessionAsParent: z.literal(true),
       workContext: z.never().optional(),
+      standalone: z.never().optional(),
+      parentConversationId: z.never().optional(),
     })
     .strict(),
   z
@@ -694,6 +726,8 @@ const sessionCreateCommandSchemas = [
       ...SessionCreateLegacyEnvelopeShape,
       useCurrentSessionAsParent: z.literal(true),
       workContext: z.never().optional(),
+      standalone: z.never().optional(),
+      parentConversationId: z.never().optional(),
     })
     .strict(),
   z
@@ -702,6 +736,7 @@ const sessionCreateCommandSchemas = [
       ...SessionCreateLegacyEnvelopeShape,
       useCurrentSessionAsParent: z.literal(false).optional(),
       workContext: SessionWorkContextInputSchema.optional(),
+      standalone: z.never().optional(),
     })
     .strict(),
 ] as const;
@@ -789,25 +824,12 @@ const SessionCreateToolInputSchema = z
         path: ['prompt'],
         message: 'Text or attachments are required',
       });
-    if (value.standalone === true && value.useCurrentSessionAsParent === true) {
+    const placementConflict = findCreatePlacementConflict(value);
+    if (placementConflict) {
       ctx.addIssue({
         code: 'custom',
-        path: ['standalone'],
-        message: 'standalone cannot be combined with useCurrentSessionAsParent=true',
-      });
-    }
-    if (value.standalone === true && value.parentConversationId !== undefined) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['parentConversationId'],
-        message: 'parentConversationId cannot be combined with standalone=true',
-      });
-    }
-    if (value.parentConversationId !== undefined && value.useCurrentSessionAsParent === true) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['parentConversationId'],
-        message: 'parentConversationId cannot be combined with useCurrentSessionAsParent=true',
+        path: [placementConflict.field],
+        message: placementConflict.message,
       });
     }
     const result = SessionCreateRuntimeInputSchema.safeParse(value);
@@ -936,6 +958,8 @@ const SessionCreateBatchItemSchema = z.xor([
       ...SessionCreateBatchItemShape,
       useCurrentSessionAsParent: z.literal(true),
       workContext: z.never().optional(),
+      standalone: z.never().optional(),
+      parentConversationId: z.never().optional(),
     })
     .strict(),
   z
@@ -960,6 +984,8 @@ const SessionCreateBatchItemWithInheritedParentSchema = z.xor([
       ...SessionCreateBatchItemShape,
       useCurrentSessionAsParent: z.literal(true).optional(),
       workContext: z.never().optional(),
+      standalone: z.never().optional(),
+      parentConversationId: z.never().optional(),
     })
     .strict(),
 ]);
@@ -1008,6 +1034,8 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
           ...SessionCreateBatchItemShape,
           useCurrentSessionAsParent: z.literal(true),
           workContext: z.never().optional(),
+          standalone: z.never().optional(),
+          parentConversationId: z.never().optional(),
         })
         .strict(),
       items: z
@@ -1079,6 +1107,27 @@ const SessionCreateManyToolInputSchema = z
   })
   .strict()
   .superRefine((value, ctx) => {
+    const defaultsConflict = value.defaults
+      ? findCreatePlacementConflict(value.defaults)
+      : undefined;
+    if (defaultsConflict) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['defaults', defaultsConflict.field],
+        message: defaultsConflict.message,
+      });
+    }
+    value.items.forEach((item, index) => {
+      const merged = { ...(value.defaults ?? {}), ...item };
+      const conflict = findCreatePlacementConflict(merged);
+      if (conflict) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['items', index, conflict.field],
+          message: conflict.message,
+        });
+      }
+    });
     const result = SessionCreateManyRuntimeInputSchema.safeParse(value);
     if (result.success) return;
     for (const issue of result.error.issues) {
@@ -2081,10 +2130,12 @@ const buildMcpCreateOptions = (
     options.useCurrentSessionAsParent = input.useCurrentSessionAsParent;
   }
   if (input.standalone === true) {
-    options.standalone = true;
-    options.parentConversationId = null;
+    options.conversationPlacement = { kind: 'standalone' };
   } else if (input.parentConversationId !== undefined) {
-    options.parentConversationId = input.parentConversationId as SessionId;
+    options.conversationPlacement = {
+      kind: 'subconversation',
+      parentConversationId: input.parentConversationId as SessionId,
+    };
   }
   if (input.wait !== undefined) {
     options.wait = input.wait;
@@ -2487,9 +2538,10 @@ const sessionSummaryForMcp = (
     ? { parentSessionId: session.parentSessionId }
     : session.parentConversationId === null
       ? { parentConversationId: null }
-      : resolveSessionLogicalParentId(session)
-        ? { parentConversationId: resolveSessionLogicalParentId(session) }
-        : {}),
+      : (() => {
+          const logicalParentId = resolveSessionLogicalParentId(session);
+          return logicalParentId ? { parentConversationId: logicalParentId } : {};
+        })()),
   ...(typeof session.settledAt === 'number' && Number.isFinite(session.settledAt)
     ? { settledAt: isoTimestamp(session.settledAt) }
     : {}),
@@ -3222,64 +3274,83 @@ const makeTurnMentions = (
     ? createSessionTurnMentionLookup(manager, sessionId, sourceTurnId)
     : undefined;
 
-const canonicalizeMcpCreateInput = async (
-  input: SessionCreateCommandInput,
-  manager: LoroDocumentManager,
-  auth: AuthContext,
-  workspaceId: WorkspaceId,
-  identity: InvocationIdentity,
-  roleCatalog?: ReadonlyMap<string, AgentRole>,
-  machines?: readonly MachineMeta[],
-  turnMentions?: TurnMentionLookup,
-  ctx?: ReturnType<typeof getSessionContext>
-): Promise<{ input: SessionCreateCommandInput; catalogRole?: AgentRole }> => {
-  let next = input;
-  if (next.standalone === true && next.useCurrentSessionAsParent === true) {
-    throw new LodyOperationStoreError(
-      'COMMAND_REJECTED',
-      'standalone cannot be combined with useCurrentSessionAsParent=true.',
-      false
+const resolveAuthorizedCreateParentConversationId = async (args: {
+  rawParentId: string;
+  manager: LoroDocumentManager;
+  auth: AuthContext;
+  workspace: Awaited<ReturnType<typeof resolveWorkspaceOrThrow>>;
+  identity: InvocationIdentity;
+  ctx: ReturnType<typeof getSessionContext>;
+}): Promise<SessionId> => {
+  const { rawParentId, manager, auth, workspace, identity, ctx } = args;
+  const delegatedRequester = toDelegatedSessionRequester(identity);
+  const resolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
+  const resolvedId = (await resolver.resolve(rawParentId)) as SessionId;
+  let targetMeta = await assertSessionManagementAccess({
+    auth,
+    workspace,
+    manager,
+    sessionId: resolvedId,
+    delegatedRequester,
+  });
+  if (targetMeta.parentSessionId) {
+    const allSessions = await listAliveDocMetas<SessionMeta>(manager, isSessionDocRoomId);
+    const byId = new Map<SessionId, SessionMeta>(
+      allSessions.map((entry) => [entry.meta.id, entry.meta])
     );
-  }
-  if (next.standalone === true && next.parentConversationId !== undefined) {
-    throw new LodyOperationStoreError(
-      'COMMAND_REJECTED',
-      'parentConversationId cannot be combined with standalone=true.',
-      false
-    );
-  }
-  if (next.parentConversationId !== undefined && next.useCurrentSessionAsParent === true) {
-    throw new LodyOperationStoreError(
-      'COMMAND_REJECTED',
-      'parentConversationId cannot be combined with useCurrentSessionAsParent=true.',
-      false
-    );
-  }
-  if (next.parentConversationId !== undefined && ctx) {
-    const resolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
-    const resolvedId = await resolver.resolve(
-      next.parentConversationId === 'current' ? ctx.sessionId : next.parentConversationId
-    );
-    let targetMeta = await readCurrentSessionMeta(manager, resolvedId as SessionId);
-    if (!targetMeta) {
+    const rootId = resolveSessionRootConversationId(targetMeta.id, byId);
+    if (!rootId) {
       throw new LodyOperationStoreError(
         'COMMAND_REJECTED',
         `Parent conversation not found: ${resolvedId}`,
         false
       );
     }
-    if (targetMeta.parentSessionId) {
-      const rootMeta = await readCurrentSessionMeta(manager, targetMeta.parentSessionId);
-      if (rootMeta) targetMeta = rootMeta;
-    }
-    if (targetMeta.isArchived) {
-      throw new LodyOperationStoreError(
-        'COMMAND_REJECTED',
-        'Cannot attach a new conversation under an archived parent conversation.',
-        false
-      );
-    }
-    next = { ...next, parentConversationId: targetMeta.id };
+    targetMeta = await assertSessionManagementAccess({
+      auth,
+      workspace,
+      manager,
+      sessionId: rootId,
+      delegatedRequester,
+    });
+  }
+  if (targetMeta.isArchived) {
+    throw new LodyOperationStoreError(
+      'COMMAND_REJECTED',
+      'Cannot attach a new conversation under an archived parent conversation.',
+      false
+    );
+  }
+  return targetMeta.id;
+};
+
+const canonicalizeMcpCreateInput = async (
+  input: SessionCreateCommandInput,
+  manager: LoroDocumentManager,
+  auth: AuthContext,
+  workspace: Awaited<ReturnType<typeof resolveWorkspaceOrThrow>>,
+  identity: InvocationIdentity,
+  roleCatalog?: ReadonlyMap<string, AgentRole>,
+  machines?: readonly MachineMeta[],
+  turnMentions?: TurnMentionLookup,
+  ctx?: ReturnType<typeof getSessionContext>
+): Promise<{ input: SessionCreateCommandInput; catalogRole?: AgentRole }> => {
+  const workspaceId = workspace.id as WorkspaceId;
+  let next = input;
+  const placementConflict = findCreatePlacementConflict(next);
+  if (placementConflict) {
+    throw new LodyOperationStoreError('COMMAND_REJECTED', `${placementConflict.message}.`, false);
+  }
+  if (next.parentConversationId !== undefined && ctx) {
+    const parentConversationId = await resolveAuthorizedCreateParentConversationId({
+      rawParentId: next.parentConversationId,
+      manager,
+      auth,
+      workspace,
+      identity,
+      ctx,
+    });
+    next = { ...next, parentConversationId };
   }
   if (next.mcpServerIds !== undefined) {
     const mcpIds = await canonicalizeExplicitMcpServerIds(manager, workspaceId, next.mcpServerIds);
@@ -3513,7 +3584,10 @@ const resolveInvokingTurnContext = async (
     }
     if (
       input.turn.role === 'user' &&
-      turnNotificationAudience(input.turn.author, input.turn.inputConfig).kind === 'user'
+      resolveEffectiveTurnAudience({
+        senderAudience: turnNotificationAudience(input.turn.author),
+        inputConfig: input.turn.inputConfig,
+      }).kind === 'user'
     )
       notificationOriginTurnIds.push(source.id);
   }
@@ -4165,7 +4239,7 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       args,
       manager,
       auth,
-      workspace.id as WorkspaceId,
+      workspace,
       invoking.identity,
       roleCatalog,
       machines,
@@ -5144,7 +5218,7 @@ const startSessionCreateManyOperation = async (
             single,
             manager,
             auth,
-            workspace.id as WorkspaceId,
+            workspace,
             invoking.identity,
             roleCatalog,
             machines,
@@ -6421,12 +6495,36 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
             throw new Error(`Session not found: ${ctx.sessionId}`);
           }
           const invoking = await resolveInvokingTurnContext(currentSession, manager, 'dispatch');
-          const roleCatalog = args.agentRoleId
+          const placementConflict = findCreatePlacementConflict(args);
+          if (placementConflict) {
+            throw new LodyOperationStoreError(
+              'COMMAND_REJECTED',
+              `${placementConflict.message}.`,
+              false
+            );
+          }
+          const canonicalArgs =
+            args.parentConversationId !== undefined
+              ? {
+                  ...args,
+                  parentConversationId: await resolveAuthorizedCreateParentConversationId({
+                    rawParentId: args.parentConversationId,
+                    manager,
+                    auth,
+                    workspace,
+                    identity: invoking.identity,
+                    ctx,
+                  }),
+                }
+              : args;
+          const roleCatalog = canonicalArgs.agentRoleId
             ? await loadWorkspaceAgentRoleCatalog(manager, workspace.id as WorkspaceId)
             : undefined;
-          const catalogRole = args.agentRoleId ? roleCatalog?.get(args.agentRoleId) : undefined;
+          const catalogRole = canonicalArgs.agentRoleId
+            ? roleCatalog?.get(canonicalArgs.agentRoleId)
+            : undefined;
           const resolved = resolveMcpSessionCreate(
-            args,
+            canonicalArgs,
             invoking,
             currentSession,
             catalogRole,
@@ -6847,6 +6945,44 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     },
   });
 
+  const withMcpSessionManagementContext = async <T>(
+    reasonPrefix: string,
+    fn: (context: {
+      ctx: ReturnType<typeof getSessionContext>;
+      auth: AuthContext;
+      workspace: Awaited<ReturnType<typeof resolveWorkspaceOrThrow>>;
+      manager: LoroDocumentManager;
+      identity: InvocationIdentity;
+      delegatedRequester: ReturnType<typeof toDelegatedSessionRequester>;
+      sessionResolver: ReturnType<typeof createMcpBoundSessionResolver>;
+      reason: string;
+    }) => Promise<T>,
+    options?: { syncBeforeRead?: boolean }
+  ): Promise<T> => {
+    const ctx = getSessionContext();
+    const auth = getCliAuthContextOrThrow('mcp');
+    const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
+    return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
+      const reason = `${reasonPrefix}:${ctx.sessionId}`;
+      if (options?.syncBeforeRead) {
+        await syncWorkspaceMetaForRead(manager, reason);
+      }
+      const identity = buildInvocationIdentity(await resolveInvokingTurnSource());
+      const delegatedRequester = toDelegatedSessionRequester(identity);
+      const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
+      return await fn({
+        ctx,
+        auth,
+        workspace,
+        manager,
+        identity,
+        delegatedRequester,
+        sessionResolver,
+        reason,
+      });
+    });
+  };
+
   const archiveAction = defineToolAction({
     summary:
       'Archive selected conversations and contained Tabs; independently opened conversations are excluded.',
@@ -6855,49 +6991,46 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     inputSchema: SessionArchiveToolInputSchema,
     run: async (args: SessionArchiveToolInput) => {
       try {
-        const ctx = getSessionContext();
-        const auth = getCliAuthContextOrThrow('mcp');
-        const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-        return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
-          const identity = buildInvocationIdentity(await resolveInvokingTurnSource());
-          const delegatedRequester = toDelegatedSessionRequester(identity);
-          const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
-          const archive = async (rawSessionId: string) => {
-            const sessionId = await sessionResolver.resolve(rawSessionId);
-            try {
-              const archivedChildSessionIds = await runSessionOperationWithSyncedMetadata(
-                manager,
-                sessionId as SessionId,
-                'archive',
-                (targetId) =>
-                  assertSessionManagementAccess({
-                    auth,
-                    workspace,
-                    manager,
-                    sessionId: targetId,
-                    delegatedRequester,
-                  })
-              );
-              return { ok: true as const, sessionId, archivedChildSessionIds };
-            } catch (error) {
-              if (formatMcpErrorMessage(error).includes('already archived')) {
-                return { ok: true as const, sessionId };
+        return await withMcpSessionManagementContext(
+          'mcp.session_archive',
+          async ({ auth, workspace, manager, delegatedRequester, sessionResolver }) => {
+            const archive = async (rawSessionId: string) => {
+              const sessionId = await sessionResolver.resolve(rawSessionId);
+              try {
+                const archivedChildSessionIds = await runSessionOperationWithSyncedMetadata(
+                  manager,
+                  sessionId as SessionId,
+                  'archive',
+                  (targetId) =>
+                    assertSessionManagementAccess({
+                      auth,
+                      workspace,
+                      manager,
+                      sessionId: targetId,
+                      delegatedRequester,
+                    })
+                );
+                return { ok: true as const, sessionId, archivedChildSessionIds };
+              } catch (error) {
+                if (formatMcpErrorMessage(error).includes('already archived')) {
+                  return { ok: true as const, sessionId };
+                }
+                throw error;
               }
-              throw error;
+            };
+            if (args.sessionId !== undefined) {
+              return jsonTextResult(await archive(args.sessionId));
             }
-          };
-          if (args.sessionId !== undefined) {
-            return jsonTextResult(await archive(args.sessionId));
+            const items = await mapWithConcurrency(args.sessionIds ?? [], 1, async (sessionId) => {
+              try {
+                return await archive(sessionId);
+              } catch (error) {
+                return { ok: false as const, sessionId, error: normalizeMcpError(error) };
+              }
+            });
+            return jsonTextResult({ items });
           }
-          const items = await mapWithConcurrency(args.sessionIds ?? [], 1, async (sessionId) => {
-            try {
-              return await archive(sessionId);
-            } catch (error) {
-              return { ok: false as const, sessionId, error: normalizeMcpError(error) };
-            }
-          });
-          return jsonTextResult({ items });
-        });
+        );
       } catch (error) {
         return mcpErrorResult(error);
       }
@@ -6968,56 +7101,72 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     inputSchema: SessionSetParentToolInputSchema,
     run: async (args: SessionSetParentToolInput) => {
       try {
-        const ctx = getSessionContext();
-        const auth = getCliAuthContextOrThrow('mcp');
-        const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-        return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
-          const reason = `mcp.session_set_parent:${ctx.sessionId}`;
-          await syncWorkspaceMetaForRead(manager, reason);
-          const identity = buildInvocationIdentity(await resolveInvokingTurnSource());
-          const delegatedRequester = toDelegatedSessionRequester(identity);
-          const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
-          const rawTargetId = args.sessionId ?? 'current';
-          const sessionId = (await sessionResolver.resolve(
-            rawTargetId === 'current' ? ctx.sessionId : rawTargetId
-          )) as SessionId;
-          await assertSessionManagementAccess({
-            auth,
-            workspace,
-            manager,
-            sessionId,
-            delegatedRequester,
-          });
-          const resolvedRawParentId =
-            args.parentConversationId === null
-              ? null
-              : ((await sessionResolver.resolve(
-                  args.parentConversationId === 'current'
-                    ? ctx.sessionId
-                    : args.parentConversationId
-                )) as SessionId);
-          const allSessions = await listAliveDocMetas<SessionMeta>(manager, isSessionDocRoomId);
-          const sessionsById = new Map<SessionId, SessionMeta>(
-            allSessions.map((entry) => [entry.meta.id, entry.meta])
-          );
-          const validation = validateSetParentConversation({
-            sessionId,
-            parentConversationId: resolvedRawParentId,
-            sessionsById,
-          });
-          if (!validation.ok) {
-            throw new LodyOperationStoreError('COMMAND_REJECTED', validation.error.message, false);
-          }
-          await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
-            parentConversationId: validation.resolvedParentId,
-          } satisfies Partial<SessionMeta>);
-          await ensureWorkspaceMetaSynced(manager, reason);
-          return jsonTextResult({
-            ok: true as const,
-            sessionId,
-            parentConversationId: validation.resolvedParentId,
-          });
-        });
+        return await withMcpSessionManagementContext(
+          'mcp.session_set_parent',
+          async ({ auth, workspace, manager, delegatedRequester, sessionResolver, reason }) => {
+            const sessionId = (await sessionResolver.resolve(
+              args.sessionId ?? 'current'
+            )) as SessionId;
+            await assertSessionManagementAccess({
+              auth,
+              workspace,
+              manager,
+              sessionId,
+              delegatedRequester,
+            });
+            const resolvedRawParentId =
+              args.parentConversationId === null
+                ? null
+                : ((await sessionResolver.resolve(args.parentConversationId)) as SessionId);
+            if (resolvedRawParentId !== null) {
+              await assertSessionManagementAccess({
+                auth,
+                workspace,
+                manager,
+                sessionId: resolvedRawParentId,
+                delegatedRequester,
+              });
+            }
+            const allSessions = await listAliveDocMetas<SessionMeta>(manager, isSessionDocRoomId);
+            const sessionsById = new Map<SessionId, SessionMeta>(
+              allSessions.map((entry) => [entry.meta.id, entry.meta])
+            );
+            const validation = validateSetParentConversation({
+              sessionId,
+              parentConversationId: resolvedRawParentId,
+              sessionsById,
+            });
+            if (!validation.ok) {
+              throw new LodyOperationStoreError(
+                'COMMAND_REJECTED',
+                validation.error.message,
+                false
+              );
+            }
+            if (
+              validation.resolvedParentId !== null &&
+              validation.resolvedParentId !== resolvedRawParentId
+            ) {
+              await assertSessionManagementAccess({
+                auth,
+                workspace,
+                manager,
+                sessionId: validation.resolvedParentId,
+                delegatedRequester,
+              });
+            }
+            await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+              parentConversationId: validation.resolvedParentId,
+            } satisfies Partial<SessionMeta>);
+            await ensureWorkspaceMetaSynced(manager, reason);
+            return jsonTextResult({
+              ok: true as const,
+              sessionId,
+              parentConversationId: validation.resolvedParentId,
+            });
+          },
+          { syncBeforeRead: true }
+        );
       } catch (error) {
         return mcpErrorResult(error);
       }
@@ -7031,60 +7180,65 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     inputSchema: SessionSettleToolInputSchema,
     run: async (args: SessionSettleToolInput) => {
       try {
-        const ctx = getSessionContext();
-        const auth = getCliAuthContextOrThrow('mcp');
-        const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-        return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
-          const reason = `mcp.session_settle:${ctx.sessionId}`;
-          await syncWorkspaceMetaForRead(manager, reason);
-          const identity = buildInvocationIdentity(await resolveInvokingTurnSource());
-          const delegatedRequester = toDelegatedSessionRequester(identity);
-          const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
-          const settleOne = async (rawSessionId: string) => {
-            const sessionId = (await sessionResolver.resolve(
-              rawSessionId === 'current' ? ctx.sessionId : rawSessionId
-            )) as SessionId;
-            const meta = await assertSessionManagementAccess({
-              auth,
-              workspace,
-              manager,
-              sessionId,
-              delegatedRequester,
+        return await withMcpSessionManagementContext(
+          'mcp.session_settle',
+          async ({ auth, workspace, manager, delegatedRequester, sessionResolver, reason }) => {
+            const seenResolvedIds = new Set<SessionId>();
+            const settleOne = async (rawSessionId: string, deduplicate: boolean) => {
+              const sessionId = (await sessionResolver.resolve(rawSessionId)) as SessionId;
+              if (deduplicate) {
+                if (seenResolvedIds.has(sessionId)) {
+                  throw new LodyOperationStoreError(
+                    'DUPLICATE_SESSION',
+                    `Duplicate session in batch: ${sessionId}`,
+                    false
+                  );
+                }
+                seenResolvedIds.add(sessionId);
+              }
+              const meta = await assertSessionManagementAccess({
+                auth,
+                workspace,
+                manager,
+                sessionId,
+                delegatedRequester,
+              });
+              if (meta.isArchived) {
+                throw new LodyOperationStoreError(
+                  'COMMAND_REJECTED',
+                  'Cannot settle an archived conversation.',
+                  false
+                );
+              }
+              const settledAt = Math.max(getServerNow(), meta.lastMessageAt ?? 0);
+              await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+                settledAt,
+                snoozedUntil: undefined,
+              } satisfies Partial<SessionMeta>);
+              (
+                getSessionCommandEnvironment()?.host ?? getDaemonWorkspace()?.host
+              )?.markTurnSettleOnCompletion?.(sessionId);
+              return { ok: true as const, sessionId, settledAt };
+            };
+            if (args.sessionIds === undefined) {
+              const result = await settleOne(args.sessionId ?? 'current', false);
+              await ensureWorkspaceMetaSynced(manager, reason);
+              return jsonTextResult(result);
+            }
+            const items = await mapWithConcurrency(args.sessionIds, 1, async (rawId) => {
+              try {
+                return await settleOne(rawId, true);
+              } catch (error) {
+                return { ok: false as const, sessionId: rawId, error: normalizeMcpError(error) };
+              }
             });
-            if (meta.isArchived) {
-              throw new LodyOperationStoreError(
-                'COMMAND_REJECTED',
-                'Cannot settle an archived conversation.',
-                false
-              );
+            if (items.some((item) => item.ok)) {
+              await ensureWorkspaceMetaSynced(manager, reason);
             }
-            const settledAt = Math.max(getServerNow(), meta.lastMessageAt ?? 0);
-            await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
-              settledAt,
-              snoozedUntil: undefined,
-            } satisfies Partial<SessionMeta>);
-            (
-              getSessionCommandEnvironment()?.host ?? getDaemonWorkspace()?.host
-            )?.markTurnSettleOnCompletion?.(sessionId);
-            return { ok: true as const, sessionId, settledAt };
-          };
-          if (args.sessionIds === undefined) {
-            const result = await settleOne(args.sessionId ?? 'current');
-            await ensureWorkspaceMetaSynced(manager, reason);
-            return jsonTextResult(result);
-          }
-          const items = await mapWithConcurrency(args.sessionIds, 1, async (rawId) => {
-            try {
-              return await settleOne(rawId);
-            } catch (error) {
-              return { ok: false as const, sessionId: rawId, error: normalizeMcpError(error) };
-            }
-          });
-          if (items.some((item) => item.ok)) {
-            await ensureWorkspaceMetaSynced(manager, reason);
-          }
-          return jsonTextResult({ items });
-        });
+            return jsonTextResult({ items });
+          },
+          { syncBeforeRead: true }
+        );
       } catch (error) {
         return mcpErrorResult(error);
       }

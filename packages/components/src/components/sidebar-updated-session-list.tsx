@@ -102,8 +102,8 @@ import {
   SidebarListSkeleton,
   SidebarSectionHeader,
   SIDEBAR_STICKY_SECTION_HEADER_CLASS,
+  buildFoldedChildrenActivityMap,
   summarizeSidebarGroupActivity,
-  withSessionSendStates,
   SidebarSessionTitleText,
   SessionRowOpenedByMenuItems,
   SessionRowParentMenuItems,
@@ -128,6 +128,8 @@ import {
   hasOpenedByTreeNesting,
   normalizeSessionRowId,
   pinnedFirstRootRank,
+  resolveSidebarRowOpenerRootId,
+  resolveSidebarRowParentId,
   type OpenedBySessionTreeNode,
 } from '@/lib/session-opened-by-tree';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
@@ -159,8 +161,8 @@ import {
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
 import {
-  ParentConversationPickerDialog,
-  type ParentConversationPickerTarget,
+  detachSessionParentWithToast,
+  useOpenParentConversationPicker,
 } from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
 
@@ -440,10 +442,7 @@ const EMPTY_TREE_NODES: OpenedBySessionTreeNode<SidebarUpdatedItem>[] = [];
 /** Tree accessors shared by the renderer and the keyboard navigation model. */
 export const SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS = {
   getId: (item: SidebarUpdatedItem) => item.id,
-  getOpenedBySessionId: (item: SidebarUpdatedItem) =>
-    item.openedByRowSessionId !== undefined
-      ? item.openedByRowSessionId
-      : (item.openedBySessionId ?? null),
+  getOpenedBySessionId: resolveSidebarRowParentId,
 } as const;
 
 /** TOP-LEVEL row count — what the preview threshold is measured against. */
@@ -751,24 +750,12 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   );
 
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
-  const [parentPickerTarget, setParentPickerTarget] =
-    useState<ParentConversationPickerTarget | null>(null);
   const [customSnoozeTarget, setCustomSnoozeTarget] = useState<CustomSnoozeDialogTarget | null>(
     null
   );
   const beginRename = useCallback((id: string, currentTitle: string) => {
     setRenameTarget({ sessionId: id as SessionId, initialTitle: currentTitle });
   }, []);
-  const beginSetParent = useCallback(
-    (id: string, currentTitle: string, currentParentId: string | null) => {
-      setParentPickerTarget({
-        sessionId: id as SessionId,
-        sessionTitle: currentTitle,
-        currentParentId: currentParentId as SessionId | null,
-      });
-    },
-    []
-  );
   const beginCustomSnooze = useCallback((id: string, title: string) => {
     setCustomSnoozeTarget({ sessionId: id, title });
   }, []);
@@ -799,23 +786,29 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
           return {
             overflows: updatedBucketOverflowsPreview(bucket.items),
             nodes: EMPTY_TREE_NODES,
+            foldedChildrenActivityById: new Map<string, SidebarGroupActivity>(),
             collapsedActivity:
               bucket.key === 'all' || bucket.key === 'focus'
-                ? summarizeSidebarGroupActivity(
-                    withSessionSendStates(bucket.items, (item) => item.id, sendStates)
-                  )
+                ? summarizeSidebarGroupActivity(bucket.items, sendStates, (item) => item.id)
                 : null,
           };
         }
+        const nodes = getVisibleUpdatedItemTree(
+          bucket.items,
+          canToggleFullBucket && updatedBucketCanFold(bucket.key),
+          revealedRowsByBucket?.[bucket.key] ?? 0,
+          collapsedOpenedBySessionIds,
+          preserveOrder || bucket.key === 'focus' || bucket.key === 'later'
+        );
         return {
           collapsedActivity: null,
           overflows: updatedBucketOverflowsPreview(bucket.items),
-          nodes: getVisibleUpdatedItemTree(
-            bucket.items,
-            canToggleFullBucket && updatedBucketCanFold(bucket.key),
-            revealedRowsByBucket?.[bucket.key] ?? 0,
-            collapsedOpenedBySessionIds,
-            preserveOrder || bucket.key === 'focus' || bucket.key === 'later'
+          nodes,
+          foldedChildrenActivityById: buildFoldedChildrenActivityMap(
+            nodes,
+            (entry) => entry,
+            sendStates,
+            (entry) => entry.id
           ),
         };
       }),
@@ -1026,15 +1019,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             }
                           : openedByTree;
                       const foldedChildrenActivity =
-                        !node.expanded && node.collapsedChildren?.length
-                          ? summarizeSidebarGroupActivity(
-                              withSessionSendStates(
-                                node.collapsedChildren,
-                                (entry) => entry.id,
-                                sendStates
-                              )
-                            )
-                          : null;
+                        bucketTrees[bucketIndex]?.foldedChildrenActivityById.get(node.id) ?? null;
                       return (
                         <SessionOpenedByTreeRow
                           key={node.item.id}
@@ -1070,7 +1055,6 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             onShareWithTeam={onShareItemWithTeam}
                             onOpenPullRequest={onOpenPullRequest}
                             onBeginRename={beginRename}
-                            onBeginSetParent={beginSetParent}
                             foldedChildrenActivity={foldedChildrenActivity}
                             pinSectionMenu={node.item.isPinned ? pinSectionMenu : undefined}
                             nativeDrag={!pinDrag}
@@ -1176,17 +1160,6 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
           onClose={() => setRenameTarget(null)}
           onRename={(sessionId, nextTitle) => onRenameItem?.(sessionId, nextTitle)}
         />
-        <ParentConversationPickerDialog
-          target={parentPickerTarget}
-          onClose={() => setParentPickerTarget(null)}
-          onSelectParent={
-            onSetItemParentConversation
-              ? async (sessionId, parentConversationId) => {
-                  await onSetItemParentConversation(sessionId, parentConversationId);
-                }
-              : undefined
-          }
-        />
         <CustomSnoozeDialog
           target={customSnoozeTarget}
           now={now}
@@ -1277,7 +1250,6 @@ type UpdatedItemRowProps = {
   onShareWithTeam?: (id: string) => void;
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
   onBeginRename: (id: string, currentTitle: string) => void;
-  onBeginSetParent: (id: string, currentTitle: string, currentParentId: string | null) => void;
   foldedChildrenActivity?: SidebarGroupActivity | null;
   openedByTree?: SessionRowOpenedByTreeSlot;
   contextMenuLabels: SidebarUpdatedContextMenuLabels;
@@ -1314,7 +1286,6 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   onShareWithTeam,
   onOpenPullRequest,
   onBeginRename,
-  onBeginSetParent,
   foldedChildrenActivity,
   pinSectionMenu,
   nativeDrag = true,
@@ -1420,14 +1391,10 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   // Reverse leg of the opened-by relationship. Available even when the row is
   // NOT nested (opener archived or filtered
   // out), which is exactly when the tree cannot show the link.
+  const openParentPicker = useOpenParentConversationPicker();
   const openerSessionId = normalizeSessionRowId(item.openedBySessionId);
-  const currentParentId = normalizeSessionRowId(
-    SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS.getOpenedBySessionId(item)
-  );
-  const openerRootSessionId =
-    normalizeSessionRowId(item.openerRootSessionId) ??
-    normalizeSessionRowId(item.openedByRowSessionId) ??
-    openerSessionId;
+  const currentParentId = resolveSidebarRowParentId(item);
+  const openerRootSessionId = resolveSidebarRowOpenerRootId(item);
   const canGoToOpener = Boolean(openerSessionId && typeof onSelect === 'function');
   const openedByOpener = openedByTree?.kind === 'opener' ? openedByTree : null;
   const hasMenuActions =
@@ -1862,10 +1829,22 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
         {canSetParent ? (
           <SessionRowParentMenuItems
             hasParent={Boolean(currentParentId)}
-            onSetParent={() => onBeginSetParent(item.id, item.title, currentParentId)}
-            onDetachParent={() => {
-              void onSetParentConversation?.(item.id, null);
-            }}
+            onSetParent={() =>
+              openParentPicker({
+                sessionId: item.id as SessionId,
+                sessionTitle: item.title,
+                onSelectParent: onSetParentConversation
+                  ? async (id, parentId) => {
+                      await onSetParentConversation(id, parentId);
+                    }
+                  : undefined,
+              })
+            }
+            onDetachParent={() =>
+              detachSessionParentWithToast(
+                onSetParentConversation ? () => onSetParentConversation(item.id, null) : undefined
+              )
+            }
           />
         ) : null}
         {(openedByOpener || canTogglePin || canMarkUnread || canRename || canSetParent) &&
@@ -1921,6 +1900,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
           canTogglePin ||
           canMarkUnread ||
           canRename ||
+          canSetParent ||
           canCopyUrl ||
           branchName ||
           shareMenuState) &&
@@ -1950,6 +1930,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
           canTogglePin ||
           canMarkUnread ||
           canRename ||
+          canSetParent ||
           canCopyUrl ||
           branchName ||
           shareMenuState ||

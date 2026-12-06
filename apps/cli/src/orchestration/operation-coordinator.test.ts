@@ -2562,6 +2562,24 @@ it('finalizes standalone session_create items as fire-and-forget without waiting
       expect(unread.members.some((entry) => entry.operationId === 'standalone-create-op')).toBe(
         false
       );
+      // Operation progress publishes 'created' (not prematurely 'succeeded') and settles immediately.
+      expect(inspectStore.listPendingProgress('machine-1' as MachineId)).toEqual([]);
+      const progressRow = harness.histories
+        .get(harness.requesterSessionId)
+        ?.find((row) => row.id === 'operation-progress:requester-1:standalone-create-op');
+      expect(progressRow?.items).toEqual([
+        {
+          type: 'operation_progress',
+          operationId: 'standalone-create-op',
+          operationKind: 'session_create',
+          items: [
+            {
+              target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+              status: 'created',
+            },
+          ],
+        },
+      ]);
     } finally {
       inspectStore.close();
     }

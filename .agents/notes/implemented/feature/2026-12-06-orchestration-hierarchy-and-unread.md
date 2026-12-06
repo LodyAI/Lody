@@ -71,14 +71,22 @@ remain deferred.
     unread** lifts `unreadMessageAt` alongside `lastReadAt` so quiet rows can
     still be flagged.
 - **Bidirectional adjustment and proactive `settle`**:
-  - Agents use `lody_session_create` (`standalone`, `parentConversationId`),
-    `lody_session_manage` (`action: "set_parent"` and `action: "settle"`,
-    single or 1–20 batch with end-of-turn re-stamping when settling a locally
-    running turn), and `lody_session_list` (`parentConversation` filter plus
-    `parentConversationId` and `settledAt` fields).
+  - Agents use `lody_session_create` (`standalone`, `parentConversationId` via
+    mutually exclusive `SessionCreatePlacement`), `lody_session_manage`
+    (`action: "set_parent"` and `action: "settle"`, single or 1–20 batch, with
+    `TurnHandle.settleOnCompletion` + atomic `computeActivityWatermarkPatch`
+    stamping `settledAt` at completion without lowering watermarks or clobbering
+    newer snoozes), and `lody_session_list` (`parentConversation` filter plus
+    `parentConversationId` and `settledAt` fields). Causal sender provenance
+    (`turnNotificationAudience`) stays strictly author-derived while
+    `resolveEffectiveTurnAudience` elevates `_lodyStandaloneCreate` for alerting;
+    standalone create Operations persist terminal `items_json` in
+    `OperationStore.finish` and settle `operation_progress` cards at `'created'`.
   - Humans adjust parent links from sidebar row `⋯`/context menus,
     `SessionHeaderMenu`, mobile WebView menus, and `SessionRelationsChip` via
-    the zero-hook-when-closed `ParentConversationPickerDialog`.
+    the workspace-singleton `<ParentConversationPickerHost />`
+    (`useOpenParentConversationPicker`, zero-hook-when-closed, deriving live
+    root parent and eligible candidates from `allActiveSessionsAtom`).
 - **Owner-approved standing guidance (exception to prompt-without-workflow)**:
   The product owner (`zxch3n`) explicitly approved one concise sentence per MCP
   help surface (`SESSION_CREATE_EFFECTS_GUIDANCE` and

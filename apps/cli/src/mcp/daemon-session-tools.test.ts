@@ -3289,7 +3289,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       standaloneExistingId
     );
 
-    // 5. Settle marks settledAt, clears snoozedUntil, and registers active-turn self-settle hook.
+    // 5. Settle marks settledAt, clears snoozedUntil, rejects duplicate aliases in batch, and arms active-turn completion.
     const settleRes = await call('lody_session_manage', {
       action: 'settle',
       arguments: { sessionIds: [childId, standaloneExistingId] },
@@ -3304,7 +3304,18 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(settledChildMeta.snoozedUntil).toBeUndefined();
     expect(settledActiveTurns).toEqual([childId, standaloneExistingId]);
 
-    // 6. Standalone lody_session_create finishes immediately without queueing an Inbox wake receipt.
+    const dupSettleRes = await call('lody_session_manage', {
+      action: 'settle',
+      arguments: { sessionIds: ['current', sessionId] },
+    });
+    const dupSettleBody = JSON.parse(dupSettleRes.content[0]?.text ?? '{}');
+    expect(dupSettleBody.items[0]).toMatchObject({ ok: true, sessionId });
+    expect(dupSettleBody.items[1]).toMatchObject({
+      ok: false,
+      error: { code: 'DUPLICATE_SESSION' },
+    });
+
+    // 6. Standalone lody_session_create finishes immediately, persists terminal items_json, and skips Inbox wake.
     vi.spyOn(sessionCommands, 'validateSessionCreateOptions').mockResolvedValue({
       mcpServerIds: [],
     } as never);
@@ -3318,7 +3329,10 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           machineId,
           userTurnId: opts.userTurnId!,
           agentConfigId: 'agent-1',
-          parentConversationId: opts.parentConversationId,
+          parentConversationId:
+            opts.conversationPlacement?.kind === 'standalone'
+              ? null
+              : opts.conversationPlacement?.parentConversationId,
           openedBySessionId: sessionId,
         };
       }
@@ -3343,34 +3357,20 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         ],
       },
     });
-    expect(capturedCreateOptions?.standalone).toBe(true);
-    expect(capturedCreateOptions?.parentConversationId).toBeNull();
+    expect(capturedCreateOptions?.conversationPlacement).toEqual({ kind: 'standalone' });
 
-    // Verify no unread Inbox completion wake was created for the standalone create.
+    // Verify stored items_json is terminal (preventing Coordinator progress polling) and no Inbox wake exists.
     const store = new LodyOperationStore(getLodyOperationStorePath(machineId));
     try {
+      const storedOp = store.get(sessionId, 'op-standalone-1');
+      expect(storedOp.items).toEqual([
+        expect.objectContaining({ status: 'succeeded', standalone: true }),
+      ]);
       expect(
         store.inbox.unreadCompleted({ workspaceId, sessionId, userId: ownerUserId }, 50).total
       ).toBe(0);
     } finally {
       store.close();
     }
-
-    // 7. Quiet Agent-consumed turn keeps unreadMessageAt suppressed while alertUser=true alerts.
-    const quietDoc = await manager.getOrCreateSessionDoc(standaloneExistingId);
-    await manager.repo.upsertDocMeta(getSessionRoomId(standaloneExistingId), {
-      lastMessageAt: 4000,
-      lastReadAt: 4000,
-    } satisfies Partial<SessionMeta>);
-    await quietDoc.setLastMessageAt(6000, { alertUser: false });
-    const afterQuiet = (await manager.repo.getDocMeta(getSessionRoomId(standaloneExistingId)))
-      ?.meta as SessionMeta;
-    expect(afterQuiet.lastMessageAt).toBe(6000);
-    expect(afterQuiet.unreadMessageAt).toBe(4000);
-    await quietDoc.setLastMessageAt(7000, { alertUser: true });
-    const afterAlert = (await manager.repo.getDocMeta(getSessionRoomId(standaloneExistingId)))
-      ?.meta as SessionMeta;
-    expect(afterAlert.lastMessageAt).toBe(7000);
-    expect(afterAlert.unreadMessageAt).toBe(7000);
   });
 });

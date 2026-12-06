@@ -2,7 +2,7 @@ import type { AgentConfigMeta, SessionMeta, SessionStatus } from './schema';
 import { isSessionActiveWithHeartbeat } from './session-status-machine';
 import { resolveAgentBrandId, type AgentBrandId } from './agent-brand';
 import { getSessionLaunchConfigLegacyFields } from './machine-flock';
-import { resolveSessionEffectiveUnreadAt } from './session-relations';
+import { expiredSnoozeTimestamp, statusViewUnread } from './status-view/tiers';
 import { getServerNow } from './time-sync';
 
 export type LiveActivityConversationStatus = 'permission' | 'question' | 'running' | 'unread';
@@ -122,30 +122,27 @@ function resolveStatus(
     }
   }
 
-  const unreadMessageAt = resolveSessionEffectiveUnreadAt(session);
-  const expiredSnoozeAt =
-    typeof session.snoozedUntil === 'number' &&
-    Number.isFinite(session.snoozedUntil) &&
-    session.snoozedUntil <= getServerNow()
-      ? session.snoozedUntil
-      : null;
-  const effectiveLastMessageAt =
-    unreadMessageAt !== null && expiredSnoozeAt !== null
-      ? Math.max(unreadMessageAt, expiredSnoozeAt)
-      : (unreadMessageAt ?? expiredSnoozeAt);
-  if (effectiveLastMessageAt === null) return null;
-  const lastReadAt = parseTimestamp(session.lastReadAt);
-  return lastReadAt === null || effectiveLastMessageAt > lastReadAt ? 'unread' : null;
+  return statusViewUnread(
+    {
+      lastMessageAt: parseTimestamp(session.lastMessageAt),
+      unreadMessageAt:
+        session.unreadMessageAt === null
+          ? null
+          : session.unreadMessageAt !== undefined
+            ? parseTimestamp(session.unreadMessageAt)
+            : undefined,
+      lastReadAt: parseTimestamp(session.lastReadAt),
+      snoozedUntil: session.snoozedUntil,
+    },
+    getServerNow()
+  )
+    ? 'unread'
+    : null;
 }
 
 function resolveUpdatedAt(session: SessionMeta): number {
   const lastMessageAt = parseTimestamp(session.lastMessageAt) ?? 0;
-  const expiredSnoozeAt =
-    typeof session.snoozedUntil === 'number' &&
-    Number.isFinite(session.snoozedUntil) &&
-    session.snoozedUntil <= getServerNow()
-      ? session.snoozedUntil
-      : 0;
+  const expiredSnoozeAt = expiredSnoozeTimestamp(session.snoozedUntil, getServerNow()) ?? 0;
   const effective = Math.max(lastMessageAt, expiredSnoozeAt);
   return effective > 0 ? effective : (parseTimestamp(session.createdAt) ?? 0);
 }

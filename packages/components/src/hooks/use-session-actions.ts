@@ -52,7 +52,7 @@ import {
   OPERATION_INBOX_PROTOCOL_VERSION,
   planStatusViewCommand,
   resolveSessionEffectiveUnreadAt,
-  resolveSessionLogicalParentId,
+  resolveSessionTreeParentId,
   validateSetParentConversation,
   type StatusViewCommand,
   type StatusViewState,
@@ -852,12 +852,7 @@ export function useSessionActions(): SessionActions {
           visited.add(cursor);
           const meta = await loadFreshMeta(cursor);
           if (!meta) break;
-          if (meta.parentSessionId && !visited.has(meta.parentSessionId)) {
-            cursor = meta.parentSessionId;
-            continue;
-          }
-          const logicalParent = resolveSessionLogicalParentId(meta);
-          cursor = logicalParent ? (logicalParent as SessionId) : null;
+          cursor = (resolveSessionTreeParentId(meta) as SessionId | undefined) ?? null;
         }
       }
 

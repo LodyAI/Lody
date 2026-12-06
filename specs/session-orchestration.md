@@ -455,7 +455,7 @@ explicit requester Operation cancellation keep their existing behavior.
 - **Proactive settle (`lody_session_manage(action: "settle")`)**: Orchestrating
   Agents can settle one or up to 20 finished sub-conversations (defaulting to the
   calling session when omitted) by writing `settledAt = max(serverNow, lastMessageAt)`
-  and clearing `snoozedUntil` / `focusRestoredAt`. When settling a locally running
+  and clearing `snoozedUntil`. When settling a locally running
   session, the daemon also stamps `settledAt` at turn completion so the final
   activity timestamp does not bounce it back into Focus. Product-owner-approved
   one-sentence standing guidance in MCP help notes preferring native subagents for

@@ -253,6 +253,24 @@ describe('SessionDocument status metadata', () => {
 
     await doc.setLastMessageAt(2_500, { alertUser: true });
     expect(storedMeta).toEqual({ lastMessageAt: 4_000, unreadMessageAt: 4_000 });
+
+    // Atomic settleIfLatest keeps settledAt monotonic and never clobbers newer snoozes or activity.
+    storedMeta = { lastMessageAt: 4_000, settledAt: 5_000, snoozedUntil: 4_500 };
+    await doc.setLastMessageAt(4_600, { alertUser: false, settleIfLatest: true });
+    expect(storedMeta).toEqual({
+      lastMessageAt: 4_600,
+      unreadMessageAt: 4_000,
+      settledAt: 5_000,
+      snoozedUntil: undefined,
+    });
+
+    storedMeta = { lastMessageAt: 4_600, snoozedUntil: 9_000 };
+    await doc.setLastMessageAt(5_000, { alertUser: false, settleIfLatest: true });
+    expect(storedMeta).toEqual({
+      lastMessageAt: 5_000,
+      unreadMessageAt: 4_600,
+      snoozedUntil: 9_000,
+    });
   });
 
   it('resets initializing status to idle during destroy without publishing presence', async () => {

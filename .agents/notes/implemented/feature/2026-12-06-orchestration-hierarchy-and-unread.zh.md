@@ -28,8 +28,8 @@ Translation: current
   - `lody_session_create({ standalone: true })` 持久化 `parentConversationId: null` 与 `_lodyStandaloneCreate: true`，跳过 Role 同机自动开 Tab，输入落盘后立即完成 Operation 且不向发起方 Inbox 派发回执/唤醒，并在正常完成时点亮人类未读。
   - 默认子任务与 `lody_session_chat` 存在 Agent 回执消费方：正常完成照常推进 `lastMessageAt`（保留排序、PR 轮询与 7 天自动沉降），但保持 `unreadMessageAt` 静默（如此前已有人类未读则保留水位、绝不抹除）。等待授权/提问（`Waiting`）与未查看失败回合（红色感叹号 `hasFailedTurn`）仍会展示；人类发消息后恢复正常未读提醒。手动点击「标记为未读」会同步抬升 `unreadMessageAt`，保证静默子对话也可手动标未读。
 - **双向调整与主动 `settle`**：
-  - Agent 侧通过 `lody_session_create`（`standalone`、`parentConversationId`）、`lody_session_manage`（`set_parent`、`settle`，支持单条与 1–20 批量，目标机器运行中回合结束时自动补写 `settledAt`）和 `lody_session_list`（`parentConversation` 过滤及 `parentConversationId` / `settledAt` 字段）操作。
-  - 人类侧在侧栏行菜单、`SessionHeaderMenu`、移动端 WebView 菜单与 `SessionRelationsChip` 中提供入口，由关闭零 Hook 订阅的 `ParentConversationPickerDialog` 完成搜索选择与脱离。
+  - Agent 侧通过 `lody_session_create`（互斥联合类型 `SessionCreatePlacement` 承载 `standalone`、`parentConversationId` 与 `useCurrentSessionAsParent`）、`lody_session_manage`（`set_parent`、`settle`，支持单条与 1–20 批量；目标运行中回合由 `TurnHandle.settleOnCompletion` 绑定到当前 `turnId`，并在完成写入通过共享单调 `computeActivityWatermarkPatch` 原子补写 `settledAt`，不回退水位也不覆盖更新的 snooze）和 `lody_session_list`（`parentConversation` 过滤及 `parentConversationId` / `settledAt` 字段）操作。因果发送方（`turnNotificationAudience`）与提醒对象（`resolveEffectiveTurnAudience`）严格分离；`standalone` 创建 Operation 在 `OperationStore.finish` 中原子持久化终态 `items_json`，并将 `operation_progress` 卡片稳定在 `'created'`。
+  - 人类侧在侧栏行菜单、`SessionHeaderMenu`、移动端 WebView 菜单与 `SessionRelationsChip` 中提供入口，统一唤起工作区单例 `<ParentConversationPickerHost />`（关闭零 Hook 订阅，从实时 `allActiveSessionsAtom` 推导当前根父节点与合法候选）。
 - **产品负责人明确批准的常驻一句指引（`AGENTS.md` 提示词规则例外）**：产品负责人（`zxch3n`）明确批准在 MCP 帮助文案（`apps/cli/src/mcp/lody-mcp-server.ts` 中的 `SESSION_CREATE_EFFECTS_GUIDANCE` 与 `SESSION_COLLABORATION_GUIDANCE`）各保留一句简洁指引：轻量只读调研优先用原生 subagent，以及由父编排器主动将已完成子对话标记为 `settled`。
 - **折叠父行状态聚合**：父对话行仍默认展开、纯手动折叠；折叠时将隐藏子对话状态按行优先级（`sendFailed > waiting > working > sending > failedTurn > unread`）汇总到父行右侧单一状态槽 `SidebarRowEndSlot`，数量仅置于悬停提示与无障碍标签中，不增加行内计数徽章。
 

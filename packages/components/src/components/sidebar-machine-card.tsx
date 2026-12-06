@@ -13,6 +13,7 @@ import { SidebarHoverCard } from '@/components/session-info-hover-card';
 import {
   SessionRowStatusIndicator,
   hasSidebarGroupActivity,
+  sidebarGroupActivityToStatusFlags,
   useSidebarGroupActivityDescription,
   type SidebarGroupActivity,
 } from '@/components/sidebar-row-shared';
@@ -263,13 +264,7 @@ export function SidebarMachineCard({ machine }: { machine: SidebarMachineInfo })
     rows.push({
       key: 'activity',
       // The same mark the folded header draws, so the card reads as its legend.
-      icon: (
-        <SessionRowStatusIndicator
-          isWaitingPermission={machine.activity.waiting > 0}
-          isWorking={machine.activity.working > 0}
-          hasUnreadMessages={machine.activity.unread > 0}
-        />
-      ),
+      icon: <SessionRowStatusIndicator {...sidebarGroupActivityToStatusFlags(machine.activity)} />,
       label: t('sidebar.machineCard.activity', 'Activity'),
       value: <span {...stylex.props(styles.valueText)}>{activityDescription}</span>,
     });

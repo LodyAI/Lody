@@ -1,6 +1,7 @@
 import {
   buildStatusViewLayout,
   flattenStatusViewRows,
+  normalizeUnreadMessageAt,
   type PinSection,
   type SessionMeta,
   type StatusViewCommand,
@@ -9,6 +10,7 @@ import {
   type StatusViewRow,
   type StatusViewSession,
 } from '@lody/shared';
+import { resolveSidebarRowParentId } from '@/lib/session-opened-by-tree';
 import type { MobileConversationItem } from './mobile-project-screen';
 
 /** Phone rows ↔ the shared Status view contract: [README](./README.md#status-grouping). */
@@ -35,11 +37,10 @@ export function mobileStatusFieldsOf(
 > {
   const finite = (value: unknown) =>
     typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const unreadMessageAt = normalizeUnreadMessageAt(meta.unreadMessageAt);
   return {
     lastMessageAt: finite(meta.lastMessageAt),
-    ...('unreadMessageAt' in meta
-      ? { unreadMessageAt: meta.unreadMessageAt === null ? null : finite(meta.unreadMessageAt) }
-      : {}),
+    ...(unreadMessageAt !== undefined ? { unreadMessageAt } : {}),
     lastReadAt: finite(meta.lastReadAt),
     snoozedUntil: finite(meta.snoozedUntil),
     settledAt: finite(meta.settledAt),
@@ -53,11 +54,12 @@ export function toStatusViewSession(
   writable = true,
   preferable = true
 ): StatusViewSession {
+  const unreadMessageAt = normalizeUnreadMessageAt(chat.unreadMessageAt);
   return {
     id: chat.id,
     title: chat.title,
     lastMessageAt: chat.lastMessageAt ?? null,
-    ...('unreadMessageAt' in chat ? { unreadMessageAt: chat.unreadMessageAt } : {}),
+    ...(unreadMessageAt !== undefined ? { unreadMessageAt } : {}),
     activityAt: chat.latestMessageAt ?? chat.lastMessageAt ?? null,
     lastReadAt: chat.lastReadAt ?? null,
     isPinned: chat.isPinned === true,
@@ -66,10 +68,7 @@ export function toStatusViewSession(
     snoozedUntil: chat.snoozedUntil ?? null,
     settledAt: chat.settledAt ?? null,
     focusRestoredAt: chat.focusRestoredAt ?? null,
-    openedById:
-      chat.openedByRowSessionId !== undefined
-        ? chat.openedByRowSessionId
-        : (chat.openedBySessionId ?? null),
+    openedById: resolveSidebarRowParentId(chat),
     isWorking: chat.isWorking === true,
     isWaitingPermission: chat.isWaitingPermission === true,
     canManage: writable && chat.readOnly !== true,

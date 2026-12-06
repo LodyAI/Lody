@@ -618,9 +618,8 @@ export const normalizeSessionTurnInputConfig = (
     normalized._lodyDeliveryKind = deliveryKind;
   }
 
-  const standaloneCreate = maybeParseField(z.literal(true), record._lodyStandaloneCreate);
-  if (standaloneCreate !== undefined) {
-    normalized._lodyStandaloneCreate = standaloneCreate;
+  if (record._lodyStandaloneCreate === true) {
+    normalized._lodyStandaloneCreate = true;
   }
 
   const looseParsed = LooseSessionTurnInputConfigSchema.safeParse(record);

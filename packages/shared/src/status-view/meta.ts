@@ -2,6 +2,7 @@ import type { SessionMeta } from '../schema';
 import { resolveSessionLogicalParentId } from '../session-relations';
 import type { StatusViewSession } from './layout';
 import type { StatusViewSessionPatch } from './command';
+import { normalizeUnreadMessageAt } from './tiers';
 /**
  * Adapters between Session metadata and the shared Status view planner
  * (`@lody/shared` `planStatusViewCommand`). Presence and permissions are not
@@ -11,17 +12,73 @@ import type { StatusViewSessionPatch } from './command';
 const finite = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
 
+export type ActivityWatermarkMeta = Pick<
+  SessionMeta,
+  'lastMessageAt' | 'unreadMessageAt' | 'settledAt' | 'snoozedUntil'
+>;
+
+export type ComputeActivityWatermarkPatchOptions = {
+  /** Default true. When false, preserves prior human unread watermark while advancing `lastMessageAt`. */
+  alertUser?: boolean;
+  /**
+   * When true, atomically re-stamps `settledAt = max(currentSettledAt, next)` and clears
+   * non-future `snoozedUntil` unless newer activity (`lastMessageAt > next`) or a future
+   * snooze (`snoozedUntil > next`) has already superseded this completion.
+   */
+  settleIfLatest?: boolean;
+};
+
+/**
+ * Pure monotonic activity/unread/settle patch calculator shared by CLI turn completion
+ * (`SessionDocument.setLastMessageAt`) and command-side activity updates.
+ */
+export function computeActivityWatermarkPatch(
+  meta: ActivityWatermarkMeta | undefined,
+  next: number,
+  options?: ComputeActivityWatermarkPatchOptions
+): Partial<SessionMeta> {
+  const alertUser = options?.alertUser !== false;
+  const currentLastMessageAt = finite(meta?.lastMessageAt);
+  const patch: Partial<SessionMeta> = {};
+  if (currentLastMessageAt === null || currentLastMessageAt < next) {
+    patch.lastMessageAt = next;
+  }
+  if (alertUser) {
+    if (meta?.unreadMessageAt !== undefined) {
+      const currentUnreadAt = finite(meta.unreadMessageAt);
+      if (currentUnreadAt === null || currentUnreadAt < next) {
+        patch.unreadMessageAt = next;
+      }
+    }
+  } else if (patch.lastMessageAt !== undefined && meta?.unreadMessageAt === undefined) {
+    // Snapshot the prior human-unread watermark before advancing lastMessageAt
+    // so legacy read/unread state survives while Agent-consumed turns stay quiet.
+    patch.unreadMessageAt = currentLastMessageAt;
+  }
+  if (options?.settleIfLatest === true) {
+    const supersededByNewerActivity = currentLastMessageAt !== null && currentLastMessageAt > next;
+    const currentSnoozedUntil = finite(meta?.snoozedUntil);
+    const hasFutureSnooze = currentSnoozedUntil !== null && currentSnoozedUntil > next;
+    if (!supersededByNewerActivity && !hasFutureSnooze) {
+      const currentSettledAt = finite(meta?.settledAt);
+      const nextSettledAt = currentSettledAt !== null ? Math.max(currentSettledAt, next) : next;
+      if (currentSettledAt === null || currentSettledAt < nextSettledAt) {
+        patch.settledAt = nextSettledAt;
+      }
+      if (meta?.snoozedUntil !== undefined) {
+        patch.snoozedUntil = undefined;
+      }
+    }
+  }
+  return patch;
+}
+
 export function statusViewSessionFromMeta(
   meta: SessionMeta,
   openedById: string | null
 ): StatusViewSession {
   const lastMessageAt = finite(meta.lastMessageAt);
-  const unreadMessageAt =
-    meta.unreadMessageAt === null
-      ? null
-      : meta.unreadMessageAt !== undefined
-        ? (finite(meta.unreadMessageAt) ?? undefined)
-        : undefined;
+  const unreadMessageAt = normalizeUnreadMessageAt(meta.unreadMessageAt);
   return {
     id: meta.id,
     title: meta.title ?? '',

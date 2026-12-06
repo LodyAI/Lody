@@ -9,13 +9,13 @@
  * - `parentSessionId` is a semantic child (child tab / side chat). Those share
  *   the parent's workspace, are filtered out of the sidebar entirely
  *   (`sessionListAtom`), and roll their activity up into the parent row.
- * - `openedBySessionId` is a presentation-only provenance link. The opened
- *   Session keeps its own work context, machine, project, and lifecycle; it is
- *   a first-class sidebar row that merely renders INDENTED under its opener so
- *   the fan-out is legible.
+ * - `openedBySessionId` is the immutable creation provenance link; `parentConversationId`
+ *   overrides the mutable logical parent (`null` detaches as standalone). The nested
+ *   Session keeps its own work context, machine, project, and lifecycle; it is a
+ *   first-class sidebar row rendered INDENTED under its logical parent so fan-out is legible.
  *
- * The two must not be conflated: a Session carrying both is already excluded
- * from the sidebar by `parentSessionId`, so it can never be nested twice.
+ * The two must not be conflated: a Session carrying `parentSessionId` is already excluded
+ * from the sidebar, so it can never be nested twice.
  *
  * Rules encoded here (the narrowest ones the current data supports):
  *
@@ -32,23 +32,45 @@
  *    latest activity); nested rows keep their incoming order under their opener.
  */
 
-export type OpenedBySessionTreeNode<T> = {
-  item: T;
-  /** Stable row id (the session id). */
-  id: string;
-  /** 0 = top-level row, 1 = opened Session nested under its opener. */
-  depth: 0 | 1;
-  /** Opener row id when nested; null at depth 0. */
-  openedById: string | null;
-  /** True for the last nested row under an opener (ends the connector trunk). */
-  isLastChild: boolean;
-  /** Opened Sessions attached to this row. Always 0 at depth 1. */
-  childCount: number;
-  /** False only when `childCount > 0` and the user collapsed the opener. */
-  expanded: boolean;
-  /** Children hidden while this opener is collapsed; omitted when expanded or empty. */
-  collapsedChildren?: readonly T[];
-};
+export type OpenedBySessionTreeNode<T> =
+  | {
+      item: T;
+      /** Stable row id (the session id). */
+      id: string;
+      /** Top-level row (expanded or leaf). */
+      depth: 0;
+      openedById: null;
+      isLastChild: false;
+      childCount: number;
+      expanded: true;
+      collapsedChildren?: undefined;
+    }
+  | {
+      item: T;
+      /** Stable row id (the session id). */
+      id: string;
+      /** Collapsed top-level opener row: guaranteed to carry its hidden children. */
+      depth: 0;
+      openedById: null;
+      isLastChild: false;
+      childCount: number;
+      expanded: false;
+      collapsedChildren: readonly [T, ...T[]];
+    }
+  | {
+      item: T;
+      /** Stable row id (the session id). */
+      id: string;
+      /** Nested row rendered under its logical parent. */
+      depth: 1;
+      /** Logical parent row id when nested. */
+      openedById: string;
+      /** True for the last nested row under a parent (ends the connector trunk). */
+      isLastChild: boolean;
+      childCount: 0;
+      expanded: true;
+      collapsedChildren?: undefined;
+    };
 
 export type BuildOpenedBySessionTreeOptions<T> = {
   getId: (item: T) => string;
@@ -268,7 +290,19 @@ export function buildOpenedBySessionTree<T>(
   for (const root of visibleRoots) {
     const rootId = getId(root);
     const children = childrenByOpener.get(rootId) ?? [];
-    const expanded = children.length === 0 || !isCollapsed?.(rootId);
+    if (children.length > 0 && isCollapsed?.(rootId)) {
+      nodes.push({
+        item: root,
+        id: rootId,
+        depth: 0,
+        openedById: null,
+        isLastChild: false,
+        childCount: children.length,
+        expanded: false,
+        collapsedChildren: children as [T, ...T[]],
+      });
+      continue;
+    }
     nodes.push({
       item: root,
       id: rootId,
@@ -276,10 +310,8 @@ export function buildOpenedBySessionTree<T>(
       openedById: null,
       isLastChild: false,
       childCount: children.length,
-      expanded,
-      ...(!expanded && children.length > 0 ? { collapsedChildren: children } : {}),
+      expanded: true,
     });
-    if (!expanded) continue;
     children.forEach((child, index) => {
       nodes.push({
         item: child,

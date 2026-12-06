@@ -39,7 +39,7 @@ const progressStatusForItem = (
   const key = getOperationProgressTargetKey(item.target);
   const targetStatus = statusByTarget?.get(key);
   const wasMaterialized = targetStatus !== undefined || materializedTargets?.has(key);
-  if (item.status === 'succeeded') return item.status;
+  if (item.status === 'succeeded') return item.standalone === true ? 'created' : item.status;
   if (item.status === 'failed' || item.status === 'cancelled') {
     if (targetStatus) return targetStatus;
     if (!wasMaterialized) return null;

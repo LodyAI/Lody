@@ -340,11 +340,8 @@ import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { RenameSessionDialog, type RenameSessionDialogTarget } from './rename-session-dialog';
-import {
-  ParentConversationPickerDialog,
-  type ParentConversationPickerTarget,
-} from './parent-conversation-picker-dialog';
-import { resolveSidebarLogicalParentRowId } from './session-list-rows';
+import { useOpenParentConversationPicker } from './parent-conversation-picker-dialog';
+import { resolveSidebarLogicalParentRowId } from '@/lib/session-opened-by-tree';
 import {
   unlinkSessionPullRequestFromUi,
   type SessionPullRequestLinksProps,
@@ -1650,8 +1647,7 @@ export function SessionHeaderMenu({
   const [customSnoozeTarget, setCustomSnoozeTarget] = useState<CustomSnoozeDialogTarget | null>(
     null
   );
-  const [parentPickerTarget, setParentPickerTarget] =
-    useState<ParentConversationPickerTarget | null>(null);
+  const openParentPicker = useOpenParentConversationPicker();
   const currentParentId = resolveSidebarLogicalParentRowId(session) as SessionId | null;
   const canEditParentConversation = Boolean(
     !readOnly && !isArchived && !session.parentSessionId && onSetParentConversation
@@ -2028,10 +2024,14 @@ export function SessionHeaderMenu({
                 xstyle={styles.headerMenuItem}
                 icon={GitBranchPlus}
                 onClick={() =>
-                  setParentPickerTarget({
+                  openParentPicker({
                     sessionId: session.id,
                     sessionTitle: session.title ?? '',
-                    currentParentId,
+                    onSelectParent: onSetParentConversation
+                      ? async (_id, parentId) => {
+                          await onSetParentConversation(parentId);
+                        }
+                      : undefined,
                   })
                 }
               >
@@ -2367,15 +2367,6 @@ export function SessionHeaderMenu({
           now={statusNow}
           onClose={() => setCustomSnoozeTarget(null)}
           onConfirm={(_sessionId, snoozedUntil) => void onSnooze(snoozedUntil)}
-        />
-      ) : null}
-      {onSetParentConversation ? (
-        <ParentConversationPickerDialog
-          target={parentPickerTarget}
-          onClose={() => setParentPickerTarget(null)}
-          onSelectParent={async (_sessionId, parentConversationId) => {
-            await onSetParentConversation(parentConversationId);
-          }}
         />
       ) : null}
       <SessionInfoDialog
@@ -8820,6 +8811,7 @@ export const SessionChatInterface = memo(
                           hasSessionRelations ? (
                             <CurrentSessionRelationsChip
                               sessionId={session.id}
+                              readOnly={headerSharing?.access === 'read'}
                               onOpenSession={handleOpenRelatedSession}
                             />
                           ) : undefined

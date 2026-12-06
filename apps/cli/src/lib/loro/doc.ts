@@ -31,6 +31,8 @@ import {
   AgentType,
   CliType,
   collectOnlineMachineIdsFromPresence,
+  computeActivityWatermarkPatch,
+  type ComputeActivityWatermarkPatchOptions,
   SessionControlPlaneMirror,
   SessionControlPlaneState,
   SessionStatusFactory,
@@ -4966,38 +4968,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
-  private computeActivityWatermarkPatch(
-    meta: SessionMeta | undefined,
-    next: number,
-    alertUser: boolean
-  ): Partial<SessionMeta> {
-    const currentLastMessageAt =
-      typeof meta?.lastMessageAt === 'number' && Number.isFinite(meta.lastMessageAt)
-        ? meta.lastMessageAt
-        : null;
-    const patch: Partial<SessionMeta> = {};
-    if (currentLastMessageAt === null || currentLastMessageAt < next) {
-      patch.lastMessageAt = next;
-    }
-    if (alertUser) {
-      if (meta?.unreadMessageAt !== undefined) {
-        const currentUnreadAt =
-          typeof meta.unreadMessageAt === 'number' && Number.isFinite(meta.unreadMessageAt)
-            ? meta.unreadMessageAt
-            : null;
-        if (currentUnreadAt === null || currentUnreadAt < next) {
-          patch.unreadMessageAt = next;
-        }
-      }
-    } else if (patch.lastMessageAt !== undefined && meta?.unreadMessageAt === undefined) {
-      // Snapshot the prior human-unread watermark before advancing lastMessageAt
-      // so legacy read/unread state is preserved while Agent-consumed turns stay quiet.
-      patch.unreadMessageAt = currentLastMessageAt;
-    }
-    return patch;
-  }
-
-  async setLastMessageAt(timestamp?: number, options?: { alertUser?: boolean }) {
+  async setLastMessageAt(timestamp?: number, options?: ComputeActivityWatermarkPatchOptions) {
     if (!this.mirror) throw new Error('SessionDocument not initialized');
     const alertUser = options?.alertUser !== false;
     const next =
@@ -5006,7 +4977,10 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       const current = await this.repo.getDocMeta(this.roomId);
       if (isLoroRepoDocDeleted(current)) return undefined;
       const meta = current?.meta as SessionMeta | undefined;
-      const patch = this.computeActivityWatermarkPatch(meta, next, alertUser);
+      const patch = computeActivityWatermarkPatch(meta, next, {
+        alertUser,
+        settleIfLatest: options?.settleIfLatest,
+      });
       if (Object.keys(patch).length > 0) {
         await this.repo.upsertDocMeta(this.roomId, patch);
       }
@@ -5048,7 +5022,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       const parent = await this.repo.getDocMeta(parentRoomId);
       if (isLoroRepoDocDeleted(parent)) return;
       const parentMeta = parent?.meta as SessionMeta | undefined;
-      const patch = this.computeActivityWatermarkPatch(parentMeta, timestamp, alertUser);
+      const patch = computeActivityWatermarkPatch(parentMeta, timestamp, { alertUser });
       if (Object.keys(patch).length > 0) {
         await this.repo.upsertDocMeta(parentRoomId, patch);
       }

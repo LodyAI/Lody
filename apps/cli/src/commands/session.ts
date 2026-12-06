@@ -13,7 +13,11 @@ import {
 } from '@/lib/session-command-environment';
 import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
 import type { SessionSteerResponse } from '@lody/shared';
-import { normalizeMcpServerIdSelection, resolveSessionConversationConfig } from '@lody/shared';
+import {
+  computeActivityWatermarkPatch,
+  normalizeMcpServerIdSelection,
+  resolveSessionConversationConfig,
+} from '@lody/shared';
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
 import {
   getMachineRoomId,
@@ -286,6 +290,10 @@ type PromptOptions = {
   promptFile?: string;
 };
 
+export type SessionCreatePlacement =
+  | { readonly kind: 'standalone' }
+  | { readonly kind: 'subconversation'; readonly parentConversationId?: SessionId };
+
 export type CreateOptions = CommonOptions &
   PromptOptions & {
     inputAttachments?: SessionInputAttachment[];
@@ -303,10 +311,8 @@ export type CreateOptions = CommonOptions &
     sessionOwnerUserId?: string;
     parent?: string;
     useCurrentSessionAsParent?: boolean;
-    /** Explicit logical parent conversation (`null` creates a standalone top-level conversation). */
-    parentConversationId?: SessionId | null;
-    /** Fire-and-forget standalone creation: detaches logical parent and alerts the human on completion. */
-    standalone?: boolean;
+    /** Mutually exclusive logical placement: standalone fire-and-forget vs sub-conversation. */
+    conversationPlacement?: SessionCreatePlacement;
     repo?: string;
     localProject?: string;
     worktree?: boolean;
@@ -2768,7 +2774,7 @@ async function removeHistoryEntryById(
 export async function updateSessionActivityTimestamps(
   manager: SessionActivityTimestampManager,
   sessionId: SessionId,
-  options?: { skipReadReceipt?: boolean }
+  options?: { skipReadReceipt?: boolean; alertUser?: boolean }
 ): Promise<void> {
   const nowMs = getServerNow();
   const roomId = getSessionRoomId(sessionId);
@@ -2776,10 +2782,19 @@ export async function updateSessionActivityTimestamps(
   if (isLoroRepoDocDeleted(existing)) return;
   const meta = existing?.meta as SessionMeta | undefined;
 
-  await manager.repo.upsertDocMeta(roomId, {
-    lastMessageAt: nowMs,
-    ...(options?.skipReadReceipt ? {} : { lastReadAt: nowMs }),
-  } satisfies Partial<SessionMeta>);
+  const patch = computeActivityWatermarkPatch(meta, nowMs, { alertUser: options?.alertUser });
+  if (!options?.skipReadReceipt) {
+    const currentLastReadAt =
+      typeof meta?.lastReadAt === 'number' && Number.isFinite(meta.lastReadAt)
+        ? meta.lastReadAt
+        : null;
+    if (currentLastReadAt === null || nowMs > currentLastReadAt) {
+      patch.lastReadAt = nowMs;
+    }
+  }
+  if (Object.keys(patch).length > 0) {
+    await manager.repo.upsertDocMeta(roomId, patch);
+  }
 
   const parentSessionId = meta?.parentSessionId;
   if (!parentSessionId || parentSessionId === sessionId) {
@@ -2790,20 +2805,17 @@ export async function updateSessionActivityTimestamps(
   const parentExisting = await manager.repo.getDocMeta(parentRoomId);
   if (isLoroRepoDocDeleted(parentExisting)) return;
   const parentMeta = parentExisting?.meta as SessionMeta | undefined;
-  const parentPatch: Partial<SessionMeta> = {};
-  const parentLastMessageAt =
-    typeof parentMeta?.lastMessageAt === 'number' && Number.isFinite(parentMeta.lastMessageAt)
-      ? parentMeta.lastMessageAt
-      : null;
-  if (parentLastMessageAt === null || nowMs > parentLastMessageAt) {
-    parentPatch.lastMessageAt = nowMs;
-  }
-  const parentLastReadAt =
-    typeof parentMeta?.lastReadAt === 'number' && Number.isFinite(parentMeta.lastReadAt)
-      ? parentMeta.lastReadAt
-      : null;
-  if (parentLastReadAt === null || nowMs > parentLastReadAt) {
-    parentPatch.lastReadAt = nowMs;
+  const parentPatch = computeActivityWatermarkPatch(parentMeta, nowMs, {
+    alertUser: options?.alertUser,
+  });
+  if (!options?.skipReadReceipt) {
+    const parentLastReadAt =
+      typeof parentMeta?.lastReadAt === 'number' && Number.isFinite(parentMeta.lastReadAt)
+        ? parentMeta.lastReadAt
+        : null;
+    if (parentLastReadAt === null || nowMs > parentLastReadAt) {
+      parentPatch.lastReadAt = nowMs;
+    }
   }
   if (Object.keys(parentPatch).length > 0) {
     await manager.repo.upsertDocMeta(parentRoomId, parentPatch);
@@ -2814,7 +2826,7 @@ export async function updateSessionActivityTimestampsBestEffort(
   manager: SessionActivityTimestampManager,
   sessionId: SessionId,
   logger: Pick<ReturnType<typeof getLogger>, 'warn'> = getLogger('session'),
-  options?: { skipReadReceipt?: boolean }
+  options?: { skipReadReceipt?: boolean; alertUser?: boolean }
 ): Promise<void> {
   try {
     await updateSessionActivityTimestamps(manager, sessionId, options);
@@ -4488,11 +4500,13 @@ export async function prepareSessionInput(
   // the generated title lands, which for ACP-owned titles is after the first turn.
   const title = normalizeCliValue(options.title);
   const draftTitle = title ? undefined : deriveDraftSessionTitle(prompt);
+  const isStandaloneCreate =
+    !parentSessionId && options.conversationPlacement?.kind === 'standalone';
   const logicalParentConversationId: SessionId | null | undefined = parentSessionId
     ? undefined
-    : options.standalone === true
+    : options.conversationPlacement?.kind === 'standalone'
       ? null
-      : options.parentConversationId;
+      : options.conversationPlacement?.parentConversationId;
   const meta = {
     id: sessionId,
     machineId: targetMachine.id,
@@ -4573,7 +4587,7 @@ export async function prepareSessionInput(
         configOptionValues: effectiveDispatchConfig.configOptionValues,
         chainDepth: options.chainDepth,
       }),
-      ...(options.standalone === true ? { _lodyStandaloneCreate: true as const } : {}),
+      ...(isStandaloneCreate ? { _lodyStandaloneCreate: true as const } : {}),
     },
     fileDiff: [],
     finished: true,
@@ -4656,7 +4670,7 @@ export async function createSessionResult(
         manager,
         sessionId,
         undefined,
-        options.standalone === true ? { skipReadReceipt: true } : undefined
+        options.delegatedRequester ? { skipReadReceipt: true, alertUser: false } : undefined
       );
       await manager.repo.upsertDocMeta(sessionRoomId, {
         status: SessionStatusFactory.idle(),
@@ -5039,6 +5053,9 @@ export async function sendSessionChatResult(
           return rest;
         })()
       : userTurn.inputConfig;
+  const chatActivityOptions = delegatedRequester
+    ? ({ skipReadReceipt: true, alertUser: false } as const)
+    : undefined;
   if (
     remoteMachine &&
     steerTurnId !== undefined &&
@@ -5046,7 +5063,12 @@ export async function sendSessionChatResult(
     steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
-    await updateSessionActivityTimestampsBestEffort(manager, sessionId);
+    await updateSessionActivityTimestampsBestEffort(
+      manager,
+      sessionId,
+      undefined,
+      chatActivityOptions
+    );
     // Bound setup separately: cold connections must not consume the offer's
     // five-second response budget. Late setup must never send after fallback.
     let accepting = true;
@@ -5120,7 +5142,12 @@ export async function sendSessionChatResult(
     steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
-    await updateSessionActivityTimestampsBestEffort(manager, sessionId);
+    await updateSessionActivityTimestampsBestEffort(
+      manager,
+      sessionId,
+      undefined,
+      chatActivityOptions
+    );
     const response = await localHost.steerSession({
       sessionId,
       expectedTurnId: steerTurnId,
@@ -5157,7 +5184,12 @@ export async function sendSessionChatResult(
   // running the turn, so a later failure must not un-dispatch it.
   let dispatched = false;
   try {
-    await updateSessionActivityTimestampsBestEffort(manager, sessionId);
+    await updateSessionActivityTimestampsBestEffort(
+      manager,
+      sessionId,
+      undefined,
+      chatActivityOptions
+    );
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await writeDispatchPointer({ manager, sessionId, userTurnId });
     dispatched = true;

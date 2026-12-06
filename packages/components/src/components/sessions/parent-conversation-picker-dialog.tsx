@@ -1,16 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { dialog } from '@lody/ui/dialog/dialog.tokens.stylex';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Check, Search, Unlink } from 'lucide-react';
-import { useAtomValue } from 'jotai';
+import { atom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
+  filterValidParentConversationCandidates,
   getSessionLaunchConfigLegacyFields,
-  isValidParentConversationCandidate,
   resolveProjectGitHubRepo,
   resolveSessionLogicalParentId,
+  resolveSessionRootConversationId,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
@@ -181,6 +182,12 @@ const styles = stylex.create({
 export type ParentConversationPickerTarget = {
   sessionId: SessionId;
   sessionTitle: string;
+  onSelectParent?: (sessionId: SessionId, parentConversationId: SessionId | null) => Promise<void>;
+};
+
+export type ParentConversationPickerViewTarget = {
+  sessionId: SessionId;
+  sessionTitle: string;
   currentParentId: SessionId | null;
 };
 
@@ -191,11 +198,37 @@ export type ParentConversationPickerDialogProps = {
 };
 
 export type ParentConversationPickerDialogViewProps = {
-  target: ParentConversationPickerTarget;
+  target: ParentConversationPickerViewTarget;
   candidates: readonly SessionMeta[];
   onClose: () => void;
   onSelectParent: (sessionId: SessionId, parentConversationId: SessionId | null) => Promise<void>;
 };
+
+const parentConversationPickerTargetAtom = atom<ParentConversationPickerTarget | null>(null);
+
+/**
+ * Imperative trigger for the workspace-singleton parent conversation picker host
+ * (`ParentConversationPickerHost`). Adds zero subscriptions to calling rows or menus.
+ */
+export function useOpenParentConversationPicker() {
+  const setTarget = useSetAtom(parentConversationPickerTargetAtom);
+  return useCallback(
+    (target: ParentConversationPickerTarget) => {
+      setTarget(target);
+    },
+    [setTarget]
+  );
+}
+
+/** Runs an inline menu detach action with single-owner error toast and no unhandled rejection. */
+export function detachSessionParentWithToast(
+  detach: (() => void | Promise<void>) | undefined
+): void {
+  if (!detach) return;
+  void Promise.resolve(detach()).catch((error: unknown) => {
+    toast.error(error instanceof Error && error.message ? error.message : String(error));
+  });
+}
 
 function candidateActivityMs(session: SessionMeta): number {
   if (typeof session.lastMessageAt === 'number' && Number.isFinite(session.lastMessageAt)) {
@@ -412,36 +445,29 @@ function OpenParentConversationPickerDialog({
 }: {
   target: ParentConversationPickerTarget;
   onClose: () => void;
-  onSelectParent?: (sessionId: SessionId, parentConversationId: SessionId | null) => Promise<void>;
+  onSelectParent: (sessionId: SessionId, parentConversationId: SessionId | null) => Promise<void>;
 }) {
   const sessions = useAtomValue(allActiveSessionsAtom);
-  const { setSessionParentConversation } = useSessionActions();
 
   const { candidates, resolvedCurrentParentId } = useMemo(() => {
     const sessionsById = new Map<SessionId, SessionMeta>();
     for (const session of sessions) sessionsById.set(session.id, session);
-    const eligible = sessions.filter(
-      (candidate) =>
-        !candidate.isArchived &&
-        !candidate.parentSessionId &&
-        isValidParentConversationCandidate(target.sessionId, candidate.id, sessionsById)
-    );
+    const eligible = filterValidParentConversationCandidates(target.sessionId, sessions);
     const targetMeta = sessionsById.get(target.sessionId);
-    const logicalParent = targetMeta ? resolveSessionLogicalParentId(targetMeta) : null;
-    const resolvedCurrent =
-      target.currentParentId ??
-      (logicalParent
-        ? ((sessionsById.get(logicalParent)?.parentSessionId ?? logicalParent) as SessionId)
-        : null);
+    const logicalParent = targetMeta ? resolveSessionLogicalParentId(targetMeta) : undefined;
+    const resolvedCurrent = logicalParent
+      ? (resolveSessionRootConversationId(logicalParent, sessionsById) ?? logicalParent)
+      : null;
     return { candidates: eligible, resolvedCurrentParentId: resolvedCurrent };
-  }, [sessions, target.currentParentId, target.sessionId]);
+  }, [sessions, target.sessionId]);
 
-  const resolvedTarget = useMemo<ParentConversationPickerTarget>(
+  const resolvedTarget = useMemo<ParentConversationPickerViewTarget>(
     () => ({
-      ...target,
+      sessionId: target.sessionId,
+      sessionTitle: target.sessionTitle,
       currentParentId: resolvedCurrentParentId,
     }),
-    [resolvedCurrentParentId, target]
+    [resolvedCurrentParentId, target.sessionId, target.sessionTitle]
   );
 
   return (
@@ -449,7 +475,24 @@ function OpenParentConversationPickerDialog({
       target={resolvedTarget}
       candidates={candidates}
       onClose={onClose}
-      onSelectParent={onSelectParent ?? setSessionParentConversation}
+      onSelectParent={onSelectParent}
+    />
+  );
+}
+
+function OpenParentConversationPickerDialogWithDefaultSave({
+  target,
+  onClose,
+}: {
+  target: ParentConversationPickerTarget;
+  onClose: () => void;
+}) {
+  const { setSessionParentConversation } = useSessionActions();
+  return (
+    <OpenParentConversationPickerDialog
+      target={target}
+      onClose={onClose}
+      onSelectParent={setSessionParentConversation}
     />
   );
 }
@@ -465,11 +508,33 @@ export function ParentConversationPickerDialog({
   onSelectParent,
 }: ParentConversationPickerDialogProps) {
   if (!target) return null;
+  if (onSelectParent) {
+    return (
+      <OpenParentConversationPickerDialog
+        target={target}
+        onClose={onClose}
+        onSelectParent={onSelectParent}
+      />
+    );
+  }
+  return <OpenParentConversationPickerDialogWithDefaultSave target={target} onClose={onClose} />;
+}
+
+/**
+ * Workspace-singleton host mounted once in `AuthenticatedWorkspaceContent`.
+ * Subscribes only to the open-target atom when closed; opens `OpenParentConversationPickerDialog`
+ * on demand so sidebar rows, headers, mobile menus, and relation chips never duplicate dialog state.
+ */
+export function ParentConversationPickerHost() {
+  const target = useAtomValue(parentConversationPickerTargetAtom);
+  const setTarget = useSetAtom(parentConversationPickerTargetAtom);
+  const handleClose = useCallback(() => setTarget(null), [setTarget]);
+  if (!target) return null;
   return (
-    <OpenParentConversationPickerDialog
+    <ParentConversationPickerDialog
       target={target}
-      onClose={onClose}
-      onSelectParent={onSelectParent}
+      onClose={handleClose}
+      onSelectParent={target.onSelectParent}
     />
   );
 }

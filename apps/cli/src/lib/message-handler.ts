@@ -88,7 +88,10 @@ import type { SessionActivePresencePhase } from './loro/session-active-presence'
 import { projectTurnAttention, type TerminalOutcome } from '@lody/shared/notifications';
 import { reportIfWasmFault } from './loro/wasm-runtime-health';
 import { reportIfLoroMemoryLimit } from './loro/wasm-memory-recovery';
-import { turnNotificationAudience } from './notifications/turn-notification-audience';
+import {
+  isStandaloneCreateInputConfig,
+  turnNotificationAudience,
+} from './notifications/turn-notification-audience';
 import { fileLocksLegacy } from '@/utils/file-lock';
 import { Effect } from 'effect';
 import { awaitSessionHistoryOwner } from '@/session/session-history-owner';
@@ -1345,7 +1348,10 @@ export class MessageHandler {
           this.executionService.setTurnNotificationAudience(
             sessionId,
             userTurnId,
-            turnNotificationAudience(input.turn.author, input.turn.inputConfig)
+            turnNotificationAudience(input.turn.author),
+            isStandaloneCreateInputConfig(input.turn.inputConfig)
+              ? { standaloneCreate: true }
+              : undefined
           );
         }
         const meta = await sessionDoc.getMetaState();
@@ -1806,7 +1812,9 @@ export class MessageHandler {
       throw new Error(`Session is ${initialTarget.statusType}; image upload is unavailable`);
     }
 
-    await sessionDoc.setLastMessageAt(Date.now());
+    await sessionDoc.setLastMessageAt(Date.now(), {
+      alertUser: this.executionService.shouldAlertUserForActiveTurn(args.sessionId),
+    });
     this.logger.debug(
       `[${args.sessionId}] Codex inline image uploaded (callId=${args.callId} historyEntryId=${historyEntryId})`
     );
@@ -3810,13 +3818,14 @@ export class MessageHandler {
         options.useCurrentSessionAsParent = command.useCurrentSessionAsParent;
       }
       if (command.standalone === true) {
-        options.standalone = true;
-      }
-      if (
-        command.parentConversationId === null ||
-        typeof command.parentConversationId === 'string'
-      ) {
-        options.parentConversationId = command.parentConversationId as SessionId | null;
+        options.conversationPlacement = { kind: 'standalone' };
+      } else if (typeof command.parentConversationId === 'string') {
+        options.conversationPlacement = {
+          kind: 'subconversation',
+          parentConversationId: command.parentConversationId as SessionId,
+        };
+      } else if (command.parentConversationId === null) {
+        options.conversationPlacement = { kind: 'standalone' };
       }
       const workContext = command.workContext;
       if (workContext && typeof workContext === 'object' && !Array.isArray(workContext)) {
@@ -11228,7 +11237,9 @@ export class MessageHandler {
       attachedTo = 'new_entry';
     }
 
-    await sessionDoc.setLastMessageAt();
+    await sessionDoc.setLastMessageAt(undefined, {
+      alertUser: this.executionService.shouldAlertUserForActiveTurn(sessionId),
+    });
 
     const remainingUploads = files.length - uploadedImages.length;
     const partialUploadMessage =
@@ -11470,7 +11481,9 @@ export class MessageHandler {
       attachedTo = 'new_entry';
     }
 
-    await sessionDoc.setLastMessageAt();
+    await sessionDoc.setLastMessageAt(undefined, {
+      alertUser: this.executionService.shouldAlertUserForActiveTurn(sessionId),
+    });
 
     const partialMessage =
       failures.length > 0

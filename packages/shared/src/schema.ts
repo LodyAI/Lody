@@ -694,7 +694,7 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   userId: string;
   status?: SessionStatus;
   isArchived?: boolean;
-  /** User-owned tree execution barrier; inherited through containment and precise opener links. */
+  /** User-owned tree execution barrier; inherited through containment and logical-parent links. */
   collaborationStopped?: boolean;
   /** Turns and queued items from a bundle import that never run in `workspaceId`. */
   importFence?: SessionImportFence;

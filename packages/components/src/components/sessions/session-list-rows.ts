@@ -13,7 +13,13 @@ import type {
 import { resolveProjectGitHubRepo, resolveSessionHistoryBackendKind } from '@lody/shared';
 import type { SessionListRow, SessionListRowOwner } from '@/components/session-list';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
-import { placeOpenedSessionsWithOpeners } from '@/lib/session-opened-by-tree';
+import {
+  placeOpenedSessionsWithOpeners,
+  resolveSidebarLogicalParentRowId,
+  resolveSidebarOpenerProvenanceRootId,
+  resolveSidebarRowParentId,
+} from '@/lib/session-opened-by-tree';
+export { resolveSidebarLogicalParentRowId, resolveSidebarOpenerProvenanceRootId };
 
 export type SessionListScope = 'my' | 'team';
 
@@ -163,51 +169,6 @@ export function buildSidebarOpenerRowResolver(
 ): (openerSessionId: string | null | undefined) => string | null {
   const sessionsById = buildSessionMetaById(allSessions);
   return (openerSessionId) => resolveSidebarOpenerRowId(openerSessionId, sessionsById);
-}
-
-/**
- * Resolves the sidebar ROW id a Session nests under.
- *
- * Precedence:
- * 1. Explicit `parentConversationId === null` → `null` (standalone, never nests).
- * 2. Explicit `parentConversationId: <id>` → resolved to its root row.
- * 3. `parentConversationId === undefined` → falls back to `openedByRootSessionId`
- *    or `resolveOpenerRowId(openedBySessionId)`.
- */
-export function resolveSidebarLogicalParentRowId(
-  session: Pick<
-    SessionMeta,
-    'parentConversationId' | 'openedByRootSessionId' | 'openedBySessionId'
-  >,
-  resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null
-): string | null {
-  if (session.parentConversationId === null) return null;
-  if (typeof session.parentConversationId === 'string') {
-    const trimmed = normalizeString(session.parentConversationId);
-    if (!trimmed) return null;
-    return resolveOpenerRowId?.(trimmed) ?? trimmed;
-  }
-  return (
-    normalizeString(session.openedByRootSessionId) ||
-    resolveOpenerRowId?.(session.openedBySessionId) ||
-    normalizeString(session.openedBySessionId) ||
-    null
-  );
-}
-
-/**
- * Resolves the root route id for creation provenance (`openedBySessionId`),
- * independent of any later `parentConversationId` reparenting or detachment.
- */
-export function resolveSidebarOpenerProvenanceRootId(
-  session: Pick<SessionMeta, 'openedByRootSessionId' | 'openedBySessionId'>,
-  resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null
-): string | null {
-  const openerId = normalizeString(session.openedBySessionId);
-  if (!openerId) return null;
-  return (
-    normalizeString(session.openedByRootSessionId) || resolveOpenerRowId?.(openerId) || openerId
-  );
 }
 
 /**
@@ -563,7 +524,7 @@ export function placeWorkspaceSessionsWithOpeners(
   const taskGroupFields = new Map<string, Pick<SessionListRow, 'repoFullName' | 'projectGroup'>>();
   const addTask = (task: SessionListRow, groupKey: string) => {
     groupBySessionId.set(task.sessionId, groupKey);
-    openerRowBySessionId.set(task.sessionId, task.openedByRowSessionId ?? null);
+    openerRowBySessionId.set(task.sessionId, resolveSidebarRowParentId(task));
     if (!taskGroupFields.has(groupKey)) {
       taskGroupFields.set(groupKey, {
         repoFullName: task.repoFullName ?? null,

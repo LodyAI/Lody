@@ -83,13 +83,40 @@ const OperationOutputPreviewSchema = z
   })
   .strict();
 
-export const LodyOperationItemSchema = z.discriminatedUnion('status', [
+export const LodyOperationItemSchema = z.union([
+  z.discriminatedUnion('status', [
+    z
+      .object({
+        status: z.literal('active'),
+        label: z.string().optional(),
+        target: OperationTargetSchema,
+        inputDurable: z.boolean(),
+      })
+      .strict(),
+    z
+      .object({
+        status: z.literal('failed'),
+        label: z.string().optional(),
+        target: OperationTargetSchema.optional(),
+        error: LodyErrorSchema,
+      })
+      .strict(),
+    z
+      .object({
+        status: z.literal('cancelled'),
+        cancellationReason: z.literal('user_stop').optional(),
+        label: z.string().optional(),
+        target: OperationTargetSchema.optional(),
+      })
+      .strict(),
+  ]),
   z
     .object({
-      status: z.literal('active'),
+      status: z.literal('succeeded'),
       label: z.string().optional(),
       target: OperationTargetSchema,
-      inputDurable: z.boolean(),
+      assistantTurnId: z.string(),
+      output: OperationOutputPreviewSchema.optional(),
     })
     .strict(),
   z
@@ -97,25 +124,7 @@ export const LodyOperationItemSchema = z.discriminatedUnion('status', [
       status: z.literal('succeeded'),
       label: z.string().optional(),
       target: OperationTargetSchema,
-      assistantTurnId: z.string().optional(),
-      standalone: z.literal(true).optional(),
-      output: OperationOutputPreviewSchema.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      status: z.literal('failed'),
-      label: z.string().optional(),
-      target: OperationTargetSchema.optional(),
-      error: LodyErrorSchema,
-    })
-    .strict(),
-  z
-    .object({
-      status: z.literal('cancelled'),
-      cancellationReason: z.literal('user_stop').optional(),
-      label: z.string().optional(),
-      target: OperationTargetSchema.optional(),
+      standalone: z.literal(true),
     })
     .strict(),
 ]);
@@ -210,11 +219,18 @@ export type LodyOperationItemResult =
       status: 'succeeded';
       label?: string;
       target: LodyOperationItemTarget;
-      /** Absent for fire-and-forget standalone session creation (no completion receipt awaited). */
-      assistantTurnId?: string;
-      /** True when a standalone create finished upon durable dispatch without waiting for turn completion. */
-      standalone?: true;
+      standalone?: undefined;
+      assistantTurnId: string;
       output?: LodyOperationOutputPreview;
+    }
+  | {
+      status: 'succeeded';
+      label?: string;
+      target: LodyOperationItemTarget;
+      /** True when a standalone create finished upon durable dispatch without waiting for turn completion. */
+      standalone: true;
+      assistantTurnId?: undefined;
+      output?: undefined;
     }
   | {
       status: 'failed';

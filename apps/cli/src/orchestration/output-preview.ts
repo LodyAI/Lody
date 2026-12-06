@@ -166,7 +166,7 @@ export function reboundOutputPreview(
 }
 
 const historyItem = (item: LodyOperationItemResult): LodyOperationItemResult => {
-  if (item.status !== 'succeeded' || !item.output) return item;
+  if (item.status !== 'succeeded' || item.standalone || !item.output) return item;
   const original = item.output;
   if (bytes(original.text) <= HISTORY_OUTPUT_PREVIEW_MAX_BYTES) {
     return {
@@ -179,12 +179,10 @@ const historyItem = (item: LodyOperationItemResult): LodyOperationItemResult => 
     };
   }
   const rebounded =
-    (item.assistantTurnId
-      ? reboundOutputPreview(original, HISTORY_OUTPUT_PREVIEW_MAX_BYTES, {
-          sessionId: item.target.sessionId,
-          turnId: item.assistantTurnId,
-        })
-      : undefined) ?? previewOutput(original.text, HISTORY_OUTPUT_PREVIEW_MAX_BYTES);
+    reboundOutputPreview(original, HISTORY_OUTPUT_PREVIEW_MAX_BYTES, {
+      sessionId: item.target.sessionId,
+      turnId: item.assistantTurnId,
+    }) ?? previewOutput(original.text, HISTORY_OUTPUT_PREVIEW_MAX_BYTES);
   const extraOmittedBytes = Math.max(0, bytes(original.text) - bytes(rebounded.text));
   const omittedBytes = (original.omittedBytes ?? 0) + extraOmittedBytes;
   return {

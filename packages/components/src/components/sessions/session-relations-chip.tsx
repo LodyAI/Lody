@@ -41,11 +41,7 @@ import {
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { useWorkingHandOver } from '@/ui/working-status-mark';
 import { PopoverActionChip } from './info-chip';
-import {
-  ParentConversationPickerDialog,
-  type ParentConversationPickerTarget,
-} from './parent-conversation-picker-dialog';
-import { resolveSidebarLogicalParentRowId } from './session-list-rows';
+import { useOpenParentConversationPicker } from './parent-conversation-picker-dialog';
 
 // Branches meet a 28px pill's centre (2px gap + 2px row inset + 14px); the
 // trunk runs under the parent's agent icon (2px inset + 8px padding + 7px).
@@ -213,53 +209,41 @@ export function useHasSessionRelations(sessionId: SessionId): boolean {
  */
 export function CurrentSessionRelationsChip({
   sessionId,
+  readOnly = false,
   onOpenSession,
 }: {
   sessionId: SessionId;
+  readOnly?: boolean;
   onOpenSession: (target: SessionNavigationTarget) => void;
 }) {
   const sessions = useAtomValue(allActiveSessionsAtom);
-  const { setSessionParentConversation, setTreeCollaborationStopped } = useSessionActions();
-  const [parentPickerTarget, setParentPickerTarget] =
-    useState<ParentConversationPickerTarget | null>(null);
+  const { setTreeCollaborationStopped } = useSessionActions();
+  const openParentPicker = useOpenParentConversationPicker();
   const tree = useMemo(() => buildSessionRelationTree(sessions, sessionId), [sessions, sessionId]);
   const currentSession = useMemo(
     () => sessions.find((session) => session.id === sessionId) ?? null,
     [sessions, sessionId]
   );
   const canEditParent = Boolean(
-    currentSession && !currentSession.parentSessionId && !currentSession.isArchived
+    !readOnly && currentSession && !currentSession.parentSessionId && !currentSession.isArchived
   );
-  const currentParentId = currentSession
-    ? (resolveSidebarLogicalParentRowId(currentSession) as SessionId | null)
-    : null;
   return tree ? (
-    <>
-      <SessionRelationsChip
-        key={tree.session.id}
-        tree={tree}
-        currentSessionId={sessionId}
-        onOpenSession={onOpenSession}
-        onSetCollaborationStopped={(stopped) =>
-          setTreeCollaborationStopped(tree.session.id, stopped)
-        }
-        onEditParent={
-          canEditParent && currentSession
-            ? () =>
-                setParentPickerTarget({
-                  sessionId: currentSession.id,
-                  sessionTitle: currentSession.title ?? '',
-                  currentParentId,
-                })
-            : undefined
-        }
-      />
-      <ParentConversationPickerDialog
-        target={parentPickerTarget}
-        onClose={() => setParentPickerTarget(null)}
-        onSelectParent={setSessionParentConversation}
-      />
-    </>
+    <SessionRelationsChip
+      key={tree.session.id}
+      tree={tree}
+      currentSessionId={sessionId}
+      onOpenSession={onOpenSession}
+      onSetCollaborationStopped={(stopped) => setTreeCollaborationStopped(tree.session.id, stopped)}
+      onEditParent={
+        canEditParent && currentSession
+          ? () =>
+              openParentPicker({
+                sessionId: currentSession.id,
+                sessionTitle: currentSession.title ?? '',
+              })
+          : undefined
+      }
+    />
   ) : null;
 }
 
@@ -548,9 +532,7 @@ function RelationPill({
   const title = session.title?.trim() || t('sessions.untitled', 'Untitled session');
   const unread = !isCurrent && sessionHasUnreadMessages(session);
   const failedTurn = !isCurrent && hasUnseenFailedLatestTurn(session);
-  const working =
-    useWorkingHandOver(liveStatus != null, unread && !failedTurn) &&
-    (liveStatus != null || !failedTurn);
+  const working = useWorkingHandOver(liveStatus != null, unread, failedTurn);
   return (
     <button
       type="button"
