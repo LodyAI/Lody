@@ -4824,6 +4824,7 @@ describe('checkpoint joins for member invitations and account pairing', () => {
     const terminals = new Map<string, string>();
     const joinedByLookup = new Map<string, Set<string>>();
     let failVerifyDoneOnce = true;
+    let failHaltOnce = true;
     const requests: {
       lookupId: string;
       request: Uint8Array;
@@ -4842,7 +4843,24 @@ describe('checkpoint joins for member invitations and account pairing', () => {
         Effect.sync(() => {
           halted.add(id);
         }),
-      recordUpgradeHaltWithEntries: () => Effect.fail(new Error('halt tx rolled back')),
+      recordUpgradeHaltWithEntries: (
+        id: string,
+        _at: number,
+        entries: readonly { lookupId: string; workspaceId: string }[]
+      ) =>
+        Effect.suspend(() => {
+          if (failHaltOnce) {
+            failHaltOnce = false;
+            return Effect.fail(new Error('halt tx rolled back'));
+          }
+          halted.add(id);
+          for (const entry of entries) {
+            const set = joinedByLookup.get(entry.lookupId) ?? new Set<string>();
+            set.add(entry.workspaceId);
+            joinedByLookup.set(entry.lookupId, set);
+          }
+          return Effect.void;
+        }),
       latestRequest: () => Effect.succeed(requests.at(-1) ?? null),
       hasRequest: (id: string) => Effect.succeed(requests.some((r) => r.lookupId === id)),
       insertRequest: (row: (typeof requests)[number]) =>
@@ -5047,5 +5065,316 @@ describe('checkpoint joins for member invitations and account pairing', () => {
     );
     expect(selectAAfterCancel.status).toBe('upgrade-required');
     expect(coldSubmitCalls).toBe(1);
+  });
+
+  it('re-verifies unfinished approvals on cold restart so verify:done crash and sibling network error never falsely halt healthy workspaces', async () => {
+    const { makeAccountPairing, pairingApprovalOf } = await import('../src/account-pairing');
+    const { derivePairingKeys, encodePairingApproval, pairingApprovalTag, parsePairingString } =
+      await import('@lody/e2ee-core/protocol');
+    const { sha256 } = await import('@noble/hashes/sha2.js');
+    const f = await buildCheckpointedLedger();
+    const genesisA = new Uint8Array(32).fill(0x97);
+    const genesisB = new Uint8Array(32).fill(0x98);
+    const approverId = new Uint8Array(32).fill(7);
+
+    const runScenarioB = async () => {
+      const halted = new Set<string>();
+      const terminals = new Map<string, string>();
+      const joinedByLookup = new Map<string, Set<string>>();
+      let failVerifyDoneOnce = true;
+      const requests: {
+        lookupId: string;
+        request: Uint8Array;
+        requestTag: string;
+        direction: 'requester-shows' | 'approver-shows';
+        expiresAt: number;
+      }[] = [];
+      const store = {
+        terminal: (id: string) => Effect.succeed((terminals.get(id) as never) ?? null),
+        settle: (id: string, _role: 'requester' | 'approver', state: string) =>
+          Effect.sync(() => {
+            if (!terminals.has(id)) terminals.set(id, state);
+          }),
+        isUpgradeHalted: (id: string) => Effect.succeed(halted.has(id)),
+        recordUpgradeHalt: (id: string) =>
+          Effect.sync(() => {
+            halted.add(id);
+          }),
+        latestRequest: () => Effect.succeed(requests.at(-1) ?? null),
+        hasRequest: (id: string) => Effect.succeed(requests.some((r) => r.lookupId === id)),
+        insertRequest: (row: (typeof requests)[number]) =>
+          Effect.sync(() => {
+            requests.push(row);
+          }),
+        joined: (id: string) => Effect.succeed(new Set(joinedByLookup.get(id) ?? [])),
+        addJoined: (id: string, ws: string) =>
+          Effect.suspend(() => {
+            if (ws === 'verify:done:0' && failVerifyDoneOnce) {
+              failVerifyDoneOnce = false;
+              return Effect.fail(new Error('crash before verify:done'));
+            }
+            const set = joinedByLookup.get(id) ?? new Set<string>();
+            set.add(ws);
+            joinedByLookup.set(id, set);
+            return Effect.void;
+          }),
+        approvedRequest: () => Effect.succeed(null),
+        insertApprovedRequest: () => Effect.void,
+        admissionsByLookup: () => Effect.succeed([]),
+        admissionByKey: () => Effect.succeed(null),
+        insertAdmission: () => Effect.void,
+        setAdmissionInvitation: () => Effect.void,
+      };
+      let submitted: {
+        lookupId: string;
+        requestHex: string;
+        approvalHex?: string;
+        approvalTagHex?: string;
+      } | null = null;
+      const makeRelay = () => ({
+        submit: (req: { lookupId: string; requestHex: string }) =>
+          Effect.sync(() => {
+            submitted = { lookupId: req.lookupId, requestHex: req.requestHex };
+          }),
+        claim: () =>
+          Effect.sync(() => ({
+            status: 'approved' as const,
+            approvals: submitted?.approvalHex
+              ? [
+                  {
+                    approvalHex: submitted.approvalHex,
+                    approvalTagHex: submitted.approvalTagHex!,
+                    invitations: [],
+                  },
+                ]
+              : [],
+            invitations: [],
+          })),
+        lookup: () => Effect.succeed(null),
+        approve: () => Effect.void,
+        decline: () => Effect.void,
+      });
+      const makeWorkspaces = () =>
+        Effect.succeed([
+          {
+            workspaceId: 'ws-healthy-a',
+            name: 'Healthy A',
+            genesis: genesisA,
+            identity: () =>
+              Effect.succeed({
+                possessionEvidence: f.newDeviceAdmission.evidence,
+                credentialHash: new Uint8Array(32).fill(1),
+              }),
+            admissionSigner: () => Effect.succeed(approverId),
+            acceptHistory: () => Effect.void,
+          },
+        ]);
+      const p1 = makeAccountPairing({
+        account: 'acct1111',
+        store: store as never,
+        relay: makeRelay() as never,
+        deviceName: 'Test Device',
+        approverWorkspaces: () => Effect.succeed([]),
+        requesterWorkspaces: makeWorkspaces,
+      });
+      const req = await Effect.runPromise(p1.requestAccountPairing({}));
+      const keys = ok(derivePairingKeys(ok(parsePairingString(req.pairingString!))));
+      const approval = pairingApprovalOf(
+        sha256(new Uint8Array(Buffer.from(submitted!.requestHex, 'hex'))),
+        [{ genesis: genesisA, approver: approverId, record: f.admissionRecord }]
+      );
+      submitted!.approvalHex = toHex(ok(encodePairingApproval(approval)));
+      submitted!.approvalTagHex = toHex(ok(pairingApprovalTag(keys, approval)));
+      await expect(Effect.runPromise(p1.accountPairingRequest())).rejects.toThrow('e2ee_storage');
+
+      const cold = makeAccountPairing({
+        account: 'acct1111',
+        store: store as never,
+        relay: makeRelay() as never,
+        deviceName: 'Test Device',
+        approverWorkspaces: () => Effect.succeed([]),
+        requesterWorkspaces: makeWorkspaces,
+      });
+      await Effect.runPromise(cold.cancelAccountPairing({ expectedLookupId: req.lookupId }));
+      expect(joinedByLookup.get('upgrade-halt:workspace')).toBeUndefined();
+      const rePair = await Effect.runPromise(
+        cold.requestAccountPairing({ workspaceId: 'ws-healthy-a' })
+      );
+      expect(rePair.status).toBe('waiting');
+    };
+    await runScenarioB();
+
+    const halted = new Set<string>();
+    const terminals = new Map<string, string>();
+    const joinedByLookup = new Map<string, Set<string>>();
+    let failHaltTxOnce = true;
+    let bNetworkDown = true;
+    const requests: {
+      lookupId: string;
+      request: Uint8Array;
+      requestTag: string;
+      direction: 'requester-shows' | 'approver-shows';
+      expiresAt: number;
+    }[] = [];
+    const store = {
+      terminal: (id: string) => Effect.succeed((terminals.get(id) as never) ?? null),
+      settle: (id: string, _role: 'requester' | 'approver', state: string) =>
+        Effect.sync(() => {
+          if (!terminals.has(id)) terminals.set(id, state);
+        }),
+      isUpgradeHalted: (id: string) => Effect.succeed(halted.has(id)),
+      recordUpgradeHalt: (id: string) =>
+        Effect.sync(() => {
+          halted.add(id);
+        }),
+      recordUpgradeHaltWithEntries: (
+        lookupId: string,
+        _at: number,
+        entries: readonly { lookupId: string; workspaceId: string }[]
+      ) =>
+        Effect.suspend(() => {
+          if (failHaltTxOnce) {
+            failHaltTxOnce = false;
+            return Effect.fail(new Error('halt tx rollback'));
+          }
+          halted.add(lookupId);
+          for (const entry of entries) {
+            const set = joinedByLookup.get(entry.lookupId) ?? new Set<string>();
+            set.add(entry.workspaceId);
+            joinedByLookup.set(entry.lookupId, set);
+          }
+          return Effect.void;
+        }),
+      latestRequest: () => Effect.succeed(requests.at(-1) ?? null),
+      hasRequest: (id: string) => Effect.succeed(requests.some((r) => r.lookupId === id)),
+      insertRequest: (row: (typeof requests)[number]) =>
+        Effect.sync(() => {
+          requests.push(row);
+        }),
+      joined: (id: string) => Effect.succeed(new Set(joinedByLookup.get(id) ?? [])),
+      addJoined: (id: string, ws: string) =>
+        Effect.sync(() => {
+          const set = joinedByLookup.get(id) ?? new Set<string>();
+          set.add(ws);
+          joinedByLookup.set(id, set);
+        }),
+      approvedRequest: () => Effect.succeed(null),
+      insertApprovedRequest: () => Effect.void,
+      admissionsByLookup: () => Effect.succeed([]),
+      admissionByKey: () => Effect.succeed(null),
+      insertAdmission: () => Effect.void,
+      setAdmissionInvitation: () => Effect.void,
+    };
+    let submitCalls = 0;
+    let submitted: {
+      lookupId: string;
+      requestHex: string;
+      approvalHex?: string;
+      approvalTagHex?: string;
+    } | null = null;
+    const makeRelay = () => ({
+      submit: (req: { lookupId: string; requestHex: string }) =>
+        Effect.sync(() => {
+          submitCalls++;
+          submitted = { lookupId: req.lookupId, requestHex: req.requestHex };
+        }),
+      claim: () =>
+        Effect.sync(() => ({
+          status: 'approved' as const,
+          approvals: submitted?.approvalHex
+            ? [
+                {
+                  approvalHex: submitted.approvalHex,
+                  approvalTagHex: submitted.approvalTagHex!,
+                  invitations: [],
+                },
+              ]
+            : [],
+          invitations: [],
+        })),
+      lookup: () => Effect.succeed(null),
+      approve: () => Effect.void,
+      decline: () => Effect.void,
+    });
+    const makeWorkspaces = (_hints?: unknown, filter?: { workspaceId?: string }) => {
+      const all = [
+        {
+          workspaceId: 'ws-a',
+          name: 'Halted A',
+          genesis: genesisA,
+          identity: () =>
+            Effect.succeed({
+              possessionEvidence: f.newDeviceAdmission.evidence,
+              credentialHash: new Uint8Array(32).fill(1),
+            }),
+          admissionSigner: () => Effect.succeed(approverId),
+          acceptHistory: () =>
+            Effect.fail(
+              Object.assign(new Error('e2ee_upgrade-required'), { code: 'upgrade-required' })
+            ),
+        },
+        {
+          workspaceId: 'ws-b',
+          name: 'Network B',
+          genesis: genesisB,
+          identity: () =>
+            Effect.succeed({
+              possessionEvidence: f.newDeviceAdmission.evidence,
+              credentialHash: new Uint8Array(32).fill(2),
+            }),
+          admissionSigner: () => Effect.succeed(approverId),
+          acceptHistory: () =>
+            bNetworkDown ? Effect.fail(new Error('network timeout')) : Effect.void,
+        },
+      ];
+      return Effect.succeed(
+        filter?.workspaceId ? all.filter((w) => w.workspaceId === filter.workspaceId) : all
+      );
+    };
+    const p2 = makeAccountPairing({
+      account: 'acct1111',
+      store: store as never,
+      relay: makeRelay() as never,
+      deviceName: 'Test Device',
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: makeWorkspaces,
+    });
+    const req2 = await Effect.runPromise(p2.requestAccountPairing({}));
+    const keys2 = ok(derivePairingKeys(ok(parsePairingString(req2.pairingString!))));
+    const approval2 = pairingApprovalOf(
+      sha256(new Uint8Array(Buffer.from(submitted!.requestHex, 'hex'))),
+      [
+        { genesis: genesisA, approver: approverId, record: f.admissionRecord },
+        { genesis: genesisB, approver: approverId, record: f.admissionRecord },
+      ]
+    );
+    submitted!.approvalHex = toHex(ok(encodePairingApproval(approval2)));
+    submitted!.approvalTagHex = toHex(ok(pairingApprovalTag(keys2, approval2)));
+    await expect(Effect.runPromise(p2.accountPairingRequest())).rejects.toThrow('e2ee_storage');
+
+    const cold2 = makeAccountPairing({
+      account: 'acct1111',
+      store: store as never,
+      relay: makeRelay() as never,
+      deviceName: 'Test Device',
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: makeWorkspaces,
+    });
+    await Effect.runPromise(cold2.cancelAccountPairing({ expectedLookupId: req2.lookupId }));
+    expect(joinedByLookup.get('upgrade-halt:workspace')?.has(`halt:${toHex(genesisA)}:ws-a`)).toBe(
+      true
+    );
+    expect(joinedByLookup.get('upgrade-halt:workspace')?.has(`halt:${toHex(genesisB)}:ws-b`)).toBe(
+      false
+    );
+
+    bNetworkDown = false;
+    const retryB = await Effect.runPromise(cold2.requestAccountPairing({ workspaceId: 'ws-b' }));
+    expect(retryB.status).toBe('waiting');
+    expect(submitCalls).toBe(2);
+
+    const retryA = await Effect.runPromise(cold2.requestAccountPairing({ workspaceId: 'ws-a' }));
+    expect(retryA.status).toBe('upgrade-required');
+    expect(submitCalls).toBe(2);
   });
 });

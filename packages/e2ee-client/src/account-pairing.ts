@@ -685,51 +685,129 @@ export function makeAccountPairing(input: {
       yield* writeHaltAtomically(lookupId, pending);
       pendingHaltWrites.delete(lookupId);
     });
+  type PendingVerifyItem = {
+    kind: 'signer' | 'accept';
+    round: string;
+    genesisHex: string;
+    admissionRecordHashHex: string;
+    workspaceId: string;
+  };
   const parseUnfinishedVerifications = (lookupId: string, entries: ReadonlySet<string>) => {
     const done = new Set<string>(pendingVerifyDone.get(lookupId) ?? []);
-    const started: { round: string; genesisHex?: string; workspaceId?: string }[] = [];
+    const started: PendingVerifyItem[] = [];
     for (const entry of entries) {
       if (entry.startsWith('verify:done:')) {
         done.add(entry.slice(12));
-      } else if (entry.startsWith('verify:start:')) {
-        const rest = entry.slice(13);
+      } else if (entry.startsWith('verify:signer:') || entry.startsWith('verify:accept:')) {
+        const kind = entry.startsWith('verify:signer:') ? ('signer' as const) : ('accept' as const);
+        const rest = entry.slice(14);
         const firstColon = rest.indexOf(':');
-        if (firstColon === -1) {
-          started.push({ round: rest });
-        } else {
-          const round = rest.slice(0, firstColon);
-          const tail = rest.slice(firstColon + 1);
-          if (tail.length > 65 && tail[64] === ':') {
-            started.push({ round, genesisHex: tail.slice(0, 64), workspaceId: tail.slice(65) });
-          } else {
-            started.push({ round });
-          }
+        if (firstColon === -1) continue;
+        const round = rest.slice(0, firstColon);
+        const tail = rest.slice(firstColon + 1);
+        if (tail.length > 130 && tail[64] === ':' && tail[129] === ':') {
+          started.push({
+            kind,
+            round,
+            genesisHex: tail.slice(0, 64),
+            admissionRecordHashHex: tail.slice(65, 129),
+            workspaceId: tail.slice(130),
+          });
         }
       }
     }
+    const items = started.filter((item) => !done.has(item.round));
     const byGenesis = new Map<string, string>();
-    let hasAny = false;
-    for (const item of started) {
-      if (done.has(item.round)) continue;
-      hasAny = true;
-      if (item.genesisHex && item.workspaceId) byGenesis.set(item.genesisHex, item.workspaceId);
-    }
-    return { hasAny, byGenesis };
+    for (const item of items) byGenesis.set(item.genesisHex, item.workspaceId);
+    return { hasAny: items.length > 0, items, byGenesis };
   };
   const nextVerifyKey = (entries: ReadonlySet<string>) => {
     const rounds = new Set<string>();
     for (const entry of entries) {
-      if (entry.startsWith('verify:start:')) {
-        const rest = entry.slice(13);
+      if (entry.startsWith('verify:signer:') || entry.startsWith('verify:accept:')) {
+        const rest = entry.slice(14);
         const colon = rest.indexOf(':');
         rounds.add(colon === -1 ? rest : rest.slice(0, colon));
       }
     }
     return String(rounds.size);
   };
+  const reverifyUnfinished = (row: RequestRow) =>
+    Effect.gen(function* () {
+      const entries = yield* sql(joinedSet(row.lookup_id));
+      if (parseHaltEntries(entries).byGenesis.size > 0) return;
+      if (store.isUpgradeHalted && (yield* sql(store.isUpgradeHalted(row.lookup_id)))) return;
+      const unfinished = parseUnfinishedVerifications(row.lookup_id, entries);
+      if (!unfinished.hasAny) return;
+      const decoded = decodePairingRequest(row.request);
+      if (Result.isFailure(decoded)) return;
+      const geneses = new Set(unfinished.items.map((item) => item.genesisHex));
+      const workspaces = yield* requesterWorkspaces(undefined, { geneses }).pipe(
+        Effect.catch(() => Effect.succeed([]))
+      );
+      if (workspaces.length === 0) return;
+      const confirmedHalted: AccountPairingRequesterWorkspace[] = [];
+      const confirmedJoined: AccountPairingRequesterWorkspace[] = [];
+      const completedRounds = new Set<string>();
+      const unresolvedRounds = new Set<string>();
+      for (const item of unfinished.items) {
+        const workspace = workspaces.find((w) => hex(w.genesis) === item.genesisHex);
+        if (!workspace) {
+          unresolvedRounds.add(item.round);
+          continue;
+        }
+        if (item.kind === 'signer') {
+          const res = yield* Effect.result(
+            workspace.admissionSigner(raw(item.admissionRecordHashHex))
+          );
+          if (Result.isFailure(res) && isUpgradeRequiredFailure(res.failure)) {
+            confirmedHalted.push(workspace);
+          } else {
+            completedRounds.add(item.round);
+          }
+        } else {
+          const requested = decoded.success.rows.find((r) => hex(r.genesis) === item.genesisHex);
+          if (!requested) {
+            completedRounds.add(item.round);
+            continue;
+          }
+          const res = yield* Effect.result(
+            workspace.acceptHistory(raw(item.admissionRecordHashHex), requested)
+          );
+          if (Result.isFailure(res)) {
+            if (isUpgradeRequiredFailure(res.failure)) {
+              confirmedHalted.push(workspace);
+            } else {
+              completedRounds.add(item.round);
+            }
+          } else {
+            confirmedJoined.push(workspace);
+            completedRounds.add(item.round);
+          }
+        }
+      }
+      if (confirmedHalted.length > 0) {
+        yield* Effect.result(persistHaltBatch(row.lookup_id, confirmedHalted));
+      }
+      for (const workspace of confirmedJoined) {
+        const genesisHex = hex(workspace.genesis);
+        yield* Effect.result(
+          sql(store.addJoined(row.lookup_id, `genesis:${genesisHex}:${workspace.workspaceId}`))
+        );
+        yield* Effect.result(sql(store.addJoined(row.lookup_id, workspace.workspaceId)));
+      }
+      if (confirmedHalted.length === 0) {
+        for (const round of completedRounds) {
+          if (!unresolvedRounds.has(round)) {
+            yield* Effect.result(markVerifyDone(row.lookup_id, round));
+          }
+        }
+      }
+    });
   const preserveHaltedWorkspacesBeforeCancel = (row: RequestRow) =>
     Effect.gen(function* () {
       yield* flushPendingVerifyDone(row.lookup_id);
+      yield* reverifyUnfinished(row);
       const pending = pendingHaltWrites.get(row.lookup_id);
       if (pending && pending.size > 0) {
         yield* writeHaltAtomically(row.lookup_id, pending);
@@ -740,8 +818,7 @@ export function makeAccountPairing(input: {
       const persistedFlag = store.isUpgradeHalted
         ? yield* sql(store.isUpgradeHalted(row.lookup_id))
         : false;
-      const unfinished = parseUnfinishedVerifications(row.lookup_id, entries);
-      if (!persistedFlag && !unfinished.hasAny) return;
+      if (!persistedFlag) return;
       const decoded = decodePairingRequest(row.request);
       if (Result.isFailure(decoded)) return;
       const joinedGeneses = new Set<string>();
@@ -754,12 +831,8 @@ export function makeAccountPairing(input: {
       const toPersist: { lookupId: string; workspaceId: string }[] = [];
       for (const item of decoded.success.rows) {
         const genesisHex = hex(item.genesis);
-        if (unfinished.byGenesis.size > 0 && !unfinished.byGenesis.has(genesisHex)) continue;
         if (joinedGeneses.has(genesisHex) || persistedHalts.byGenesis.has(genesisHex)) continue;
-        const wsId =
-          unfinished.byGenesis.get(genesisHex) ??
-          listedByGenesis.get(genesisHex)?.workspaceId ??
-          genesisHex;
+        const wsId = listedByGenesis.get(genesisHex)?.workspaceId ?? genesisHex;
         inMemoryWorkspaceHalts.set(genesisHex, wsId);
         toPersist.push({
           lookupId: WORKSPACE_HALT_SCOPE,
@@ -959,8 +1032,9 @@ export function makeAccountPairing(input: {
   /** Ends the latest request locally if it is past its own expiry or its secret is gone. */
   const expireStale = Effect.fnUntraced(function* () {
     const row = yield* sql(latestRequest());
-    if (!row || (yield* terminal(row.lookup_id)) || (yield* isHalted(row.lookup_id, row.request)))
-      return row;
+    if (!row || (yield* terminal(row.lookup_id))) return row;
+    if (!secrets.has(row.lookup_id)) yield* reverifyUnfinished(row);
+    if (yield* isHalted(row.lookup_id, row.request)) return row;
     if (now() >= row.expires_at || !secrets.has(row.lookup_id)) {
       const decoded = decodePairingRequest(row.request);
       if (Result.isSuccess(decoded) && decoded.success.rows.length > 0) {
@@ -1364,7 +1438,7 @@ export function makeAccountPairing(input: {
             yield* sql(
               store.addJoined(
                 row.lookup_id,
-                `verify:start:${signerVerifyKey}:${hex(firstWorkspace.genesis)}:${firstWorkspace.workspaceId}`
+                `verify:signer:${signerVerifyKey}:${hex(firstWorkspace.genesis)}:${hex(first.admissionRecordHash)}:${firstWorkspace.workspaceId}`
               )
             );
             const signer = yield* Effect.result(
@@ -1406,6 +1480,7 @@ export function makeAccountPairing(input: {
             );
           const tasks: {
             workspace: AccountPairingRequesterWorkspace;
+            admissionRecordHashHex: string;
             install: Effect.Effect<void, unknown>;
           }[] = [];
           const seenWorkspaces = new Set<string>();
@@ -1438,14 +1513,18 @@ export function makeAccountPairing(input: {
             if (!requested) continue;
             const install = workspace.acceptHistory(approved.admissionRecordHash, requested, hints);
             seenWorkspaces.add(workspace.workspaceId);
-            tasks.push({ workspace, install });
+            tasks.push({
+              workspace,
+              admissionRecordHashHex: hex(approved.admissionRecordHash),
+              install,
+            });
           }
           const acceptVerifyKey = tasks.length > 0 ? nextVerifyKey(alreadyJoined) : null;
           if (acceptVerifyKey !== null) {
             yield* addJoinedAll(
-              tasks.map(({ workspace }) => ({
+              tasks.map(({ workspace, admissionRecordHashHex }) => ({
                 lookupId: row.lookup_id,
-                workspaceId: `verify:start:${acceptVerifyKey}:${hex(workspace.genesis)}:${workspace.workspaceId}`,
+                workspaceId: `verify:accept:${acceptVerifyKey}:${hex(workspace.genesis)}:${admissionRecordHashHex}:${workspace.workspaceId}`,
               }))
             );
           }
