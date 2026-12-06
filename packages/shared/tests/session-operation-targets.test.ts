@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { LoroRepo } from 'loro-repo';
+import {
+  INCREMENTAL_EXTERNAL_METADATA_CAPABILITY,
+  LoroRepo,
+  type IncrementalExternalMetadataAdapter,
+  type JsonObject,
+} from 'loro-repo';
 import type { SessionId } from '../src/ids';
 import type { SessionMeta } from '../src/schema';
 import { collectSessionArchiveTargets } from '../src/session-archive-targets';
@@ -160,11 +165,7 @@ describe('Session operation target ownership', () => {
       const listDocSpy = vi.spyOn(repo, 'listDoc');
       const archiveTargets = await readSessionOperationTargets(repo, tree.root.id, 'archive');
       expect(listDocSpy).not.toHaveBeenCalled();
-      expect(archiveTargets.map((s) => s.id)).toEqual([
-        tree.root.id,
-        'legacy-child',
-        tree.tab.id,
-      ]);
+      expect(archiveTargets.map((s) => s.id)).toEqual([tree.root.id, 'legacy-child', tree.tab.id]);
       const legacyTarget = archiveTargets.find((s) => s.id === 'legacy-child');
       expect(legacyTarget).toMatchObject({
         id: 'legacy-child',
@@ -192,6 +193,52 @@ describe('Session operation target ownership', () => {
       await expect(
         readSessionOperationTargets(repo, 'deleted-tab' as SessionId, 'restore')
       ).rejects.toThrow('Session metadata missing for deleted-tab');
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('reads external-metadata LoroRepo targets via listDoc instead of the empty internal meta Flock', async () => {
+    const tree = mixedTree();
+    const docs = Object.values(tree).map((meta) => ({
+      docId: `session-${meta.id}`,
+      deleted: false,
+      meta: { ...meta, title: `Title ${meta.id}` } as unknown as JsonObject,
+    }));
+    const adapter: IncrementalExternalMetadataAdapter<JsonObject> = {
+      capability: INCREMENTAL_EXTERNAL_METADATA_CAPABILITY,
+      open: async () => ({
+        snapshot: { revision: 1, docs, flockDocs: [] },
+        unsubscribe: () => {},
+      }),
+      commit: async () => ({ outcome: 'committed', revision: 1 }),
+      flush: async () => ({ outcome: 'committed', revision: 1 }),
+    };
+    const repo = await LoroRepo.createWithExternalMetadata<JsonObject>({}, adapter);
+    try {
+      expect(repo.metadataMode).toBe('external');
+      expect(() => repo.getMeta()).toThrow(
+        'Legacy Meta Flock is unavailable in external metadata mode'
+      );
+
+      expect(
+        (await readSessionOperationTargets(repo, tree.root.id, 'archive')).map((s) => s.id)
+      ).toEqual([tree.root.id, tree.tab.id]);
+      const collabIds = (
+        await readSessionOperationTargets(repo, tree.fromTabChild.id, 'collaboration')
+      ).map((s) => s.id);
+      expect(collabIds[0]).toBe(tree.root.id);
+      expect(new Set(collabIds)).toEqual(
+        new Set([
+          tree.root.id,
+          tree.tab.id,
+          tree.opened.id,
+          tree.fromTab.id,
+          tree.openedTab.id,
+          tree.furtherOpened.id,
+          tree.fromTabChild.id,
+        ])
+      );
     } finally {
       await repo.destroy();
     }
