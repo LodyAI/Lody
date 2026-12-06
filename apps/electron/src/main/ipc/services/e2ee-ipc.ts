@@ -1217,7 +1217,7 @@ export class E2eeIpc extends ProductWindowIpcService {
           Layer.succeed(LedgerJoinSource, cloud.client.joinSource(workspaceId, genesis))
         ),
         Effect.tapError((error) =>
-          error instanceof PersonalHostError && error.code === 'upgrade-required'
+          (error as { code?: unknown })?.code === 'upgrade-required'
             ? Effect.tryPromise(() =>
                 scope((owner) =>
                   owner.accountId === cloud.accountId
@@ -1228,7 +1228,9 @@ export class E2eeIpc extends ProductWindowIpcService {
             : Effect.void
         ),
         Effect.mapError((error) => {
-          if (error instanceof PersonalHostError) return new Error(`e2ee_${error.code}`)
+          const code = (error as { code?: unknown })?.code
+          if (error instanceof PersonalHostError || typeof code === 'string')
+            return new Error(`e2ee_${String(code)}`)
           return error
         })
       )
