@@ -133,9 +133,11 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     for (const id of layoutIds) expect(projectionRoot.sharedNodes.has(id)).toBe(false);
   });
 
-  it('handles rapid clicks without leaving a stuck drag state and keeps drag-exempt triggers flat', async () => {
+  it('handles clicks, close, drag reorder, and drag detach through dnd-kit without stuck state', async () => {
     const selected: string[] = [];
-    const opened: string[] = [];
+    const closed: string[] = [];
+    const reordered: Array<[string, number]> = [];
+    const detached: string[] = [];
     const tabs: SessionSidePanelTabItem[] = [
       { id: 'files', label: 'Files', kind: 'files', closeable: true },
       { id: 'changes', label: 'Changes', kind: 'changes', closeable: true },
@@ -151,10 +153,9 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
           activeTabId: 'files',
           availablePanels: [{ id: 'browser', kind: 'browser', label: 'Browser' }],
           onTabSelect: (id) => selected.push(id),
-          onTabClose: () => undefined,
-          onPanelOpen: (id) => opened.push(id),
-          onTabReorder: () => undefined,
-          onTabDetach: () => undefined,
+          onTabClose: (id) => closed.push(id),
+          onTabReorder: (id, slot) => reordered.push([id, slot]),
+          onTabDetach: (id) => detached.push(id),
           closeTabLabel: (label) => `Close ${label}`,
         })
       )
@@ -169,6 +170,24 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     const addButton = container.querySelector<HTMLButtonElement>('button[aria-label="Add panel"]');
     expect(addButton).not.toBeNull();
     expect(addButton?.querySelector('button')).toBeNull();
+
+    const rectOf = (left: number, right: number, top = 0, bottom = 40): DOMRect =>
+      ({
+        left,
+        right,
+        top,
+        bottom,
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    vi.spyOn(container.firstElementChild!, 'getBoundingClientRect').mockReturnValue(
+      rectOf(0, 400, 0, 40)
+    );
+    vi.spyOn(filesTab!, 'getBoundingClientRect').mockReturnValue(rectOf(10, 110, 6, 34));
+    vi.spyOn(changesTab!, 'getBoundingClientRect').mockReturnValue(rectOf(120, 220, 6, 34));
 
     const makePointerEvent = (
       type: string,
@@ -185,40 +204,77 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
       Object.defineProperties(event, {
         pointerId: { value: 1 },
         pointerType: { value: 'mouse' },
+        isPrimary: { value: true },
       });
       return event;
     };
 
-    // Fast click: pointerdown + pointerup + click inside one synchronous turn
-    // before React effects can commit.
     await act(async () => {
       changesTab!.dispatchEvent(
-        makePointerEvent('pointerdown', { clientX: 120, clientY: 20, buttons: 1 })
+        makePointerEvent('pointerdown', { clientX: 150, clientY: 20, buttons: 1 })
       );
-      window.dispatchEvent(
-        makePointerEvent('pointerup', { clientX: 120, clientY: 20, buttons: 0 })
+      document.dispatchEvent(
+        makePointerEvent('pointerup', { clientX: 150, clientY: 20, buttons: 0 })
       );
       changesTab!.click();
     });
     expect(selected).toEqual(['changes']);
 
-    // Moving the pointer freely afterward must not resurrect a drag ghost or
-    // swallow the next tab click.
     await act(async () => {
-      window.dispatchEvent(
+      document.dispatchEvent(
         makePointerEvent('pointermove', { clientX: 260, clientY: 90, buttons: 0 })
       );
     });
     expect(document.querySelector('[data-side-panel-drag-ghost]')).toBeNull();
 
+    const closeChanges = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close Changes"]'
+    );
+    await act(async () => {
+      closeChanges!.dispatchEvent(
+        makePointerEvent('pointerdown', { clientX: 210, clientY: 20, buttons: 1 })
+      );
+      closeChanges!.click();
+    });
+    expect(closed).toEqual(['changes']);
+
     await act(async () => {
       filesTab!.dispatchEvent(
         makePointerEvent('pointerdown', { clientX: 40, clientY: 20, buttons: 1 })
       );
-      window.dispatchEvent(makePointerEvent('pointerup', { clientX: 40, clientY: 20, buttons: 0 }));
-      filesTab!.click();
+      document.dispatchEvent(
+        makePointerEvent('pointermove', { clientX: 52, clientY: 20, buttons: 1 })
+      );
+      document.dispatchEvent(
+        makePointerEvent('pointermove', { clientX: 210, clientY: 20, buttons: 1 })
+      );
     });
-    expect(selected).toEqual(['changes', 'files']);
-    expect(opened).toEqual([]);
+    expect(document.querySelector('[data-side-panel-drag-ghost]')).not.toBeNull();
+    await act(async () => {
+      document.dispatchEvent(
+        makePointerEvent('pointerup', { clientX: 210, clientY: 20, buttons: 0 })
+      );
+    });
+    expect(reordered).toEqual([['files', 2]]);
+    expect(document.querySelector('[data-side-panel-drag-ghost]')).toBeNull();
+
+    await act(async () => {
+      changesTab!.dispatchEvent(
+        makePointerEvent('pointerdown', { clientX: 150, clientY: 20, buttons: 1 })
+      );
+      document.dispatchEvent(
+        makePointerEvent('pointermove', { clientX: 150, clientY: 32, buttons: 1 })
+      );
+      document.dispatchEvent(
+        makePointerEvent('pointermove', { clientX: 150, clientY: 120, buttons: 1 })
+      );
+    });
+    await act(async () => {
+      document.dispatchEvent(
+        makePointerEvent('pointerup', { clientX: 150, clientY: 120, buttons: 0 })
+      );
+    });
+    expect(detached).toEqual(['changes']);
+    expect(document.querySelector('[data-side-panel-drag-ghost]')).toBeNull();
   });
 });
