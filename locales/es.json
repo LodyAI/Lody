@@ -165,6 +165,12 @@
   "e2ee.team.noRequests": "No hay solicitudes pendientes.",
   "e2ee.team.applicant": "Miembro que se une",
   "e2ee.team.approvalRequired": "Requiere aprobación",
+  "e2ee.team.requestTrustVerified": "Verificado por enlace",
+  "e2ee.team.requestTrustTampered": "Error de verificación del enlace",
+  "e2ee.team.requestTrustTamperedDetail": "Esta solicitud no coincide con el enlace de invitación creado en este dispositivo. Puede haber sido manipulada. Recházala y crea un enlace nuevo.",
+  "e2ee.team.requestTrustUnverified": "No verificado",
+  "e2ee.team.requestTrustEmailDetail": "Las invitaciones por correo dependen del servidor para su entrega. Compara la huella del dispositivo con el solicitante antes de aprobar.",
+  "e2ee.team.requestTrustUnverifiedDetail": "Este enlace no se creó en este dispositivo. Compara la huella del dispositivo con el solicitante antes de aprobar.",
   "e2ee.team.invitationNeedsReissue": "Creada con un formato de invitación anterior · envía una nueva invitación",
   "e2ee.team.invitationRequestPending": "Ya hay una solicitud pendiente para este correo. Apruébala o recházala primero.",
   "e2ee.team.approve": "Aprobar miembro",
@@ -7854,5 +7860,7 @@
   "commands.palette.conversationSearch.coverage": "{{indexed}} de {{total}} sesiones indexadas",
   "commands.palette.conversationSearch.coverageSince": "{{indexed}} de {{total}} sesiones indexadas · desde {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "Indexando contenido nuevo...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} aún sin sincronizar en este dispositivo"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} aún sin sincronizar en este dispositivo",
+  "e2ee.remoteMachine.macVerified": "Verificado con este comando de emparejamiento.",
+  "e2ee.remoteMachine.macInvalid": "No se pudo verificar esta conexión con este comando de emparejamiento. Crea un comando nuevo y ejecútalo de nuevo."
 }

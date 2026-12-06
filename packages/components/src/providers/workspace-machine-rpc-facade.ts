@@ -91,14 +91,20 @@ import {
   type MachineProtocolCapabilities,
   type AgentConfigId,
   type CodeCollabRole,
+  type CodeCollabV2CheckPathsOk,
+  type CodeCollabV2CheckPathsRequest,
   type CodeCollabV2Error,
   type CodeCollabV2FileIndexRequest,
   type CodeCollabV2FileIndexSnapshot,
   type CodeCollabV2InitDirectoryOk,
   type CodeCollabV2InitDirectoryRequest,
+  type CodeCollabV2ListDirOk,
+  type CodeCollabV2ListDirRequest,
   type CodeCollabV2LspUnsupported,
   type CodeCollabV2OpenAllChangesDiffRequest,
   type CodeCollabV2OpenAllChangesDiffResponse,
+  type CodeCollabV2SearchFilesOk,
+  type CodeCollabV2SearchFilesRequest,
   type CodeCollabV2OpenCurrentDiffRequest,
   type CodeCollabV2OpenCurrentDiffResponse,
   type CodeCollabV2OpenTextOk,
@@ -848,6 +854,103 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           ...request,
           ownerSessionId: options?.ownerSessionId,
           timeoutMs: options?.timeoutMs ?? 30_000,
+        })
+    );
+
+  const ON_DEMAND_QUERY_TIMEOUT_MS = 25_000;
+
+  const supportsCodeCollabOnDemandQueries = async (machineId: MachineId): Promise<boolean> =>
+    machineSupportsProtocolCapability(
+      { protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId) },
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabOnDemandQueries
+    );
+
+  type OnDemandCodeCollabCall =
+    | {
+        readonly method: 'code-collab/search-files';
+        readonly params: CodeCollabV2SearchFilesRequest;
+      }
+    | {
+        readonly method: 'code-collab/list-dir';
+        readonly params: CodeCollabV2ListDirRequest;
+      }
+    | {
+        readonly method: 'code-collab/check-paths';
+        readonly params: CodeCollabV2CheckPathsRequest;
+      };
+
+  const requestOnDemandCodeCollab = async <TResult>(
+    machineId: MachineId,
+    call: OnDemandCodeCollabCall,
+    options: CodeCollabRequestOptions | undefined,
+    cloudRequest: (
+      client: LoroStreamsMachineRpcClient,
+      timeoutMs: number
+    ) => Promise<TResult | null>
+  ): Promise<TResult | CodeCollabV2Error | null> => {
+    if (!(await supportsCodeCollabOnDemandQueries(machineId))) return null;
+    const timeoutMs = options?.timeoutMs ?? ON_DEMAND_QUERY_TIMEOUT_MS;
+    return await requestCodeCollab(
+      machineId,
+      {
+        machineId,
+        workspaceId,
+        ...call,
+        ...ownerSessionFields(options),
+        timeoutMs,
+      },
+      async (client) => await cloudRequest(client, timeoutMs)
+    );
+  };
+
+  const requestCodeCollabSearchFiles = (
+    machineId: MachineId,
+    request: CodeCollabV2SearchFilesRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV2SearchFilesOk | CodeCollabV2Error | null> =>
+    requestOnDemandCodeCollab(
+      machineId,
+      { method: 'code-collab/search-files', params: request },
+      options,
+      async (client, timeoutMs) =>
+        await client.requestCodeCollabSearchFiles({
+          ...request,
+          ownerSessionId: options?.ownerSessionId,
+          timeoutMs,
+        })
+    );
+
+  const requestCodeCollabListDir = (
+    machineId: MachineId,
+    request: CodeCollabV2ListDirRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null> =>
+    requestOnDemandCodeCollab(
+      machineId,
+      { method: 'code-collab/list-dir', params: request },
+      options,
+      async (client, timeoutMs) =>
+        await client.requestCodeCollabListDir({
+          ...request,
+          ownerSessionId: options?.ownerSessionId,
+          timeoutMs,
+        })
+    );
+
+  const requestCodeCollabCheckPaths = (
+    machineId: MachineId,
+    request: CodeCollabV2CheckPathsRequest,
+    options?: CodeCollabRequestOptions
+  ): Promise<CodeCollabV2CheckPathsOk | CodeCollabV2Error | null> =>
+    requestOnDemandCodeCollab(
+      machineId,
+      { method: 'code-collab/check-paths', params: request },
+      options,
+      async (client, timeoutMs) =>
+        await client.requestCodeCollabCheckPaths({
+          ...request,
+          ownerSessionId: options?.ownerSessionId,
+          timeoutMs,
         })
     );
 
@@ -2920,6 +3023,9 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestCodeCollabOpenAllChangesDiff,
     requestCodeCollabOpenTurnDiff,
     requestCodeCollabInitDirectory,
+    requestCodeCollabSearchFiles,
+    requestCodeCollabListDir,
+    requestCodeCollabCheckPaths,
     requestCodeCollabLspDefinition,
     requestCodeCollabLspReferences,
     requestSessionPreviewCreate,

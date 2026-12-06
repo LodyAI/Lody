@@ -165,6 +165,12 @@
   "e2ee.team.noRequests": "保留中のリクエストはありません。",
   "e2ee.team.applicant": "参加申請中のメンバー",
   "e2ee.team.approvalRequired": "承認が必要",
+  "e2ee.team.requestTrustVerified": "リンクで確認済み",
+  "e2ee.team.requestTrustTampered": "リンク確認に失敗",
+  "e2ee.team.requestTrustTamperedDetail": "このリクエストはこのデバイスで作成した招待リンクと一致しません。改ざんの可能性があります。拒否して新しいリンクを作成してください。",
+  "e2ee.team.requestTrustUnverified": "未確認",
+  "e2ee.team.requestTrustEmailDetail": "メール招待の配信はサーバーに依存します。承認前に申請者とデバイス指紋を照合してください。",
+  "e2ee.team.requestTrustUnverifiedDetail": "このリンクはこのデバイスで作成されていません。承認前に申請者とデバイス指紋を照合してください。",
   "e2ee.team.invitationNeedsReissue": "古い招待形式で作成されています・新しい招待を送信してください",
   "e2ee.team.invitationRequestPending": "このメールの以前のリクエストが保留中です。先に承認または拒否してください。",
   "e2ee.team.approve": "メンバーを承認",
@@ -7854,5 +7860,7 @@
   "commands.palette.conversationSearch.coverage": "{{total}} 件中 {{indexed}} 件のセッションをインデックス済み",
   "commands.palette.conversationSearch.coverageSince": "{{total}} 件中 {{indexed}} 件のセッションをインデックス済み · {{since}} 以降",
   "commands.palette.conversationSearch.indexingNewContent": "新しいコンテンツをインデックス中...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 件のセッションがこのデバイスに未同期です"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 件のセッションがこのデバイスに未同期です",
+  "e2ee.remoteMachine.macVerified": "このペアリングコマンドで検証されました。",
+  "e2ee.remoteMachine.macInvalid": "この接続はこのペアリングコマンドで検証できませんでした。新しいコマンドを作成してもう一度実行してください。"
 }

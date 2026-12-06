@@ -165,6 +165,12 @@
   "e2ee.team.noRequests": "Aucune demande en attente.",
   "e2ee.team.applicant": "Demandeur",
   "e2ee.team.approvalRequired": "Approbation requise",
+  "e2ee.team.requestTrustVerified": "Vérifié par le lien",
+  "e2ee.team.requestTrustTampered": "Échec de vérification du lien",
+  "e2ee.team.requestTrustTamperedDetail": "Cette demande ne correspond pas au lien d'invitation créé sur cet appareil. Elle a peut-être été altérée. Rejetez-la et créez un nouveau lien.",
+  "e2ee.team.requestTrustUnverified": "Non vérifié",
+  "e2ee.team.requestTrustEmailDetail": "Les invitations par e-mail dépendent du serveur pour leur livraison. Comparez l'empreinte de l'appareil avec le demandeur avant d'approuver.",
+  "e2ee.team.requestTrustUnverifiedDetail": "Ce lien n'a pas été créé sur cet appareil. Comparez l'empreinte de l'appareil avec le demandeur avant d'approuver.",
   "e2ee.team.invitationNeedsReissue": "Créée avec un ancien format d'invitation · envoyez une nouvelle invitation",
   "e2ee.team.invitationRequestPending": "Une demande précédente pour cet e-mail est en attente. Approuvez-la ou refusez-la d'abord.",
   "e2ee.team.approve": "Approuver le membre",
@@ -7854,5 +7860,7 @@
   "commands.palette.conversationSearch.coverage": "{{indexed}} sur {{total}} sessions indexées",
   "commands.palette.conversationSearch.coverageSince": "{{indexed}} sur {{total}} sessions indexées · depuis {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "Indexation du nouveau contenu...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} pas encore synchronisées sur cet appareil"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} pas encore synchronisées sur cet appareil",
+  "e2ee.remoteMachine.macVerified": "Vérifié avec cette commande d’appairage.",
+  "e2ee.remoteMachine.macInvalid": "Impossible de vérifier cette connexion avec cette commande d’appairage. Créez une nouvelle commande et relancez-la."
 }

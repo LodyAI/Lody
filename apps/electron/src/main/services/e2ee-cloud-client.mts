@@ -210,7 +210,8 @@ const memberRequest = z.object({
   expiresAt: nonnegative,
   // Passed through unparsed: the host verifies the endorsement itself, and a malformed
   // relay copy must only cost automatic admission, never explicit approval.
-  offer: z.custom<E2eeMemberOffer>(() => true)
+  offer: z.custom<E2eeMemberOffer>(() => true),
+  requestMac: hash.optional()
 })
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex')
 const raw = (value: string) => new Uint8Array(Buffer.from(value, 'hex'))

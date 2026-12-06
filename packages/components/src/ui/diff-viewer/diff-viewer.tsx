@@ -1148,6 +1148,9 @@ function DiffViewerImpl({
     ]
   );
 
+  const hoveredLineRef = useRef(hoveredLine);
+  hoveredLineRef.current = hoveredLine;
+
   const renderCommentHoverUtility = useCallback<
     NonNullable<FileDiffProps<CommentAnnotationMeta, undefined>['renderGutterUtility']>
   >(
@@ -1155,10 +1158,11 @@ function DiffViewerImpl({
       if (!commentsEnabled) return null;
       const hovered = getHoveredLine();
       if (!hovered) return null;
+      const currentHovered = hoveredLineRef.current;
       if (
-        !hoveredLine ||
-        hovered.side !== hoveredLine.side ||
-        hovered.lineNumber !== hoveredLine.lineNumber
+        !currentHovered ||
+        hovered.side !== currentHovered.side ||
+        hovered.lineNumber !== currentHovered.lineNumber
       ) {
         return null;
       }
@@ -1170,7 +1174,7 @@ function DiffViewerImpl({
         </div>
       );
     },
-    [commentsEnabled, hoveredLine, startDraft]
+    [commentsEnabled, startDraft]
   );
 
   const mergedOptions: FileDiffProps<CommentAnnotationMeta, undefined>['options'] = useMemo(

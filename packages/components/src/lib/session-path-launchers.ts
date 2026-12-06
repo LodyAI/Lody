@@ -250,6 +250,11 @@ export async function probePathLaunchersCached(
         availableIds,
         expiresAt: Date.now() + PATH_LAUNCHER_PROBE_CACHE_TTL_MS,
       });
+      while (pathLauncherProbeCache.size > 32) {
+        const oldest = pathLauncherProbeCache.keys().next().value;
+        if (oldest === undefined) break;
+        pathLauncherProbeCache.delete(oldest);
+      }
       return availableIds;
     })
     .finally(() => {

@@ -275,6 +275,7 @@ export interface ISession {
   /** Machine-held inputs that chose this process's directories; synced metadata may differ. */
   getExecutionScope?(): Pick<SessionConfig, 'project' | 'projectRun' | 'parentSessionId'>;
   applyExecutionPlaneLimits(limits: SessionSandboxLimits): Promise<void>;
+  readResourceAccounting?(): Promise<SessionMonitorRuntimeInfo['accounting']>;
   getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo>;
   exec(command: string, args: string[], workdir: string, isAI: boolean): Promise<string>;
   terminate(force?: boolean): Promise<void>;

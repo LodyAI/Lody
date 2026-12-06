@@ -339,6 +339,12 @@
   "e2ee.team.noRequests": "目前沒有待處理的申請。",
   "e2ee.team.applicant": "申請加入的成員",
   "e2ee.team.approvalRequired": "需要核准",
+  "e2ee.team.requestTrustVerified": "已透過邀請連結核對",
+  "e2ee.team.requestTrustTampered": "連結核對失敗",
+  "e2ee.team.requestTrustTamperedDetail": "此加入申請與本裝置建立的邀請連結不相符，可能已遭竄改。請拒絕此申請並重新建立邀請連結。",
+  "e2ee.team.requestTrustUnverified": "未核對",
+  "e2ee.team.requestTrustEmailDetail": "電子郵件邀請仰賴伺服器投遞，核准前請與受邀人核對裝置安全碼。",
+  "e2ee.team.requestTrustUnverifiedDetail": "此邀請連結並非在本裝置建立，核准前請與受邀人核對裝置安全碼。",
   "e2ee.team.invitationNeedsReissue": "使用舊版邀請格式建立 · 請重新傳送邀請",
   "e2ee.team.invitationRequestPending": "此電子郵件已有待處理申請，請先核准或拒絕。",
   "e2ee.team.approve": "核准成員",
@@ -7854,5 +7860,7 @@
   "commands.palette.conversationSearch.coverage": "已索引 {{indexed}} / {{total}} 個工作階段",
   "commands.palette.conversationSearch.coverageSince": "已索引 {{indexed}} / {{total}} 個工作階段 · 涵蓋自 {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "正在索引新內容...",
-  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 個工作階段尚未同步至本機"
+  "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 個工作階段尚未同步至本機",
+  "e2ee.remoteMachine.macVerified": "已通過目前配對指令驗證。",
+  "e2ee.remoteMachine.macInvalid": "無法通過目前配對指令驗證此連線。請重新產生配對指令後再試。"
 }

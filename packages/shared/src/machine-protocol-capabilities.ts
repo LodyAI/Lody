@@ -73,6 +73,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   providerRateLimitsRefresh: 'providerRateLimitsRefresh',
   codeCollabAllChangesScope: 'codeCollabAllChangesScope',
   codeCollabDiffBlobs: 'codeCollabDiffBlobs',
+  codeCollabOnDemandQueries: 'codeCollabOnDemandQueries',
   sessionHistory: 'sessionHistory',
   sessionHistoryIncremental: 'sessionHistoryIncremental',
   sessionHistorySubscription: 'sessionHistorySubscription',
@@ -178,6 +179,8 @@ export const ACP_CAPABILITY_REFRESH_CACHE_PROTOCOL_VERSION = 1;
 export const ACP_MODEL_OPTIONS_READ_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_ALL_CHANGES_SCOPE_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_DIFF_BLOBS_PROTOCOL_VERSION = 1;
+/** Daemon serves pure-read on-demand session queries (`code-collab/search-files`, `code-collab/list-dir`, `code-collab/check-paths`). */
+export const CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION = 1;
 /** v5 switches Roost history pages and incremental deltas to message-ID keys without global position/count. */
 export const SESSION_HISTORY_PROTOCOL_VERSION = 5;
 export const SESSION_HISTORY_INCREMENTAL_PROTOCOL_VERSION = 2;
@@ -276,6 +279,8 @@ export const PROJECT_REPOSITORY_MEMBERS_PROTOCOL_VERSION = 1;
 export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities = {
   [MACHINE_PROTOCOL_CAPABILITIES.machineIdentityRestore]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.codeCollabDiffBlobs]: CODE_COLLAB_DIFF_BLOBS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.codeCollabOnDemandQueries]:
+    CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION,
   // `session/live-status` accepts `includeActivity` and may answer with `activity`.
   [MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActivity]: 1,
   // `machine/status` accepts `includeDisk` and may answer with `disk`.
@@ -932,5 +937,15 @@ export function machineSupportsSessionAgentSwitch(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
     SESSION_AGENT_SWITCH_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsCodeCollabOnDemandQueries(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.codeCollabOnDemandQueries,
+    CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION
   );
 }

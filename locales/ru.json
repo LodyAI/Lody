@@ -165,6 +165,12 @@
   "e2ee.team.noRequests": "Нет ожидающих запросов.",
   "e2ee.team.applicant": "Присоединяющийся участник",
   "e2ee.team.approvalRequired": "Требуется подтверждение",
+  "e2ee.team.requestTrustVerified": "Проверено по ссылке",
+  "e2ee.team.requestTrustTampered": "Проверка ссылки не пройдена",
+  "e2ee.team.requestTrustTamperedDetail": "Этот запрос не соответствует ссылке-приглашению, созданной на этом устройстве. Возможна подмена. Отклоните его и создайте новую ссылку.",
+  "e2ee.team.requestTrustUnverified": "Не проверено",
+  "e2ee.team.requestTrustEmailDetail": "Приглашения по эл. почте зависят от доставки сервером. Сверьте отпечаток устройства с заявителем перед подтверждением.",
+  "e2ee.team.requestTrustUnverifiedDetail": "Эта ссылка была создана не на этом устройстве. Сверьте отпечаток устройства с заявителем перед подтверждением.",
   "e2ee.team.invitationNeedsReissue": "Создано в устаревшем формате приглашений · отправьте новое приглашение",
   "e2ee.team.invitationRequestPending": "Для этого адреса уже есть ожидающий запрос. Сначала одобрите или отклоните его.",
   "e2ee.team.approve": "Одобрить участника",
@@ -7996,5 +8002,7 @@
   "commands.palette.conversationSearch.coverage": "Проиндексировано {{indexed}} из {{total}} сессий",
   "commands.palette.conversationSearch.coverageSince": "Проиндексировано {{indexed}} из {{total}} сессий · с {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "Индексация нового содержимого...",
-  "commands.palette.conversationSearch.unsyncedSessions": "Ещё не синхронизировано на этом устройстве: {{count}}"
+  "commands.palette.conversationSearch.unsyncedSessions": "Ещё не синхронизировано на этом устройстве: {{count}}",
+  "e2ee.remoteMachine.macVerified": "Проверено с помощью этой команды сопряжения.",
+  "e2ee.remoteMachine.macInvalid": "Не удалось проверить это подключение с помощью этой команды сопряжения. Создайте новую команду и повторите попытку."
 }

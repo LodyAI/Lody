@@ -1425,8 +1425,18 @@ const SessionDetail = ({
   );
   const codeCollabRequestedRole = useCodeCollabRequestedRole();
   const hasFileProviderViewerTabs = useMemo(
-    () => viewerTabs.some((tab) => tab.type === 'file' || tab.type === 'diff'),
-    [viewerTabs]
+    () =>
+      viewerTabs.some(
+        (tab) =>
+          (tab.type === 'file' || tab.type === 'diff') &&
+          (!isMobile || tab.id === activeViewerTabId)
+      ),
+    [activeViewerTabId, isMobile, viewerTabs]
+  );
+  const hasDiffViewerTabs = useMemo(
+    () =>
+      viewerTabs.some((tab) => tab.type === 'diff' && (!isMobile || tab.id === activeViewerTabId)),
+    [activeViewerTabId, isMobile, viewerTabs]
   );
   const isChangesSidebarActive =
     isSidebarVisible &&
@@ -1453,6 +1463,12 @@ const SessionDetail = ({
       isFileProviderSidebarActive ||
       fileProviderRequestedByInteraction)
   );
+  const activeSessionNeedsFileIndex = Boolean(
+    isFileProviderSidebarActive ||
+    mobileDiffState !== null ||
+    mobileFilesBrowserOpen ||
+    hasDiffViewerTabs
+  );
   const activeSessionFileProviderEnabled = Boolean(
     activeSessionFileProviderRequested && effectiveCodeCollabWorkspaceId
   );
@@ -1460,6 +1476,7 @@ const SessionDetail = ({
     workspaceId: effectiveCodeCollabWorkspaceId,
     sessionId: activeSession?.id ?? sessionId,
     enabled: activeSessionFileProviderEnabled,
+    acquireFileIndex: activeSessionNeedsFileIndex,
     requestedRole: codeCollabRequestedRole,
     machineId: activeSession?.machineId,
     requestedByUserId: user?.id ?? activeSession?.userId,

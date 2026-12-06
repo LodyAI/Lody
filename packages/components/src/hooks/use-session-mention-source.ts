@@ -80,6 +80,7 @@ export function useSessionMentionSource({
     workspaceId: effectiveWorkspaceId,
     sessionId: codeCollabSessionId,
     enabled: enableCodeCollabProvider,
+    acquireFileIndex: false,
     requestedRole: codeCollabRequestedRole,
     machineId: session.machineId,
     requestedByUserId: currentUser?.id ?? session.userId,

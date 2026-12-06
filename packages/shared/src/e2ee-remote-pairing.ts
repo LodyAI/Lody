@@ -113,6 +113,7 @@ const hex16 = z.string().regex(/^[0-9a-f]{32}$/);
 const deviceSignature = z.string().regex(/^[0-9a-f]{192}$/);
 const OFFER_V2_DOMAIN = new TextEncoder().encode('lody-e2ee/machine-offer/v2\0');
 const BOOTSTRAP_V2_DOMAIN = new TextEncoder().encode('lody-e2ee/machine-bootstrap/v2\0');
+const CLAIM_MAC_V1_DOMAIN = 'lody-e2ee/remote-machine-claim-mac/v1\0';
 
 /**
  * Remote machine pairing command (formats-v1 §16.1, `version: 2`). It carries the genesis
@@ -208,14 +209,103 @@ export const verifyRemoteMachineOfferV2 = (input: unknown) =>
     return valid ? parsed.data : null;
   });
 
-/** `RemoteMachineStatus` carrying v2 machine material. */
+export type RemoteMachineCommandV2 = RemoteMachineOfferV2 & {
+  readonly claimSecret?: string;
+};
+
+export function encodeRemoteMachineCommandPayload(
+  offer: RemoteMachineOfferV2,
+  claimSecret?: string
+): string {
+  const payload = claimSecret !== undefined ? { ...offer, claimSecret } : offer;
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export const verifyRemoteMachineCommandV2 = (
+  input: unknown
+): Effect.Effect<RemoteMachineCommandV2 | null, Error> =>
+  Effect.gen(function* () {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+    const record = input as Record<string, unknown>;
+    let claimSecret: string | undefined;
+    if ('claimSecret' in record && record.claimSecret !== undefined) {
+      const parsedSecret = hash.safeParse(record.claimSecret);
+      if (!parsedSecret.success) return null;
+      claimSecret = parsedSecret.data;
+    }
+    const { claimSecret: _secret, ...offerInput } = record;
+    const offer = yield* verifyRemoteMachineOfferV2(offerInput);
+    if (!offer) return null;
+    return (
+      claimSecret !== undefined ? { ...offer, claimSecret } : offer
+    ) satisfies RemoteMachineCommandV2;
+  });
+
+/** `RemoteMachineStatus` carrying v2 machine material and optional out-of-band claim MAC. */
 export const RemoteMachineStatusV2Schema = RemoteMachineStatusSchema.extend({
   material: LocalE2eePrepareResponseV2Schema.nullable(),
+  claimMac: hash.nullable().optional(),
 }).strict();
 export type RemoteMachineStatusV2 = z.infer<typeof RemoteMachineStatusV2Schema>;
 
 const sha256Hex = async (bytes: Uint8Array) =>
   toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes))));
+
+export async function remoteMachineClaimMacV1(input: {
+  readonly claimSecret: string;
+  readonly pairingSessionId: string;
+  readonly genesisHash: string;
+  readonly material: z.infer<typeof LocalE2eePrepareResponseV2Schema>;
+}): Promise<string> {
+  const secretBytes = fromHex(input.claimSecret);
+  const materialDigest = await sha256Hex(
+    new TextEncoder().encode(
+      JSON.stringify([
+        input.material.version,
+        input.material.pairingSessionId,
+        input.material.machineId,
+        input.material.deviceId,
+        input.material.possessionEvidenceHex,
+        input.material.credentialHash,
+        input.material.bindingSignature,
+        input.material.protection,
+      ])
+    )
+  );
+  const payload = new TextEncoder().encode(
+    `${CLAIM_MAC_V1_DOMAIN}${input.pairingSessionId}\0${input.genesisHash}\0${materialDigest}`
+  );
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new Uint8Array(secretBytes),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const mac = await crypto.subtle.sign('HMAC', key, payload);
+  return toHex(new Uint8Array(mac));
+}
+
+export async function verifyRemoteMachineClaimMacV1(input: {
+  readonly claimSecret: string;
+  readonly pairingSessionId: string;
+  readonly genesisHash: string;
+  readonly material: z.infer<typeof LocalE2eePrepareResponseV2Schema>;
+  readonly claimMac: string;
+}): Promise<boolean> {
+  if (!/^[0-9a-f]{64}$/.test(input.claimSecret) || !/^[0-9a-f]{64}$/.test(input.claimMac))
+    return false;
+  const expected = await remoteMachineClaimMacV1(input);
+  const a = fromHex(expected);
+  const b = fromHex(input.claimMac);
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
+}
 
 /**
  * Machine confirmation summary v2 (formats-v1 §16.1): a display-only SHA-256 fingerprint,
