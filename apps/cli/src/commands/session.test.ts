@@ -27,6 +27,7 @@ import { FlockSyncTimeoutError } from '@/lib/loro/timeout-utils';
 
 import {
   getMachineFlockDocId,
+  machineFlockKeys,
   getWorkspaceFlockDocId,
   getProjectMcpKey,
   writeWorkspaceMcpServerToFlock,
@@ -2053,6 +2054,77 @@ describe('MCP selection at turn authoring', () => {
           })
         ).mcpServerIds
       ).toEqual([]);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('isolates per-machine MCP defaults across Mac and Windows and keeps project defaults ahead of machine defaults', async () => {
+    const repo = await LoroRepo.create({});
+    try {
+      const workspaceId = 'workspace-mcp-machines' as WorkspaceId;
+      const project = { kind: 'github' as const, repoFullName: 'Example/Repo', branch: 'main' };
+      const projectKey = getProjectMcpKey(project);
+      if (!projectKey) throw new Error('Expected a project identity');
+      const workspaceHandle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+      for (const id of ['mac', 'win', 'shared', 'project']) {
+        writeWorkspaceMcpServerToFlock(workspaceHandle.flock, {
+          id: id as import('@lody/shared').McpServerId,
+          name: id,
+          transport: 'stdio',
+          connection: { transport: 'stdio', command: `mcp-${id}` },
+          enabledByDefault: id === 'shared',
+          createdAt: 1,
+          updatedAt: 1,
+        });
+      }
+      const setMachineDefault = async (machineId: string, ids: string[]) => {
+        const handle = await repo.openFlockDoc(
+          getMachineFlockDocId(workspaceId, machineId as MachineId)
+        );
+        handle.flock.set(machineFlockKeys.mcpDefault(), { ids });
+        handle.flock.commit();
+      };
+      await setMachineDefault('mac-machine', ['mac']);
+      await setMachineDefault('win-machine', ['win']);
+
+      const manager = {
+        repo,
+        syncFlockDocOrThrow: async () => {
+          await repo.flush();
+        },
+      } as unknown as import('../lib/loro/doc').LoroDocumentManager;
+      const resolveFor = async (machineId: string) =>
+        (
+          await resolveEffectiveSessionCreateDispatchConfig({
+            manager,
+            workspaceId,
+            project,
+            agentConfig: {
+              id: `agent-${machineId}`,
+              name: 'Synthetic',
+              machineId,
+              cliType: 'custom',
+              agentType: 'claude',
+            } as AgentConfigMeta,
+            dispatchConfig: {},
+          })
+        ).mcpServerIds;
+
+      expect(await resolveFor('mac-machine')).toEqual(['mac']);
+      expect(await resolveFor('win-machine')).toEqual(['win']);
+      expect(await resolveFor('fresh-machine')).toEqual(['shared']);
+
+      // Explicit empty list on a machine disables all defaults on that machine only.
+      await setMachineDefault('win-machine', []);
+      expect(await resolveFor('win-machine')).toEqual([]);
+
+      // Project defaults still win over machine defaults when customized.
+      workspaceHandle.flock.set(workspaceFlockKeys.projectMcpDefault(projectKey), {
+        ids: ['project' as import('@lody/shared').McpServerId],
+      });
+      workspaceHandle.flock.commit();
+      expect(await resolveFor('mac-machine')).toEqual(['project']);
     } finally {
       await repo.destroy();
     }

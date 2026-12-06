@@ -85,10 +85,10 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
 
 ## Workspace MCP / Roles
 
-- Catalog/defaults: workspace Flock; selections: turns. Missing project rows inherit
-  workspace defaults; `[]` disables all. Resolve defaults only at authoring; no machine
-  bindings. Preserve `mcpServerIds: []`; send the driving turn's selection to ACP,
-  never reread history.
+- Catalog/project defaults: workspace Flock; machine defaults: Machine Flock `mcpDefault`;
+  selections: turns. Defaults resolve at authoring in order project > machine > workspace,
+  where `[]` disables all; catalog connections stay unbound to machines. Preserve
+  `mcpServerIds: []`; send the driving turn's selection to ACP, never reread history.
 - MCP/Role catalog writes resolve on local Flock durability, followed by explicit
   upload. Settings neither await nor report upload; its failure never fails or rolls
   back a durable write. CLI reports its sync result. See

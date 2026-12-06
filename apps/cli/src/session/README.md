@@ -1051,12 +1051,18 @@ activation; execution restores the matching receipt through ordinary history dis
 RPC is redundant, including for large inputs. Generic history imports and Agent chat
 do not stamp this map, and canceled/terminal input IDs cannot clear a later pause.
 
-Stop details occupy one replaceable `cancelRequest` slot in the Session control doc.
-The existing `lastCanceledTurn` metadata field carries only `cancel-request:<id>`;
-legacy values still directly name a turn. Publish that marker after persisting the
-payload. The watcher waits for matching control data and checks control arrivals on
-its separate cancellation chain. RPC uses the same ID, so a late fallback cannot
-pause fresh input again; a second click gets a new ID even for the same target turn.
+Cancellation details (Stop and `pauseInbox: false` interrupt-and-send) occupy one
+replaceable `cancelRequest` slot in the Session control doc. The existing
+`lastCanceledTurn` metadata field carries only `cancel-request:<id>`; legacy values
+still directly name a turn. Persist `cancelRequest` before publishing the marker, and
+never await whole-Repo `flush()`. Stop writes `pauseInbox: undefined` (which
+`loro-mirror` treats as absent, preserving legacy Stop semantics for older peers),
+while interrupt writes `pauseInbox: false` only when the target machine advertises
+`sessionCancelPolicy`; daemons lacking `sessionCancelPolicy` receive only the immediate interrupt RPC and never a raw `lastCanceledTurn` marker
+that could pause queued input. The watcher waits for matching control data and checks
+control arrivals on its separate cancellation chain. RPC uses the same ID, so a late
+fallback cannot pause fresh input again; a second click gets a new ID even for the
+same target turn.
 
 Execution retains a terminate handle for every attached Session owner, including
 replacements within one turn, so bounded background cleanup can reach the old process

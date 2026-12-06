@@ -1188,4 +1188,95 @@ describe('protected store repair and read-only authority pins', () => {
     );
     wiped(native.plains);
   });
+
+  it('avoids duplicate unwraps on fresh saveAndReload and caches recovered history epochs until invalidated', async () => {
+    const f = envelopeFixture(),
+      native = synthetic(),
+      dbPath = file();
+    const key1 = ok(Bytes.epochKey(new Uint8Array(32).fill(181))),
+      key2 = ok(Bytes.epochKey(new Uint8Array(32).fill(182)));
+    f.append([
+      7,
+      1,
+      ok(commitEpochKey(f.context.genesis, 1, key1)).toBytes(),
+      ok(
+        sealHistoryPacket({
+          genesis: f.context.genesis,
+          epoch: 1,
+          currentKey: key1,
+          previousKey: f.secret,
+        })
+      ),
+    ]);
+    f.append([
+      7,
+      2,
+      ok(commitEpochKey(f.context.genesis, 2, key2)).toBytes(),
+      ok(
+        sealHistoryPacket({
+          genesis: f.context.genesis,
+          epoch: 2,
+          currentKey: key2,
+          previousKey: key1,
+        })
+      ),
+    ]);
+    let unprotectCalls = 0;
+    const countingProtector: NativeEpochProtector = {
+      ...native.protector,
+      unprotect: async (blob) => {
+        unprotectCalls++;
+        return native.protector.unprotect(blob);
+      },
+    };
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const store = yield* makeSqliteProtectedEpochKeys({
+              ...config(f, countingProtector),
+              path: dbPath,
+              mode: 'create',
+            });
+            yield* store.saveAndReload(2, key2);
+            expect(unprotectCalls).toBe(1);
+
+            unprotectCalls = 0;
+            const history = yield* makeInstalledEpochHistory({
+              genesis: f.context.genesis,
+              ledger: f.ledger,
+              installed: store,
+            });
+            const k0 = yield* history.read(0);
+            expect(ok(commitEpochKey(f.context.genesis, 0, k0))).toEqual(
+              ok(commitEpochKey(f.context.genesis, 0, f.secret))
+            );
+            disposeEpochKey(k0);
+            expect(unprotectCalls).toBe(3);
+
+            const k1 = yield* history.read(1);
+            const k0Again = yield* history.read(0);
+            expect(ok(commitEpochKey(f.context.genesis, 1, k1))).toEqual(
+              ok(commitEpochKey(f.context.genesis, 1, key1))
+            );
+            expect(ok(commitEpochKey(f.context.genesis, 0, k0Again))).toEqual(
+              ok(commitEpochKey(f.context.genesis, 0, f.secret))
+            );
+            disposeEpochKey(k1);
+            disposeEpochKey(k0Again);
+            expect(unprotectCalls).toBe(3);
+
+            history.invalidate();
+            const k0AfterInvalidate = yield* history.read(0);
+            disposeEpochKey(k0AfterInvalidate);
+            expect(unprotectCalls).toBe(4);
+          })
+        )
+      );
+      wiped(native.plains);
+    } finally {
+      disposeEpochKey(key1);
+      disposeEpochKey(key2);
+    }
+  });
 });

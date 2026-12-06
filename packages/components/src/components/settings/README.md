@@ -184,16 +184,25 @@ the default; `readAgentStartDefaults` lets them win over the device's last-used 
 configuration when a conversation starts; and the daemon fills whatever a turn leaves
 unset from them, which covers CLI and MCP sessions. A write re-probes each written
 machine. Device-level settings such as the subagent model are editable only when
-supported by the selected machine. The Plugins page toggles the
-workspace MCP servers' `enabledByDefault`, which is workspace-wide, and lists Sorbet's
-built-in plugins, which Sorbet configures per conversation.
+supported by the selected machine. The Plugins page toggles the selected
+machine's `mcpDefault` row in device scope (or workspace `enabledByDefault` in
+profile scope), and lists Sorbet's built-in plugins, which Sorbet configures per
+conversation.
 
 ## MCP server rows
 
 Every MCP row, official or custom, shows the same three things: which of the
 viewer's machines loaded the server (`MachineStack`), this machine's next step
-(`LocalAction`) and the quick actions. An official entry only swaps its
-transport and address for the template's logo and description; the first
+(`LocalAction`, hidden when viewing another machine's default tab) and the quick
+actions. When a workspace has multiple machines, Settings → MCP offers a machine
+selector (defaulting to the local machine) whose default switches write that
+machine's Machine Flock `mcpDefault` row (`project > machine > workspace`);
+non-owners view shared machines read-only. `useMachineMcpDefault` gates reads on
+local Machine Flock readiness (never treating an unopened document as "inherits
+workspace defaults"), and `useScopedMcpDefaults` owns both Settings → MCP and
+Harness → Plugins default writes with single-flight serialization so rapid
+toggles cannot clobber a whole-list replacement. An official entry only swaps
+its transport and address for the template's logo and description; the first
 entry made from each template is the one shown as that service.
 
 - `mcp-row-state.ts` is the one place that decides a row's state. What this

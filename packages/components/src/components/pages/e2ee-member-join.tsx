@@ -214,7 +214,10 @@ type Props = {
   onWorkspaceRequested: (workspaceSlug: string | null, workspaceId?: string) => void;
   onHomeRequested: () => void;
 };
-const CLAIM_INTERVAL_MS = 10_000;
+const CLAIM_FAST_WINDOW_MS = 30_000;
+const CLAIM_MEDIUM_WINDOW_MS = 90_000;
+const claimPollDelayMs = (elapsedMs: number): number =>
+  elapsedMs < CLAIM_FAST_WINDOW_MS ? 1_500 : elapsedMs < CLAIM_MEDIUM_WINDOW_MS ? 3_000 : 5_000;
 /** While the request is committed and the key not yet installed. */
 const KEY_WAIT_INTERVALS_MS = [500, 1000, 2000, 3000];
 /** Upper bound of the faster cadence, after which claims return to 10 s. */
@@ -575,6 +578,7 @@ function JoinSession({
     let checking = false;
     let wakePending = false;
     let committedSince: number | undefined;
+    let waitingSince = Date.now();
     let keyWaitAttempt = 0;
     setSlowWait(false);
     const armSlowWait = () => {
@@ -584,7 +588,7 @@ function JoinSession({
       }, KEY_WAIT_SLOW_UI_MS);
     };
     const claim = async () => {
-      let delay = CLAIM_INTERVAL_MS;
+      let delay = claimPollDelayMs(Date.now() - waitingSince);
       checking = true;
       setCheckingKey(true);
       try {
@@ -651,6 +655,7 @@ function JoinSession({
         clearTimeout(slowTimer);
         slowTimer = undefined;
         committedSince = undefined;
+        waitingSince = Date.now();
         keyWaitAttempt = 0;
         setSlowWait(false);
       }
