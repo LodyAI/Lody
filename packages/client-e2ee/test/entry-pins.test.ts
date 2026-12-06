@@ -670,16 +670,19 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
   );
   checkCancelledStore.close();
 
+  const observedVerifiedViews: unknown[] = [];
   vi.mocked(personalRuntimeAccountRequester).mockImplementation(
     () =>
       ({
         workspaceId: 'ws-gone',
         genesisHash: genesisHex,
-        prepareAccountIdentity: () =>
-          Effect.succeed({
+        prepareAccountIdentity: (pin: { verifiedView?: unknown }) => {
+          observedVerifiedViews.push(pin.verifiedView);
+          return Effect.succeed({
             possessionEvidence: evidence,
             credentialHash: new Uint8Array(32).fill(2),
-          }),
+          });
+        },
         pendingPersonalJoin: () => Effect.succeed(null),
         acceptAccountHistory: () => Effect.die('unused'),
         deviceCredential: () => Effect.succeed(boundCredential),
@@ -738,7 +741,17 @@ it('mobile entry cancels pairing after member removal even when workspace disapp
   expect(submittedToRelay.length).toBe(1);
   expect(newRequestCreds.length).toBeGreaterThan(0);
   expect(newRequestCreds.every((c) => c === undefined)).toBe(true);
+  expect(observedVerifiedViews).toEqual([undefined]);
   await reapplyRuntime.cancelAccountPairing!({ expectedLookupId: secondReq.lookupId! });
+
+  await Effect.runPromise(pins.retire('acc1', pendingAccountOffer, true));
+  observedVerifiedViews.length = 0;
+  const thirdReq = await reapplyRuntime.requestAccountPairing!({});
+  expect(thirdReq.status).toBe('waiting');
+  expect((observedVerifiedViews[0] as { length?: number } | undefined)?.length).toBe(
+    records.length
+  );
+  await reapplyRuntime.cancelAccountPairing!({ expectedLookupId: thirdReq.lookupId! });
   await reapplyEntry.close();
 
   const { PersonalHostError } = await import('@lody/e2ee-client');

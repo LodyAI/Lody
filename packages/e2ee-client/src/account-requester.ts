@@ -22,6 +22,7 @@ import {
   hashRecordBytes,
   possessionDigestOf,
   verifyDeviceEvidence,
+  verifyLedger,
   type DecodedRecord,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
@@ -313,6 +314,7 @@ export interface AccountPairingIdentityHost {
   activate?(preview?: E2eeAccountPairingMailboxPreview): Effect.Effect<void, unknown>;
   isLocallyJoined?(): Effect.Effect<boolean, unknown>;
   deviceCredential?(): Effect.Effect<string | null, unknown>;
+  readonly needsRevocationCheck?: boolean;
 }
 
 /** The portable personal device host of one workspace, as account pairing uses it.
@@ -753,10 +755,63 @@ export function makePortableAccountPairingRequester(input: {
                   membershipId = toHex(decodedGenesis.success.body.membershipId.toBytes());
                 }
               }
+              const verifiedView = host.needsRevocationCheck
+                ? yield* Effect.gen(function* () {
+                    const genesisRecordHash = hashRecordBytes(genesisRecord);
+                    let view = yield* Effect.fromResult(
+                      verifyLedger({
+                        anchor: genesis,
+                        records: [genesisRecord],
+                        checkpoint: { head: genesisRecordHash, length: 1 },
+                      })
+                    ).pipe(Effect.mapError(() => fail('invalid-ledger')));
+                    if (first.tip.length === 1 && first.tip.head.equals(genesisRecordHash))
+                      return view;
+                    for (let page = 0; page < 16_384; page++) {
+                      const response = yield* source.readRecords(view.length, 128);
+                      if (response.tip.length < view.length)
+                        return yield* Effect.fail(fail('invalid-ledger'));
+                      if (response.records.length === 0) {
+                        if (
+                          response.tip.length !== view.length ||
+                          !response.tip.head.equals(view.head)
+                        )
+                          return yield* Effect.fail(fail('invalid-ledger'));
+                        return view;
+                      }
+                      const nextLength = view.length + response.records.length;
+                      view = yield* extendLedgerEffect(view, response.records, {
+                        head: hashRecordBytes(response.records.at(-1)!),
+                        length: nextLength,
+                      }).pipe(
+                        Effect.mapError((error) => {
+                          const code =
+                            error && typeof error === 'object' && 'code' in error
+                              ? (error as { code: unknown }).code
+                              : null;
+                          return code === 'upgrade-required'
+                            ? fail('upgrade-required')
+                            : fail('invalid-ledger');
+                        })
+                      );
+                      if (view.length >= response.tip.length) {
+                        if (
+                          response.tip.length === view.length &&
+                          !response.tip.head.equals(view.head)
+                        )
+                          return yield* Effect.fail(fail('invalid-ledger'));
+                        return view;
+                      }
+                    }
+                    return yield* Effect.fail(fail('invalid-ledger'));
+                  })
+                : undefined;
+              if (!membershipId && verifiedView) membershipId = yield* membership(verifiedView);
               if (!membershipId) return yield* Effect.fail(fail('missing-binding'));
               const identity = yield* host.prepareAccountIdentity({
                 genesisRecordHex: toHex(genesisRecord),
                 membershipId,
+                ...(verifiedView ? { verifiedView } : {}),
               });
               return {
                 possessionEvidence: identity.possessionEvidence,

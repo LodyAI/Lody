@@ -1035,6 +1035,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       const platformLayer = Layer.succeed(PersonalHostPlatform, {
         scope: scopeSpec,
         protection: 'web-crypto',
+        drainOld: () => Effect.void,
         custody: (binding) => {
           let originals = identityOriginalsByInstall.get(binding.installationId);
           if (!originals) {
@@ -1672,6 +1673,83 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
         false
       );
       expect(await Effect.runPromise(host.deviceCredential())).toMatch(/^[0-9a-f]{64}$/);
+      const { makePortableAccountPairingRequester, personalHostAccountPairing } =
+        await import('../src/account-requester');
+      const { deviceIdHex, deviceIdOf, evidenceKeyBundle, possessionDigestOf } =
+        await import('@lody/e2ee-core/protocol');
+      const revokedDeviceId = currentInstallation!.binding.deviceId;
+      const revokeRecord = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(view(), f.owner.deviceId, {
+              _tag: 'RevokeDevice',
+              target: revokedDeviceId,
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      records.push(revokeRecord);
+      const revView = view();
+      expect(revView.classifyDevice?.(deviceIdHex(revokedDeviceId))).toBe('revoked');
+      const genesisHex = hex(f.context.genesis.toBytes());
+      const joinReadCredModes: (boolean | undefined)[] = [];
+      const requester = makePortableAccountPairingRequester({
+        accountId,
+        workspaces: () => [{ workspaceId, name: 'Team', genesisHash: genesisHex, membershipId }],
+        history: () => Effect.die('unused'),
+        joinSource: (_wsId, _g, opts) => {
+          joinReadCredModes.push(opts?.useDeviceCredential);
+          return {
+            readRecords: (fromIndex, limit) =>
+              Effect.succeed({
+                records: records.slice(fromIndex, fromIndex + limit),
+                tip: {
+                  length: records.length,
+                  head: hashRecordBytes(records.at(-1)!),
+                },
+                nextOffset: `p1:${workspaceId}:${records.length}:tail:0`,
+              }),
+            readSnapshot: () => Effect.die('unused'),
+          };
+        },
+        host: () =>
+          Effect.succeed({
+            ...personalHostAccountPairing(host),
+            needsRevocationCheck: true,
+          }),
+      });
+      const [rejoinWs] = await Effect.runPromise(requester());
+      const replacementIdentity = await Effect.runPromise(rejoinWs!.identity());
+      expect(joinReadCredModes).toEqual([false]);
+      const replacementBundle = Result.getOrThrow(
+        evidenceKeyBundle(replacementIdentity.possessionEvidence)
+      );
+      const replacementDeviceId = deviceIdOf(replacementBundle);
+      expect(hex(replacementDeviceId)).not.toBe(hex(revokedDeviceId.toBytes()));
+      const readmitRecord = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(view(), f.owner.deviceId, {
+              _tag: 'AdmitDevice',
+              kind: 'personal',
+              keyBundle: replacementBundle,
+              possessionDigest: possessionDigestOf(replacementIdentity.possessionEvidence),
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      records.push(readmitRecord);
+      const readmitView = view();
+      expect(
+        readmitView.classifyDevice?.(
+          deviceIdHex(Result.getOrThrow(Bytes.deviceId(replacementDeviceId)))
+        )
+      ).toBe('active');
+      await Effect.runPromise(
+        rejoinWs!.acceptHistory(hashRecordBytes(readmitRecord).toBytes(), replacementIdentity)
+      );
       custodyUnavailable = true;
       const unavailableCred = await Effect.runPromise(Effect.result(host.deviceCredential()));
       expect(Result.isFailure(unavailableCred)).toBe(true);

@@ -1281,6 +1281,9 @@ export function personalEntry(options: PersonalEntryOptions) {
                   return {
                     workspaceId,
                     genesisHash: hint.genesisHash,
+                    ...(previous?.phase === 'cancelled' || previous?.phase === 'ready'
+                      ? { needsRevocationCheck: true }
+                      : {}),
                     pendingPersonalJoin: () => Effect.succeed(null),
                     prepareAccountIdentity: (pin) =>
                       call(async () =>
