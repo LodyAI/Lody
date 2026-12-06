@@ -2798,6 +2798,13 @@ export function LoroAppSidebar({
     ]
   );
 
+  const handleRequestRemovalCallback = useCallback(
+    (request: Parameters<typeof handleRequestRemoval>[0]) => {
+      void handleRequestRemoval(request);
+    },
+    [handleRequestRemoval]
+  );
+
   // Sub-session times roll up into the parent — opening or messaging in a child
   // tab keeps the parent fresh in the sidebar order.
   const childSessionsByParent = useMemo(
@@ -4537,13 +4544,6 @@ export function LoroAppSidebar({
       setRepoOrder([...visibleOrder, ...hiddenRepos]);
     },
     [setRepoOrder]
-  );
-
-  const handleRequestRemovalCallback = useCallback(
-    (request: Parameters<typeof handleRequestRemoval>[0]) => {
-      void handleRequestRemoval(request);
-    },
-    [handleRequestRemoval]
   );
 
   const sidebarListSessions = useMemo(
