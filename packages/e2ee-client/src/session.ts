@@ -1849,7 +1849,14 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           Effect.sync(() =>
             approval.kind === 'history'
               ? approval.pages.flatMap((page) => page.recordsHex.map(fromHex))
-              : []
+              : approval.kind === 'checkpoint' && approval.origin.kind === 'genesis'
+                ? [
+                    new Uint8Array(approval.origin.record),
+                    ...(approval.origin.suffix?.records ?? []).map(
+                      (record) => new Uint8Array(record)
+                    ),
+                  ]
+                : []
           )
         ),
       refresh: (timeoutMs?: number) => {

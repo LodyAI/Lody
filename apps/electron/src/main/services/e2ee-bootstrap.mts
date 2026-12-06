@@ -749,10 +749,6 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       genesisRecordHex: string
       membershipId: string
     }) => withLock(joins.accountIdentity(pin)),
-    isPersonalJoinUpgradeHalted: (workspaceId: string) =>
-      withLock(joins.isUpgradeHalted(workspaceId)),
-    recordPersonalJoinUpgradeHalt: (workspaceId: string) =>
-      withLock(joins.recordUpgradeHalt(workspaceId)),
     acceptPersonalHistory: (workspaceId: string, pages: readonly E2eeWorkspaceHistoryPage[]) =>
       acceptJoin(workspaceId, joins.acceptHistory(workspaceId, pages), joins.origin(workspaceId)),
     acceptPersonalCheckpoint: (workspaceId: string, joined: import('@lody/e2ee-core').LedgerJoin) =>

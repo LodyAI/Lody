@@ -1139,41 +1139,29 @@ void test('personal join IPC verifies checkpoint join and enforces observed head
   assert.equal(second.readers.get(f.workspaceId).get(23), 1)
 })
 
-void test('personal join IPC persists upgrade-required halt across retries and restart', async (t) => {
+void test('personal join IPC fails closed on upgrade-required without locking out retry after upgrade', async (t) => {
   const f = await personalJoinFixture(t)
   const first = await f.open('first')
   await first.create()
-  let second = await f.open('second')
+  const second = await f.open('second')
   const offer = await first.ipc.personalPairingOffer(f.workspaceId)
   await second.ipc.preparePersonalJoin(offer)
   await f.admit(first, second, offer)
-  let joinSourceCalls = 0
+  const workingJoinSource = f.client.joinSource
   f.client.joinSource = () => ({
-    readRecords: () => {
-      joinSourceCalls += 1
-      return Effect.fail(
-        Object.assign(new Error('e2ee_upgrade-required'), { code: 'upgrade-required' })
-      )
-    },
+    readRecords: () =>
+      Effect.fail(Object.assign(new Error('e2ee_upgrade-required'), { code: 'upgrade-required' })),
     readSnapshot: () => Effect.fail(new Error('unexpected snapshot read'))
   })
   await assert.rejects(
     second.ipc.claimPersonalJoin(f.workspaceId, offer.pairingSessionId),
     /e2ee_upgrade-required/
   )
-  assert.equal(joinSourceCalls, 1)
-  await assert.rejects(
-    second.ipc.claimPersonalJoin(f.workspaceId, offer.pairingSessionId),
-    /e2ee_upgrade-required/
-  )
-  assert.equal(joinSourceCalls, 1)
-  await second.close()
-  second = await f.open('second')
-  await assert.rejects(
-    second.ipc.claimPersonalJoin(f.workspaceId, offer.pairingSessionId),
-    /e2ee_upgrade-required/
-  )
-  assert.equal(joinSourceCalls, 1)
+  assert.ok(await second.ipc.pendingPersonalJoin(f.workspaceId))
+  f.client.joinSource = workingJoinSource
+  const claimed = await second.ipc.claimPersonalJoin(f.workspaceId, offer.pairingSessionId)
+  assert.equal(claimed.status, 'admitted')
+  assert.equal((await second.ipc.open(f.workspaceId)).length, 3)
 })
 
 void test('cold renderer marker recovery reads the real IPC boundary without granting status access', async (t) => {

@@ -2048,15 +2048,6 @@ export class E2eeIpc extends ProductWindowIpcService {
     }
     if (result.status !== 'admitted' && result.status !== 'published')
       return { ready: false, status: result.status }
-    const upgradeHalted = await withDesktopE2eeAccount(
-      (owner) =>
-        owner.accountId === cloud.accountId
-          ? owner.bootstrap.isPersonalJoinUpgradeHalted(workspaceId)
-          : Effect.fail(new Error('e2ee_account_mismatch')),
-      workspaceId,
-      false
-    )
-    if (upgradeHalted) throw new Error('e2ee_upgrade-required')
     const pending = await withDesktopE2eeAccount(
       (owner) =>
         owner.accountId === cloud.accountId
@@ -2084,20 +2075,6 @@ export class E2eeIpc extends ProductWindowIpcService {
       joinWorkspaceFromAnchor({ anchor }).pipe(
         Effect.provide(
           Layer.succeed(LedgerJoinSource, cloud.client.joinSource(workspaceId, genesis))
-        ),
-        Effect.tapError((error) =>
-          (error as { code?: unknown })?.code === 'upgrade-required'
-            ? Effect.tryPromise(() =>
-                withDesktopE2eeAccount(
-                  (owner) =>
-                    owner.accountId === cloud.accountId
-                      ? owner.bootstrap.recordPersonalJoinUpgradeHalt(workspaceId)
-                      : Effect.void,
-                  workspaceId,
-                  false
-                )
-              ).pipe(Effect.ignore)
-            : Effect.void
         ),
         Effect.mapError((error) => {
           const code = (error as { code?: unknown })?.code

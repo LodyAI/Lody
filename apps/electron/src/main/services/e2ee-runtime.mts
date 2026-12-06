@@ -25,7 +25,7 @@ import { makeDesktopKeyMaintenance } from './e2ee-key-maintenance.mjs'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import { randomUUID } from 'node:crypto'
 import { makeDesktopPersonalPairing } from './e2ee-personal-pairing.mjs'
-import { makeDesktopMemberApprovals } from './e2ee-member-join.mjs'
+import { makeDesktopMemberApprovals, verifyMemberHistory } from './e2ee-member-join.mjs'
 import { makeDesktopLocalPairing } from './e2ee-local-pairing.mjs'
 import type { LocalE2eePrepareResponseV2 as LocalE2eePrepareResponse } from '@lody/shared/e2ee-local-pairing'
 import { mkdir, unlink } from 'node:fs/promises'
@@ -58,6 +58,7 @@ import {
   exportVerifiedState,
   hashRecordBytes,
   historicalDeviceIdentity,
+  ledgerStateDigest,
   checkLedgerCommand,
   hasVerifiedTip,
   restoreVerifiedState,
@@ -675,8 +676,98 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         const endpoint = suffix.length
           ? { head: hashRecordBytes(suffix.at(-1)!.record), length: suffix.at(-1)!.position + 1 }
           : initialPoint
+        let prefixProof: import('@lody/e2ee-core/protocol').LedgerView | undefined
+        const proveCheckpointPrefix = Effect.fnUntraced(function* (
+          point: { head: ReturnType<typeof hashRecordBytes>; length: number },
+          pages?: readonly E2eeWorkspaceHistoryPage[],
+          additionalPoint?: typeof point
+        ) {
+          if (!checkpointOrigin) return yield* fail('local-evidence-conflict')
+          if (!prefixProof) {
+            let prefix = (yield* sql(rows)).filter((row) => row.position < initialCount)
+            if (prefix.length !== initialCount || prefix.some((row, i) => row.position !== i)) {
+              if (!pages) return yield* fail('snapshot-history-required')
+              yield* verifyMemberHistory(
+                {
+                  workspaceId,
+                  genesisHash: creation.genesisHash,
+                  genesisRecordHex: hex(creation.record)
+                },
+                pages
+              )
+              prefix = pages
+                .flatMap((page) =>
+                  page.recordsHex.map((record, i) => ({
+                    position: page.startIndex + i,
+                    record: unhex(record),
+                    locator: null
+                  }))
+                )
+                .slice(0, initialCount)
+            }
+            const replayed = yield* verifyLedgerEffect({
+              anchor: genesis,
+              records: prefix.map((row) => row.record),
+              checkpoint: initialPoint
+            }).pipe(
+              Effect.mapError((error) =>
+                error.code === 'checkpoint-mismatch' ? fail('local-evidence-conflict') : error
+              )
+            )
+            if (
+              !Result.getOrThrow(ledgerStateDigest(replayed)).equals(
+                Result.getOrThrow(ledgerStateDigest(checkpointOrigin.view))
+              )
+            )
+              return yield* fail('local-evidence-conflict')
+            if (!Result.getOrThrow(hasVerifiedTip(replayed, point)))
+              return yield* fail('local-evidence-conflict')
+            if (additionalPoint && additionalPoint.length <= endpoint.length) {
+              const evidence =
+                additionalPoint.length <= replayed.length
+                  ? replayed
+                  : yield* extendLedgerEffect(
+                      replayed,
+                      suffix.map((row) => row.record),
+                      endpoint
+                    )
+              if (!Result.getOrThrow(hasVerifiedTip(evidence, additionalPoint)))
+                return yield* fail('local-evidence-conflict')
+            }
+            yield* sql(() => {
+              db.exec('BEGIN IMMEDIATE')
+              try {
+                for (const row of prefix) {
+                  const prior = db
+                    .prepare('SELECT record FROM records WHERE position=?')
+                    .get(row.position)
+                  if (
+                    prior &&
+                    (!(prior.record instanceof Uint8Array) ||
+                      !Buffer.from(prior.record).equals(row.record))
+                  )
+                    throw fail('local-evidence-conflict')
+                  db.prepare('INSERT OR IGNORE INTO records(position,record) VALUES(?,?)').run(
+                    row.position,
+                    row.record
+                  )
+                }
+                db.exec('COMMIT')
+              } catch (error) {
+                db.exec('ROLLBACK')
+                throw error
+              }
+            })
+            prefixProof = replayed
+          }
+          if (!Result.getOrThrow(hasVerifiedTip(prefixProof, point)))
+            return yield* fail('local-evidence-conflict')
+          return undefined
+        })
         if (pin && pin.length < initialCount) {
-          return yield* fail('local-evidence-conflict')
+          yield* proveCheckpointPrefix(pin, proof, openingObservation)
+          yield* pins.write(initialPoint)
+          pin = minimumPin = initialPoint
         }
         const replayOriginals = (): Effect.Effect<
           import('@lody/e2ee-core/protocol').LedgerView,
@@ -941,7 +1032,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         }
         const observe = Effect.fnUntraced(function* (
           expected: ObservedCheckpoint,
-          _pages?: readonly E2eeWorkspaceHistoryPage[]
+          pages?: readonly E2eeWorkspaceHistoryPage[]
         ) {
           const point = yield* readObservation(expected)
           if (minimumPin?.length === point.length && !minimumPin.head.equals(point.head))
@@ -949,21 +1040,34 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           const current = (yield* feed.current()).view
           if (current.length >= point.length) {
             let contains = Result.getOrThrow(hasVerifiedTip(current, point))
+            if (!contains && checkpointOrigin && point.length < initialCount) {
+              yield* proveCheckpointPrefix(point, pages)
+              contains = true
+            }
             if (!contains) {
               const proofRecords = yield* sql(rows)
-              const replayed = yield* verifyLedgerEffect({
-                anchor: genesis,
-                records: proofRecords.map((row) => row.record),
-                checkpoint: { head: current.head, length: current.length }
-              })
+              const replayed = yield* checkpointOrigin
+                ? extendLedgerEffect(
+                    checkpointOrigin.view,
+                    proofRecords
+                      .filter((row) => row.position >= initialCount)
+                      .map((row) => row.record),
+                    { head: current.head, length: current.length }
+                  )
+                : verifyLedgerEffect({
+                    anchor: genesis,
+                    records: proofRecords.map((row) => row.record),
+                    checkpoint: { head: current.head, length: current.length }
+                  })
               contains = Result.getOrThrow(hasVerifiedTip(replayed, point))
             }
             if (!contains) return yield* fail('local-evidence-conflict')
           }
           // This is a prior local verifier's restriction, never a source of permission.
           if (!minimumPin || minimumPin.length < point.length) {
-            yield* pins.write(point)
-            minimumPin = point
+            const nextPin = checkpointOrigin && point.length < initialCount ? initialPoint : point
+            yield* pins.write(nextPin)
+            minimumPin = nextPin
           }
           return undefined
         })

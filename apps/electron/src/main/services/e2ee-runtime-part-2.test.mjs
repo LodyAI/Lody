@@ -1,4 +1,5 @@
-import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
+import { buildSnapshotArchive } from '@lody/e2ee-core/host'
+import { deviceByTransportKey, verifyCheckpointJoin } from '@lody/e2ee-core/protocol'
 import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature'
 import {
   Bytes,
@@ -575,6 +576,129 @@ for (const observedLength of [1, 3]) {
     )
   })
 }
+
+void test('checkpoint join at position 129 bridges an earlier observed checkpoint via snapshot-history-required and reopens offline', async (t) => {
+  const directory = await fixture(t)
+  const secondDirectory = join(directory, 'second-desktop-cp129')
+  let observed, records, prepared
+  await execute(
+    Effect.gen(function* () {
+      const first = yield* ownerWithHost(directory)
+      prepared = yield* bind(first)
+      const genesis = Result.getOrThrow(
+        Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex'))
+      )
+      records = yield* makeRecords(first.custody, prepared, 129)
+      const beforeCheckpoint = Result.getOrThrow(
+        verifyLedger({
+          anchor: genesis,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)), length: 129 }
+        })
+      )
+      const archive = Result.getOrThrow(buildSnapshotArchive(beforeCheckpoint))
+      const ownerDevice = yield* first.custody.openDevice(genesis)
+      const checkpointRecord = yield* signLedgerRecord(
+        Result.getOrThrow(
+          prepareLedgerCommand(
+            beforeCheckpoint,
+            Result.getOrThrow(Bytes.deviceId(ownerDevice.ledgerSigner.deviceId)),
+            { _tag: 'Checkpoint' }
+          )
+        ),
+        ownerDevice.ledgerSigner
+      )
+      records.push(checkpointRecord)
+      yield* first.host.open(workspaceId)
+      yield* first.host.ingestLedgerRecords(
+        workspaceId,
+        page(records, prepared.genesisHashHex, 0, 129)
+      )
+      yield* first.host.ingestLedgerRecords(
+        workspaceId,
+        page(records, prepared.genesisHashHex, 129)
+      )
+      observed = {
+        genesisHash: prepared.genesisHashHex,
+        headHash: hex(hashRecordBytes(records[2]).toBytes()),
+        length: 3
+      }
+      const offer = yield* first.host.personalPairingOffer(workspaceId)
+      assert.equal(offer.checkpointPosition, 129)
+      assert.equal(offer.checkpointHash, hex(hashRecordBytes(checkpointRecord).toBytes()))
+      const second = yield* ownerWithHost(secondDirectory)
+      const request = yield* second.bootstrap.preparePersonalJoin(offer)
+      const admission = yield* first.host.preparePersonalAdmission(workspaceId, request.requestHex)
+      const admissionRecord = Buffer.from(admission.recordHex, 'hex')
+      records.push(admissionRecord)
+      yield* first.host.ingestLedgerRecords(
+        workspaceId,
+        page(records, prepared.genesisHashHex, 130)
+      )
+      assert.equal(yield* first.host.personalInvitation(workspaceId, offer.pairingSessionId), null)
+      const checkpointView = Result.getOrThrow(
+        verifyCheckpointJoin({
+          genesis,
+          position: 129,
+          checkpointRecord,
+          checkpointHash: hashRecordBytes(checkpointRecord),
+          snapshot: archive.snapshotBytes,
+          budget: 130 * 4096
+        })
+      )
+      const joinedView = Result.getOrThrow(
+        extendLedger(checkpointView, [admissionRecord], {
+          head: hashRecordBytes(admissionRecord),
+          length: 131
+        })
+      )
+      yield* second.bootstrap.acceptPersonalCheckpoint(workspaceId, {
+        origin: {
+          kind: 'checkpoint',
+          checkpoint: {
+            join: {
+              genesis,
+              position: 129,
+              checkpointRecord: new Uint8Array(checkpointRecord),
+              checkpointHash: hashRecordBytes(checkpointRecord),
+              snapshot: new Uint8Array(archive.snapshotBytes),
+              budget: 130 * 4096
+            },
+            offset: `p1:${workspaceId}:130:source-130:0`,
+            suffix: {
+              records: [new Uint8Array(admissionRecord)],
+              offset: `p1:${workspaceId}:131:source-131:0`
+            }
+          }
+        },
+        view: joinedView
+      })
+      const missing = yield* Effect.result(second.host.open(workspaceId, observed))
+      assert.equal(missing._tag, 'Failure')
+      assert.equal(missing.failure.code, 'snapshot-history-required')
+      const proof = [
+        page(records, prepared.genesisHashHex, 0, 129),
+        page(records, prepared.genesisHashHex, 129)
+      ]
+      const bridged = yield* second.host.open(workspaceId, observed, proof)
+      assert.equal(bridged.length, 131)
+      assert.equal(bridged.continuityPending, false)
+      const conflict = yield* Effect.result(
+        second.host.open(workspaceId, { ...observed, headHash: '00'.repeat(32) })
+      )
+      assert.equal(conflict._tag, 'Failure')
+      assert.equal(conflict.failure.code, 'local-evidence-conflict')
+    })
+  )
+  await execute(
+    Effect.gen(function* () {
+      const second = yield* ownerWithHost(secondDirectory)
+      const status = yield* second.host.open(workspaceId, observed)
+      assert.equal(status.length, 131)
+      assert.equal(status.continuityPending, false)
+    })
+  )
+})
 
 void test('a snapshot-joined desktop installs only the current epoch and derives older content from the verified history chain', async (t) => {
   const directory = await fixture(t),

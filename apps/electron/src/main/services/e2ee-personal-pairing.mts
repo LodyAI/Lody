@@ -134,8 +134,6 @@ interface PersonalJoins {
     state: RetainedLedgerState,
     offset: string
   ): Effect.Effect<void, unknown>
-  isUpgradeHalted(workspaceId: string): Effect.Effect<boolean, unknown>
-  recordUpgradeHalt(workspaceId: string): Effect.Effect<void, unknown>
   origin(workspaceId: string): Effect.Effect<PersonalJoinOrigin, unknown>
 }
 interface PersonalPairing {
@@ -185,7 +183,7 @@ export function makeDesktopPersonalJoins(input: {
     'CREATE TABLE IF NOT EXISTS personal_joins(workspace_id TEXT PRIMARY KEY, pin TEXT NOT NULL, request_hex TEXT, invitation_hex TEXT); CREATE TABLE IF NOT EXISTS retired_personal_joins(workspace_id TEXT NOT NULL, pin TEXT NOT NULL, request_hex TEXT, PRIMARY KEY(workspace_id,pin))'
   )
   db.exec(
-    'CREATE TABLE IF NOT EXISTS personal_join_histories(workspace_id TEXT PRIMARY KEY,history TEXT NOT NULL); CREATE TABLE IF NOT EXISTS personal_join_checkpoints(workspace_id TEXT PRIMARY KEY,origin BLOB NOT NULL); CREATE TABLE IF NOT EXISTS personal_join_upgrade_halts(workspace_id TEXT PRIMARY KEY,halted_at INTEGER NOT NULL)'
+    'CREATE TABLE IF NOT EXISTS personal_join_histories(workspace_id TEXT PRIMARY KEY,history TEXT NOT NULL); CREATE TABLE IF NOT EXISTS personal_join_checkpoints(workspace_id TEXT PRIMARY KEY,origin BLOB NOT NULL)'
   )
   const rowFor = (workspaceId: string): PersonalJoinRow | undefined =>
     db.prepare('SELECT * FROM personal_joins WHERE workspace_id=?').get(workspaceId) as
@@ -591,20 +589,6 @@ export function makeDesktopPersonalJoins(input: {
           db.exec('ROLLBACK')
           throw error
         }
-      }),
-    isUpgradeHalted: (workspaceId: string) =>
-      sql(() =>
-        Boolean(
-          db
-            .prepare('SELECT 1 FROM personal_join_upgrade_halts WHERE workspace_id=?')
-            .get(workspaceId)
-        )
-      ),
-    recordUpgradeHalt: (workspaceId: string) =>
-      sql(() => {
-        db.prepare(
-          'INSERT OR IGNORE INTO personal_join_upgrade_halts(workspace_id,halted_at) VALUES(?,?)'
-        ).run(workspaceId, Date.now())
       }),
     acceptHistory: Effect.fnUntraced(function* (
       workspaceId: string,

@@ -520,16 +520,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         const row = yield* pairings.load(slot);
         if (!row || toHex(row.original) !== toHex(encode(original))) return yield* fail('conflict');
         let response: PersonalExchangeResponse;
-        if (row.receipt) {
-          const savedReceipt = yield* parse<
-            PersonalExchangeResponse | { version: 1; kind: 'upgrade-required' }
-          >(row.receipt);
-          if ('kind' in savedReceipt) {
-            if (savedReceipt.kind === 'upgrade-required') return yield* fail('upgrade-required');
-            return yield* fail('corrupt');
-          }
-          response = savedReceipt;
-        } else {
+        if (row.receipt) response = yield* parse<PersonalExchangeResponse>(row.receipt);
+        else {
           yield* guard;
           response = yield* bounded(exchange({ ...original, action }));
           yield* guard;
@@ -602,21 +594,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             const joined = yield* bounded(
               joinWorkspaceFromAnchor({ anchor }).pipe(
                 Effect.provide(Layer.succeed(LedgerJoinSource, joinSource(identity.credential)))
-              )
-            ).pipe(
-              Effect.tapError((error) =>
-                (error as { code?: unknown }).code === 'upgrade-required'
-                  ? Effect.gen(function* () {
-                      const current = yield* pairings.load(slot);
-                      if (current && !current.receipt) {
-                        yield* pairings.compareAndSet(slot, current.revision, {
-                          ...current,
-                          revision: current.revision + 1,
-                          receipt: encode({ version: 1, kind: 'upgrade-required' }),
-                        });
-                      }
-                    }).pipe(Effect.ignore)
-                  : Effect.void
               )
             );
             yield* guard;
