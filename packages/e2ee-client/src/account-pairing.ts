@@ -177,7 +177,7 @@ export type AccountPairingRefusal =
   | 'pairing-expired'
   | 'pairing-used'
   | 'pairing-elsewhere';
-const fail = (code: AccountPairingRefusal | 'invalid-input' | 'storage' | 'corrupt') =>
+const fail = (code: AccountPairingRefusal | 'invalid-input' | 'storage' | 'corrupt' | 'network') =>
   Object.assign(new Error(`e2ee_${code}`), { code });
 const isUpgradeRequiredFailure = (error: unknown): boolean => {
   if (error instanceof Error && error.message.includes('upgrade-required')) return true;
@@ -694,10 +694,14 @@ export function makeAccountPairing(input: {
   };
   const parseUnfinishedVerifications = (lookupId: string, entries: ReadonlySet<string>) => {
     const done = new Set<string>(pendingVerifyDone.get(lookupId) ?? []);
+    const haltedGeneses = parseHaltEntries(entries).byGenesis;
+    const joinedGeneses = new Set<string>();
     const started: PendingVerifyItem[] = [];
     for (const entry of entries) {
       if (entry.startsWith('verify:done:')) {
         done.add(entry.slice(12));
+      } else if (entry.startsWith('genesis:') && entry.length > 73 && entry[72] === ':') {
+        joinedGeneses.add(entry.slice(8, 72));
       } else if (entry.startsWith('verify:signer:') || entry.startsWith('verify:accept:')) {
         const kind = entry.startsWith('verify:signer:') ? ('signer' as const) : ('accept' as const);
         const rest = entry.slice(14);
@@ -716,7 +720,14 @@ export function makeAccountPairing(input: {
         }
       }
     }
-    const items = started.filter((item) => !done.has(item.round));
+    const items = started.filter(
+      (item) =>
+        !done.has(item.round) &&
+        !done.has(`${item.round}:${item.genesisHex}`) &&
+        !haltedGeneses.has(item.genesisHex) &&
+        !joinedGeneses.has(item.genesisHex) &&
+        !entries.has(item.workspaceId)
+    );
     const byGenesis = new Map<string, string>();
     for (const item of items) byGenesis.set(item.genesisHex, item.workspaceId);
     return { hasAny: items.length > 0, items, byGenesis };
@@ -732,43 +743,82 @@ export function makeAccountPairing(input: {
     }
     return String(rounds.size);
   };
-  const reverifyUnfinished = (row: RequestRow) =>
+  const reverifyUnfinished = (
+    row: RequestRow,
+    reverifyOptions?: { readOnly?: boolean; requireAllResolved?: boolean }
+  ) =>
     Effect.gen(function* () {
       const entries = yield* sql(joinedSet(row.lookup_id));
-      if (parseHaltEntries(entries).byGenesis.size > 0) return;
-      if (store.isUpgradeHalted && (yield* sql(store.isUpgradeHalted(row.lookup_id)))) return;
+      if (
+        parseHaltEntries(entries).byGenesis.size === 0 &&
+        store.isUpgradeHalted &&
+        (yield* sql(store.isUpgradeHalted(row.lookup_id)))
+      ) {
+        return;
+      }
       const unfinished = parseUnfinishedVerifications(row.lookup_id, entries);
       if (!unfinished.hasAny) return;
       const decoded = decodePairingRequest(row.request);
       if (Result.isFailure(decoded)) return;
-      const geneses = new Set(unfinished.items.map((item) => item.genesisHex));
-      const workspaces = yield* requesterWorkspaces(undefined, { geneses }).pipe(
-        Effect.catch(() => Effect.succeed([]))
-      );
-      if (workspaces.length === 0) return;
+      let remaining = unfinished.items;
+      if (input.locallyJoinedWorkspaces) {
+        const geneses = new Set(remaining.map((item) => item.genesisHex));
+        const localJoined = yield* input
+          .locallyJoinedWorkspaces(geneses)
+          .pipe(Effect.catch(() => Effect.succeed([])));
+        if (localJoined.length > 0) {
+          const byGenesis = new Map(localJoined.map((w) => [w.genesisHex, w.workspaceId]));
+          const stillUnfinished: PendingVerifyItem[] = [];
+          for (const item of remaining) {
+            const localWsId = byGenesis.get(item.genesisHex);
+            if (localWsId !== undefined) {
+              yield* sql(store.addJoined(row.lookup_id, `genesis:${item.genesisHex}:${localWsId}`));
+              yield* sql(store.addJoined(row.lookup_id, localWsId));
+              yield* markVerifyDone(row.lookup_id, `${item.round}:${item.genesisHex}`);
+            } else {
+              stillUnfinished.push(item);
+            }
+          }
+          remaining = stillUnfinished;
+          if (remaining.length === 0) return;
+        }
+      }
+      const geneses = new Set(remaining.map((item) => item.genesisHex));
+      const workspaces = yield* requesterWorkspaces(undefined, { geneses });
+      const readOnly = reverifyOptions?.readOnly === true || now() >= row.expires_at;
       const confirmedHalted: AccountPairingRequesterWorkspace[] = [];
-      const confirmedJoined: AccountPairingRequesterWorkspace[] = [];
-      const completedRounds = new Set<string>();
-      const unresolvedRounds = new Set<string>();
-      for (const item of unfinished.items) {
+      const confirmedJoined: {
+        item: PendingVerifyItem;
+        workspace: AccountPairingRequesterWorkspace;
+      }[] = [];
+      const verifiedReadOnly: PendingVerifyItem[] = [];
+      let unresolvedFailure: unknown = undefined;
+      let hasMissingWorkspace = false;
+      for (const item of remaining) {
         const workspace = workspaces.find((w) => hex(w.genesis) === item.genesisHex);
         if (!workspace) {
-          unresolvedRounds.add(item.round);
+          hasMissingWorkspace = true;
           continue;
         }
-        if (item.kind === 'signer') {
+        if (item.kind === 'signer' || readOnly) {
           const res = yield* Effect.result(
             workspace.admissionSigner(raw(item.admissionRecordHashHex))
           );
-          if (Result.isFailure(res) && isUpgradeRequiredFailure(res.failure)) {
-            confirmedHalted.push(workspace);
+          if (Result.isFailure(res)) {
+            if (isUpgradeRequiredFailure(res.failure)) {
+              confirmedHalted.push(workspace);
+            } else if (isTerminalInstallFailure(res.failure)) {
+              verifiedReadOnly.push(item);
+            } else if (unresolvedFailure === undefined) {
+              unresolvedFailure = res.failure;
+            }
           } else {
-            completedRounds.add(item.round);
+            verifiedReadOnly.push(item);
           }
         } else {
           const requested = decoded.success.rows.find((r) => hex(r.genesis) === item.genesisHex);
           if (!requested) {
-            completedRounds.add(item.round);
+            verifiedReadOnly.push(item);
             continue;
           }
           const res = yield* Effect.result(
@@ -777,37 +827,41 @@ export function makeAccountPairing(input: {
           if (Result.isFailure(res)) {
             if (isUpgradeRequiredFailure(res.failure)) {
               confirmedHalted.push(workspace);
-            } else {
-              completedRounds.add(item.round);
+            } else if (isTerminalInstallFailure(res.failure)) {
+              verifiedReadOnly.push(item);
+            } else if (unresolvedFailure === undefined) {
+              unresolvedFailure = res.failure;
             }
           } else {
-            confirmedJoined.push(workspace);
-            completedRounds.add(item.round);
+            confirmedJoined.push({ item, workspace });
           }
         }
       }
       if (confirmedHalted.length > 0) {
         yield* Effect.result(persistHaltBatch(row.lookup_id, confirmedHalted));
       }
-      for (const workspace of confirmedJoined) {
+      for (const { item, workspace } of confirmedJoined) {
         const genesisHex = hex(workspace.genesis);
-        yield* Effect.result(
-          sql(store.addJoined(row.lookup_id, `genesis:${genesisHex}:${workspace.workspaceId}`))
+        yield* sql(
+          store.addJoined(row.lookup_id, `genesis:${genesisHex}:${workspace.workspaceId}`)
         );
-        yield* Effect.result(sql(store.addJoined(row.lookup_id, workspace.workspaceId)));
+        yield* sql(store.addJoined(row.lookup_id, workspace.workspaceId));
+        yield* markVerifyDone(row.lookup_id, `${item.round}:${genesisHex}`);
       }
-      if (confirmedHalted.length === 0) {
-        for (const round of completedRounds) {
-          if (!unresolvedRounds.has(round)) {
-            yield* Effect.result(markVerifyDone(row.lookup_id, round));
-          }
-        }
+      for (const item of verifiedReadOnly) {
+        yield* markVerifyDone(row.lookup_id, `${item.round}:${item.genesisHex}`);
+      }
+      if (unresolvedFailure !== undefined) {
+        return yield* Effect.fail(unresolvedFailure);
+      }
+      if (hasMissingWorkspace && reverifyOptions?.requireAllResolved) {
+        return yield* Effect.fail(fail('network'));
       }
     });
   const preserveHaltedWorkspacesBeforeCancel = (row: RequestRow) =>
     Effect.gen(function* () {
       yield* flushPendingVerifyDone(row.lookup_id);
-      yield* reverifyUnfinished(row);
+      yield* reverifyUnfinished(row, { readOnly: true, requireAllResolved: true });
       const pending = pendingHaltWrites.get(row.lookup_id);
       if (pending && pending.size > 0) {
         yield* writeHaltAtomically(row.lookup_id, pending);
@@ -1565,8 +1619,6 @@ export function makeAccountPairing(input: {
           }
           if (haltedWorkspaces.length > 0) {
             yield* persistHaltBatch(row.lookup_id, haltedWorkspaces);
-          } else if (acceptVerifyKey !== null) {
-            yield* markVerifyDone(row.lookup_id, acceptVerifyKey);
           }
           for (const workspace of succeededWorkspaces) {
             blocked.get(row.lookup_id)?.delete(workspace.workspaceId);
@@ -1583,6 +1635,9 @@ export function makeAccountPairing(input: {
             if (pending.size === 0) pendingJoinedWrites.delete(row.lookup_id);
           }
           if (haltedWorkspaces.length > 0) return;
+          if (acceptVerifyKey !== null) {
+            yield* markVerifyDone(row.lookup_id, acceptVerifyKey);
+          }
         }
       })
     );
