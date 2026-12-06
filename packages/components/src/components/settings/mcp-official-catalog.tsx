@@ -286,6 +286,9 @@ function MachineTip({ machine, command }: { machine: McpMachineState; command?: 
         {state}
         {tools}
       </span>
+      {machine.defaultEnabled ? (
+        <span {...stylex.props(styles.tipHint)}>{t('settings.mcp.machineDefaultEnabled')}</span>
+      ) : null}
       {command && !machine.local && machine.state !== 'ready' && machine.state !== 'authorized' ? (
         <span {...stylex.props(styles.tipHint)}>
           {t('settings.mcp.official.runOnMachine', { command })}

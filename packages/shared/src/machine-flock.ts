@@ -48,7 +48,11 @@ import {
   mcpConnectionFingerprint,
   type McpMachineReadiness,
 } from './mcp-readiness';
-import type { WorkspaceMcpServerMeta } from './workspace-mcp';
+import {
+  normalizeMcpDefaultSelection,
+  type McpDefaultSelection,
+  type WorkspaceMcpServerMeta,
+} from './workspace-mcp';
 
 export const MACHINE_FLOCK_DOC_STREAM_SEGMENT = 'mf';
 
@@ -296,6 +300,8 @@ export type MachineFlockRateLimitKey =
 export type MachineFlockBuiltinAgentOptOutKey = ['builtinAgentOptOut', ManagedBuiltinAgentType];
 /** Credential-free MCP observation by this machine's owner; see `mcp-readiness.ts`. */
 export type MachineFlockMcpReadinessKey = ['mcpReadiness', McpServerId];
+/** This machine's default MCP server selection; absent inherits workspace defaults. */
+export type MachineFlockMcpDefaultKey = ['mcpDefault'];
 /** @deprecated Compatibility read/cleanup only. New writers must not store launch config per session. */
 export type MachineFlockSessionLaunchConfigKey = ['sessionLaunchConfig', SessionId];
 
@@ -318,6 +324,7 @@ export type MachineFlockKey =
   | MachineFlockRateLimitKey
   | MachineFlockBuiltinAgentOptOutKey
   | MachineFlockMcpReadinessKey
+  | MachineFlockMcpDefaultKey
   | MachineFlockSessionLaunchConfigKey;
 
 export type ParsedMachineFlockKey =
@@ -393,6 +400,7 @@ export type ParsedMachineFlockKey =
       agentType: ManagedBuiltinAgentType;
     }
   | { kind: 'mcpReadiness'; key: MachineFlockMcpReadinessKey; mcpServerId: McpServerId }
+  | { kind: 'mcpDefault'; key: MachineFlockMcpDefaultKey }
   | {
       kind: 'sessionLaunchConfig';
       key: MachineFlockSessionLaunchConfigKey;
@@ -476,6 +484,7 @@ export const machineFlockKeys = {
     'mcpReadiness',
     mcpServerId,
   ],
+  mcpDefault: (): MachineFlockMcpDefaultKey => ['mcpDefault'],
   /** @deprecated Compatibility read/cleanup only. New writers must not store launch config per session. */
   sessionLaunchConfig: (sessionId: SessionId): MachineFlockSessionLaunchConfigKey => [
     'sessionLaunchConfig',
@@ -696,6 +705,10 @@ export const parseMachineFlockKey = (
     return { kind: 'mcpReadiness', key: machineFlockKeys.mcpReadiness(mcpServerId), mcpServerId };
   }
 
+  if (key.length === 1 && key[0] === 'mcpDefault') {
+    return { kind: 'mcpDefault', key: machineFlockKeys.mcpDefault() };
+  }
+
   if (key.length === 2 && key[0] === 'sessionLaunchConfig' && isNonEmptyString(key[1])) {
     const sessionId = key[1] as SessionId;
     return {
@@ -735,6 +748,7 @@ export type MachineFlockRow =
   | { key: MachineFlockRateLimitKey; value: RateLimit }
   | { key: MachineFlockBuiltinAgentOptOutKey; value: BuiltinAgentOptOut }
   | { key: MachineFlockMcpReadinessKey; value: McpMachineReadiness }
+  | { key: MachineFlockMcpDefaultKey; value: McpDefaultSelection }
   | { key: MachineFlockSessionLaunchConfigKey; value: SessionLaunchConfig };
 
 export type MachineFlockRowId = string & { __brand: 'MachineFlockRowId' };
@@ -783,6 +797,7 @@ export type MachineFlockRowFamily =
   | 'rateLimit'
   | 'builtinAgentOptOut'
   | 'mcpReadiness'
+  | 'mcpDefault'
   | 'sessionLaunchConfig';
 
 const MACHINE_FLOCK_ROW_FAMILY_PREFIXES: Record<MachineFlockRowFamily, readonly unknown[]> = {
@@ -804,6 +819,7 @@ const MACHINE_FLOCK_ROW_FAMILY_PREFIXES: Record<MachineFlockRowFamily, readonly 
   rateLimit: ['rateLimit'],
   builtinAgentOptOut: ['builtinAgentOptOut'],
   mcpReadiness: ['mcpReadiness'],
+  mcpDefault: ['mcpDefault'],
   sessionLaunchConfig: ['sessionLaunchConfig'],
 };
 
@@ -1658,6 +1674,10 @@ export function parseMachineFlockRow(
     case 'mcpReadiness': {
       const result = McpMachineReadinessSchema.safeParse(value);
       return result.success ? { key: parsedKey.key, value: result.data } : undefined;
+    }
+    case 'mcpDefault': {
+      const preference = normalizeMcpDefaultSelection(value);
+      return preference ? { key: parsedKey.key, value: preference } : undefined;
     }
     case 'acpModelCapability':
       return isAcpModelCapabilities(value) ? { key: parsedKey.key, value } : undefined;
@@ -2516,4 +2536,17 @@ export function writeMcpReadinessToFlock(
   flock.set(machineFlockKeys.mcpReadiness(mcpServerId), value, nowMs);
   flock.commit();
   return true;
+}
+
+const isMcpDefaultRow = (
+  row: MachineFlockRow | undefined
+): row is { key: MachineFlockMcpDefaultKey; value: McpDefaultSelection } =>
+  row?.key[0] === 'mcpDefault';
+
+/** This machine's own default MCP selection, or undefined when inheriting workspace defaults. */
+export function getMachineFlockMcpDefault(
+  rows: MachineFlockRowMap
+): McpDefaultSelection | undefined {
+  const row = rows[serializeMachineFlockKey(machineFlockKeys.mcpDefault())];
+  return isMcpDefaultRow(row) ? row.value : undefined;
 }

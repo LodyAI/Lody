@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { useMachineMcpDefault } from '@/hooks/use-scoped-mcp-defaults';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
@@ -13,6 +14,7 @@ import {
   getEffectiveDefaultMcpIds,
   describeMcpServer,
   getProjectMcpKey,
+  toggleMcpDefaultId,
   type McpServerId,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
@@ -30,6 +32,8 @@ export type ProjectDefaultMcpViewProps = {
   servers: readonly WorkspaceMcpServerMeta[];
   selectedIds: readonly McpServerId[];
   customized: boolean;
+  /** True when the project is inheriting a machine-specific default list rather than workspace defaults. */
+  inheritingMachineDefault?: boolean;
   readOnlyReason: Extract<ProjectMcpDefaultManagement, { kind: 'read_only' }>['reason'] | null;
   saving: boolean;
   saveFailed: boolean;
@@ -49,6 +53,7 @@ export function ProjectDefaultMcpView({
   servers,
   selectedIds,
   customized,
+  inheritingMachineDefault,
   readOnlyReason,
   saving,
   saveFailed,
@@ -122,10 +127,15 @@ export function ProjectDefaultMcpView({
               'workspace.projects.defaultMcp.custom',
               'This project has its own list; servers later turned on for the whole workspace don’t join it.'
             )
-          : t(
-              'workspace.projects.defaultMcp.inherited',
-              'Following the workspace defaults until you change a switch here.'
-            )}
+          : inheritingMachineDefault
+            ? t(
+                'workspace.projects.defaultMcp.inheritedMachine',
+                'Following this machine’s defaults until you change a switch here.'
+              )
+            : t(
+                'workspace.projects.defaultMcp.inherited',
+                'Following the workspace defaults until you change a switch here.'
+              )}
       </p>
       {readOnlyNote ? <p {...stylex.props(styles.note)}>{readOnlyNote}</p> : null}
       {saveFailed ? (
@@ -187,16 +197,22 @@ export function ProjectDefaultMcpTab({
   const catalog = useWorkspaceCatalog();
   const projectKey = getProjectMcpKey(target.project, target.machineId);
   const preference = projectKey ? catalog.projectMcpDefaults[projectKey] : undefined;
-  const selectedIds = getEffectiveDefaultMcpIds(catalog.servers, preference);
+  const machineDefault = useMachineMcpDefault(
+    catalog.loaded && target.project.kind === 'local' && !preference ? target.machineId : null
+  );
+  const machinePreference =
+    machineDefault.status === 'ready' ? machineDefault.preference : undefined;
+  const selectedIds = getEffectiveDefaultMcpIds(catalog.servers, {
+    project: preference,
+    machine: machinePreference,
+  });
   const management = resolveProjectMcpDefaultManagement(target, access);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'failed'>('idle');
 
   const setServerEnabled = async (id: McpServerId, enabled: boolean) => {
     // The first edit writes the whole effective list with this change, so a
     // project that customizes one switch keeps every other default it had.
-    const next = enabled
-      ? [...selectedIds.filter((selected) => selected !== id), id]
-      : selectedIds.filter((selected) => selected !== id);
+    const next = toggleMcpDefaultId(selectedIds, id, enabled);
     setSaveState('saving');
     try {
       if (!runtime) throw new Error('Workspace runtime is unavailable');
@@ -208,11 +224,13 @@ export function ProjectDefaultMcpTab({
     }
   };
 
-  const status: 'ready' | 'failed' | 'loading' = catalog.loaded
-    ? 'ready'
-    : catalog.failed
+  const machineReady = machineDefault.status === 'idle' || machineDefault.status === 'ready';
+  const status: 'ready' | 'failed' | 'loading' =
+    catalog.failed || machineDefault.status === 'failed'
       ? 'failed'
-      : 'loading';
+      : catalog.loaded && machineReady
+        ? 'ready'
+        : 'loading';
 
   return (
     <ProjectDefaultMcpView
@@ -220,6 +238,7 @@ export function ProjectDefaultMcpTab({
       servers={catalog.servers}
       selectedIds={selectedIds}
       customized={preference !== undefined}
+      inheritingMachineDefault={machinePreference !== undefined}
       readOnlyReason={management.kind === 'read_only' ? management.reason : null}
       saving={saveState === 'saving'}
       saveFailed={saveState === 'failed'}
