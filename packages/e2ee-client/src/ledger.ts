@@ -186,9 +186,6 @@ export const personalLedgerControl = (input: {
       const advanceFeed = Effect.fnUntraced(function* (collectSuffix = false) {
         const suffix: Uint8Array[] = [];
         let suffixBytes = 0;
-        let pinnedCheckpoint:
-          | { readonly head: Bytes.RecordHash; readonly length: number }
-          | undefined;
         while (true) {
           const state = yield* feed.current(),
             page = yield* readAfter(state.offset);
@@ -214,23 +211,12 @@ export const personalLedgerControl = (input: {
           if (page.checkpoint !== undefined) {
             if (!Number.isSafeInteger(page.checkpoint.length) || page.checkpoint.length < length)
               return yield* new LedgerFeedError({ code: 'conflict' });
-            if (!pinnedCheckpoint) {
-              pinnedCheckpoint = page.checkpoint;
-            } else if (
-              page.checkpoint.length !== pinnedCheckpoint.length ||
-              !page.checkpoint.head.equals(pinnedCheckpoint.head)
-            ) {
+            if (
+              page.upToDate &&
+              (length !== page.checkpoint.length || !head.equals(page.checkpoint.head))
+            )
               return yield* new LedgerFeedError({ code: 'conflict' });
-            }
           }
-          if (pinnedCheckpoint && !page.upToDate && length >= pinnedCheckpoint.length)
-            return yield* new LedgerFeedError({ code: 'conflict' });
-          if (
-            pinnedCheckpoint &&
-            page.upToDate &&
-            (length !== pinnedCheckpoint.length || !head.equals(pinnedCheckpoint.head))
-          )
-            return yield* new LedgerFeedError({ code: 'conflict' });
           const next = yield* acceptWithCompaction(page, { head, length });
           if (collectSuffix) {
             for (const record of added) {
@@ -241,12 +227,6 @@ export const personalLedgerControl = (input: {
             }
           }
           if (page.upToDate) {
-            if (
-              pinnedCheckpoint &&
-              (next.view.length !== pinnedCheckpoint.length ||
-                !next.view.head.equals(pinnedCheckpoint.head))
-            )
-              return yield* new LedgerFeedError({ code: 'conflict' });
             return { next, suffix };
           }
         }

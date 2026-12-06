@@ -137,9 +137,10 @@ export class VerifiedLedger extends Context.Service<
             )
           );
       /** Refuses while any durable halt stands. Only a freshly accepted view (`clear`) removes
-       * halts, earliest first and each only once `view` verifies its exact record; a halt
-       * recorded meanwhile stays. `ensureCurrent` removes none, so any remaining halt refuses.
-       * Read on every call, never cached per instance. */
+       * halts, earliest first and each only once `view` verifies its exact record (or completes
+       * an endorsed checkpoint join past `halt.position`); a halt recorded meanwhile stays.
+       * `ensureCurrent` removes none, so any remaining halt refuses. Read on every call, never
+       * cached per instance. */
       const admitHalt = Effect.fnUntraced(function* (view: LedgerView, clear: boolean) {
         for (let cleared = 0; cleared < 1024; cleared++) {
           const halt = yield* haltRead();
@@ -148,7 +149,14 @@ export class VerifiedLedger extends Context.Service<
             head: halt.head,
             length: halt.position + 1,
           });
-          if (!clear || Result.isFailure(verifiedPast) || !verifiedPast.success)
+          const clearedByCheckpoint =
+            view.verification === 'endorsed-snapshot' &&
+            view.historyStart > halt.position &&
+            view.length > halt.position;
+          if (
+            !clear ||
+            (!clearedByCheckpoint && (Result.isFailure(verifiedPast) || !verifiedPast.success))
+          )
             return yield* reject('upgrade-required');
           yield* pins.upgradeRequired
             .clear(halt)

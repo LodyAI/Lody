@@ -844,6 +844,7 @@ describe('personalLedgerControl submission recovery', () => {
           workspaceId: 'workspace-p1-8',
           genesis: fx.f.context.genesis,
           local,
+          persistEveryPages: 1,
           readPage: (query) => {
             const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
             const slice = allRecords.slice(start, start + 1);
@@ -976,6 +977,7 @@ describe('personalLedgerControl submission recovery', () => {
           workspaceId: 'workspace-p1-467',
           genesis: fx.f.context.genesis,
           local,
+          persistEveryPages: 1,
           readPage,
         })()
       );
