@@ -303,10 +303,7 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
         Layer.mergeAll(
           Layer.succeed(WorkspaceScope, { genesis }),
           Layer.succeed(DeviceIdentity, {
-            signer: {
-              publicKey: signer.publicKey,
-              sign: () => Effect.die('ed25519-signing-removed'),
-            },
+            signer: { publicKey: signer.publicKey },
             ledgerSigner,
             encryptionKeyPair: keys.pair,
           })

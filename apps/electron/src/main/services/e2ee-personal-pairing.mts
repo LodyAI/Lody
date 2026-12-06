@@ -29,7 +29,6 @@ import {
   restoreVerifiedState,
   ledgerStateDigest,
   type DeviceKeySigner,
-  type DeviceSigner,
   type LedgerView,
   type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
@@ -98,7 +97,8 @@ interface PersonalJoins {
     membershipId: string
   }): Effect.Effect<
     {
-      device: DeviceSigner & {
+      device: {
+        publicKey: Bytes.SigningPublicKey
         enc: Bytes.EncryptionPublicKey
         ledgerSigner: DeviceKeySigner
       }

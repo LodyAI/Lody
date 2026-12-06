@@ -1,6 +1,5 @@
 import { Cause, Context, Effect, Exit, Layer, Schema, Scope, Semaphore, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
-import type { DeviceSigner } from '../foundation/signing';
 import { contentPermissions, deviceByTransportKey, type LedgerView } from '../ledger';
 import { keyId } from '../foundation/identifiers';
 import { comparisonNote } from '../ledger/snapshot';
@@ -288,7 +287,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
       const get = <I extends WorkspaceServices, S>(tag: Context.Key<I, S>) =>
         Context.get(services, tag);
       const genesis = get(WorkspaceScope).genesis;
-      const signer: DeviceSigner = get(DeviceIdentity).signer;
+      const signer = get(DeviceIdentity).signer;
       const ledgerSigner = get(DeviceIdentity).ledgerSigner;
       const control = get(WorkspaceControl),
         verified = get(VerifiedLedger),

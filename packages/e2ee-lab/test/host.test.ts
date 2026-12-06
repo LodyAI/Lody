@@ -23,10 +23,7 @@ import { makeLabHttpIdentity } from '../src/platform/http-identity';
 import { authorizeLabStream } from '../src/platform/gateway';
 const ok = Result.getOrThrow;
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
-const syntheticSigner = (seed: number) => {
-  const device = testDevice(seed);
-  return { ...device, sign: device.signer.sign };
-};
+const syntheticSigner = (seed: number) => testDevice(seed);
 describe('real loopback Lab credentials and control HTTP composition', () => {
   it('authenticates possession and current Org, rejects malformed routes/records, pins actual SDK CAS despite hostile headers and refuses replay/expired tokens', async () => {
     const f = await fixture();

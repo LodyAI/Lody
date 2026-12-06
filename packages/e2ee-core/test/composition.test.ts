@@ -28,7 +28,6 @@ import {
   LedgerSync,
   LedgerViewSource,
   WorkspaceScope,
-  type DeviceSigner,
 } from '@lody/e2ee-core/services';
 import {
   makeSqliteKeyMailbox,

@@ -108,7 +108,7 @@ forks and fabricated views; it does not discover globally latest state. `Verifie
 
 `prepareLedgerRecord` prepares canonical ordinary body CBOR against a
 real verified view before any signing. Permission and nested possession proofs use
-the same replay checks. `signLedgerRecord` borrows a DeviceSigner and verifies
+the same replay checks. `signLedgerRecord` borrows a `DeviceKeySigner` and verifies
 its output through fixed signature verification and complete ledger extension.
 Only registered proposals are accepted; signing bytes and caller inputs are copies.
 

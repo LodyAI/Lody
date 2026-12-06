@@ -16,7 +16,6 @@ import {
   hasVerifiedRecordHash,
   hasVerifiedTip,
   type DeviceKeySigner,
-  type DeviceSigner,
   type LedgerView
 } from '@lody/e2ee-core/protocol'
 import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
@@ -855,7 +854,8 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     readonly membershipId: string
   }) => Effect.Effect<
     {
-      readonly device: DeviceSigner & {
+      readonly device: {
+        readonly publicKey: Bytes.SigningPublicKey
         readonly enc: Bytes.EncryptionPublicKey
         readonly ledgerSigner: DeviceKeySigner
       }

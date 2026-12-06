@@ -7,8 +7,6 @@ import {
   openDeviceKeySigner,
 } from '@lody/e2ee-core/internal';
 import { type DeviceKeySigner } from '@lody/e2ee-core/protocol';
-import { type DeviceSigner } from '@lody/e2ee-core';
-import { nativeDeviceSigner } from '@lody/e2ee-core/services';
 import {
   LAB_POSSESSION_DOMAIN,
   labPossessionMessage,
@@ -37,7 +35,8 @@ const fixtureSeeds = new WeakMap<
 
 /** Synthetic fixture only. Caller owns native handles; WebCrypto has no key close
  * or revocation API. Exportable fixture keys are not a platform custody contract. */
-export interface DemoDevice extends DeviceSigner {
+export interface DemoDevice {
+  readonly publicKey: Bytes.SigningPublicKey;
   readonly enc: Bytes.EncryptionPublicKey;
   readonly signing: CryptoKeyPair;
   readonly encryption: CryptoKeyPair;
@@ -53,7 +52,7 @@ async function device(
   encryptionSeed: Uint8Array,
   signatureSeed: Uint8Array
 ): Promise<DemoDevice> {
-  const signer = ok(nativeDeviceSigner(ok(Bytes.signingPublicKey(publicKey)), signing.privateKey));
+  const transportPublicKey = ok(Bytes.signingPublicKey(publicKey));
   const opened = await Effect.runPromise(
     Effect.mapError(
       openDeviceKeySigner({
@@ -65,7 +64,7 @@ async function device(
     )
   );
   const out = Object.freeze({
-    ...signer,
+    publicKey: transportPublicKey,
     enc: ok(Bytes.encryptionPublicKey(enc)),
     signing: Object.freeze({ ...signing }),
     encryption: Object.freeze({ ...encryption }),

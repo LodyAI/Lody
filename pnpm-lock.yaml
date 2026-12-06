@@ -791,7 +791,7 @@ importers:
         version: 8.1.0(@capacitor/core@8.6.3)
       '@capacitor/camera':
         specifier: latest
-        version: 8.2.6(@capacitor/core@8.6.3)
+        version: 8.2.7(@capacitor/core@8.6.3)
       '@capacitor/clipboard':
         specifier: ^8.0.1
         version: 8.0.1(@capacitor/core@8.6.3)
@@ -1937,9 +1937,6 @@ importers:
       '@noble/curves':
         specifier: 2.4.0
         version: 2.4.0
-      '@noble/ed25519':
-        specifier: 3.2.0
-        version: 3.2.0
       '@noble/hashes':
         specifier: 2.2.0
         version: 2.2.0
@@ -3134,8 +3131,8 @@ packages:
     peerDependencies:
       '@capacitor/core': '>=8.0.0'
 
-  '@capacitor/camera@8.2.6':
-    resolution: {integrity: sha512-jzvrMrEKs5ACw1/HmcgN5XwSlXYF+/xRKzWtBUESQs5ePf3tTfnR8Nk/p+aSEgay8yZEI0aZQ+2/1xDwMCdV2w==}
+  '@capacitor/camera@8.2.7':
+    resolution: {integrity: sha512-j5xRwPH+cxeOHvzAszELC5ZhSyMni4vdCdQLvNAkwSE2IqMAsYH5d04NOdKxfzb5tibCFI6L9eorQxZ4SnEyvQ==}
     peerDependencies:
       '@capacitor/core': '>=8.0.0'
 
@@ -5171,9 +5168,6 @@ packages:
   '@noble/curves@2.4.0':
     resolution: {integrity: sha512-P4/62zrgfH33CneE3Dn4WhJVA22YUU0eR51wKIan4NVRvwsA0YnPTwWGpNbpuacSujmSFLvyzpyuR30+fbq2Ew==}
     engines: {node: '>= 20.19.0'}
-
-  '@noble/ed25519@3.2.0':
-    resolution: {integrity: sha512-criDgRlnUA09hchYrTy/JUWPIEap5rZxQe6wDWzRx51oWWpDRcUpuNzlgPxDJaOK6AsW9c0wKcj3rKRv6t+bPQ==}
 
   '@noble/hashes@1.4.0':
     resolution: {integrity: sha512-V1JJ1WTRUqHHrOSh597hURcMqVKVGL/ea3kv0gSnEdsEZ0/+VyPghM1lMNGc00z7CIQorSvbKpuJkxvuHbvdbg==}
@@ -15850,7 +15844,7 @@ snapshots:
     dependencies:
       '@capacitor/core': 8.6.3
 
-  '@capacitor/camera@8.2.6(@capacitor/core@8.6.3)':
+  '@capacitor/camera@8.2.7(@capacitor/core@8.6.3)':
     dependencies:
       '@capacitor/core': 8.6.3
 
@@ -18361,8 +18355,6 @@ snapshots:
   '@noble/curves@2.4.0':
     dependencies:
       '@noble/hashes': 2.4.0
-
-  '@noble/ed25519@3.2.0': {}
 
   '@noble/hashes@1.4.0': {}
 

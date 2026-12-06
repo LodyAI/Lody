@@ -8,7 +8,7 @@ import {
   makeStreamsLedgerLog,
   type LedgerSubmissionStream,
 } from '@lody/e2ee-core/adapters/loro-streams';
-import type { Bytes, DeviceSigner } from '@lody/e2ee-core';
+import type { Bytes } from '@lody/e2ee-core';
 import type { DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import type { LedgerTip } from '@lody/e2ee-core';
 import type { LedgerFeedError } from '@lody/e2ee-core';
@@ -33,13 +33,9 @@ export const makeLabLedgerActor = Effect.fnUntraced(function* (
     budget: input.budget,
   });
   const journal = Context.get(context, SubmissionJournal);
-  const coreSigner: DeviceSigner = {
-    publicKey: input.signer.publicKey,
-    sign: () => Effect.die('ed25519-signing-removed'),
-  };
   const control = yield* makeWorkspaceControlHandle({
     ...input,
-    signer: coreSigner,
+    signer: { publicKey: input.signer.publicKey },
     client,
     journal,
     remote,
@@ -58,7 +54,7 @@ export const makeLabLedgerActor = Effect.fnUntraced(function* (
       makeSqliteEpochRotation({
         ...config,
         genesis: input.genesis,
-        signer: coreSigner,
+        signer: { publicKey: input.signer.publicKey },
         ledgerSigner: input.ledgerSigner,
         ledger: () => control.refresh().pipe(Effect.map((current) => current.view)),
       }).pipe(

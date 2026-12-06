@@ -724,8 +724,9 @@ export interface RecoveryRestoreTarget {
   /** Connect only once the authenticated package names the workspace. */
   readonly connect: (anchor: VaultRestoreAnchor) => Effect.Effect<
     VaultRestorePorts & {
-      /** The new personal device: its transport signer, encryption key and ledger signer. */
-      readonly personal: import('@lody/e2ee-core/protocol').DeviceSigner & {
+      /** The new personal device: its transport identity, encryption key and ledger signer. */
+      readonly personal: {
+        readonly publicKey: Bytes.SigningPublicKey;
         readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
         readonly ledgerSigner: VaultRestorePorts['personalSigner'];
       };
