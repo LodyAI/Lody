@@ -6214,6 +6214,134 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             Promise.all([obsDoc.release(), obsFlock.release(), obsPaths.release()])
           );
 
+          const { createNativeRemoteHistoryPort } = yield* Effect.promise(
+            () => import('@lody/shared/node/native-docs')
+          );
+          const coldPullGate = Promise.withResolvers<void>();
+          let coldReadDocCalls = 0;
+          const coldReadClient = {
+            connectionState: 'connected',
+            createRoom: async () => undefined,
+            setRoomSchema: async () => undefined,
+            syncRooms: async () => {
+              await coldPullGate.promise;
+              return { blockedRooms: 0 };
+            },
+            readDoc: async () => {
+              coldReadDocCalls++;
+              return { value: { secret: 'after-halt' }, roomTxId: 2 };
+            },
+          };
+          setNativeNamespaceRemote(coldReadClient as never, 'workspace-cold', 'r1');
+          const coldPort = createNativeRemoteHistoryPort(
+            coldReadClient as never,
+            'workspace-cold',
+            'session-cold'
+          );
+          const coldReadFlight = coldPort.readPathAt(['history']);
+          yield* Effect.promise(() =>
+            setNativeNamespaceReceiveHalted(coldReadClient as never, 'workspace-cold', true)
+          );
+          coldPullGate.resolve();
+          yield* Effect.promise(() =>
+            expect(coldReadFlight).rejects.toThrow('e2ee_upgrade_required')
+          );
+          expect(coldReadDocCalls).toBe(0);
+          setNativeNamespaceRemote(coldReadClient as never, 'workspace-cold', undefined);
+
+          let interestReleaseAttempts = 0;
+          let failInterestReleaseOnce = true;
+          const subStatusGate = Promise.withResolvers<void>();
+          let earlyHandle: Awaited<ReturnType<typeof attachNativeEncryptedWorkspace>> | undefined;
+          let holdGateForGen: ReturnType<typeof Promise.withResolvers<void>> | null = null;
+          const r14Client = {
+            connectionState: 'connected',
+            setSnapshotPolicy: async () => undefined,
+            setLiveTransport: async () => undefined,
+            configureRemote: async () => undefined,
+            removeRemote: async () => undefined,
+            createRoom: async () => undefined,
+            holdRoomInterest: async () => ({
+              release: async () => {
+                interestReleaseAttempts++;
+                if (failInterestReleaseOnce) {
+                  failInterestReleaseOnce = false;
+                  throw new Error('interest_release_busy');
+                }
+              },
+            }),
+            subscribeRemoteStatus: async () => {
+              await subStatusGate.promise;
+              return { unsubscribe: async () => undefined };
+            },
+            onConnectionStateChange: () => () => undefined,
+            keyringHoldSealing: async () => {
+              if (holdGateForGen) await holdGateForGen.promise;
+            },
+            setAuthToken: async () => undefined,
+            registerAuthProvider: async () => undefined,
+            getRemoteStatus: async () => [],
+            flockBatch: async () => undefined,
+            subscribeAuthErrors: async () => ({ unsubscribe: async () => undefined }),
+          };
+          const r14AttachOpts = {
+            client: r14Client as never,
+            workspaceId: 'workspace-r14',
+            genesisHash: fx.genesisHex,
+            writer: 'writer-r14',
+            contentToken: async () => ({
+              token: 'tok-r14',
+              bucketId: 'bucket-r14',
+              gatewayBaseUrl: 'https://synthetic.convex.site',
+              expiresIn: 600,
+            }),
+            syncKeyring: async () => ({ mayWrite: true }),
+            pendingWipe: {
+              read: async () => false,
+              write: async () => undefined,
+              clear: async () => undefined,
+            },
+            identities: {
+              record: async () => undefined,
+              list: async () => ['writer-r14'],
+              decideRevocation: async () => false,
+              clear: async () => undefined,
+            },
+            onOpenPending: () => undefined,
+          };
+          const earlyHandleReady =
+            Promise.withResolvers<Awaited<ReturnType<typeof attachNativeEncryptedWorkspace>>>();
+          const r14AttachFlight = attachNativeEncryptedWorkspace({
+            ...r14AttachOpts,
+            onHandleCreated: (h) => {
+              earlyHandle = h;
+              earlyHandleReady.resolve(h);
+            },
+          });
+          yield* Effect.promise(() => earlyHandleReady.promise);
+          expect(earlyHandle).toBeDefined();
+          subStatusGate.resolve();
+          const r14Handle = yield* Effect.promise(() => r14AttachFlight);
+          yield* Effect.promise(() =>
+            expect(r14Handle.haltSealing()).rejects.toThrow('interest_release_busy')
+          );
+          yield* Effect.promise(() => r14Handle.haltSealing());
+          expect(interestReleaseAttempts).toBe(2);
+
+          holdGateForGen = Promise.withResolvers<void>();
+          const staleHaltFlight = r14Handle.haltSealing();
+          const recoveredAttachFlight = attachNativeEncryptedWorkspace({
+            ...r14AttachOpts,
+            onOpenPending: undefined,
+          });
+          holdGateForGen.resolve();
+          holdGateForGen = null;
+          yield* Effect.promise(() => staleHaltFlight);
+          const recoveredR14Handle = yield* Effect.promise(() => recoveredAttachFlight);
+          expect(isNativeNamespaceReceiveHalted(r14Client as never, 'workspace-r14')).toBe(false);
+          r14Handle.close();
+          recoveredR14Handle.close();
+
           let tokenGate: ReturnType<
             typeof Promise.withResolvers<{
               token: string;

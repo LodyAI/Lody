@@ -2541,6 +2541,15 @@ async function openWorkspaceOwned(
         writer: string;
       }
     | undefined;
+  let inFlightNativeEngine:
+    | {
+        handle: NativeEncryptedWorkspace;
+        dataDir: string;
+        client: RepoClient;
+        workspaceId: string;
+        writer: string;
+      }
+    | undefined;
   let nativeEngineHaltPending = false;
   let nativeHaltRetryTimer: ReturnType<typeof setTimeout> | undefined;
   const clearNativeHaltRetry = () => {
@@ -2562,13 +2571,15 @@ async function openWorkspaceOwned(
   const enforceNativeHalt = () => {
     clearNativeHaltRetry();
     if (closed) return;
-    const currentEngine = nativeEngine;
+    const currentEngine = nativeEngine ?? inFlightNativeEngine;
     if (!currentEngine) return;
     const handle = currentEngine.handle;
     nativeEngineHaltPending = true;
     void handle.haltSealing().then(
       () => {
-        if (nativeEngine?.handle === handle) nativeEngineHaltPending = false;
+        if ((nativeEngine ?? inFlightNativeEngine)?.handle === handle) {
+          nativeEngineHaltPending = false;
+        }
       },
       (cause) => {
         getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
@@ -2657,6 +2668,11 @@ async function openWorkspaceOwned(
       ...(options.machineId ? { machineId: options.machineId } : {}),
       webSocket: isNativeLoroStreamsWebSocketEnabled(process.env.LODY_LORO_STREAMS_WS_ENABLED),
       isHalted: () => opened.runtime.hasExternalUpgradeHalt(),
+      onHandleCreated: (handle) => {
+        inFlightNativeEngine = { handle, dataDir, client, workspaceId: ws, writer: nativeWriter };
+      },
+    }).finally(() => {
+      inFlightNativeEngine = undefined;
     });
     if (closed) {
       if (opened.runtime.hasExternalUpgradeHalt()) {
@@ -3164,16 +3180,17 @@ async function openWorkspaceOwned(
     clearAuthorityCheck();
     clearNativeHaltRetry();
     contentCatchUp.close();
-    if (nativeEngine?.handle) {
+    const closingEngine = nativeEngine ?? inFlightNativeEngine;
+    if (closingEngine?.handle) {
       if (nativeEngineHaltPending || opened.runtime.hasExternalUpgradeHalt()) {
         handOffPendingHaltHandle(
-          nativeEngine.client,
-          nativeEngine.workspaceId,
-          nativeEngine.writer,
-          nativeEngine.handle
+          closingEngine.client,
+          closingEngine.workspaceId,
+          closingEngine.writer,
+          closingEngine.handle
         );
       } else {
-        nativeEngine.handle.close();
+        closingEngine.handle.close();
       }
     }
     return (closeReceipt ??= (async () => {

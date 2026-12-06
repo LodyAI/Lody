@@ -183,12 +183,16 @@ export const nativeLocalImportOptions = (client: RepoClient, namespace: string) 
  */
 const namespaceRemote = new WeakMap<RepoClient, Map<string, string>>();
 const namespaceReceiveHalted = new WeakMap<RepoClient, Map<string, boolean>>();
+const namespaceReceiveHaltEpoch = new WeakMap<RepoClient, Map<string, number>>();
 const namespaceReceiveHaltListeners = new WeakMap<
   RepoClient,
   Map<string, Set<(halted: boolean) => void | Promise<void>>>
 >();
 export function isNativeNamespaceReceiveHalted(client: RepoClient, namespace: string): boolean {
   return namespaceReceiveHalted.get(client)?.get(namespace) === true;
+}
+export function getNativeNamespaceReceiveHaltEpoch(client: RepoClient, namespace: string): number {
+  return namespaceReceiveHaltEpoch.get(client)?.get(namespace) ?? 0;
 }
 export async function setNativeNamespaceReceiveHalted(
   client: RepoClient,
@@ -200,6 +204,9 @@ export async function setNativeNamespaceReceiveHalted(
   const wasHalted = byNamespace.get(namespace) === true;
   if (halted) {
     byNamespace.set(namespace, true);
+    let epochs = namespaceReceiveHaltEpoch.get(client);
+    if (!epochs) namespaceReceiveHaltEpoch.set(client, (epochs = new Map()));
+    epochs.set(namespace, (epochs.get(namespace) ?? 0) + 1);
     const listeners = namespaceReceiveHaltListeners.get(client)?.get(namespace);
     if (listeners) {
       const pending: Promise<void>[] = [];

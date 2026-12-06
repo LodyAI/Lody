@@ -83,6 +83,7 @@ export interface NativeEncryptedWorkspaceOptions {
    */
   readonly webSocket?: boolean;
   readonly isHalted?: () => boolean;
+  readonly onHandleCreated?: (handle: NativeEncryptedWorkspace) => void;
 }
 
 export function nativeLiveRooms(workspaceId: string, machineId?: string): RoomKey[] {
@@ -124,6 +125,43 @@ const timerRetry = (retry: () => void, delayMs: number) => {
 /** A device that may write ranks above read-only ones, so appends never use a read-only token. */
 const WRITER_TOKEN_PRIORITY = 200;
 const READER_TOKEN_PRIORITY = 100;
+
+const identityGeneration = new WeakMap<RepoClient, Map<string, number>>();
+const identityInFlightHalt = new WeakMap<RepoClient, Map<string, Promise<void>>>();
+const identityKey = (workspaceId: string, writer: string) => `${workspaceId}\0${writer}`;
+const currentIdentityGeneration = (client: RepoClient, workspaceId: string, writer: string) =>
+  identityGeneration.get(client)?.get(identityKey(workspaceId, writer)) ?? 0;
+const bumpIdentityGeneration = (client: RepoClient, workspaceId: string, writer: string) => {
+  let byKey = identityGeneration.get(client);
+  if (!byKey) identityGeneration.set(client, (byKey = new Map()));
+  const key = identityKey(workspaceId, writer);
+  const next = (byKey.get(key) ?? 0) + 1;
+  byKey.set(key, next);
+  return next;
+};
+const trackIdentityInFlightHalt = (
+  client: RepoClient,
+  workspaceId: string,
+  writer: string,
+  work: Promise<void>
+) => {
+  let byKey = identityInFlightHalt.get(client);
+  if (!byKey) identityInFlightHalt.set(client, (byKey = new Map()));
+  const key = identityKey(workspaceId, writer);
+  const tracked = work.finally(() => {
+    if (byKey?.get(key) === tracked) byKey.delete(key);
+  });
+  byKey.set(key, tracked);
+  return tracked;
+};
+const awaitIdentityInFlightHalt = async (
+  client: RepoClient,
+  workspaceId: string,
+  writer: string
+) => {
+  const inflight = identityInFlightHalt.get(client)?.get(identityKey(workspaceId, writer));
+  if (inflight) await inflight.catch(() => {});
+};
 
 /**
  * The pending-wipe marker of one workspace, in the engine's data directory. It is
@@ -475,32 +513,66 @@ export async function attachNativeEncryptedWorkspace(
   let halted = false;
   let everInstalled = false;
   let syncEpoch = 0;
+  let myIdentityGen = bumpIdentityGeneration(client, workspaceId, options.writer);
   let slot: { source?: TokenSource } | undefined;
   let interest: Promise<{ release(): Promise<void> } | undefined> | undefined;
+  const pendingInterestReleases = new Set<Promise<{ release(): Promise<void> } | undefined>>();
+  let pendingWatch: { unsubscribe(): Promise<void> } | undefined;
+  let offState: (() => void) | undefined;
+  const isCurrentIdentityGen = () =>
+    myIdentityGen === currentIdentityGeneration(client, workspaceId, options.writer);
   const isEffectivelyHalted = () => halted || (options.isHalted?.() ?? false);
+  const drainInterestReleases = async () => {
+    if (interest) {
+      pendingInterestReleases.add(interest);
+      interest = undefined;
+    }
+    let firstError: unknown;
+    for (const entry of [...pendingInterestReleases]) {
+      try {
+        const held = await entry;
+        if (held) await held.release();
+        pendingInterestReleases.delete(entry);
+      } catch (error) {
+        if (client.connectionState !== 'connected') {
+          pendingInterestReleases.delete(entry);
+        } else if (firstError === undefined) {
+          firstError = error;
+        }
+      }
+    }
+    if (firstError !== undefined) throw firstError;
+  };
   const pauseRemoteAndSealing = async (pauseOptions: {
     preservePending: boolean;
     haltReceive: boolean;
   }) => {
     cancelRetry?.();
     cancelRetry = undefined;
-    if (slot?.source === options.contentToken) slot.source = undefined;
-    setNativeNamespaceRemote(client, workspaceId, undefined);
-    remoteConfigured = false;
-    keyringInstalled = false;
-    if (!pauseOptions.preservePending) {
-      setNativeWriterState(client, workspaceId, 'read-only');
-    }
-    const sealPromise = client.keyringHoldSealing(workspaceId, options.writer);
-    const receivePromise = pauseOptions.haltReceive
-      ? setNativeNamespaceReceiveHalted(client, workspaceId, true)
-      : Promise.resolve();
-    const [receiveRes, sealRes] = await Promise.allSettled([receivePromise, sealPromise]);
-    const heldInterest = interest;
-    interest = undefined;
-    await heldInterest?.then((held) => held?.release()).catch(() => {});
-    if (sealRes.status === 'rejected') throw sealRes.reason;
-    if (receiveRes.status === 'rejected') throw receiveRes.reason;
+    if (!isCurrentIdentityGen()) return;
+    const work = (async () => {
+      if (slot?.source === options.contentToken) slot.source = undefined;
+      setNativeNamespaceRemote(client, workspaceId, undefined);
+      remoteConfigured = false;
+      keyringInstalled = false;
+      if (!pauseOptions.preservePending) {
+        setNativeWriterState(client, workspaceId, 'read-only');
+      }
+      const sealPromise = client.keyringHoldSealing(workspaceId, options.writer);
+      const receivePromise = pauseOptions.haltReceive
+        ? setNativeNamespaceReceiveHalted(client, workspaceId, true)
+        : Promise.resolve();
+      const interestPromise = drainInterestReleases();
+      const [receiveRes, sealRes, interestRes] = await Promise.allSettled([
+        receivePromise,
+        sealPromise,
+        interestPromise,
+      ]);
+      if (sealRes.status === 'rejected') throw sealRes.reason;
+      if (receiveRes.status === 'rejected') throw receiveRes.reason;
+      if (interestRes.status === 'rejected') throw interestRes.reason;
+    })();
+    await trackIdentityInFlightHalt(client, workspaceId, options.writer, work);
   };
   const holdLiveRooms = async () => {
     const rooms = nativeLiveRooms(workspaceId, options.machineId);
@@ -510,12 +582,14 @@ export async function attachNativeEncryptedWorkspace(
   };
   const install = async () => {
     const myEpoch = syncEpoch;
+    await awaitIdentityInFlightHalt(client, workspaceId, options.writer);
     if (closed || isEffectivelyHalted()) {
       if (isEffectivelyHalted()) {
         await pauseRemoteAndSealing({ preservePending: false, haltReceive: true }).catch(() => {});
       }
       return;
     }
+    myIdentityGen = bumpIdentityGeneration(client, workspaceId, options.writer);
     keyringInstalled = false;
     let mayWrite: boolean;
     try {
@@ -575,12 +649,13 @@ export async function attachNativeEncryptedWorkspace(
     syncEpoch += 1;
     cancelRetry?.();
     cancelRetry = undefined;
-    offState();
+    offState?.();
     void pendingWatch?.unsubscribe().catch(() => {});
-    if (slot?.source === options.contentToken) slot.source = undefined;
-    setNativeNamespaceRemote(client, workspaceId, undefined);
-    void interest?.then((held) => held?.release()).catch(() => {});
-    interest = undefined;
+    if (isCurrentIdentityGen()) {
+      if (slot?.source === options.contentToken) slot.source = undefined;
+      setNativeNamespaceRemote(client, workspaceId, undefined);
+    }
+    void drainInterestReleases().catch(() => {});
   };
   const run = <A>(work: () => Promise<A>): Promise<A> => {
     const next = serial.then(work, work);
@@ -626,37 +701,8 @@ export async function attachNativeEncryptedWorkspace(
     if (!closed && !isEffectivelyHalted() && myEpoch === syncEpoch)
       setNativeNamespaceRemote(client, workspaceId, NATIVE_CONTENT_REMOTE_ID);
   };
-  await run(install).catch((error: unknown) => options.onInstallFailure?.(error));
-  armRetry();
 
-  const pendingWatch = options.onOpenPending
-    ? await client
-        .subscribeRemoteStatus(
-          workspaceId,
-          (statuses) => {
-            if (closed) return;
-            const pending = statuses.some((status) =>
-              status.blockedRooms.some(
-                (room) => room.direction === 'open' && OPEN_PENDING_KINDS.has(room.kind)
-              )
-            );
-            if (pending) options.onOpenPending?.();
-          },
-          NATIVE_CONTENT_REMOTE_ID
-        )
-        .catch(() => undefined)
-    : undefined;
-
-  const offState = client.onConnectionStateChange((state) => {
-    if (closed) return;
-    if (state !== 'connected') {
-      setNativeWriterState(client, workspaceId, 'pending');
-      return;
-    }
-    void reinstall().catch((error: unknown) => options.onInstallFailure?.(error));
-  });
-
-  return {
+  const handle: NativeEncryptedWorkspace = {
     refresh: () => {
       if (closed) return Promise.resolve();
       halted = false;
@@ -671,7 +717,7 @@ export async function attachNativeEncryptedWorkspace(
       syncEpoch += 1;
       await pauseRemoteAndSealing({ preservePending: false, haltReceive: true });
       void run(async () => {
-        if (isEffectivelyHalted())
+        if (isEffectivelyHalted() && isCurrentIdentityGen())
           await pauseRemoteAndSealing({ preservePending: false, haltReceive: true });
       }).catch(() => {});
     },
@@ -690,4 +736,43 @@ export async function attachNativeEncryptedWorkspace(
       options.identities.decideRevocation(options.writer, stillCurrent),
     close: stopServing,
   };
+  options.onHandleCreated?.(handle);
+
+  await run(install).catch((error: unknown) => options.onInstallFailure?.(error));
+  armRetry();
+
+  pendingWatch = options.onOpenPending
+    ? await client
+        .subscribeRemoteStatus(
+          workspaceId,
+          (statuses) => {
+            if (closed) return;
+            const pending = statuses.some((status) =>
+              status.blockedRooms.some(
+                (room) => room.direction === 'open' && OPEN_PENDING_KINDS.has(room.kind)
+              )
+            );
+            if (pending) options.onOpenPending?.();
+          },
+          NATIVE_CONTENT_REMOTE_ID
+        )
+        .catch(() => undefined)
+    : undefined;
+  if (closed) {
+    void pendingWatch?.unsubscribe().catch(() => {});
+  }
+
+  offState = client.onConnectionStateChange((state) => {
+    if (closed) return;
+    if (state !== 'connected') {
+      setNativeWriterState(client, workspaceId, 'pending');
+      return;
+    }
+    void reinstall().catch((error: unknown) => options.onInstallFailure?.(error));
+  });
+  if (closed) {
+    offState();
+  }
+
+  return handle;
 }

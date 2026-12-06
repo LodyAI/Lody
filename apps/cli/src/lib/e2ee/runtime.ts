@@ -420,7 +420,10 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     })
   ).pipe(Layer.provideMerge(base));
   const local = yield* Layer.buildWithScope(stores, scope).pipe(Effect.mapError(pinFailure));
-  const promoteStagedRecovery = (expectedBatchId?: string) => {
+  const promoteStagedRecovery = (
+    expectedBatchId?: string,
+    expectedTarget?: { readonly length: number; readonly head: Bytes.RecordHash }
+  ) => {
     db.exec('BEGIN IMMEDIATE');
     try {
       const meta = db
@@ -437,7 +440,36 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             target_head: Uint8Array;
           }
         | undefined;
-      if (!meta) throw failure('local-evidence-conflict');
+      if (!meta) {
+        if (expectedTarget) {
+          const latest = db
+            .prepare('SELECT position,record FROM records ORDER BY position DESC LIMIT 1')
+            .get() as { position?: unknown; record?: unknown } | undefined;
+          if (
+            latest &&
+            typeof latest.position === 'number' &&
+            latest.record instanceof Uint8Array &&
+            latest.position + 1 >= expectedTarget.length
+          ) {
+            const atTarget =
+              latest.position + 1 === expectedTarget.length
+                ? latest.record
+                : (
+                    db
+                      .prepare('SELECT record FROM records WHERE position=?')
+                      .get(expectedTarget.length - 1) as { record?: unknown } | undefined
+                  )?.record;
+            if (
+              atTarget instanceof Uint8Array &&
+              hex(hashRecordBytes(atTarget).toBytes()) === hex(expectedTarget.head.toBytes())
+            ) {
+              db.exec('COMMIT');
+              return;
+            }
+          }
+        }
+        throw failure('local-evidence-conflict');
+      }
       if (expectedBatchId !== undefined && meta.batch_id !== expectedBatchId) {
         throw failure('local-evidence-conflict');
       }
@@ -1418,7 +1450,12 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             const oldCacheRow = yield* sql(() =>
               db.prepare('SELECT name FROM cache WHERE id=1').get()
             );
-            yield* sql(() => promoteStagedRecovery(batchId));
+            yield* sql(() =>
+              promoteStagedRecovery(batchId, {
+                length: candidateFinalState.view.length,
+                head: candidateFinalState.view.head,
+              })
+            );
             yield* sql(() => saveRetainedOrigin(db, finalOrigin));
             const promotedFeed = yield* openFeed(
               tempName,
