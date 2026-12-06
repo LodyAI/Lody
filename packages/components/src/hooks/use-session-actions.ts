@@ -868,6 +868,9 @@ export function useSessionActions(): SessionActions {
       if (!validation.ok) {
         throw new Error(validation.error.message);
       }
+      if (validation.resolvedParentId !== null) {
+        await assertCanManageSessions([sessionId, validation.resolvedParentId]);
+      }
 
       await updateSessionMetadata(sessionId, {
         parentConversationId: validation.resolvedParentId,

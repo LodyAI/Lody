@@ -267,5 +267,16 @@ describe('logical parent, quiet unread, and watermark planning', () => {
         settleIfLatest: true,
       })
     ).toEqual({ lastMessageAt: 5_000, unreadMessageAt: 4_000 });
+    // Explicit user Move-to-Focus (`focusRestoredAt`) also prevents stale settle from pushing back into Settled.
+    expect(
+      computeActivityWatermarkPatch(
+        { lastMessageAt: 4_000, settledAt: 4_200, focusRestoredAt: 4_500 },
+        5_000,
+        {
+          alertUser: false,
+          settleIfLatest: true,
+        }
+      )
+    ).toEqual({ lastMessageAt: 5_000, unreadMessageAt: 4_000 });
   });
 });

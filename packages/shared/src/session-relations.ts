@@ -1,5 +1,6 @@
 import type { SessionId } from './ids';
 import type { SessionMeta } from './schema';
+import { resolveLogicalParentRowId } from './status-view/opened-by-tree';
 
 export type SessionLogicalParentRecord = Pick<
   SessionMeta,
@@ -59,11 +60,7 @@ const normalizeSessionId = (value: string | null | undefined): SessionId | undef
 export function resolveSessionLogicalParentId(
   session: SessionLogicalParentRecord | null | undefined
 ): SessionId | undefined {
-  if (!session) return undefined;
-  if (session.parentConversationId === null) return undefined;
-  const explicit = normalizeSessionId(session.parentConversationId);
-  if (explicit) return explicit;
-  return normalizeSessionId(session.openedBySessionId);
+  return resolveLogicalParentRowId(session) as SessionId | undefined;
 }
 
 /**

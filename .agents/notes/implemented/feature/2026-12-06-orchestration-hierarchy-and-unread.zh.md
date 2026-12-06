@@ -43,7 +43,7 @@ Translation: current
 ## 影响
 
 - 不识别 `parentConversationId` 与 `unreadMessageAt` 的旧客户端自动回退到 `openedBySessionId` 与 `lastMessageAt`，完全向后兼容。
-- `apps/cli/src/mcp/skills/lody/` 已同步更新；后续更新 `skills` 子模块时需在 `LodyAI/skills` 仓库补提对应改动。
+- `apps/cli/src/mcp/skills/lody/` 保持与所固定 `skills` 子模块一致；待配套 `LodyAI/skills` PR 合入并更新子模块后，运行 `pnpm --filter lody run sync:lody-skill` 同步内置 MCP skill。
 
 ## 验证
 

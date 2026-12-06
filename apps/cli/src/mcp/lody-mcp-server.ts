@@ -2619,7 +2619,8 @@ const matchesSessionListFilters = (
   session: SessionMeta,
   input: SessionListToolInput,
   ctx: ReturnType<typeof getSessionContext>,
-  userId: string
+  userId: string,
+  sessionsById?: ReadonlyMap<SessionId, SessionMeta>
 ): boolean => {
   if (!matchesSessionDiscovery(session, input)) return false;
   if (input.archive === 'active' && session.isArchived === true) return false;
@@ -2628,14 +2629,19 @@ const matchesSessionListFilters = (
   const openedBy = input.openedBy === 'current' ? ctx.sessionId : input.openedBy;
   if (openedBy && session.openedBySessionId !== openedBy) return false;
   if (input.parentConversation !== undefined) {
-    const logicalParent = session.parentSessionId
+    const rawLogicalParent = session.parentSessionId
       ? undefined
       : resolveSessionLogicalParentId(session);
+    const canonicalizeRoot = (id: SessionId): SessionId =>
+      sessionsById ? (resolveSessionRootConversationId(id, sessionsById) ?? id) : id;
+    const logicalParent = rawLogicalParent ? canonicalizeRoot(rawLogicalParent) : undefined;
     if (input.parentConversation === 'none') {
       if (session.parentSessionId || logicalParent !== undefined) return false;
     } else {
-      const targetParent =
-        input.parentConversation === 'current' ? ctx.sessionId : input.parentConversation;
+      const rawTarget = (
+        input.parentConversation === 'current' ? ctx.sessionId : input.parentConversation
+      ) as SessionId;
+      const targetParent = canonicalizeRoot(rawTarget);
       if (logicalParent !== targetParent) return false;
     }
   }
@@ -2717,12 +2723,27 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
     if (input.parent && input.parent !== 'current') {
       resolvedInput = { ...resolvedInput, parent: await sessionResolver.resolve(input.parent) };
     }
+    if (
+      input.parentConversation &&
+      input.parentConversation !== 'current' &&
+      input.parentConversation !== 'none'
+    ) {
+      resolvedInput = {
+        ...resolvedInput,
+        parentConversation: await sessionResolver.resolve(input.parentConversation),
+      };
+    }
     const presence = manager.getPresenceStates() ?? {};
     const nowMs = getServerNow();
     const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
-    const candidates = (await listAliveSessionMetas(manager))
-      .map((row) => row.meta)
-      .filter((session) => matchesSessionListFilters(session, resolvedInput, ctx, auth.userId))
+    const aliveSessions = (await listAliveSessionMetas(manager)).map((row) => row.meta);
+    const sessionsById = new Map<SessionId, SessionMeta>(
+      aliveSessions.map((session) => [session.id, session])
+    );
+    const candidates = aliveSessions
+      .filter((session) =>
+        matchesSessionListFilters(session, resolvedInput, ctx, auth.userId, sessionsById)
+      )
       .sort((left, right) => {
         const byActivity =
           Date.parse(isoTimestamp(right.lastMessageAt ?? right.createdAt)) -
@@ -3286,19 +3307,20 @@ const resolveAuthorizedCreateParentConversationId = async (args: {
   const delegatedRequester = toDelegatedSessionRequester(identity);
   const resolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
   const resolvedId = (await resolver.resolve(rawParentId)) as SessionId;
+  let targetId = resolvedId;
   let targetMeta = await assertSessionManagementAccess({
     auth,
     workspace,
     manager,
-    sessionId: resolvedId,
+    sessionId: targetId,
     delegatedRequester,
   });
   if (targetMeta.parentSessionId) {
-    const allSessions = await listAliveDocMetas<SessionMeta>(manager, isSessionDocRoomId);
+    const allSessions = await listAliveSessionMetas(manager);
     const byId = new Map<SessionId, SessionMeta>(
       allSessions.map((entry) => [entry.meta.id, entry.meta])
     );
-    const rootId = resolveSessionRootConversationId(targetMeta.id, byId);
+    const rootId = resolveSessionRootConversationId(targetId, byId);
     if (!rootId) {
       throw new LodyOperationStoreError(
         'COMMAND_REJECTED',
@@ -3306,11 +3328,12 @@ const resolveAuthorizedCreateParentConversationId = async (args: {
         false
       );
     }
+    targetId = rootId;
     targetMeta = await assertSessionManagementAccess({
       auth,
       workspace,
       manager,
-      sessionId: rootId,
+      sessionId: targetId,
       delegatedRequester,
     });
   }
@@ -3321,7 +3344,14 @@ const resolveAuthorizedCreateParentConversationId = async (args: {
       false
     );
   }
-  return targetMeta.id;
+  if (await isSessionCollaborationStopped(manager.repo, targetId)) {
+    throw new LodyOperationStoreError(
+      'COLLABORATION_STOPPED',
+      'Cannot attach a new conversation under a stopped conversation tree. Only the user can restore collaboration.',
+      false
+    );
+  }
+  return targetId;
 };
 
 const canonicalizeMcpCreateInput = async (
@@ -3607,15 +3637,18 @@ const resolveInvokingTurnContext = async (
       false
     );
   }
+  // `_lodyStandaloneCreate` applies only to the initial created turn, never to
+  // later Inbox continuations of a standalone conversation.
+  const { _lodyStandaloneCreate: _standalone, ...inheritableInputConfig } = source.inputConfig;
   return {
     chainDepth,
     identity: buildInvocationIdentity(source),
     sender: source.sender,
     notificationOriginTurnIds: [...new Set(notificationOriginTurnIds)],
     frozenInputConfig: {
-      ...source.inputConfig,
-      cliType: source.inputConfig.cliType ?? session.cliType,
-      agentType: source.inputConfig.agentType ?? session.agentType,
+      ...inheritableInputConfig,
+      cliType: inheritableInputConfig.cliType ?? session.cliType,
+      agentType: inheritableInputConfig.agentType ?? session.agentType,
       chainDepth,
     },
   };
@@ -4401,7 +4434,8 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
               : {}),
             inputConfig: invoking.frozenInputConfig,
             sourceTurnId: invoking.identity.sourceTurnId,
-            notificationOriginTurnIds: invoking.notificationOriginTurnIds,
+            notificationOriginTurnIds:
+              resolved.input.standalone === true ? [] : invoking.notificationOriginTurnIds,
             targetDispatchConfigs: [effectiveDispatchConfig],
           },
           initiatorChainDepth: invoking.chainDepth,
@@ -5455,7 +5489,11 @@ const startSessionCreateManyOperation = async (
             ...(requester.agentConfigId ? { agentConfigId: requester.agentConfigId } : {}),
             inputConfig: invoking.frozenInputConfig,
             sourceTurnId: invoking.identity.sourceTurnId,
-            notificationOriginTurnIds: invoking.notificationOriginTurnIds,
+            notificationOriginTurnIds:
+              resolvedItems.length > 0 &&
+              resolvedItems.every((item) => item.resolved?.input.standalone === true)
+                ? []
+                : invoking.notificationOriginTurnIds,
             targetDispatchConfigs,
           },
           initiatorChainDepth: invoking.chainDepth,
@@ -5551,21 +5589,30 @@ const startSessionCreateManyOperation = async (
         }
       }
     );
-    if (
-      nextItems.some((item) => item.status === 'succeeded' && item.standalone === true) &&
-      nextItems.some((item) => item.status === 'active')
-    ) {
-      await withOperationStore((store) =>
-        store.updateItems(ctx.sessionId as SessionId, args.operationId, nextItems)
+    try {
+      if (
+        nextItems.some((item) => item.status === 'succeeded' && item.standalone === true) &&
+        nextItems.some((item) => item.status === 'active')
+      ) {
+        await withOperationStore((store) =>
+          store.updateItems(ctx.sessionId as SessionId, args.operationId, nextItems)
+        );
+      }
+      await finishOperationWhenEveryItemIsTerminal(
+        ctx.sessionId as SessionId,
+        args.operationId,
+        nextItems
       );
-    }
-    await finishOperationWhenEveryItemIsTerminal(
-      ctx.sessionId as SessionId,
-      args.operationId,
-      nextItems
-    );
-    if (nextItems.some((item) => item.status === 'succeeded' && item.standalone === true)) {
-      getDaemonWorkspace()?.wakeOperations?.();
+      if (nextItems.some((item) => item.status === 'succeeded' && item.standalone === true)) {
+        getDaemonWorkspace()?.wakeOperations?.();
+      }
+    } catch (error) {
+      // Sessions and inputs are already materialized; the Coordinator reconciles
+      // standalone items from canonicalCommand, so a busy store must not fail the
+      // create call and invite duplicate sessions.
+      getLogger('mcp').warn(
+        `[mcp] Batch create ${args.operationId} is materialized but standalone status update hit a store error: ${formatMcpErrorMessage(error)}`
+      );
     }
     return snapshotOperation(ctx.sessionId as SessionId, args.operationId);
   });
@@ -7103,7 +7150,22 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       try {
         return await withMcpSessionManagementContext(
           'mcp.session_set_parent',
-          async ({ auth, workspace, manager, delegatedRequester, sessionResolver, reason }) => {
+          async ({
+            ctx,
+            auth,
+            workspace,
+            manager,
+            delegatedRequester,
+            sessionResolver,
+            reason,
+          }) => {
+            if (await isSessionCollaborationStopped(manager.repo, ctx.sessionId as SessionId)) {
+              throw new LodyOperationStoreError(
+                'COLLABORATION_STOPPED',
+                'The user stopped this conversation tree. Only the user can restore collaboration.',
+                false
+              );
+            }
             const sessionId = (await sessionResolver.resolve(
               args.sessionId ?? 'current'
             )) as SessionId;
@@ -7114,6 +7176,13 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
               sessionId,
               delegatedRequester,
             });
+            if (await isSessionCollaborationStopped(manager.repo, sessionId)) {
+              throw new LodyOperationStoreError(
+                'COLLABORATION_STOPPED',
+                'Cannot change the parent of a conversation in a stopped conversation tree. Only the user can restore collaboration.',
+                false
+              );
+            }
             const resolvedRawParentId =
               args.parentConversationId === null
                 ? null
@@ -7127,7 +7196,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
                 delegatedRequester,
               });
             }
-            const allSessions = await listAliveDocMetas<SessionMeta>(manager, isSessionDocRoomId);
+            const allSessions = await listAliveSessionMetas(manager);
             const sessionsById = new Map<SessionId, SessionMeta>(
               allSessions.map((entry) => [entry.meta.id, entry.meta])
             );
@@ -7143,17 +7212,23 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
                 false
               );
             }
-            if (
-              validation.resolvedParentId !== null &&
-              validation.resolvedParentId !== resolvedRawParentId
-            ) {
-              await assertSessionManagementAccess({
-                auth,
-                workspace,
-                manager,
-                sessionId: validation.resolvedParentId,
-                delegatedRequester,
-              });
+            if (validation.resolvedParentId !== null) {
+              if (validation.resolvedParentId !== resolvedRawParentId) {
+                await assertSessionManagementAccess({
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId: validation.resolvedParentId,
+                  delegatedRequester,
+                });
+              }
+              if (await isSessionCollaborationStopped(manager.repo, validation.resolvedParentId)) {
+                throw new LodyOperationStoreError(
+                  'COLLABORATION_STOPPED',
+                  'Cannot attach a conversation under a stopped conversation tree. Only the user can restore collaboration.',
+                  false
+                );
+              }
             }
             await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
               parentConversationId: validation.resolvedParentId,
@@ -7210,14 +7285,29 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
                   false
                 );
               }
-              const settledAt = Math.max(getServerNow(), meta.lastMessageAt ?? 0);
+              if (meta.parentSessionId?.trim()) {
+                throw new LodyOperationStoreError(
+                  'COMMAND_REJECTED',
+                  'Child tabs follow their root conversation in the Status view; settle the root conversation instead.',
+                  false
+                );
+              }
+              const createdAtMs = Date.parse(meta.createdAt ?? '');
+              const settledAt = Math.max(
+                getServerNow(),
+                meta.lastMessageAt ?? 0,
+                meta.settledAt ?? 0,
+                Number.isFinite(createdAtMs) ? createdAtMs : 0
+              );
+              // Arm completion re-stamping before writing doc meta so a turn
+              // finishing concurrently cannot race past settle and bounce to Focus.
+              (
+                getSessionCommandEnvironment()?.host ?? getDaemonWorkspace()?.host
+              )?.markTurnSettleOnCompletion?.(sessionId);
               await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
                 settledAt,
                 snoozedUntil: undefined,
               } satisfies Partial<SessionMeta>);
-              (
-                getSessionCommandEnvironment()?.host ?? getDaemonWorkspace()?.host
-              )?.markTurnSettleOnCompletion?.(sessionId);
               return { ok: true as const, sessionId, settledAt };
             };
             if (args.sessionIds === undefined) {

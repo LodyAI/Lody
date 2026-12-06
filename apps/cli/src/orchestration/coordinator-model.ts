@@ -153,7 +153,7 @@ export function progressIsSettled(
   if (published.size !== expected.size) return false;
   return [...expected].every(([key, status]) =>
     standaloneKeys.has(key)
-      ? published.get(key) === 'created'
+      ? published.has(key)
       : status !== 'created' && status !== 'running' && published.get(key) === status
   );
 }

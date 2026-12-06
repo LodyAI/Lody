@@ -1,7 +1,7 @@
 import type { SessionMeta } from '../schema';
-import { resolveSessionLogicalParentId } from '../session-relations';
 import type { StatusViewSession } from './layout';
 import type { StatusViewSessionPatch } from './command';
+import { resolveLogicalParentRowId } from './opened-by-tree';
 import { normalizeUnreadMessageAt } from './tiers';
 /**
  * Adapters between Session metadata and the shared Status view planner
@@ -14,7 +14,7 @@ const finite = (value: unknown): number | null =>
 
 export type ActivityWatermarkMeta = Pick<
   SessionMeta,
-  'lastMessageAt' | 'unreadMessageAt' | 'settledAt' | 'snoozedUntil'
+  'lastMessageAt' | 'unreadMessageAt' | 'settledAt' | 'snoozedUntil' | 'focusRestoredAt'
 >;
 
 export type ComputeActivityWatermarkPatchOptions = {
@@ -22,8 +22,9 @@ export type ComputeActivityWatermarkPatchOptions = {
   alertUser?: boolean;
   /**
    * When true, atomically re-stamps `settledAt = max(currentSettledAt, next)` and clears
-   * non-future `snoozedUntil` unless newer activity (`lastMessageAt > next`) or a future
-   * snooze (`snoozedUntil > next`) has already superseded this completion.
+   * non-future `snoozedUntil` unless newer activity (`lastMessageAt > next`), a future
+   * snooze (`snoozedUntil > next`), or a newer user Move-to-Focus (`focusRestoredAt`) has
+   * already superseded this completion.
    */
   settleIfLatest?: boolean;
 };
@@ -59,8 +60,12 @@ export function computeActivityWatermarkPatch(
     const supersededByNewerActivity = currentLastMessageAt !== null && currentLastMessageAt > next;
     const currentSnoozedUntil = finite(meta?.snoozedUntil);
     const hasFutureSnooze = currentSnoozedUntil !== null && currentSnoozedUntil > next;
-    if (!supersededByNewerActivity && !hasFutureSnooze) {
-      const currentSettledAt = finite(meta?.settledAt);
+    const currentSettledAt = finite(meta?.settledAt);
+    const currentFocusRestoredAt = finite(meta?.focusRestoredAt);
+    const restoredToFocus =
+      currentFocusRestoredAt !== null &&
+      (currentSettledAt === null || currentFocusRestoredAt > currentSettledAt);
+    if (!supersededByNewerActivity && !hasFutureSnooze && !restoredToFocus) {
       const nextSettledAt = currentSettledAt !== null ? Math.max(currentSettledAt, next) : next;
       if (currentSettledAt === null || currentSettledAt < nextSettledAt) {
         patch.settledAt = nextSettledAt;
@@ -125,13 +130,13 @@ export function statusViewSessionsFromMetas(
       if (!meta) return cursor;
       if (meta.parentSessionId) cursor = meta.parentSessionId;
       else if (kept(meta)) return cursor;
-      else cursor = resolveSessionLogicalParentId(meta);
+      else cursor = resolveLogicalParentRowId(meta);
     }
     return null;
   };
   return metas
     .filter(kept)
-    .map((meta) => statusViewSessionFromMeta(meta, rowOf(resolveSessionLogicalParentId(meta))));
+    .map((meta) => statusViewSessionFromMeta(meta, rowOf(resolveLogicalParentRowId(meta))));
 }
 
 /** A planned patch as a metadata upsert: `null` clears the field. */

@@ -6536,6 +6536,18 @@ export class SessionExecutionService {
       // Freeze the outcome before waking a successor; delivery owns no prompt slot.
       const fact = this.resolveTurnOutcomeFact(runtime, !!inboxInput);
       const completedAt = getServerNow();
+      // Register before freeTurnSlot so an MCP `settle` arriving during `await inbox.wake()`
+      // never falls into a gap between `turnControl` and `pendingCompletionSettles`.
+      const completion = runtime.finalizeCompleted && !runtime.releaseFailure;
+      const pendingSettle = { settleOnCompletion: runtime.handle.settleOnCompletion };
+      const clearPendingSettle = () => {
+        if (this.pendingCompletionSettles.get(sessionId) === pendingSettle) {
+          this.pendingCompletionSettles.delete(sessionId);
+        }
+      };
+      if (completion) {
+        this.pendingCompletionSettles.set(sessionId, pendingSettle);
+      }
       try {
         if (runtime.releaseFailure) {
           if (runtime.session) this.deps.sessionManager.detachSession(runtime.session);
@@ -6593,24 +6605,15 @@ export class SessionExecutionService {
           });
         };
         // Failure attention is independent of successful delivery. Never delay it on sync.
-        const completion = runtime.finalizeCompleted && !runtime.releaseFailure;
         const effectiveAudience = this.effectiveTurnAudience(runtime);
         const alertUser = effectiveAudience.kind !== 'agent';
-        const pendingSettle = { settleOnCompletion: runtime.handle.settleOnCompletion };
-        const clearPendingSettle = () => {
-          if (this.pendingCompletionSettles.get(sessionId) === pendingSettle) {
-            this.pendingCompletionSettles.delete(sessionId);
-          }
-        };
-        if (completion) {
-          this.pendingCompletionSettles.set(sessionId, pendingSettle);
-        }
         const publishCompletion = (settlement: 'settled' | 'interrupted', at: number) =>
           publishTurnCompletionLegacy({
             signal: this.completionPublicationAbort.signal,
             completedAt: at,
             alertUser,
-            shouldSettleOnCompletion: () => pendingSettle.settleOnCompletion,
+            shouldSettleOnCompletion: () =>
+              runtime.handle.settleOnCompletion || pendingSettle.settleOnCompletion,
             sessionDoc,
             workspaceDocument: this.deps.workspaceDocument,
             notify:
@@ -6692,8 +6695,7 @@ export class SessionExecutionService {
   /** Re-stamp `settledAt` at turn completion so an in-turn (or post-release) settle stays settled. */
   markTurnSettleOnCompletion(sessionId: SessionId): void {
     const handle = this.turnControl.get(sessionId);
-    if (handle) {
-      Effect.runSync(handle.markSettleOnCompletion());
+    if (handle && Effect.runSync(handle.markSettleOnCompletion())) {
       return;
     }
     const pending = this.pendingCompletionSettles.get(sessionId);

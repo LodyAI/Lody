@@ -692,6 +692,11 @@ export class LodyOperationStore {
       if (current.state !== 'active') return current;
       const merged = items.map((item, index) => {
         const existing = current.items[index];
+        // Never regress an already-terminal item written by concurrent reconciliation
+        // (e.g. a fast tracked sibling in a mixed batch finishing during MCP create).
+        if (item.status === 'active' && existing && existing.status !== 'active') {
+          return existing;
+        }
         if (
           item.status === 'active' &&
           !item.inputDurable &&

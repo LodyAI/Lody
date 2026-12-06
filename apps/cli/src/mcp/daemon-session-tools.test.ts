@@ -3262,7 +3262,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       parentConversationId: sessionId,
     });
 
-    // 3. Reject cycle (attaching current under its own child) and reject reparenting a shared Tab.
+    // 3. Reject cycle (attaching current under its own child), reparenting/settling a shared Tab,
+    //    and escaping or attaching under a collaborationStopped tree.
     const cycleRes = await call('lody_session_manage', {
       action: 'set_parent',
       arguments: { sessionId: 'current', parentConversationId: standaloneExistingId },
@@ -3273,14 +3274,74 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       arguments: { sessionId: tabId, parentConversationId: null },
     });
     expect(tabRes.isError).toBe(true);
+    const settleTabRes = await call('lody_session_manage', {
+      action: 'settle',
+      arguments: { sessionId: tabId },
+    });
+    expect(settleTabRes.isError).toBe(true);
 
-    // 4. Filter lody_session_list by mutable parentConversation ("current" and "none").
+    const stoppedRootId = '22222222-1111-4333-8444-555555555554' as SessionId;
+    const stoppedInheritedChildId = '22222222-1111-4333-8444-555555555555' as SessionId;
+    const openedFromTabId = '22222222-1111-4333-8444-555555555556' as SessionId;
+    for (const meta of [
+      {
+        id: stoppedRootId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Stopped Root',
+        collaborationStopped: true,
+        isArchived: false,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+      {
+        id: stoppedInheritedChildId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Stopped Child',
+        openedBySessionId: stoppedRootId,
+        isArchived: false,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+      {
+        id: openedFromTabId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Opened From Tab',
+        openedBySessionId: tabId,
+        isArchived: false,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+    ] as SessionMeta[]) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(meta.id), meta as never);
+    }
+    const escapeStoppedRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: stoppedInheritedChildId, parentConversationId: null },
+    });
+    expect(escapeStoppedRes.isError).toBe(true);
+    expect(escapeStoppedRes.content[0]?.text).toContain('COLLABORATION_STOPPED');
+    const attachToStoppedRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: childId, parentConversationId: stoppedRootId },
+    });
+    expect(attachToStoppedRes.isError).toBe(true);
+    expect(attachToStoppedRes.content[0]?.text).toContain('COLLABORATION_STOPPED');
+
+    // 4. Filter lody_session_list by mutable parentConversation ("current", "none", and short prefix,
+    //    resolving Tab-opened sub-conversations to their root).
     const childrenList = JSON.parse(
       (await call('lody_session_list', { parentConversation: 'current' })).content[0]?.text ?? '{}'
     );
-    expect(childrenList.items.map((item: { id: string }) => item.id)).toEqual([
-      standaloneExistingId,
-    ]);
+    expect(childrenList.items.map((item: { id: string }) => item.id).sort()).toEqual(
+      [openedFromTabId, standaloneExistingId].sort()
+    );
+    const childrenByPrefix = JSON.parse(
+      (await call('lody_session_list', { parentConversation: sessionId.slice(0, 8) })).content[0]
+        ?.text ?? '{}'
+    );
+    expect(childrenByPrefix.items.map((item: { id: string }) => item.id).sort()).toEqual(
+      [openedFromTabId, standaloneExistingId].sort()
+    );
     const standaloneList = JSON.parse(
       (await call('lody_session_list', { parentConversation: 'none' })).content[0]?.text ?? '{}'
     );

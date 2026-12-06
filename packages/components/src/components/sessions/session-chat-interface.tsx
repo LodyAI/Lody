@@ -5048,6 +5048,7 @@ export const SessionChatInterface = memo(
       const surfaceVisible = isVisible && !preparingWindow;
       const lastMessageAt = getEffectiveSessionLastMessageAt({
         lastMessageAt: parseTimestamp(session.lastMessageAt),
+        unreadMessageAt: parseTimestamp(session.unreadMessageAt),
         snoozedUntil: parseTimestamp(session.snoozedUntil),
       });
       const lastReadAt = parseTimestamp(session.lastReadAt);
@@ -5122,6 +5123,7 @@ export const SessionChatInterface = memo(
       session.lastFailedUserMsgId,
       session.lastHandledUserMsgId,
       session.lastMessageAt,
+      session.unreadMessageAt,
       session.lastReadAt,
       session.lastSeenFailedUserMsgId,
       session.parentSessionId,

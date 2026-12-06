@@ -436,10 +436,10 @@ explicit requester Operation cancellation keep their existing behavior.
   exclusive with `useCurrentSessionAsParent: true` and `parentConversationId`,
   and skips the Role auto-Tab default.
 - **Explicit parent attachment (`parentConversationId`)**: `lody_session_create`
-  accepts `parentConversationId` (`SessionId | null`, mutually exclusive with
-  `useCurrentSessionAsParent: true` and `standalone: true`) to attach a newly
-  created conversation under another active root conversation or detach it at
-  creation time. `lody_session_manage` exposes `action: "set_parent"` to attach,
+  accepts `parentConversationId` (`SessionId`, mutually exclusive with
+  `useCurrentSessionAsParent: true` and `standalone: true`; use `standalone: true`
+  to detach at creation time) to attach a newly created conversation under another
+  active root conversation. `lody_session_manage` exposes `action: "set_parent"` to attach,
   reparent, or detach (`null`) an existing root conversation post-hoc using the
   shared validation rules in [Session relations](session-relations.md), and
   `lody_session_list` exposes `parentConversation` filtering plus

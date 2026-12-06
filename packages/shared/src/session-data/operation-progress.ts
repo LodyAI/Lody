@@ -204,7 +204,9 @@ export function findProgressMessageId(
         : [];
   const complete = [...operation.items, ...results].every((item) =>
     item.status === 'succeeded'
-      ? covered.get(getOperationProgressTargetKey(item.target)) === 'succeeded'
+      ? item.standalone === true
+        ? covered.has(getOperationProgressTargetKey(item.target))
+        : covered.get(getOperationProgressTargetKey(item.target)) === 'succeeded'
       : item.status === 'active' && item.inputDurable
         ? covered.has(getOperationProgressTargetKey(item.target))
         : true

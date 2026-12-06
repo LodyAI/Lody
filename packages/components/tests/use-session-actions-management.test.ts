@@ -2347,11 +2347,15 @@ describe('useSessionActions', () => {
       ),
     });
 
-    // Unauthorized machine/session is rejected before any Repo write.
+    // Unauthorized machine/session is rejected before any Repo write (both as target and as parent).
     await expect(
       actions.setSessionParentConversation(unauthorizedSession.id, parentA.id)
     ).rejects.toThrow();
     expect(metaRepo.getSession(unauthorizedSession.id)?.parentConversationId).toBeUndefined();
+    await expect(
+      actions.setSessionParentConversation(standalone.id, unauthorizedSession.id)
+    ).rejects.toThrow();
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBeUndefined();
 
     // Attach standalone under parentA.
     await actions.setSessionParentConversation(standalone.id, parentA.id);

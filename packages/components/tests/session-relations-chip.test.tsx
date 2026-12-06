@@ -3,14 +3,29 @@ import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { Provider, createStore } from 'jotai';
+import { ModalContainerProvider } from '@lody/ui/popup-container';
 import { getSessionRoomId, type SessionId, type SessionMeta } from '@lody/shared';
 import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import {
   CurrentSessionRelationsChip,
   SessionRelationsChip,
 } from '../src/components/sessions/session-relations-chip';
-import { ParentConversationPickerDialog } from '../src/components/sessions/parent-conversation-picker-dialog';
+import {
+  ParentConversationPickerDialog,
+  ParentConversationPickerHost,
+  useOpenParentConversationPicker,
+} from '../src/components/sessions/parent-conversation-picker-dialog';
 
+const visibleSessionMetasOverride = vi.hoisted(() => ({
+  allActiveSessions: [] as SessionMeta[],
+  historyOnlySessionIds: new Set<string>(),
+}));
+vi.mock('../src/hooks/use-visible-session-metas', () => ({
+  useVisibleSessionMetas: () => ({
+    allActiveSessions: visibleSessionMetasOverride.allActiveSessions,
+    historyOnlySessionIds: visibleSessionMetasOverride.historyOnlySessionIds,
+  }),
+}));
 vi.mock('../src/hooks/use-session-actions', () => ({ useSessionActions: () => ({}) }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -266,12 +281,19 @@ it('ParentConversationPickerDialog resolves root parent, filters invalid/search 
       parentConversationId: 'target' as SessionId,
     }),
     makeMeta({ id: 'archived-root', title: 'Archived', isArchived: true }),
+    makeMeta({ id: 'private-foreign', title: 'Secret teammate work', userId: 'other-user' }),
+    makeMeta({ id: 'readonly-shared', title: 'Read-only shared', userId: 'other-user' }),
   ];
   const store = createStore();
   store.set(
     sessionMetaCacheAtom,
     Object.fromEntries(sessions.map((s) => [getSessionRoomId(s.id), s]))
   );
+  // Private foreign session is excluded from visible sessions; readonly-shared is history-only.
+  visibleSessionMetasOverride.allActiveSessions = sessions.filter(
+    (s) => s.id !== 'private-foreign' && !s.isArchived
+  );
+  visibleSessionMetasOverride.historyOnlySessionIds = new Set(['readonly-shared']);
 
   const onClose = vi.fn();
   const selections: Array<[SessionId, SessionId | null]> = [];
@@ -280,6 +302,53 @@ it('ParentConversationPickerDialog resolves root parent, filters invalid/search 
     if (shouldFail) throw new Error('Permission denied');
     selections.push([sessionId, parentId]);
   };
+
+  // Mount inside a Vaul-like ModalContainerProvider to verify the workspace-singleton host
+  // portals inside the triggering modal container rather than document.body.
+  const drawerPortal = document.createElement('div');
+  drawerPortal.setAttribute('data-vaul-no-drag', '');
+  document.body.append(drawerPortal);
+  cleanup = async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    drawerPortal.remove();
+  };
+  function TriggerInsideDrawer() {
+    const openPicker = useOpenParentConversationPicker();
+    return (
+      <button
+        type="button"
+        data-open-picker=""
+        onClick={() =>
+          openPicker({
+            sessionId: 'target' as SessionId,
+            sessionTitle: 'Worker task',
+            onSelectParent,
+          })
+        }
+      >
+        Open
+      </button>
+    );
+  }
+
+  await act(async () =>
+    root.render(
+      <Provider store={store}>
+        <ModalContainerProvider container={drawerPortal}>
+          <TriggerInsideDrawer />
+        </ModalContainerProvider>
+        <ParentConversationPickerHost />
+      </Provider>
+    )
+  );
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-open-picker]')!.click());
+  expect(drawerPortal.querySelector('[data-parent-candidate-id="parent-a"]')).not.toBeNull();
+  // Cleanly close the host test before running direct dialog assertions below.
+  await act(async () =>
+    drawerPortal.querySelector<HTMLButtonElement>('[data-parent-candidate-id="parent-a"]')!.click()
+  );
+  expect(drawerPortal.querySelector('[data-parent-candidate-id]')).toBeNull();
 
   await act(async () =>
     root.render(
@@ -293,7 +362,7 @@ it('ParentConversationPickerDialog resolves root parent, filters invalid/search 
     )
   );
 
-  // Only eligible root conversations appear (`parent-a` and `parent-b`), never self/tab/descendant/archived.
+  // Only visible manageable root conversations appear (`parent-a` and `parent-b`), never self/tab/descendant/archived/private/read-only.
   const candidateIds = () =>
     [...document.querySelectorAll<HTMLButtonElement>('[data-parent-candidate-id]')].map((el) =>
       el.getAttribute('data-parent-candidate-id')

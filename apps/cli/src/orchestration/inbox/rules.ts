@@ -37,6 +37,18 @@ export const canFenceBatch = (
 export const operationInboxCompletion = (
   completion: LodyOperationCompletion
 ): LodyOperationCompletion | undefined => {
+  if (completion.type === 'cancelled') {
+    const partialItems = completion.partial?.items;
+    if (!partialItems) return completion;
+    const filtered = partialItems.filter(
+      (item) => !(item.status === 'succeeded' && item.standalone === true)
+    );
+    if (filtered.length === partialItems.length) return completion;
+    return {
+      ...completion,
+      partial: { ...completion.partial, items: filtered },
+    };
+  }
   if (completion.type !== 'result') return completion;
   const items = completion.value.items.filter(
     (item) =>

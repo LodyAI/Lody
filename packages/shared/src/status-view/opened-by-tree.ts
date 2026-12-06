@@ -111,6 +111,32 @@ export function normalizeSessionRowId(value: string | null | undefined): string 
 }
 
 /**
+ * Pure zero-import logical parent resolver shared by `status-view/meta.ts`
+ * (keeping the native-vendored `status-view/` directory free of external runtime
+ * imports) and `session-relations.ts`.
+ *
+ * - `parentConversationId === null` detaches as standalone (`undefined`).
+ * - Non-empty `parentConversationId` overrides `openedBySessionId`.
+ * - `parentConversationId === undefined` falls back to `openedBySessionId`.
+ */
+export function resolveLogicalParentRowId(
+  session:
+    | {
+        parentConversationId?: string | null;
+        openedBySessionId?: string | null;
+      }
+    | null
+    | undefined
+): string | undefined {
+  if (!session || session.parentConversationId === null) return undefined;
+  return (
+    normalizeSessionRowId(session.parentConversationId) ??
+    normalizeSessionRowId(session.openedBySessionId) ??
+    undefined
+  );
+}
+
+/**
  * Above every real epoch-ms timestamp, so a pinned row still outranks an
  * unpinned one. Every caller's own sort puts pinned first, and the tree's root
  * ranking must not undo that.

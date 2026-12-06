@@ -5,14 +5,11 @@
 [pin sections](../../../../specs/pinned-session-sections.md); design and the
 cross-platform contract: [phone note](../../../../.agents/notes/implemented/architecture/2026-11-21-status-view-on-phones.md).
 
-- The pure modules (`tiers.ts`, `opened-by-tree.ts`, `layout.ts`, `command.ts`,
-  `index.ts`) are copied verbatim into the native clients' shared runtime at a
+- These modules are copied verbatim into the native clients' shared runtime at a
   pinned commit. They import only each other, `../pinned-sections.ts` and
-  `../vendor/loro-fractional-index.ts`, never `@lody/*`, `../schema.ts`,
-  `../session-relations.ts`, React or the DOM, and they never read a clock or a
-  random source: the caller passes `nowMs` and `randomByte`. `meta.ts` is the
-  desktop/CLI `SessionMeta` adapter (`computeActivityWatermarkPatch`,
-  `statusViewSessionFromSessionMeta`) and stays outside the native bundle.
+  `../vendor/loro-fractional-index.ts` (plus type-only `import type { SessionMeta } from '../schema'`
+  in `meta.ts`), never runtime `@lody/*`, `../session-relations.ts`, React or the DOM,
+  and they never read a clock or a random source: the caller passes `nowMs` and `randomByte`.
 - Every surface takes the Pinned area and the Focus, Later and Settled tiers from
   `buildStatusViewLayout`, and plans Status view and pin-section writes with
   `planStatusViewCommand`. A surface must not sort, classify or plan order keys for

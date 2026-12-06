@@ -26,8 +26,8 @@ Invoke Roles from the composer picker or inline with `@role-name` (or let the ag
 Opening 8 parallel sessions manually creates heavy human context-switching overhead. For cross-module refactors, batch migrations, or multi-repo changes:
 
 1. Stay in **one main Coordinator session** to align on interfaces, constraints, and acceptance criteria.
-2. Prefer the provider's native read-only subagents for quick local exploration so trivial lookups do not clutter the sidebar. Use `lody_session_create` (`useCurrentSessionAsParent: false`) for substantial delegated sub-sessions that need a receipt back (they stay unread-quiet on normal completion and only interrupt you on approval waits or failures), and pass `standalone: true` when spinning off an independent track the Coordinator does not need to wait on.
-3. Let delegated completion callbacks return automatically to the Coordinator, settle finished sub-conversations with `lody_session_manage` (`action: "settle"`), and adjust parent/standalone links anytime via `set_parent` or the UI menus.
+2. Ask the Coordinator agent to spawn and steer focused sub-sessions in parallel via Lody's built-in MCP tools (`lody_session_create` with `useCurrentSessionAsParent: false`, `lody_session_chat`), potentially assigning different Roles or machines to each.
+3. Let delegated completion callbacks return automatically to the Coordinator, so you review one synthesized summary and the final diffs rather than micromanaging every worker thread.
 
 ## 4. Feed spatial anchors instead of prose descriptions
 

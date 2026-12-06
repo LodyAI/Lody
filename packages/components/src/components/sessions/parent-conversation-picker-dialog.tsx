@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { dialog } from '@lody/ui/dialog/dialog.tokens.stylex';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
+import { useModalContainer, type PopupContainer } from '@lody/ui/popup-container';
 import { Check, Search, Unlink } from 'lucide-react';
 import { atom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
@@ -18,8 +19,10 @@ import {
 import { Dialog } from '@/ui/dialog';
 import { allActiveSessionsAtom } from '@/atoms/doc-meta';
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { toast } from '@/lib/toast';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
@@ -183,6 +186,12 @@ export type ParentConversationPickerTarget = {
   sessionId: SessionId;
   sessionTitle: string;
   onSelectParent?: (sessionId: SessionId, parentConversationId: SessionId | null) => Promise<void>;
+  /**
+   * Captures the triggering surface's `useModalContainer()` (e.g. a mobile Vaul
+   * drawer container) so the workspace-singleton host portals inside Vaul's
+   * pointer-events and focus scope instead of `document.body`.
+   */
+  portalContainer?: PopupContainer;
 };
 
 export type ParentConversationPickerViewTarget = {
@@ -202,21 +211,28 @@ export type ParentConversationPickerDialogViewProps = {
   candidates: readonly SessionMeta[];
   onClose: () => void;
   onSelectParent: (sessionId: SessionId, parentConversationId: SessionId | null) => Promise<void>;
+  portalContainer?: PopupContainer;
 };
 
 const parentConversationPickerTargetAtom = atom<ParentConversationPickerTarget | null>(null);
 
 /**
  * Imperative trigger for the workspace-singleton parent conversation picker host
- * (`ParentConversationPickerHost`). Adds zero subscriptions to calling rows or menus.
+ * (`ParentConversationPickerHost`). Adds zero Jotai subscriptions to calling rows
+ * or menus, and captures `useModalContainer()` so mobile Vaul drawers keep the
+ * dialog interactive inside their focus/pointer scope.
  */
 export function useOpenParentConversationPicker() {
   const setTarget = useSetAtom(parentConversationPickerTargetAtom);
+  const modalContainer = useModalContainer();
   return useCallback(
     (target: ParentConversationPickerTarget) => {
-      setTarget(target);
+      setTarget({
+        ...target,
+        portalContainer: target.portalContainer ?? modalContainer,
+      });
     },
-    [setTarget]
+    [modalContainer, setTarget]
   );
 }
 
@@ -292,6 +308,7 @@ export function ParentConversationPickerDialogView({
   candidates,
   onClose,
   onSelectParent,
+  portalContainer,
 }: ParentConversationPickerDialogViewProps) {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
@@ -355,6 +372,15 @@ export function ParentConversationPickerDialogView({
     ? t('sessions.parentPicker.changeTitle', 'Change parent conversation')
     : t('sessions.parentPicker.setTitle', 'Set parent conversation');
 
+  const resolvedElement =
+    portalContainer instanceof HTMLElement
+      ? portalContainer
+      : portalContainer && 'current' in portalContainer
+        ? portalContainer.current
+        : null;
+  const resolvedPortalContainer: PopupContainer =
+    resolvedElement && resolvedElement.isConnected ? resolvedElement : undefined;
+
   return (
     <Dialog.Root
       open
@@ -362,7 +388,10 @@ export function ParentConversationPickerDialogView({
         if (!open && !saving) onClose();
       }}
     >
-      <Dialog.Content xstyle={[styles.content, styles.titleTypography]}>
+      <Dialog.Content
+        container={resolvedPortalContainer}
+        xstyle={[styles.content, styles.titleTypography]}
+      >
         <Dialog.Header xstyle={styles.header}>
           <Dialog.Title>{dialogTitle}</Dialog.Title>
           <Dialog.Description xstyle={styles.description}>
@@ -447,19 +476,38 @@ function OpenParentConversationPickerDialog({
   onClose: () => void;
   onSelectParent: (sessionId: SessionId, parentConversationId: SessionId | null) => Promise<void>;
 }) {
-  const sessions = useAtomValue(allActiveSessionsAtom);
+  const allSessions = useAtomValue(allActiveSessionsAtom);
+  const { allActiveSessions: visibleActiveSessions, historyOnlySessionIds } =
+    useVisibleSessionMetas();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const initialRuntimeRef = useRef(runtime);
+
+  useEffect(() => {
+    if (runtime !== initialRuntimeRef.current) {
+      onClose();
+    }
+  }, [runtime, onClose]);
 
   const { candidates, resolvedCurrentParentId } = useMemo(() => {
     const sessionsById = new Map<SessionId, SessionMeta>();
-    for (const session of sessions) sessionsById.set(session.id, session);
-    const eligible = filterValidParentConversationCandidates(target.sessionId, sessions);
+    for (const session of allSessions) sessionsById.set(session.id, session);
+    const visibleIds = new Set<string>(visibleActiveSessions.map((session) => session.id));
+    // Compute cycle/root exclusion over the complete active graph so hidden hops
+    // cannot mask a cycle, then restrict rendered candidates to visible sessions
+    // the user can actually manage (plus the current visible parent for highlight).
+    const eligible = filterValidParentConversationCandidates(target.sessionId, allSessions);
     const targetMeta = sessionsById.get(target.sessionId);
     const logicalParent = targetMeta ? resolveSessionLogicalParentId(targetMeta) : undefined;
     const resolvedCurrent = logicalParent
       ? (resolveSessionRootConversationId(logicalParent, sessionsById) ?? logicalParent)
       : null;
-    return { candidates: eligible, resolvedCurrentParentId: resolvedCurrent };
-  }, [sessions, target.sessionId]);
+    const visibleCandidates = eligible.filter(
+      (candidate) =>
+        visibleIds.has(candidate.id) &&
+        (!historyOnlySessionIds.has(candidate.id) || candidate.id === resolvedCurrent)
+    );
+    return { candidates: visibleCandidates, resolvedCurrentParentId: resolvedCurrent };
+  }, [allSessions, historyOnlySessionIds, target.sessionId, visibleActiveSessions]);
 
   const resolvedTarget = useMemo<ParentConversationPickerViewTarget>(
     () => ({
@@ -476,6 +524,7 @@ function OpenParentConversationPickerDialog({
       candidates={candidates}
       onClose={onClose}
       onSelectParent={onSelectParent}
+      portalContainer={target.portalContainer}
     />
   );
 }
@@ -529,6 +578,7 @@ export function ParentConversationPickerHost() {
   const target = useAtomValue(parentConversationPickerTargetAtom);
   const setTarget = useSetAtom(parentConversationPickerTargetAtom);
   const handleClose = useCallback(() => setTarget(null), [setTarget]);
+  useEffect(() => () => setTarget(null), [setTarget]);
   if (!target) return null;
   return (
     <ParentConversationPickerDialog

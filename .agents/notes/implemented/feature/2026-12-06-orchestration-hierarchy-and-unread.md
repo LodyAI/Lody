@@ -119,8 +119,9 @@ remain deferred.
 
 - Older clients that ignore `parentConversationId` and `unreadMessageAt` fall
   back safely to `openedBySessionId` and `lastMessageAt`.
-- `apps/cli/src/mcp/skills/lody/` is updated in place; the companion
-  `LodyAI/skills` submodule needs a matching commit when bumped.
+- `apps/cli/src/mcp/skills/lody/` stays mirrored with the pinned `skills`
+  submodule; once the companion `LodyAI/skills` PR lands and bumps the submodule,
+  run `pnpm --filter lody run sync:lody-skill` to update the bundled MCP skill.
 
 ## Verification
 

@@ -70,10 +70,10 @@ Read parent rules and linked context.
   subscriptions when closed (`target == null`). `RenameSessionDialog` keeps AI title
   regeneration draft-only until explicit Save, treats unknown presence as non-offline,
   and fences/cancels in-flight generation on edit, dismiss, or target switch.
-  `ParentConversationPickerDialog` derives the current root parent and eligible candidates
-  authoritatively from live `allActiveSessionsAtom` (`resolveSessionRootConversationId`
-  + `filterValidParentConversationCandidates`), never trusting a caller snapshot, and
-  `CurrentSessionRelationsChip` hides `Parent…` when `readOnly` is true.
+  `ParentConversationPickerDialog` computes cycles over `allActiveSessionsAtom`, filters
+  displayed candidates through `useVisibleSessionMetas` (never leaking private or read-only
+  sessions), captures `useModalContainer()` for mobile Vaul drawers, and closes on runtime
+  switch or unmount. `CurrentSessionRelationsChip` hides `Parent…` when `readOnly` is true.
 - Read-only sessions require authoritative root grants matching the current Meta machine. Mount only the independent reader, preserving preferences, Markdown and references. Never expose machine controls or management. [Boundary](../../../../../specs/session-access.md).
 - Window-top history headers reuse the shared drag-region helper and exempt interactive controls, so workspace drag strips cannot cover their buttons.
 - Keep question drafts on navigation and IME Enter; show failures.

@@ -1,6 +1,8 @@
 import { SessionExecutionService } from '../session/session-execution-service';
 import { Cause, Effect, Exit, FiberMap, Semaphore } from 'effect';
 import { CoordinatorWorkflow } from './coordinator-workflow';
+import { progressIsSettled } from './coordinator-model';
+import { operationInboxCompletion } from './inbox/rules';
 import type { CoordinatorActivity } from './coordinator-activity';
 import type { CoordinatorPorts } from './coordinator-ports';
 import { OperationRepository } from './operation-repository';
@@ -2562,7 +2564,8 @@ it('finalizes standalone session_create items as fire-and-forget without waiting
       expect(unread.members.some((entry) => entry.operationId === 'standalone-create-op')).toBe(
         false
       );
-      // Operation progress publishes 'created' (not prematurely 'succeeded') and settles immediately.
+      // Operation progress publishes 'created' (not prematurely 'succeeded') and settles immediately,
+      // even if a target started running before finalization.
       expect(inspectStore.listPendingProgress('machine-1' as MachineId)).toEqual([]);
       const progressRow = harness.histories
         .get(harness.requesterSessionId)
@@ -2580,6 +2583,61 @@ it('finalizes standalone session_create items as fire-and-forget without waiting
           ],
         },
       ]);
+      // Standalone progress also settles when a pre-existing progress card had already reached 'running'.
+      expect(
+        progressIsSettled(
+          finished,
+          {
+            id: 'operation-progress:requester-1:standalone-create-op',
+            role: 'system',
+            timestamp: '2026-07-20T00:00:00.000Z',
+            items: [
+              {
+                type: 'operation_progress',
+                operationId: 'standalone-create-op',
+                operationKind: 'session_create',
+                items: [
+                  {
+                    target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+                    status: 'running',
+                  },
+                ],
+              },
+            ],
+            fileDiff: [],
+          },
+          new Map()
+        )
+      ).toBe(true);
+      // Mixed-batch cancellation strips standalone items from synced completion history.
+      expect(
+        operationInboxCompletion({
+          type: 'cancelled',
+          partial: {
+            items: [
+              {
+                status: 'succeeded',
+                target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+                standalone: true,
+              },
+              {
+                status: 'cancelled',
+                target: { sessionId: 'target-2' as SessionId, userTurnId: 'turn-2' },
+              },
+            ],
+          },
+        })
+      ).toEqual({
+        type: 'cancelled',
+        partial: {
+          items: [
+            {
+              status: 'cancelled',
+              target: { sessionId: 'target-2' as SessionId, userTurnId: 'turn-2' },
+            },
+          ],
+        },
+      });
     } finally {
       inspectStore.close();
     }

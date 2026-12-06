@@ -320,12 +320,17 @@ export class CoordinatorWorkflow {
       operation: StoredLodyOperation
     ): Effect.fn.Return<OperationProgressStatusByTarget, unknown> {
       const statuses = new Map<string, OperationProgressStatus>();
-      yield* this.mapItemsWithConcurrency(operation.items, 5, (item) =>
+      yield* this.mapItemsWithConcurrency(operation.items, 5, (item, index) =>
         Effect.gen(
           function* (this: CoordinatorWorkflow) {
             if (!('target' in item) || !item.target) return;
             if (item.status === 'active' && !item.inputDurable) return;
-            if (item.status === 'succeeded' && item.standalone === true) return;
+            if (
+              (item.status === 'succeeded' && item.standalone === true) ||
+              isStandaloneCreateOperationItem(operation, index)
+            ) {
+              return;
+            }
             const target = item.target;
             const metaRecord = yield* this.ports.metadata(target.sessionId);
             if (!metaRecord?.meta) return;
