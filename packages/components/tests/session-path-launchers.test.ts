@@ -5,6 +5,8 @@ import {
   buildPathLauncherProbes,
   getAvailablePathLauncherOptions,
   getCustomPathLauncherOptionId,
+  peekAvailablePathLaunchers,
+  probePathLaunchersCached,
   type CustomPathLauncher,
 } from '../src/lib/session-path-launchers';
 
@@ -169,5 +171,36 @@ describe('built-in path launchers', () => {
         platform: 'darwin',
       })
     ).toEqual([]);
+  });
+
+  it('isolates cross-OS and non-absolute paths from the local path-launcher probe cache', async () => {
+    let calls = 0;
+    const probe = async ({
+      launchers,
+    }: {
+      launchers: Array<{ launcherId: string; targetPath: string }>;
+    }) => {
+      calls += 1;
+      const targetPath = launchers[0]?.targetPath ?? '';
+      return { availableIds: targetPath.startsWith('/') ? ['vscode'] : [] };
+    };
+
+    const windowsProbe = [
+      { launcherId: 'vscode', targetPath: 'C:\\Users\\alice\\repo', targetKind: 'directory' as const },
+    ];
+    const posixProbeA = [
+      { launcherId: 'vscode', targetPath: '/Users/alice/repo-a', targetKind: 'directory' as const },
+    ];
+    const posixProbeB = [
+      { launcherId: 'vscode', targetPath: '/Users/alice/repo-b', targetKind: 'directory' as const },
+    ];
+
+    expect([...(await probePathLaunchersCached(probe, windowsProbe))]).toEqual([]);
+    expect(peekAvailablePathLaunchers(posixProbeA)).toBeUndefined();
+    expect([...(await probePathLaunchersCached(probe, posixProbeA))]).toEqual(['vscode']);
+    // Sibling local POSIX sessions reuse the warm cache entry without re-probing.
+    expect([...(peekAvailablePathLaunchers(posixProbeB) ?? [])]).toEqual(['vscode']);
+    expect([...(await probePathLaunchersCached(probe, posixProbeB))]).toEqual(['vscode']);
+    expect(calls).toBe(2);
   });
 });

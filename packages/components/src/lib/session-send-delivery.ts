@@ -464,6 +464,8 @@ export async function dispatchUserTurn(
     entry?: SessionHistory;
     inputConfig?: SessionTurnInputConfig;
     machineId?: MachineId | null;
+    /** Skip re-persisting the human-input receipt when `writeUserTurn` just persisted it. */
+    receiptPersisted?: boolean;
     onAccepted?: () => void;
     /**
      * Present for direct browser Roost writes: wait for Streams upload ACK
@@ -474,11 +476,13 @@ export async function dispatchUserTurn(
     signal?: AbortSignal;
   }
 ): Promise<void> {
-  const entry = (await readUserTurn(runtime, sessionId, userTurnId)) ?? options?.entry;
+  const entry = options?.entry ?? (await readUserTurn(runtime, sessionId, userTurnId));
   const inputConfig = options?.inputConfig ?? normalizeSessionTurnInputConfig(entry?.inputConfig);
   const userId = entry?.userId?.trim();
   const timestamp = entry?.timestamp;
-  if (userId) await persistHumanInputReceipt(runtime, sessionId, { id: userTurnId, userId });
+  if (userId && !options?.receiptPersisted) {
+    await persistHumanInputReceipt(runtime, sessionId, { id: userTurnId, userId });
+  }
   let allowPlaintextFastPath = true;
   if (options?.waitForUploadAck) {
     allowPlaintextFastPath = await awaitRoostUploadAck(

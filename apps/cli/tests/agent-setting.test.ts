@@ -855,6 +855,74 @@ describe('resolveBuiltinACPSetting', () => {
 
       expect(enqueue).toHaveBeenCalledWith('kimi-code');
     });
+
+    it('queues updates requested before coordinator start and still launches usable runtimes if scheduling throws', async () => {
+      const ensured: string[] = [];
+      const pruned: string[] = [];
+      const coordinator = new managedRuntimeUpdates.ManagedRuntimeUpdateCoordinator(
+        {
+          listAvailableUpdates: async () => ['kimi-code'],
+          getTargetVersion: () => '0.37.0',
+          ensureCurrentRuntime: async (name) => {
+            ensured.push(name);
+            return {
+              runtimeName: name,
+              version: '0.37.0',
+              platformArch: 'node',
+              command: '/managed/kimi/package/dist/main.mjs',
+            };
+          },
+          pruneSupersededVersions: async (name) => {
+            pruned.push(name);
+          },
+          getDiagnostics: (name) => ({
+            runtimeName: name,
+            version: '0.37.0',
+            platformArch: 'node',
+            proxyEnvPresent: false,
+            proxyConfiguredForRuntimeUrl: false,
+          }),
+        },
+        { debug: () => {}, error: () => {} }
+      );
+
+      coordinator.enqueue('kimi-code');
+      expect(ensured).toEqual([]);
+
+      await coordinator.start();
+      await coordinator.waitForIdle();
+      expect(ensured).toEqual(['kimi-code']);
+      expect(pruned).toEqual(['kimi-code']);
+
+      await coordinator.shutdown();
+      expect(() => coordinator.enqueue('claude-code')).not.toThrow();
+
+      const coordinatorSpy = vi
+        .spyOn(managedRuntimeUpdates, 'getManagedRuntimeUpdateCoordinator')
+        .mockImplementation(() => {
+          throw new Error('Managed runtime update coordinator is not configured');
+        });
+      const manager = vi.spyOn(managedRuntime, 'getManagedAgentRuntimeManager').mockReturnValue({
+        resolveRuntimeForLaunch: async () => ({
+          runtimeName: 'kimi-code',
+          version: '0.36.0',
+          targetVersion: '0.37.0',
+          platformArch: 'node',
+          command: '/managed/kimi/package/dist/main.mjs',
+          updateAvailable: true,
+        }),
+      } as ReturnType<typeof managedRuntime.getManagedAgentRuntimeManager>);
+      try {
+        const launched = await resolveACPProcessLaunchAsync({
+          cliType: 'builtin',
+          agentType: 'kimi',
+        });
+        expect(launched.capabilitySourceVersion).toBe('builtin-kimi:0.36.0');
+      } finally {
+        manager.mockRestore();
+        coordinatorSpy.mockRestore();
+      }
+    });
   });
 
   it('ignores legacy local Codex ACP env overrides in the sync resolver', () => {

@@ -500,7 +500,7 @@ describe('applyAcpSessionRunConfig', () => {
       session: {
         sessionId: 'session-speed-4' as SessionId,
         acpSessionId: 'acp-speed-4' as ACPSessionId,
-        agentClient: makeClient(liveMultiTier),
+        agentClient: makeClient([{ ...liveMultiTier[0]!, currentValue: 'fast' }]),
       },
       config: {
         cliType: 'builtin',
@@ -528,5 +528,69 @@ describe('applyAcpSessionRunConfig', () => {
       logger: createLogger(),
     });
     expect(applied).toEqual([['fast-mode', false]]);
+  });
+
+  it('skips redundant mode, model, and config option RPCs when session/new already reports matching live values', async () => {
+    const calls: string[] = [];
+    const client = {
+      isCreated: () => true,
+      getAvailableCommands: () => [],
+      getConfigOptions: () => [
+        { id: 'mode', category: 'mode', type: 'select', currentValue: 'code', options: [] },
+        {
+          id: 'model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'claude-sonnet',
+          options: [],
+        },
+        { id: 'thought_level', type: 'select', currentValue: 'high', options: [] },
+      ],
+      setSessionMode: vi.fn(async (_sid: string, modeId: string) => {
+        calls.push(`mode:${modeId}`);
+      }),
+      unstable_setSessionModel: vi.fn(async (_sid: string, modelId: string) => {
+        calls.push(`model:${modelId}`);
+      }),
+      setSessionConfigOption: vi.fn(async (_sid: string, configId: string, value: unknown) => {
+        calls.push(`opt:${configId}=${String(value)}`);
+      }),
+    } as unknown as AgentClient;
+
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'session-noop' as SessionId,
+        acpSessionId: 'acp-noop' as ACPSessionId,
+        agentClient: client,
+      },
+      config: {
+        cliType: 'builtin',
+        agentType: 'claude',
+        modeId: 'code',
+        modelId: 'claude-sonnet',
+        configOptionValues: { thought_level: 'high' },
+      },
+      logger: createLogger(),
+    });
+    expect(calls).toEqual([]);
+
+    // Changing the model must still re-apply model-dependent options even when
+    // the pre-change live option value matched.
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'session-model-change' as SessionId,
+        acpSessionId: 'acp-model-change' as ACPSessionId,
+        agentClient: client,
+      },
+      config: {
+        cliType: 'builtin',
+        agentType: 'claude',
+        modeId: 'code',
+        modelId: 'claude-opus',
+        configOptionValues: { thought_level: 'high' },
+      },
+      logger: createLogger(),
+    });
+    expect(calls).toEqual(['model:claude-opus', 'opt:thought_level=high']);
   });
 });

@@ -49,6 +49,7 @@ import {
 } from '@/agent/managed-agent-runtime';
 import { getManagedRuntimeUpdateCoordinator } from '@/agent/managed-runtime-update-coordinator';
 import { getGhShimSessionBinRoot } from '@/lib/gh-shim-script';
+import { getLogger } from '@/utils/logger';
 import {
   DEEPSEEK_HARNESS_CAPABILITY_SOURCE_VERSION,
   resolveDeepSeekHarnessProcessLaunch,
@@ -486,7 +487,7 @@ export async function resolveExpectedAcpCapabilitySourceVersion(
     // Mirror resolveManagedRuntimeForLaunch: discovering a newer runtime is the
     // launch path's job today, and answering from the cache must not be the
     // reason a managed runtime stops updating on an otherwise idle machine.
-    getManagedRuntimeUpdateCoordinator().enqueue(runtime.runtimeName);
+    scheduleManagedRuntimeUpdate(runtime.runtimeName);
   }
   return getAcpCapabilitySourceVersion(input, status.version);
 }
@@ -654,6 +655,18 @@ function trimRuntimeOverride(value: string | undefined): string | undefined {
   return trimmed ? resolve(expandHomePath(trimmed)) : undefined;
 }
 
+function scheduleManagedRuntimeUpdate(name: ManagedRuntimeName): void {
+  try {
+    getManagedRuntimeUpdateCoordinator().enqueue(name);
+  } catch (error) {
+    try {
+      getLogger('managed-runtime').warn(
+        `Skipping background update schedule for ${name}: ${error instanceof Error ? error.message : String(error)}`
+      );
+    } catch {}
+  }
+}
+
 async function resolveManagedRuntimeForLaunch(
   name: ManagedRuntimeName,
   input: Pick<ResolveACPProcessLaunchInput, 'onManagedRuntimeProgress' | 'signal'>
@@ -663,7 +676,7 @@ async function resolveManagedRuntimeForLaunch(
     signal: input.signal,
   });
   if (launch.updateAvailable) {
-    getManagedRuntimeUpdateCoordinator().enqueue(name);
+    scheduleManagedRuntimeUpdate(name);
   }
   return launch;
 }

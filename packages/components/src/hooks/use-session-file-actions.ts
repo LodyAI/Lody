@@ -40,6 +40,8 @@ import {
   buildPathLauncherProbes,
   getAvailablePathLauncherOptions,
   getPathLauncherId,
+  peekAvailablePathLaunchers,
+  probePathLaunchersCached,
   PATH_LAUNCHER_PREFERENCE_CHANGED_EVENT,
   PATH_LAUNCHER_PREFERENCE_STORAGE_KEY,
   readStoredPathLauncherPreference,
@@ -136,49 +138,6 @@ export type SessionFileActions = {
    */
   readonly menuItems: readonly SessionFileMenuItem[];
 };
-
-const PATH_LAUNCHER_PROBE_TTL_MS = 30_000;
-const pathLauncherProbeCache = new Map<
-  string,
-  { readonly expiresAtMs: number; readonly ids: readonly string[] }
->();
-const pathLauncherProbeInFlight = new Map<string, Promise<readonly string[]>>();
-
-function probePathLaunchersCached(
-  services: NonNullable<ReturnType<typeof getIpcServices>>,
-  cacheKey: string,
-  launchers: ReturnType<typeof buildPathLauncherProbes>
-): Promise<readonly string[]> {
-  const now = Date.now();
-  const cached = pathLauncherProbeCache.get(cacheKey);
-  if (cached && cached.expiresAtMs > now) {
-    return Promise.resolve(cached.ids);
-  }
-  const existing = pathLauncherProbeInFlight.get(cacheKey);
-  if (existing) return existing;
-  const promise = services.app
-    .probePathLaunchers({ launchers })
-    .then((result) => {
-      const ids = result.availableIds;
-      pathLauncherProbeCache.set(cacheKey, {
-        expiresAtMs: Date.now() + PATH_LAUNCHER_PROBE_TTL_MS,
-        ids,
-      });
-      while (pathLauncherProbeCache.size > 16) {
-        const oldest = pathLauncherProbeCache.keys().next().value;
-        if (oldest === undefined) break;
-        pathLauncherProbeCache.delete(oldest);
-      }
-      return ids;
-    })
-    .finally(() => {
-      if (pathLauncherProbeInFlight.get(cacheKey) === promise) {
-        pathLauncherProbeInFlight.delete(cacheKey);
-      }
-    });
-  pathLauncherProbeInFlight.set(cacheKey, promise);
-  return promise;
-}
 
 /**
  * One resolver for "what can this client do with this session's files", shared
@@ -452,31 +411,47 @@ export function useSessionFileActions({
     [launcherCandidates, pathLauncherPreference.selectedLauncherId]
   );
 
+  const launcherProbes = useMemo(
+    () =>
+      isElectronRenderer && isLocalMachine && workspacePath && launcherCandidates
+        ? buildPathLauncherProbes(launcherCandidates, workspacePath, platform)
+        : null,
+    [isElectronRenderer, isLocalMachine, launcherCandidates, platform, workspacePath]
+  );
+
   // Built-ins need an availability probe. Custom launchers stay reachable so
   // their first explicit use can request native approval before main stores them.
-  const [availableLauncherIds, setAvailableLauncherIds] = useState(new Set<string>());
+  const [availableLauncherIds, setAvailableLauncherIds] = useState<ReadonlySet<string>>(
+    () => (launcherProbes ? peekAvailablePathLaunchers(launcherProbes) : undefined) ?? new Set()
+  );
   useEffect(() => {
-    if (!isElectronRenderer || !workspacePath || !launcherCandidates) {
-      setAvailableLauncherIds(new Set());
+    if (!launcherProbes) {
+      setAvailableLauncherIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return undefined;
+    }
+    const cached = peekAvailablePathLaunchers(launcherProbes);
+    if (cached) {
+      setAvailableLauncherIds((prev) => (prev === cached ? prev : cached));
       return undefined;
     }
     const services = getIpcServices();
     if (!services) return undefined;
     let cancelled = false;
-    const probes = buildPathLauncherProbes(launcherCandidates, workspacePath, platform);
-    const cacheKey = `${platform}:${workspacePath}:${JSON.stringify(probes)}`;
-    void probePathLaunchersCached(services, cacheKey, probes).then(
+    void probePathLaunchersCached(
+      (payload) => services.app.probePathLaunchers(payload),
+      launcherProbes
+    ).then(
       (availableIds) => {
-        if (!cancelled) setAvailableLauncherIds(new Set(availableIds));
+        if (!cancelled) setAvailableLauncherIds(availableIds);
       },
       () => {
-        if (!cancelled) setAvailableLauncherIds(new Set());
+        if (!cancelled) setAvailableLauncherIds((prev) => (prev.size === 0 ? prev : new Set()));
       }
     );
     return () => {
       cancelled = true;
     };
-  }, [isElectronRenderer, launcherCandidates, platform, workspacePath]);
+  }, [launcherProbes]);
 
   const availableEditorLaunchers = useMemo(() => {
     if (!launcherCandidates) return null;

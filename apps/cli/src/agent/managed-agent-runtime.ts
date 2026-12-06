@@ -977,18 +977,18 @@ export class ManagedAgentRuntimeManager {
   }
 
   async listAvailableUpdates(): Promise<ManagedRuntimeName[]> {
-    const updates: ManagedRuntimeName[] = [];
-    for (const name of MANAGED_RUNTIME_NAMES) {
-      try {
-        const status = await this.getRuntimeStatus(name);
-        if (status.kind === 'installed' && status.updateAvailable) {
-          updates.push(name);
+    const results = await Promise.all(
+      MANAGED_RUNTIME_NAMES.map(async (name) => {
+        try {
+          const status = await this.getRuntimeStatus(name);
+          return status.kind === 'installed' && status.updateAvailable ? name : null;
+        } catch (error) {
+          this.warnCacheMaintenanceFailure(name, 'update scan', error);
+          return null;
         }
-      } catch (error) {
-        this.warnCacheMaintenanceFailure(name, 'update scan', error);
-      }
-    }
-    return updates;
+      })
+    );
+    return results.filter((name): name is ManagedRuntimeName => name !== null);
   }
 
   async pruneSupersededVersions(name: ManagedRuntimeName): Promise<void> {
@@ -1024,15 +1024,17 @@ export class ManagedAgentRuntimeManager {
   }
 
   async prepareCache(): Promise<void> {
-    for (const name of MANAGED_RUNTIME_NAMES) {
-      try {
-        await this.pruneSupersededVersions(name);
-      } catch (error) {
-        // Cache maintenance must never prevent the daemon from starting or
-        // stop cleanup of unrelated runtimes. Launch/install still validate.
-        this.warnCacheMaintenanceFailure(name, 'startup cache cleanup', error);
-      }
-    }
+    await Promise.all(
+      MANAGED_RUNTIME_NAMES.map(async (name) => {
+        try {
+          await this.pruneSupersededVersions(name);
+        } catch (error) {
+          // Cache maintenance must never prevent the daemon from starting or
+          // stop cleanup of unrelated runtimes. Launch/install still validate.
+          this.warnCacheMaintenanceFailure(name, 'startup cache cleanup', error);
+        }
+      })
+    );
   }
 
   private warnCacheMaintenanceFailure(

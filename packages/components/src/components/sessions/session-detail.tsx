@@ -1203,10 +1203,18 @@ const SessionDetail = ({
   const desktopActionRootRef = useRef<HTMLDivElement>(null);
   const semanticRouterRef = useRef<SemanticActionRouter | null>(null);
   const semanticShortcutsEnabled = useAtomValue(semanticShortcutsFeatureEnabledAtom);
-  const initialTabState = getSessionDetailInitialTabState(sessionId, urlTab, {
-    oneActiveSurface: isMobile,
-  });
-  const [isSidebarOpen, setIsSidebarOpen] = useState(() => initialTabState.sidePanel.open);
+  const initialTabStateRef = useRef<ReturnType<typeof getSessionDetailInitialTabState> | null>(
+    null
+  );
+  const getInitialTabState = () => {
+    if (initialTabStateRef.current === null) {
+      initialTabStateRef.current = getSessionDetailInitialTabState(sessionId, urlTab, {
+        oneActiveSurface: isMobile,
+      });
+    }
+    return initialTabStateRef.current;
+  };
+  const [isSidebarOpen, setIsSidebarOpen] = useState(() => getInitialTabState().sidePanel.open);
   const isSidebarVisible = isSidebarOpen && !isZenLayoutMode;
   const revealRightSidebar = useCallback(() => {
     setZenLayoutMode(false);
@@ -1227,18 +1235,18 @@ const SessionDetail = ({
     repoFullName?: string;
   } | null>(null);
   const [activeSidebarTab, setActiveSidebarTab] = useState<SidebarTab | null>(
-    () => initialTabState.sidePanel.tab
+    () => getInitialTabState().sidePanel.tab
   );
   const [activeSideSessionId, setActiveSideSessionId] = useState<SessionId | null>(
-    () => initialTabState.sidePanel.sideSessionId
+    () => getInitialTabState().sidePanel.sideSessionId
   );
   const [openedSidebarTabs, setOpenedSidebarTabs] = useState<SidebarTab[]>(
-    () => initialTabState.sidePanel.tabs
+    () => getInitialTabState().sidePanel.tabs
   );
   /* Two fixed panels the user dragged together; both render side by side
      whenever either is selected. Closing either dissolves it. */
   const [sidePanelSplit, setSidePanelSplit] = useState<readonly [SidebarTab, SidebarTab] | null>(
-    () => initialTabState.sidePanel.split
+    () => getInitialTabState().sidePanel.split
   );
   /** The start half's share of a split; kept per member pair, not persisted. */
   const [sidePanelSplitRatio, setSidePanelSplitRatio] = useState(SIDE_PANEL_SPLIT_RATIO_DEFAULT);
@@ -1258,9 +1266,9 @@ const SessionDetail = ({
   const [cachedBrowserSessions, setCachedBrowserSessions] = useState<
     BackgroundBrowserSessionEntry<SessionMeta>[]
   >([]);
-  const [viewerTabs, setViewerTabs] = useState<ViewerTab[]>(() => initialTabState.viewerTabs);
+  const [viewerTabs, setViewerTabs] = useState<ViewerTab[]>(() => getInitialTabState().viewerTabs);
   const [activeViewerTabId, setActiveViewerTabId] = useState<string | null>(
-    () => initialTabState.activeViewerTabId
+    () => getInitialTabState().activeViewerTabId
   );
   const selectSidePanelTab = useCallback((tabId: string | null) => {
     if (tabId !== null) {
@@ -1584,8 +1592,10 @@ const SessionDetail = ({
     sendingDraftIdsRef.current.clear();
     desktopTabFocusRegionRef.current = 'conversation';
     setLocalStateSessionId(sessionId);
-    setSidebarRestoreSeq((seq) => seq + 1);
-    setIsSidebarOpen(nextInitialTabState.sidePanel.open);
+    if (isSidebarOpen !== nextInitialTabState.sidePanel.open) {
+      setSidebarRestoreSeq((seq) => seq + 1);
+      setIsSidebarOpen(nextInitialTabState.sidePanel.open);
+    }
     setActiveSidebarTab(nextInitialTabState.sidePanel.tab);
     setActiveSideSessionId(nextInitialTabState.sidePanel.sideSessionId);
     setOpenedSidebarTabs(nextInitialTabState.sidePanel.tabs);
