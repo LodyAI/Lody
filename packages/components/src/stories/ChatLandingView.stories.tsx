@@ -11,6 +11,7 @@ import type { MachineId, WorkspaceId } from '@lody/shared';
 
 import { ChatLandingView } from '@/components/chat/chat-landing-view';
 import { BranchSelector } from '@/components/chat/chat-landing-selectors';
+import { GitHubStarCard } from '@/components/chat/github-star-card';
 import {
   DesktopMachineMenu,
   type DesktopMachineMenuOption,
@@ -20,6 +21,7 @@ import { WorktreeCheckboxPill } from '@/components/shared/workdir-mode-selector'
 import { Button } from '@lody/ui/button';
 import { ConvertDialogPreview } from './fixtures/convert-dialog';
 import { HomeDashboard } from '@/components/chat/home/home-dashboard';
+import type { HomeBoard } from '@/lib/home-board';
 import { useChatLandingKeyboardNav } from '@/hooks/use-chat-landing-keyboard-nav';
 import { ContextSwitch } from '@/components/chat/context-switch';
 import type { SessionContextType } from '@/components/chat/context-switch';
@@ -412,6 +414,9 @@ interface DemoLandingProps {
   /** Mount the desktop keyboard-nav controller (arrows/Esc over the config controls). */
   enableKeyboardNav?: boolean;
   pinSectionName?: string;
+  board?: HomeBoard | null;
+  showStarCard?: boolean;
+  hideContextSwitch?: boolean;
 }
 
 function DemoLandingContent({
@@ -427,6 +432,9 @@ function DemoLandingContent({
   initialPastedTextDrafts = [],
   enableKeyboardNav = false,
   pinSectionName,
+  board,
+  showStarCard = false,
+  hideContextSwitch = false,
 }: DemoLandingProps) {
   const navRef = useRef<HTMLDivElement>(null);
   // Landing mode: scoped to navRef, native Tab so focus can leave.
@@ -436,6 +444,7 @@ function DemoLandingContent({
   const handleReportBug = fn();
   const handleGoToAgentSettings = fn();
   const handleOpenMobileDrawer = fn();
+  const [starDismissed, setStarDismissed] = useState(false);
   const [prompt, setPrompt] = useState(initialPrompt);
   const [pastedTextDrafts, setPastedTextDrafts] =
     useState<PastedTextDraft[]>(initialPastedTextDrafts);
@@ -590,6 +599,7 @@ function DemoLandingContent({
       ambient={
         isMobile ? undefined : (
           <HomeDashboard
+            board={board}
             now={homeNowFixture('busy')}
             week={homeWeekFixture('busy')}
             agentLabel={homeWeekAgentLabel}
@@ -602,6 +612,11 @@ function DemoLandingContent({
           />
         )
       }
+      cornerAccessory={
+        showStarCard && !starDismissed ? (
+          <GitHubStarCard tone={tone} onStarClick={fn()} onDismiss={() => setStarDismissed(true)} />
+        ) : null
+      }
       promptValue={prompt}
       onPromptChange={setPrompt}
       promptPlaceholder={promptPlaceholder}
@@ -609,7 +624,11 @@ function DemoLandingContent({
       onPastedTextDraftsChange={setPastedTextDrafts}
       topSelector={topSelectorNode}
       footerSelector={footerSelectorNode}
-      contextSwitch={<ContextSwitch value={contextType} onChange={setContextType} tone={tone} />}
+      contextSwitch={
+        hideContextSwitch ? undefined : (
+          <ContextSwitch value={contextType} onChange={setContextType} tone={tone} />
+        )
+      }
       bottomBar={bottomBarNode}
       onSubmit={handleSubmit}
       hintType={hintType}
@@ -845,6 +864,51 @@ export const CloudMachineLight: Story = {
   render: () => <CloudMachineLandingDemo tone="light" />,
   globals: {
     theme: 'light',
+    locale: 'zh_CN',
+  },
+};
+
+export const DesktopLightStarCardFolded: Story = {
+  render: () => (
+    <DemoLanding tone="light" board={null} initialPrompt="" showStarCard hideContextSwitch />
+  ),
+  globals: {
+    theme: 'light',
+  },
+};
+
+export const DesktopDarkStarCardFolded: Story = {
+  render: () => (
+    <DemoLanding tone="dark" board={null} initialPrompt="" showStarCard hideContextSwitch />
+  ),
+  globals: {
+    theme: 'dark',
+  },
+};
+
+export const DesktopLightStarCardUnfolded: Story = {
+  render: () => (
+    <DemoLanding tone="light" board="now" initialPrompt="" showStarCard hideContextSwitch />
+  ),
+  globals: {
+    theme: 'light',
+  },
+};
+
+export const DesktopDarkStarCardZhCn: Story = {
+  render: () => (
+    <DemoLanding
+      tone="dark"
+      board={null}
+      title="和你的 agent 对话"
+      promptPlaceholder={sampleZhCnPromptPlaceholder}
+      initialPrompt=""
+      showStarCard
+      hideContextSwitch
+    />
+  ),
+  globals: {
+    theme: 'dark',
     locale: 'zh_CN',
   },
 };
