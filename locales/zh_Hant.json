@@ -7911,5 +7911,6 @@
   "workspace.members.machineCount": "{{count}} 台機器",
   "billing.viewUsage": "查看用量",
   "settings.beta.openPlugins": "開啟外掛",
-  "settings.beta.openLodyAgent": "開啟 Lody Agent"
+  "settings.beta.openLodyAgent": "開啟 Lody Agent",
+  "cloudMachines.create.openMachine": "開啟機器"
 }

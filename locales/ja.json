@@ -7911,5 +7911,6 @@
   "workspace.members.machineCount": "{{count}} 台のマシン",
   "billing.viewUsage": "使用状況を表示",
   "settings.beta.openPlugins": "プラグインを開く",
-  "settings.beta.openLodyAgent": "Lody Agent を開く"
+  "settings.beta.openLodyAgent": "Lody Agent を開く",
+  "cloudMachines.create.openMachine": "マシンを開く"
 }

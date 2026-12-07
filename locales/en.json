@@ -7908,5 +7908,6 @@
   "workspace.members.machineCount": "{{count}} machines",
   "billing.viewUsage": "View usage",
   "settings.beta.openPlugins": "Open Plugins",
-  "settings.beta.openLodyAgent": "Open Lody Agent"
+  "settings.beta.openLodyAgent": "Open Lody Agent",
+  "cloudMachines.create.openMachine": "Open machine"
 }

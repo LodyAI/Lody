@@ -8053,5 +8053,6 @@
   "workspace.members.machineCount": "машин: {{count}}",
   "billing.viewUsage": "Показать использование",
   "settings.beta.openPlugins": "Открыть плагины",
-  "settings.beta.openLodyAgent": "Открыть Lody Agent"
+  "settings.beta.openLodyAgent": "Открыть Lody Agent",
+  "cloudMachines.create.openMachine": "Открыть машину"
 }

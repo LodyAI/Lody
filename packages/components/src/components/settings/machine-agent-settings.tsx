@@ -27,7 +27,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import { Check, ChevronDown, ChevronRight, Plus, Search, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Cloud, Plus, Search, X } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { Input } from '@lody/ui/input';
 import { toast } from '@/lib/toast';
@@ -89,6 +89,10 @@ import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { useMachineMonitor } from '@/hooks/use-machine-monitor';
 import { useMachineLifecycleCapability } from '@/hooks/use-machine-lifecycle-capability';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import {
+  CloudMachineCreateDialogContainer,
+  useCloudMachineCreateEntry,
+} from './cloud-machine-create-dialog';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
@@ -480,6 +484,36 @@ async function pingMachineWithRuntime(args: {
     throw new Error(errorMessage);
   }
   return Math.max(0, Math.round(performance.now() - startedAt));
+}
+
+function CloudMachineCreateAction() {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const { available, access, quotaFull } = useCloudMachineCreateEntry();
+  if (!available || !access) return null;
+  return (
+    <>
+      <Button
+        type="button"
+        size="small"
+        variant="secondary"
+        disabled={quotaFull}
+        title={
+          quotaFull
+            ? t('cloudMachines.pairing.limitReached', '{{active}}/{{max}} cloud machine added', {
+                active: access.activeMachineCount,
+                max: access.maxMachines,
+              })
+            : undefined
+        }
+        onClick={() => setOpen(true)}
+      >
+        <Cloud size={14} aria-hidden="true" />
+        {t('cloudMachines.beta.createMachineAction', 'Create cloud machine')}
+      </Button>
+      <CloudMachineCreateDialogContainer open={open} onOpenChange={setOpen} />
+    </>
+  );
 }
 
 export function MachineAgentSettings({
@@ -1979,6 +2013,7 @@ export function MachineAgentSettings({
   const header = inSettingsPane ? (
     <SettingsPageActions>
       {!resolvedSelectedMachine ? batchUpdateButton : null}
+      {!resolvedSelectedMachine && mode === 'machines' ? <CloudMachineCreateAction /> : null}
       {batchUpdateDialog}
     </SettingsPageActions>
   ) : (
@@ -1986,6 +2021,7 @@ export function MachineAgentSettings({
       <div {...stylex.props(styles.headingLine)}>
         <h2 {...stylex.props(surface.pageTitle)}>{title}</h2>
         {!resolvedSelectedMachine ? batchUpdateButton : null}
+        {!resolvedSelectedMachine && mode === 'machines' ? <CloudMachineCreateAction /> : null}
         {batchUpdateDialog}
       </div>
       <p {...stylex.props(styles.headingSubtitle)}>{subtitle}</p>

@@ -7911,5 +7911,6 @@
   "workspace.members.machineCount": "머신 {{count}}대",
   "billing.viewUsage": "사용량 보기",
   "settings.beta.openPlugins": "플러그인 열기",
-  "settings.beta.openLodyAgent": "Lody Agent 열기"
+  "settings.beta.openLodyAgent": "Lody Agent 열기",
+  "cloudMachines.create.openMachine": "머신 열기"
 }

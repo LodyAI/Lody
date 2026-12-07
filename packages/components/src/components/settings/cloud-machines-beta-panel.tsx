@@ -1,7 +1,6 @@
 import { useContext, useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { useAtomValue, useSetAtom } from 'jotai';
-import { useNavigate } from '@tanstack/react-router';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Check, CheckCircle2, Cloud, Copy } from 'lucide-react';
 import type { MachineId } from '@lody/shared';
@@ -9,9 +8,9 @@ import { PlatformContext, useCloudMutation, usePlatformWorkspaces } from '@lody/
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
-import { requestMachinePairingDialogAtom, settingsDialogOpenAtom } from '@/atoms/settings';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { CloudMachineCreateDialogContainer } from './cloud-machine-create-dialog';
 import {
   useCloudMachineDeveloperAccess,
   useWorkspaceCloudMachines,
@@ -151,10 +150,7 @@ export function CloudMachinesBetaPanel({ mobile = false }: { mobile?: boolean })
 
 function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
   const { openSettings } = useOpenSettings();
-  const setSettingsDialogOpen = useSetAtom(settingsDialogOpenAtom);
-  const setRequestMachinePairingDialog = useSetAtom(requestMachinePairingDialogAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const workspacesState = usePlatformWorkspaces();
@@ -169,6 +165,7 @@ function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -275,66 +272,63 @@ function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
   if (access.status === 'active') {
     const primaryCloudMachine = cloudMachines[0] ?? null;
     return (
-      <div {...stylex.props(styles.panel, mobile && styles.panelMobile)}>
-        <div {...stylex.props(styles.rowBetween)}>
-          <div {...stylex.props(styles.enabledBanner)}>
-            <CheckCircle2 {...stylex.props(styles.icon14)} aria-hidden="true" />
-            <span>
-              {t(
-                'cloudMachines.beta.enabledSummary',
-                'Enabled for {{workspace}} · Quota: {{active}}/{{max}}',
-                {
-                  workspace: workspaceName,
-                  active: access.activeMachineCount,
-                  max: access.maxMachines,
+      <>
+        <div {...stylex.props(styles.panel, mobile && styles.panelMobile)}>
+          <div {...stylex.props(styles.rowBetween)}>
+            <div {...stylex.props(styles.enabledBanner)}>
+              <CheckCircle2 {...stylex.props(styles.icon14)} aria-hidden="true" />
+              <span>
+                {t(
+                  'cloudMachines.beta.enabledSummary',
+                  'Enabled for {{workspace}} · Quota: {{active}}/{{max}}',
+                  {
+                    workspace: workspaceName,
+                    active: access.activeMachineCount,
+                    max: access.maxMachines,
+                  }
+                )}
+              </span>
+            </div>
+            {primaryCloudMachine ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                onClick={() =>
+                  openSettings('machines', {
+                    machineId: primaryCloudMachine.lodyMachineId as MachineId,
+                  })
                 }
-              )}
-            </span>
-          </div>
-          {primaryCloudMachine ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              onClick={() =>
-                openSettings('machines', {
-                  machineId: primaryCloudMachine.lodyMachineId as MachineId,
-                })
-              }
-            >
-              <Cloud {...stylex.props(styles.icon14)} aria-hidden="true" />
-              {t('cloudMachines.beta.manageMachines', 'Manage cloud machine')}
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              onClick={() => {
-                setRequestMachinePairingDialog(true);
-                setSettingsDialogOpen(false);
-                if (workspaceSlug) {
-                  void navigate({
-                    to: '/$workspaceName',
-                    params: { workspaceName: workspaceSlug },
-                  });
-                }
-              }}
-            >
-              <Cloud {...stylex.props(styles.icon14)} aria-hidden="true" />
-              {t('cloudMachines.beta.createMachineAction', 'Create cloud machine')}
-            </Button>
-          )}
-        </div>
-        {cloudMachines.length === 0 ? (
-          <p {...stylex.props(styles.mutedText)}>
-            {t(
-              'cloudMachines.beta.emptyGuide',
-              'No cloud machines created yet. Create one to start running sessions in the cloud.'
+              >
+                <Cloud {...stylex.props(styles.icon14)} aria-hidden="true" />
+                {t('cloudMachines.beta.manageMachines', 'Manage cloud machine')}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                onClick={() => setCreateDialogOpen(true)}
+              >
+                <Cloud {...stylex.props(styles.icon14)} aria-hidden="true" />
+                {t('cloudMachines.beta.createMachineAction', 'Create cloud machine')}
+              </Button>
             )}
-          </p>
-        ) : null}
-      </div>
+          </div>
+          {cloudMachines.length === 0 ? (
+            <p {...stylex.props(styles.mutedText)}>
+              {t(
+                'cloudMachines.beta.emptyGuide',
+                'No cloud machines created yet. Create one to start running sessions in the cloud.'
+              )}
+            </p>
+          ) : null}
+        </div>
+        <CloudMachineCreateDialogContainer
+          open={createDialogOpen}
+          onOpenChange={setCreateDialogOpen}
+        />
+      </>
     );
   }
 
