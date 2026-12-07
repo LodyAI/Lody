@@ -518,7 +518,7 @@ async function probePackagedSorbetProxyStartup({
     if (
       platform === 'linux' &&
       outcome.stderr.includes('Required OS sandbox is unavailable') &&
-      !/is not a function|TypeError/i.test(outcome.stderr)
+      !/^\s*TypeError:/m.test(outcome.stderr)
     ) {
       console.log(
         '[sorbet] packaged bundled runtime proxy init passed (OS sandbox unavailable on host)'

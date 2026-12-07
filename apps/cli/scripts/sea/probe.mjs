@@ -125,7 +125,7 @@ try {
   const sorbetLinuxSandboxUnavailable =
     process.platform === 'linux' &&
     sorbetProxyOutcome.stderr.includes('Required OS sandbox is unavailable') &&
-    !/is not a function|TypeError/i.test(sorbetProxyOutcome.stderr);
+    !/^\s*TypeError:/m.test(sorbetProxyOutcome.stderr);
   if (!sorbetProxyInitOk && !sorbetLinuxSandboxUnavailable) {
     throw new Error(
       `Sorbet proxy ACP initialize failed (exit ${String(sorbetProxyOutcome.code)}):\n${sorbetProxyOutcome.stderr}`

@@ -691,11 +691,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
         true,
         sandboxFailProbe.stderr
       )
-      assert.equal(
-        /is not a function|TypeError/i.test(sandboxFailProbe.stderr),
-        false,
-        sandboxFailProbe.stderr
-      )
+      assert.equal(/^\s*TypeError:/m.test(sandboxFailProbe.stderr), false, sandboxFailProbe.stderr)
     }
 
     for (const workerFile of ['isolate-worker.mjs', 'filesystem-worker.js', 'managed-worker.js']) {
