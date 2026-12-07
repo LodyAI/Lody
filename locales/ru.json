@@ -8010,6 +8010,7 @@
   "commands.palette.conversationSearch.previousMatch": "Предыдущее совпадение",
   "commands.palette.conversationSearch.nextMatch": "Следующее совпадение",
   "commands.palette.conversationSearch.searching": "Поиск...",
+  "commands.palette.conversationSearch.loadMore": "Загрузить ещё результаты",
   "commands.palette.conversationSearch.coverage": "Проиндексировано {{indexed}} из {{total}} сессий",
   "commands.palette.conversationSearch.coverageSince": "Проиндексировано {{indexed}} из {{total}} сессий · с {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "Индексация нового содержимого...",

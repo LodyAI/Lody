@@ -390,6 +390,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           ) => DesktopE2eeManagementRemote
         ) => Effect.Effect<unknown, unknown>
         managementState: () => Effect.Effect<import('@lody/platform').E2eeManagementState, unknown>
+        ownedMachineSessionView: (
+          machineId: string
+        ) => Effect.Effect<import('@lody/platform').E2eeMachineSharingView | null, unknown>
         scope: Scope.Closeable
         pairing: ReturnType<typeof makeDesktopLocalPairing>
         remotePairing: ReturnType<typeof makeDesktopRemotePairing>
@@ -2306,6 +2309,44 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             }),
           keyRound,
           /**
+           * Same-member machine ownership proven solely from the local verified
+           * ledger (independent of remote sharing policy storage), matching
+           * `authorizeOwner` so owned-machine reads and search stay instant and
+           * work offline.
+           */
+          ownedMachineSessionView: (machineId: string) =>
+            Effect.map(
+              verified.current(),
+              (view): import('@lody/platform').E2eeMachineSharingView | null => {
+                const state = view.inspectState()
+                const own = deviceByTransportKey(state, device.publicKey)
+                if (!own) return null
+                const ownMembershipId = hex(own.membershipId.toBytes())
+                if (!state.members.has(ownMembershipId)) return null
+                const machines = [...state.devices.values()].filter(
+                  (entry) => entry.kind === 'machine' && entry.machineId === machineId
+                )
+                if (machines.length !== 1) return null
+                const machine = machines[0]!
+                const ownerMembershipId = hex(machine.membershipId.toBytes())
+                if (ownerMembershipId !== ownMembershipId) return null
+                return {
+                  machineId,
+                  ownerMembershipId,
+                  generation: '',
+                  head: null,
+                  sharedWithTeam: false,
+                  projects: [],
+                  sessions: [],
+                  canManage: own.kind === 'personal',
+                  signer: null,
+                  needsResign: false,
+                  removed: false,
+                  unavailable: true
+                }
+              }
+            ),
+          /**
            * Installs this device's verified state into the native engine keyring
            * (core EngineKeyringSync). The derived P-384 device key reaches
            * `installDeviceSigner` only through custody's purpose-limited
@@ -2805,6 +2846,30 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       ) =>
         Effect.flatMap(run(openWorkspace(workspaceId)), (entry) =>
           entry.sharing.read(machineId, withSharingHistory(entry, workspaceId, remote, readHistory))
+        ).pipe(boundary),
+      /**
+       * Cached machine-sharing read for native session access and workspace search:
+       * resolves same-member owned machines from the verified local ledger with
+       * zero network calls (working offline too), and uses the 15-minute RAM cache
+       * (`readSessionAccess`, `force = false`) for machines owned by other members.
+       */
+      readMachineSessionAccess: (
+        workspaceId: string,
+        machineId: string,
+        remote: SharingRemote,
+        readHistory?: DesktopE2eeManagementRemote['history']
+      ) =>
+        Effect.flatMap(run(openWorkspace(workspaceId)), (entry) =>
+          Effect.flatMap(entry.ownedMachineSessionView(machineId), (owned) =>
+            owned
+              ? Effect.succeed(owned)
+              : entry.sharing
+                  .readSessionAccess(
+                    machineId,
+                    withSharingHistory(entry, workspaceId, remote, readHistory)
+                  )
+                  .pipe(Effect.map((result) => result.view))
+          )
         ).pipe(boundary),
       updateMachineSharing: (
         workspaceId: string,

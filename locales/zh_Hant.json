@@ -7868,6 +7868,7 @@
   "commands.palette.conversationSearch.previousMatch": "上一筆符合",
   "commands.palette.conversationSearch.nextMatch": "下一筆符合",
   "commands.palette.conversationSearch.searching": "搜尋中...",
+  "commands.palette.conversationSearch.loadMore": "載入更多結果",
   "commands.palette.conversationSearch.coverage": "已索引 {{indexed}} / {{total}} 個工作階段",
   "commands.palette.conversationSearch.coverageSince": "已索引 {{indexed}} / {{total}} 個工作階段 · 涵蓋自 {{since}}",
   "commands.palette.conversationSearch.indexingNewContent": "正在索引新內容...",

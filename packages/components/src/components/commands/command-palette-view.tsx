@@ -64,6 +64,7 @@ export type ConversationSearchViewLabels = {
   readonly previousMatch: string;
   readonly nextMatch: string;
   readonly searching: string;
+  readonly loadMore?: string;
   readonly coverage: (status: ConversationSearchStatus) => string;
   readonly indexingNewContent: string;
   readonly unsyncedSessions: (count: number) => string;
@@ -76,10 +77,17 @@ export type ConversationSearchViewProps = {
   readonly onOrderChange: (order: ConversationSearchOrder) => void;
   readonly status: ConversationSearchStatus | null;
   readonly loading: boolean;
+  readonly loadingMore?: boolean;
+  readonly hasMore?: boolean;
+  readonly onLoadMore?: () => void;
   readonly groups: readonly ConversationSearchDisplayGroup[];
-  readonly activeHit: { readonly sessionId: string; readonly messageId: string } | null;
+  readonly activeHit: {
+    readonly sessionId: string;
+    readonly messageId: string;
+    readonly hitIndex?: number;
+  } | null;
   readonly activeHitPosition: { readonly current: number; readonly total: number } | null;
-  readonly onSelectHit: (sessionId: string, messageId: string) => void;
+  readonly onSelectHit: (sessionId: string, messageId: string, hitIndex?: number) => void;
   readonly onStepPrev: () => void;
   readonly onStepNext: () => void;
   readonly labels: ConversationSearchViewLabels;
@@ -115,6 +123,7 @@ const WASH = (percent: number) => `color-mix(in oklab, transparent, ${colors.lab
 
 const styles = stylex.create({
   backdrop: { backgroundColor: 'oklab(0 0 0 / 0.3)' },
+  backdropBrowsing: { backgroundColor: 'oklab(0 0 0 / 0.1)' },
   root: { display: 'flex', flexDirection: 'column', minHeight: 0, color: colors.label },
   field: {
     display: 'flex',
@@ -346,6 +355,26 @@ const styles = stylex.create({
     borderRadius: '2px',
     paddingInline: '1px',
   },
+  loadMoreWrap: {
+    display: 'flex',
+    justifyContent: 'center',
+    paddingBlockStart: space[1],
+    paddingBlockEnd: space[1.5],
+  },
+  loadMoreButton: {
+    paddingInline: space[3],
+    paddingBlock: '5px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.medium,
+    backgroundColor: { default: 'transparent', ':hover': WASH(6) },
+    color: colors.secondaryLabel,
+    fontFamily: 'inherit',
+    fontSize: '12px',
+    fontWeight: 500,
+    cursor: 'pointer',
+  },
   coverageBar: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -466,6 +495,19 @@ export function CommandPaletteView({
     if (!allKeys.includes(active)) setActive(allKeys[0] ?? '');
   }, [allKeys, active]);
 
+  // Keep cmdk focus aligned when the user steps through matches via Prev/Next.
+  const activeHit = conversationSearch?.activeHit ?? null;
+  useEffect(() => {
+    if (!activeHit || !conversationSearch?.enabled) return;
+    const matchKey =
+      activeHit.hitIndex !== undefined
+        ? snippetKey(activeHit.sessionId, activeHit.messageId, activeHit.hitIndex)
+        : contentKeys.find((k) => k.startsWith(`content:${activeHit.sessionId}:${activeHit.messageId}:`));
+    if (matchKey && contentKeys.includes(matchKey)) {
+      setActive(matchKey);
+    }
+  }, [activeHit, contentKeys, conversationSearch?.enabled]);
+
   const hasContentGroups = Boolean(
     conversationSearch?.enabled && conversationSearch.groups.length > 0
   );
@@ -478,7 +520,7 @@ export function CommandPaletteView({
         closeButton={false}
         noAnimation
         style={PANEL_STYLE}
-        backdropXstyle={styles.backdrop}
+        backdropXstyle={activeHit ? styles.backdropBrowsing : styles.backdrop}
         backdropStyle={{ zIndex: 'var(--z-command-palette,85)' }}
         onKeyDownCapture={(event) => {
           // Base UI can focus the popup itself, outside the cmdk subtree. Handle
@@ -618,13 +660,19 @@ export function CommandPaletteView({
                           const key = snippetKey(group.sessionId, hit.messageId, hitIndex);
                           const isSelected =
                             conversationSearch.activeHit?.sessionId === group.sessionId &&
-                            conversationSearch.activeHit?.messageId === hit.messageId;
+                            conversationSearch.activeHit?.messageId === hit.messageId &&
+                            (conversationSearch.activeHit.hitIndex === undefined ||
+                              conversationSearch.activeHit.hitIndex === hitIndex);
                           return (
                             <Cmdk.Item
                               key={key}
                               value={key}
                               onSelect={() =>
-                                conversationSearch.onSelectHit(group.sessionId, hit.messageId)
+                                conversationSearch.onSelectHit(
+                                  group.sessionId,
+                                  hit.messageId,
+                                  hitIndex
+                                )
                               }
                               {...stylex.props(
                                 styles.snippetRow,
@@ -648,6 +696,20 @@ export function CommandPaletteView({
                         })}
                       </div>
                     ))}
+                    {conversationSearch.hasMore && conversationSearch.onLoadMore ? (
+                      <div {...stylex.props(styles.loadMoreWrap)}>
+                        <button
+                          type="button"
+                          disabled={conversationSearch.loadingMore}
+                          onClick={conversationSearch.onLoadMore}
+                          {...stylex.props(styles.loadMoreButton)}
+                        >
+                          {conversationSearch.loadingMore
+                            ? conversationSearch.labels.searching
+                            : (conversationSearch.labels.loadMore ?? 'Load more results')}
+                        </button>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
               </>
