@@ -99,7 +99,7 @@
     "cli-table3": "^0.6.5",
     "commander": "^12.1.0",
     "convex": "catalog:",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.1",
     "diff": "^7.0.0",
     "effect": "catalog:",
     "eventemitter3": "^5.0.1",

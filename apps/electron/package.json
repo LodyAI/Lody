@@ -96,7 +96,7 @@
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
     "@vitejs/plugin-react": "^5.2.0",
-    "electron": "44.9.3",
+    "electron": "44.12.1",
     "electron-builder": "^26.15.3",
     "electron-vite": "6.0.0-beta.5",
     "oxfmt": "^0.65.0",
