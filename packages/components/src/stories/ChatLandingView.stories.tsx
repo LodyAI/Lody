@@ -7,9 +7,17 @@ import { fn } from 'storybook/test';
 
 import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
-import type { WorkspaceId } from '@lody/shared';
+import type { MachineId, WorkspaceId } from '@lody/shared';
 
 import { ChatLandingView } from '@/components/chat/chat-landing-view';
+import { BranchSelector } from '@/components/chat/chat-landing-selectors';
+import {
+  DesktopMachineMenu,
+  type DesktopMachineMenuOption,
+} from '@/components/sessions/desktop-run-config-menu';
+import { composerSurface } from '@/components/shared/composer-surface';
+import { WorktreeCheckboxPill } from '@/components/shared/workdir-mode-selector';
+import { Button } from '@lody/ui/button';
 import { ConvertDialogPreview } from './fixtures/convert-dialog';
 import { HomeDashboard } from '@/components/chat/home/home-dashboard';
 import { useChatLandingKeyboardNav } from '@/hooks/use-chat-landing-keyboard-nav';
@@ -735,6 +743,108 @@ export const DesktopDarkZhCnWithPastedText: Story = {
   ),
   globals: {
     theme: 'dark',
+    locale: 'zh_CN',
+  },
+};
+
+function CloudMachineLandingDemo({ tone }: { tone: 'light' | 'dark' }) {
+  const [machineId, setMachineId] = useState<MachineId>('cloud-b16' as MachineId);
+  const [branch, setBranch] = useState<string>('main');
+  const [prompt, setPrompt] = useState('');
+  const [settingsClicks, setSettingsClicks] = useState(0);
+
+  const cloudOptions: DesktopMachineMenuOption[] = [
+    {
+      value: 'cloud-b16' as MachineId,
+      label: 'Lody Cloud Machine',
+      cloud: { shape: 'b-16', region: 'us-east', displayState: 'awake' },
+    },
+    {
+      value: 'cloud-m8-asleep' as MachineId,
+      label: 'Lody Cloud (Sleeping)',
+      cloud: { shape: 'm-8', region: 'us-east', displayState: 'asleep' },
+    },
+    {
+      value: 'cloud-m4-waking' as MachineId,
+      label: 'Lody Cloud (Waking)',
+      cloud: { shape: 'm-4', region: 'us-west', displayState: 'waking' },
+    },
+    {
+      value: 'cloud-m8-error' as MachineId,
+      label: 'Lody Cloud (Error)',
+      cloud: { shape: 'm-8', region: 'eu-west', displayState: 'error' },
+    },
+    {
+      value: 'local-mac' as MachineId,
+      label: 'MacBook Pro',
+    },
+  ];
+
+  const selected = cloudOptions.find((m) => m.value === machineId);
+
+  return (
+    <PlatformContext.Provider value={storyPlatform}>
+      <ChatLandingView
+        tone={tone}
+        title="和你的 agent 对话"
+        promptValue={prompt}
+        onPromptChange={setPrompt}
+        promptPlaceholder="按 '/' 使用命令，'@' 添加提及，'$' 使用技能。"
+        composerStatusMessage={
+          selected?.cloud?.displayState === 'asleep'
+            ? 'Cloud machine sleeping · sends will auto-wake it'
+            : selected?.cloud?.displayState === 'waking'
+              ? 'Waking cloud machine…'
+              : settingsClicks > 0
+                ? `Opened Cloud Machine settings (${settingsClicks})`
+                : undefined
+        }
+        composerStatusTone="info"
+        topSelector={
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <DesktopMachineMenu
+              value={machineId}
+              visibleLocalMachineId={'local-mac' as MachineId}
+              options={cloudOptions}
+              onChange={setMachineId}
+              onOpenCloudMachineSettings={() => setSettingsClicks((c) => c + 1)}
+              onAddMachine={fn()}
+            />
+            <Button type="button" variant="secondary" size="mini">
+              <Github {...stylex.props(composerSurface.glyph14)} aria-hidden="true" />
+              <span {...stylex.props(composerSurface.contextLabel)}>LodyAI/Lody</span>
+            </Button>
+            <div {...stylex.props(composerSurface.contextPill)}>
+              <BranchSelector
+                value={branch}
+                onChange={setBranch}
+                options={[
+                  { value: 'main', label: 'main' },
+                  { value: 'feat/cloud-landing', label: 'feat/cloud-landing' },
+                ]}
+              />
+              <span aria-hidden="true" {...stylex.props(composerSurface.contextPillDivider)} />
+              <WorktreeCheckboxPill checked disabled surface="context" />
+            </div>
+          </div>
+        }
+      />
+    </PlatformContext.Provider>
+  );
+}
+
+export const CloudMachineDark: Story = {
+  render: () => <CloudMachineLandingDemo tone="dark" />,
+  globals: {
+    theme: 'dark',
+    locale: 'zh_CN',
+  },
+};
+
+export const CloudMachineLight: Story = {
+  render: () => <CloudMachineLandingDemo tone="light" />,
+  globals: {
+    theme: 'light',
     locale: 'zh_CN',
   },
 };
