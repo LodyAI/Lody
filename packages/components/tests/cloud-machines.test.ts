@@ -21,6 +21,7 @@ import {
 import { cloudOperations } from '../src/lib/cloud-api-operations';
 import {
   buildCloudMachineDisplayInfo,
+  buildDesktopMachineOptions,
   buildMobileProjectMachines,
   canMachineRunScheduledMessages,
   canMachineRunSchedules,
@@ -35,6 +36,7 @@ import {
   formatCloudMachineShapeLabel,
   isCloudMachineWakeable,
   isHostedCloudMachineTarget,
+  isPendingCloudMachineReadyForAutoSelect,
   isReadyCloudMachineLifecycle,
   isWorkspaceServicePrincipalForWorkspace,
   machineSupportsManagedCloudSchedules,
@@ -1332,5 +1334,141 @@ describe('cloud machine provisioning lifecycle, decoding, error mapping, notific
         provisionStage: 'booting_daemon',
       }),
     });
+  });
+
+  it('guards desktopMachineOptions and pending auto-select during the waiting_for_online to ready window without duplicating entries', () => {
+    const provCloudId = 'cloud-waiting' as MachineId;
+    const errCloudId = 'cloud-failed' as MachineId;
+    const localId = 'local-mac' as MachineId;
+
+    const provCloud = makeCloudMachine({
+      id: 'cm-wait',
+      lodyMachineId: provCloudId,
+      displayName: 'Waiting Cloud',
+      lifecycleState: 'provisioning',
+      powerState: 'waking',
+      provisionStage: 'waiting_for_online',
+    });
+    const errCloud = makeCloudMachine({
+      id: 'cm-fail',
+      lodyMachineId: errCloudId,
+      displayName: 'Failed Cloud',
+      lifecycleState: 'error',
+    });
+
+    const reachableMachines = new Map<MachineId, MachineViewMeta>([
+      [
+        localId,
+        {
+          id: localId,
+          name: 'MacBook',
+          ownerUserId: 'user-1',
+          cliVersion: '0.60.0',
+          os: 'darwin',
+          sessions: [],
+          raceLimits: {},
+        },
+      ],
+      [
+        provCloudId,
+        {
+          id: provCloudId,
+          name: 'Waiting Cloud',
+          ownerUserId: 'svc_ws_ws-1',
+          hostType: 'cloud',
+          cliVersion: '0.60.0',
+          os: 'linux',
+          sessions: [],
+          raceLimits: {},
+        },
+      ],
+      [
+        errCloudId,
+        {
+          id: errCloudId,
+          name: 'Failed Cloud',
+          ownerUserId: 'svc_ws_ws-1',
+          hostType: 'cloud',
+          cliVersion: '0.60.0',
+          os: 'linux',
+          sessions: [],
+          raceLimits: {},
+        },
+      ],
+    ]);
+
+    const cloudMachinesById = new Map<MachineId, CloudMachineSummary>([
+      [provCloudId, provCloud],
+      [errCloudId, errCloud],
+    ]);
+
+    expect(
+      isPendingCloudMachineReadyForAutoSelect({
+        pendingId: provCloudId,
+        machines: reachableMachines,
+        cloudMachinesById,
+      })
+    ).toBe(false);
+
+    const duringWindow = buildDesktopMachineOptions({
+      reachableMachines,
+      cloudMachines: [provCloud, errCloud],
+      cloudMachinesById,
+      accessByMachineId: new Map(),
+      onlineMachineResources: new Map(),
+      realOnlineMachineIds: new Set<MachineId>([localId, provCloudId]),
+      wakingCloudMachineIds: new Set<MachineId>(),
+      showProjectSharing: false,
+    });
+
+    expect(duringWindow.map((item) => item.value)).toEqual([localId, provCloudId]);
+    expect(duringWindow[0]).toMatchObject({ value: localId, cloud: null });
+    expect(duringWindow[0]?.disabled).toBeUndefined();
+    expect(duringWindow[1]).toMatchObject({
+      value: provCloudId,
+      label: 'Waiting Cloud',
+      disabled: true,
+      cloud: expect.objectContaining({
+        displayState: 'provisioning',
+        provisionStage: 'waiting_for_online',
+      }),
+    });
+
+    const readyCloud: CloudMachineSummary = {
+      ...provCloud,
+      lifecycleState: 'ready',
+      powerState: 'awake',
+      provisionStage: null,
+    };
+    const readyMap = new Map<MachineId, CloudMachineSummary>([
+      [provCloudId, readyCloud],
+      [errCloudId, errCloud],
+    ]);
+
+    expect(
+      isPendingCloudMachineReadyForAutoSelect({
+        pendingId: provCloudId,
+        machines: reachableMachines,
+        cloudMachinesById: readyMap,
+      })
+    ).toBe(true);
+
+    const afterReady = buildDesktopMachineOptions({
+      reachableMachines,
+      cloudMachines: [readyCloud, errCloud],
+      cloudMachinesById: readyMap,
+      accessByMachineId: new Map(),
+      onlineMachineResources: new Map(),
+      realOnlineMachineIds: new Set<MachineId>([localId, provCloudId]),
+      wakingCloudMachineIds: new Set<MachineId>(),
+      showProjectSharing: false,
+    });
+
+    expect(afterReady.map((item) => item.value)).toEqual([localId, provCloudId]);
+    expect(afterReady[1]).toMatchObject({
+      value: provCloudId,
+      cloud: expect.objectContaining({ displayState: 'awake', provisionStage: null }),
+    });
+    expect(afterReady[1]?.disabled).toBeUndefined();
   });
 });

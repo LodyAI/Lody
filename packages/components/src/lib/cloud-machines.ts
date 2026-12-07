@@ -468,6 +468,94 @@ function isUnsafeRawCloudMachineError(value: string): boolean {
   return false;
 }
 
+export type DesktopMachineOptionItem = {
+  value: MachineId;
+  label: string;
+  disabled?: boolean;
+  isPrivate: boolean;
+  resources?: LodyMachinePresenceResources;
+  cloud: CloudMachineDisplayInfo | null;
+};
+
+export function isPendingCloudMachineReadyForAutoSelect(args: {
+  pendingId: MachineId | null;
+  machines: ReadonlyMap<MachineId, MachineViewMeta>;
+  cloudMachinesById: ReadonlyMap<MachineId, CloudMachineSummary>;
+}): boolean {
+  const { pendingId, machines, cloudMachinesById } = args;
+  if (!pendingId || !machines.has(pendingId)) return false;
+  const cloudMachine = cloudMachinesById.get(pendingId);
+  return !cloudMachine || isReadyCloudMachineLifecycle(cloudMachine.lifecycleState);
+}
+
+export function buildDesktopMachineOptions(args: {
+  reachableMachines: ReadonlyMap<MachineId, MachineViewMeta>;
+  cloudMachines: readonly CloudMachineSummary[];
+  cloudMachinesById: ReadonlyMap<MachineId, CloudMachineSummary>;
+  accessByMachineId: ReadonlyMap<MachineId, { sharedWithTeam: boolean }>;
+  onlineMachineResources: ReadonlyMap<MachineId, LodyMachinePresenceResources>;
+  realOnlineMachineIds: ReadonlySet<MachineId>;
+  wakingCloudMachineIds: ReadonlySet<MachineId>;
+  showProjectSharing: boolean;
+}): DesktopMachineOptionItem[] {
+  const {
+    reachableMachines,
+    cloudMachines,
+    cloudMachinesById,
+    accessByMachineId,
+    onlineMachineResources,
+    realOnlineMachineIds,
+    wakingCloudMachineIds,
+    showProjectSharing,
+  } = args;
+
+  const readyOptions: DesktopMachineOptionItem[] = [];
+  const seenIds = new Set<MachineId>();
+
+  for (const machine of reachableMachines.values()) {
+    const cloudMachine = cloudMachinesById.get(machine.id);
+    if (cloudMachine && !isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)) {
+      continue;
+    }
+    seenIds.add(machine.id);
+    readyOptions.push({
+      value: machine.id,
+      label: machine.name,
+      isPrivate: showProjectSharing && accessByMachineId.get(machine.id)?.sharedWithTeam === false,
+      resources: onlineMachineResources.get(machine.id),
+      cloud: cloudMachine
+        ? buildCloudMachineDisplayInfo({
+            cloudMachine,
+            isRealOnline: realOnlineMachineIds.has(machine.id),
+            isWaking: wakingCloudMachineIds.has(machine.id),
+          })
+        : null,
+    });
+  }
+
+  const provisioningOptions: DesktopMachineOptionItem[] = [];
+  for (const cloudMachine of cloudMachines) {
+    if (!isProvisioningCloudMachineLifecycle(cloudMachine.lifecycleState)) continue;
+    const machineId = cloudMachine.lodyMachineId as MachineId;
+    if (seenIds.has(machineId)) continue;
+    seenIds.add(machineId);
+    provisioningOptions.push({
+      value: machineId,
+      label: cloudMachine.displayName,
+      disabled: true,
+      isPrivate: false,
+      resources: undefined,
+      cloud: buildCloudMachineDisplayInfo({
+        cloudMachine,
+        isRealOnline: false,
+        isWaking: false,
+      }),
+    });
+  }
+
+  return [...readyOptions, ...provisioningOptions];
+}
+
 export type MobileProjectMachineItem = {
   id: MachineId;
   name: string;

@@ -179,10 +179,11 @@ import {
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
   buildCloudMachineDisplayInfo,
+  buildDesktopMachineOptions,
   buildMobileProjectMachines,
   formatCloudMachineDisplayStateLabel,
   formatCloudMachineShapeCompactLabel,
-  isProvisioningCloudMachineLifecycle,
+  isPendingCloudMachineReadyForAutoSelect,
   isReadyCloudMachineLifecycle,
   resolveCloudMachineDisplayState,
   selectWorkspaceCloudMachines,
@@ -2779,10 +2780,18 @@ function WorkspaceChatLanding({
 
   useEffect(() => {
     const pendingId = pendingCloudMachineSelectRef.current;
-    if (!pendingId || !machines.has(pendingId)) return;
+    if (
+      !isPendingCloudMachineReadyForAutoSelect({
+        pendingId,
+        machines,
+        cloudMachinesById,
+      })
+    ) {
+      return;
+    }
     pendingCloudMachineSelectRef.current = null;
-    handleMachineChange(pendingId);
-  }, [handleMachineChange, machines]);
+    handleMachineChange(pendingId!);
+  }, [cloudMachinesById, handleMachineChange, machines]);
 
   const handleMachinePairingOpenChange = useCallback(
     (open: boolean) => {
@@ -4898,54 +4907,29 @@ function WorkspaceChatLanding({
   );
 
   const onlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
-  const desktopMachineOptions = useMemo(() => {
-    const readyOptions = Array.from(reachableMachines.values()).map((machine) => {
-      const cloudMachine = cloudMachinesById.get(machine.id);
-      return {
-        value: machine.id,
-        label: machine.name,
-        isPrivate:
-          showProjectSharing && accessByMachineId.get(machine.id)?.sharedWithTeam === false,
-        resources: onlineMachineResources.get(machine.id),
-        cloud: cloudMachine
-          ? buildCloudMachineDisplayInfo({
-              cloudMachine,
-              isRealOnline: realOnlineMachineIds.has(machine.id),
-              isWaking: wakingCloudMachineIds.has(machine.id),
-            })
-          : null,
-      };
-    });
-    const seenIds = new Set(readyOptions.map((option) => option.value));
-    const provisioningOptions = cloudMachines
-      .filter(
-        (cloudMachine) =>
-          isProvisioningCloudMachineLifecycle(cloudMachine.lifecycleState) &&
-          !seenIds.has(cloudMachine.lodyMachineId as MachineId)
-      )
-      .map((cloudMachine) => ({
-        value: cloudMachine.lodyMachineId as MachineId,
-        label: cloudMachine.displayName,
-        disabled: true,
-        isPrivate: false,
-        resources: undefined,
-        cloud: buildCloudMachineDisplayInfo({
-          cloudMachine,
-          isRealOnline: false,
-          isWaking: false,
-        }),
-      }));
-    return [...readyOptions, ...provisioningOptions];
-  }, [
-    accessByMachineId,
-    cloudMachines,
-    cloudMachinesById,
-    onlineMachineResources,
-    reachableMachines,
-    realOnlineMachineIds,
-    showProjectSharing,
-    wakingCloudMachineIds,
-  ]);
+  const desktopMachineOptions = useMemo(
+    () =>
+      buildDesktopMachineOptions({
+        reachableMachines,
+        cloudMachines,
+        cloudMachinesById,
+        accessByMachineId,
+        onlineMachineResources,
+        realOnlineMachineIds,
+        wakingCloudMachineIds,
+        showProjectSharing,
+      }),
+    [
+      accessByMachineId,
+      cloudMachines,
+      cloudMachinesById,
+      onlineMachineResources,
+      reachableMachines,
+      realOnlineMachineIds,
+      showProjectSharing,
+      wakingCloudMachineIds,
+    ]
+  );
   // An offline selection stays visible and marked rather than reading as unset.
   const desktopSelectedMachineId =
     selectedMachineState === 'offline' ? selectedMachineId : scopedMachineId;

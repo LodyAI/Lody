@@ -243,6 +243,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   fleetMetaSep: { paddingInline: space[1], color: colors.tertiaryLabel },
+  fleetMetaError: { color: colors.destructive },
   fleetMono: { fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: '0.95em' },
   fleetOwner: {
     display: 'flex',
@@ -600,6 +601,13 @@ export function WorkspaceMachineFleetRow({
                   {sep}
                   <span>{formatCloudMachineProvisionStage(cloudDisplay.provisionStage, t)}</span>
                 </>
+              ) : cloudDisplay.displayState === 'error' ? (
+                <>
+                  {sep}
+                  <span {...stylex.props(styles.fleetMetaError)}>
+                    {formatCloudMachineDisplayStateLabel('error', t)}
+                  </span>
+                </>
               ) : null}
               {cloudDisplay.region ? (
                 <>
@@ -675,7 +683,14 @@ export function WorkspaceMachineFleetRow({
             )}
           </Button>
         ) : (
-          <span {...stylex.props(styles.fleetStatusText)}>{statusLabel}</span>
+          <span
+            {...stylex.props(
+              styles.fleetStatusText,
+              cloudDisplay?.displayState === 'error' && styles.fleetMetaError
+            )}
+          >
+            {statusLabel}
+          </span>
         )}
       </div>
 

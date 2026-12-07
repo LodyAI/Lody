@@ -25,6 +25,7 @@ import {
 } from '../src/hooks/use-ensure-cloud-machine-awake';
 import { useWorkspaceCloudMachineProvisionNotifications } from '../src/hooks/use-workspace-cloud-machines';
 import { CloudMachinesBetaPanel } from '../src/components/settings/cloud-machines-beta-panel';
+import { WorkspaceMachineFleetRow } from '../src/components/settings/workspace-machine-accordion';
 import { DesktopMachineMenu } from '../src/components/sessions/desktop-run-config-menu';
 import { toast } from '../src/lib/toast';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
@@ -1064,6 +1065,75 @@ describe('MachineDetailPane Cloud Compute section', () => {
     expect(option!.textContent).toContain('New Cloud Box');
     expect(option!.textContent).toContain('Creating…');
     expect(option!.getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('renders inline Error label and provisioning stage in WorkspaceMachineFleetRow subtitle', async () => {
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <div>
+            <WorkspaceMachineFleetRow
+              meta={{
+                machine: {
+                  ...machine,
+                  id: 'cloud-err' as MachineId,
+                  name: 'Broken Cloud',
+                  hostType: 'cloud',
+                },
+                isOnline: false,
+                isLocal: false,
+                isPrivate: false,
+                owner: null,
+                directoryCount: 0,
+                agentCount: 0,
+                cloudDisplay: {
+                  shape: 'm-4',
+                  region: 'iad',
+                  displayState: 'error',
+                  provisionStage: null,
+                },
+              }}
+              isOwn={false}
+              onOpen={vi.fn()}
+            />
+            <WorkspaceMachineFleetRow
+              meta={{
+                machine: {
+                  ...machine,
+                  id: 'cloud-prov' as MachineId,
+                  name: 'Creating Cloud',
+                  hostType: 'cloud',
+                },
+                isOnline: false,
+                isLocal: false,
+                isPrivate: false,
+                owner: null,
+                directoryCount: 0,
+                agentCount: 0,
+                cloudDisplay: {
+                  shape: 'm-8',
+                  region: 'iad',
+                  displayState: 'provisioning',
+                  provisionStage: 'booting_daemon',
+                },
+              }}
+              isOwn={false}
+              onOpen={vi.fn()}
+            />
+          </div>
+        </Tooltip.Provider>
+      );
+    });
+
+    const errRow = container.querySelector<HTMLElement>('[data-settings-machine-id="cloud-err"]');
+    expect(errRow).not.toBeNull();
+    const errMatches = errRow!.textContent?.match(/Error/g) ?? [];
+    expect(errMatches.length).toBeGreaterThanOrEqual(2);
+
+    const provRow = container.querySelector<HTMLElement>('[data-settings-machine-id="cloud-prov"]');
+    expect(provRow).not.toBeNull();
+    expect(provRow!.textContent).toContain('Starting Lody daemon…');
+    expect(provRow!.textContent).toContain('Creating…');
   });
 });
 
