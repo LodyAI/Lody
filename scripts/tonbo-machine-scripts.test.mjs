@@ -1,0 +1,654 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+const ensureRunningScript = path.join(
+  repoRoot,
+  'docker',
+  'tonbo-machine',
+  'scripts',
+  'lody-cloud-ensure-running'
+);
+const entrypointScript = path.join(
+  repoRoot,
+  'docker',
+  'tonbo-machine',
+  'scripts',
+  'lody-cloud-entrypoint'
+);
+
+function hasRequiredShellTools() {
+  if (process.platform === 'win32') return false;
+  for (const tool of ['bash', 'jq', 'flock']) {
+    try {
+      execFileSync('which', [tool], { stdio: 'ignore' });
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+const skipReason = hasRequiredShellTools()
+  ? false
+  : 'requires POSIX bash, jq, and flock to execute tonbo-machine scripts';
+
+async function createFixture(t, { lodyScript, tokenSecret = null } = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), 'tonbo-machine-scripts-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const binDir = path.join(root, 'bin');
+  const dataDir = path.join(root, 'data');
+  const secretsDir = path.join(root, 'secrets');
+  const stateDir = path.join(root, 'state');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(secretsDir, { recursive: true });
+  await mkdir(stateDir, { recursive: true });
+
+  const lodyBin = path.join(binDir, 'lody');
+  await writeFile(lodyBin, lodyScript, 'utf8');
+  await chmod(lodyBin, 0o755);
+
+  if (tokenSecret !== null) {
+    await writeFile(path.join(secretsDir, 'LODY_CLI_TOKEN'), tokenSecret, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  }
+
+  const baseEnv = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+    HOME: root,
+    LODY_DATA_DIR: dataDir,
+    TONBO_SECRETS_DIR: secretsDir,
+    LODY_TONBO_HOLD_SOCKET: path.join(root, 'missing-hold.sock'),
+    LODY_MACHINE_ID: 'tonbo-test-machine',
+    LODY_MACHINE_NAME: 'tonbo-test-box',
+    LODY_USER_ID: 'user_test_1',
+    LODY_USER_EMAIL: 'test@example.com',
+    LODY_USER_NAME: 'Test User',
+    LODY_READY_POLL_INTERVAL_SECONDS: '0',
+    LODY_READY_MAX_ATTEMPTS: '4',
+    TEST_STATE_DIR: stateDir,
+  };
+
+  return { root, binDir, dataDir, secretsDir, stateDir, baseEnv };
+}
+
+async function runEnsureRunning(env, args = []) {
+  try {
+    const { stdout, stderr } = await execFileAsync(ensureRunningScript, args, { env });
+    return { code: 0, stdout, stderr, json: stdout.trim() ? JSON.parse(stdout.trim()) : null };
+  } catch (error) {
+    const stdout = typeof error.stdout === 'string' ? error.stdout : '';
+    const stderr = typeof error.stderr === 'string' ? error.stderr : '';
+    return {
+      code: typeof error.code === 'number' ? error.code : 1,
+      stdout,
+      stderr,
+      json: stdout.trim() ? JSON.parse(stdout.trim()) : null,
+    };
+  }
+}
+
+async function waitForFile(filePath, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      await stat(filePath);
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  throw new Error(`Timed out waiting for file: ${filePath}`);
+}
+
+function makeFixedPhaseLodyScript(statusBody) {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  "--version")
+    echo "lody 1.2.3"
+    ;;
+  "daemon status")
+    count_file="\${TEST_STATE_DIR}/status-calls"
+    count=0
+    [ -f "\${count_file}" ] && count="$(cat "\${count_file}")"
+    count=$((count + 1))
+    printf '%s' "\${count}" > "\${count_file}"
+    cat <<'EOF'
+${statusBody}
+EOF
+    ;;
+  "daemon start"*)
+    echo "unexpected daemon start" >&2
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`;
+}
+
+test(
+  'unready phases (offline, degraded, starting) never report ok: true',
+  { skip: skipReason },
+  async (t) => {
+    for (const phase of ['offline', 'degraded', 'starting']) {
+      await t.test(`phase ${phase}`, async (t) => {
+        const { baseEnv } = await createFixture(t, {
+          lodyScript: makeFixedPhaseLodyScript(`● Daemon is running
+  PID:          4242
+  Phase:        ${phase}
+  Stage:        ready
+  Connectivity: ${phase === 'offline' ? 'offline' : 'reconnecting'}`),
+        });
+
+        const result = await runEnsureRunning(baseEnv);
+        assert.equal(result.code, 1);
+        assert.equal(result.json.ok, false);
+        assert.equal(result.json.daemon, phase);
+        assert.equal(result.json.machineId, 'tonbo-test-machine');
+        assert.equal(result.json.cliVersion, '1.2.3');
+        assert.equal(result.json.upgraded, false);
+        assert.match(result.json.error, new RegExp(`phase: ${phase}`));
+      });
+    }
+  }
+);
+
+test(
+  'running phase with pending backend auth, connecting backend link, or unhealthy workspace is not ready',
+  { skip: skipReason },
+  async (t) => {
+    await t.test('pending backend auth and connecting link', async (t) => {
+      const { baseEnv } = await createFixture(t, {
+        lodyScript: makeFixedPhaseLodyScript(`● Daemon is running
+  PID:          4242
+  Phase:        running
+  Stage:        ready
+  Connectivity: online
+  Backend Auth: pending
+  Backend Link: connecting (1s)
+  Workspaces:   0`),
+      });
+
+      const result = await runEnsureRunning(baseEnv);
+      assert.equal(result.code, 1);
+      assert.equal(result.json.ok, false);
+      assert.equal(result.json.daemon, 'starting');
+      assert.match(result.json.error, /backendAuth: pending/);
+      assert.match(result.json.error, /backendLink: connecting/);
+    });
+
+    await t.test('unhealthy workspace backend', async (t) => {
+      const { baseEnv } = await createFixture(t, {
+        lodyScript: makeFixedPhaseLodyScript(`● Daemon is running
+  PID:          4242
+  Phase:        running
+  Stage:        ready
+  Connectivity: online
+  Backend Auth: authorized
+  Backend Link: connected
+  Workspaces:   1
+    - Demo [owner]
+      ID: ws_1
+      Backend: reconnecting (2s)`),
+      });
+
+      const result = await runEnsureRunning(baseEnv);
+      assert.equal(result.code, 1);
+      assert.equal(result.json.ok, false);
+      assert.equal(result.json.daemon, 'degraded');
+      assert.match(result.json.error, /workspaceBackend: unhealthy/);
+    });
+  }
+);
+
+test(
+  'fatal phase exits immediately without exhausting poll attempts',
+  { skip: skipReason },
+  async (t) => {
+    const { stateDir, baseEnv } = await createFixture(t, {
+      lodyScript: makeFixedPhaseLodyScript(`● Daemon is running
+  PID:          4242
+  Phase:        fatal
+  Backend Auth: rejected
+  Backend Link: disconnected (1s)`),
+    });
+
+    const result = await runEnsureRunning({ ...baseEnv, LODY_READY_MAX_ATTEMPTS: '20' });
+    assert.equal(result.code, 1);
+    assert.equal(result.json.ok, false);
+    assert.equal(result.json.daemon, 'fatal');
+    assert.match(result.json.error, /phase: fatal/);
+    assert.equal(await readFile(path.join(stateDir, 'status-calls'), 'utf8'), '1');
+  }
+);
+
+test(
+  'cold start waits through starting, offline, and degraded until running with connected backend',
+  { skip: skipReason },
+  async (t) => {
+    const lodyScript = `#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  "--version")
+    echo "lody 1.4.0"
+    ;;
+  "daemon start"*)
+    printf 'started\\n' >> "\${TEST_STATE_DIR}/starts.log"
+    printf '1' > "\${TEST_STATE_DIR}/started"
+    echo "Daemon started (PID 5151)"
+    ;;
+  "daemon status")
+    if [ ! -f "\${TEST_STATE_DIR}/started" ]; then
+      echo "● Daemon is not running"
+      exit 1
+    fi
+    step_file="\${TEST_STATE_DIR}/step"
+    step=0
+    [ -f "\${step_file}" ] && step="$(cat "\${step_file}")"
+    step=$((step + 1))
+    printf '%s' "\${step}" > "\${step_file}"
+    case "\${step}" in
+      1)
+        printf '● Daemon is running\\n  PID:          5151\\n  Phase:        starting\\n  Stage:        fleet-start\\n'
+        ;;
+      2)
+        printf '● Daemon is running\\n  PID:          5151\\n  Phase:        offline\\n  Stage:        ready\\n  Connectivity: offline\\n'
+        ;;
+      3)
+        printf '● Daemon is running\\n  PID:          5151\\n  Phase:        degraded\\n  Stage:        ready\\n  Connectivity: reconnecting\\n'
+        ;;
+      *)
+        printf '\\033[32m● Daemon is running\\033[0m\\n  PID:          5151\\n  Phase:        \\033[32mrunning\\033[0m\\n  Stage:        ready\\n  Connectivity: \\033[32monline\\033[0m\\n  Backend Auth: \\033[32mauthorized\\033[0m\\n  Backend Link: \\033[32mconnected\\033[0m\\n  Workspaces:   1\\n    - Main [owner]\\n      ID: ws_1\\n      Backend: \\033[32mconnected\\033[0m\\n'
+        ;;
+    esac
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`;
+
+    const { stateDir, baseEnv } = await createFixture(t, {
+      lodyScript,
+      tokenSecret: 'lody_secret_should_not_leak',
+    });
+
+    const result = await runEnsureRunning({
+      ...baseEnv,
+      LODY_READY_MAX_ATTEMPTS: '6',
+    });
+    assert.equal(result.code, 0);
+    assert.deepEqual(result.json, {
+      ok: true,
+      daemon: 'started',
+      machineId: 'tonbo-test-machine',
+      cliVersion: '1.4.0',
+      upgraded: false,
+    });
+    assert.equal(result.stdout.includes('lody_secret_should_not_leak'), false);
+    assert.equal(result.stderr.includes('lody_secret_should_not_leak'), false);
+    assert.equal((await readFile(path.join(stateDir, 'starts.log'), 'utf8')).trim(), 'started');
+    assert.equal(await readFile(path.join(stateDir, 'step'), 'utf8'), '4');
+
+    const credsPath = path.join(baseEnv.LODY_DATA_DIR, 'credentials.json');
+    const credsStat = await stat(credsPath);
+    assert.equal(credsStat.mode & 0o777, 0o600);
+    const creds = JSON.parse(await readFile(credsPath, 'utf8'));
+    assert.equal(creds.token, 'lody_secret_should_not_leak');
+    assert.equal(creds.machine.machineId, 'tonbo-test-machine');
+  }
+);
+
+test(
+  'readiness polling releases cloud-lifecycle.lock so concurrent callers and --sync-only do not block',
+  { skip: skipReason },
+  async (t) => {
+    const lodyScript = `#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  "--version")
+    echo "lody 1.5.0"
+    ;;
+  "daemon status")
+    tag="\${CALLER_TAG:-unknown}"
+    count_file="\${TEST_STATE_DIR}/count-\${tag}"
+    count=0
+    [ -f "\${count_file}" ] && count="$(cat "\${count_file}")"
+    count=$((count + 1))
+    printf '%s' "\${count}" > "\${count_file}"
+    printf '1' > "\${TEST_STATE_DIR}/polled-\${tag}-\${count}"
+    if [ -f "\${TEST_STATE_DIR}/ready-gate" ]; then
+      cat <<'EOF'
+● Daemon is running
+  PID:          6161
+  Phase:        running
+  Stage:        ready
+  Connectivity: online
+  Backend Auth: authorized
+  Backend Link: connected
+EOF
+    else
+      cat <<'EOF'
+● Daemon is running
+  PID:          6161
+  Phase:        starting
+  Stage:        fleet-start
+EOF
+    fi
+    ;;
+  "daemon start"*)
+    echo "unexpected daemon start" >&2
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`;
+
+    const { dataDir, stateDir, baseEnv } = await createFixture(t, {
+      lodyScript,
+      tokenSecret: 'lody_concurrent_token',
+    });
+
+    const pollEnv = {
+      ...baseEnv,
+      LODY_READY_POLL_INTERVAL_SECONDS: '0.05',
+      LODY_READY_MAX_ATTEMPTS: '',
+      LODY_READY_TIMEOUT_SECONDS: '10',
+    };
+
+    const callerA = runEnsureRunning({ ...pollEnv, CALLER_TAG: 'a' });
+    await waitForFile(path.join(stateDir, 'polled-a-2'));
+
+    const lockPath = path.join(dataDir, 'cloud-lifecycle.lock');
+    const syncResult = await runEnsureRunning({ ...pollEnv, LODY_SYNC_LOCK_WAIT_SECONDS: '2' }, [
+      '--sync-only',
+    ]);
+    assert.equal(syncResult.code, 0);
+
+    const callerB = runEnsureRunning({ ...pollEnv, CALLER_TAG: 'b' });
+    await waitForFile(path.join(stateDir, 'polled-b-2'));
+
+    await execFileAsync('bash', ['-c', 'exec 9>"$1"; flock -n 9', '_', lockPath], {
+      env: pollEnv,
+    });
+
+    const holdLock = spawn(
+      'bash',
+      [
+        '-c',
+        'exec 9>"$1"; flock 9; touch "$2"; while [ ! -f "$3" ]; do sleep 0.02; done',
+        '_',
+        lockPath,
+        path.join(stateDir, 'lock-held'),
+        path.join(stateDir, 'release-lock'),
+      ],
+      { env: pollEnv }
+    );
+    t.after(() => holdLock.kill('SIGKILL'));
+    await waitForFile(path.join(stateDir, 'lock-held'));
+
+    const syncUnderLifecycleLock = await runEnsureRunning(
+      { ...pollEnv, LODY_SYNC_LOCK_WAIT_SECONDS: '2' },
+      ['--sync-only']
+    );
+    assert.equal(syncUnderLifecycleLock.code, 0);
+
+    await writeFile(path.join(stateDir, 'release-lock'), '1');
+    await new Promise((resolve) => holdLock.once('exit', resolve));
+
+    await writeFile(path.join(stateDir, 'ready-gate'), '1');
+    const [resA, resB] = await Promise.all([callerA, callerB]);
+    assert.equal(resA.code, 0);
+    assert.equal(resB.code, 0);
+    assert.equal(resA.json.ok, true);
+    assert.equal(resA.json.daemon, 'running');
+    assert.equal(resB.json.ok, true);
+    assert.equal(resB.json.daemon, 'running');
+  }
+);
+
+test(
+  'entrypoint and concurrent ensure-running start daemon exactly once without lock thrashing',
+  { skip: skipReason },
+  async (t) => {
+    const lodyScript = `#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  "--version")
+    echo "lody 1.6.0"
+    ;;
+  "daemon start"*)
+    printf 'start\\n' >> "\${TEST_STATE_DIR}/starts.log"
+    sleep 0.15
+    printf '1' > "\${TEST_STATE_DIR}/running"
+    echo "Daemon started (PID 7171)"
+    ;;
+  "daemon stop")
+    rm -f "\${TEST_STATE_DIR}/running"
+    printf 'stop\\n' >> "\${TEST_STATE_DIR}/stops.log"
+    echo "Daemon stopped"
+    ;;
+  "daemon status")
+    if [ ! -f "\${TEST_STATE_DIR}/running" ]; then
+      echo "● Daemon is not running"
+      exit 1
+    fi
+    cat <<'EOF'
+● Daemon is running
+  PID:          7171
+  Phase:        running
+  Stage:        ready
+  Connectivity: online
+  Backend Auth: authorized
+  Backend Link: connected
+EOF
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`;
+
+    const { stateDir, baseEnv } = await createFixture(t, {
+      lodyScript,
+      tokenSecret: 'lody_race_token',
+    });
+
+    const raceEnv = {
+      ...baseEnv,
+      LODY_ENSURE_RUNNING_BIN: ensureRunningScript,
+      LODY_LIFECYCLE_LOCK_POLL_SECONDS: '0.05',
+      LODY_SUPERVISION_INTERVAL_SECONDS: '0.1',
+      LODY_READY_POLL_INTERVAL_SECONDS: '0.05',
+      LODY_READY_MAX_ATTEMPTS: '',
+      LODY_READY_TIMEOUT_SECONDS: '10',
+    };
+
+    const entrypoint = spawn(entrypointScript, [], {
+      env: raceEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    t.after(() => {
+      if (entrypoint.exitCode === null) entrypoint.kill('SIGKILL');
+    });
+
+    const [res1, res2] = await Promise.all([runEnsureRunning(raceEnv), runEnsureRunning(raceEnv)]);
+
+    assert.equal(res1.code, 0);
+    assert.equal(res2.code, 0);
+    assert.equal(res1.json.ok, true);
+    assert.equal(res2.json.ok, true);
+
+    const starts = (await readFile(path.join(stateDir, 'starts.log'), 'utf8'))
+      .trim()
+      .split('\n')
+      .filter(Boolean);
+    assert.equal(starts.length, 1);
+
+    entrypoint.kill('SIGTERM');
+    const exitCode = await new Promise((resolve) => entrypoint.once('exit', resolve));
+    assert.equal(exitCode, 0);
+    assert.equal((await readFile(path.join(stateDir, 'stops.log'), 'utf8')).trim(), 'stop');
+  }
+);
+
+test(
+  'dying running daemon mid-poll falls through to restart once and succeeds',
+  { skip: skipReason },
+  async (t) => {
+    const lodyScript = `#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  "--version")
+    echo "lody 1.7.0"
+    ;;
+  "daemon start"*)
+    printf 'start\\n' >> "\${TEST_STATE_DIR}/starts.log"
+    printf 'restarted' > "\${TEST_STATE_DIR}/mode"
+    echo "Daemon started (PID 8181)"
+    ;;
+  "daemon status")
+    mode="initial"
+    [ -f "\${TEST_STATE_DIR}/mode" ] && mode="$(cat "\${TEST_STATE_DIR}/mode")"
+    if [ "\${mode}" = "restarted" ]; then
+      cat <<'EOF'
+● Daemon is running
+  PID:          8181
+  Phase:        running
+  Stage:        ready
+  Connectivity: online
+  Backend Auth: authorized
+  Backend Link: connected
+EOF
+      exit 0
+    fi
+    calls_file="\${TEST_STATE_DIR}/initial-calls"
+    calls=0
+    [ -f "\${calls_file}" ] && calls="$(cat "\${calls_file}")"
+    calls=$((calls + 1))
+    printf '%s' "\${calls}" > "\${calls_file}"
+    if [ "\${calls}" -eq 1 ]; then
+      cat <<'EOF'
+● Daemon is running
+  PID:          8080
+  Phase:        starting
+EOF
+      exit 0
+    fi
+    echo "● Daemon is not running"
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`;
+
+    const { stateDir, baseEnv } = await createFixture(t, { lodyScript });
+    const result = await runEnsureRunning({ ...baseEnv, LODY_READY_MAX_ATTEMPTS: '4' });
+    assert.equal(result.code, 0);
+    assert.deepEqual(result.json, {
+      ok: true,
+      daemon: 'started',
+      machineId: 'tonbo-test-machine',
+      cliVersion: '1.7.0',
+      upgraded: false,
+    });
+    assert.equal((await readFile(path.join(stateDir, 'starts.log'), 'utf8')).trim(), 'start');
+  }
+);
+
+test(
+  'target CLI version validation and matching version remain backward-compatible',
+  { skip: skipReason },
+  async (t) => {
+    const { baseEnv } = await createFixture(t, {
+      lodyScript: makeFixedPhaseLodyScript(`● Daemon is running
+  PID:          9090
+  Phase:        running`),
+    });
+
+    const invalid = await runEnsureRunning(baseEnv, ['--target-cli-version', 'not-a-semver']);
+    assert.equal(invalid.code, 1);
+    assert.equal(invalid.json.ok, false);
+    assert.equal(invalid.json.error, 'invalid target CLI version');
+
+    const matching = await runEnsureRunning(baseEnv, ['--target-cli-version', '1.2.3']);
+    assert.equal(matching.code, 0);
+    assert.deepEqual(matching.json, {
+      ok: true,
+      daemon: 'running',
+      machineId: 'tonbo-test-machine',
+      cliVersion: '1.2.3',
+      upgraded: false,
+    });
+  }
+);
+
+test(
+  'daemon crash during post-start poll exits early as stopped without burning remaining polls',
+  { skip: skipReason },
+  async (t) => {
+    const lodyScript = `#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  "--version")
+    echo "lody 1.8.0"
+    ;;
+  "daemon start"*)
+    printf '1' > "\${TEST_STATE_DIR}/started"
+    echo "Daemon started (PID 9292)"
+    ;;
+  "daemon status")
+    if [ ! -f "\${TEST_STATE_DIR}/started" ]; then
+      echo "● Daemon is not running"
+      exit 1
+    fi
+    calls_file="\${TEST_STATE_DIR}/post-start-calls"
+    calls=0
+    [ -f "\${calls_file}" ] && calls="$(cat "\${calls_file}")"
+    calls=$((calls + 1))
+    printf '%s' "\${calls}" > "\${calls_file}"
+    if [ "\${calls}" -eq 1 ]; then
+      cat <<'EOF'
+● Daemon is running
+  PID:          9292
+  Phase:        starting
+EOF
+      exit 0
+    fi
+    echo "● Daemon is not running"
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`;
+
+    const { stateDir, baseEnv } = await createFixture(t, { lodyScript });
+    const result = await runEnsureRunning({ ...baseEnv, LODY_READY_MAX_ATTEMPTS: '20' });
+    assert.equal(result.code, 1);
+    assert.equal(result.json.ok, false);
+    assert.equal(result.json.daemon, 'stopped');
+    assert.equal(result.json.error, 'lody daemon failed to become ready');
+    assert.equal(await readFile(path.join(stateDir, 'post-start-calls'), 'utf8'), '2');
+  }
+);
