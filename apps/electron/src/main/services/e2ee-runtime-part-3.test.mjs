@@ -1240,6 +1240,106 @@ void test('signs a schedule declaration over the fingerprint it computes itself'
   )
 })
 
+void test('signs a permissionResponse intent (kind 4) over canonical prompt+outcome and rejects bad inputs', async (t) => {
+  const { permissionResponseSubject } = await import('@lody/shared')
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      const prepared = yield* bind(owner)
+      yield* owner.host.open(workspaceId)
+      const status = yield* owner.host.status(workspaceId)
+      const prompt = {
+        toolCallId: 'tool-perm-1',
+        title: 'Run shell command',
+        kind: 'execute',
+        content: [{ type: 'terminal_command', command: 'echo ok' }],
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' }
+        ]
+      }
+      const input = {
+        targetMachineId: 'fixture-machine',
+        sessionId: 'session-perm-1',
+        requestId: 'req-perm-1',
+        outcome: { outcome: 'selected', optionId: 'allow_once', e2eeIntent: 'ignored-spoof' },
+        prompt
+      }
+      const record = decodeE2eeIntentRecord(
+        yield* owner.host.signPermissionResponse(workspaceId, input)
+      )
+      assert.equal(record.kind, 4)
+      assert.equal(Buffer.from(record.signerDeviceId).toString('hex'), status.deviceId)
+      const genesisRecord = Result.getOrThrow(
+        decodeRecord(new Uint8Array(Buffer.from(prepared.genesisRecordHex, 'hex')))
+      )
+      const signingPublicKey = genesisRecord.body.keyBundle.signingPublicKey
+      const subject = permissionResponseSubject(input)
+      const intent = {
+        ...subject,
+        genesis: Result.getOrThrow(Bytes.genesisHash(Buffer.from(status.genesisHash, 'hex'))),
+        workspaceId,
+        contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+        ledgerPosition: record.ledgerPosition,
+        ledgerHead: Result.getOrThrow(Bytes.recordHash(record.ledgerHead))
+      }
+      assert.equal(
+        Result.isSuccess(verifyExecutionIntent(intent, signingPublicKey, record.signature)),
+        true
+      )
+      assert.equal(
+        Result.isFailure(
+          verifyExecutionIntent(
+            { ...intent, messageId: 'req-perm-2' },
+            signingPublicKey,
+            record.signature
+          )
+        ),
+        true
+      )
+      const swappedSubject = permissionResponseSubject({
+        ...input,
+        prompt: {
+          ...prompt,
+          options: [
+            { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+            { optionId: 'reject_once', name: 'Allow once', kind: 'allow_once' }
+          ]
+        }
+      })
+      assert.equal(
+        Result.isFailure(
+          verifyExecutionIntent(
+            {
+              ...intent,
+              ...swappedSubject,
+              contentDigest: Buffer.from(swappedSubject.contentDigest, 'hex')
+            },
+            signingPublicKey,
+            record.signature
+          )
+        ),
+        true
+      )
+      const refusedOutcome = yield* Effect.result(
+        owner.host.signPermissionResponse(workspaceId, {
+          ...input,
+          outcome: { outcome: 'unknown' }
+        })
+      )
+      assert.equal(refusedOutcome.failure.code, 'invalid-input')
+      const refusedMissingPrompt = yield* Effect.result(
+        owner.host.signPermissionResponse(workspaceId, {
+          ...input,
+          prompt: undefined
+        })
+      )
+      assert.equal(refusedMissingPrompt.failure.code, 'invalid-input')
+    })
+  )
+})
+
 void test('passive cache state never opens workspace custody or changes sibling entries', async (t) => {
   const directory = await fixture(t)
   await execute(

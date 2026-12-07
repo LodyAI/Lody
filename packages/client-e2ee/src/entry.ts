@@ -835,6 +835,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       // Encrypted schedules saved from this host carry its own signed declaration.
       signScheduleDeclaration: (id, ...args) => call(id, 'signScheduleDeclaration', [id, ...args]),
       signForkClaimResolution: (id, ...args) => call(id, 'signForkClaimResolution', [id, ...args]),
+      signPermissionResponse: (id, ...args) => call(id, 'signPermissionResponse', [id, ...args]),
       acceptDispatchResponse: (id, ...args) => call(id, 'acceptDispatchResponse', [id, ...args]),
       prepareFeatureRpc: (id, ...args) => call(id, 'prepareFeatureRpc', [id, ...args]),
       // Machine sharing is the shared host every Web/mobile runtime carries; the facade

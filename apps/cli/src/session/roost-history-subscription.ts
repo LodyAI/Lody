@@ -7,6 +7,7 @@ import {
   type SessionHistoryReadResponse,
   type SessionHistorySubscription,
 } from '@lody/shared';
+import { jsonStringifyRoostSafe } from '@lody/shared/session-data';
 
 export async function publishRoostHistorySubscription(options: {
   subscription: Extract<SessionHistorySubscription, { action: 'open' }>;
@@ -64,7 +65,8 @@ export async function publishRoostHistorySubscription(options: {
         changes.success &&
         changes.data.state === 'ready' &&
         changes.data.bodies &&
-        Buffer.byteLength(JSON.stringify(response)) <= SESSION_HISTORY_SUBSCRIPTION_MAX_DELTA_BYTES
+        Buffer.byteLength(jsonStringifyRoostSafe(response)) <=
+          SESSION_HISTORY_SUBSCRIPTION_MAX_DELTA_BYTES
           ? {
               delta: {
                 baseCheckpoint: checkpoint,

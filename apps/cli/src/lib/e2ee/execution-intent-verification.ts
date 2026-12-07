@@ -28,7 +28,10 @@ type LedgerDevice = {
 };
 type LedgerState = {
   readonly devices: ReadonlyMap<string, LedgerDevice>;
-  readonly members: ReadonlyMap<string, { readonly userId: { toBytes(): Uint8Array } }>;
+  readonly members: ReadonlyMap<
+    string,
+    { readonly userId: { toBytes(): Uint8Array }; readonly role?: string }
+  >;
 };
 type OpenedDispatch = {
   readonly args: { sessionId: string; userTurnId: string };
@@ -146,7 +149,11 @@ export function makeVerifiedExecutionIntent(options: {
       } else return undefined;
       if (record === undefined) return refused('e2ee_signature_missing');
       const decoded = decodeE2eeIntentRecord(record);
-      if (!decoded || decoded.kind === E2EE_INTENT_KIND.scheduleDeclaration)
+      if (
+        !decoded ||
+        (decoded.kind !== E2EE_INTENT_KIND.memberInput &&
+          decoded.kind !== E2EE_INTENT_KIND.machineInput)
+      )
         return refused('e2ee_signature_invalid');
       const digest = turnExecutionDigest(content);
       if (!digest) return refused('e2ee_signature_invalid');
@@ -252,4 +259,110 @@ export function makeVerifiedExecutionIntent(options: {
         ...(derivedFrom?.success ? { derivedFrom: derivedFrom.data } : {}),
       };
     });
+}
+
+export function scoreEncryptedUserPrimaryContent(input: {
+  readonly state: LedgerState;
+  readonly genesis: Bytes.GenesisHash;
+  readonly workspaceId: string;
+  readonly targetMachineId: string;
+  readonly sessionId: string;
+  readonly businessId: string;
+  readonly content: Record<string, unknown>;
+  readonly selfDevice?: string;
+  readonly isAuthorizedSigner?: (signerTransportKey: string) => boolean;
+}): 0 | 1 | 2 | 3 {
+  try {
+    if (input.content.role !== 'user') return 0;
+    const decoded = decodeE2eeIntentRecord(input.content.e2eeIntent);
+    if (
+      !decoded ||
+      (decoded.kind !== E2EE_INTENT_KIND.memberInput &&
+        decoded.kind !== E2EE_INTENT_KIND.machineInput)
+    ) {
+      return 0;
+    }
+    const digest = turnExecutionDigest({
+      inputConfig: input.content.inputConfig,
+      derivedFrom: input.content.derivedFrom,
+      scheduleRun: input.content.scheduleRun,
+    });
+    if (!digest) return 0;
+    const ledgerHead = Bytes.recordHash(decoded.ledgerHead);
+    if (Result.isFailure(ledgerHead)) return 0;
+    if (Result.isFailure(Bytes.deviceId(decoded.signerDeviceId))) return 0;
+    const device = input.state.devices.get(hex(decoded.signerDeviceId));
+    if (!device || device.kind === 'recovery') return 0;
+    const member = input.state.members.get(hex(device.membershipId.toBytes()));
+    if (!member || member.role === 'guest') return 0;
+    const signerTransportKey = hex(device.keyBundle.transportPublicKey);
+    if (input.content.derivedFrom !== undefined) {
+      if (!derivedFromSchema.safeParse(input.content.derivedFrom).success) return 0;
+      if (device.kind !== 'machine' || device.machineId !== input.targetMachineId) return 0;
+      if (input.selfDevice !== undefined && signerTransportKey !== input.selfDevice) return 0;
+    }
+    if (input.content.scheduleRun !== undefined) {
+      const schedule = ScheduleAuthorizationRequestSchema.extend({
+        turnId: z.literal(input.businessId),
+      }).safeParse(input.content.scheduleRun);
+      if (!schedule.success) return 0;
+    }
+    if (
+      Result.isFailure(
+        verifyExecutionIntent(
+          {
+            kind: decoded.kind,
+            genesis: input.genesis,
+            workspaceId: input.workspaceId,
+            targetMachineId: input.targetMachineId,
+            scope: input.sessionId,
+            messageId: input.businessId,
+            contentDigest: Buffer.from(digest, 'hex'),
+            ledgerPosition: decoded.ledgerPosition,
+            ledgerHead: ledgerHead.success,
+          },
+          device.keyBundle.signingPublicKey,
+          decoded.signature
+        )
+      )
+    ) {
+      return 0;
+    }
+    const selfMachineDevice = input.selfDevice
+      ? deviceByTransportKey(input.state, input.selfDevice)
+      : undefined;
+    const targetMachineDevice =
+      selfMachineDevice && selfMachineDevice.machineId === input.targetMachineId
+        ? selfMachineDevice
+        : [...input.state.devices.values()].find(
+            (candidate) =>
+              candidate.kind === 'machine' && candidate.machineId === input.targetMachineId
+          );
+    if (
+      targetMachineDevice &&
+      hex(device.membershipId.toBytes()) === hex(targetMachineDevice.membershipId.toBytes())
+    ) {
+      return 3;
+    }
+    if (input.isAuthorizedSigner?.(signerTransportKey)) {
+      return 2;
+    }
+    return 1;
+  } catch {
+    return 0;
+  }
+}
+
+export function verifyEncryptedUserPrimaryContent(input: {
+  readonly state: LedgerState;
+  readonly genesis: Bytes.GenesisHash;
+  readonly workspaceId: string;
+  readonly targetMachineId: string;
+  readonly sessionId: string;
+  readonly businessId: string;
+  readonly content: Record<string, unknown>;
+  readonly selfDevice?: string;
+  readonly isAuthorizedSigner?: (signerTransportKey: string) => boolean;
+}): boolean {
+  return scoreEncryptedUserPrimaryContent(input) > 0;
 }

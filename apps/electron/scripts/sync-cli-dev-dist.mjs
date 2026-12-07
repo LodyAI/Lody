@@ -136,7 +136,7 @@ syncBundleFiles(sourceDir, destDir)
 writeCliPackageMetadata()
 
 if (!reuseNative) {
-  stageCliRuntimePackages()
+  await stageCliRuntimePackages()
   installSorbetTargetBinaries({ platform: process.platform, arch: process.arch })
   installEmbeddedSqliteBinding({ platform: process.platform, arch: process.arch })
   installEmbeddedNodePtyBinding({ platform: process.platform, arch: process.arch })
