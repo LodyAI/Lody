@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowLeft, PanelRight, Pin, PinOff } from 'lucide-react';
@@ -160,7 +160,7 @@ const styles = stylex.create({
   },
 });
 
-export function DetachedPanelWindowPortal({
+export const DetachedPanelWindowPortal = memo(function DetachedPanelWindowPortal({
   target,
   title,
   windowTitle,
@@ -237,7 +237,7 @@ export function DetachedPanelWindowPortal({
     </PopupWindowShell>,
     popup.document.body
   );
-}
+});
 
 function DetachedPanelFrame({
   title,

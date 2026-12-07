@@ -147,6 +147,7 @@ import {
   useState,
   type CSSProperties,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { useNativeSideRail } from '../mobile/native-side-rail';
 import * as stylex from '@stylexjs/stylex';
@@ -204,6 +205,7 @@ import {
   reorderSidePanelTabIds,
   SIDE_PANEL_REGISTRY,
   useDetachedPanelWindows,
+  type DetachedPanelWindowEntry,
   type PersistablePanelInstanceKind,
   type SidePanelInstance,
   type SidePanelKind,
@@ -427,6 +429,196 @@ import { SessionChangesSidebar } from './session-changes-sidebar';
 type ViewerOpenDestination =
   | { readonly kind: 'sidebar' }
   | { readonly kind: 'detached'; readonly windowTabId: string };
+
+type DetachedPanelBodyHandlers = {
+  readonly openInThisWindow: (filePath: string, options?: SessionDetailOpenFileOptions) => void;
+  readonly openCanonicalInThisWindow: (filePath: string) => void;
+  readonly openHtmlInThisWindow: (filePath: string) => void;
+  readonly openChangesDiffInThisWindow: (filePath: string, filePaths: string[]) => void;
+  readonly openTurnDiffInThisWindow: (turnId: string, filePath: string) => void;
+};
+
+type DetachedPanelWindowBridge = {
+  openFile: (
+    destination: ViewerOpenDestination,
+    filePath: string,
+    options?: SessionDetailOpenFileOptions
+  ) => void;
+  openChangesDiff: (
+    destination: ViewerOpenDestination,
+    filePath: string,
+    filePaths: string[]
+  ) => void;
+  openTurnDiff: (destination: ViewerOpenDestination, turnId: string, filePath: string) => void;
+  popDrill: (windowTabId: string) => void;
+  dockBack: (tabId: string) => void;
+  renderBody: (
+    entry: DetachedPanelWindowEntry,
+    kind: SidePanelKind,
+    displayedViewerTab: ViewerTab | null,
+    handlers: DetachedPanelBodyHandlers
+  ) => ReactNode;
+};
+
+type DetachedSidePanelItemProps = {
+  entry: DetachedPanelWindowEntry;
+  kind: SidePanelKind;
+  displayedViewerTab: ViewerTab | null;
+  headerTitle: string;
+  windowTitle: string;
+  headerSubtitle?: string;
+  iconKind: SidePanelKind;
+  iconFilePath?: string;
+  iconPending?: boolean;
+  dirty?: boolean;
+  saving?: boolean;
+  conflict?: boolean;
+  hasBack: boolean;
+  moreFilePath: string | null;
+  fileMenuItems?: ReturnType<typeof useSessionFileActions>['menuItems'];
+  contentDeps: readonly unknown[];
+  bridgeRef: RefObject<DetachedPanelWindowBridge | null>;
+};
+
+function areDetachedSidePanelItemPropsEqual(
+  prev: DetachedSidePanelItemProps,
+  next: DetachedSidePanelItemProps
+): boolean {
+  if (
+    prev.entry !== next.entry ||
+    prev.kind !== next.kind ||
+    prev.displayedViewerTab !== next.displayedViewerTab ||
+    prev.headerTitle !== next.headerTitle ||
+    prev.windowTitle !== next.windowTitle ||
+    prev.headerSubtitle !== next.headerSubtitle ||
+    prev.iconKind !== next.iconKind ||
+    prev.iconFilePath !== next.iconFilePath ||
+    prev.iconPending !== next.iconPending ||
+    prev.dirty !== next.dirty ||
+    prev.saving !== next.saving ||
+    prev.conflict !== next.conflict ||
+    prev.hasBack !== next.hasBack ||
+    prev.moreFilePath !== next.moreFilePath ||
+    prev.fileMenuItems !== next.fileMenuItems ||
+    prev.bridgeRef !== next.bridgeRef ||
+    prev.contentDeps.length !== next.contentDeps.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.contentDeps.length; i += 1) {
+    if (!Object.is(prev.contentDeps[i], next.contentDeps[i])) return false;
+  }
+  return true;
+}
+
+const DetachedSidePanelItem = memo(function DetachedSidePanelItem({
+  entry,
+  kind,
+  displayedViewerTab,
+  headerTitle,
+  windowTitle,
+  headerSubtitle,
+  iconKind,
+  iconFilePath,
+  iconPending,
+  dirty,
+  saving,
+  conflict,
+  hasBack,
+  moreFilePath,
+  fileMenuItems,
+  bridgeRef,
+}: DetachedSidePanelItemProps) {
+  const { tabId } = entry;
+  const openInThisWindow = useCallback(
+    (filePath: string, options?: SessionDetailOpenFileOptions) => {
+      bridgeRef.current?.openFile({ kind: 'detached', windowTabId: tabId }, filePath, options);
+    },
+    [bridgeRef, tabId]
+  );
+  const openCanonicalInThisWindow = useCallback(
+    (filePath: string) => {
+      bridgeRef.current?.openFile({ kind: 'detached', windowTabId: tabId }, filePath, {
+        pathKind: 'canonical',
+      });
+    },
+    [bridgeRef, tabId]
+  );
+  const openHtmlInThisWindow = useCallback(
+    (filePath: string) => {
+      bridgeRef.current?.openFile({ kind: 'detached', windowTabId: tabId }, filePath, {
+        pathKind: 'canonical',
+        source: 'html_attachment',
+        previewHtml: true,
+      });
+    },
+    [bridgeRef, tabId]
+  );
+  const openChangesDiffInThisWindow = useCallback(
+    (filePath: string, filePaths: string[]) => {
+      bridgeRef.current?.openChangesDiff(
+        { kind: 'detached', windowTabId: tabId },
+        filePath,
+        filePaths
+      );
+    },
+    [bridgeRef, tabId]
+  );
+  const openTurnDiffInThisWindow = useCallback(
+    (turnId: string, filePath: string) => {
+      bridgeRef.current?.openTurnDiff({ kind: 'detached', windowTabId: tabId }, turnId, filePath);
+    },
+    [bridgeRef, tabId]
+  );
+  const handleBack = useCallback(() => {
+    bridgeRef.current?.popDrill(tabId);
+  }, [bridgeRef, tabId]);
+  const handleDockBack = useCallback(() => {
+    bridgeRef.current?.dockBack(tabId);
+  }, [bridgeRef, tabId]);
+
+  const handlers = useMemo<DetachedPanelBodyHandlers>(
+    () => ({
+      openInThisWindow,
+      openCanonicalInThisWindow,
+      openHtmlInThisWindow,
+      openChangesDiffInThisWindow,
+      openTurnDiffInThisWindow,
+    }),
+    [
+      openCanonicalInThisWindow,
+      openChangesDiffInThisWindow,
+      openHtmlInThisWindow,
+      openInThisWindow,
+      openTurnDiffInThisWindow,
+    ]
+  );
+
+  const body = bridgeRef.current?.renderBody(entry, kind, displayedViewerTab, handlers) ?? null;
+  if (!body) return null;
+
+  return (
+    <DetachedPanelWindowPortal
+      target={entry}
+      title={headerTitle}
+      windowTitle={windowTitle}
+      subtitle={headerSubtitle}
+      icon={<SidePanelTabIcon tab={{ kind: iconKind, filePath: iconFilePath, pending: iconPending }} />}
+      dirty={dirty}
+      saving={saving}
+      conflict={conflict}
+      moreSlot={
+        moreFilePath && fileMenuItems ? (
+          <SessionFileActionsMenu filePath={moreFilePath} items={fileMenuItems} />
+        ) : undefined
+      }
+      onBack={hasBack ? handleBack : undefined}
+      onDockBack={handleDockBack}
+    >
+      {body}
+    </DetachedPanelWindowPortal>
+  );
+}, areDetachedSidePanelItemPropsEqual);
 
 type ViewerTab =
   | {
@@ -8471,95 +8663,173 @@ const SessionDetail = ({
     });
   });
 
+  const detachedPanelBridgeRef = useRef<DetachedPanelWindowBridge | null>(null);
+  detachedPanelBridgeRef.current = {
+    openFile: openFileWithDestination,
+    openChangesDiff: openChangesDiffWithDestination,
+    openTurnDiff: openTurnDiffWithDestination,
+    popDrill: popDetachedDrillTab,
+    dockBack: handleSidePanelTabDockBack,
+    renderBody: (entry, kind, displayedViewerTab, handlers) => {
+      if (displayedViewerTab) {
+        return renderViewerTabContent(
+          displayedViewerTab,
+          stylex.props(detailStyles.rootFill).className,
+          true,
+          { onOpenFile: handlers.openInThisWindow }
+        );
+      }
+      switch (kind) {
+        case 'files':
+          return renderSingletonPanelContent('files', true, {
+            onOpenFile: handlers.openCanonicalInThisWindow,
+          });
+        case 'changes':
+          return renderSingletonPanelContent('changes', true, {
+            onOpenChangesDiff: handlers.openChangesDiffInThisWindow,
+          });
+        case 'pr':
+          return renderSingletonPanelContent('pr', true);
+        case 'browser':
+          return activeBrowserSession && previewAllowed
+            ? renderBrowserSurface(activeBrowserSession, entry.tabId, true, true)
+            : null;
+        case 'ios-simulator':
+        case 'android-emulator':
+          return renderDevicePreviewSurface(kind, entry.tabId, true);
+        case 'session': {
+          const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
+          const sideSession = sideSessionId
+            ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
+            : undefined;
+          if (!sideSession) return null;
+          return (
+            <SessionChatSurface
+              {...getSharedChatSurfaceProps(sideSession, true, true)}
+              onFilePathClick={handlers.openInThisWindow}
+              onOpenHtmlFile={handlers.openHtmlInThisWindow}
+              onFileDiffClick={handlers.openTurnDiffInThisWindow}
+              isChildTab
+            />
+          );
+        }
+        default:
+          return null;
+      }
+    },
+  };
+
   const detachedPanelPortals = detachedPanels.detachedWindows.map((entry) => {
     const tabMeta = allSidePanelTabById.get(entry.tabId);
     const kind = tabMeta?.kind ?? entry.kind;
     const drillStack = detachedDrillStacks[entry.tabId] ?? [];
     const activeDrillTab = drillStack[drillStack.length - 1] ?? null;
-    const detachedDest: ViewerOpenDestination = { kind: 'detached', windowTabId: entry.tabId };
-    const openInThisWindow = (filePath: string, options?: SessionDetailOpenFileOptions) => {
-      openFileWithDestination(detachedDest, filePath, options);
-    };
-
     const displayedViewerTab =
       activeDrillTab ??
       (kind === 'file' || kind === 'diff' || kind === 'attachment'
         ? (viewerTabs.find((candidate) => candidate.id === entry.tabId) ?? null)
         : null);
 
-    let body: ReactNode = null;
-    let moreSlot: ReactNode = null;
-
+    let contentDeps: readonly unknown[];
     if (displayedViewerTab) {
-      body = renderViewerTabContent(
-        displayedViewerTab,
-        stylex.props(detailStyles.rootFill).className,
-        true,
-        { onOpenFile: openInThisWindow }
-      );
-      if (displayedViewerTab.type === 'file') {
-        moreSlot = (
-          <SessionFileActionsMenu
-            filePath={displayedViewerTab.filePath}
-            items={activeSessionFileActions.menuItems}
-          />
-        );
+      if (displayedViewerTab.type === 'attachment') {
+        contentDeps = [displayedViewerTab, activeSession.id];
+      } else if (displayedViewerTab.type === 'file') {
+        contentDeps = [
+          displayedViewerTab,
+          activeSession,
+          viewerTabSaveStates[displayedViewerTab.id],
+          activeSessionFileProvider,
+          activeSessionFileProviderPending,
+          activeSessionFileProviderMessage,
+          activeSessionCodeCollabFiles.role,
+          visualAnnotationReferenceKeysBySession[activeSession.id],
+          closedConversationIds.has(activeSession.id),
+        ];
+      } else {
+        const isBaseDiff = (displayedViewerTab.mode ?? 'conversation') === 'base';
+        const needsFileProvider =
+          isBaseDiff || canOpenHistoricalDiffs || activeSessionFileProviderRequested;
+        contentDeps = [
+          displayedViewerTab,
+          activeSession,
+          workspaceOwnerSession,
+          allChangesScopeSupported,
+          isBaseDiff ? allChangesRefreshToken : resolveTurnFileDiffs(displayedViewerTab.turnId),
+          sessionDiffReady,
+          activeCommentReferenceKeys,
+          needsFileProvider ? activeSessionFileProvider : null,
+          needsFileProvider ? activeSessionFileProviderPending : false,
+        ];
       }
     } else {
       switch (kind) {
         case 'files':
-          body = renderSingletonPanelContent('files', true, {
-            onOpenFile: (filePath) => openInThisWindow(filePath, { pathKind: 'canonical' }),
-          });
+          contentDeps = [
+            activeSession,
+            activeSessionFileProvider,
+            activeSessionFileProviderPending,
+            activeSessionFileProviderMessage,
+            activeSessionFileActions.menuItems,
+            changeFilePaths,
+          ];
           break;
         case 'changes':
-          body = renderSingletonPanelContent('changes', true, {
-            onOpenChangesDiff: (filePath, filePaths) =>
-              openChangesDiffWithDestination(detachedDest, filePath, filePaths),
-          });
+          contentDeps = [
+            changesReady,
+            changesSynced,
+            changesUnavailableMessage,
+            changeEntries,
+            changeFilePaths,
+          ];
           break;
         case 'pr':
-          body = renderSingletonPanelContent('pr', true);
+          contentDeps = [activePrTab, prSessionId, activeSessionTabId];
           break;
-        case 'browser':
-          if (activeBrowserSession && previewAllowed) {
-            body = renderBrowserSurface(activeBrowserSession, entry.tabId, true, true);
-          }
+        case 'browser': {
+          const matchesCandidateRequest =
+            activeBrowserSession &&
+            browserCandidateNavigationRequest?.sessionId === activeBrowserSession.id &&
+            (browserCandidateNavigationRequest.tabId === null ||
+              browserCandidateNavigationRequest.tabId === entry.tabId);
+          contentDeps = [
+            activeBrowserSession,
+            previewAllowed,
+            matchesCandidateRequest ? browserCandidateNavigationRequest.id : 0,
+            activeBrowserSession
+              ? visualAnnotationReferenceKeysBySession[activeBrowserSession.id]
+              : undefined,
+          ];
           break;
+        }
         case 'ios-simulator':
-        case 'android-emulator':
-          body = renderDevicePreviewSurface(kind, entry.tabId, true);
+        case 'android-emulator': {
+          const isIos = kind === 'ios-simulator';
+          contentDeps = [
+            isIos ? activeIosSimulatorSession : activeAndroidEmulatorSession,
+            isIos
+              ? entry.tabId === primaryIosSimulatorTabId
+              : entry.tabId === primaryAndroidEmulatorTabId,
+          ];
           break;
+        }
         case 'session': {
           const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
           const sideSession = sideSessionId
             ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
             : undefined;
-          if (sideSession) {
-            body = (
-              <SessionChatSurface
-                {...getSharedChatSurfaceProps(sideSession, true, true)}
-                onFilePathClick={openInThisWindow}
-                onOpenHtmlFile={(filePath) =>
-                  openInThisWindow(filePath, {
-                    pathKind: 'canonical',
-                    source: 'html_attachment',
-                    previewHtml: true,
-                  })
-                }
-                onFileDiffClick={(turnId, filePath) =>
-                  openTurnDiffWithDestination(detachedDest, turnId, filePath)
-                }
-                isChildTab
-              />
-            );
-          }
+          contentDeps = [
+            sideSession,
+            activeSession,
+            sideSession ? pendingForkSourceByTargetSessionId.get(sideSession.id) : undefined,
+            previewAllowed,
+          ];
           break;
         }
+        default:
+          contentDeps = [];
       }
     }
-
-    if (!body) return null;
 
     const rootLabel = tabMeta?.label ?? entry.tabId;
     const drillSaveState =
@@ -8578,25 +8848,26 @@ const SessionDetail = ({
     );
     const headerSubtitle =
       sessionWindowContextTitle !== headerTitle ? sessionWindowContextTitle : undefined;
-    const iconTab: Pick<SessionSidePanelTabItem, 'kind' | 'filePath' | 'pending'> = activeDrillTab
-      ? {
-          kind: activeDrillTab.type === 'diff' ? 'diff' : 'file',
-          filePath: activeDrillTab.type === 'file' ? activeDrillTab.filePath : undefined,
-        }
-      : {
-          kind,
-          filePath: tabMeta?.filePath,
-          pending: tabMeta?.pending,
-        };
+    const moreFilePath = displayedViewerTab?.type === 'file' ? displayedViewerTab.filePath : null;
 
     return (
-      <DetachedPanelWindowPortal
+      <DetachedSidePanelItem
         key={entry.tabId}
-        target={entry}
-        title={headerTitle}
+        entry={entry}
+        kind={kind}
+        displayedViewerTab={displayedViewerTab}
+        headerTitle={headerTitle}
         windowTitle={windowTitle}
-        subtitle={headerSubtitle}
-        icon={<SidePanelTabIcon tab={iconTab} />}
+        headerSubtitle={headerSubtitle}
+        iconKind={activeDrillTab ? (activeDrillTab.type === 'diff' ? 'diff' : 'file') : kind}
+        iconFilePath={
+          activeDrillTab
+            ? activeDrillTab.type === 'file'
+              ? activeDrillTab.filePath
+              : undefined
+            : tabMeta?.filePath
+        }
+        iconPending={activeDrillTab ? undefined : tabMeta?.pending}
         dirty={activeDrillTab ? drillSaveState?.dirty : tabMeta?.dirty}
         saving={activeDrillTab ? drillSaveState?.saving : tabMeta?.saving}
         conflict={
@@ -8604,12 +8875,12 @@ const SessionDetail = ({
             ? Boolean(drillSaveState?.conflict || drillSaveState?.error)
             : tabMeta?.conflict
         }
-        moreSlot={moreSlot}
-        onBack={activeDrillTab ? () => popDetachedDrillTab(entry.tabId) : undefined}
-        onDockBack={() => handleSidePanelTabDockBack(entry.tabId)}
-      >
-        {body}
-      </DetachedPanelWindowPortal>
+        hasBack={activeDrillTab !== null}
+        moreFilePath={moreFilePath}
+        fileMenuItems={moreFilePath ? activeSessionFileActions.menuItems : undefined}
+        contentDeps={contentDeps}
+        bridgeRef={detachedPanelBridgeRef}
+      />
     );
   });
 

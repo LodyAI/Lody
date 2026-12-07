@@ -626,11 +626,16 @@ function dndPointerScreenPoint(event: {
 type ActiveDragState = {
   tabId: string;
   tab: SessionSidePanelTabItem;
-  clientX: number;
-  clientY: number;
   detachArmed: boolean;
   intent: SidePanelTabDropIntent;
   indicatorRect: { left: number; top: number; height: number } | null;
+};
+
+type CachedDragGeometry = {
+  barRect: { top: number; bottom: number; height: number };
+  groupRect: { left: number; right: number } | null;
+  slots: SidePanelTabSlotSpan[];
+  scrollLeft: number;
 };
 
 type SidePanelTabProps = {
@@ -889,7 +894,18 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   const lastScrolledActiveTabIdRef = useRef<string | null>(null);
   const groupRef = useRef<HTMLDivElement>(null);
   const viewportRef = useHorizontalWheelScroll();
+  const scrollViewportElementRef = useRef<HTMLDivElement | null>(null);
+  const setScrollViewportRef = useCallback(
+    (element: HTMLDivElement | null) => {
+      scrollViewportElementRef.current = element;
+      viewportRef(element);
+    },
+    [viewportRef]
+  );
   const pressStartTimeRef = useRef(0);
+  const dragPointerRef = useRef({ x: 0, y: 0 });
+  const dragGhostRef = useRef<HTMLDivElement | null>(null);
+  const dragGeometryRef = useRef<CachedDragGeometry | null>(null);
   const [drag, setDrag] = useState<ActiveDragState | null>(null);
 
   if (activeTabId === null) {
@@ -954,9 +970,22 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     return spans;
   };
 
+  const captureDragGeometry = (): CachedDragGeometry => {
+    const rawBar = barRef.current?.getBoundingClientRect();
+    const rawGroup = groupRef.current?.getBoundingClientRect();
+    return {
+      barRect: rawBar
+        ? { top: rawBar.top, bottom: rawBar.bottom, height: rawBar.height }
+        : { top: 0, bottom: 40, height: 40 },
+      groupRect: rawGroup ? { left: rawGroup.left, right: rawGroup.right } : null,
+      slots: measureSlots(),
+      scrollLeft: scrollViewportElementRef.current?.scrollLeft ?? 0,
+    };
+  };
+
   const computeDropIndicator = (
     intent: SidePanelTabDropIntent,
-    slots: readonly SidePanelTabSlotSpan[]
+    geometry: CachedDragGeometry
   ): { left: number; top: number; height: number } | null => {
     if (
       !intent ||
@@ -964,9 +993,9 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     ) {
       return null;
     }
+    const { slots, barRect } = geometry;
+    if (slots.length === 0) return null;
     const targetIndex = intent.targetSlotIndex!;
-    const barRect = barRef.current?.getBoundingClientRect();
-    if (!barRect || slots.length === 0) return null;
     let x: number;
     if (targetIndex <= 0) {
       x = slots[0]!.left - 3;
@@ -986,20 +1015,18 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     tab: SessionSidePanelTabItem,
     pointerX: number,
     pointerY: number,
-    detachArmed: boolean
+    detachArmed: boolean,
+    geometry: CachedDragGeometry
   ): {
     intent: SidePanelTabDropIntent;
     indicatorRect: { left: number; top: number; height: number } | null;
   } => {
-    const barRect = barRef.current?.getBoundingClientRect() ?? { top: 0, bottom: 40 };
-    const groupRect = groupRef.current?.getBoundingClientRect() ?? null;
-    const slots = measureSlots();
     const intent = resolveSidePanelDropIntent({
       draggedTabId: tab.id,
       draggedKind: tab.kind,
       pointerX,
       pointerY,
-      barRect: { top: barRect.top, bottom: barRect.bottom },
+      barRect: { top: geometry.barRect.top, bottom: geometry.barRect.bottom },
       viewport: {
         width: typeof window !== 'undefined' ? window.innerWidth : 100_000,
         height: typeof window !== 'undefined' ? window.innerHeight : 100_000,
@@ -1009,13 +1036,22 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
       splitEnabled,
       reorderEnabled,
       split: effectiveSplit,
-      slots,
-      group: groupRect ? { left: groupRect.left, right: groupRect.right } : null,
+      slots: geometry.slots,
+      group: geometry.groupRect,
     });
     return {
       intent,
-      indicatorRect: computeDropIndicator(intent, slots),
+      indicatorRect: computeDropIndicator(intent, geometry),
     };
+  };
+
+  const getActiveDragGeometry = (): CachedDragGeometry => {
+    const currentScrollLeft = scrollViewportElementRef.current?.scrollLeft ?? 0;
+    const cached = dragGeometryRef.current;
+    if (cached && cached.scrollLeft === currentScrollLeft) return cached;
+    const fresh = captureDragGeometry();
+    dragGeometryRef.current = fresh;
+    return fresh;
   };
 
   const sensors = useSensors(
@@ -1034,16 +1070,17 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     const point = dndPointerPoint({ activatorEvent: event.activatorEvent, delta: { x: 0, y: 0 } });
     const clientX = point?.x ?? 0;
     const clientY = point?.y ?? 0;
+    dragPointerRef.current = { x: clientX, y: clientY };
+    const geometry = captureDragGeometry();
+    dragGeometryRef.current = geometry;
     const detachArmed =
       detachEnabled &&
       isDetachableSidePanelKind(tab.kind) &&
       performance.now() - pressStartTimeRef.current >= LONG_PRESS_DETACH_MS;
-    const { intent, indicatorRect } = resolveIntentAt(tab, clientX, clientY, detachArmed);
+    const { intent, indicatorRect } = resolveIntentAt(tab, clientX, clientY, detachArmed, geometry);
     setDrag({
       tabId: tab.id,
       tab,
-      clientX,
-      clientY,
       detachArmed,
       intent,
       indicatorRect,
@@ -1056,15 +1093,18 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     if (!tab) return;
     const point = dndPointerPoint(event);
     if (!point) return;
+    dragPointerRef.current = point;
+    if (dragGhostRef.current) {
+      dragGhostRef.current.style.transform = `translate3d(${Math.round(point.x + 12)}px, ${Math.round(point.y - 16)}px, 0)`;
+    }
     const detachArmed = drag?.tabId === tabId ? drag.detachArmed : false;
-    const { intent, indicatorRect } = resolveIntentAt(tab, point.x, point.y, detachArmed);
+    const geometry = getActiveDragGeometry();
+    const { intent, indicatorRect } = resolveIntentAt(tab, point.x, point.y, detachArmed, geometry);
     setDrag((prev) => {
       if (
         prev &&
         prev.tabId === tab.id &&
         prev.detachArmed === detachArmed &&
-        prev.clientX === point.x &&
-        prev.clientY === point.y &&
         isSameDropIntent(prev.intent, intent)
       ) {
         return prev;
@@ -1072,8 +1112,6 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
       return {
         tabId: tab.id,
         tab,
-        clientX: point.x,
-        clientY: point.y,
         detachArmed,
         intent,
         indicatorRect,
@@ -1085,11 +1123,13 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     const tabId = String(event.active.id);
     const tab = drag?.tabId === tabId ? drag.tab : tabs.find((candidate) => candidate.id === tabId);
     const detachArmed = drag?.tabId === tabId ? drag.detachArmed : false;
+    const geometry = getActiveDragGeometry();
+    dragGeometryRef.current = null;
     setDrag(null);
     if (!tab) return;
     const point = dndPointerPoint(event);
     if (!point) return;
-    const { intent } = resolveIntentAt(tab, point.x, point.y, detachArmed);
+    const { intent } = resolveIntentAt(tab, point.x, point.y, detachArmed, geometry);
     if (!intent) return;
     switch (intent.kind) {
       case 'detach':
@@ -1108,6 +1148,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   };
 
   const handleDragCancel = () => {
+    dragGeometryRef.current = null;
     setDrag(null);
   };
 
@@ -1170,7 +1211,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
       <ScrollArea
         axis="horizontal"
         compact
-        viewportRef={viewportRef}
+        viewportRef={setScrollViewportRef}
         contentStyle={{ minWidth: 0, width: '100%' }}
         className={stylex.props(styles.viewport).className}
         // The strip sits in the window drag region; Electron hands pointer
@@ -1288,13 +1329,14 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
       {drag && typeof document !== 'undefined'
         ? createPortal(
             <div
+              ref={dragGhostRef}
               data-side-panel-drag-ghost=""
               {...stylex.props(
                 styles.dragGhost,
                 dropIntent?.kind === 'detach' && styles.dragGhostDetaching
               )}
               style={{
-                transform: `translate3d(${Math.round(drag.clientX + 12)}px, ${Math.round(drag.clientY - 16)}px, 0)`,
+                transform: `translate3d(${Math.round(dragPointerRef.current.x + 12)}px, ${Math.round(dragPointerRef.current.y - 16)}px, 0)`,
               }}
             >
               <span {...stylex.props(styles.iconSlot)}>

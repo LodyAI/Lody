@@ -51,6 +51,99 @@ function readStyleText(element: HTMLStyleElement): string {
   }
 }
 
+function isStylesheetOrStyleNode(node: Node): boolean {
+  if (node.nodeType !== 1) return false;
+  const element = node as Element;
+  return (
+    element.tagName === 'STYLE' ||
+    (element.tagName === 'LINK' && (element as HTMLLinkElement).rel === 'stylesheet')
+  );
+}
+
+function mutationsTouchStyles(mutations: readonly MutationRecord[]): boolean {
+  for (const mutation of mutations) {
+    if (mutation.type === 'characterData') {
+      if (mutation.target.parentElement?.tagName === 'STYLE') return true;
+      continue;
+    }
+    for (const node of mutation.addedNodes) {
+      if (isStylesheetOrStyleNode(node)) return true;
+    }
+    for (const node of mutation.removedNodes) {
+      if (isStylesheetOrStyleNode(node)) return true;
+    }
+  }
+  return false;
+}
+
+type SourceDocumentMirrorSubscriber = {
+  onAppearance: () => void;
+  onStyles: (styleElements: ReadonlySet<Element>) => void;
+};
+
+type SourceDocumentMirrorHub = {
+  subscribers: Set<SourceDocumentMirrorSubscriber>;
+  disconnect: () => void;
+};
+
+const sourceMirrorHubs = new WeakMap<Document, SourceDocumentMirrorHub>();
+
+function collectDocumentStyles(source: Document): Set<Element> {
+  // Production builds move the entry `<link rel="stylesheet">` to the end
+  // of `<body>` via `vite-boot-shell.ts`, so mirror across the full document.
+  return new Set(source.querySelectorAll('link[rel="stylesheet"], style'));
+}
+
+function subscribeSourceDocumentMirror(
+  source: Document,
+  subscriber: SourceDocumentMirrorSubscriber
+): () => void {
+  let hub = sourceMirrorHubs.get(source);
+  if (!hub) {
+    const subscribers = new Set<SourceDocumentMirrorSubscriber>();
+    const appearanceObserver = new MutationObserver(() => {
+      for (const item of subscribers) item.onAppearance();
+    });
+    appearanceObserver.observe(source.documentElement, { attributes: true });
+    appearanceObserver.observe(source.body, { attributes: true, attributeFilter: ['class'] });
+
+    const notifyStylesIfRelevant = (mutations: MutationRecord[]) => {
+      if (!mutationsTouchStyles(mutations)) return;
+      const styleElements = collectDocumentStyles(source);
+      for (const item of subscribers) item.onStyles(styleElements);
+    };
+    const headStyleObserver = new MutationObserver(notifyStylesIfRelevant);
+    headStyleObserver.observe(source.head, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    const bodyStyleObserver = new MutationObserver(notifyStylesIfRelevant);
+    bodyStyleObserver.observe(source.body, { childList: true });
+
+    hub = {
+      subscribers,
+      disconnect: () => {
+        appearanceObserver.disconnect();
+        headStyleObserver.disconnect();
+        bodyStyleObserver.disconnect();
+      },
+    };
+    sourceMirrorHubs.set(source, hub);
+  }
+
+  hub.subscribers.add(subscriber);
+  return () => {
+    const current = sourceMirrorHubs.get(source);
+    if (!current) return;
+    current.subscribers.delete(subscriber);
+    if (current.subscribers.size === 0) {
+      current.disconnect();
+      sourceMirrorHubs.delete(source);
+    }
+  };
+}
+
 function waitForPopupStylesheets(ownerDocument: Document, timeoutMs = 300): Promise<void> {
   const pending = Array.from(
     ownerDocument.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')
@@ -128,10 +221,7 @@ export function PopupWindowShell({
       ownerDocument.body.style.margin = '0';
     };
     const sheets = new Map<Element, Element>();
-    const mirrorStyles = () => {
-      // Production builds move the entry `<link rel="stylesheet">` to the end
-      // of `<body>` via `vite-boot-shell.ts`, so mirror across the full document.
-      const styleElements = new Set(source.querySelectorAll('link[rel="stylesheet"], style'));
+    const mirrorStyles = (styleElements: ReadonlySet<Element>) => {
       for (const [original, copy] of sheets) {
         if (!styleElements.has(original)) {
           copy.remove();
@@ -159,7 +249,7 @@ export function PopupWindowShell({
     };
     let cancelled = false;
     mirrorAppearance();
-    mirrorStyles();
+    mirrorStyles(collectDocumentStyles(source));
     if (onStylesReadyRef.current) {
       void waitForPopupStylesheets(ownerDocument).then(() => {
         if (!cancelled && !popup.closed) {
@@ -167,22 +257,13 @@ export function PopupWindowShell({
         }
       });
     }
-    const appearanceObserver = new MutationObserver(mirrorAppearance);
-    appearanceObserver.observe(source.documentElement, { attributes: true });
-    appearanceObserver.observe(source.body, { attributes: true, attributeFilter: ['class'] });
-    const headStyleObserver = new MutationObserver(mirrorStyles);
-    headStyleObserver.observe(source.head, {
-      childList: true,
-      subtree: true,
-      characterData: true,
+    const unsubscribe = subscribeSourceDocumentMirror(source, {
+      onAppearance: mirrorAppearance,
+      onStyles: mirrorStyles,
     });
-    const bodyStyleObserver = new MutationObserver(mirrorStyles);
-    bodyStyleObserver.observe(source.body, { childList: true });
     return () => {
       cancelled = true;
-      appearanceObserver.disconnect();
-      headStyleObserver.disconnect();
-      bodyStyleObserver.disconnect();
+      unsubscribe();
     };
   }, [ownerDocument, popup]);
 

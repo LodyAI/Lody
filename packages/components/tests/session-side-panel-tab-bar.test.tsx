@@ -183,6 +183,23 @@ describe('PopupWindowShell stylesheet mirroring', () => {
         (style) => style.textContent
       );
       expect(mirroredStyles).toContain('.drag-header { -webkit-app-region: drag; }');
+
+      // Late style additions in head/body propagate through the shared observer,
+      // while unrelated body portals do not disturb mirrored stylesheets.
+      const unrelatedPortal = document.createElement('div');
+      document.body.appendChild(unrelatedPortal);
+      const lateStyle = document.createElement('style');
+      lateStyle.textContent = '.late-chunk { color: red; }';
+      document.head.appendChild(lateStyle);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const updatedStyles = Array.from(popupDocument.head.querySelectorAll('style')).map(
+        (style) => style.textContent
+      );
+      expect(updatedStyles).toContain('.late-chunk { color: red; }');
+      unrelatedPortal.remove();
+      lateStyle.remove();
     } finally {
       bodyLink.remove();
       headStyle.remove();
