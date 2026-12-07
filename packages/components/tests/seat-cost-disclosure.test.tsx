@@ -222,7 +222,7 @@ it('discloses promotional seat-expansion discount before deadline and reverts im
   }
 });
 
-it('omits the deferred-charge note while seat admission is blocked by an unpaid invoice', async () => {
+it('shows only the concise blocker while seat admission is blocked, and restores full cost disclosure once ready', async () => {
   const basePreview = {
     status: 'billed' as const,
     interval: 'month' as const,
@@ -239,12 +239,20 @@ it('omits the deferred-charge note while seat admission is blocked by an unpaid 
     root.render(
       createElement(SeatCostNotice, {
         preview: { ...basePreview, paymentAction: 'payment_required' },
+        mode: 'approve',
       })
     )
   );
-  expect(container.textContent).toContain('Pay the outstanding invoices in Billing settings');
+  expect(container.textContent).toContain('You have an unpaid invoice.');
+  expect(container.textContent).not.toContain('Invites are free');
   expect(container.textContent).not.toContain('Nothing is charged now');
+  expect(container.textContent).not.toContain('Covers service through');
+  expect(container.textContent).not.toContain('Scheduled collection');
 
-  await act(async () => root.render(createElement(SeatCostNotice, { preview: basePreview })));
+  await act(async () =>
+    root.render(createElement(SeatCostNotice, { preview: basePreview, mode: 'approve' }))
+  );
   expect(container.textContent).toContain('Nothing is charged now');
+  expect(container.textContent).toContain('Covers service through');
+  expect(container.textContent).not.toContain('Invites are free');
 });
