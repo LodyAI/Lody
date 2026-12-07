@@ -62,10 +62,12 @@ import {
 import type { LoroDoc } from 'loro-crdt';
 import { isCloudE2eeMemberRemoved, isCloudE2eeDeviceRevoked } from '../cloud-e2ee-errors';
 import {
+  getSessionRoomId,
   isNativeLoroStreamsWebSocketEnabled,
   isSessionDocRoomId,
   loroStreamsWebSocketOptions,
   type SessionId,
+  type WorkspaceId,
   type LoroStreamsTokenAuth,
 } from '@lody/shared';
 import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
@@ -105,10 +107,12 @@ import {
 } from '@lody/shared/node/native-encrypted-workspace';
 import { decodeEpochStagedGroup } from '@lody/e2ee-core/host';
 import {
+  encryptedRoostHistoryRoom,
   encryptedWorkspaceNamespace,
   encryptedWorkspaceResolver,
   encryptedWorkspaceRoom,
   createWorkspaceEpochTransitionLegacy,
+  type WorkspaceEpochPhase,
   type WorkspaceStreamsContent,
 } from '@lody/shared/workspace-streams-content';
 import { makeCliE2eeCustody, type MachineKeyring } from './custody';
@@ -1696,9 +1700,33 @@ async function openWorkspaceOwned(
   const tokensInUse = new Set<
     Awaited<Effect.Success<ReturnType<NonNullable<CloudE2eePort['createContentTokenProvider']>>>>
   >();
+  const epochReadyListeners = new Set<() => void>();
+  const notifyEpochReady = () => {
+    if (closed || epochReadyListeners.size === 0) return;
+    for (const listener of [...epochReadyListeners]) {
+      try {
+        listener();
+      } catch {}
+    }
+  };
+  let sawPendingKeyOpen = false;
+  let lastEpochPhase: WorkspaceEpochPhase | 'initial-non-ready' = initialStatus.hasCurrentKey
+    ? 'ready'
+    : 'initial-non-ready';
+  let lastReadyEpoch = initialStatus.writeEpoch ?? initialStatus.epoch;
   const epochTransition = createWorkspaceEpochTransitionLegacy({
     ...initialStatus,
-    epoch: initialStatus.writeEpoch ?? initialStatus.epoch,
+    epoch: lastReadyEpoch,
+    onPhase: (phase) => {
+      const previousPhase = lastEpochPhase;
+      lastEpochPhase = phase;
+      const currentEpoch = epochTransition.epoch();
+      if (phase === 'ready' && (previousPhase !== 'ready' || currentEpoch !== lastReadyEpoch)) {
+        lastReadyEpoch = currentEpoch;
+        sawPendingKeyOpen = false;
+        notifyEpochReady();
+      }
+    },
     // Select the epoch a slow key install finished, through a fresh verified read.
     onLateInstallation: () => void refreshInBackground(false),
   });
@@ -1795,7 +1823,10 @@ async function openWorkspaceOwned(
   const contentCatchUp = makeContentLedgerCatchUp({
     isClosed: () => closed,
     keyPending: (epoch, unknownAuthority) =>
-      run(opened.runtime.keyPending(epoch, unknownAuthority)),
+      run(opened.runtime.keyPending(epoch, unknownAuthority)).then((pendingKey) => {
+        if (pendingKey) sawPendingKeyOpen = true;
+        return pendingKey;
+      }),
     catchUp: async () => {
       // Join an older round without extending it; if that round left the current
       // key missing, run at most one follow-up inside this spaced reception.
@@ -1856,6 +1887,74 @@ async function openWorkspaceOwned(
         }
       )
     );
+  const makeProtectedRoomProvider = (
+    descriptor: { readonly resource: string; readonly model: 'loro' | 'flock' | 'roost' },
+    evidenceRoomId?: string
+  ): PayloadProtectionProvider => {
+    const protectedProvider = epochTransition.provider((writeEpoch) => {
+      const getForEpoch = () => {
+        const key = `${descriptor.resource}:${writeEpoch}`;
+        let value = bindings.get(key);
+        if (!value) {
+          value = run(opened.runtime.binding(descriptor.resource, descriptor.model, writeEpoch));
+          bindings.set(key, value);
+          value.catch(() => {
+            if (bindings.get(key) === value) bindings.delete(key);
+          });
+        }
+        return value;
+      };
+      return {
+        maxSealOverheadBytes: 4096,
+        seal: async (input) => run((await getForEpoch()).seal(input)),
+        open: async (input) => {
+          const originalFrame = {
+            ...input,
+            context: { ...input.context },
+            sealed: Uint8Array.from(input.sealed),
+            header: Uint8Array.from(input.header),
+            additionalData: Uint8Array.from(input.additionalData),
+          };
+          const result = await contentCatchUp.openWithCatchUp(
+            descriptor.model,
+            originalFrame,
+            async () => run((await getForEpoch()).openAuthenticated(originalFrame))
+          );
+          if (originalFrame.context.kind === 'update_batch') {
+            if (
+              descriptor.model === 'loro' &&
+              descriptor.resource.startsWith('doc:') &&
+              (isSessionDocRoomId(descriptor.resource.slice(4)) ||
+                getScheduleIdFromRoomId(descriptor.resource.slice(4)))
+            ) {
+              // A remote change to a session or schedule may carry a waiting input.
+              notifyExecutionEvidence(descriptor.resource.slice(4));
+            } else if (descriptor.model === 'roost' && evidenceRoomId) {
+              notifyExecutionEvidence(evidenceRoomId);
+            }
+          }
+          return result.plaintext;
+        },
+      } satisfies PayloadProtectionProvider;
+    });
+    return {
+      ...protectedProvider,
+      seal: async (input) => {
+        // A seal runs inside the SDK save queue. Request recovery without
+        // awaiting it here: the queue must exit before any refresh can finish.
+        if (ledgerBlocked) {
+          retryLedger();
+          throw new Error('e2ee_invalid_ledger');
+        }
+        return protectedProvider.seal(input);
+      },
+    };
+  };
+  const resolveRoostProvider = (sessionId: SessionId): PayloadProtectionProvider =>
+    makeProtectedRoomProvider(
+      encryptedRoostHistoryRoom(options.workspaceId as WorkspaceId, sessionId),
+      getSessionRoomId(sessionId)
+    );
   const content: WorkspaceStreamsContent = {
     mode: 'protected',
     namespace: encryptedWorkspaceNamespace(binding.genesisHash),
@@ -1867,64 +1966,9 @@ async function openWorkspaceOwned(
       minBytesSinceRemoteSnapshot: 1024 * 1024,
       maxBytesSinceRemoteSnapshot: 4 * 1024 * 1024,
     },
-    resolve: encryptedWorkspaceResolver(options.workspaceId, (room) => {
-      const descriptor = encryptedWorkspaceRoom(options.workspaceId, room);
-      const protectedProvider = epochTransition.provider((writeEpoch) => {
-        const getForEpoch = () => {
-          const key = `${descriptor.resource}:${writeEpoch}`;
-          let value = bindings.get(key);
-          if (!value) {
-            value = run(opened.runtime.binding(descriptor.resource, descriptor.model, writeEpoch));
-            bindings.set(key, value);
-            value.catch(() => {
-              if (bindings.get(key) === value) bindings.delete(key);
-            });
-          }
-          return value;
-        };
-        return {
-          maxSealOverheadBytes: 4096,
-          seal: async (input) => run((await getForEpoch()).seal(input)),
-          open: async (input) => {
-            const originalFrame = {
-              ...input,
-              context: { ...input.context },
-              sealed: Uint8Array.from(input.sealed),
-              header: Uint8Array.from(input.header),
-              additionalData: Uint8Array.from(input.additionalData),
-            };
-            const result = await contentCatchUp.openWithCatchUp(
-              descriptor.model,
-              originalFrame,
-              async () => run((await getForEpoch()).openAuthenticated(originalFrame))
-            );
-            if (
-              descriptor.model === 'loro' &&
-              descriptor.resource.startsWith('doc:') &&
-              (isSessionDocRoomId(descriptor.resource.slice(4)) ||
-                getScheduleIdFromRoomId(descriptor.resource.slice(4))) &&
-              originalFrame.context.kind === 'update_batch'
-            ) {
-              // A remote change to a session or schedule may carry a waiting input.
-              notifyExecutionEvidence(descriptor.resource.slice(4));
-            }
-            return result.plaintext;
-          },
-        } satisfies PayloadProtectionProvider;
-      });
-      return {
-        ...protectedProvider,
-        seal: async (input) => {
-          // A seal runs inside the SDK save queue. Request recovery without
-          // awaiting it here: the queue must exit before any refresh can finish.
-          if (ledgerBlocked) {
-            retryLedger();
-            throw new Error('e2ee_invalid_ledger');
-          }
-          return protectedProvider.seal(input);
-        },
-      };
-    }),
+    resolve: encryptedWorkspaceResolver(options.workspaceId, (room) =>
+      makeProtectedRoomProvider(encryptedWorkspaceRoom(options.workspaceId, room))
+    ),
   };
   const createTokenProvider = (rpcOnly?: true) =>
     Effect.gen(function* () {
@@ -2210,6 +2254,13 @@ async function openWorkspaceOwned(
     );
     ledgerRetryTimer.unref?.();
   };
+  const closeNativeEngine = () => {
+    if (!nativeEngine?.handle) return;
+    if (opened.runtime.hasExternalUpgradeHalt()) {
+      void nativeEngine.handle.setHalted(true).catch(() => {});
+    }
+    nativeEngine.handle.close();
+  };
   const startMemberRemoval = (reason: 'member-removed' | 'device-revoked' = 'member-removed') => {
     if (removalReceipt) return;
     memberRemoved = reason === 'member-removed';
@@ -2223,6 +2274,7 @@ async function openWorkspaceOwned(
     clearRefreshRetry();
     clearAuthorityCheck();
     contentCatchUp.close();
+    closeNativeEngine();
     removalRecorded = (async (): Promise<boolean> => {
       if (!memberRemoved && !deviceRevoked) return false;
       const removedStatus = memberRemoved ? await run(opened.runtime.status()) : undefined;
@@ -2285,16 +2337,27 @@ async function openWorkspaceOwned(
             .write()
             .catch((cause: unknown) => nativeFailures.push(cause));
       }
+      let onRemovedFailed = false;
       try {
         // Even a local persistence failure must stop the execution owner.
         await hooks.onRemoved?.(reason, recorded);
       } catch (cause) {
+        onRemovedFailed = true;
         if (!failures.includes(cause)) failures.push(cause);
       }
-      try {
-        await close();
-      } catch (cause) {
-        if (!failures.includes(cause)) failures.push(cause);
+      if (!onRemovedFailed) {
+        try {
+          await close();
+        } catch (cause) {
+          if (!failures.includes(cause)) failures.push(cause);
+        }
+      } else {
+        if (evidenceTimer !== undefined) clearImmediate(evidenceTimer);
+        evidenceTimer = undefined;
+        evidenceListeners.clear();
+        epochReadyListeners.clear();
+        await stopRpc().catch(() => undefined);
+        await epochTransition.close().catch(() => undefined);
       }
       if (failures.length === 0 && deviceRevoked && recorded) {
         try {
@@ -2495,7 +2558,19 @@ async function openWorkspaceOwned(
             });
             if (!transitioned && !closed) waitingForKey = true;
           } else if (requireActivation || pairing) {
+            const beforeReceive = await run(opened.runtime.status());
             await run(opened.runtime.receiveKeys());
+            const afterReceive = await run(opened.runtime.status());
+            if (
+              !closed &&
+              afterReceive.hasCurrentKey &&
+              (!beforeReceive.hasCurrentKey || sawPendingKeyOpen)
+            ) {
+              sawPendingKeyOpen = false;
+              lastEpochPhase = 'ready';
+              lastReadyEpoch = afterReceive.writeEpoch ?? afterReceive.epoch;
+              notifyEpochReady();
+            }
           }
         }
         if (!closed) await nativeEngine?.handle.refresh();
@@ -2592,6 +2667,7 @@ async function openWorkspaceOwned(
     if (evidenceTimer !== undefined) clearImmediate(evidenceTimer);
     evidenceTimer = undefined;
     evidenceListeners.clear();
+    epochReadyListeners.clear();
     opened.executionAuthorization.invalidate();
     opened.authorizedSharedSigners.clear();
     opened.sharing.stop();
@@ -2599,12 +2675,7 @@ async function openWorkspaceOwned(
     clearRefreshRetry();
     clearAuthorityCheck();
     contentCatchUp.close();
-    if (nativeEngine?.handle) {
-      if (opened.runtime.hasExternalUpgradeHalt()) {
-        void nativeEngine.handle.setHalted(true).catch(() => {});
-      }
-      nativeEngine.handle.close();
-    }
+    closeNativeEngine();
     return (closeReceipt ??= (async () => {
       await stopRpc();
       await epochTransition.close();
@@ -3120,6 +3191,13 @@ async function openWorkspaceOwned(
         evidenceListeners.delete(listener);
       };
     },
+    subscribeEpochReady: (listener: () => void) => {
+      if (closed) return () => {};
+      epochReadyListeners.add(listener);
+      return () => {
+        epochReadyListeners.delete(listener);
+      };
+    },
     readMachineSharing: (machineId: string) =>
       opened.sharingRemote
         ? run(opened.sharing.read(machineId, opened.sharingRemote))
@@ -3193,6 +3271,7 @@ async function openWorkspaceOwned(
         signal ?? options.signal
       ) ?? Promise.resolve(),
     content,
+    resolveRoostProvider,
     tokens,
     bucketId: () => {
       if (resolvedBucket) return resolvedBucket;
