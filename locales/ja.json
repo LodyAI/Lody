@@ -7911,5 +7911,10 @@
   "commands.palette.conversationSearch.indexingNewContent": "新しいコンテンツをインデックス中...",
   "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 件のセッションがこのデバイスに未同期です",
   "e2ee.remoteMachine.macVerified": "このペアリングコマンドで検証されました。",
-  "e2ee.remoteMachine.macInvalid": "この接続はこのペアリングコマンドで検証できませんでした。新しいコマンドを作成してもう一度実行してください。"
+  "e2ee.remoteMachine.macInvalid": "この接続はこのペアリングコマンドで検証できませんでした。新しいコマンドを作成してもう一度実行してください。",
+  "settings.plugins.lead": "Lody にバンドルされた内部拡張、そのテーマと共有ワークフロー。",
+  "settings.plugins.themeWindowHelp": "このウィンドウにのみ適用されます。ワークスペースを閉じると元の外観に戻ります。",
+  "workflow.importRow": "レシピを読み込む",
+  "workflow.importRowHelper": "レシピフォルダは、含まれる Role、プロンプトショートカット、Schedule をいずれかのエージェントに追加します。",
+  "workflow.exportRow": "ワークフローを書き出す"
 }
