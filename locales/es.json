@@ -2426,6 +2426,7 @@
   "sessions.usage.monthlySpend": "Gasto mensual",
   "sessions.usage.openWithRemaining": "Abrir detalles de uso, {{percent}}% restante",
   "sessions.usage.openWithUsed": "Abrir detalles de uso, {{percent}}% usado",
+  "sessions.usage.refreshing": "Actualizando uso…",
   "sessions.usage.remainingPercent": "{{percent}}% restante",
   "sessions.usage.title": "Uso",
   "sessions.usage.unavailable": "El proveedor no reportó el uso para este plan",

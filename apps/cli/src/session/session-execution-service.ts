@@ -38,6 +38,10 @@ import {
   isSubscriptionQuotaEligible,
   type MachineProviderRateLimitsRefreshResponse,
 } from '@lody/shared';
+import {
+  PROVIDER_RATE_LIMITS_REFRESH_MACHINE_BUDGET_MS,
+  PROVIDER_RATE_LIMITS_REFRESH_SYNC_TIMEOUT_MS,
+} from '@lody/shared/acp-startup-budget';
 import { ProviderQuotaRefreshCache } from './provider-quota-refresh-cache';
 import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import type { TurnOutcome, TurnOutcomeFact, TurnResultAudience } from '@lody/shared/notifications';
@@ -1602,7 +1606,7 @@ export class SessionExecutionService {
     const fingerprint = JSON.stringify(config);
     response.success = await this.providerQuotaRefresh.run(configId, fingerprint, async () => {
       const revision = this.providerQuotaUpdates.get(configId) ?? 0;
-      const signal = AbortSignal.timeout(45_000);
+      const signal = AbortSignal.timeout(PROVIDER_RATE_LIMITS_REFRESH_MACHINE_BUDGET_MS);
       let codexProfile: ResolvedCodexProfile | undefined;
       if (config.codexAuth) {
         // API-key profiles do not have a subscription quota.
@@ -1660,16 +1664,20 @@ export class SessionExecutionService {
       if (!latest || JSON.stringify(latest) !== fingerprint) return false;
       const unchanged = () =>
         (this.providerQuotaUpdates.get(configId) ?? 0) === revision && !signal.aborted;
-      for (const limit of snapshot.rateLimits) {
-        await this.deps.workspaceDocument.updateRateLimits(
-          this.deps.machineId,
-          configId,
-          config.agentType,
-          limit,
-          unchanged,
-          config
-        );
-      }
+      await this.deps.workspaceDocument.updateRateLimits(
+        this.deps.machineId,
+        configId,
+        config.agentType,
+        snapshot.rateLimits,
+        unchanged,
+        config,
+        {
+          awaitSync: {
+            reason: 'rate-limit-refresh',
+            timeoutMs: PROVIDER_RATE_LIMITS_REFRESH_SYNC_TIMEOUT_MS,
+          },
+        }
+      );
       if (unchanged() && this.automationObservations) {
         await this.automationObservations
           .capacity(
@@ -5220,6 +5228,8 @@ export class SessionExecutionService {
 
   private async finalizeTurn(ctx: FinalizeTurnContext): Promise<void> {
     const { sessionId, sessionDoc, turnId } = ctx;
+    const completedConfigId = ctx.session.getAgentIdentity?.()?.agentConfigId;
+    if (completedConfigId) this.providerQuotaRefresh.invalidate(completedConfigId);
     await this.runTurnFinalizationStage(sessionId, turnId, 'finalizeACPState', () =>
       this.deps.turnFinalization.finalizeACPState(sessionId, turnId, ctx.stopReason)
     );

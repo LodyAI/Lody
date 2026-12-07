@@ -2426,6 +2426,7 @@
   "sessions.usage.monthlySpend": "月間利用額",
   "sessions.usage.openWithRemaining": "使用量の詳細を開く（残り {{percent}}%）",
   "sessions.usage.openWithUsed": "使用量の詳細を開く（{{percent}}% 使用済み）",
+  "sessions.usage.refreshing": "使用量を更新中…",
   "sessions.usage.remainingPercent": "残り {{percent}}%",
   "sessions.usage.title": "使用量",
   "sessions.usage.unavailable": "このプランではプロバイダーから使用量が報告されませんでした",

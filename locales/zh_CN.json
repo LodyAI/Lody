@@ -2491,6 +2491,7 @@
   "sessions.usage.monthlySpend": "本月消费",
   "sessions.usage.openWithRemaining": "打开用量详情，剩余 {{percent}}%",
   "sessions.usage.openWithUsed": "打开用量详情，已使用 {{percent}}%",
+  "sessions.usage.refreshing": "正在刷新额度…",
   "sessions.usage.remainingPercent": "剩余 {{percent}}%",
   "sessions.usage.title": "用量",
   "sessions.usage.unavailable": "服务商未提供此套餐的用量数据",

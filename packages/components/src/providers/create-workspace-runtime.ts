@@ -724,6 +724,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           nativeMeta
         )
       : await LoroRepo.create(repoOptions);
+  const machineFlockRuntime = {
+    repo,
+    workspaceId: deps.workspaceId,
+    engineOwnsMachineFlocks: nativeFlockDocs !== null,
+  };
   // Bound to this replica's immutable account/workspace/content admission.
   // Cloud adapter replacement must not renew its incomplete-recovery budget.
   const incompleteRecoveryScope = {};
@@ -2747,7 +2752,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         success = result?.machineId === machineId && result.configId === configId && result.success;
       }
       if (success && !disposePromise)
-        await resyncMachineFlockRows({ repo, workspaceId }, machineId);
+        await resyncMachineFlockRows(machineFlockRuntime, machineId);
       return success;
     })()
       .catch(() => false)
@@ -3833,7 +3838,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           listAgentConfigs: async (machineId) => {
             const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
             const liveSynced = await waitForActiveMachineFlockRoomSync(
-              { repo, workspaceId },
+              machineFlockRuntime,
               machineId,
               {
                 timeoutMs: STARTUP_FLOCK_ROOM_SYNC_DEADLINE_MS,
@@ -3884,15 +3889,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             if (signal.aborted) return;
             if (
               response.capability &&
-              hasActiveJoinedMachineFlockRoom({ repo, workspaceId }, machineId)
+              hasActiveJoinedMachineFlockRoom(machineFlockRuntime, machineId)
             ) {
-              applyRefreshedCapability({ repo, workspaceId }, machineId, {
+              applyRefreshedCapability(machineFlockRuntime, machineId, {
                 configId: response.configId,
                 value: response.capability,
               });
             } else {
               await resyncMachineFlockRows(
-                { repo, workspaceId },
+                machineFlockRuntime,
                 machineId,
                 response.capability
                   ? {
@@ -7236,7 +7241,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         }
       : {}),
     cloudStreamsEnabled: cloudPlaneEnabled,
-    engineOwnsMachineFlocks: nativeFlockDocs !== null,
+    engineOwnsMachineFlocks: machineFlockRuntime.engineOwnsMachineFlocks,
     nativeEngine: nativeMeta !== null,
     streamsWebSocketEnabled: isLoroStreamsWebSocketEnabled(
       deps.streamsWebSocketEnabled,
