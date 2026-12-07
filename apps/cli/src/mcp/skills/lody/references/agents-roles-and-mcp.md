@@ -34,7 +34,7 @@ An **Agent Config** binds a coding-agent runtime, credentials, environment varia
 
 ### Built-in `lody` MCP server
 
-Every Lody-managed session connects to the built-in `lody` MCP server over loopback (`NO_PROXY` / `no_proxy` is automatically configured so system proxies do not intercept it). To keep context overhead small, Lody publishes a compact 21-tool catalog where batch modes share `lody_session_create` / `lody_session_chat` (`items` / `defaults`) and related operations group under action tools (`lody_catalog`, `lody_session_manage`, `lody_schedule`, `lody_agent_role`, `lody_operation`, `lody_upload`, `lody_simulator_preview`).
+Every Lody-managed session connects to the built-in `lody` MCP server over loopback (`NO_PROXY` / `no_proxy` is automatically configured so system proxies do not intercept it). To keep context overhead small, Lody publishes a compact 23-tool catalog where batch modes share `lody_session_create` / `lody_session_chat` (`items` / `defaults`) and related operations group under action tools (`lody_catalog`, `lody_session_manage`, `lody_schedule`, `lody_agent_role`, `lody_operation`, `lody_upload`, `lody_simulator_preview`, `lody_today`, `lody_today_edit`).
 
 - **Mandatory help rule**: Before calling any `lody_*` MCP tool whose full help is not already in context, call `lody_help({ command: "<tool_name>" })` (or `{ command, action }`) sequentially first — never in parallel with execution.
 
