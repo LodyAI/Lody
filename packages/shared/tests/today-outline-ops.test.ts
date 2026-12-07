@@ -4,7 +4,6 @@ import { openTodayOutline } from '../src/today-outline';
 import {
   addTodayOutlineNodes,
   editTodayOutlineNode,
-  extractAllTodayFragments,
   formatTodayMentionMarkdown,
   hydrateTodayText,
   moveTodayOutlineNodesWithinPage,
@@ -109,7 +108,7 @@ describe('today-outline-ops', () => {
     expect(hits).toHaveLength(2);
     expect(hits[1]!.ancestors.map((a) => a.id)).toEqual([parentId!]);
 
-    const md = serializeTodayOutlineMarkdown(extractAllTodayFragments(outline), (mention) =>
+    const md = serializeTodayOutlineMarkdown(outline.extract(outline.childIds(null)), (mention) =>
       formatTodayMentionMarkdown(mention, {
         workspaceId: 'ws_1',
         unavailable: mention.kind === 'session',
@@ -158,6 +157,11 @@ describe('today-outline-ops', () => {
     });
     expect(edited.mentions).toHaveLength(1);
     expect(edited.text).toContain('\nSecond line');
+
+    // Conflicting before + after on move is rejected.
+    expect(() =>
+      moveTodayOutlineNodesWithinPage(outline, [rootA!], { before: rootB!, after: rootB! })
+    ).toThrow(/at most one/);
 
     // Moving [rootA, childA] under rootB must move rootA once without duplicating childA.
     const moved = moveTodayOutlineNodesWithinPage(outline, [rootA!, childA!], { under: rootB! });

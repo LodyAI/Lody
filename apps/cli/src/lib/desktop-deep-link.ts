@@ -7,7 +7,8 @@
  * exact URL shape in their unit tests).
  */
 
-import { encodeTodayUserId, parseTodayFocus, type TodayDate } from '@lody/shared';
+import { buildTodayLink, type TodayDate, type TodayFocus } from '@lody/shared';
+import { LODY_PROTOCOLS } from '@lody/shared/session-link';
 import { getInstallationProfile } from '@lody/shared/node/installation-profile';
 
 export type OpenLocalProjectDeepLinkInput = {
@@ -39,14 +40,13 @@ export type OpenTodayDeepLinkInput = {
   workspaceId: string;
   userId: string;
   date: TodayDate;
-  focus?: string;
+  focus?: TodayFocus;
 };
 
 export function buildOpenTodayDeepLink(input: OpenTodayDeepLinkInput): string {
-  const base = `${getInstallationProfile().desktopProtocol}://today/${encodeTodayUserId(input.userId)}/${input.date}?workspace=${encodeURIComponent(input.workspaceId)}`;
-  if (!input.focus) return base;
-  if (!parseTodayFocus(input.focus)) {
-    throw new Error(`Invalid Today focus target: ${input.focus}`);
-  }
-  return `${base}&focus=${encodeURIComponent(input.focus)}`;
+  const resourceLink = buildTodayLink(input.workspaceId, input.userId, input.date, input.focus);
+  return resourceLink.replace(
+    `${LODY_PROTOCOLS.resource}://`,
+    `${getInstallationProfile().desktopProtocol}://`
+  );
 }

@@ -346,6 +346,22 @@ export async function listWorkspaceCandidates(
   }));
 }
 
+export function resolveWorkspaceSelectorEnv(selector?: string): string | undefined {
+  return (
+    normalizeCliValue(selector) ??
+    normalizeCliValue(process.env.LODY_WORKSPACE) ??
+    normalizeCliValue(process.env.LODY_WORKSPACE_ID)
+  );
+}
+
+export function parsePositiveIntOption(value: string, optionName: string): number {
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0 || String(parsed) !== value.trim()) {
+    throw new Error(`Invalid ${optionName}: ${value}. Expected a positive integer.`);
+  }
+  return parsed;
+}
+
 export async function resolveWorkspaceOrThrow(
   auth: AuthContext,
   selector?: string,
@@ -356,10 +372,7 @@ export async function resolveWorkspaceOrThrow(
     if (auth !== environment.auth) throw new Error('Session command identity mismatch');
     return selectWorkspaceSummary([environment.workspace], selector);
   }
-  const effectiveSelector =
-    normalizeCliValue(selector) ??
-    normalizeCliValue(process.env.LODY_WORKSPACE) ??
-    normalizeCliValue(process.env.LODY_WORKSPACE_ID);
+  const effectiveSelector = resolveWorkspaceSelectorEnv(selector);
   // A daemon command is bound to the daemon's workspace, whose access the daemon
   // already tracks; enumerating every workspace of the login adds only a
   // network dependency.

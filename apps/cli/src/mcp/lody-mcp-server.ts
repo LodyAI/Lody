@@ -5796,14 +5796,29 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     }
   );
 
+  const withMcpWorkspace = async <T>(
+    loggerName: string,
+    fn: (input: {
+      ctx: ReturnType<typeof getSessionContext>;
+      source: Awaited<ReturnType<typeof resolveInvokingTurnSource>>;
+      auth: ReturnType<typeof getCliAuthContextOrThrow>;
+      workspace: Awaited<ReturnType<typeof resolveWorkspaceOrThrow>>;
+      manager: LoroDocumentManager;
+    }) => Promise<T>
+  ): Promise<T> => {
+    const ctx = getSessionContext();
+    const source = await resolveInvokingTurnSource();
+    const auth = getCliAuthContextOrThrow('mcp');
+    const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
+    return withWorkspaceManager(auth, workspace, loggerName, (manager) =>
+      fn({ ctx, source, auth, workspace, manager })
+    );
+  };
+
   registerAgentRoleTools(
     registerSessionTool,
-    async (command) => {
-      const ctx = getSessionContext();
-      const source = await resolveInvokingTurnSource();
-      const auth = getCliAuthContextOrThrow('mcp');
-      const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-      return withWorkspaceManager(auth, workspace, 'agent-role-proposal', async (manager) =>
+    (command) =>
+      withMcpWorkspace('agent-role-proposal', ({ ctx, source, auth, workspace, manager }) =>
         proposeAgentRole({
           manager,
           workspaceId: workspace.id as WorkspaceId,
@@ -5824,35 +5839,24 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
               throw new Error('Agent configuration does not belong to the selected machine');
           },
         })
-      );
-    },
+      ),
     mcpErrorResult
   );
 
-  const runTodayMcpContext: RunTodayMcpContext = async (fn) => {
-    const ctx = getSessionContext();
-    const source = await resolveInvokingTurnSource();
-    const auth = getCliAuthContextOrThrow('mcp');
-    const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-    const localOnly = !!getSessionCommandEnvironment();
-    return await withWorkspaceManager(auth, workspace, 'mcp-today', async (manager) =>
+  const runTodayMcpContext: RunTodayMcpContext = (fn) =>
+    withMcpWorkspace('mcp-today', ({ source, workspace, manager }) =>
       fn({
         manager,
         workspace,
         requesterUserId: source.userId,
-        offline: localOnly,
+        offline: !!getSessionCommandEnvironment(),
         origin: 'mcp:today',
       })
     );
-  };
 
   const catalogActions = {
-    ...discoveryCatalogActions(async (read) => {
-      const ctx = getSessionContext();
-      const source = await resolveInvokingTurnSource();
-      const auth = getCliAuthContextOrThrow('mcp');
-      const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-      return withWorkspaceManager(auth, workspace, 'mcp-discovery', async (manager) =>
+    ...discoveryCatalogActions((read) =>
+      withMcpWorkspace('mcp-discovery', async ({ ctx, source, auth, workspace, manager }) =>
         read(
           await createResourceDiscovery({
             manager,
@@ -5863,11 +5867,11 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
             turnMentions: createSessionTurnMentionLookup(manager, ctx.sessionId, source.id),
           })
         )
-      );
-    }),
+      )
+    ),
     // Schedule reads use the schedule command client from this process, as before.
     schedules: scheduleCatalogAction(scheduleDeps),
-    members: createTodayMembersCatalogAction(runTodayMcpContext),
+    members: createTodayMembersCatalogAction(runTodayMcpContext, mcpErrorResult),
   };
   registerSessionTool(
     CATALOG_TOOL_NAME,
@@ -5885,7 +5889,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     (input) => runToolAction(catalogActions, input)
   );
 
-  const todayReadActions = createTodayReadActions(runTodayMcpContext);
+  const todayReadActions = createTodayReadActions(runTodayMcpContext, mcpErrorResult);
   registerSessionTool(
     TODAY_TOOL_NAME,
     {
@@ -5900,7 +5904,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     (input) => runToolAction(todayReadActions, input)
   );
 
-  const todayEditActions = createTodayEditActions(runTodayMcpContext);
+  const todayEditActions = createTodayEditActions(runTodayMcpContext, mcpErrorResult);
   registerSessionTool(
     TODAY_EDIT_TOOL_NAME,
     {

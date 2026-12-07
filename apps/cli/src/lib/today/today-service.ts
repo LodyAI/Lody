@@ -1,14 +1,13 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import type { LoroDoc } from 'loro-crdt';
 import {
+  TODAY_DOC_PREFIX,
   addTodayOutlineNodes,
-  buildTodayNodeLink,
+  buildTodayLink,
   editTodayOutlineNode,
   encodeTodayUserId,
-  extractAllTodayFragments,
   formatTodayMentionMarkdown,
-  getSessionRoomId,
+  getServerNow,
   getTodayDocId,
   isLoroRepoDocDeleted,
   moveTodayOutlineNodesWithinPage,
@@ -22,6 +21,9 @@ import {
   resolveTodayDateRange,
   searchTodayOutlineNodes,
   serializeTodayOutlineMarkdown,
+  statusViewTier,
+  statusViewUnread,
+  summarizeTodayOutlineNodes,
   updateTodayOutlineTodos,
   type MachineId,
   type SessionId,
@@ -29,11 +31,14 @@ import {
   type TodayCliTodoFilter,
   type TodayCliTodoMode,
   type TodayDate,
+  type TodayDocId,
   type TodayMention,
   type TodayMentionTarget,
   type TodayNodeId,
   type TodayNodeSummary,
+  type TodayOutline,
   type TodaySearchHit,
+  type TodayTimeZone,
   type TodayTodoState,
 } from '@lody/shared';
 import { buildSessionLink, parseTodayLink } from '@lody/shared/session-link';
@@ -58,10 +63,17 @@ export type TodayServiceContext = {
   origin?: string;
 };
 
+declare const TODAY_WRITE_AUTHORIZED: unique symbol;
+
+/** Branded capability token proving workspace write-role authorization was checked. */
+export type WritableTodayContext = TodayServiceContext & {
+  readonly [TODAY_WRITE_AUTHORIZED]: true;
+};
+
 export type TodayResolvedMention =
   | {
       kind: 'session';
-      id: string;
+      id: SessionId;
       accessible: true;
       title: string;
       status?: 'archived' | 'done' | 'later' | 'unread';
@@ -69,7 +81,7 @@ export type TodayResolvedMention =
     }
   | {
       kind: 'session';
-      id: string;
+      id: SessionId;
       accessible: false;
       link: string;
     }
@@ -80,14 +92,15 @@ export type TodayResolvedMention =
       link: string;
     }
   | {
-      kind: string;
+      kind: 'unsupported';
+      mentionKind: string;
       id: string;
       link: string;
     };
 
 export type TodayOutputNode = {
   id: TodayNodeId;
-  docId: string;
+  docId: TodayDocId;
   workspaceId: string;
   userId: string;
   date: TodayDate;
@@ -109,7 +122,7 @@ export type TodaySearchOutputHit = TodayOutputNode & {
 export type TodayListEntry = {
   userId: string;
   date: TodayDate;
-  docId: string;
+  docId: TodayDocId;
   link: string;
 };
 
@@ -119,18 +132,30 @@ export type TodayTargetRef = {
   nodeId: TodayNodeId;
 };
 
+export type WorkspaceMemberRecord = {
+  userId: string;
+  name?: string;
+  email?: string;
+  isCurrentUser: boolean;
+  todayPageCount: number;
+  latestTodayDate?: TodayDate;
+};
+
 const TODAY_SYNC_CONCURRENCY = 4;
 const READ_ONLY_WORKSPACE_ROLES = new Set(['guest', 'viewer', 'read_only', 'readonly']);
+// v1 fail-closed visibility bound: without a machine/project visibility index in one-shot CLI,
+// only sessions authored by `requesterUserId` or bundle-imported sessions resolve their titles.
+const EMPTY_MACHINE_IDS: ReadonlySet<MachineId> = new Set();
+const EMPTY_PROJECT_KEYS: ReadonlySet<string> = new Set();
 
-export function assertTodayWriteAuthorized(
-  workspace: Pick<WorkspaceSummary, 'id' | 'role' | 'contentMode'>
-): void {
-  const role = workspace.role?.trim().toLowerCase();
+export function authorizeTodayWrite(ctx: TodayServiceContext): WritableTodayContext {
+  const role = ctx.workspace.role?.trim().toLowerCase();
   if (role && READ_ONLY_WORKSPACE_ROLES.has(role)) {
     throw new Error(
-      `Read-only workspace role "${workspace.role}" cannot edit Today notes in workspace ${workspace.id}.`
+      `Read-only workspace role "${ctx.workspace.role}" cannot edit Today notes in workspace ${ctx.workspace.id}.`
     );
   }
+  return ctx as WritableTodayContext;
 }
 
 export function resolveTodayTargetRef(
@@ -152,8 +177,8 @@ export function resolveTodayTargetRef(
     }
     return {
       userId: parsed.userId,
-      date: parsed.date as TodayDate,
-      nodeId: parsed.focus as TodayNodeId,
+      date: parsed.date,
+      nodeId: parsed.focus,
     };
   }
   const focus = parseTodayFocus(trimmed);
@@ -165,20 +190,38 @@ export function resolveTodayTargetRef(
   return {
     userId: defaults.userId,
     date: defaults.date,
-    nodeId: focus as TodayNodeId,
+    nodeId: focus,
   };
 }
 
 function derivePersistentSessionStatus(
-  meta: SessionMeta
+  meta: SessionMeta,
+  nowMs: number
 ): 'archived' | 'done' | 'later' | 'unread' | undefined {
   if (meta.isArchived) return 'archived';
-  if (meta.settledAt) return 'done';
-  if (meta.snoozedUntil && meta.snoozedUntil > Date.now()) return 'later';
+  const tier = statusViewTier(
+    {
+      isWaitingPermission: false,
+      isWorking: false,
+      activityAt: meta.lastMessageAt ?? null,
+      snoozedUntil: meta.snoozedUntil ?? null,
+      settledAt: meta.settledAt ?? null,
+      focusRestoredAt: meta.focusRestoredAt ?? null,
+    },
+    nowMs
+  );
+  if (tier === 'later') return 'later';
+  if (tier === 'settled') return 'done';
   if (
-    meta.lastMessageAt &&
-    (!meta.lastReadAt || meta.lastMessageAt > meta.lastReadAt) &&
-    !meta.openedBySessionId
+    !meta.openedBySessionId &&
+    statusViewUnread(
+      {
+        lastMessageAt: meta.lastMessageAt ?? null,
+        lastReadAt: meta.lastReadAt ?? null,
+        snoozedUntil: meta.snoozedUntil ?? null,
+      },
+      nowMs
+    )
   ) {
     return 'unread';
   }
@@ -193,35 +236,33 @@ type SessionResolver = {
 async function createSessionResolver(ctx: TodayServiceContext): Promise<SessionResolver> {
   const aliveSessions = await listAliveSessionMetas(ctx.manager);
   const byId = new Map<string, SessionMeta>();
-  const visibleMachineIds = new Set<MachineId>();
-  const visibleLocalProjectKeys = new Set<string>();
-  const ownedMachineIds = new Set<MachineId>();
-
   for (const entry of aliveSessions) {
     byId.set(entry.meta.id, entry.meta);
   }
+  const nowMs = getServerNow();
 
   const resolveMention = (mention: TodayMentionTarget): TodayResolvedMention => {
     if (mention.kind === 'session') {
-      const link = buildSessionLink({ sessionId: mention.id, workspaceId: ctx.workspace.id });
-      const meta = byId.get(mention.id);
+      const sessionId = mention.id as SessionId;
+      const link = buildSessionLink({ sessionId, workspaceId: ctx.workspace.id });
+      const meta = byId.get(sessionId);
       if (
         !meta ||
-        resolveSessionVisibilityState(meta, visibleMachineIds, visibleLocalProjectKeys, {
+        resolveSessionVisibilityState(meta, EMPTY_MACHINE_IDS, EMPTY_PROJECT_KEYS, {
           currentUserId: ctx.requesterUserId,
-          ownedMachineIds,
+          ownedMachineIds: EMPTY_MACHINE_IDS,
           sessionsById: byId,
           workspaceId: ctx.workspace.id,
         }) !== 'visible'
       ) {
-        return { kind: 'session', id: mention.id, accessible: false, link };
+        return { kind: 'session', id: sessionId, accessible: false, link };
       }
-      const status = derivePersistentSessionStatus(meta);
+      const status = derivePersistentSessionStatus(meta, nowMs);
       return {
         kind: 'session',
-        id: mention.id,
+        id: sessionId,
         accessible: true,
-        title: meta.title?.trim() || mention.id,
+        title: meta.title?.trim() || sessionId,
         ...(status ? { status } : {}),
         link,
       };
@@ -234,7 +275,8 @@ async function createSessionResolver(ctx: TodayServiceContext): Promise<SessionR
       };
     }
     return {
-      kind: mention.kind,
+      kind: 'unsupported',
+      mentionKind: mention.kind,
       id: mention.id,
       link: `lody://mention/${encodeURIComponent(mention.kind)}/${encodeURIComponent(mention.id)}`,
     };
@@ -242,7 +284,7 @@ async function createSessionResolver(ctx: TodayServiceContext): Promise<SessionR
 
   const formatMention = (mention: TodayMentionTarget): string => {
     const resolved = resolveMention(mention);
-    if (resolved.kind === 'session' && 'accessible' in resolved) {
+    if (resolved.kind === 'session') {
       if (!resolved.accessible) {
         return formatTodayMentionMarkdown(mention, {
           workspaceId: ctx.workspace.id,
@@ -257,7 +299,7 @@ async function createSessionResolver(ctx: TodayServiceContext): Promise<SessionR
     }
     return formatTodayMentionMarkdown(mention, {
       workspaceId: ctx.workspace.id,
-      title: resolved.kind === 'member' && 'name' in resolved ? resolved.name : undefined,
+      title: resolved.kind === 'member' ? resolved.name : undefined,
     });
   };
 
@@ -270,7 +312,7 @@ function mapTodoToCli(todo: TodayTodoState | undefined): TodayCliTodoFilter | un
 
 function toOutputNode(
   summary: TodayNodeSummary,
-  meta: { workspaceId: string; userId: string; date: TodayDate; docId: string },
+  page: { workspaceId: string; userId: string; date: TodayDate; docId: TodayDocId },
   resolver: SessionResolver
 ): TodayOutputNode {
   const mentions = summary.mentions
@@ -278,11 +320,11 @@ function toOutputNode(
     .map((m) => resolver.resolveMention(m));
   return {
     id: summary.id,
-    docId: meta.docId,
-    workspaceId: meta.workspaceId,
-    userId: meta.userId,
-    date: meta.date,
-    link: buildTodayNodeLink(meta.workspaceId, meta.userId, meta.date, summary.id),
+    docId: page.docId,
+    workspaceId: page.workspaceId,
+    userId: page.userId,
+    date: page.date,
+    link: buildTodayLink(page.workspaceId, page.userId, page.date, summary.id),
     parentId: summary.parentId,
     depth: summary.depth,
     ...(summary.todo ? { todo: mapTodoToCli(summary.todo) } : {}),
@@ -296,143 +338,266 @@ function toOutputNode(
 
 async function isTodayPageRegistered(
   manager: LoroDocumentManager,
-  docId: string
+  docId: TodayDocId
 ): Promise<boolean> {
-  const record = await manager.repo.getDocMeta(docId);
-  return Boolean(record && !isLoroRepoDocDeleted(record));
+  const meta = await manager.repo.getDocMeta(docId);
+  return meta != null && !isLoroRepoDocDeleted(meta);
 }
 
 async function syncMetaIfOnline(ctx: TodayServiceContext, reason: string): Promise<void> {
-  if (ctx.offline !== true) {
-    await syncWorkspaceMetaForRead(ctx.manager, reason);
-  }
+  if (ctx.offline) return;
+  await syncWorkspaceMetaForRead(ctx.manager, reason);
 }
 
-async function openExistingTodayOutline(
+/**
+ * Open an already-registered Today outline for reading (strictly side-effect free:
+ * returns `null` if unregistered without calling `openPersistedDoc` or `upsertDocMeta`).
+ */
+async function withExistingTodayOutline<T>(
   ctx: TodayServiceContext,
-  docId: string,
-  reason: string
-): Promise<{
-  outline: ReturnType<typeof openTodayOutline>;
-  dispose: () => void;
-} | null> {
-  if (!(await isTodayPageRegistered(ctx.manager, docId))) {
-    return null;
-  }
-  if (ctx.offline !== true) {
+  docId: TodayDocId,
+  reason: string,
+  fn: (outline: TodayOutline) => Promise<T> | T
+): Promise<T | null> {
+  if (!(await isTodayPageRegistered(ctx.manager, docId))) return null;
+  if (!ctx.offline) {
     await syncDocForRead(ctx.manager, docId, reason, { retainLoadedDocs: false });
   }
-  const handle = await ctx.manager.repo.openPersistedDoc(docId);
-  const outline = openTodayOutline(handle.doc as LoroDoc, { origin: ctx.origin ?? 'cli:today' });
-  return { outline, dispose: () => outline.dispose() };
+  const { doc } = await ctx.manager.repo.openPersistedDoc(docId);
+  const outline = openTodayOutline(doc, { origin: ctx.origin ?? 'cli:today' });
+  try {
+    return await fn(outline);
+  } finally {
+    outline.dispose();
+  }
 }
 
 async function commitTodayWrite(
-  ctx: TodayServiceContext,
-  page: { docId: string; userId: string; date: TodayDate },
+  writeCtx: WritableTodayContext,
+  page: { docId: TodayDocId; userId: string; date: TodayDate },
   wasRegistered: boolean,
   isEmpty: boolean,
   reason: string
-): Promise<{ registered: boolean; sync: TodaySyncState }> {
-  let registered = wasRegistered;
+): Promise<{ sync: TodaySyncState }> {
   if (!wasRegistered && !isEmpty) {
-    await ctx.manager.repo.upsertDocMeta(page.docId, {
+    await writeCtx.manager.repo.upsertDocMeta(page.docId, {
       userId: page.userId,
       date: page.date,
-    } as Parameters<LoroDocumentManager['repo']['upsertDocMeta']>[1]);
-    registered = true;
+    });
   }
-  await ctx.manager.repo.flush();
-
-  if (ctx.offline === true) {
-    return { registered, sync: 'offline' };
+  await writeCtx.manager.repo.flush();
+  if (writeCtx.offline) {
+    return { sync: 'offline' };
   }
   try {
-    await ctx.manager.syncDocOrThrow(page.docId, {
-      reason: `${reason}:doc`,
-      retainLoadedDocs: false,
-    });
-    if (!wasRegistered && registered) {
-      await ctx.manager.syncMetaOrThrow({ reason: `${reason}:meta` });
+    await writeCtx.manager.syncDocOrThrow(page.docId, { reason, retainLoadedDocs: false });
+    if (!wasRegistered && !isEmpty) {
+      await writeCtx.manager.syncMetaOrThrow({ reason: `${reason}:meta` });
     }
-    return { registered, sync: 'synced' };
+    return { sync: 'synced' };
   } catch {
-    return { registered, sync: 'pending' };
+    return { sync: 'pending' };
   }
 }
 
-/** List registered Today pages (meta-flock scan only unless `nonEmpty: true`). */
+/**
+ * Single write-transaction boundary for Today pages:
+ * enforces `WritableTodayContext`, pre-syncs existing pages with `:prewrite`,
+ * guarantees `outline.dispose()` in `finally`, and commits/flushes only when `mutated`.
+ */
+async function withWritableTodayPage<T>(
+  writeCtx: WritableTodayContext,
+  page: { userId: string; date: TodayDate },
+  options: { allowCreate: boolean; reason: string },
+  fn: (
+    outline: TodayOutline,
+    docId: TodayDocId
+  ) => Promise<{ value: T; mutated: boolean }> | { value: T; mutated: boolean }
+): Promise<{ value: T; docId: TodayDocId; sync: TodaySyncState } | null> {
+  const docId = getTodayDocId(page.userId, page.date);
+  const wasRegistered = await isTodayPageRegistered(writeCtx.manager, docId);
+  if (!wasRegistered && !options.allowCreate) return null;
+  if (wasRegistered && !writeCtx.offline) {
+    await syncDocForRead(writeCtx.manager, docId, `${options.reason}:prewrite`, {
+      retainLoadedDocs: false,
+    });
+  }
+  const { doc } = await writeCtx.manager.repo.openPersistedDoc(docId);
+  const outline = openTodayOutline(doc, { origin: writeCtx.origin ?? 'cli:today' });
+  try {
+    const { value, mutated } = await fn(outline, docId);
+    if (!mutated) {
+      return { value, docId, sync: writeCtx.offline ? 'offline' : 'synced' };
+    }
+    const { sync } = await commitTodayWrite(
+      writeCtx,
+      { docId, userId: page.userId, date: page.date },
+      wasRegistered,
+      outline.getSnapshot().isEmpty,
+      options.reason
+    );
+    return { value, docId, sync };
+  } finally {
+    outline.dispose();
+  }
+}
+
+function mergeSyncStates(left: TodaySyncState, right: TodaySyncState): TodaySyncState {
+  if (left === 'pending' || right === 'pending') return 'pending';
+  if (left === 'offline' || right === 'offline') return 'offline';
+  return 'synced';
+}
+
+function groupTodayTargetsByPage(
+  refs: readonly string[],
+  defaults: { workspaceId: string; userId: string; date: TodayDate }
+): Map<TodayDocId, { userId: string; date: TodayDate; nodeIds: TodayNodeId[] }> {
+  const grouped = new Map<
+    TodayDocId,
+    { userId: string; date: TodayDate; nodeIds: TodayNodeId[] }
+  >();
+  for (const rawRef of refs) {
+    const target = resolveTodayTargetRef(rawRef, defaults);
+    const docId = getTodayDocId(target.userId, target.date);
+    const existing = grouped.get(docId);
+    if (existing) existing.nodeIds.push(target.nodeId);
+    else grouped.set(docId, { userId: target.userId, date: target.date, nodeIds: [target.nodeId] });
+  }
+  return grouped;
+}
+
+/** Collect known workspace members from current login + alive Today & Session metas. */
+export async function collectWorkspaceMembersFromManager(args: {
+  manager: Parameters<typeof listAliveSessionMetas>[0];
+  currentUserId: string;
+  currentUserName?: string;
+  currentUserEmail?: string;
+}): Promise<WorkspaceMemberRecord[]> {
+  const byUser = new Map<string, WorkspaceMemberRecord>();
+  const ensure = (userId: string): WorkspaceMemberRecord => {
+    let existing = byUser.get(userId);
+    if (!existing) {
+      const isCurrentUser = userId === args.currentUserId;
+      existing = {
+        userId,
+        ...(isCurrentUser && args.currentUserName ? { name: args.currentUserName } : {}),
+        ...(isCurrentUser && args.currentUserEmail ? { email: args.currentUserEmail } : {}),
+        isCurrentUser,
+        todayPageCount: 0,
+      };
+      byUser.set(userId, existing);
+    }
+    return existing;
+  };
+
+  ensure(args.currentUserId);
+
+  const roomIds = await listAliveRoomIds(args.manager, (roomId) =>
+    roomId.startsWith(TODAY_DOC_PREFIX)
+  );
+  for (const roomId of roomIds) {
+    const parsed = parseTodayDocId(roomId);
+    if (!parsed) continue;
+    const entry = ensure(parsed.userId);
+    entry.todayPageCount += 1;
+    if (!entry.latestTodayDate || parsed.date > entry.latestTodayDate) {
+      entry.latestTodayDate = parsed.date;
+    }
+  }
+
+  const sessions = await listAliveSessionMetas(args.manager);
+  for (const entry of sessions) {
+    const userId = entry.meta.userId?.trim();
+    if (userId) ensure(userId);
+  }
+
+  return [...byUser.values()].sort((left, right) => {
+    if (left.isCurrentUser !== right.isCurrentUser) return left.isCurrentUser ? -1 : 1;
+    return left.userId.localeCompare(right.userId);
+  });
+}
+
+/** List registered Today pages in Workspace Meta (read-only, never creates pages). */
 export async function listTodayPages(
   ctx: TodayServiceContext,
   options: {
+    date?: string;
     member?: string;
     allMembers?: boolean;
     last?: string;
     from?: string;
     to?: string;
-    timeZone?: string;
     nonEmpty?: boolean;
+    timeZone?: string;
   } = {}
-): Promise<{ entries: TodayListEntry[]; timeZone: string }> {
+): Promise<{ entries: TodayListEntry[]; timeZone: TodayTimeZone }> {
+  if (options.date && (options.last || options.from || options.to)) {
+    throw new Error('Pass either a single date or --last/--from/--to, not both.');
+  }
   await syncMetaIfOnline(ctx, `today.list:${ctx.workspace.id}`);
-  const range = resolveTodayDateRange({
-    last: options.last,
-    from: options.from,
-    to: options.to,
-    timeZone: options.timeZone,
-  });
+  let from: TodayDate | undefined;
+  let to: TodayDate | undefined;
+  let timeZone: TodayTimeZone;
+  if (options.date) {
+    const single = resolveTodayDateInput(options.date, { timeZone: options.timeZone });
+    from = single.date;
+    to = single.date;
+    timeZone = single.timeZone;
+  } else {
+    const range = resolveTodayDateRange({
+      last: options.last,
+      from: options.from,
+      to: options.to,
+      timeZone: options.timeZone,
+    });
+    from = range.from;
+    to = range.to;
+    timeZone = range.timeZone;
+  }
+
   const targetUser = options.allMembers ? undefined : options.member?.trim() || ctx.requesterUserId;
-  const roomIds = await listAliveRoomIds(ctx.manager, (roomId) => roomId.startsWith('today-'));
+  const roomIds = await listAliveRoomIds(ctx.manager, (roomId) =>
+    roomId.startsWith(TODAY_DOC_PREFIX)
+  );
 
   const entries: TodayListEntry[] = [];
   for (const roomId of roomIds) {
     const parsed = parseTodayDocId(roomId);
     if (!parsed) continue;
-    if (targetUser !== undefined && parsed.userId !== targetUser) continue;
-    if (range.from && parsed.date < range.from) continue;
-    if (range.to && parsed.date > range.to) continue;
+    if (targetUser && parsed.userId !== targetUser) continue;
+    if (from && parsed.date < from) continue;
+    if (to && parsed.date > to) continue;
+    const docId = getTodayDocId(parsed.userId, parsed.date);
     entries.push({
       userId: parsed.userId,
       date: parsed.date,
-      docId: roomId,
-      link: buildTodayNodeLink(ctx.workspace.id, parsed.userId, parsed.date),
+      docId,
+      link: buildTodayLink(ctx.workspace.id, parsed.userId, parsed.date),
     });
   }
 
   entries.sort((left, right) => {
-    const dateCmp = right.date.localeCompare(left.date);
-    if (dateCmp !== 0) return dateCmp;
+    if (left.date !== right.date) return right.date.localeCompare(left.date);
     return left.userId.localeCompare(right.userId);
   });
 
   if (!options.nonEmpty) {
-    return { entries, timeZone: range.timeZone };
+    return { entries, timeZone };
   }
 
-  const nonEmptyEntries: TodayListEntry[] = [];
-  await mapWithConcurrency(entries, TODAY_SYNC_CONCURRENCY, async (entry) => {
-    const opened = await openExistingTodayOutline(
+  const checked = await mapWithConcurrency(entries, TODAY_SYNC_CONCURRENCY, async (entry) => {
+    const nonEmpty = await withExistingTodayOutline(
       ctx,
       entry.docId,
-      `today.list.check:${entry.docId}`
+      `today.list:${entry.docId}`,
+      (outline) => !outline.getSnapshot().isEmpty
     );
-    if (!opened) return;
-    try {
-      if (!opened.outline.getSnapshot().isEmpty) {
-        nonEmptyEntries.push(entry);
-      }
-    } finally {
-      opened.dispose();
-    }
+    return nonEmpty ? entry : null;
   });
-  nonEmptyEntries.sort((left, right) => {
-    const dateCmp = right.date.localeCompare(left.date);
-    return dateCmp !== 0 ? dateCmp : left.userId.localeCompare(right.userId);
-  });
-  return { entries: nonEmptyEntries, timeZone: range.timeZone };
+  return { entries: checked.filter((entry): entry is TodayListEntry => entry !== null), timeZone };
 }
 
-/** Read one Today page with bounded depth/limit over `getAllNodes()`. */
+/** Read a single Today page (bounded by depth/limit unless `all: true`; read-pure on empty days). */
 export async function readTodayPage(
   ctx: TodayServiceContext,
   options: {
@@ -448,15 +613,15 @@ export async function readTodayPage(
   workspaceId: string;
   userId: string;
   date: TodayDate;
-  timeZone: string;
-  docId: string;
+  timeZone: TodayTimeZone;
+  docId: TodayDocId;
   link: string;
   exists: boolean;
-  synced: boolean;
   totalNodes: number;
   returnedNodes: number;
   truncated: boolean;
   nodes: TodayOutputNode[];
+  markdown: string;
 }> {
   await syncMetaIfOnline(ctx, `today.read:${ctx.workspace.id}`);
   const { date: defaultDate, timeZone } = resolveTodayDateInput(options.date, {
@@ -467,20 +632,57 @@ export async function readTodayPage(
   let underNodeId: TodayNodeId | undefined;
 
   if (options.under) {
-    const resolved = resolveTodayTargetRef(options.under, {
+    const target = resolveTodayTargetRef(options.under, {
       workspaceId: ctx.workspace.id,
       userId,
       date,
     });
-    userId = resolved.userId;
-    date = resolved.date;
-    underNodeId = resolved.nodeId;
+    userId = target.userId;
+    date = target.date;
+    underNodeId = target.nodeId;
   }
 
   const docId = getTodayDocId(userId, date);
-  const link = buildTodayNodeLink(ctx.workspace.id, userId, date, underNodeId);
-  const opened = await openExistingTodayOutline(ctx, docId, `today.read:${docId}`);
-  if (!opened) {
+  const link = buildTodayLink(ctx.workspace.id, userId, date, underNodeId);
+  const result = await withExistingTodayOutline(
+    ctx,
+    docId,
+    `today.read:${docId}`,
+    async (outline) => {
+      const resolver = await createSessionResolver(ctx);
+      const read = readTodayOutlineNodes(outline, {
+        under: underNodeId,
+        depth: options.depth,
+        limit: options.limit,
+        all: options.all,
+      });
+      const nodes = read.nodes.map((node) =>
+        toOutputNode(node, { workspaceId: ctx.workspace.id, userId, date, docId }, resolver)
+      );
+      const markdown = nodes
+        .map((node) => {
+          const indent = '  '.repeat(node.depth);
+          const marker = node.todo ? (node.todo === 'done' ? '[x] ' : '[ ] ') : '';
+          const foldedHint =
+            node.descendantCount > 0 &&
+            options.all !== true &&
+            node.depth + 1 >= (options.depth ?? 3)
+              ? ` (${node.descendantCount} nested)`
+              : '';
+          return `${indent}- ${marker}${node.text.replace(/\n/g, `\n${indent}  `)}${foldedHint}  [${node.id}]`;
+        })
+        .join('\n');
+      return {
+        totalNodes: read.totalNodes,
+        returnedNodes: read.returnedNodes,
+        truncated: read.truncated,
+        nodes,
+        markdown,
+      };
+    }
+  );
+
+  if (!result) {
     return {
       workspaceId: ctx.workspace.id,
       userId,
@@ -489,44 +691,27 @@ export async function readTodayPage(
       docId,
       link,
       exists: false,
-      synced: ctx.offline !== true,
       totalNodes: 0,
       returnedNodes: 0,
       truncated: false,
       nodes: [],
+      markdown: '',
     };
   }
 
-  try {
-    const resolver = await createSessionResolver(ctx);
-    const result = readTodayOutlineNodes(opened.outline, {
-      under: underNodeId,
-      depth: options.depth,
-      limit: options.limit,
-      all: options.all,
-    });
-    return {
-      workspaceId: ctx.workspace.id,
-      userId,
-      date,
-      timeZone,
-      docId,
-      link,
-      exists: true,
-      synced: ctx.offline !== true,
-      totalNodes: result.totalNodes,
-      returnedNodes: result.returnedNodes,
-      truncated: result.truncated,
-      nodes: result.nodes.map((node) =>
-        toOutputNode(node, { workspaceId: ctx.workspace.id, userId, date, docId }, resolver)
-      ),
-    };
-  } finally {
-    opened.dispose();
-  }
+  return {
+    workspaceId: ctx.workspace.id,
+    userId,
+    date,
+    timeZone,
+    docId,
+    link,
+    exists: true,
+    ...result,
+  };
 }
 
-/** Search across Today pages by optional query and/or todo status (`open` | `done`). */
+/** Search Today pages by optional query and/or todo filter (defaults to last 30d). */
 export async function searchTodayPages(
   ctx: TodayServiceContext,
   options: {
@@ -541,74 +726,70 @@ export async function searchTodayPages(
     limit?: number;
     timeZone?: string;
   } = {}
-): Promise<{ hits: TodaySearchOutputHit[]; timeZone: string }> {
-  const maxHits = options.limit ?? 50;
-  let pages: TodayListEntry[];
-  let timeZone: string;
-
-  if (options.date) {
-    await syncMetaIfOnline(ctx, `today.search:${ctx.workspace.id}`);
-    const resolved = resolveTodayDateInput(options.date, { timeZone: options.timeZone });
-    timeZone = resolved.timeZone;
-    const listed = await listTodayPages(ctx, {
-      member: options.member,
-      allMembers: options.allMembers,
-      from: resolved.date,
-      to: resolved.date,
-      timeZone,
-    });
-    pages = listed.entries;
-  } else {
-    const listed = await listTodayPages(ctx, {
-      member: options.member,
-      allMembers: options.allMembers,
-      last: options.last ?? (!options.from && !options.to ? '30d' : undefined),
-      from: options.from,
-      to: options.to,
-      timeZone: options.timeZone,
-    });
-    pages = listed.entries;
-    timeZone = listed.timeZone;
-  }
+): Promise<{
+  hits: TodaySearchOutputHit[];
+  scannedPages: number;
+  truncated: boolean;
+  timeZone: TodayTimeZone;
+}> {
+  const { entries, timeZone } = await listTodayPages(ctx, {
+    date: options.date,
+    member: options.member,
+    allMembers: options.allMembers,
+    last: !options.date && !options.from && !options.to ? (options.last ?? '30d') : options.last,
+    from: options.from,
+    to: options.to,
+    timeZone: options.timeZone,
+  });
 
   const resolver = await createSessionResolver(ctx);
+  const limit = options.limit ?? 50;
   const hits: TodaySearchOutputHit[] = [];
+  let truncated = false;
 
-  for (const page of pages) {
-    if (hits.length >= maxHits) break;
-    const opened = await openExistingTodayOutline(ctx, page.docId, `today.search:${page.docId}`);
-    if (!opened) continue;
-    try {
-      const pageHits: TodaySearchHit[] = searchTodayOutlineNodes(opened.outline, {
-        query: options.query,
-        todo: options.todo,
-        limit: maxHits - hits.length,
-        formatMention: resolver.formatMention,
-      });
-      for (const hit of pageHits) {
-        hits.push({
-          ...toOutputNode(
-            hit,
-            {
-              workspaceId: ctx.workspace.id,
-              userId: page.userId,
-              date: page.date,
-              docId: page.docId,
-            },
-            resolver
-          ),
-          ancestors: hit.ancestors,
-        });
+  for (const entry of entries) {
+    if (hits.length >= limit) {
+      truncated = true;
+      break;
+    }
+    const pageHits = await withExistingTodayOutline(
+      ctx,
+      entry.docId,
+      `today.search:${entry.docId}`,
+      (outline) =>
+        searchTodayOutlineNodes(outline, {
+          query: options.query,
+          todo: options.todo,
+          formatMention: resolver.formatMention,
+          limit: limit - hits.length + 1,
+        })
+    );
+    if (!pageHits) continue;
+    for (const hit of pageHits) {
+      if (hits.length >= limit) {
+        truncated = true;
+        break;
       }
-    } finally {
-      opened.dispose();
+      hits.push({
+        ...toOutputNode(
+          hit as TodaySearchHit,
+          {
+            workspaceId: ctx.workspace.id,
+            userId: entry.userId,
+            date: entry.date,
+            docId: entry.docId,
+          },
+          resolver
+        ),
+        ancestors: hit.ancestors,
+      });
     }
   }
 
-  return { hits, timeZone };
+  return { hits, scannedPages: entries.length, truncated, timeZone };
 }
 
-/** Add one node or an `--outline` subtree to a Today page. */
+/** Add one node (default) or an indented outline (`outline: true`) to a Today page. */
 export async function addToTodayPage(
   ctx: TodayServiceContext,
   input: {
@@ -627,74 +808,69 @@ export async function addToTodayPage(
   workspaceId: string;
   userId: string;
   date: TodayDate;
-  timeZone: string;
-  docId: string;
+  timeZone: TodayTimeZone;
+  docId: TodayDocId;
   createdIds: TodayNodeId[];
   createdLinks: string[];
   sync: TodaySyncState;
 }> {
-  assertTodayWriteAuthorized(ctx.workspace);
-  await syncMetaIfOnline(ctx, `today.add:${ctx.workspace.id}`);
+  const writeCtx = authorizeTodayWrite(ctx);
+  await syncMetaIfOnline(writeCtx, `today.add:${writeCtx.workspace.id}:prewrite`);
   const { date: defaultDate, timeZone } = resolveTodayDateInput(input.date, {
     timeZone: input.timeZone,
   });
-  let userId = input.member?.trim() || ctx.requesterUserId;
+  let userId = input.member?.trim() || writeCtx.requesterUserId;
   let date = defaultDate;
+  let pageLockedByAnchor = false;
 
   const resolveOptionalRef = (raw?: string): TodayNodeId | undefined => {
     if (!raw) return undefined;
-    const resolved = resolveTodayTargetRef(raw, {
-      workspaceId: ctx.workspace.id,
-      userId,
-      date,
-    });
-    userId = resolved.userId;
-    date = resolved.date;
-    return resolved.nodeId;
+    const target = resolveTodayTargetRef(raw, { workspaceId: writeCtx.workspace.id, userId, date });
+    if (pageLockedByAnchor && (target.userId !== userId || target.date !== date)) {
+      throw new Error(
+        `Conflicting Today pages across anchor references (${userId}/${date} vs ${target.userId}/${target.date}).`
+      );
+    }
+    userId = target.userId;
+    date = target.date;
+    pageLockedByAnchor = true;
+    return target.nodeId;
   };
 
-  const underId = resolveOptionalRef(input.under);
-  const beforeId = resolveOptionalRef(input.before);
-  const afterId = resolveOptionalRef(input.after);
+  const under = resolveOptionalRef(input.under);
+  const before = resolveOptionalRef(input.before);
+  const after = resolveOptionalRef(input.after);
 
-  const docId = getTodayDocId(userId, date);
-  const wasRegistered = await isTodayPageRegistered(ctx.manager, docId);
-  if (wasRegistered && ctx.offline !== true) {
-    await syncDocForRead(ctx.manager, docId, `today.add:${docId}`, { retainLoadedDocs: false });
-  }
-  const handle = await ctx.manager.repo.openPersistedDoc(docId);
-  const outline = openTodayOutline(handle.doc as LoroDoc, { origin: ctx.origin ?? 'cli:today' });
-  try {
-    const createdIds = addTodayOutlineNodes(outline, {
-      text: input.text,
-      workspaceId: ctx.workspace.id,
-      under: underId,
-      top: input.top,
-      before: beforeId,
-      after: afterId,
-      todo: input.todo,
-      outline: input.outline,
-    });
-    const { sync } = await commitTodayWrite(
-      ctx,
-      { docId, userId, date },
-      wasRegistered,
-      outline.getSnapshot().isEmpty,
-      `today.add:${docId}`
-    );
-    return {
-      workspaceId: ctx.workspace.id,
-      userId,
-      date,
-      timeZone,
-      docId,
-      createdIds,
-      createdLinks: createdIds.map((id) => buildTodayNodeLink(ctx.workspace.id, userId, date, id)),
-      sync,
-    };
-  } finally {
-    outline.dispose();
-  }
+  const tx = await withWritableTodayPage(
+    writeCtx,
+    { userId, date },
+    { allowCreate: true, reason: `today.add:${getTodayDocId(userId, date)}` },
+    (outline) => {
+      const createdIds = addTodayOutlineNodes(outline, {
+        text: input.text,
+        workspaceId: writeCtx.workspace.id,
+        under,
+        top: input.top,
+        before,
+        after,
+        todo: input.todo,
+        outline: input.outline,
+      });
+      return { value: createdIds, mutated: createdIds.length > 0 };
+    }
+  );
+  if (!tx) throw new Error(`Failed to open Today page for ${userId} on ${date}.`);
+
+  return {
+    workspaceId: writeCtx.workspace.id,
+    userId,
+    date,
+    timeZone,
+    docId: tx.docId,
+    createdIds: tx.value,
+    createdLinks: tx.value.map((id) => buildTodayLink(writeCtx.workspace.id, userId, date, id)),
+    sync: tx.sync,
+  };
 }
 
 /** Edit one existing node's text (preserving newlines and protecting existing mentions). */
@@ -713,55 +889,47 @@ export async function editTodayNode(
   node: TodayOutputNode;
   sync: TodaySyncState;
 }> {
-  assertTodayWriteAuthorized(ctx.workspace);
-  await syncMetaIfOnline(ctx, `today.edit:${ctx.workspace.id}`);
+  const writeCtx = authorizeTodayWrite(ctx);
+  await syncMetaIfOnline(writeCtx, `today.edit:${writeCtx.workspace.id}:prewrite`);
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
   const target = resolveTodayTargetRef(input.ref, {
-    workspaceId: ctx.workspace.id,
-    userId: input.member?.trim() || ctx.requesterUserId,
+    workspaceId: writeCtx.workspace.id,
+    userId: input.member?.trim() || writeCtx.requesterUserId,
     date: defaultDate,
   });
-  const docId = getTodayDocId(target.userId, target.date);
-  const opened = await openExistingTodayOutline(ctx, docId, `today.edit:${docId}`);
-  if (!opened) {
+
+  const resolver = await createSessionResolver(writeCtx);
+  const tx = await withWritableTodayPage(
+    writeCtx,
+    { userId: target.userId, date: target.date },
+    { allowCreate: false, reason: `today.edit:${getTodayDocId(target.userId, target.date)}` },
+    (outline, docId) => {
+      editTodayOutlineNode(outline, {
+        id: target.nodeId,
+        text: input.text,
+        workspaceId: writeCtx.workspace.id,
+        expectText: input.expectText,
+        formatMentionForExpect: resolver.formatMention,
+        allowDropMentions: input.allowDropMentions,
+      });
+      const [summary] = summarizeTodayOutlineNodes(outline, [target.nodeId]);
+      return {
+        value: toOutputNode(
+          summary!,
+          { workspaceId: writeCtx.workspace.id, userId: target.userId, date: target.date, docId },
+          resolver
+        ),
+        mutated: true,
+      };
+    }
+  );
+  if (!tx) {
     throw new Error(`Today page not found for ${target.userId} on ${target.date}.`);
   }
-  try {
-    const resolver = await createSessionResolver(ctx);
-    editTodayOutlineNode(opened.outline, {
-      id: target.nodeId,
-      text: input.text,
-      workspaceId: ctx.workspace.id,
-      expectText: input.expectText,
-      formatMentionForExpect: resolver.formatMention,
-      allowDropMentions: input.allowDropMentions,
-    });
-    const { sync } = await commitTodayWrite(
-      ctx,
-      { docId, userId: target.userId, date: target.date },
-      true,
-      opened.outline.getSnapshot().isEmpty,
-      `today.edit:${docId}`
-    );
-    const result = readTodayOutlineNodes(opened.outline, {
-      under: target.nodeId,
-      depth: 1,
-      limit: 1,
-    });
-    return {
-      node: toOutputNode(
-        result.nodes[0]!,
-        { workspaceId: ctx.workspace.id, userId: target.userId, date: target.date, docId },
-        resolver
-      ),
-      sync,
-    };
-  } finally {
-    opened.dispose();
-  }
+  return { node: tx.value, sync: tx.sync };
 }
 
-/** Update or toggle todo state for one or more node refs (grouped by page). */
+/** Toggle or set todo state on one or more nodes (grouped by page). */
 export async function updateTodayTodos(
   ctx: TodayServiceContext,
   input: {
@@ -771,65 +939,61 @@ export async function updateTodayTodos(
     member?: string;
     timeZone?: string;
   }
-): Promise<{ updated: TodayOutputNode[]; sync: TodaySyncState }> {
-  assertTodayWriteAuthorized(ctx.workspace);
-  await syncMetaIfOnline(ctx, `today.todo:${ctx.workspace.id}`);
+): Promise<{
+  updated: TodayOutputNode[];
+  sync: TodaySyncState;
+}> {
+  const writeCtx = authorizeTodayWrite(ctx);
+  if (input.refs.length === 0) throw new Error('At least one node reference is required.');
+  await syncMetaIfOnline(writeCtx, `today.todo:${writeCtx.workspace.id}:prewrite`);
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
-  const defaultUser = input.member?.trim() || ctx.requesterUserId;
-  const targets = input.refs.map((ref) =>
-    resolveTodayTargetRef(ref, {
-      workspaceId: ctx.workspace.id,
-      userId: defaultUser,
-      date: defaultDate,
-    })
-  );
+  const grouped = groupTodayTargetsByPage(input.refs, {
+    workspaceId: writeCtx.workspace.id,
+    userId: input.member?.trim() || writeCtx.requesterUserId,
+    date: defaultDate,
+  });
 
-  const grouped = new Map<string, { userId: string; date: TodayDate; ids: TodayNodeId[] }>();
-  for (const target of targets) {
-    const docId = getTodayDocId(target.userId, target.date);
-    const bucket = grouped.get(docId);
-    if (bucket) bucket.ids.push(target.nodeId);
-    else grouped.set(docId, { userId: target.userId, date: target.date, ids: [target.nodeId] });
-  }
-
-  const resolver = await createSessionResolver(ctx);
+  const resolver = await createSessionResolver(writeCtx);
   const updated: TodayOutputNode[] = [];
-  let aggregateSync: TodaySyncState = ctx.offline === true ? 'offline' : 'synced';
+  let aggregateSync: TodaySyncState = writeCtx.offline ? 'offline' : 'synced';
 
   for (const [docId, group] of grouped) {
-    const opened = await openExistingTodayOutline(ctx, docId, `today.todo:${docId}`);
-    if (!opened) {
+    const tx = await withWritableTodayPage(
+      writeCtx,
+      { userId: group.userId, date: group.date },
+      { allowCreate: false, reason: `today.todo:${docId}` },
+      (outline) => {
+        const nodes = updateTodayOutlineTodos(outline, group.nodeIds, input.mode);
+        const summaries = summarizeTodayOutlineNodes(
+          outline,
+          nodes.map((node) => node.id)
+        );
+        return {
+          value: summaries.map((summary) =>
+            toOutputNode(
+              summary,
+              { workspaceId: writeCtx.workspace.id, userId: group.userId, date: group.date, docId },
+              resolver
+            )
+          ),
+          mutated: true,
+        };
+      }
+    );
+    if (!tx) {
       throw new Error(`Today page not found for ${group.userId} on ${group.date}.`);
     }
-    try {
-      updateTodayOutlineTodos(opened.outline, group.ids, input.mode);
-      const { sync } = await commitTodayWrite(
-        ctx,
-        { docId, userId: group.userId, date: group.date },
-        true,
-        opened.outline.getSnapshot().isEmpty,
-        `today.todo:${docId}`
-      );
-      if (sync === 'pending') aggregateSync = 'pending';
-      for (const id of new Set(group.ids)) {
-        const read = readTodayOutlineNodes(opened.outline, { under: id, depth: 1, limit: 1 });
-        updated.push(
-          toOutputNode(
-            read.nodes[0]!,
-            { workspaceId: ctx.workspace.id, userId: group.userId, date: group.date, docId },
-            resolver
-          )
-        );
-      }
-    } finally {
-      opened.dispose();
-    }
+    aggregateSync = mergeSyncStates(aggregateSync, tx.sync);
+    updated.push(...tx.value);
   }
 
   return { updated, sync: aggregateSync };
 }
 
-/** Move one or more nodes within the same Today page (v1 same-page only). */
+/**
+ * Move one or more nodes within the same Today page (Decision 4A).
+ * Rejects cross-day or cross-member moves explicitly in v1.
+ */
 export async function moveTodayNodes(
   ctx: TodayServiceContext,
   input: {
@@ -842,93 +1006,79 @@ export async function moveTodayNodes(
     timeZone?: string;
   }
 ): Promise<{
-  docId: string;
-  userId: string;
-  date: TodayDate;
-  movedIds: TodayNodeId[];
   movedLinks: string[];
   sync: TodaySyncState;
 }> {
-  assertTodayWriteAuthorized(ctx.workspace);
-  await syncMetaIfOnline(ctx, `today.move:${ctx.workspace.id}`);
+  const writeCtx = authorizeTodayWrite(ctx);
+  if (input.refs.length === 0) throw new Error('At least one node reference is required.');
+  if (!input.under && !input.before && !input.after) {
+    throw new Error(
+      'Specify a move destination: --under <ref|root>, --before <ref>, or --after <ref>.'
+    );
+  }
+  await syncMetaIfOnline(writeCtx, `today.move:${writeCtx.workspace.id}:prewrite`);
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
-  const defaultUser = input.member?.trim() || ctx.requesterUserId;
-  const targets = input.refs.map((ref) =>
-    resolveTodayTargetRef(ref, {
-      workspaceId: ctx.workspace.id,
-      userId: defaultUser,
-      date: defaultDate,
-    })
-  );
-  if (targets.length === 0) throw new Error('At least one node reference is required.');
+  const defaults = {
+    workspaceId: writeCtx.workspace.id,
+    userId: input.member?.trim() || writeCtx.requesterUserId,
+    date: defaultDate,
+  };
 
+  const targets = input.refs.map((raw) => resolveTodayTargetRef(raw, defaults));
   const pageUser = targets[0]!.userId;
   const pageDate = targets[0]!.date;
   for (const target of targets) {
     if (target.userId !== pageUser || target.date !== pageDate) {
       throw new Error(
-        'Cross-day or cross-member move is not supported in v1; all nodes must belong to the same Today page.'
+        'Cross-day or cross-member Today move is not supported in v1. Move nodes within the same Today page.'
       );
     }
   }
 
-  const resolveSamePageRef = (raw?: string): TodayNodeId | 'root' | undefined => {
-    if (raw === undefined) return undefined;
+  const pageDefaults = { workspaceId: writeCtx.workspace.id, userId: pageUser, date: pageDate };
+  const resolveSamePageAnchor = (raw?: string): TodayNodeId | 'root' | undefined => {
+    if (!raw) return undefined;
     if (raw.trim() === 'root') return 'root';
-    const resolved = resolveTodayTargetRef(raw, {
-      workspaceId: ctx.workspace.id,
-      userId: pageUser,
-      date: pageDate,
-    });
-    if (resolved.userId !== pageUser || resolved.date !== pageDate) {
+    const anchor = resolveTodayTargetRef(raw, pageDefaults);
+    if (anchor.userId !== pageUser || anchor.date !== pageDate) {
       throw new Error(
-        `Cross-day or cross-member move is not supported in v1 (target ${resolved.userId}/${resolved.date} differs from ${pageUser}/${pageDate}).`
+        'Cross-day or cross-member Today move is not supported in v1. Move nodes within the same Today page.'
       );
     }
-    return resolved.nodeId;
+    return anchor.nodeId;
   };
 
-  const under = resolveSamePageRef(input.under);
-  const before = resolveSamePageRef(input.before);
-  const after = resolveSamePageRef(input.after);
+  const under = resolveSamePageAnchor(input.under);
+  const before = resolveSamePageAnchor(input.before);
+  const after = resolveSamePageAnchor(input.after);
   if (before === 'root' || after === 'root') {
     throw new Error('--before and --after require a concrete node reference, not "root".');
   }
 
-  const docId = getTodayDocId(pageUser, pageDate);
-  const opened = await openExistingTodayOutline(ctx, docId, `today.move:${docId}`);
-  if (!opened) {
+  const tx = await withWritableTodayPage(
+    writeCtx,
+    { userId: pageUser, date: pageDate },
+    { allowCreate: false, reason: `today.move:${getTodayDocId(pageUser, pageDate)}` },
+    (outline) => {
+      const moved = moveTodayOutlineNodesWithinPage(
+        outline,
+        targets.map((target) => target.nodeId),
+        { under, before, after }
+      );
+      return { value: moved, mutated: moved.length > 0 };
+    }
+  );
+  if (!tx) {
     throw new Error(`Today page not found for ${pageUser} on ${pageDate}.`);
   }
-  try {
-    const movedIds = moveTodayOutlineNodesWithinPage(
-      opened.outline,
-      targets.map((t) => t.nodeId),
-      { under, before, after }
-    );
-    const { sync } = await commitTodayWrite(
-      ctx,
-      { docId, userId: pageUser, date: pageDate },
-      true,
-      opened.outline.getSnapshot().isEmpty,
-      `today.move:${docId}`
-    );
-    return {
-      docId,
-      userId: pageUser,
-      date: pageDate,
-      movedIds,
-      movedLinks: movedIds.map((id) =>
-        buildTodayNodeLink(ctx.workspace.id, pageUser, pageDate, id)
-      ),
-      sync,
-    };
-  } finally {
-    opened.dispose();
-  }
+
+  return {
+    movedLinks: tx.value.map((id) => buildTodayLink(writeCtx.workspace.id, pageUser, pageDate, id)),
+    sync: tx.sync,
+  };
 }
 
-/** Delete one or more nodes (requires `recursive: true` if any node has children). */
+/** Remove one or more nodes (checks full tree including folded children; idempotent on missing nodes). */
 export async function removeTodayNodes(
   ctx: TodayServiceContext,
   input: {
@@ -938,61 +1088,49 @@ export async function removeTodayNodes(
     member?: string;
     timeZone?: string;
   }
-): Promise<{ removedLinks: string[]; alreadyMissing: string[]; sync: TodaySyncState }> {
-  assertTodayWriteAuthorized(ctx.workspace);
-  await syncMetaIfOnline(ctx, `today.rm:${ctx.workspace.id}`);
+): Promise<{
+  removedLinks: string[];
+  alreadyMissing: string[];
+  sync: TodaySyncState;
+}> {
+  const writeCtx = authorizeTodayWrite(ctx);
+  if (input.refs.length === 0) throw new Error('At least one node reference is required.');
+  await syncMetaIfOnline(writeCtx, `today.rm:${writeCtx.workspace.id}:prewrite`);
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
-  const defaultUser = input.member?.trim() || ctx.requesterUserId;
-  const targets = input.refs.map((ref) =>
-    resolveTodayTargetRef(ref, {
-      workspaceId: ctx.workspace.id,
-      userId: defaultUser,
-      date: defaultDate,
-    })
-  );
-
-  const grouped = new Map<string, { userId: string; date: TodayDate; ids: TodayNodeId[] }>();
-  for (const target of targets) {
-    const docId = getTodayDocId(target.userId, target.date);
-    const bucket = grouped.get(docId);
-    if (bucket) bucket.ids.push(target.nodeId);
-    else grouped.set(docId, { userId: target.userId, date: target.date, ids: [target.nodeId] });
-  }
+  const grouped = groupTodayTargetsByPage(input.refs, {
+    workspaceId: writeCtx.workspace.id,
+    userId: input.member?.trim() || writeCtx.requesterUserId,
+    date: defaultDate,
+  });
 
   const removedLinks: string[] = [];
   const alreadyMissing: string[] = [];
-  let aggregateSync: TodaySyncState = ctx.offline === true ? 'offline' : 'synced';
+  let aggregateSync: TodaySyncState = writeCtx.offline ? 'offline' : 'synced';
 
   for (const [docId, group] of grouped) {
-    const opened = await openExistingTodayOutline(ctx, docId, `today.rm:${docId}`);
-    if (!opened) {
-      for (const id of group.ids) {
-        alreadyMissing.push(buildTodayNodeLink(ctx.workspace.id, group.userId, group.date, id));
+    const tx = await withWritableTodayPage(
+      writeCtx,
+      { userId: group.userId, date: group.date },
+      { allowCreate: false, reason: `today.rm:${docId}` },
+      (outline) => {
+        const result = removeTodayOutlineNodes(outline, group.nodeIds, {
+          recursive: input.recursive,
+        });
+        return { value: result, mutated: result.removed.length > 0 };
+      }
+    );
+    if (!tx) {
+      for (const id of group.nodeIds) {
+        alreadyMissing.push(buildTodayLink(writeCtx.workspace.id, group.userId, group.date, id));
       }
       continue;
     }
-    try {
-      const result = removeTodayOutlineNodes(opened.outline, group.ids, {
-        recursive: input.recursive,
-      });
-      if (result.removed.length > 0) {
-        const { sync } = await commitTodayWrite(
-          ctx,
-          { docId, userId: group.userId, date: group.date },
-          true,
-          opened.outline.getSnapshot().isEmpty,
-          `today.rm:${docId}`
-        );
-        if (sync === 'pending') aggregateSync = 'pending';
-      }
-      for (const id of result.removed) {
-        removedLinks.push(buildTodayNodeLink(ctx.workspace.id, group.userId, group.date, id));
-      }
-      for (const id of result.alreadyMissing) {
-        alreadyMissing.push(buildTodayNodeLink(ctx.workspace.id, group.userId, group.date, id));
-      }
-    } finally {
-      opened.dispose();
+    aggregateSync = mergeSyncStates(aggregateSync, tx.sync);
+    for (const id of tx.value.removed) {
+      removedLinks.push(buildTodayLink(writeCtx.workspace.id, group.userId, group.date, id));
+    }
+    for (const id of tx.value.alreadyMissing) {
+      alreadyMissing.push(buildTodayLink(writeCtx.workspace.id, group.userId, group.date, id));
     }
   }
 
@@ -1003,7 +1141,7 @@ export type ExportedTodayPage = {
   workspaceId: string;
   userId: string;
   date: TodayDate;
-  docId: string;
+  docId: TodayDocId;
   link: string;
   markdown: string;
   nodes: TodayOutputNode[];
@@ -1021,77 +1159,98 @@ export async function collectTodayExportPages(
     allMembers?: boolean;
     timeZone?: string;
   } = {}
-): Promise<{ pages: ExportedTodayPage[]; timeZone: string }> {
-  let entries: TodayListEntry[];
-  let timeZone: string;
-  if (options.date) {
-    const resolved = resolveTodayDateInput(options.date, { timeZone: options.timeZone });
-    timeZone = resolved.timeZone;
-    const listed = await listTodayPages(ctx, {
-      member: options.member,
-      allMembers: options.allMembers,
-      from: resolved.date,
-      to: resolved.date,
-      timeZone,
-    });
-    entries = listed.entries;
-  } else {
-    const listed = await listTodayPages(ctx, {
-      member: options.member,
-      allMembers: options.allMembers,
-      last: options.last,
-      from: options.from,
-      to: options.to,
-      timeZone: options.timeZone,
-    });
-    entries = listed.entries;
-    timeZone = listed.timeZone;
-  }
+): Promise<{ pages: ExportedTodayPage[]; timeZone: TodayTimeZone }> {
+  const { entries, timeZone } = await listTodayPages(ctx, {
+    date: options.date,
+    member: options.member,
+    allMembers: options.allMembers,
+    last: options.last,
+    from: options.from,
+    to: options.to,
+    timeZone: options.timeZone,
+  });
 
   const resolver = await createSessionResolver(ctx);
   const pages: ExportedTodayPage[] = [];
 
   for (const entry of entries) {
-    const opened = await openExistingTodayOutline(ctx, entry.docId, `today.export:${entry.docId}`);
-    if (!opened) continue;
-    try {
-      if (opened.outline.getSnapshot().isEmpty) continue;
-      const fragments = extractAllTodayFragments(opened.outline);
-      const body = serializeTodayOutlineMarkdown(fragments, resolver.formatMention);
-      const frontmatter = [
-        '---',
-        `date: ${entry.date}`,
-        `workspace_id: ${ctx.workspace.id}`,
-        `user_id: ${entry.userId}`,
-        '---',
-      ].join('\n');
-      const all = readTodayOutlineNodes(opened.outline, { all: true });
-      pages.push({
-        workspaceId: ctx.workspace.id,
-        userId: entry.userId,
-        date: entry.date,
-        docId: entry.docId,
-        link: entry.link,
-        markdown: `${frontmatter}\n\n${body}\n`,
-        nodes: all.nodes.map((node) =>
-          toOutputNode(
-            node,
-            {
-              workspaceId: ctx.workspace.id,
-              userId: entry.userId,
-              date: entry.date,
-              docId: entry.docId,
-            },
-            resolver
-          )
-        ),
-      });
-    } finally {
-      opened.dispose();
-    }
+    const page = await withExistingTodayOutline(
+      ctx,
+      entry.docId,
+      `today.export:${entry.docId}`,
+      (outline) => {
+        if (outline.getSnapshot().isEmpty) return null;
+        const fragments = outline.extract(outline.childIds(null));
+        const body = serializeTodayOutlineMarkdown(fragments, resolver.formatMention);
+        const frontmatter = [
+          '---',
+          `date: ${entry.date}`,
+          `workspace_id: ${ctx.workspace.id}`,
+          `user_id: ${entry.userId}`,
+          '---',
+        ].join('\n');
+        const all = readTodayOutlineNodes(outline, { all: true });
+        return {
+          workspaceId: ctx.workspace.id,
+          userId: entry.userId,
+          date: entry.date,
+          docId: entry.docId,
+          link: entry.link,
+          markdown: `${frontmatter}\n\n${body}\n`,
+          nodes: all.nodes.map((node) =>
+            toOutputNode(
+              node,
+              {
+                workspaceId: ctx.workspace.id,
+                userId: entry.userId,
+                date: entry.date,
+                docId: entry.docId,
+              },
+              resolver
+            )
+          ),
+        };
+      }
+    );
+    if (page) pages.push(page);
   }
 
   return { pages, timeZone };
+}
+
+export function serializeTodayExportPage(page: ExportedTodayPage, format: 'md' | 'json'): string {
+  if (format === 'json') {
+    return `${JSON.stringify(
+      {
+        workspaceId: page.workspaceId,
+        userId: page.userId,
+        date: page.date,
+        docId: page.docId,
+        link: page.link,
+        nodes: page.nodes,
+      },
+      null,
+      2
+    )}\n`;
+  }
+  return page.markdown;
+}
+
+/** Write a single exported file, enforcing `0600`/`0700` even when overwriting existing files in E2EE mode. */
+export async function writeTodayExportFile(args: {
+  filePath: string;
+  content: string;
+  encrypted?: boolean;
+}): Promise<void> {
+  const dir = path.dirname(args.filePath);
+  const dirMode = args.encrypted ? 0o700 : 0o755;
+  const fileMode = args.encrypted ? 0o600 : 0o644;
+  await fs.mkdir(dir, { recursive: true, mode: dirMode });
+  await fs.writeFile(args.filePath, args.content, { encoding: 'utf8', mode: fileMode });
+  if (args.encrypted && process.platform !== 'win32') {
+    // `writeFile({ mode })` only sets permissions on file creation; tighten overwrites explicitly.
+    await fs.chmod(args.filePath, 0o600);
+  }
 }
 
 /** Write exported Today pages to a directory with 0600 file permissions for E2EE workspaces. */
@@ -1103,8 +1262,10 @@ export async function writeTodayExportToDirectory(args: {
   encrypted?: boolean;
 }): Promise<{ pageCount: number; files: string[] }> {
   const dirMode = args.encrypted ? 0o700 : 0o755;
-  const fileMode = args.encrypted ? 0o600 : 0o644;
   await fs.mkdir(args.outputDir, { recursive: true, mode: dirMode });
+  if (args.encrypted && process.platform !== 'win32') {
+    await fs.chmod(args.outputDir, 0o700);
+  }
 
   const distinctUsers = new Set(args.pages.map((page) => page.userId));
   const multiMember = distinctUsers.size > 1;
@@ -1116,30 +1277,17 @@ export async function writeTodayExportToDirectory(args: {
       ? path.join(encodeTodayUserId(page.userId), `${page.date}.${ext}`)
       : `${page.date}.${ext}`;
     const fullPath = path.join(args.outputDir, relativePath);
-    await fs.mkdir(path.dirname(fullPath), { recursive: true, mode: dirMode });
-    const content =
-      args.format === 'json'
-        ? `${JSON.stringify(
-            {
-              workspaceId: page.workspaceId,
-              userId: page.userId,
-              date: page.date,
-              docId: page.docId,
-              link: page.link,
-              nodes: page.nodes,
-            },
-            null,
-            2
-          )}\n`
-        : page.markdown;
-    await fs.writeFile(fullPath, content, { encoding: 'utf8', mode: fileMode });
+    await writeTodayExportFile({
+      filePath: fullPath,
+      content: serializeTodayExportPage(page, args.format),
+      encrypted: args.encrypted,
+    });
     files.push(relativePath);
   }
 
-  const manifestPath = path.join(args.outputDir, 'manifest.json');
-  await fs.writeFile(
-    manifestPath,
-    `${JSON.stringify(
+  await writeTodayExportFile({
+    filePath: path.join(args.outputDir, 'manifest.json'),
+    content: `${JSON.stringify(
       {
         schemaVersion: 'today-export/v1',
         workspaceId: args.workspaceId,
@@ -1156,8 +1304,8 @@ export async function writeTodayExportToDirectory(args: {
       null,
       2
     )}\n`,
-    { encoding: 'utf8', mode: fileMode }
-  );
+    encrypted: args.encrypted,
+  });
 
   return { pageCount: args.pages.length, files };
 }

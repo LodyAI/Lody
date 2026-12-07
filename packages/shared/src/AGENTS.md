@@ -121,6 +121,12 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
 - `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
 - Agent-switch contracts: `isAgentIdentityDifferent` intentionally tolerates omitted `agentConfigId` on `candidate`, whereas `areConcreteAgentIdentitiesEqual` is symmetric and trims IDs; every switch-boundary check (replay, fork, edit-and-resend, UI) uses `isAgentSwitchedEntry`. Cross-provider replay stays bounded in memory (`O(1)` retained turns and collected paths), strips `thought` blocks and raw tool/terminal bodies while leaving message prose unredacted (matching conversation export), escapes leading `/command` lines, and downgrades `resume` across `agent_switched` notices. `AgentSwitchedMeta.notSubmittedAcpSessionIds` remains mutable `string[]` for Immer sharing `AgentSwitchedMetaSchema`'s 32-entry cap, and `pendingAgentSwitchHandover` parses forward-compatibly via `resolvePendingAgentSwitchHandover`.
 
+## Today headless ops (`today-outline-ops.ts`, `today-types.ts`, `session-link.ts`)
+
+- Traverse `outline.getAllNodes()`, never `getSnapshot().visible`, so folded subtrees stay visible and guarded by `recursive`.
+- `hydrateTodayText` skips fenced code and rejects foreign-workspace links; `editTodayOutlineNode` blocks mention drops unless `allowDropMentions` is true.
+- `buildTodayLink` and `parseTodayLink` enforce canonical `userId` and `TodayFocus` encoding.
+
 ## ACP history application
 
 Before changing ACP history application or its provider payload consumers, read

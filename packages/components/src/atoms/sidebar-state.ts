@@ -380,7 +380,7 @@ export const todayPinnedAtom: ReturnType<typeof atomWithStorage<boolean>> =
 export const todayPinnedTargetAtom = atom<{
   member?: string;
   date?: string;
-  focus?: string;
+  focus?: import('@lody/shared').TodayFocus;
 } | null>(null);
 
 /**

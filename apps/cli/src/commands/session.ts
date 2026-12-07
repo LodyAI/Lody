@@ -166,6 +166,7 @@ import {
   printJson,
   resolveStructuredOutputMode as resolveOutputMode,
   resolveWorkspaceOrThrow,
+  resolveWorkspaceSelectorEnv,
   selectWorkspaceSummary,
   syncDocForRead,
   syncCommandTime,
@@ -1585,14 +1586,23 @@ export function parseCliSessionTarget(raw: string): {
   };
 }
 
+function resolveCliSessionTarget(sessionIdArg: string | undefined): {
+  sessionId: SessionId;
+  linkWorkspaceId?: string;
+} {
+  const rawSessionId =
+    normalizeCliValue(sessionIdArg) ?? normalizeCliValue(process.env.LODY_SESSION_ID);
+  if (!rawSessionId) {
+    throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
+  }
+  return parseCliSessionTarget(rawSessionId);
+}
+
 function mergeSessionWorkspaceSelector(
   explicitSelector: string | undefined,
   linkWorkspaceId: string | undefined
 ): string | undefined {
-  const normalizedExplicit =
-    normalizeCliValue(explicitSelector) ??
-    normalizeCliValue(process.env.LODY_WORKSPACE) ??
-    normalizeCliValue(process.env.LODY_WORKSPACE_ID);
+  const normalizedExplicit = resolveWorkspaceSelectorEnv(explicitSelector);
   if (linkWorkspaceId && normalizedExplicit && normalizedExplicit !== linkWorkspaceId) {
     throw new Error(
       `Session link targets workspace ${linkWorkspaceId}, which conflicts with workspace selector ${normalizedExplicit}. Pass --workspace ${linkWorkspaceId} explicitly.`
@@ -6415,12 +6425,7 @@ const sessionHistoryCommand = new Command('history')
       }
 
       const auth = getAuthContextOrThrow();
-      const rawSessionId =
-        normalizeCliValue(sessionIdArg) ?? normalizeCliValue(process.env.LODY_SESSION_ID);
-      if (!rawSessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
-      const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
@@ -6482,12 +6487,7 @@ const sessionShowCommand = new Command('show')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
       const auth = getAuthContextOrThrow();
-      const rawSessionId =
-        normalizeCliValue(sessionIdArg) ?? normalizeCliValue(process.env.LODY_SESSION_ID);
-      if (!rawSessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
-      const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
@@ -6518,12 +6518,7 @@ const sessionStatusCommand = new Command('status')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
       const auth = getAuthContextOrThrow();
-      const rawSessionId =
-        normalizeCliValue(sessionIdArg) ?? normalizeCliValue(process.env.LODY_SESSION_ID);
-      if (!rawSessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
-      const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,

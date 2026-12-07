@@ -12,12 +12,7 @@ import {
   type TodayRichText,
   type TodayTodoState,
 } from './today-outline';
-import {
-  buildTodayLink,
-  encodeTodayUserId,
-  parseTodayDate,
-  type TodayDate,
-} from './today-types';
+import { encodeTodayUserId, parseTodayDate, type TodayDate } from './today-types';
 
 /**
  * Shared headless operations over a Today outline (used by both CLI and MCP).
@@ -54,9 +49,11 @@ export type TodaySearchHit = TodayNodeSummary & {
   ancestors: Array<{ id: TodayNodeId; text: string }>;
 };
 
+export type TodayTimeZone = string & { readonly __todayTimeZone: unique symbol };
+
 export type TodayDateResolution = {
   date: TodayDate;
-  timeZone: string;
+  timeZone: TodayTimeZone;
 };
 
 const RELATIVE_RANGE_PATTERN = /^(\d+)([dw])$/i;
@@ -68,18 +65,18 @@ const DEFAULT_READ_DEPTH = 3;
 const DEFAULT_READ_LIMIT = 200;
 
 /** Resolve an IANA time zone (or the host's local time zone) and validate it. */
-export function resolveTodayTimeZone(timeZone?: string): string {
+export function resolveTodayTimeZone(timeZone?: string): TodayTimeZone {
   const candidate = timeZone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   try {
     new Intl.DateTimeFormat('en-CA', { timeZone: candidate }).format(new Date(0));
   } catch {
     throw new Error(`Invalid IANA time zone: ${candidate}`);
   }
-  return candidate;
+  return candidate as TodayTimeZone;
 }
 
 /** Calendar date in `timeZone` as `YYYY-MM-DD`. */
-export function formatDateInTimeZone(now: Date, timeZone: string): TodayDate {
+export function formatDateInTimeZone(now: Date, timeZone: TodayTimeZone): TodayDate {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone,
     year: 'numeric',
@@ -140,7 +137,7 @@ export function resolveTodayDateRange(input: {
   to?: string;
   now?: Date;
   timeZone?: string;
-}): { from?: TodayDate; to?: TodayDate; timeZone: string } {
+}): { from?: TodayDate; to?: TodayDate; timeZone: TodayTimeZone } {
   const timeZone = resolveTodayTimeZone(input.timeZone);
   const now = input.now ?? new Date();
   if (input.last && (input.from || input.to)) {
@@ -331,26 +328,6 @@ function hydrateFragments(
   });
 }
 
-/** Build full tree fragments from `getAllNodes()` (includes folded subtrees). */
-export function extractAllTodayFragments(outline: TodayOutline): TodayFragment[] {
-  const all = outline.getAllNodes();
-  const byParent = new Map<TodayNodeId | null, TodayNodeView[]>();
-  for (const node of all) {
-    const list = byParent.get(node.parentId);
-    if (list) list.push(node);
-    else byParent.set(node.parentId, [node]);
-  }
-  const build = (parentId: TodayNodeId | null): TodayFragment[] =>
-    (byParent.get(parentId) ?? []).map((node) => ({
-      text: node.text,
-      ...(node.mentions.length > 0 ? { mentions: [...node.mentions] } : {}),
-      ...(node.collapsed ? { collapsed: true } : {}),
-      ...(node.todo ? { todo: node.todo } : {}),
-      children: build(node.id),
-    }));
-  return build(null);
-}
-
 /** Serialize outline fragments to clean Markdown (2-space indent, `- ` bullets, `- [ ]`/`- [x]`). */
 export function serializeTodayOutlineMarkdown(
   fragments: readonly TodayFragment[],
@@ -412,6 +389,19 @@ function toSummary(node: TodayNodeView, index: TreeIndex, depthOffset = 0): Toda
     childCount: children.length,
     descendantCount: index.descendantCount.get(node.id) ?? 0,
   };
+}
+
+/** Summarize specific existing node IDs in one pass over `getAllNodes()`. */
+export function summarizeTodayOutlineNodes(
+  outline: TodayOutline,
+  ids: readonly TodayNodeId[]
+): TodayNodeSummary[] {
+  const index = buildTreeIndex(outline);
+  return ids.map((id) => {
+    const node = index.byId.get(id);
+    if (!node) throw new Error(`Node not found: ${id}`);
+    return toSummary(node, index);
+  });
 }
 
 /**
@@ -519,10 +509,11 @@ export function searchTodayOutlineNodes(
 function resolveInsertionTarget(
   outline: TodayOutline,
   options: {
-    under?: TodayNodeId;
+    under?: TodayNodeId | 'root';
     top?: boolean;
     before?: TodayNodeId;
     after?: TodayNodeId;
+    exclude?: ReadonlySet<TodayNodeId>;
   }
 ): TodayMoveTarget {
   const positionFlags = [options.top, options.before, options.after].filter(Boolean).length;
@@ -530,14 +521,25 @@ function resolveInsertionTarget(
     throw new Error('Specify at most one of --top, --before, or --after.');
   }
 
+  const requestedParentId =
+    options.under === undefined ? undefined : options.under === 'root' ? null : options.under;
+  const exclude = options.exclude;
+  const filteredSiblings = (parentId: TodayNodeId | null) =>
+    exclude
+      ? outline.childIds(parentId).filter((sibling) => !exclude.has(sibling))
+      : outline.childIds(parentId);
+
   if (options.before || options.after) {
     const anchorId = (options.before ?? options.after)!;
     const anchor = outline.getNode(anchorId);
     if (!anchor) throw new Error(`Anchor node not found: ${anchorId}`);
-    if (options.under && anchor.parentId !== options.under) {
-      throw new Error(`Anchor node ${anchorId} is not a direct child of ${options.under}.`);
+    if (requestedParentId !== undefined && anchor.parentId !== requestedParentId) {
+      throw new Error(`Anchor node ${anchorId} is not under the requested parent.`);
     }
-    const siblings = outline.childIds(anchor.parentId);
+    if (exclude?.has(anchorId)) {
+      throw new Error(`Cannot move node ${anchorId} relative to itself.`);
+    }
+    const siblings = filteredSiblings(anchor.parentId);
     const anchorIndex = siblings.indexOf(anchorId);
     if (anchorIndex < 0) throw new Error(`Anchor node not found: ${anchorId}`);
     return {
@@ -546,11 +548,11 @@ function resolveInsertionTarget(
     };
   }
 
-  const parentId = options.under ?? null;
+  const parentId = requestedParentId ?? null;
   if (parentId !== null && !outline.getNode(parentId)) {
     throw new Error(`Parent node not found: ${parentId}`);
   }
-  const siblings = outline.childIds(parentId);
+  const siblings = filteredSiblings(parentId);
   return {
     parentId,
     index: options.top ? 0 : siblings.length,
@@ -690,25 +692,24 @@ export function updateTodayOutlineTodos(
 }
 
 /**
- * Filter a selection to top-most roots in document order so moving `[parent, child]`
- * never duplicates or corrupts children.
+ * Drop nodes whose ancestor is also selected, preserving document order.
+ * Shared by headless outline ops and the interactive block-selection editor.
  */
-function topLevelUniqueInOrder(outline: TodayOutline, ids: readonly TodayNodeId[]): TodayNodeId[] {
-  const index = buildTreeIndex(outline);
-  const wanted = new Set<TodayNodeId>();
-  for (const id of ids) {
-    if (!index.byId.has(id)) throw new Error(`Node not found: ${id}`);
-    wanted.add(id);
-  }
-  const hasWantedAncestor = (id: TodayNodeId): boolean => {
-    let parentId = index.byId.get(id)?.parentId ?? null;
-    while (parentId) {
-      if (wanted.has(parentId)) return true;
-      parentId = index.byId.get(parentId)?.parentId ?? null;
-    }
-    return false;
-  };
-  return index.all.filter((node) => wanted.has(node.id) && !hasWantedAncestor(node.id)).map((n) => n.id);
+export function topLevelTodaySelection(
+  nodes: readonly TodayNodeView[],
+  ids: readonly TodayNodeId[]
+): TodayNodeId[] {
+  const selected = new Set(ids);
+  const byId = new Map(nodes.map((node) => [node.id, node] as const));
+  return nodes
+    .filter((node) => selected.has(node.id))
+    .filter((node) => {
+      for (let parent = node.parentId; parent; parent = byId.get(parent)?.parentId ?? null) {
+        if (selected.has(parent)) return false;
+      }
+      return true;
+    })
+    .map((node) => node.id);
 }
 
 /** Move one or more nodes within the same Today page (preserves TreeIDs). */
@@ -721,37 +722,17 @@ export function moveTodayOutlineNodesWithinPage(
     after?: TodayNodeId;
   }
 ): TodayNodeId[] {
-  const ordered = topLevelUniqueInOrder(outline, ids);
+  const index = buildTreeIndex(outline);
+  for (const id of ids) {
+    if (!index.byId.has(id)) throw new Error(`Node not found: ${id}`);
+  }
+  const ordered = topLevelTodaySelection(index.all, ids);
   if (ordered.length === 0) throw new Error('At least one node ID is required.');
 
-  const parentId = options.under === 'root' ? null : (options.under ?? null);
-  let target: TodayMoveTarget;
-
-  if (options.before || options.after) {
-    const anchorId = (options.before ?? options.after)!;
-    const anchor = outline.getNode(anchorId);
-    if (!anchor) throw new Error(`Anchor node not found: ${anchorId}`);
-    if (options.under !== undefined && anchor.parentId !== parentId) {
-      throw new Error(`Anchor node ${anchorId} is not under the requested parent.`);
-    }
-    const moving = new Set(ordered);
-    if (moving.has(anchorId)) {
-      throw new Error(`Cannot move node ${anchorId} relative to itself.`);
-    }
-    const siblings = outline.childIds(anchor.parentId).filter((sibling) => !moving.has(sibling));
-    const anchorIndex = siblings.indexOf(anchorId);
-    target = {
-      parentId: anchor.parentId,
-      index: options.before ? anchorIndex : anchorIndex + 1,
-    };
-  } else {
-    if (parentId !== null && !outline.getNode(parentId)) {
-      throw new Error(`Parent node not found: ${parentId}`);
-    }
-    const moving = new Set(ordered);
-    const siblings = outline.childIds(parentId).filter((sibling) => !moving.has(sibling));
-    target = { parentId, index: siblings.length };
-  }
+  const target = resolveInsertionTarget(outline, {
+    ...options,
+    exclude: new Set(ordered),
+  });
 
   if (!outline.moveTo(ordered, target)) {
     throw new Error('Invalid move target (cannot move a node inside itself or its descendant).');
@@ -783,7 +764,7 @@ export function removeTodayOutlineNodes(
     return { removed: [], alreadyMissing };
   }
 
-  const topLevel = topLevelUniqueInOrder(outline, existing);
+  const topLevel = topLevelTodaySelection(index.all, existing);
   if (!options.recursive) {
     const withChildren = topLevel.filter(
       (id) => (index.childrenByParent.get(id)?.length ?? 0) > 0
@@ -797,14 +778,4 @@ export function removeTodayOutlineNodes(
 
   outline.deleteNodes(topLevel);
   return { removed: topLevel, alreadyMissing };
-}
-
-/** Build the canonical node or day deep link for CLI/MCP outputs. */
-export function buildTodayNodeLink(
-  workspaceId: string,
-  userId: string,
-  date: TodayDate,
-  nodeId?: TodayNodeId
-): string {
-  return buildTodayLink(workspaceId, userId, date, nodeId);
 }

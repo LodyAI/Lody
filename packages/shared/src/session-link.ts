@@ -1,5 +1,11 @@
 import { LODY_PROTOCOLS, SESSION_LINK_SCHEMES } from './session-link-schemes.mjs';
-import { encodeTodayUserId, parseTodayDate, parseTodayFocus } from './today-types';
+import {
+  encodeTodayUserId,
+  parseTodayDate,
+  parseTodayFocus,
+  type TodayDate,
+  type TodayFocus,
+} from './today-types';
 export {
   LODY_PROTOCOLS,
   SESSION_LINK_SCHEMES,
@@ -82,7 +88,12 @@ export function resolveSessionLinkId(raw: string, workspaceId: string): string {
 }
 
 /** A member's Today page for one day, optionally focused on one node (specs/today-outline.md). */
-export type TodayLink = { userId: string; date: string; workspaceId: string; focus?: string };
+export type TodayLink = {
+  userId: string;
+  date: TodayDate;
+  workspaceId: string;
+  focus?: TodayFocus;
+};
 
 /**
  * `lody://today/<encodeURIComponent(userId)>/<YYYY-MM-DD>?workspace=<id>[&focus=<encodedFocus>]`.
@@ -112,16 +123,18 @@ export function parseTodayLink(raw: string): TodayLink | null {
     return null;
   }
   if (!userId || /^\.+$/u.test(userId) || encodeTodayUserId(userId) !== encodedUser) return null;
-  if (!parseTodayDate(date)) return null;
-  if (encodedFocus === undefined) return { userId, date, workspaceId };
-  let focus: string;
+  const parsedDate = parseTodayDate(date);
+  if (!parsedDate) return null;
+  if (encodedFocus === undefined) return { userId, date: parsedDate, workspaceId };
+  let decodedFocus: string;
   try {
-    focus = decodeURIComponent(encodedFocus);
+    decodedFocus = decodeURIComponent(encodedFocus);
   } catch {
     return null;
   }
-  if (!parseTodayFocus(focus) || encodeURIComponent(focus) !== encodedFocus) return null;
-  return { userId, date, workspaceId, focus };
+  const focus = parseTodayFocus(decodedFocus);
+  if (!focus || encodeURIComponent(focus) !== encodedFocus) return null;
+  return { userId, date: parsedDate, workspaceId, focus };
 }
 
 export const APP_SETTINGS_LINK_TABS = [
