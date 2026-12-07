@@ -221,3 +221,30 @@ it('discloses promotional seat-expansion discount before deadline and reverts im
     vi.useRealTimers();
   }
 });
+
+it('omits the deferred-charge note while seat admission is blocked by an unpaid invoice', async () => {
+  const basePreview = {
+    status: 'billed' as const,
+    interval: 'month' as const,
+    unitAmount: 1000,
+    proratedAmount: 567,
+    currentPeriodEnd: Date.UTC(2026, 11, 24),
+    invoiceAt: Date.UTC(2026, 11, 24),
+    seatCount: 28,
+    nextSeatCount: 29,
+    nextRenewalAmount: 29000,
+  };
+
+  await act(async () =>
+    root.render(
+      createElement(SeatCostNotice, {
+        preview: { ...basePreview, paymentAction: 'payment_required' },
+      })
+    )
+  );
+  expect(container.textContent).toContain('Pay the outstanding invoices in Billing settings');
+  expect(container.textContent).not.toContain('Nothing is charged now');
+
+  await act(async () => root.render(createElement(SeatCostNotice, { preview: basePreview })));
+  expect(container.textContent).toContain('Nothing is charged now');
+});

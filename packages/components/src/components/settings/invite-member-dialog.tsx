@@ -433,11 +433,13 @@ export function SeatCostNotice({
           {t('workspace.invite.seat.collectionDate', { date: formatDate(preview.invoiceAt) })}
         </p>
       )}
-      <p {...stylex.props(styles.costNote)}>
-        {yearly
-          ? t('workspace.invite.seat.chargeNoteYear')
-          : t('workspace.invite.seat.chargeNoteMonth')}
-      </p>
+      {preview.paymentAction !== 'payment_required' && (
+        <p {...stylex.props(styles.costNote)}>
+          {yearly
+            ? t('workspace.invite.seat.chargeNoteYear')
+            : t('workspace.invite.seat.chargeNoteMonth')}
+        </p>
+      )}
       {preview.nextRenewalAmount === null && (
         <p {...stylex.props(styles.costNote)}>{t('workspace.invite.seat.renewalUnknown')}</p>
       )}
