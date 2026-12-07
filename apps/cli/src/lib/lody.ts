@@ -909,7 +909,11 @@ export class Lody {
       try {
         await this.runtime.cleanup();
       } finally {
-        await (await this.encryptedPlugin)?.dispose();
+        try {
+          if (!this.startReceipt) await this.documentManager.cleanUp?.();
+        } finally {
+          await (await this.encryptedPlugin)?.dispose();
+        }
       }
     }
   };
@@ -1050,6 +1054,14 @@ export class Lody {
     if (!(await this.encryptedWorkspace.status()).hasCurrentKey)
       throw new Error('e2ee_waiting_for_key');
     return true;
+  }
+
+  async settleRejectedMachineAccess(): Promise<void> {
+    await this.encryptedWorkspace?.settleRejectedMachineAccess();
+  }
+
+  async encryptedRemovalCleanup(): Promise<void> {
+    await this.encryptedWorkspace?.removalCleanup();
   }
 
   async attachRemoteBridge(): Promise<void> {
