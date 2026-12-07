@@ -5245,8 +5245,12 @@ export class MessageHandler {
       ) => {
         if (agentConfigId)
           this.executionService.noteProviderRateLimitsUpdate(agentConfigId, binding, snapshot);
-        for (const limits of snapshot.rateLimits)
-          void this.workspaceDocument.updateRateLimits(machineId, agentConfigId, cliType, limits);
+        void this.workspaceDocument.updateRateLimits(
+          machineId,
+          agentConfigId,
+          cliType,
+          snapshot.rateLimits
+        );
       }
     );
 

@@ -2426,6 +2426,7 @@
   "sessions.usage.monthlySpend": "Dépenses mensuelles",
   "sessions.usage.openWithRemaining": "Ouvrir les détails d'utilisation, {{percent}} % restants",
   "sessions.usage.openWithUsed": "Ouvrir les détails d'utilisation, {{percent}} % utilisés",
+  "sessions.usage.refreshing": "Actualisation de l'utilisation…",
   "sessions.usage.remainingPercent": "{{percent}} % restants",
   "sessions.usage.title": "Utilisation",
   "sessions.usage.unavailable": "Le fournisseur n'a pas signalé l'utilisation pour ce forfait",

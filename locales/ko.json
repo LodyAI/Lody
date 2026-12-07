@@ -2426,6 +2426,7 @@
   "sessions.usage.monthlySpend": "월간 지출",
   "sessions.usage.openWithRemaining": "사용량 세부 정보 열기, {{percent}}% 남음",
   "sessions.usage.openWithUsed": "사용량 세부 정보 열기, {{percent}}% 사용됨",
+  "sessions.usage.refreshing": "사용량 새로고침 중…",
   "sessions.usage.remainingPercent": "{{percent}}% 남음",
   "sessions.usage.title": "사용량",
   "sessions.usage.unavailable": "공급자가 이 플랜의 사용량을 보고하지 않았습니다",

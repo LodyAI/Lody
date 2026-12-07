@@ -1,5 +1,5 @@
 import { cn } from '@/lib/utils';
-import { memo, useCallback, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowLeftRight } from 'lucide-react';
 import { space } from '@lody/ui/tokens/scales.stylex';
@@ -39,7 +39,7 @@ import {
 } from '@/lib/session-usage';
 
 export type SessionUsagePopoverProps = {
-  onRefreshQuota?: () => void;
+  onRefreshQuota?: () => Promise<boolean>;
   contextWindowUsage?: SessionContextWindowUsage | null;
   rateLimits?: MachineRateLimits | null;
   agentType: string;
@@ -75,6 +75,22 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
 }: SessionUsagePopoverProps) {
   const { t, i18n } = useTranslation();
   const [isForecastOpen, setIsForecastOpen] = useState(false);
+  const [pendingRefresh, setPendingRefresh] = useState<{
+    promise: Promise<boolean>;
+    trigger: NonNullable<SessionUsagePopoverProps['onRefreshQuota']>;
+  } | null>(null);
+  useEffect(() => {
+    if (!pendingRefresh) return undefined;
+    let active = true;
+    const clear = () => {
+      if (active) setPendingRefresh((current) => (current === pendingRefresh ? null : current));
+    };
+    void pendingRefresh.promise.then(clear, clear);
+    return () => {
+      active = false;
+    };
+  }, [pendingRefresh]);
+  const showRefreshFeedback = Boolean(onRefreshQuota) && pendingRefresh?.trigger === onRefreshQuota;
   const intlLocale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const context = getContextWindowUsageData(contextWindowUsage);
   const rateLimit = resolveAgentRateLimitForModel({
@@ -132,7 +148,9 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
     <>
       <Popover.Root
         onOpenChange={(open) => {
-          if (open) onRefreshQuota?.();
+          if (open && onRefreshQuota) {
+            setPendingRefresh({ promise: onRefreshQuota(), trigger: onRefreshQuota });
+          }
         }}
       >
         <Popover.Trigger
@@ -193,7 +211,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
             />
           ) : null}
 
-          {(context || isContextCompacting) && hasRateLimitDetails ? (
+          {(context || isContextCompacting) && (hasRateLimitDetails || showRefreshFeedback) ? (
             <Separator {...stylex.props(styles.separator)} />
           ) : null}
 
@@ -255,6 +273,19 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
                   </div>
                 </div>
               ) : null}
+            </div>
+          ) : null}
+          {showRefreshFeedback ? (
+            <div
+              role="status"
+              {...stylex.props(styles.refreshInline, hasRateLimitDetails && styles.refreshStatus)}
+            >
+              <Spinner
+                diameter="calc(var(--spacing) * 3)"
+                {...stylex.props(styles.spinnerMuted)}
+                aria-hidden="true"
+              />
+              <span>{t('sessions.usage.refreshing', 'Refreshing usage…')}</span>
             </div>
           ) : null}
 
@@ -393,6 +424,17 @@ const styles = stylex.create({
     fontSize: '11px',
     fontWeight: themeFontWeight.medium,
     color: themeColors.mutedForeground,
+  },
+  refreshInline: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    fontSize: '11px',
+    color: themeColors.mutedForeground,
+    minWidth: 0,
+  },
+  refreshStatus: {
+    marginTop: themeSpace[2],
   },
   compacting: {
     display: 'flex',

@@ -4082,21 +4082,26 @@ export class LoroDocumentManager {
     machineId: MachineId,
     agentConfigId: AgentConfigId | undefined,
     cliType: string,
-    limits: RateLimit,
+    limits: RateLimit | readonly RateLimit[],
     shouldWrite: () => boolean = () => true,
-    expectedConfig?: AgentConfigMeta
+    expectedConfig?: AgentConfigMeta,
+    options?: { readonly awaitSync?: { readonly reason: string; readonly timeoutMs: number } }
   ): Promise<void> {
     if (!this.machine) {
       this.machine = this.createMachineDocument(machineId);
       await this.machine.init();
     }
-    await this.machine.updateRateLimits(
+    const awaitSync = options?.awaitSync;
+    const changed = await this.machine.updateRateLimits(
       agentConfigId,
       cliType,
       limits,
       shouldWrite,
-      expectedConfig
+      expectedConfig,
+      awaitSync ? { sync: 'none' } : undefined
     );
+    if (!changed || !awaitSync || !shouldWrite()) return;
+    await this.machineFlockSync.markDirtyAndWait(machineId, awaitSync);
   }
 
   async updateAcpCapabilities(
@@ -6550,35 +6555,48 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
   async updateRateLimits(
     agentConfigId: AgentConfigId | undefined,
     cliType: string,
-    limits: RateLimit,
+    limits: RateLimit | readonly RateLimit[],
     shouldWrite: () => boolean = () => true,
-    expectedConfig?: AgentConfigMeta
-  ): Promise<void> {
-    if (!agentConfigId && !isBuiltinAgentType(cliType)) return;
+    expectedConfig?: AgentConfigMeta,
+    options?: { readonly sync?: 'background' | 'none' }
+  ): Promise<boolean> {
+    if (!agentConfigId && !isBuiltinAgentType(cliType)) return false;
+    const batch = Array.isArray(limits) ? limits : [limits];
+    if (batch.length === 0) return false;
     return this.enqueueRateLimitsUpdate(async () => {
-      const limitId = ((limits as { limitId?: string }).limitId ?? cliType).trim() || cliType;
       const handle = await this.openMachineFlockDoc();
-      if (!shouldWrite()) return;
+      if (!shouldWrite()) return false;
       if (expectedConfig) {
         const current = getMachineFlockAgentConfigs(
           readMachineFlockRowsFromFlock(handle.flock, { families: ['agentConfig'] })
         )[expectedConfig.id];
-        if (!current || JSON.stringify(current) !== JSON.stringify(expectedConfig)) return;
+        if (!current || JSON.stringify(current) !== JSON.stringify(expectedConfig)) return false;
       }
-      const changed = writeMachineFlockRowToFlock(handle.flock, {
-        key: agentConfigId
-          ? machineFlockKeys.rateLimit(agentConfigId, cliType, limitId)
-          : machineFlockKeys.legacyRateLimit(cliType as CliType, limitId),
-        value: limits,
-      });
-      if (changed) {
-        await this.repo.flush();
-        if (this.markMachineFlockDirty) {
-          this.markMachineFlockDirty('rate-limit-update');
-        } else {
-          await handle.syncOnce().catch(() => undefined);
+      let changed = false;
+      for (const limit of batch) {
+        const limitId = ((limit as { limitId?: string }).limitId ?? cliType).trim() || cliType;
+        if (
+          writeMachineFlockRowToFlock(handle.flock, {
+            key: agentConfigId
+              ? machineFlockKeys.rateLimit(agentConfigId, cliType, limitId)
+              : machineFlockKeys.legacyRateLimit(cliType as CliType, limitId),
+            value: limit,
+          })
+        ) {
+          changed = true;
         }
       }
+      if (changed) {
+        await this.repo.flush();
+        if (options?.sync !== 'none') {
+          if (this.markMachineFlockDirty) {
+            this.markMachineFlockDirty('rate-limit-update');
+          } else {
+            await handle.syncOnce().catch(() => undefined);
+          }
+        }
+      }
+      return changed;
     });
   }
 

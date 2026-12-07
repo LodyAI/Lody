@@ -2426,6 +2426,7 @@
   "sessions.usage.monthlySpend": "Расходы за месяц",
   "sessions.usage.openWithRemaining": "Открыть детали использования, осталось {{percent}}%",
   "sessions.usage.openWithUsed": "Открыть детали использования, использовано {{percent}}%",
+  "sessions.usage.refreshing": "Обновление лимита…",
   "sessions.usage.remainingPercent": "Осталось {{percent}}%",
   "sessions.usage.title": "Использование",
   "sessions.usage.unavailable": "Провайдер не передал данные об использовании для этого тарифа",

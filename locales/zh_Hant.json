@@ -2600,6 +2600,7 @@
   "sessions.usage.monthlySpend": "本月消費",
   "sessions.usage.openWithRemaining": "開啟用量詳情，剩餘 {{percent}}%",
   "sessions.usage.openWithUsed": "開啟用量詳情，已使用 {{percent}}%",
+  "sessions.usage.refreshing": "正在重新整理額度…",
   "sessions.usage.remainingPercent": "剩餘 {{percent}}%",
   "sessions.usage.title": "用量",
   "sessions.usage.unavailable": "服務供應商未提供此方案的用量資料",

@@ -3,6 +3,7 @@ import {
   type LoroStreamsWebSocketOptions,
   type ManagedDaemonUpgradeOptions,
 } from '@lody/shared';
+import { PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS } from '@lody/shared/acp-startup-budget';
 import {
   CodeCollabOpenDiffManifestResponseSchema,
   CodeCollabReadBlobResponseSchema,
@@ -3676,7 +3677,7 @@ export class LoroStreamsMachineRpcClient {
     return (await this.sendRequest({
       method: 'machine/provider-rate-limits-refresh',
       params: { configId },
-      timeoutMs: 60_000,
+      timeoutMs: PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS,
     })) as MachineProviderRateLimitsRefreshResponse | null;
   }
 
