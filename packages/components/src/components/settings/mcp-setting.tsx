@@ -36,7 +36,7 @@ import {
   type McpServerId,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
-import { settingsActionIntentAtom, userAtom } from '@/atoms';
+import { settingsActionIntentAtom, settingsSelectedMachineIdAtom, userAtom } from '@/atoms';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import {
   useWorkspaceMcpCatalog,
@@ -67,6 +67,7 @@ import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useMachineFlockRowsByMachineIds } from '@/hooks/use-machine-flock-rows';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import {
   settingsEditorDialogStyles,
   SETTINGS_EDITOR_DIALOG_WIDTH,
@@ -90,6 +91,13 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: 1.375,
     color: colors.secondaryLabel,
+  },
+  scopeNoteWithAction: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[2],
+    rowGap: space[1],
   },
   scopeError: {
     margin: 0,
@@ -127,6 +135,7 @@ type EditorState =
 
 export function McpSetting() {
   const { t, i18n } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const postHog = usePostHog();
   const user = useAtomValue(userAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -151,7 +160,13 @@ export function McpSetting() {
   const [defaultError, setDefaultError] = useState<string>();
   const [pendingRemoval, setPendingRemoval] = useState<WorkspaceMcpServerMeta | null>(null);
   const [removing, setRemoving] = useState(false);
-  const [selectedMachineIdState, setSelectedMachineIdState] = useState<MachineId | null>(null);
+  const requestedMachineId = useAtomValue(settingsSelectedMachineIdAtom);
+  const [selectedMachineIdState, setSelectedMachineIdState] = useState<MachineId | null>(
+    requestedMachineId
+  );
+  useEffect(() => {
+    if (requestedMachineId) setSelectedMachineIdState(requestedMachineId);
+  }, [requestedMachineId]);
   const draftId = useRef<McpServerId | undefined>(undefined);
 
   /** The first entry made from each official template shows as that service. */
@@ -238,11 +253,11 @@ export function McpSetting() {
     setSubmitting(false);
     setError(undefined);
     setDefaultError(undefined);
-    setSelectedMachineIdState(null);
+    setSelectedMachineIdState(requestedMachineId);
     return () => {
       scope.current += 1;
     };
-  }, [runtime, localMachineId, user?.id]);
+  }, [runtime, localMachineId, user?.id, requestedMachineId]);
 
   const openEditor = (next: EditorState) => {
     draftId.current = next.mode === 'pick' ? (crypto.randomUUID() as McpServerId) : undefined;
@@ -486,14 +501,27 @@ export function McpSetting() {
       ) : null}
 
       {selectedMachine && !scopedDefaults.canManage ? (
-        <p {...stylex.props(styles.scopeNote)}>
+        <div {...stylex.props(styles.scopeNote, styles.scopeNoteWithAction)}>
+          <span>
+            {scopedDefaults.management.kind === 'read_only' &&
+            scopedDefaults.management.reason === 'signed_out'
+              ? t('settings.mcp.machineReadOnlySignedOut')
+              : t('settings.mcp.machineReadOnlyNotOwner', {
+                  machine: selectedMachine.name || selectedMachine.id,
+                })}
+          </span>
           {scopedDefaults.management.kind === 'read_only' &&
-          scopedDefaults.management.reason === 'signed_out'
-            ? t('settings.mcp.machineReadOnlySignedOut')
-            : t('settings.mcp.machineReadOnlyNotOwner', {
-                machine: selectedMachine.name || selectedMachine.id,
-              })}
-        </p>
+          scopedDefaults.management.reason !== 'signed_out' ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="mini"
+              onClick={() => openSettings('machines', { machineId: selectedMachine.id })}
+            >
+              {t('settings.mcp.viewMachine', 'View machine')}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
 
       {defaultError ? (
@@ -532,6 +560,10 @@ export function McpSetting() {
                     hideLocalAction={viewingRemoteMachine}
                     onCheck={() => void probes.check(server)}
                     onEdit={() => openEditor({ mode: 'edit', entry: server })}
+                    onSelectMachine={(machineId) => {
+                      setDefaultError(undefined);
+                      setSelectedMachineIdState(machineId);
+                    }}
                     onToggleDefault={(enabled) => void toggleDefault(server, enabled)}
                     onRemove={() => setPendingRemoval(server)}
                   />
@@ -718,6 +750,7 @@ export function McpServerRow({
   hideLocalAction = false,
   onEdit,
   onCheck,
+  onSelectMachine,
   onToggleDefault,
   onRemove,
 }: {
@@ -732,6 +765,7 @@ export function McpServerRow({
   hideLocalAction?: boolean;
   onEdit: () => void;
   onCheck: () => void;
+  onSelectMachine?: (machineId: MachineId) => void;
   onToggleDefault: (enabled: boolean) => void;
   onRemove: () => void;
 }) {
@@ -787,6 +821,7 @@ export function McpServerRow({
       <div {...stylex.props(catalog.actions, styles.actions)}>
         <MachineStack
           machines={machines}
+          onSelectMachine={onSelectMachine}
           command={
             signIn === 'oauth' || signIn === 'token'
               ? `lody mcp auth ${signIn === 'token' ? 'token' : 'login'} ${server.id}`

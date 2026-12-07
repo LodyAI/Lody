@@ -36,6 +36,14 @@ vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => ({ requestAuthRecovery: vi.fn() }),
 }));
 
+vi.mock('../src/hooks/use-open-settings', () => ({
+  useOpenSettings: () => ({ openSettings: vi.fn() }),
+}));
+vi.mock('../src/components/settings/settings-tabs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/components/settings/settings-tabs')>();
+  return { ...actual, useVisibleSettingsTabs: () => [] };
+});
+
 const machine: MachineViewMeta = {
   id: 'machine-test' as MachineId,
   name: 'MacBook Pro',

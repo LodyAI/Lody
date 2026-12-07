@@ -199,6 +199,7 @@ export const settingsActiveTabAtom = atom<SettingsTabId>(SETTINGS_DEFAULT_TAB);
 export const settingsPluginTargetAtom = atom<{ pluginId: string; page?: string } | null>(null);
 export const settingsSelectedMachineIdAtom = atom<MachineId | null>(null);
 export const settingsSelectedProjectKeyAtom = atom<string | null>(null);
+export const settingsMachineOwnerFilterAtom = atom<string | null>(null);
 
 export type SettingsActionIntent = {
   id: number;

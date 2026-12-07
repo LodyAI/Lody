@@ -46,6 +46,7 @@ import {
   settingsPluginTargetAtom,
   settingsDialogOpenAtom,
   settingsSelectedMachineIdAtom,
+  settingsMachineOwnerFilterAtom,
   settingsSelectedProjectKeyAtom,
 } from '@/atoms';
 import { ScrollArea } from '@lody/ui/scroll-area';
@@ -320,6 +321,7 @@ function SettingsModalBody() {
   const resetPlugin = useSetAtom(settingsPluginTargetAtom);
   const setSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
   const setSelectedProjectKey = useSetAtom(settingsSelectedProjectKeyAtom);
+  const setMachineOwnerFilter = useSetAtom(settingsMachineOwnerFilterAtom);
   const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
   const canReportBug = useAppCapability('bugReport');
   const { data: session } = useStableSession();
@@ -340,9 +342,10 @@ function SettingsModalBody() {
       resetPlugin(null);
       setSelectedMachineId(null);
       setSelectedProjectKey(null);
+      setMachineOwnerFilter(null);
       setActiveTab(tabId);
     },
-    [resetPlugin, setActiveTab, setSelectedMachineId, setSelectedProjectKey]
+    [resetPlugin, setActiveTab, setSelectedMachineId, setSelectedProjectKey, setMachineOwnerFilter]
   );
   const handleNavigationItemFocus = useCallback(
     (item: HTMLElement) => {
@@ -694,6 +697,7 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
   // Mobile routes keep the machine in URL search. The modal uses a shared atom
   // so Account shortcuts can select a machine before switching tabs.
   const [selectedMachineId, setSelectedMachineId] = useAtom(settingsSelectedMachineIdAtom);
+  const [machineOwnerFilter, setMachineOwnerFilter] = useAtom(settingsMachineOwnerFilterAtom);
 
   switch (tabId) {
     case 'preferences':
@@ -738,6 +742,8 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
           mode="machines"
           selectedMachineId={selectedMachineId}
           onSelectedMachineChange={setSelectedMachineId}
+          ownerFilterUserId={machineOwnerFilter}
+          onOwnerFilterClear={() => setMachineOwnerFilter(null)}
         />
       );
     case 'github':

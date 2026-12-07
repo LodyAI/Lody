@@ -559,15 +559,16 @@ function SessionDeepLinkRouter() {
             ? getLocalProjectVisibilityKey(pendingAction.machineId, pendingAction.localProjectId)
             : undefined
         : undefined;
-    store.set(settingsActionIntentAtom, nextSettingsActionIntent(pendingAction));
     if (sameWorkspace) {
       // Appearance is part of Preferences; older links still name it.
       openSettings(pendingAction.tab === 'appearance' ? 'preferences' : pendingAction.tab, {
         machineId,
         projectKey,
+        action: pendingAction,
       });
       return;
     }
+    store.set(settingsActionIntentAtom, nextSettingsActionIntent(pendingAction));
     void navigate({
       to: `/$workspaceName/settings/${pendingAction.tab}`,
       params: { workspaceName: resolution.slug },

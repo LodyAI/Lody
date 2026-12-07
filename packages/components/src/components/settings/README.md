@@ -23,6 +23,8 @@ Preferences. Members (`people`) and General (`workspace`) render the same
 the research behind the grouping:
 [settings navigation](../../../../../.agents/notes/implemented/feature/2026-12-03-settings-navigation.md).
 
+Cross-links use `useOpenSettings().openSettings`, which rewrites the selected machine, project, and machine-owner context atoms on every call, clearing them when no target is supplied. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; the GitHub sub-page seeds repository search from a `github:<owner/repo>` project key. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
+
 ## Loading settings
 
 Component-only settings routes use TanStack `.lazy.tsx` files. Search validation

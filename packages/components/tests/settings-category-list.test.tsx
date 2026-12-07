@@ -57,6 +57,7 @@ const navigateMock = vi.fn();
 
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => navigateMock,
+  useRouter: () => ({ navigate: navigateMock }),
   useParams: () => ({ workspaceName: 'acme' }),
   useLocation: () => ({ pathname: route.pathname }),
 }));
@@ -191,9 +192,11 @@ describe('SettingsCategoryList', () => {
     root = createRoot(container);
     await act(async () =>
       root?.render(
-        <Provider store={store}>
-          <BetaFeaturesSection />
-        </Provider>
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <BetaFeaturesSection />
+          </Provider>
+        </TestCloudPlatformProvider>
       )
     );
     const control = container.querySelector<HTMLElement>(
@@ -236,10 +239,12 @@ describe('SettingsCategoryList', () => {
     root = createRoot(container);
     await act(async () => {
       root?.render(
-        <Provider store={store}>
-          <ExperimentalFeaturesSection />
-          <BetaFeaturesSection />
-        </Provider>
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <ExperimentalFeaturesSection />
+            <BetaFeaturesSection />
+          </Provider>
+        </TestCloudPlatformProvider>
       );
     });
     expect(container.textContent).not.toContain('Review agent');

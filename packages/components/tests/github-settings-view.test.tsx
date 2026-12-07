@@ -26,6 +26,8 @@ const authState = vi.hoisted(() => ({
   error: '',
   linkedCallback: '',
   repos: [],
+  projectKey: null as string | null,
+  settingsOpens: [] as Array<{ tab: string; options?: unknown }>,
 }));
 vi.mock('../src/lib/electron', () => ({ isElectronRenderer: () => authState.electron }));
 vi.mock('../src/lib/native-platform', () => ({ isNativeAppShell: () => authState.native }));
@@ -37,10 +39,22 @@ vi.mock('../src/lib/native-browser', () => ({
 }));
 vi.mock('../src/lib/app-platform', () => ({ useAppCapability: () => authState.available }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => authState.mobile }));
-vi.mock('../src/atoms', () => ({ currentWorkspaceSlugAtom: {} }));
+vi.mock('../src/atoms', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/atoms')>()),
+}));
 vi.mock('jotai', async (importOriginal) => ({
   ...(await importOriginal<typeof import('jotai')>()),
-  useAtomValue: () => 'test-workspace',
+  useAtomValue: (atom: { debugLabel?: string }) =>
+    atom?.debugLabel === 'settingsSelectedProjectKeyAtom'
+      ? authState.projectKey
+      : 'test-workspace',
+}));
+vi.mock('../src/hooks/use-open-settings', () => ({
+  useOpenSettings: () => ({
+    openSettings: (tab: string, options?: unknown) => {
+      authState.settingsOpens.push({ tab, options });
+    },
+  }),
 }));
 vi.mock('../src/lib/github-token', () => ({ invalidateGitHubTokensForWorkspace: () => {} }));
 vi.mock('../src/lib/toast', () => ({
@@ -99,6 +113,10 @@ import { GitHubInstallationNotice } from '../src/components/settings/github-inst
 import { resolveDesktopGitHubInstallDeepLinkPath } from '../src/lib/desktop-github-install-deep-link';
 import { readGitHubInstallRetry } from '../src/lib/github-installation-recovery';
 import { IntegrationsSettingsComponent } from '../src/components/settings/integrations-setting';
+import { settingsSelectedProjectKeyAtom } from '../src/atoms';
+
+(settingsSelectedProjectKeyAtom as { debugLabel?: string }).debugLabel =
+  'settingsSelectedProjectKeyAtom';
 import { MobileSettingsFoldContext } from '../src/components/mobile/mobile-settings-fold-context';
 
 const repo = (repoFullName: string, enabled: boolean): SettingsWorkspaceRepoWithStatus => ({
@@ -166,7 +184,9 @@ describe('GitHubSettingsView', () => {
       openResult: true,
       error: '',
       linkedCallback: '',
+      projectKey: null,
     });
+    authState.settingsOpens.length = 0;
     vi.stubEnv('VITE_SITE_URL', 'https://preview.example.com');
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -177,6 +197,18 @@ describe('GitHubSettingsView', () => {
     await act(async () => root.unmount());
     container.remove();
     vi.unstubAllEnvs();
+  });
+
+
+  it('seeds the repository search from a focused GitHub project key', async () => {
+    authState.projectKey = 'github:loro-dev/loro';
+    Element.prototype.scrollIntoView = vi.fn();
+    await render(false);
+    const search = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    expect(search.value).toBe('loro-dev/loro');
+    expect(container.textContent).toContain('loro-dev');
+    expect(container.textContent).toContain('loro');
+    expect(container.textContent).not.toContain('zxch3n');
   });
 
   it('shows a member the repositories without letting them change any', async () => {

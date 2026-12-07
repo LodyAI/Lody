@@ -81,6 +81,7 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     color: colors.label,
   },
+  statusMessageText: { margin: 0 },
   row: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   listRow: {
     display: 'flex',
@@ -300,6 +301,7 @@ function TeamSession({
   const [email, setEmail] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [messageNeedsBilling, setMessageNeedsBilling] = useState(false);
   const [link, setLink] = useState<string | null>(null);
   const [approving, setApproving] = useState<string | null>(null);
   const [deliveries, setDeliveries] = useState<E2eeMemberKeyDelivery[]>([]);
@@ -360,6 +362,7 @@ function TeamSession({
     working.current = true;
     setBusy(true);
     setMessage(null);
+    setMessageNeedsBilling(false);
     try {
       await action();
     } catch (error) {
@@ -372,18 +375,20 @@ function TeamSession({
             : kind === 'generic'
               ? 'e2ee.team.error.actionFailed'
               : 'e2ee.team.error.actionNetwork';
-      if (current())
+      if (current()) {
+        const billingKey =
+          error instanceof MemberLimitReached ? 'e2ee.team.memberLimit' : seatBillingErrorKey(error);
         setMessage(
           t(
-            error instanceof MemberLimitReached
-              ? 'e2ee.team.memberLimit'
-              : (seatBillingErrorKey(error) ??
-                  // An applicant of the unsigned invitation for this email is still waiting.
-                  (e2eeErrorCode(error) === 'e2ee_member_invitation_request_pending'
-                    ? 'e2ee.team.invitationRequestPending'
-                    : messageKey))
+            billingKey ??
+              // An applicant of the unsigned invitation for this email is still waiting.
+              (e2eeErrorCode(error) === 'e2ee_member_invitation_request_pending'
+                ? 'e2ee.team.invitationRequestPending'
+                : messageKey)
           )
         );
+        setMessageNeedsBilling(Boolean(billingKey));
+      }
     } finally {
       working.current = false;
       if (current()) setBusy(false);
@@ -763,9 +768,14 @@ function TeamSession({
       </Card.Header>
       <div {...stylex.props(styles.stack)}>
         {message && (
-          <p role="status" {...stylex.props(styles.statusMessage)}>
-            {message}
-          </p>
+          <div role="status" {...stylex.props(styles.statusMessage, styles.row)}>
+            <p {...stylex.props(styles.statusMessageText)}>{message}</p>
+            {messageNeedsBilling && onOpenBilling ? (
+              <Button type="button" size="small" variant="secondary" onClick={onOpenBilling}>
+                {t('workspace.invite.seat.manageBilling')}
+              </Button>
+            ) : null}
+          </div>
         )}
         <form
           {...stylex.props(styles.inviteRow)}

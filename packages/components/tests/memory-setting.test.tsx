@@ -10,6 +10,7 @@ import type {
   MemoryAssociation,
 } from '@lody/shared';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
+import { settingsSelectedMachineIdAtom } from '../src/atoms';
 import { MemorySetting, RoleMemoryPicker } from '../src/components/settings/memory-setting';
 import { MemoryAgentConnectList } from '../src/components/settings/memory-agent-connect';
 import { MemoryInstallCard } from '../src/components/settings/memory-install';
@@ -169,9 +170,10 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-async function renderSetting() {
+async function renderSetting(configureStore?: (store: ReturnType<typeof createStore>) => void) {
   const store = createStore();
   store.set(localProbeResultAtom, { ok: true, machineId: localId });
+  configureStore?.(store);
   await act(async () =>
     root.render(
       <Provider store={store}>
@@ -227,6 +229,18 @@ const saved = {
   name: 'Reviewer',
   description: 'Review lessons',
 };
+
+it('selects the machine requested through settings navigation', async () => {
+  await renderSetting((store) => store.set(settingsSelectedMachineIdAtom, remoteId));
+
+  const selected = [
+    ...document.querySelectorAll<HTMLButtonElement>('button[data-pill="true"]'),
+  ].find(
+    (node) =>
+      node.getAttribute('aria-pressed') === 'true' || node.getAttribute('data-state') === 'on'
+  );
+  expect(selected?.textContent).toContain('Build box');
+});
 
 it('offers no way to add a memory to a provider this machine cannot reach', async () => {
   // The step belongs to the provider's own block, so it only exists once that

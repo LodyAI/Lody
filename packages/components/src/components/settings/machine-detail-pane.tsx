@@ -61,6 +61,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useMachineActionState } from '@/hooks/use-machine-action-state';
 import { MobileSettingsDetailHeader } from '@/components/mobile/mobile-settings-layout';
 import { MobileSettingsSection } from '@/components/mobile/mobile-settings-row';
@@ -87,6 +88,7 @@ import {
   type WorkspaceMachineAccordionMeta,
 } from './workspace-machine-accordion';
 import { settingsType as type } from './type.stylex';
+import { useVisibleSettingsTabs } from './settings-tabs';
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
@@ -592,6 +594,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     onRemoveCloudMachine,
   } = props;
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const contentMode = useAtomValue(workspaceContentModeAtom);
   const ordinarySharing =
     !contentMode?.descriptor ||
@@ -620,6 +623,27 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
             m.status?.type === 'requestPermission' ||
             m.status?.type === 'initializing')
       ).length;
+
+  const offlineSettingsActions = !cloudMachine ? (
+    <>
+      <Button
+        type="button"
+        variant="secondary"
+        size="small"
+        onClick={() => openSettings('agents', { machineId: machine.id })}
+      >
+        {t('settings.machines.viewAiProviders', 'View AI Providers')}
+      </Button>
+      <Button
+        type="button"
+        variant="secondary"
+        size="small"
+        onClick={() => openSettings('projects', { machineId: machine.id })}
+      >
+        {t('settings.machines.viewProjects', 'View projects')}
+      </Button>
+    </>
+  ) : null;
 
   const trackedOnPing = useMemo(
     () =>
@@ -667,6 +691,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     onUpgradeDaemon,
   });
   const effectivePingLatencyMs = pingLatencyMs ?? initialPingLatencyMs;
+  const peopleSettingsVisible = useVisibleSettingsTabs().some((tab) => tab.id === 'people');
   const pendingRenameRef = useRef(false);
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [revoking, setRevoking] = useState(false);
@@ -788,18 +813,37 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     </>
   ) : null;
 
+  const renderOwnedBy = () => {
+    if (!ownerName) return null;
+    const label = t('workspace.machines.ownedBy', {
+      owner: ownerName,
+      defaultValue: 'Owned by {{owner}}',
+    });
+    const ownerIndex = label.indexOf(ownerName);
+    if (!peopleSettingsVisible || ownerIndex < 0) return label;
+    return (
+      <>
+        {label.slice(0, ownerIndex)}
+        <Button
+          type="button"
+          variant="link"
+          fontSize="inherit"
+          onClick={() => openSettings('people')}
+        >
+          {ownerName}
+        </Button>
+        {label.slice(ownerIndex + ownerName.length)}
+      </>
+    );
+  };
+
   const nestedMetaContent = cloudDisplay ? (
     <>
       <span>{formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)}</span>
       {ownerName && !isOwn ? (
         <>
           <span aria-hidden> · </span>
-          <span>
-            {t('workspace.machines.ownedBy', {
-              owner: ownerName,
-              defaultValue: 'Owned by {{owner}}',
-            })}
-          </span>
+          <span>{renderOwnedBy()}</span>
         </>
       ) : null}
       {cloudDisplay.region ? (
@@ -825,12 +869,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
       {ownerName && !isOwn ? (
         <>
           <span aria-hidden> · </span>
-          <span>
-            {t('workspace.machines.ownedBy', {
-              owner: ownerName,
-              defaultValue: 'Owned by {{owner}}',
-            })}
-          </span>
+          <span>{renderOwnedBy()}</span>
         </>
       ) : null}
       <span aria-hidden> · </span>
@@ -1067,6 +1106,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
               agentConfigs={configs}
               onOpenSession={onOpenMonitorSession}
               onTerminateSession={onTerminateMonitorSession}
+              offlineActions={offlineSettingsActions}
             />
 
             {accessContent ?? footer}
@@ -1670,6 +1710,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                   agentConfigs={configs}
                   onOpenSession={onOpenMonitorSession}
                   onTerminateSession={onTerminateMonitorSession}
+                  offlineActions={offlineSettingsActions}
                 />
               </>
             ) : (

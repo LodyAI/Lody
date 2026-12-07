@@ -565,7 +565,7 @@ export function StatusChip({
 }: { state: SessionStatusStripState } & InfoBarItemMode) {
   const presentation = useSessionStatusPresentation(state);
   if (!presentation) return null;
-  const { Icon, text, warning } = presentation;
+  const { Icon, text, warning, action } = presentation;
   const textClassName = stylex.props(warning ? styles.textWarning : styles.textMuted).className;
 
   if (itemMode.mode === 'cluster') {
@@ -578,7 +578,27 @@ export function StatusChip({
       />
     );
   }
-  return <StageChip icon={Icon} label={text} textClassName={textClassName} summary={text} />;
+  return (
+    <StageChip
+      icon={Icon}
+      label={text}
+      textClassName={textClassName}
+      summary={text}
+      trailing={
+        action ? (
+          <Button
+            type="button"
+            variant="secondary"
+            size="mini"
+            aria-label={action.ariaLabel}
+            onClick={action.onClick}
+          >
+            {action.label}
+          </Button>
+        ) : null
+      }
+    />
+  );
 }
 
 /* ── Goal ────────────────────────────────────────────────────────────── */

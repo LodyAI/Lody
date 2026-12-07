@@ -3,19 +3,27 @@ import { useCallback } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import type { MachineId } from '@lody/shared';
+import type { AppActionLink } from '@lody/shared/session-link';
 import {
   currentWorkspaceSlugAtom,
   settingsActiveTabAtom,
+  settingsActionIntentAtom,
   settingsDialogOpenAtom,
+  nextSettingsActionIntent,
   settingsSelectedMachineIdAtom,
   settingsSelectedProjectKeyAtom,
+  settingsMachineOwnerFilterAtom,
 } from '@/atoms';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
 import { useIsMobile } from './use-mobile';
 
+export type SettingsLinkAction = Extract<AppActionLink, { kind: 'settings' }>;
+
 type OpenSettingsOptions = {
   machineId?: MachineId;
   projectKey?: string;
+  machineOwnerUserId?: string;
+  action?: SettingsLinkAction;
 };
 
 /**
@@ -36,15 +44,19 @@ export function useOpenSettings() {
   const setActiveTab = useSetAtom(settingsActiveTabAtom);
   const setSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
   const setSelectedProjectKey = useSetAtom(settingsSelectedProjectKeyAtom);
+  const setMachineOwnerFilter = useSetAtom(settingsMachineOwnerFilterAtom);
+  const setActionIntent = useSetAtom(settingsActionIntentAtom);
 
   const openSettings = useCallback(
     (tab?: SettingsTabId, options?: OpenSettingsOptions) => {
       if (!workspaceSlug) return;
 
       const resolvedTab = tab ?? SETTINGS_DEFAULT_TAB;
-      if (options) {
-        setSelectedMachineId(options.machineId ?? null);
-        setSelectedProjectKey(options.projectKey ?? null);
+      setSelectedMachineId(options?.machineId ?? null);
+      setSelectedProjectKey(options?.projectKey ?? null);
+      setMachineOwnerFilter(options?.machineOwnerUserId ?? null);
+      if (options?.action) {
+        setActionIntent(nextSettingsActionIntent(options.action));
       }
 
       if (!isMobile) {
@@ -86,7 +98,7 @@ export function useOpenSettings() {
           void router.navigate({
             to: '/$workspaceName/settings/machines',
             params,
-            search: { machine: options?.machineId },
+            search: { machine: options?.machineId, owner: options?.machineOwnerUserId },
           });
           return;
         case 'agents':
@@ -139,10 +151,12 @@ export function useOpenSettings() {
     [
       isMobile,
       router,
+      setActionIntent,
       setActiveTab,
       setOpen,
       setSelectedMachineId,
       setSelectedProjectKey,
+      setMachineOwnerFilter,
       workspaceSlug,
     ]
   );

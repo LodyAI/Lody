@@ -1,5 +1,5 @@
 import { RoleMemoryPicker } from './memory-setting';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 import { useTranslation } from 'react-i18next';
@@ -18,6 +18,7 @@ import { buildAcpSelectorOptions } from '@/components/shared/acp-selector-option
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useWorkspaceAgentRoleActions } from '@/hooks/use-workspace-agent-roles';
 import {
   applyAgentRoleRunConfigDefaults,
@@ -34,9 +35,10 @@ import {
   type AgentRoleFormValue,
 } from '@/lib/agent-role-form';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { Button } from '@lody/ui/button';
 import { Menu } from '@lody/ui/menu';
 import { useMemoryAssociations } from '@/hooks/use-memory-associations';
-import { Dialog } from '@/ui/dialog';
+import { AlertDialog, Dialog } from '@/ui/dialog';
 import { AgentRoleForm, MachineStatusDot, type AddMachineItemProps } from './agent-role-form';
 import { useSettingsPane } from './settings-page-header';
 import { settingsEditorDialogStyles, SETTINGS_EDITOR_DIALOG_WIDTH } from './surface';
@@ -101,6 +103,7 @@ export function AgentRoleEditorDialog({
   source: 'settings' | 'chat_landing' | 'session_composer';
 }) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const postHog = usePostHog();
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const onlineMachineIds = useAtomValue(onlineMachineIdsAtom);
@@ -114,6 +117,18 @@ export function AgentRoleEditorDialog({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
+  const [pendingLeave, setPendingLeave] = useState<{
+    kind: 'agents' | 'memory';
+    machineId: MachineId;
+  } | null>(null);
+  const openEditorKey = openEditor
+    ? `${openEditor.mode}:${openEditor.mode === 'edit' ? openEditor.role.id : openEditor.roleId}`
+    : null;
+  const initialValueRef = useRef<{ key: string; value: AgentRoleFormValue } | null>(null);
+  if (openEditor && openEditorKey && initialValueRef.current?.key !== openEditorKey) {
+    initialValueRef.current = { key: openEditorKey, value: openEditor.value };
+  }
+  if (!openEditor) initialValueRef.current = null;
 
   const targetMachineIds = editor?.value.targets.map((target) => target.machineId) ?? [];
   const targetMachineKey = targetMachineIds.join('\0');
@@ -241,7 +256,22 @@ export function AgentRoleEditorDialog({
 
   const close = () => {
     setError(undefined);
+    setPendingLeave(null);
     onClose();
+  };
+
+  const leaveForSettings = (leave: { kind: 'agents' | 'memory'; machineId: MachineId }) => {
+    close();
+    openSettings(leave.kind, { machineId: leave.machineId });
+  };
+  const requestLeaveForSettings = (kind: 'agents' | 'memory', machineId: MachineId) => {
+    const leave = { kind, machineId };
+    const dirty =
+      openEditor &&
+      initialValueRef.current &&
+      !structurallyEqual(openEditor.value, initialValueRef.current.value);
+    if (dirty) setPendingLeave(leave);
+    else leaveForSettings(leave);
   };
 
   const save = async () => {
@@ -319,6 +349,7 @@ export function AgentRoleEditorDialog({
                         value: putAgentRoleFormTarget(editorValue, { ...editorTarget, memory }),
                       });
                   }}
+                  onAddMemory={() => requestLeaveForSettings('memory', editorTarget.machineId)}
                 />
               ) : undefined
             }
@@ -365,10 +396,70 @@ export function AgentRoleEditorDialog({
             isEditing={editor.mode === 'edit'}
             onSubmit={() => void save()}
             onCancel={close}
+            onAddAgent={(machineId) => requestLeaveForSettings('agents', machineId)}
           />
         ) : null}
+        <AlertDialog.Root
+          open={pendingLeave !== null}
+          onOpenChange={(open) => {
+            if (!open) setPendingLeave(null);
+          }}
+        >
+          <AlertDialog.Content>
+            <AlertDialog.Header>
+              <AlertDialog.Title>
+                {t('settings.agentRoles.leaveTitle', 'Leave without saving?')}
+              </AlertDialog.Title>
+              <AlertDialog.Description>
+                {t(
+                  'settings.agentRoles.leaveDescription',
+                  'Your changes to this role will be lost.'
+                )}
+              </AlertDialog.Description>
+            </AlertDialog.Header>
+            <AlertDialog.Footer>
+              <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  if (pendingLeave) leaveForSettings(pendingLeave);
+                }}
+              >
+                {t('settings.agentRoles.leaveConfirm', 'Leave')}
+              </Button>
+            </AlertDialog.Footer>
+          </AlertDialog.Content>
+        </AlertDialog.Root>
       </Dialog.Content>
     </Dialog.Root>
+  );
+}
+
+function structurallyEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((value, index) => structurallyEqual(value, right[index]))
+    );
+  }
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {
+    return false;
+  }
+  const leftEntries = Object.entries(left as Record<string, unknown>).filter(
+    ([, value]) => value !== undefined
+  );
+  const rightRecord = right as Record<string, unknown>;
+  const rightKeys = Object.keys(rightRecord).filter((key) => rightRecord[key] !== undefined);
+  return (
+    leftEntries.length === rightKeys.length &&
+    leftEntries.every(
+      ([key, value]) =>
+        Object.prototype.hasOwnProperty.call(rightRecord, key) &&
+        structurallyEqual(value, rightRecord[key])
+    )
   );
 }
 

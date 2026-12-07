@@ -13,6 +13,8 @@ import { CompactSection } from './compact-layout';
 import { Field, FormMessage } from './form-primitives';
 import { settingsCatalog as catalog } from './surface';
 import { SorbetProviderIcon } from './sorbet-provider-icon';
+import { useOpenSettings } from '@/hooks/use-open-settings';
+import type { MachineId } from '@lody/shared';
 
 export interface LodyAgentCredential {
   providerId: string;
@@ -47,6 +49,7 @@ export type LodyAgentConnectionRef = { kind: 'account' | 'endpoint'; id: string 
 
 export interface LodyAgentConnectionsProps {
   status: 'loading' | 'error' | 'unsupported' | 'ready';
+  machineId?: MachineId;
   credentials: readonly LodyAgentCredential[];
   providers: readonly LodyAgentCustomProvider[];
   /** Connections whose removal was sent but never confirmed; they stay until a re-read. */
@@ -80,6 +83,13 @@ const styles = stylex.create({
     paddingBlock: space[2],
   },
   attention: { color: colors.warning },
+  inlineAction: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[2],
+    rowGap: space[1],
+  },
   note: {
     margin: 0,
     paddingInline: space[4],
@@ -111,6 +121,7 @@ const styles = stylex.create({
  */
 export function LodyAgentConnections({
   status,
+  machineId,
   credentials,
   providers,
   uncertainRemovalIds,
@@ -122,6 +133,7 @@ export function LodyAgentConnections({
   endpointSignIn,
 }: LodyAgentConnectionsProps) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const [confirming, setConfirming] = useState<Connection | null>(null);
   const [adding, setAdding] = useState(false);
   const endpointIds = new Set(providers.map((provider) => provider.id));
@@ -158,9 +170,19 @@ export function LodyAgentConnections({
   const lines =
     status === 'unsupported'
       ? [
-          <p key="unsupported" {...stylex.props(styles.note)}>
-            {t('lodyAgentConnections.unsupported')}
-          </p>,
+          <div key="unsupported" {...stylex.props(styles.note, styles.inlineAction)}>
+            <span>{t('lodyAgentConnections.unsupported')}</span>
+            {machineId ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                onClick={() => openSettings('machines', { machineId })}
+              >
+                {t('lodyAgentConnections.openMachineSettings', 'Open machine settings')}
+              </Button>
+            ) : null}
+          </div>,
         ]
       : connections.length > 0
         ? connections.map((connection) => (

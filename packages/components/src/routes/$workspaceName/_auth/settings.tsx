@@ -9,6 +9,7 @@ import {
   settingsDialogOpenAtom,
   settingsSelectedMachineIdAtom,
   settingsSelectedProjectKeyAtom,
+  settingsMachineOwnerFilterAtom,
 } from '@/atoms';
 import type { MachineId } from '@lody/shared';
 import { AppThemeShell } from '@/components/app-theme-shell';
@@ -154,6 +155,7 @@ export function SettingsLayoutComponent() {
   const setSettingsModalTab = useSetAtom(settingsActiveTabAtom);
   const setSettingsMachineTarget = useSetAtom(settingsSelectedMachineIdAtom);
   const setSettingsProjectTarget = useSetAtom(settingsSelectedProjectKeyAtom);
+  const setSettingsOwnerFilter = useSetAtom(settingsMachineOwnerFilterAtom);
   useEffect(() => {
     if (isMobile || !isSettingsPath(location.pathname, workspaceName)) return;
     const plugin = location.pathname.match(/\/settings\/plugins\/([^/]+)\/?$/)?.[1];
@@ -172,6 +174,7 @@ export function SettingsLayoutComponent() {
     setSettingsProjectTarget(
       typeof locationSearch.project === 'string' ? locationSearch.project : null
     );
+    setSettingsOwnerFilter(typeof locationSearch.owner === 'string' ? locationSearch.owner : null);
     setSettingsModalOpen(true);
     // OAuth returns through this route before the desktop GitHub settings modal mounts.
     const hash =
@@ -211,8 +214,10 @@ export function SettingsLayoutComponent() {
     setSettingsModalTab,
     setSettingsMachineTarget,
     setSettingsProjectTarget,
+    setSettingsOwnerFilter,
     locationSearch.machine,
     locationSearch.project,
+    locationSearch.owner,
     location.hash,
     location.searchStr,
     location.pathname,

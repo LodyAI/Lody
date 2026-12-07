@@ -104,6 +104,22 @@ const styles = stylex.create({
     cursor: { default: 'pointer', ':disabled': 'default' },
     opacity: { default: 1, ':hover': 0.8, ':disabled': control.disabledOpacity },
   },
+  metricLink: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: space[2],
+    width: '100%',
+    margin: 0,
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: 'inherit',
+    fontFamily: 'inherit',
+    fontSize: 'inherit',
+    textAlign: 'start',
+    cursor: 'pointer',
+  },
   glyphSmall: { width: '12px', height: '12px', flexShrink: 0 },
   danger: { color: colors.destructive },
 
@@ -396,6 +412,8 @@ export interface BillingSettingsViewProps {
   switchIntervalPending: boolean;
   /** Opens the Stripe payment-method-only Portal. */
   onPaymentMethod?: () => void;
+  onOpenPeopleSettings?: () => void;
+  onOpenUsageSettings?: () => void;
   /** Opens the restricted Stripe billing-details-only Portal (`flow: "billing_details"`). */
   onBillingDetails?: () => void;
   /** Opens the cancel-at-period-end confirmation dialog (container-owned). */
@@ -566,6 +584,8 @@ export function BillingSettingsView({
   onSwitchInterval,
   switchIntervalPending,
   onPaymentMethod,
+  onOpenPeopleSettings,
+  onOpenUsageSettings,
   onBillingDetails,
   onCancelSubscription,
   onResumeSubscription,
@@ -962,7 +982,17 @@ export function BillingSettingsView({
                 </span>
               ) : null}
               {showInlinePlanStatusDetail ? (
-                <span {...stylex.props(isPastDue && styles.danger)}>{planStatusDetail}</span>
+                isPastDue && onPaymentMethod ? (
+                  <button
+                    type="button"
+                    onClick={onPaymentMethod}
+                    {...stylex.props(styles.inlineAction, styles.danger)}
+                  >
+                    {planStatusDetail}
+                  </button>
+                ) : (
+                  <span {...stylex.props(isPastDue && styles.danger)}>{planStatusDetail}</span>
+                )
               ) : showGiftFocus ? (
                 <span>
                   {overview.autoRenewAfterGift
@@ -1032,18 +1062,41 @@ export function BillingSettingsView({
             {sessionLimit !== null ? (
               <p {...stylex.props(styles.helper)}>{t('billing.sessionsHelp')}</p>
             ) : null}
+            {onOpenUsageSettings ? (
+              <Button type="button" size="mini" variant="link" onClick={onOpenUsageSettings}>
+                {t('billing.viewUsage', 'View usage')}
+              </Button>
+            ) : null}
           </div>
           <div {...stylex.props(styles.block)}>
             <div {...stylex.props(styles.metric)}>
-              <p {...stylex.props(surface.rowLabel)}>{t('billing.members')}</p>
-              <span {...stylex.props(styles.metricValue)}>
-                <span {...stylex.props(styles.metricStrong)}>{overview.seatCount}</span>
-                {overview.seatBilling
-                  ? ` / ${overview.seatBilling.capacity}`
-                  : !entitled
-                    ? ` / ${FREE_WORKSPACE_MEMBER_LIMIT}`
-                    : null}
-              </span>
+              {(() => {
+                const membersValue = (
+                  <span {...stylex.props(styles.metricValue)}>
+                    <span {...stylex.props(styles.metricStrong)}>{overview.seatCount}</span>
+                    {overview.seatBilling
+                      ? ` / ${overview.seatBilling.capacity}`
+                      : !entitled
+                        ? ` / ${FREE_WORKSPACE_MEMBER_LIMIT}`
+                        : null}
+                  </span>
+                );
+                return onOpenPeopleSettings ? (
+                  <button
+                    type="button"
+                    onClick={onOpenPeopleSettings}
+                    {...stylex.props(styles.metricLink)}
+                  >
+                    <span {...stylex.props(surface.rowLabel)}>{t('billing.members')}</span>
+                    {membersValue}
+                  </button>
+                ) : (
+                  <>
+                    <p {...stylex.props(surface.rowLabel)}>{t('billing.members')}</p>
+                    {membersValue}
+                  </>
+                );
+              })()}
             </div>
             {overview.seatBilling ? (
               <p {...stylex.props(styles.helper)}>
