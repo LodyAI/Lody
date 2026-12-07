@@ -27,7 +27,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import { Check, ChevronDown, ChevronRight, Cloud, Plus, Search, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Plus, Search, X } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { Input } from '@lody/ui/input';
 import { toast } from '@/lib/toast';

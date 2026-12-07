@@ -39,7 +39,6 @@ import {
 import evermeLogo from '@/assets/everme.png';
 import nowledgeLogo from '@/assets/nowledge-mem.png';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { settingsSelectedMachineIdAtom } from '@/atoms';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
 import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';

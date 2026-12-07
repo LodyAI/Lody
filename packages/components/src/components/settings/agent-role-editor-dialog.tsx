@@ -1,6 +1,6 @@
 import { RoleMemoryPicker } from './memory-setting';
 import type { SettingsTabId } from '@/components/settings/settings-tabs';
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 import { useTranslation } from 'react-i18next';

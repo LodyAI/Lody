@@ -13,7 +13,6 @@ import { CompactSection } from './compact-layout';
 import { Field, FormMessage } from './form-primitives';
 import { settingsCatalog as catalog } from './surface';
 import { SorbetProviderIcon } from './sorbet-provider-icon';
-import { useOpenSettings } from '@/hooks/use-open-settings';
 import { MachineSettingsLink } from './machine-settings-link';
 import type { MachineId } from '@lody/shared';
 
@@ -134,7 +133,6 @@ export function LodyAgentConnections({
   endpointSignIn,
 }: LodyAgentConnectionsProps) {
   const { t } = useTranslation();
-  const { openSettings } = useOpenSettings();
   const [confirming, setConfirming] = useState<Connection | null>(null);
   const [adding, setAdding] = useState(false);
   const endpointIds = new Set(providers.map((provider) => provider.id));

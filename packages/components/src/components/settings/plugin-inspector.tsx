@@ -40,7 +40,6 @@ import { SettingsPageLead } from './settings-page-header';
 import { Switch } from '@lody/ui/switch';
 import { WorkflowSharingSetting } from './workflow-sharing-setting';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
-import { useOpenSettings } from '@/hooks/use-open-settings';
 import { MachineSettingsLink } from './machine-settings-link';
 
 type Value = string | number | boolean;
@@ -376,7 +375,6 @@ function Inspection({
   perform,
 }: Parameters<typeof PluginInspector>[0]) {
   const { t } = useTranslation();
-  const { openSettings } = useOpenSettings();
   const dirty = useRef(new Set<string>());
   const [form, setForm] = useState<'enable' | 'configure'>();
   const [error, setError] = useState('');

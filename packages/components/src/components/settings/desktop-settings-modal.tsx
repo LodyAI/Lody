@@ -48,7 +48,6 @@ import {
   settingsDialogOpenAtom,
   settingsSelectedMachineIdAtom,
   settingsMachineOwnerFilterAtom,
-  settingsSelectedProjectKeyAtom,
 } from '@/atoms';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Dialog } from '@/ui/dialog';

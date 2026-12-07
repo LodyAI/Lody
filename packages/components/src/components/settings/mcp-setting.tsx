@@ -36,7 +36,7 @@ import {
   type McpServerId,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
-import { settingsActionIntentAtom, settingsSelectedMachineIdAtom, userAtom } from '@/atoms';
+import { settingsActionIntentAtom, userAtom } from '@/atoms';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import {
   useWorkspaceMcpCatalog,
@@ -67,7 +67,6 @@ import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useMachineFlockRowsByMachineIds } from '@/hooks/use-machine-flock-rows';
-import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useRequestedMachineSelection } from './machine-selection-request';
 import { MachineSettingsLink } from './machine-settings-link';
 import {
@@ -137,7 +136,6 @@ type EditorState =
 
 export function McpSetting() {
   const { t, i18n } = useTranslation();
-  const { openSettings } = useOpenSettings();
   const postHog = usePostHog();
   const user = useAtomValue(userAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);

@@ -22,7 +22,6 @@ import { writeTextToClipboard } from '@/lib/clipboard';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
-import { useOpenSettings } from '@/hooks/use-open-settings';
 import { MachineSettingsLink } from './machine-settings-link';
 import { AcpAuthenticationPanel } from './acp-authentication-panel';
 import { labelForAgent } from './provider-row';
@@ -125,7 +124,6 @@ export function ProviderSetupRow({
   showAuthentication = true,
 }: ProviderSetupRowProps) {
   const { t } = useTranslation();
-  const { openSettings } = useOpenSettings();
   const [actionPending, setActionPending] = useState<'retry' | 'delete' | null>(null);
   const config = setup.config;
   const isBubSetup = config.cliType === 'builtin' && config.agentType === 'bub';

@@ -1,4 +1,3 @@
-import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import {
   useGithubWorkspaceQuery,
   useGithubWorkspaceMutation,
@@ -32,7 +31,6 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
-import { useOpenSettings } from '@/hooks/use-open-settings';
 
 const WIDE = '@media (min-width: 640px)';
 
@@ -227,7 +225,6 @@ export function IntegrationsSettingsComponent() {
 
 function CloudIntegrationsSettings() {
   const { t } = useTranslation();
-  const { openSettings } = useOpenSettings();
   const getConvexErrorMessage = useConvexErrorMessage();
   const isMobile = useIsMobile();
   const {
