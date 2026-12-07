@@ -333,6 +333,75 @@ export const NativeLegacyBacklogSettleSchema = NativeLegacyBacklogSchema.extend(
 }).strict();
 /** A Session's engine version, read before a backlog replay writes into it. */
 export const NativeSessionVersionSchema = SessionDocTarget.strict();
+
+/**
+ * Conversation full-text search IPC contract (specs/conversation-search.md).
+ * The renderer supplies only its query, ordering/paging options, and admitted
+ * workspace; it never names rooms or index definitions, and replies carry
+ * Session and message ids rather than engine room ids.
+ */
+export const NativeConversationSearchQuerySchema = Workspace.extend({
+  query: z.string().max(1000),
+  queryId: z.string().min(1).max(128).optional(),
+  order: z.enum(['recent', 'relevant']).optional(),
+  typing: z.boolean().optional(),
+  limit: z.number().int().positive().max(100).optional(),
+  cursor: z.string().max(2048).optional(),
+  snippetsPerSession: z.number().int().positive().max(10).optional(),
+}).strict();
+
+export const NativeConversationSearchCancelSchema = Workspace.extend({
+  queryId: z.string().min(1).max(128),
+}).strict();
+
+export const NativeConversationSearchStatusSchema = Workspace.strict();
+
+export const NativeConversationSearchSetEnabledSchema = z
+  .object({
+    enabled: z.boolean(),
+  })
+  .strict();
+
+export type ConversationSearchSource = 'user' | 'assistant' | 'plan';
+
+export interface ConversationSearchSnippet {
+  readonly text: string;
+  readonly highlights: ReadonlyArray<readonly [number, number]>;
+}
+
+export interface ConversationSearchHit {
+  readonly messageId: string;
+  readonly source: ConversationSearchSource;
+  readonly time: number;
+  readonly score: number;
+  readonly snippet?: ConversationSearchSnippet;
+}
+
+export interface ConversationSearchGroup {
+  readonly sessionId: string;
+  readonly latestHitTime: number;
+  readonly hitCount: number;
+  readonly hitCountCapped: boolean;
+  readonly hits: readonly ConversationSearchHit[];
+}
+
+export interface ConversationSearchStatus {
+  readonly enabled: boolean;
+  readonly indexedSessions: number;
+  readonly totalLocalSessions: number;
+  readonly totalReadableSessions: number;
+  readonly unsyncedSessions: number;
+  readonly pendingSessions: number;
+  readonly coveredSince: number | null;
+  readonly building: boolean;
+}
+
+export interface ConversationSearchResult {
+  readonly groups: readonly ConversationSearchGroup[];
+  readonly nextCursor?: string;
+  readonly status: ConversationSearchStatus;
+  readonly cancelled?: boolean;
+}
 export const NativeRemoteWaitSchema = Workspace.extend({
   timeoutMs: z
     .number()

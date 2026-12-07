@@ -54,8 +54,8 @@ catalog:
   loro-mirror-jotai: 2.3.2
   loro-mirror-react: 2.3.2
   loro-repo: 0.29.2
-  '@loro-dev/loro-repo-client': 0.2.0-next.6
-  '@loro-dev/loro-repo-engine': 0.2.0-next.6
+  '@loro-dev/loro-repo-client': 0.2.0-next.10
+  '@loro-dev/loro-repo-engine': 0.2.0-next.10
   loro-websocket: ^0.6.2
   lucide-react: ^0.523.0
   react: 19.2.0
@@ -84,6 +84,12 @@ minimumReleaseAgeExclude:
   - '@sorbetai/acp-linux-arm64@0.1.0-alpha.41'
   - '@sorbetai/acp-linux-x64@0.1.0-alpha.41'
   - '@agentclientprotocol/sdk@2.12.1'
+  - '@loro-dev/sqlite-riverrun@0.5.0'
+  - '@loro-dev/sqlite-riverrun-darwin-arm64@0.5.0'
+  - '@loro-dev/sqlite-riverrun-darwin-x64@0.5.0'
+  - '@loro-dev/sqlite-riverrun-linux-arm64-gnu@0.5.0'
+  - '@loro-dev/sqlite-riverrun-linux-x64-gnu@0.5.0'
+  - '@loro-dev/sqlite-riverrun-win32-x64@0.5.0'
   # Sorbet control follows the explicitly approved alpha channel with its same-release runtime packages.
   - '@sorbetai/control'
   - '@sorbetai/artifacts'
@@ -202,15 +208,15 @@ minimumReleaseAgeExclude:
   - '@loro-dev/streams-crdt@0.22.1 || 0.23.0 || 0.24.0 || 0.25.0 || 0.26.1 || 0.26.2'
   - '@loro-dev/streams-client@0.14.0 || 0.15.0 || 0.16.0 || 0.17.0 || 0.17.1'
   - loro-repo@0.26.0 || 0.28.0 || 0.29.0 || 0.29.1 || 0.29.2
-  - '@loro-dev/json-patch@0.2.0-next.6'
-  - '@loro-dev/loro-repo-client@0.2.0-next.6'
-  - '@loro-dev/loro-repo-engine@0.2.0-next.6'
-  - '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.6'
-  - '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.6'
-  - '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.6'
-  - '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.6'
-  - '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.6'
-  - '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.6'
+  - '@loro-dev/json-patch@0.2.0-next.10'
+  - '@loro-dev/loro-repo-client@0.2.0-next.10'
+  - '@loro-dev/loro-repo-engine@0.2.0-next.10'
+  - '@loro-dev/loro-repo-engine-darwin-arm64@0.2.0-next.10'
+  - '@loro-dev/loro-repo-engine-darwin-x64@0.2.0-next.10'
+  - '@loro-dev/loro-repo-engine-linux-x64-gnu@0.2.0-next.10'
+  - '@loro-dev/loro-repo-engine-linux-arm64-gnu@0.2.0-next.10'
+  - '@loro-dev/loro-repo-engine-win32-x64-msvc@0.2.0-next.10'
+  - '@loro-dev/loro-repo-engine-win32-arm64-msvc@0.2.0-next.10'
   - '@loro-dev/flock-wasm@0.5.0'
   - '@lobehub/streamdown@1.4.0'
   - virtua@0.52.7
@@ -260,9 +266,9 @@ overrides:
   '@loro-dev/roost>@loro-dev/streams-client': 0.17.1
   'loro-repo>@loro-dev/flock-wasm': ^0.5.0
   'loro-repo>@loro-dev/streams-crdt': 0.26.2
-  '@loro-dev/sqlite-riverrun>better-sqlite3': 13.0.3
   '@opencode/codemode>effect': 4.0.2
   '@peculiar/x509>@peculiar/asn1-schema': 2.10.0
+  '@sorbetai/acp>undici': 8.12.4
   '@yume-chan/stream-extra': 2.6.1
   acp-extension-core: workspace:*
   electron-builder-squirrel-windows: ^26.15.3
@@ -286,7 +292,6 @@ patchedDependencies:
   '@better-auth/api-key@1.6.33': patches/@better-auth__api-key@1.6.33.patch
   '@better-auth/electron@1.6.33': patches/@better-auth__electron@1.6.33.patch
   '@lobehub/streamdown@1.4.0': patches/@lobehub__streamdown@1.4.0.patch
-  '@loro-dev/sqlite-riverrun@0.3.0': patches/@loro-dev__sqlite-riverrun@0.3.0.patch
   '@pierre/diffs@1.6.1': patches/@pierre__diffs@1.6.1.patch
   '@shinyoshiaki/binary-data@0.6.1': patches/@shinyoshiaki__binary-data@0.6.1.patch
   '@xterm/xterm@5.5.0': patches/@xterm__xterm@5.5.0.patch

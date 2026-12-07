@@ -6,7 +6,7 @@ import {
   TRANSIENT_GATEWAY_RETRY_DELAYS_MS,
   transientGatewayRetryDelayMs,
 } from '@lody/shared/transient-gateway';
-import { Cause, Deferred, Effect, Exit, Result } from 'effect';
+import { Cause, Effect, Exit, Result } from 'effect';
 import { z } from 'zod';
 import { ConvexError } from 'convex/values';
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex/server';
@@ -52,8 +52,8 @@ import {
   type PersonalHostRemote,
 } from '@lody/e2ee-client';
 import {
-  readSnapshotChunk,
-  readSnapshotManifest,
+  SnapshotReadError,
+  createSnapshotDownloader,
   type SnapshotRouteAccess,
 } from './snapshot-reader';
 
@@ -134,6 +134,7 @@ const memberRequest = z.object({
   // Passed through unparsed: the public session verifies the endorsement itself, and a
   // malformed relay copy must only cost automatic admission, never explicit approval.
   offer: z.custom<E2eeMemberOffer>(() => true),
+  requestMac: hash.optional(),
 });
 const failure = (reason: BackendError['reason'] = 'invalid-response') =>
   new BackendError({ service: 'PersonalCloudHost', reason });
@@ -333,8 +334,8 @@ export function makePersonalCloudNetwork(
   const inlineMailboxPut = makeInlineMailboxPut();
   const inlineMailboxFetch = makeInlineMailboxFetch();
   const batchMailboxStatus = makeBatchMailboxStatus();
-  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 1000 });
-  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 200 });
+  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 5_000 });
+  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 5_000 });
   const selfRecipients = new Map<string, string>();
   const inlineStageGroup = makeInlineStageGroup();
   const inlineMailboxReads = new Map<string, string>();
@@ -517,20 +518,15 @@ export function makePersonalCloudNetwork(
           genesisHash,
           requestHex: original.requestHex,
         };
-        if (reply.status === 'published') {
-          if (!reply.invitationHex) return yield* failure();
-          const replacement = input.replacement ? yield* input.replacement(original) : false;
+        if (reply.status === 'admitted' || reply.status === 'published') {
           return {
             ...response,
             status: 'approved' as const,
-            invitationHex: reply.invitationHex,
-            ...(replacement ? { history: yield* allHistory() } : {}),
           };
         }
-        // An admission reservation/ledger projection without endorsed original is not approval.
         return {
           ...response,
-          status: reply.status === 'admitted' ? 'admitting' : reply.status,
+          status: reply.status,
         } as PersonalExchangeResponse;
       });
     },
@@ -563,20 +559,7 @@ export function makePersonalCloudNetwork(
     }
   };
   const snapshotRoutes = input.snapshotRoutes && { ...input.snapshotRoutes };
-  type ActiveDownload =
-    | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
-        readonly exhausted: false;
-        budget: number;
-      })
-    | { readonly exhausted: true; readonly consumed: number; readonly budget: number };
-  const snapshotDownloads = new Map<string, ActiveDownload>();
-  const snapshotInFlight = new Map<
-    string,
-    {
-      minBudget: number;
-      readonly done: Deferred.Deferred<Uint8Array<ArrayBuffer>, LedgerLogError>;
-    }
-  >();
+  const snapshotDownloader = createSnapshotDownloader();
   const ledger = (
     credential: string
   ): {
@@ -660,16 +643,11 @@ export function makePersonalCloudNetwork(
                   pendingCursor = undefined;
                   return Effect.fail(new LedgerFeedError({ code: 'invalid-frame' }));
                 }
-                if (
-                  activeContinuation &&
-                  (value.checkpoint.headHash !== activeContinuation.checkpoint.headHash ||
-                    value.checkpoint.length !== activeContinuation.checkpoint.length ||
-                    value.startIndex !== activeContinuation.expectedStart)
-                ) {
+                if (activeContinuation && value.startIndex !== activeContinuation.expectedStart) {
                   pendingCursor = undefined;
                   return Effect.fail(new LedgerFeedError({ code: 'conflict' }));
                 }
-                if ((value.nextCursor === null) !== (endIndex === value.checkpoint.length)) {
+                if (value.nextCursor === null && endIndex !== value.checkpoint.length) {
                   pendingCursor = undefined;
                   return Effect.fail(new LedgerFeedError({ code: 'conflict' }));
                 }
@@ -727,42 +705,13 @@ export function makePersonalCloudNetwork(
                 (page.checkpoint.length === expectedCheckpoint.length &&
                   page.checkpoint.headHash === expectedCheckpoint.headHash));
             const previous = lastRead;
-            if (
-              !previous ||
-              previous.startIndex + previous.recordsHex.length !== base.length ||
-              previous.checkpoint.length !== base.length ||
-              previous.checkpoint.headHash !== hex(base.head.toBytes())
-            ) {
-              if (
-                inline &&
-                isMatchingSuffixPage(inline, base.length) &&
-                inline.nextCursor === null &&
-                inline.startIndex + inline.recordsHex.length === inline.checkpoint.length
-              ) {
-                const page = inline;
-                return {
-                  records: page.recordsHex.map(raw),
-                  checkpoint: {
-                    length: page.checkpoint.length,
-                    head: Result.getOrThrow(Bytes.recordHash(raw(page.checkpoint.headHash))),
-                  },
-                };
-              }
-              const pages = yield* allHistory(credential);
-              const records = pages.flatMap((page) => page.recordsHex.map(raw));
-              if (
-                !records[base.length - 1] ||
-                !hashRecordBytes(records[base.length - 1]!).equals(base.head)
-              )
-                return yield* failure();
-              return {
-                records: records.slice(base.length),
-                checkpoint: {
-                  length: pages[0]!.checkpoint.length,
-                  head: Result.getOrThrow(Bytes.recordHash(raw(pages[0]!.checkpoint.headHash))),
-                },
-              };
-            }
+            const after =
+              previous &&
+              previous.startIndex + previous.recordsHex.length === base.length &&
+              previous.checkpoint.length === base.length &&
+              previous.checkpoint.headHash === hex(base.head.toBytes())
+                ? previous.position
+                : undefined;
             const records: Uint8Array[] = [];
             let cursor: string | undefined;
             let fixed: z.infer<typeof checkpoint> | undefined;
@@ -770,12 +719,23 @@ export function makePersonalCloudNetwork(
             let pageIndex = 0;
             while (true) {
               const hint =
-                pageIndex === 0 && inline?.startIndex === base.length ? inline : undefined;
+                pageIndex === 0 &&
+                inline &&
+                isMatchingSuffixPage(inline, base.length) &&
+                (after !== undefined ||
+                  (inline.nextCursor === null &&
+                    inline.startIndex + inline.recordsHex.length === inline.checkpoint.length))
+                  ? inline
+                  : undefined;
               const page =
                 hint ??
                 (yield* history({
                   credential,
-                  ...(cursor ? { cursor } : { after: previous.position }),
+                  ...(cursor
+                    ? { cursor }
+                    : after !== undefined
+                      ? { after }
+                      : { fromIndex: base.length }),
                 }));
               fixed ??= page.checkpoint;
               if (!isMatchingSuffixPage(page, base.length + records.length, fixed))
@@ -913,116 +873,26 @@ export function makePersonalCloudNetwork(
               .sessionToken()
               .pipe(Effect.mapError(() => new LedgerLogError({})));
             const digestHex = hex(digest);
-            const downloadKey = `${credential}\0${digestHex}`;
-            const running = snapshotInFlight.get(downloadKey);
-            if (running) {
-              running.minBudget = Math.min(running.minBudget, budget);
-              const bytes = yield* Deferred.await(running.done);
-              if (bytes.byteLength > budget)
-                return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } });
-              return bytes;
-            }
-            const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, LedgerLogError>();
-            const entry = { minBudget: budget, done };
-            snapshotInFlight.set(downloadKey, entry);
-            const work = Effect.gen(function* () {
-              const access: SnapshotRouteAccess = {
-                origin: snapshotRoutes.origin,
-                workspaceId: scope.workspaceId,
-                stateDigest: digestHex,
-                ...(credential ? { credential } : {}),
-                ...(sessionToken ? { sessionToken } : {}),
-                ...(snapshotRoutes.fetch ? { fetch: snapshotRoutes.fetch } : {}),
-              };
-              let active = snapshotDownloads.get(downloadKey);
-              if (active?.exhausted) {
-                const cap = Math.min(budget, entry.minBudget);
-                if (cap <= active.budget)
-                  return yield* new LedgerLogError({
-                    cause: { code: 'snapshot-budget-exceeded' },
-                  });
-                const started = yield* readSnapshotManifest(access, cap, digest).pipe(
-                  Effect.mapError((cause) => new LedgerLogError({ cause }))
-                );
-                if (active.consumed > 0) {
-                  yield* Effect.fromResult(started.download.charge(active.consumed)).pipe(
-                    Effect.mapError((cause) => new LedgerLogError({ cause }))
-                  );
-                }
-                active = { ...started, exhausted: false, budget: cap };
-                snapshotDownloads.set(downloadKey, active);
-              } else if (!active) {
-                const cap = Math.min(budget, entry.minBudget);
-                const started = yield* readSnapshotManifest(access, cap, digest).pipe(
-                  Effect.mapError((cause) => new LedgerLogError({ cause }))
-                );
-                active = { ...started, exhausted: false, budget: cap };
-                snapshotDownloads.set(downloadKey, active);
-              }
-              const current = active;
-              const { manifest, download } = current;
-              const releaseIfOwnBudgetExhausted = () => {
-                const nextIndex = download.next();
-                if (
-                  nextIndex < manifest.totalChunks &&
-                  download.remaining() < download.chunkLength(nextIndex)
-                ) {
-                  snapshotDownloads.set(downloadKey, {
-                    exhausted: true,
-                    consumed: download.consumed(),
-                    budget: current.budget,
-                  });
-                }
-              };
-              while (download.next() < manifest.totalChunks) {
-                const cap = Math.min(budget, entry.minBudget);
-                const nextIndex = download.next();
-                if (
-                  manifest.totalBytes > cap ||
-                  download.consumed() + download.chunkLength(nextIndex) > cap
-                ) {
-                  releaseIfOwnBudgetExhausted();
-                  return yield* new LedgerLogError({
-                    cause: { code: 'snapshot-budget-exceeded' },
-                  });
-                }
-                const chunkExit = yield* Effect.exit(
-                  readSnapshotChunk(access, download).pipe(
-                    Effect.mapError((cause) => new LedgerLogError({ cause }))
-                  )
-                );
-                if (Exit.isFailure(chunkExit)) {
-                  releaseIfOwnBudgetExhausted();
-                  return yield* Effect.failCause(chunkExit.cause);
-                }
-              }
-              const finalCap = Math.min(budget, entry.minBudget);
-              if (manifest.totalBytes > finalCap)
-                return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } });
-              yield* guard().pipe(Effect.mapError(() => new LedgerLogError({})));
-              const bytes = yield* Effect.fromResult(download.complete()).pipe(
-                Effect.mapError((cause) => new LedgerLogError({ cause }))
-              );
-              snapshotDownloads.delete(downloadKey);
-              return bytes;
-            });
-            return yield* work.pipe(
-              Effect.onExit((exit) =>
-                Effect.suspend(() => {
-                  if (snapshotInFlight.get(downloadKey) === entry) {
-                    snapshotInFlight.delete(downloadKey);
-                  }
-                  if (Exit.isSuccess(exit)) {
-                    return Deferred.succeed(done, exit.value).pipe(Effect.asVoid);
-                  }
-                  const squashed = Cause.squash(exit.cause);
-                  return Deferred.fail(
-                    done,
-                    squashed instanceof LedgerLogError ? squashed : new LedgerLogError({})
-                  ).pipe(Effect.asVoid);
-                })
-              )
-            );
+            const access: SnapshotRouteAccess = {
+              origin: snapshotRoutes.origin,
+              workspaceId: scope.workspaceId,
+              stateDigest: digestHex,
+              ...(credential ? { credential } : {}),
+              ...(sessionToken ? { sessionToken } : {}),
+              ...(snapshotRoutes.fetch ? { fetch: snapshotRoutes.fetch } : {}),
+            };
+            return yield* snapshotDownloader
+              .download({
+                key: `${credential}\0${digestHex}`,
+                access,
+                expectedStateDigest: digest,
+                budget,
+                guard: () =>
+                  guard().pipe(
+                    Effect.mapError(() => new SnapshotReadError({ code: 'unavailable' }))
+                  ),
+              })
+              .pipe(Effect.mapError((cause) => new LedgerLogError({ cause })));
           });
         },
       },
@@ -1045,17 +915,21 @@ export function makePersonalCloudNetwork(
     return {
       put: (id, frame) => {
         const frameHex = hex(frame);
-        return Effect.suspend(() => {
-          selfStatusCache.invalidateAccess(device);
-          withinRoundCache.invalidateAccess(device);
-          return boundRequest(
+        return Effect.suspend(() =>
+          boundRequest(
             () =>
               inlineMailboxPut({ ...device, id, frameHex }, (args) =>
                 client.mutation(api.e2eeMailbox.put, args)
               ),
             z.union([z.null(), z.object({ frameHex: bytes(2048), slot: mailboxStatus })])
-          );
-        }).pipe(
+          )
+        ).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              selfStatusCache.invalidateAccess(device);
+              withinRoundCache.invalidateAccess(device);
+            })
+          ),
           Effect.tap((receipt) =>
             Effect.sync(() => {
               if (receipt !== null) {
@@ -1145,12 +1019,10 @@ export function makePersonalCloudNetwork(
           return Effect.tryPromise({
             try: (signal) => {
               if (signal.aborted) return Promise.reject(failure('unavailable'));
-              let usedSingle = false;
               const promise = batchMailboxStatus(
                 { ...device, slot: captured },
                 {
                   single: async (args) => {
-                    usedSingle = true;
                     const exit = await Effect.runPromiseExit(
                       boundRequest(() => client.query(api.e2eeMailbox.status, args), mailboxStatus)
                     );
@@ -1178,12 +1050,10 @@ export function makePersonalCloudNetwork(
                   },
                 }
               ).then((value) => {
-                if (usedSingle) {
-                  if (captured.recipient === selfRecipients.get(credential)) {
-                    selfStatusCache.set(device, value);
-                  } else {
-                    withinRoundCache.set(device, value);
-                  }
+                if (captured.recipient === selfRecipients.get(credential)) {
+                  selfStatusCache.set(device, value);
+                } else {
+                  withinRoundCache.set(device, value);
                 }
                 return value;
               });
@@ -1499,12 +1369,13 @@ export function makePersonalCloudNetwork(
       ),
     /** Joining side, under the account login: this device has no admitted credential yet.
      * Replies are untrusted until the host compares them with its retained original. */
-    submit: (input: { token: string; keyPackageHex: string }) =>
+    submit: (input: { token: string; keyPackageHex: string; requestMac?: string }) =>
       request(
         () =>
           client.mutation(api.e2eeMembers.submit, {
             token: input.token,
             keyPackageHex: input.keyPackageHex,
+            ...(input.requestMac === undefined ? {} : { requestMac: input.requestMac }),
           }),
         memberRequest
       ).pipe(Effect.flatMap(sameWorkspace)),

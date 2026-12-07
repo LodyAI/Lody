@@ -1,3 +1,4 @@
+import { parseSessionLink } from '@lody/shared/session-link';
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
 import type { SessionBackend, SessionTranscriptSource } from '@/session/session-backend';
 import {
@@ -13,10 +14,15 @@ import {
 } from '@/lib/session-command-environment';
 import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
 import type { SessionSteerResponse } from '@lody/shared';
-import { normalizeMcpServerIdSelection, resolveSessionConversationConfig } from '@lody/shared';
+import {
+  computeActivityWatermarkPatch,
+  normalizeMcpServerIdSelection,
+  resolveSessionConversationConfig,
+} from '@lody/shared';
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
 import {
   getMachineRoomId,
+  machineSupportsE2eeRoostStreams,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   OPERATION_INBOX_PROTOCOL_VERSION,
@@ -165,6 +171,7 @@ import {
   printJson,
   resolveStructuredOutputMode as resolveOutputMode,
   resolveWorkspaceOrThrow,
+  resolveWorkspaceSelectorEnv,
   selectWorkspaceSummary,
   syncDocForRead,
   syncCommandTime,
@@ -286,6 +293,10 @@ type PromptOptions = {
   promptFile?: string;
 };
 
+export type SessionCreatePlacement =
+  | { readonly kind: 'standalone' }
+  | { readonly kind: 'subconversation'; readonly parentConversationId?: SessionId };
+
 export type CreateOptions = CommonOptions &
   PromptOptions & {
     inputAttachments?: SessionInputAttachment[];
@@ -303,6 +314,8 @@ export type CreateOptions = CommonOptions &
     sessionOwnerUserId?: string;
     parent?: string;
     useCurrentSessionAsParent?: boolean;
+    /** Mutually exclusive logical placement: standalone fire-and-forget vs sub-conversation. */
+    conversationPlacement?: SessionCreatePlacement;
     repo?: string;
     localProject?: string;
     worktree?: boolean;
@@ -433,6 +446,7 @@ type SessionStatusResult = {
   };
   openedBySessionId?: SessionId;
   openedByRootSessionId?: SessionId;
+  parentConversationId?: SessionId | null;
   parentSessionId?: SessionId;
   latestUserMsgId?: string;
   processingUserMsgId?: string;
@@ -1086,9 +1100,10 @@ function getAuthContextOrThrow(): AuthContext {
 async function withWorkspaceManager<T>(
   auth: AuthContext,
   workspace: WorkspaceSummary,
-  fn: (manager: LoroDocumentManager) => Promise<T>
+  fn: (manager: LoroDocumentManager) => Promise<T>,
+  options?: { offline?: boolean }
 ): Promise<T> {
-  return withCommandWorkspaceManager(auth, workspace, 'session', fn);
+  return withCommandWorkspaceManager(auth, workspace, 'session', fn, options);
 }
 
 async function listSessionMetasForWorkspace(manager: LoroDocumentManager): Promise<SessionMeta[]> {
@@ -1563,32 +1578,83 @@ export function filterAuthorizedLocalProjectCandidates<T extends LocalProjectSel
   return localProjects.filter((project) => authorizedLocalProjectIds.has(project.id));
 }
 
+export function parseCliSessionTarget(raw: string): {
+  sessionId: SessionId;
+  linkWorkspaceId?: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed.includes('://')) {
+    return { sessionId: trimmed as SessionId };
+  }
+  const parsed = parseSessionLink(trimmed);
+  if (!parsed) {
+    throw new Error(`Invalid session link: ${trimmed}`);
+  }
+  if (parsed.tabSessionId) {
+    throw new Error('Use the child session ID directly instead of a compound tab link.');
+  }
+  return {
+    sessionId: parsed.sessionId as SessionId,
+    ...(parsed.workspaceId ? { linkWorkspaceId: parsed.workspaceId } : {}),
+  };
+}
+
+function resolveCliSessionTarget(sessionIdArg: string | undefined): {
+  sessionId: SessionId;
+  linkWorkspaceId?: string;
+} {
+  const rawSessionId =
+    normalizeCliValue(sessionIdArg) ?? normalizeCliValue(process.env.LODY_SESSION_ID);
+  if (!rawSessionId) {
+    throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
+  }
+  return parseCliSessionTarget(rawSessionId);
+}
+
+function mergeSessionWorkspaceSelector(
+  explicitSelector: string | undefined,
+  linkWorkspaceId: string | undefined
+): string | undefined {
+  const normalizedExplicit = resolveWorkspaceSelectorEnv(explicitSelector);
+  if (linkWorkspaceId && normalizedExplicit && normalizedExplicit !== linkWorkspaceId) {
+    throw new Error(
+      `Session link targets workspace ${linkWorkspaceId}, which conflicts with workspace selector ${normalizedExplicit}. Pass --workspace ${linkWorkspaceId} explicitly.`
+    );
+  }
+  return linkWorkspaceId ?? normalizedExplicit;
+}
+
 async function resolveWorkspaceForSessionOrThrow(
   auth: AuthContext,
   sessionId: SessionId,
-  options?: ResolveWorkspaceForSessionOptions
+  options?: ResolveWorkspaceForSessionOptions & { linkWorkspaceId?: string }
 ): Promise<WorkspaceSummary> {
   const offline = typeof options === 'object' && options.offline === true;
   const selector = typeof options === 'string' ? options : options?.workspace;
+  const linkWorkspaceId = typeof options === 'object' ? options.linkWorkspaceId : undefined;
   const shouldSync = !offline;
   const syncReason = typeof options === 'object' ? options.reason : undefined;
-  const effectiveSelector =
-    normalizeCliValue(selector) ?? normalizeCliValue(process.env.LODY_WORKSPACE_ID);
+  const effectiveSelector = mergeSessionWorkspaceSelector(selector, linkWorkspaceId);
   const workspaces = await listWorkspaceCandidates(auth, {
     offline,
     selector: effectiveSelector,
   });
   const sessionExistsInWorkspace = async (workspace: WorkspaceSummary): Promise<boolean> =>
-    await withWorkspaceManager(auth, workspace, async (manager) => {
-      if (shouldSync) {
-        await syncWorkspaceMetaForRead(
-          manager,
-          syncReason ?? `session.resolve:${sessionId}:${workspace.id}`
-        );
-      }
-      const raw = await manager.repo.getDocMeta(getSessionRoomId(sessionId));
-      return !!raw?.meta && !isLoroRepoDocDeleted(raw);
-    });
+    await withWorkspaceManager(
+      auth,
+      workspace,
+      async (manager) => {
+        if (shouldSync) {
+          await syncWorkspaceMetaForRead(
+            manager,
+            syncReason ?? `session.resolve:${sessionId}:${workspace.id}`
+          );
+        }
+        const raw = await manager.repo.getDocMeta(getSessionRoomId(sessionId));
+        return !!raw?.meta && !isLoroRepoDocDeleted(raw);
+      },
+      { offline }
+    );
 
   if (effectiveSelector) {
     const workspace = selectWorkspaceSummary(workspaces, effectiveSelector);
@@ -2762,7 +2828,8 @@ async function removeHistoryEntryById(
 
 export async function updateSessionActivityTimestamps(
   manager: SessionActivityTimestampManager,
-  sessionId: SessionId
+  sessionId: SessionId,
+  options?: { skipReadReceipt?: boolean; alertUser?: boolean }
 ): Promise<void> {
   const nowMs = getServerNow();
   const roomId = getSessionRoomId(sessionId);
@@ -2770,10 +2837,19 @@ export async function updateSessionActivityTimestamps(
   if (isLoroRepoDocDeleted(existing)) return;
   const meta = existing?.meta as SessionMeta | undefined;
 
-  await manager.repo.upsertDocMeta(roomId, {
-    lastMessageAt: nowMs,
-    lastReadAt: nowMs,
-  } satisfies Partial<SessionMeta>);
+  const patch = computeActivityWatermarkPatch(meta, nowMs, { alertUser: options?.alertUser });
+  if (!options?.skipReadReceipt) {
+    const currentLastReadAt =
+      typeof meta?.lastReadAt === 'number' && Number.isFinite(meta.lastReadAt)
+        ? meta.lastReadAt
+        : null;
+    if (currentLastReadAt === null || nowMs > currentLastReadAt) {
+      patch.lastReadAt = nowMs;
+    }
+  }
+  if (Object.keys(patch).length > 0) {
+    await manager.repo.upsertDocMeta(roomId, patch);
+  }
 
   const parentSessionId = meta?.parentSessionId;
   if (!parentSessionId || parentSessionId === sessionId) {
@@ -2784,20 +2860,17 @@ export async function updateSessionActivityTimestamps(
   const parentExisting = await manager.repo.getDocMeta(parentRoomId);
   if (isLoroRepoDocDeleted(parentExisting)) return;
   const parentMeta = parentExisting?.meta as SessionMeta | undefined;
-  const parentPatch: Partial<SessionMeta> = {};
-  const parentLastMessageAt =
-    typeof parentMeta?.lastMessageAt === 'number' && Number.isFinite(parentMeta.lastMessageAt)
-      ? parentMeta.lastMessageAt
-      : null;
-  if (parentLastMessageAt === null || nowMs > parentLastMessageAt) {
-    parentPatch.lastMessageAt = nowMs;
-  }
-  const parentLastReadAt =
-    typeof parentMeta?.lastReadAt === 'number' && Number.isFinite(parentMeta.lastReadAt)
-      ? parentMeta.lastReadAt
-      : null;
-  if (parentLastReadAt === null || nowMs > parentLastReadAt) {
-    parentPatch.lastReadAt = nowMs;
+  const parentPatch = computeActivityWatermarkPatch(parentMeta, nowMs, {
+    alertUser: options?.alertUser,
+  });
+  if (!options?.skipReadReceipt) {
+    const parentLastReadAt =
+      typeof parentMeta?.lastReadAt === 'number' && Number.isFinite(parentMeta.lastReadAt)
+        ? parentMeta.lastReadAt
+        : null;
+    if (parentLastReadAt === null || nowMs > parentLastReadAt) {
+      parentPatch.lastReadAt = nowMs;
+    }
   }
   if (Object.keys(parentPatch).length > 0) {
     await manager.repo.upsertDocMeta(parentRoomId, parentPatch);
@@ -2807,10 +2880,11 @@ export async function updateSessionActivityTimestamps(
 export async function updateSessionActivityTimestampsBestEffort(
   manager: SessionActivityTimestampManager,
   sessionId: SessionId,
-  logger: Pick<ReturnType<typeof getLogger>, 'warn'> = getLogger('session')
+  logger: Pick<ReturnType<typeof getLogger>, 'warn'> = getLogger('session'),
+  options?: { skipReadReceipt?: boolean; alertUser?: boolean }
 ): Promise<void> {
   try {
-    await updateSessionActivityTimestamps(manager, sessionId);
+    await updateSessionActivityTimestamps(manager, sessionId, options);
   } catch (error) {
     logger.warn(
       `Failed to update session activity timestamps for ${sessionId}: ${formatErrorMessage(error)}`
@@ -3907,6 +3981,28 @@ export function assertSupportedParentDepth(
   }
 }
 
+function resolveSessionCreateHistoryBackend(args: {
+  workspace: WorkspaceSummary;
+  manager: LoroDocumentManager;
+  targetMachine: MachineMeta;
+  requested?: CreateOptions['historyBackend'];
+}): NonNullable<SessionMeta['historyBackend']> {
+  if (
+    (args.requested ?? NEW_SESSION_HISTORY_BACKEND) === 'roost' &&
+    (args.workspace.contentMode === 'e2ee' || args.manager.isEncryptedWorkspace()) &&
+    !machineSupportsE2eeRoostStreams(args.targetMachine)
+  ) {
+    if (args.requested === 'roost') {
+      throw new Error('Update Lody on the conversation machine to use encrypted Roost history.');
+    }
+    return 'loro';
+  }
+  return resolveNewSessionHistoryBackend(args.targetMachine, {
+    requested: args.requested,
+    preferred: NEW_SESSION_HISTORY_BACKEND,
+  });
+}
+
 async function resolveCreateContext(args: {
   auth: AuthContext;
   workspace: WorkspaceSummary;
@@ -4481,6 +4577,13 @@ export async function prepareSessionInput(
   // the generated title lands, which for ACP-owned titles is after the first turn.
   const title = normalizeCliValue(options.title);
   const draftTitle = title ? undefined : deriveDraftSessionTitle(prompt);
+  const isStandaloneCreate =
+    !parentSessionId && options.conversationPlacement?.kind === 'standalone';
+  const logicalParentConversationId: SessionId | null | undefined = parentSessionId
+    ? undefined
+    : options.conversationPlacement?.kind === 'standalone'
+      ? null
+      : options.conversationPlacement?.parentConversationId;
   const meta = {
     id: sessionId,
     machineId: targetMachine.id,
@@ -4490,9 +4593,11 @@ export async function prepareSessionInput(
     isArchived: false,
     cliType: agentConfig.cliType,
     agentType: agentConfig.agentType,
-    historyBackend: resolveNewSessionHistoryBackend(targetMachine, {
+    historyBackend: resolveSessionCreateHistoryBackend({
+      workspace,
+      manager,
+      targetMachine,
       requested: options.historyBackend,
-      preferred: NEW_SESSION_HISTORY_BACKEND,
     }),
     agentConfigId: agentConfig.id,
     ...(title ? { title, titleSource: 'user' as const } : {}),
@@ -4503,6 +4608,10 @@ export async function prepareSessionInput(
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(openedBySessionId ? { openedBySessionId } : {}),
     ...(openedByRootSessionId ? { openedByRootSessionId } : {}),
+    ...(logicalParentConversationId !== undefined
+      ? { parentConversationId: logicalParentConversationId }
+      : {}),
+    ...(options.delegatedRequester ? { unreadMessageAt: null } : {}),
     ...(options.agentRoleId ? { agentRoleId: options.agentRoleId as AgentRoleId } : {}),
     ...(options.agentRoleRevision !== undefined
       ? { agentRoleRevision: options.agentRoleRevision }
@@ -4557,6 +4666,7 @@ export async function prepareSessionInput(
         configOptionValues: effectiveDispatchConfig.configOptionValues,
         chainDepth: options.chainDepth,
       }),
+      ...(isStandaloneCreate ? { _lodyStandaloneCreate: true as const } : {}),
     },
     fileDiff: [],
     finished: true,
@@ -4586,6 +4696,7 @@ export async function createSessionResult(
   parentSessionId?: SessionId;
   openedBySessionId?: SessionId;
   openedByRootSessionId?: SessionId;
+  parentConversationId?: SessionId | null;
   completionPromise?: Promise<Awaited<ReturnType<typeof waitForTurnCompletion>>>;
 }> {
   const prepared = await prepareSessionInput(
@@ -4598,7 +4709,13 @@ export async function createSessionResult(
   );
   const { sessionId, meta } = prepared;
   const sessionRoomId = getSessionRoomId(sessionId);
-  const { project, parentSessionId, openedBySessionId, openedByRootSessionId } = meta;
+  const {
+    project,
+    parentSessionId,
+    openedBySessionId,
+    openedByRootSessionId,
+    parentConversationId,
+  } = meta;
   const requesterUserId = prepared.userTurn.userId!;
   const targetMachine = { id: meta.machineId };
   const agentConfig = { id: meta.agentConfigId! };
@@ -4628,7 +4745,12 @@ export async function createSessionResult(
       : undefined;
 
     if (!(await isPreparedSessionDispatched(manager, prepared))) {
-      await updateSessionActivityTimestampsBestEffort(manager, sessionId);
+      await updateSessionActivityTimestampsBestEffort(
+        manager,
+        sessionId,
+        undefined,
+        options.delegatedRequester ? { skipReadReceipt: true, alertUser: false } : undefined
+      );
       await manager.repo.upsertDocMeta(sessionRoomId, {
         status: SessionStatusFactory.idle(),
       } satisfies Partial<SessionMeta>);
@@ -4671,6 +4793,7 @@ export async function createSessionResult(
       ...(parentSessionId ? { parentSessionId } : {}),
       ...(openedBySessionId ? { openedBySessionId } : {}),
       ...(openedByRootSessionId ? { openedByRootSessionId } : {}),
+      ...(parentConversationId !== undefined ? { parentConversationId } : {}),
       completionPromise,
     };
   } catch (error) {
@@ -5009,6 +5132,9 @@ export async function sendSessionChatResult(
           return rest;
         })()
       : userTurn.inputConfig;
+  const chatActivityOptions = delegatedRequester
+    ? ({ skipReadReceipt: true, alertUser: false } as const)
+    : undefined;
   if (
     remoteMachine &&
     steerTurnId !== undefined &&
@@ -5016,7 +5142,12 @@ export async function sendSessionChatResult(
     steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
-    await updateSessionActivityTimestampsBestEffort(manager, sessionId);
+    await updateSessionActivityTimestampsBestEffort(
+      manager,
+      sessionId,
+      undefined,
+      chatActivityOptions
+    );
     // Bound setup separately: cold connections must not consume the offer's
     // five-second response budget. Late setup must never send after fallback.
     let accepting = true;
@@ -5090,7 +5221,12 @@ export async function sendSessionChatResult(
     steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
-    await updateSessionActivityTimestampsBestEffort(manager, sessionId);
+    await updateSessionActivityTimestampsBestEffort(
+      manager,
+      sessionId,
+      undefined,
+      chatActivityOptions
+    );
     const response = await localHost.steerSession({
       sessionId,
       expectedTurnId: steerTurnId,
@@ -5127,7 +5263,12 @@ export async function sendSessionChatResult(
   // running the turn, so a later failure must not un-dispatch it.
   let dispatched = false;
   try {
-    await updateSessionActivityTimestampsBestEffort(manager, sessionId);
+    await updateSessionActivityTimestampsBestEffort(
+      manager,
+      sessionId,
+      undefined,
+      chatActivityOptions
+    );
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await writeDispatchPointer({ manager, sessionId, userTurnId });
     dispatched = true;
@@ -5848,7 +5989,7 @@ const sessionChatCommand = new Command('chat')
         })
           ? await readPromptStdinState()
           : { wasRead: false };
-        const { sessionId, positionalPrompt } = resolveChatArgs({
+        const { sessionId: rawSessionId, positionalPrompt } = resolveChatArgs({
           sessionIdArg,
           promptArg,
           envSessionId: process.env.LODY_SESSION_ID,
@@ -5860,12 +6001,13 @@ const sessionChatCommand = new Command('chat')
               stdinText: stdinState.text,
             }),
         });
+        const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
 
-        const workspace = await resolveWorkspaceForSessionOrThrow(
-          auth,
-          sessionId,
-          options.workspace
-        );
+        const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
+          workspace: options.workspace,
+          linkWorkspaceId,
+          reason: 'session-chat',
+        });
         const prompt = await readPromptText(options, positionalPrompt, stdinState);
 
         await withWorkspaceManager(auth, workspace, async (manager) => {
@@ -6127,37 +6269,42 @@ const sessionListCommand = new Command('list')
         throw new Error('No current session is available for --opened-by-current.');
       }
 
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        if (options.offline !== true) {
-          await syncWorkspaceMetaForRead(manager, `session.list:${workspace.id}`);
-        }
-        const sessions = sortSessionMetas(
-          filterSessionMetas(await listSessionMetasForWorkspace(manager), {
-            archivedOnly: options.archived,
-            includeAll: options.all,
-            openedBySessionId,
-            ...z.object(SessionDiscoveryFilterShape).parse({
-              query: options.query,
-              machineId: options.machineId,
-              agentConfigId: options.agentConfigId,
-              agentRoleId: options.agentRoleId,
-            }),
-          })
-        );
-        const limited =
-          typeof options.limit === 'number' ? sessions.slice(0, options.limit) : sessions;
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          if (options.offline !== true) {
+            await syncWorkspaceMetaForRead(manager, `session.list:${workspace.id}`);
+          }
+          const sessions = sortSessionMetas(
+            filterSessionMetas(await listSessionMetasForWorkspace(manager), {
+              archivedOnly: options.archived,
+              includeAll: options.all,
+              openedBySessionId,
+              ...z.object(SessionDiscoveryFilterShape).parse({
+                query: options.query,
+                machineId: options.machineId,
+                agentConfigId: options.agentConfigId,
+                agentRoleId: options.agentRoleId,
+              }),
+            })
+          );
+          const limited =
+            typeof options.limit === 'number' ? sessions.slice(0, options.limit) : sessions;
 
-        if (options.json) {
-          printJson({
-            ok: true,
-            workspaceId: workspace.id,
-            sessions: limited,
-          });
-          return;
-        }
+          if (options.json) {
+            printJson({
+              ok: true,
+              workspaceId: workspace.id,
+              sessions: limited,
+            });
+            return;
+          }
 
-        printHumanSessionList(limited);
-      });
+          printHumanSessionList(limited);
+        },
+        { offline: options.offline }
+      );
     });
   });
 
@@ -6376,58 +6523,60 @@ const sessionHistoryCommand = new Command('history')
       }
 
       const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
-      if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
+        linkWorkspaceId,
         offline: options.offline,
         reason: `session.history.resolve:${sessionId}`,
       });
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        await syncSessionReadData(
-          manager,
-          sessionId,
-          options.offline,
-          `session.history:${sessionId}`
-        );
-        await resolveSessionMetaOrThrow(manager, sessionId);
-        const backend = await openSessionReadPort(manager, sessionId);
-        const { total, hasMore, entries } = await readSessionTranscript(backend, {
-          all: options.all,
-          limit: options.limit,
-          reverse: options.reverse,
-        });
-
-        if (outputMode === 'json') {
-          printJson({
-            ok: true,
-            workspaceId: workspace.id,
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          await syncSessionReadData(
+            manager,
             sessionId,
-            ...(total === undefined ? {} : { total }),
-            hasMore,
-            returned: entries.length,
-            entries,
+            options.offline,
+            `session.history:${sessionId}`
+          );
+          await resolveSessionMetaOrThrow(manager, sessionId);
+          const backend = await openSessionReadPort(manager, sessionId);
+          const { total, hasMore, entries } = await readSessionTranscript(backend, {
+            all: options.all,
+            limit: options.limit,
+            reverse: options.reverse,
           });
-          return;
-        }
 
-        if (outputMode === 'jsonl') {
-          for (const entry of entries) {
+          if (outputMode === 'json') {
             printJson({
+              ok: true,
               workspaceId: workspace.id,
               sessionId,
-              ...entry,
+              ...(total === undefined ? {} : { total }),
+              hasMore,
+              returned: entries.length,
+              entries,
             });
+            return;
           }
-          return;
-        }
 
-        console.log(renderSessionTranscript(entries));
-      });
+          if (outputMode === 'jsonl') {
+            for (const entry of entries) {
+              printJson({
+                workspaceId: workspace.id,
+                sessionId,
+                ...entry,
+              });
+            }
+            return;
+          }
+
+          console.log(renderSessionTranscript(entries));
+        },
+        { offline: options.offline }
+      );
     });
   });
 
@@ -6441,27 +6590,34 @@ const sessionShowCommand = new Command('show')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
       const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
-      if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
+        linkWorkspaceId,
         offline: options.offline,
         reason: `session.show.resolve:${sessionId}`,
       });
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        await syncSessionReadData(manager, sessionId, options.offline, `session.show:${sessionId}`);
-        const result = await buildSessionShowResult(workspace, manager, sessionId);
-        if (options.json) {
-          printJson({ ok: true, ...result });
-          return;
-        }
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          await syncSessionReadData(
+            manager,
+            sessionId,
+            options.offline,
+            `session.show:${sessionId}`
+          );
+          const result = await buildSessionShowResult(workspace, manager, sessionId);
+          if (options.json) {
+            printJson({ ok: true, ...result });
+            return;
+          }
 
-        printHumanSessionShow(result);
-      });
+          printHumanSessionShow(result);
+        },
+        { offline: options.offline }
+      );
     });
   });
 
@@ -6475,32 +6631,34 @@ const sessionStatusCommand = new Command('status')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
       const auth = getAuthContextOrThrow();
-      const sessionId = (normalizeCliValue(sessionIdArg) ??
-        normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
-      if (!sessionId) {
-        throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
-      }
+      const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
+        linkWorkspaceId,
         offline: options.offline,
         reason: `session.status.resolve:${sessionId}`,
       });
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        await syncSessionReadData(
-          manager,
-          sessionId,
-          options.offline,
-          `session.status:${sessionId}`
-        );
-        const result = await buildSessionStatusResult(auth, workspace, manager, sessionId);
-        if (options.json) {
-          printJson({ ok: true, ...result });
-          return;
-        }
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          await syncSessionReadData(
+            manager,
+            sessionId,
+            options.offline,
+            `session.status:${sessionId}`
+          );
+          const result = await buildSessionStatusResult(auth, workspace, manager, sessionId);
+          if (options.json) {
+            printJson({ ok: true, ...result });
+            return;
+          }
 
-        printHumanSessionStatus(result);
-      });
+          printHumanSessionStatus(result);
+        },
+        { offline: options.offline }
+      );
     });
   });
 

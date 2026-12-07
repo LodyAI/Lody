@@ -118,11 +118,31 @@ this page is the full text of the rules summarised there.
   draft, its current revision re-seeds the composer after an edit, and its
   instruction is frozen into the first Turn before draft promotion.
 
-  **An existing session** (`useSessionAgentRole`) can NOT: its agent, machine,
-  and runtime are fixed. So it offers only Roles bound to that exact machine +
-  Agent Config (the model provider shown by the composer) and applies only their
-  RUN CONFIG, which is exactly what transfers: model / reasoning / permission
-  are the values a session can still change every turn. Keep the Role's real
+  **An existing session** (`useSessionAgentRole`) keeps its machine fixed, so it
+  offers only Roles bound to that exact machine + active Agent Config (either
+  the committed `SessionMeta` config or a staged same-machine handover target)
+  and applies only their RUN CONFIG, which is what moves across turns: model /
+  reasoning / permission. When the target machine advertises `sessionAgentSwitch`,
+  non-empty conversations allow selecting another Agent Config on the same
+  machine at next handover through `useSessionAgentSwitch` and `AgentLockMode`
+  (`'unlocked' | 'switch-only' | 'locked'`; keep `agent_preset` locked in
+  `'switch-only'` mode and lock switching during `queuedEdit` while hiding the
+  switch banner): staging a switch captures a revision-fenced draft state in
+  `useSessionAgentSwitch`, resolves the baseline across active queue items
+  (skipping paused rows) and any in-flight promoted switch turn via
+  `resolveInFlightTurnAgentConfigId` before falling back to committed
+  `SessionMeta`, keeps `committedAgentConfig` isolated for non-composer
+  consumers (skills, queued-item config summaries, share images, and capacity
+  auto-retry, which pins its `agentConfigOverride` and durable run config to
+  the committed agent without consuming staged switch drafts),
+  resets run-config preferences and permissions to target defaults so higher
+  source permissions never carry over, omits `agentConfigId` from turn inputs
+  when targeting daemons without `sessionAgentSwitch`, surfaces an explicit
+  warning banner about prompt cache reset and bounded text replay with quick
+  revert, retires any live ACP process on execution, starts a fresh native session
+  without passing the old `acpSessionId`, atomically commits `SessionMeta`, and
+  records an `agent_switched` notice divider that bounds `Edit & Resend` and
+  `Fork` to subsequent turns. Keep the Role's real
   availability so a stale binding stays visible but cannot be selected. The
   Role's INSTRUCTION is not applied, because a prompt prefix belongs to the
   first turn of a session the Role creates. The row is NOT gated on

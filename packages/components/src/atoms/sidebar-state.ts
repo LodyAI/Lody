@@ -377,7 +377,11 @@ export const todayPinnedAtom: ReturnType<typeof atomWithStorage<boolean>> =
  * A day opened while pinned (a Today link, or the sidebar entry with `{}` for
  * today): the column shows this member/date and clears it (in memory only).
  */
-export const todayPinnedTargetAtom = atom<{ member?: string; date?: string } | null>(null);
+export const todayPinnedTargetAtom = atom<{
+  member?: string;
+  date?: string;
+  focus?: import('@lody/shared').TodayFocus;
+} | null>(null);
 
 /**
  * Today page spans the whole main area instead of the readable column

@@ -198,7 +198,10 @@ export default defineConfig((context) => {
         }
       },
       plugins: [
-        stylex.vite(componentsStylexOptions),
+        stylex.vite({
+          ...componentsStylexOptions,
+          cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
+        }),
         loroCrdtWasmUrlWorkaround(),
         react(),
         wasm(),

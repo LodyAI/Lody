@@ -66,11 +66,15 @@ import type {
   PreviewTargetApproval,
   WorkspaceId,
   LocalProjectId,
+  CodeCollabV2CheckPathsOk,
+  CodeCollabV2CheckPathsRequest,
   CodeCollabV2Error,
   CodeCollabV2FileIndexRequest,
   CodeCollabV2FileIndexSnapshot,
   CodeCollabV2InitDirectoryOk,
   CodeCollabV2InitDirectoryRequest,
+  CodeCollabV2ListDirOk,
+  CodeCollabV2ListDirRequest,
   CodeCollabV2LspUnsupported,
   CodeCollabV2OpenAllChangesDiffRequest,
   CodeCollabV2OpenAllChangesDiffResponse,
@@ -78,6 +82,8 @@ import type {
   CodeCollabV2OpenCurrentDiffResponse,
   CodeCollabV2OpenTextOk,
   CodeCollabV2OpenTextRequest,
+  CodeCollabV2SearchFilesOk,
+  CodeCollabV2SearchFilesRequest,
   CodeCollabV2OpenTurnDiffRequest,
   CodeCollabV2OpenTurnDiffResponse,
   CodeCollabV2RefreshTextRequest,
@@ -219,6 +225,8 @@ export type WorkspaceRuntime = {
   ) => Promise<import('@lody/shared/automations').RemoteAutomationResult>;
   /** Local document access is independent of permission to transmit content. */
   waitForContentAdmission?: (signal?: AbortSignal) => Promise<void>;
+  /** Encrypted workspaces only: rejects when outbound operations are halted (e.g. upgrade-required). */
+  admitSend?: () => Promise<void>;
   /**
    * The workspace slug used for caching the (slug, id) mapping.
    */
@@ -509,6 +517,10 @@ export type WorkspaceRuntime = {
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
   ) => Promise<string>;
+  /** Encrypted only: this device's signed permission response, written beside the outcome. */
+  signPermissionResponse?: (
+    input: import('@lody/platform').SignPermissionResponseInput
+  ) => Promise<string>;
   /** Native original preparation plus an encrypted acceleration attempt; durable activation remains independent. */
   prepareEncryptedDispatch?: (
     machineId: string,
@@ -617,6 +629,21 @@ export type WorkspaceRuntime = {
     request: CodeCollabV2InitDirectoryRequest,
     options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
   ) => Promise<CodeCollabV2InitDirectoryOk | CodeCollabV2Error | null>;
+  requestCodeCollabSearchFiles?: (
+    machineId: MachineId,
+    request: CodeCollabV2SearchFilesRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV2SearchFilesOk | CodeCollabV2Error | null>;
+  requestCodeCollabListDir?: (
+    machineId: MachineId,
+    request: CodeCollabV2ListDirRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null>;
+  requestCodeCollabCheckPaths?: (
+    machineId: MachineId,
+    request: CodeCollabV2CheckPathsRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV2CheckPathsOk | CodeCollabV2Error | null>;
   requestCodeCollabLspDefinition: (
     machineId: MachineId,
     request: {

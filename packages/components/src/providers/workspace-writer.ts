@@ -3,6 +3,7 @@ import type {
   SessionId,
   SessionHistory,
   PermissionOutcome,
+  PermissionResponsePromptBinding,
 } from '@lody/shared';
 
 // # WorkspaceWriter — the renderer's authored-write seam
@@ -96,7 +97,7 @@ export interface WorkspaceWriter {
     sessionId: string,
     requestId: string,
     outcome: PermissionOutcome,
-    options?: { turnId?: string }
+    options?: { turnId?: string; prompt?: PermissionResponsePromptBinding | null }
   ): Promise<void>;
 
   /** Message-queue mutations (durable CRDT on the session doc). */

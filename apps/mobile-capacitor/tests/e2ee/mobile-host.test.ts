@@ -23,7 +23,6 @@ import {
   evidenceKeyBundle,
   possessionDigestOf,
   signLedgerRecord,
-  signLedgerSnapshot,
   prepareEpochEnvelope,
   authenticateInstallationReport,
   prepareDeviceAdmission,
@@ -39,7 +38,6 @@ import {
 import {
   PersonalCloseIncomplete,
   decodePersonalRequest,
-  encodePersonalInvitation,
   type PersonalPairingOffer,
 } from '@lody/e2ee-client';
 import { decodeE2eeIntentRecord, E2EE_INTENT_KIND, ScheduleDefinitionSchema } from '@lody/shared';
@@ -180,7 +178,7 @@ async function fixture() {
   const records: Uint8Array[] = [signed.record];
   let request: ReturnType<typeof decodePersonalRequest> | undefined,
     requestHex = '',
-    invitation: string | null = null,
+    admitted = false,
     offline = false,
     // The backend's verdict on this phone's own device credential, once revoked or removed.
     credentialRefusal: string | null = null,
@@ -371,9 +369,9 @@ async function fixture() {
         ...request,
         accountId: 'account-A',
         requestHex,
-        status: name.endsWith(':cancel') ? 'cancelled' : invitation ? 'published' : 'pending',
-        invitationHex: invitation,
-        publisher: invitation ? offer.endorser : null,
+        status: name.endsWith(':cancel') ? 'cancelled' : admitted ? 'admitted' : 'pending',
+        invitationHex: null,
+        publisher: null,
       };
     }
     if (name === 'e2eeWorkspaces:history') {
@@ -502,14 +500,7 @@ async function fixture() {
       })
     );
     records.push(await run(signLedgerRecord(proposal, desktopLedger)));
-    const receipt = await run(
-      signLedgerSnapshot({ signer: desktop, ledger: () => Effect.succeed(current()) })
-    );
-    invitation = encodePersonalInvitation({
-      ...receipt,
-      workspaceId: offer.workspaceId,
-      offset: position(),
-    });
+    admitted = true;
   };
   /** The desktop approves the new phone's account-pairing request for the code it shows:
    * it checks the request tag, signs the personal `AdmitDevice`, and publishes the tagged

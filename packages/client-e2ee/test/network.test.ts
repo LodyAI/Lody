@@ -200,7 +200,7 @@ it('begins and reads back a v2 pairing request at its schema maximum', async () 
     await Effect.runPromise(network.remote.exchange({ ...request, action: 'begin', requestHex }))
   ).toMatchObject({ status: 'pending', requestHex });
 });
-it('does not interpret an admitted relay projection as desktop approval', async () => {
+it('maps an admitted relay hint without invitationHex to approved for checkpoint verification', async () => {
   const { network } = fixture(async () => ({
     ...request,
     signingPublicKey: hash,
@@ -210,7 +210,7 @@ it('does not interpret an admitted relay projection as desktop approval', async 
     publisher: null,
   }));
   expect(await Effect.runPromise(network.remote.exchange(request))).toMatchObject({
-    status: 'admitting',
+    status: 'approved',
   });
 });
 it('keeps SDK failure payloads out of the host failure channel', async () => {
@@ -1661,6 +1661,56 @@ it('populates withinRoundCache when consuming inlineMailboxStatuses after put', 
   expect(calls).toEqual(['e2eeMailbox:put']);
 });
 
+it('caches batchStatus results and invalidates only the target device slot on mailbox.put', async () => {
+  const targetA = { genesis: hash, epoch: 1, recipient: '11'.repeat(32) };
+  const targetB = { genesis: hash, epoch: 1, recipient: '22'.repeat(32) };
+  const calls: string[] = [];
+  let revA = 1;
+  const { network } = fixture(async (name, args) => {
+    calls.push(name);
+    if (name === 'e2eeMailbox:batchStatus') {
+      const slots = (
+        args as { slots: Array<{ genesis: string; epoch: number; recipient: string }> }
+      ).slots;
+      return slots.map((s) => ({
+        ...s,
+        revision: s.recipient === targetA.recipient ? revA : 1,
+        status: 'NeedsEnvelope' as const,
+      }));
+    }
+    if (name === 'e2eeMailbox:put') {
+      revA = 2;
+      return {
+        frameHex: 'ab'.repeat(32),
+        slot: { ...targetA, revision: revA, status: 'EnvelopeStored' as const },
+      };
+    }
+    throw new Error(`unexpected call ${name}`);
+  });
+  const mailbox = network.mailbox('cc'.repeat(32));
+  const [statusA1, statusB1] = await Promise.all([
+    Effect.runPromise(mailbox.status(targetA)),
+    Effect.runPromise(mailbox.status(targetB)),
+  ]);
+  expect(statusA1.status).toBe('NeedsEnvelope');
+  expect(statusB1.status).toBe('NeedsEnvelope');
+  expect(calls).toEqual(['e2eeMailbox:batchStatus']);
+
+  // Second read of B hits withinRoundCache without a network call.
+  expect(await Effect.runPromise(mailbox.status(targetB))).toEqual(statusB1);
+  expect(calls).toEqual(['e2eeMailbox:batchStatus']);
+
+  // Putting to A invalidates only A; B remains cached with zero extra network queries.
+  await Effect.runPromise(mailbox.put('ee'.repeat(16), new Uint8Array(32).fill(0xab)));
+  expect(await Effect.runPromise(mailbox.status(targetB))).toEqual(statusB1);
+  expect(await Effect.runPromise(mailbox.status(targetA))).toEqual({
+    ...targetA,
+    revision: 2,
+    status: 'EnvelopeStored',
+  });
+  expect(calls).toEqual(['e2eeMailbox:batchStatus', 'e2eeMailbox:put']);
+});
+
 it('pages every feed read in position mode: genesis from index 0, a stored offset by after', async () => {
   const seen: unknown[] = [];
   const { network } = fixture(async (_name, args) => {
@@ -1873,11 +1923,11 @@ it('retains snapshot download budget across retries so failed chunk bytes are ne
   );
   expect(Exit.isFailure(first)).toBe(true);
   expect(chunkCalls).toBe(1);
-  const retry = await Effect.runPromiseExit(
+  const retry = await Effect.runPromise(
     join.readSnapshot(digestOf(snapshotVector.stateDigest), snapshotBudget)
   );
-  expect(Exit.isFailure(retry)).toBe(true);
-  expect(chunkCalls).toBe(1);
+  expect(Buffer.from(retry).toString('hex')).toBe(snapshotVector.snapshotHex);
+  expect(chunkCalls).toBe(2);
 });
 
 it('coalesces concurrent snapshot reads on one download and tightens feed limit by maxRecords', async () => {
@@ -2111,10 +2161,11 @@ it('preserves verified snapshot chunks across a tighter concurrent budget and re
   const p2 = Effect.runPromiseExit(ledger.join.readSnapshot(digest, 1));
   releaseChunk();
   const [e1, e2] = await Promise.all([p1, p2]);
-  expect(Exit.isFailure(e1)).toBe(true);
+  expect(Exit.isSuccess(e1)).toBe(true);
+  if (Exit.isSuccess(e1)) {
+    expect(Buffer.from(e1.value).toString('hex')).toBe(snapshotVector.snapshotHex);
+  }
   expect(Exit.isFailure(e2)).toBe(true);
-  const resumed = await Effect.runPromise(ledger.join.readSnapshot(digest, snapshotBudget));
-  expect(Buffer.from(resumed).toString('hex')).toBe(snapshotVector.snapshotHex);
   expect(manifestCalls).toBe(1);
   expect(chunkCalls).toBe(1);
 
@@ -2243,10 +2294,10 @@ it('retains and loads >72 MiB chunked approval evidence through IndexedDB Client
   }
 });
 
-it('5D P1-1: rejects continuation pages whose checkpoint shifts or startIndex jumps, and terminal pages ending short of checkpoint', async () => {
+it('5D P1-1: allows concurrent checkpoint advance during continuation, while rejecting startIndex jumps and short terminal pages', async () => {
   const cp1 = { length: 3, headHash: '11'.repeat(32) };
-  const cp2 = { length: 3, headHash: '22'.repeat(32) };
-  let mode: 'shift-checkpoint' | 'jump-start' | 'short-terminal' = 'shift-checkpoint';
+  const cp2 = { length: 4, headHash: '22'.repeat(32) };
+  let mode: 'advance-checkpoint' | 'jump-start' | 'short-terminal' = 'advance-checkpoint';
   let call = 0;
   const { network } = fixture(async () => {
     call++;
@@ -2268,12 +2319,12 @@ it('5D P1-1: rejects continuation pages whose checkpoint shifts or startIndex ju
         nextCursor: 'cur-1',
       };
     }
-    if (mode === 'shift-checkpoint') {
+    if (mode === 'advance-checkpoint') {
       return {
-        ...page(['bb', 'cc']),
+        ...page(['bb', 'cc', 'dd']),
         checkpoint: cp2,
         startIndex: 1,
-        position: 'pos-3',
+        position: 'pos-4',
         nextCursor: null,
       };
     }
@@ -2288,8 +2339,8 @@ it('5D P1-1: rejects continuation pages whose checkpoint shifts or startIndex ju
 
   const ledger1 = network.ledger('ab'.repeat(32));
   await Effect.runPromise(ledger1.source.readAfter('-1'));
-  const shifted = await Effect.runPromiseExit(ledger1.source.readAfter('pos-1'));
-  expect(Exit.isFailure(shifted)).toBe(true);
+  const advanced = await Effect.runPromiseExit(ledger1.source.readAfter('pos-1'));
+  expect(Exit.isSuccess(advanced)).toBe(true);
 
   mode = 'jump-start';
   call = 0;

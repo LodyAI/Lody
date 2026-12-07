@@ -14,11 +14,11 @@ Composer 和 Agent 设置原先只展示缓存额度，没有主动获取当前�
 
 Core 已定义 `_lody/rate_limits/get` 和 `{version: 1, query?: true}`，共享查询契约保持不变。展示要求运行时能力声明或官方 Antigravity 兼容读取器；刷新额外要求 `query: true` 和 Machine 协议 `providerRateLimitsRefresh: 1`。仅支持推送的 Provider 可以展示缓存。builtin 的凭据／账户覆盖配置、品牌路由和 Codex API-key profile 仍不适用；自定义 ACP Provider 对自己声明的账户语义负责。
 
-共享 UI hook 在 composer／Provider 激活、页面回到前台、popover 打开时刷新。workspace runtime 合并请求，使用已有本地控制或 Machine RPC 路由，随后协调已有 Flock handle。没有轮询、新订阅、猜测百分比或加载遮罩。
+共享 UI hook 在 composer／Provider 激活、页面回到前台、popover 打开时刷新。workspace runtime 合并请求，使用已有本地控制或 Machine RPC 路由，随后协调已有 Flock handle。popover 在等待刷新时显示不遮挡已有数据的内联刷新中提示；没有手动刷新按钮、失败提示、轮询、新订阅、猜测百分比或加载遮罩。
 
 RPC 只接受已保存的 config ID 和路由标识。daemon 固定配置，复用既有启动和 profile 凭据解析，依次执行 initialize 与 Core 查询。禁用 terminal、文件系统和权限授予。Core 查询不创建会话。builtin 检查运行时已安装，避免自动安装；自定义／registry 命令保留既有启动器行为。成功返回前终止自有进程。若无法确认清理完成，则隔离该 Provider 直到 daemon 重启，避免反复生成替代进程。
 
-请求按 Provider 和配置指纹共享所有者：成功缓存 15 秒，失败退避 5 秒，限制已完成元数据数量。并发启动沿用 ACP admission。配置变更等待前一个底层操作结束。UI 卸载不会终止共享工作。进程启动后查询超时为 20 秒，总体 signal 为 45 秒。
+请求按 Provider 和配置指纹共享所有者：成功缓存 15 秒（本地轮次完成时仅失效已完成的成功缓存，确保轮次后主动查看能重查且不增加后台查询），失败退避 5 秒，限制已完成元数据数量；失效操作绝不影响在途合并、失败退避或清理隔离。并发启动沿用 ACP admission。配置变更等待前一个底层操作结束。UI 卸载不会终止共享工作。进程启动后查询超时为 20 秒，总体 signal 为 45 秒，写盘后最多等待 5 秒确认 Machine Flock 同步再回复；Electron 本地控制与云端 RPC 客户端从同一组共享常量派生 60 秒兜底超时。
 
 ## 旧版 Antigravity 兼容
 

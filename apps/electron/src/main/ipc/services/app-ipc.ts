@@ -25,16 +25,21 @@ import {
   setActiveTodayWorkspace,
   updateTodayCompanion
 } from '../../today-windows'
+import { prepareDetachedPanelWindow, updateDetachedPanelWindow } from '../../detached-panel-windows'
 import { openLinkInMainWindow } from '../../window'
 import { access } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { app, BrowserWindow, nativeTheme, shell, systemPreferences } from 'electron'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import {
+  DetachedPanelWindowActionSchema,
+  DetachedPanelWindowOptionsSchema,
   GLOBAL_SHORTCUT_DEFAULTS,
   IPC_PUSH_CHANNELS,
   PathLauncherRequestSchema,
   PathLauncherProbeSchema,
+  type DetachedPanelWindowAction,
+  type DetachedPanelWindowOptions,
   type NativeThemeSource,
   type RendererFatalErrorReport,
   type SetGlobalShortcutInput,
@@ -226,11 +231,7 @@ export class AppIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async prepareTodayCompanion(raw: { workspace: string; member?: string; date?: string }) {
-    const { event } = getIpcContext()
-    assertProductWindowSender(event)
-    const owner = BrowserWindow.fromWebContents(event.sender)
-    if (!owner) throw new Error('Missing Today companion owner')
-    return prepareTodayCompanion(owner, parseTodayWindowTarget(raw))
+    return prepareTodayCompanion(this.getSenderWindow(), parseTodayWindowTarget(raw))
   }
 
   @IpcMethod()
@@ -241,11 +242,8 @@ export class AppIpc extends ProductWindowIpcService {
       | { type: 'pin'; pinned: boolean }
       | { type: 'target'; target: { workspace: string; member?: string; date?: string } }
   ) {
-    const { event } = getIpcContext()
-    assertProductWindowSender(event)
-    const owner = BrowserWindow.fromWebContents(event.sender)
-    if (!owner || typeof name !== 'string' || !action)
-      throw new Error('Invalid Today companion action')
+    const owner = this.getSenderWindow()
+    if (typeof name !== 'string' || !action) throw new Error('Invalid Today companion action')
     if (action.type === 'show') return updateTodayCompanion(owner, name, action)
     if (action.type === 'pin' && typeof action.pinned === 'boolean') {
       return updateTodayCompanion(owner, name, action)
@@ -257,6 +255,23 @@ export class AppIpc extends ProductWindowIpcService {
       })
     }
     throw new Error('Invalid Today companion action')
+  }
+
+  @IpcMethod()
+  async prepareDetachedPanelWindow(raw: DetachedPanelWindowOptions) {
+    return prepareDetachedPanelWindow(
+      this.getSenderWindow(),
+      DetachedPanelWindowOptionsSchema.parse(raw)
+    )
+  }
+
+  @IpcMethod()
+  async updateDetachedPanelWindow(name: string, rawAction: DetachedPanelWindowAction) {
+    const owner = this.getSenderWindow()
+    if (typeof name !== 'string' || !name) {
+      throw new Error('Invalid detached panel action')
+    }
+    return updateDetachedPanelWindow(owner, name, DetachedPanelWindowActionSchema.parse(rawAction))
   }
 
   /** Syncs the active workspace slug so the global Today toggle shortcut knows which workspace to open. */

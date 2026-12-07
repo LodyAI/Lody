@@ -26,7 +26,7 @@ import type {
   LodySubagentState,
 } from 'acp-extension-core';
 import { isPlainRecord, mapWireAuthMethod } from '../shared/wire-codecs';
-import { asKnownV2 } from './v2-event-mapper';
+import { asKnownV2, mapV2ToolContentBlock } from './v2-event-mapper';
 
 /** Convert V2 `AuthMethod[]` into legacy V1 `AuthMethod[]` records (shared by `AgentClient` & auth manager). */
 export const toLegacyAuthMethods = (
@@ -65,14 +65,35 @@ export const toLegacyRequestPermission = (
 
   if (rawSubject?.type === 'tool_call') {
     const tc = rawSubject.toolCall;
+    const mappedContent = Array.isArray(tc.content)
+      ? domainToolContentToLegacy(
+          tc.content
+            .map(mapV2ToolContentBlock)
+            .filter((block): block is DomainToolCallContentBlock => block !== null)
+        )
+      : undefined;
+    const mappedLocations = Array.isArray(tc.locations)
+      ? tc.locations.map((loc) => ({
+          path: loc.path,
+          ...(loc.line != null ? { line: loc.line } : {}),
+          ...(isPlainRecord(loc._meta) ? { _meta: loc._meta } : {}),
+        }))
+      : undefined;
+    const rawMeta = isPlainRecord(tc._meta) ? tc._meta : undefined;
+    const mergedMeta =
+      typeof tc.name === 'string' && tc.name.length > 0
+        ? domainToolMetaToLegacy({ ...(rawMeta ?? {}), 'ai.lody/tool_name': tc.name })
+        : domainToolMetaToLegacy(rawMeta);
     toolCall = {
       toolCallId: tc.toolCallId,
       title: tc.title ?? params.title,
       ...(tc.kind ? { kind: tc.kind } : {}),
       ...(tc.status ? { status: tc.status } : { status: 'pending' }),
+      ...(mappedContent !== undefined ? { content: mappedContent } : {}),
+      ...(mappedLocations !== undefined ? { locations: mappedLocations } : {}),
       ...(tc.rawInput !== undefined ? { rawInput: tc.rawInput } : {}),
       ...(tc.rawOutput !== undefined ? { rawOutput: tc.rawOutput } : {}),
-      ...(isPlainRecord(tc._meta) ? { _meta: tc._meta } : {}),
+      ...(mergedMeta ? { _meta: mergedMeta } : {}),
     };
   } else if (rawSubject?.type === 'command') {
     toolCall = {

@@ -261,7 +261,7 @@ export function CloudPlatformProvider({
             prepareCreation: (request) => native.prepareCreation(request),
             runtime: {
               createMemberInvitation: (input) => native.createMemberInvitation(input),
-              prepareMemberJoin: (offer) => native.prepareMemberJoin(offer),
+              prepareMemberJoin: (offer, options) => native.prepareMemberJoin(offer, options),
               pendingMemberJoin: (workspaceId) => native.pendingMemberJoin(workspaceId),
               memberJoinRequests: (workspaceId) => native.memberJoinRequests(workspaceId),
               approveMemberJoin: (workspaceId, requestId, mode) =>
@@ -375,6 +375,8 @@ export function CloudPlatformProvider({
                       native.signForkClaimResolution!(workspaceId, input),
                   }
                 : {}),
+              signPermissionResponse: (workspaceId, input) =>
+                native.signPermissionResponse(workspaceId, input),
               acceptDispatchResponse: (workspaceId, machineId, input, frame) =>
                 native.acceptDispatchResponse(workspaceId, machineId, input, frame),
               irohPath: (workspaceId, machineId) => native.irohPath(workspaceId, machineId),

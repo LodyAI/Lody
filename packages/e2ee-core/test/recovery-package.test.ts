@@ -36,7 +36,11 @@ import {
   type VaultCiphertext,
 } from '../src/internal/recovery/crypto';
 import { deriveRecoveryAccessCredential } from '../src/internal/recovery/credential';
-import { generateRecoveryPackage } from '../src/internal/recovery/identity';
+import {
+  disposeRecoveryIdentity,
+  generateRecoveryPackage,
+  importRecoveryIdentity,
+} from '../src/internal/recovery/identity';
 import vaultVector from './recovery-vault-vector.json';
 import {
   useCanonicalSecret,
@@ -1283,5 +1287,53 @@ describe('recovery admission during an undelivered epoch', () => {
         })
       )
     );
+  });
+
+  it('generates and imports a recovery package without WebCrypto Ed25519 support', async () => {
+    const originalGenerateKey = crypto.subtle.generateKey.bind(crypto.subtle);
+    crypto.subtle.generateKey = ((algorithm: unknown, ...rest: unknown[]) => {
+      const name =
+        typeof algorithm === 'string'
+          ? algorithm
+          : typeof algorithm === 'object' && algorithm && 'name' in algorithm
+            ? String((algorithm as { name?: unknown }).name)
+            : '';
+      if (name === 'Ed25519') {
+        return Promise.reject(new DOMException('Ed25519 unsupported', 'NotSupportedError'));
+      }
+      return (originalGenerateKey as (...args: unknown[]) => Promise<unknown>)(algorithm, ...rest);
+    }) as typeof crypto.subtle.generateKey;
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const pkg = yield* generateRecoveryPackage({
+            genesis: '11'.repeat(32),
+            membershipId: '22'.repeat(16),
+            generation: 1,
+            trust: {
+              source: 'synthetic',
+              genesisRecord: new Uint8Array([1, 2, 3]),
+              head: '33'.repeat(32),
+              length: 1,
+            },
+          });
+          try {
+            expect(pkg.formatVersion).toBe(2);
+            expect(pkg.transportPrivate.length).toBe(48);
+            expect(pkg.transportPublic.length).toBe(32);
+            const identity = yield* importRecoveryIdentity(pkg);
+            try {
+              expect(identity.publicKey.toBytes()).toEqual(pkg.transportPublic);
+            } finally {
+              yield* disposeRecoveryIdentity(identity);
+            }
+          } finally {
+            wipeRecoveryPackage(pkg);
+          }
+        })
+      );
+    } finally {
+      crypto.subtle.generateKey = originalGenerateKey;
+    }
   });
 });

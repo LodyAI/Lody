@@ -13,11 +13,6 @@ import {
 } from '@lody/e2ee-core/protocol';
 import type { LabCredential } from './credentials';
 import { makeLabOperations } from './operation-scope';
-import {
-  verifyWorkspaceInvitationSnapshot,
-  type WorkspaceInvitationSnapshot,
-} from '@lody/e2ee-core';
-import { invitationSnapshotWire, parseInvitationSnapshot } from './invitation-wire';
 import { authorizeLabStream } from './gateway';
 const APP = 0x4c454a31;
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -191,99 +186,6 @@ export function makeLabJoinMailbox(input: {
       }
     };
     return Object.freeze({
-      putSnapshot: (
-        credential: Pick<LabCredential, 'account' | 'device' | 'genesis'>,
-        requestId: Bytes.RequestId,
-        source: WorkspaceInvitationSnapshot
-      ) =>
-        operations.run(
-          Effect.gen(function* () {
-            const identity = yield* capture(credential),
-              view = yield* current();
-            const state = view.inspectState(),
-              device = deviceByTransportKey(state, identity.device),
-              member = device && state.members.get(hex(device.membershipId.toBytes()));
-            if (
-              !identity.genesis ||
-              device?.kind !== 'personal' ||
-              (member?.role !== 'owner' && member?.role !== 'admin')
-            )
-              return yield* fail('unauthorized');
-            const receipt = yield* Effect.fromResult(
-              parseInvitationSnapshot(invitationSnapshotWire(source))
-            );
-            yield* Effect.fromResult(
-              verifyWorkspaceInvitationSnapshot(
-                { workspaceId: receipt.workspaceId, genesis: anchor, endorser: identity.device },
-                receipt
-              )
-            );
-            const body = JSON.stringify(invitationSnapshotWire(receipt)),
-              request = hex(requestId.toBytes()),
-              endorser = hex(identity.device.toBytes());
-            yield* sql(() => {
-              guard();
-              db.transaction(() => {
-                if (
-                  !db
-                    .prepare('SELECT request_id FROM join_requests WHERE request_id=?')
-                    .get(request)
-                )
-                  throw fail('invalid-input');
-                const old = db
-                  .prepare('SELECT endorser,body FROM join_snapshots WHERE request_id=?')
-                  .get(request) as { endorser: string; body: string } | undefined;
-                if (old && (old.endorser !== endorser || old.body !== body)) throw fail('conflict');
-                db.prepare(
-                  'INSERT INTO join_snapshots(request_id,endorser,body) VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING'
-                ).run(request, endorser, body);
-                const saved = db
-                  .prepare('SELECT endorser,body FROM join_snapshots WHERE request_id=?')
-                  .get(request) as { endorser: string; body: string } | undefined;
-                if (saved?.endorser !== endorser || saved.body !== body) throw fail('storage');
-              }).immediate();
-              return undefined;
-            });
-            return undefined;
-          })
-        ),
-      readSnapshot: (
-        credential: Pick<LabCredential, 'account' | 'device' | 'genesis'>,
-        requestId: Bytes.RequestId
-      ) =>
-        operations.run(
-          Effect.gen(function* () {
-            const identity = yield* capture(credential),
-              view = yield* current();
-            return yield* sql(() => {
-              guard();
-              return db
-                .transaction(() => {
-                  const request = hex(requestId.toBytes()),
-                    pending = db
-                      .prepare('SELECT signer,account FROM join_requests WHERE request_id=?')
-                      .get(request) as { signer: string; account: string } | undefined;
-                  if (!pending) throw fail('invalid-input');
-                  const device = deviceByTransportKey(view.inspectState(), identity.device);
-                  if (
-                    !(
-                      pending.signer === hex(identity.device.toBytes()) &&
-                      pending.account === identity.account
-                    ) &&
-                    !device
-                  )
-                    throw fail('unauthorized');
-                  const saved = db
-                    .prepare('SELECT body FROM join_snapshots WHERE request_id=?')
-                    .get(request) as { body: string } | undefined;
-                  return saved
-                    ? Result.getOrThrow(parseInvitationSnapshot(JSON.parse(saved.body)))
-                    : null;
-                })
-                .deferred();
-            });
-          })
-        ),
       put: (credential: Pick<LabCredential, 'account' | 'device' | 'genesis'>, borrowed: LabJoin) =>
         operations.run(
           Effect.gen(function* () {

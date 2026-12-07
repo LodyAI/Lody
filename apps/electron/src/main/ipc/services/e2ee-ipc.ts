@@ -24,6 +24,7 @@ import type { E2eeRefreshKeyMode, E2eeRefreshOptions, E2eeWorkspaceRuntime } fro
 import { LedgerJoinSource, LedgerLogError, type RecoveryVaultStore } from '@lody/e2ee-core/services'
 import { Bytes, deviceIdOf, type JoinAnchor } from '@lody/e2ee-core/protocol'
 import { joinWorkspaceFromAnchor } from '@lody/e2ee-client/checkpoint-join'
+import { computeMemberJoinRequestMac } from '@lody/e2ee-client/member'
 import { PersonalHostError } from '@lody/e2ee-client/errors'
 import { isLocalPlatform } from '../../platform'
 import {
@@ -943,9 +944,13 @@ export class E2eeIpc extends ProductWindowIpcService {
     return false
   }
   @IpcMethod()
-  async prepareMemberJoin(source: E2eeMemberOffer) {
+  async prepareMemberJoin(source: E2eeMemberOffer, options?: { readonly linkSecret?: string }) {
     sender()
     const offer = MemberOfferSchema.parse(source)
+    const linkSecret =
+      options?.linkSecret === undefined
+        ? undefined
+        : z.string().min(1).max(64).parse(options.linkSecret)
     const identity = getIpcServiceDeps().authService.getCachedSessionIdentity()
     const scope = this.memberScope(offer.workspaceId, identity)
     const cloud = await desktopE2eeCloudClient()
@@ -982,8 +987,22 @@ export class E2eeIpc extends ProductWindowIpcService {
         ? owner.bootstrap.prepareMemberJoin(offer)
         : Effect.fail(new Error('e2ee_account_mismatch'))
     )
+    const requestMac =
+      linkSecret === undefined
+        ? undefined
+        : computeMemberJoinRequestMac({
+            linkSecret,
+            workspaceId: offer.workspaceId,
+            genesisHash: offer.genesisHash,
+            token: offer.token,
+            keyPackageHex: original.keyPackageHex
+          })
     const result = await Effect.runPromise(
-      cloud.client.memberSubmit({ token: offer.token, keyPackageHex: original.keyPackageHex })
+      cloud.client.memberSubmit({
+        token: offer.token,
+        keyPackageHex: original.keyPackageHex,
+        ...(requestMac === undefined ? {} : { requestMac })
+      })
     )
     if (
       result.accountId !== cloud.accountId ||
@@ -1217,7 +1236,7 @@ export class E2eeIpc extends ProductWindowIpcService {
           Layer.succeed(LedgerJoinSource, cloud.client.joinSource(workspaceId, genesis))
         ),
         Effect.tapError((error) =>
-          error instanceof PersonalHostError && error.code === 'upgrade-required'
+          (error as { code?: unknown })?.code === 'upgrade-required'
             ? Effect.tryPromise(() =>
                 scope((owner) =>
                   owner.accountId === cloud.accountId
@@ -1228,7 +1247,9 @@ export class E2eeIpc extends ProductWindowIpcService {
             : Effect.void
         ),
         Effect.mapError((error) => {
-          if (error instanceof PersonalHostError) return new Error(`e2ee_${error.code}`)
+          const code = (error as { code?: unknown })?.code
+          if (error instanceof PersonalHostError || typeof code === 'string')
+            return new Error(`e2ee_${String(code)}`)
           return error
         })
       )
@@ -1724,7 +1745,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       const cloud = await desktopE2eeCloudClient()
       this.assertPersonalApproval(approval)
       const service = this
-      const access = await withDesktopE2eeAccount(
+      await withDesktopE2eeAccount(
         (owner) =>
           Effect.gen(function* () {
             if (
@@ -1733,7 +1754,7 @@ export class E2eeIpc extends ProductWindowIpcService {
               !service.personalApprovalLive(approval, owner)
             )
               return yield* Effect.fail(new Error('e2ee_not_open'))
-            return { credential: yield* owner.bootstrap.deviceCredential(workspaceId) }
+            yield* owner.bootstrap.deviceCredential(workspaceId)
           }),
         workspaceId,
         false
@@ -1779,9 +1800,8 @@ export class E2eeIpc extends ProductWindowIpcService {
         this.pairingFailure = error
       }
       this.assertPersonalApproval(approval)
-      let invitation
       try {
-        invitation = await withDesktopE2eeAccount(
+        await withDesktopE2eeAccount(
           (owner) =>
             owner.accountId === cloud.accountId &&
             owner.readers.get(workspaceId)?.has(id) &&
@@ -1815,24 +1835,7 @@ export class E2eeIpc extends ProductWindowIpcService {
         false
       )
       this.assertPersonalApproval(approval)
-      let invitationPublished = false
-      if (invitation !== null) {
-        try {
-          await Effect.runPromise(
-            cloud.client.joinPublish({
-              workspaceId,
-              pairingSessionId,
-              credential: access.credential,
-              ...invitation
-            })
-          )
-          invitationPublished = true
-        } catch (error) {
-          this.pairingFailure = error
-        }
-      }
-      this.assertPersonalApproval(approval)
-      return { admitted: true as const, invitationPublished }
+      return { admitted: true as const, invitationPublished: false }
     } finally {
       this.personalApprovals.delete(approval)
     }
@@ -2064,36 +2067,54 @@ export class E2eeIpc extends ProductWindowIpcService {
       })
       return { ready: false, status: 'conflict' }
     }
-    if (!result.invitationHex && result.status !== 'admitted')
+    if (result.status !== 'admitted' && result.status !== 'published')
       return { ready: false, status: result.status }
-    const history = result.invitationHex
-      ? undefined
-      : await this.permissionHistory(workspaceId, cloud)
+    const pending = await withDesktopE2eeAccount(
+      (owner) =>
+        owner.accountId === cloud.accountId
+          ? owner.bootstrap.pendingPersonalJoin(workspaceId)
+          : Effect.fail(new Error('e2ee_account_mismatch')),
+      workspaceId,
+      false
+    )
+    if (!pending) throw new Error('e2ee_missing-binding')
+    const genesis = Result.getOrThrow(
+      Bytes.genesisHash(Buffer.from(pending.offer.genesisHash, 'hex'))
+    )
+    const anchor: JoinAnchor =
+      pending.offer.checkpointPosition !== undefined && pending.offer.checkpointHash !== undefined
+        ? {
+            kind: 'checkpoint',
+            genesis,
+            position: pending.offer.checkpointPosition,
+            checkpointHash: Result.getOrThrow(
+              Bytes.recordHash(Buffer.from(pending.offer.checkpointHash, 'hex'))
+            )
+          }
+        : { kind: 'genesis', genesis }
+    const joined = await Effect.runPromise(
+      joinWorkspaceFromAnchor({ anchor }).pipe(
+        Effect.provide(
+          Layer.succeed(LedgerJoinSource, cloud.client.joinSource(workspaceId, genesis))
+        ),
+        Effect.mapError((error) => {
+          const code = (error as { code?: unknown })?.code
+          if (error instanceof PersonalHostError || typeof code === 'string')
+            return new Error(`e2ee_${String(code)}`)
+          return error
+        })
+      )
+    )
     await withDesktopE2eeAccount(
       (owner) =>
         owner.accountId === cloud.accountId
-          ? result.invitationHex
-            ? owner.bootstrap.acceptPersonalJoin(workspaceId, result.invitationHex)
-            : owner.bootstrap.acceptPersonalHistory(workspaceId, history!)
+          ? owner.bootstrap.acceptPersonalCheckpoint(workspaceId, joined)
           : Effect.fail(new Error('e2ee_account_mismatch')),
       workspaceId,
       false
     )
     await this.open(workspaceId)
     try {
-      if (history) {
-        for (const page of history) {
-          const ingest = await withDesktopE2eeAccount(
-            (owner) =>
-              owner.accountId === cloud.accountId
-                ? Effect.succeed(owner.host.ingestLedgerRecords(workspaceId, page))
-                : Effect.fail(new Error('e2ee_account_mismatch')),
-            workspaceId,
-            false
-          )
-          await runDesktopE2eeOperation(cloud.accountId, ingest)
-        }
-      }
       try {
         await this.refresh(workspaceId, { keyMode: 'receive' })
       } catch (error) {
@@ -2482,6 +2503,24 @@ export class E2eeIpc extends ProductWindowIpcService {
       )
     )
   }
+  /** Sign a permission response this window is writing; the host derives the digest. */
+  @IpcMethod()
+  async signPermissionResponse(
+    workspaceId: string,
+    input: Parameters<NonNullable<E2eeWorkspaceRuntime['signPermissionResponse']>>[1]
+  ) {
+    const id = sender()
+    return observeClientLossOperation('seal', workspaceId, id, () =>
+      withDesktopE2eeAccount(
+        (owner) =>
+          owner.readers.get(workspaceId)?.has(id)
+            ? owner.host.signPermissionResponse(workspaceId, input)
+            : refuseUnopened(owner, workspaceId),
+        workspaceId,
+        false
+      )
+    )
+  }
   @IpcMethod()
   async openContent(
     workspaceId: string,
@@ -2621,30 +2660,6 @@ export class E2eeIpc extends ProductWindowIpcService {
       (owner) =>
         owner.readers.get(workspaceId)?.has(id)
           ? owner.host.signForkClaimResolution(workspaceId, input)
-          : refuseUnopened(owner, workspaceId),
-      workspaceId,
-      false
-    )
-  }
-  @IpcMethod()
-  async prepareForkClaimResolutionRpc(
-    workspaceId: string,
-    input: {
-      readonly targetMachineId: string
-      readonly targetMachineDeviceIdHex: string
-      readonly conflictSignerDeviceIdHex: string
-      readonly conflictPosition: number
-      readonly localHeadHex: string
-      readonly claimedHeadHex: string
-      readonly requestIdHex?: string
-      readonly timeoutMs?: number
-    }
-  ) {
-    const id = sender()
-    return withDesktopE2eeAccount(
-      (owner) =>
-        owner.readers.get(workspaceId)?.has(id)
-          ? owner.host.prepareForkClaimResolutionRpc(workspaceId, input)
           : refuseUnopened(owner, workspaceId),
       workspaceId,
       false

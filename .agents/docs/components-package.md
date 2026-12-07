@@ -291,14 +291,23 @@ foreground and every 30s while the page is visible. [Decision](../notes/implemen
 
 ## Published Roost history
 
-A remote plaintext Roost session reads and writes directly through the browser
-`RoostHistoryReplica` (`roost-history-replica.ts`) synced over workspace Loro
-Streams (`{workspaceId}:sh:{sessionId}` in bucket `lody`, using
+A remote Roost session (both plaintext and encrypted) reads and writes directly
+through the browser `RoostHistoryReplica` (`roost-history-replica.ts`) synced
+over workspace Loro Streams (`{workspaceId}:sh:{sessionId}`, using
 `@loro-dev/streams-crdt/effect` `makeDurableStream` in `explicit` mode with
-`tail-join` and `allowMissingStream: true`). Plaintext remote sessions never
-fall back to machine RPC reads, writes, or subscriptions. A Streams access
-refusal (HTTP 401/403/410) latches terminally, purges the local replica stream,
-and ends that read/write route.
+`tail-join` and `allowMissingStream: true`). Plaintext workspaces use bucket
+`lody`; encrypted workspaces use bucket `lody-ec` with `LSCE v2`
+(`roost-update`, update batches only — never snapshots) provided by
+`desktop-e2ee-content.ts` (`resolveRoost`), fail closed if the bucket is absent
+or `'lody'`, and store local state in an incarnation-isolated IndexedDB
+(`lody-roost-replica-v2:<instance>`) that `removeEncryptedWorkspaceLocalData`
+erases after `replica.close()` drains open connections. Guests and non-writable
+roles are enforced read-only before local commits (`canWrite`). Remote sessions
+never fall back to machine RPC reads, writes, or subscriptions. A Streams access
+refusal (HTTP 401/403/410) ends that read/write route. The plaintext replica
+purges the refused stream. The encrypted replica retains the stream and any
+pending local writes. Verified workspace access loss triggers encrypted local
+data erasure.
 
 Direct browser writes (`acceptUserTurn`, `respondPermission`, and `replaceTurn`
 via sealed `acceptState`) commit into the IndexedDB Roost replica and upload
@@ -310,9 +319,8 @@ On-demand backward paging and automatic same-turn sequence-gap backfill use
 Electron desktop composes `createRoostSessionDataFactoryForMachine` to switch
 between local IPC (`local`, backed by `roost-history-cache.ts` and live
 checkpoint subscriptions) and the browser Streams replica (`cloud`) as the
-machine plane changes, expiring cursors across plane switches. Stage 1 encrypted
-workspaces keep `createRemoteRoostSessionDataFactory` over encrypted Machine RPC
-(`protectedContent`) with 5s polling until Stage 2 encrypted Roost sync lands.
+machine plane changes, expiring cursors across plane switches. Encrypted
+workspaces always use the `cloud` plane through the same unified factory.
 
 ## Locally accepted messages
 
@@ -374,13 +382,15 @@ opening its history store on that path. Background delivery persists the trusted
 and control queues preserve the same provenance-before-activation ordering.
 Receipt lookup stays read-only.
 
-Encrypted Roost requires `e2eeRoostHistory` v1 on the owner. Desktop, browser and
-Capacitor use the protected feature client even when the owner is on the same
-computer. Attachment preparation completes before the device signs the input.
-The durable input record retains this signature across retries. An observed
-conversation refreshes from its owner while visible. Its IndexedDB projection
-belongs to the account, workspace, genesis and device. Authenticated access loss
-records cleanup before disposal and retries it on the next open.
+Encrypted Roost syncs directly through the protected `lody-ec` Streams replica
+rather than encrypted history RPC (`e2eeRoostHistory` and `session/history-read`
+/ `session/history-write` are removed), gated on `e2eeRoostStreams` v1 so clients
+never strand turns against pre-Streams daemons. Attachment preparation completes before
+the device signs the input (`entry.e2eeIntent`), and the durable input record
+retains this signature across retries. Both the Roost replica DB
+(`lody-roost-replica-v2:<instance>`) and local cache belong to the account,
+workspace, genesis, and device; authenticated access loss records cleanup before
+disposal, closes open replicas, deletes them, and retries on the next open.
 
 Ordinary Roost sends negotiate `sessionInputDispatch` v1 and use one
 `accept_input_and_dispatch` owner request. The native writer queue commits trusted

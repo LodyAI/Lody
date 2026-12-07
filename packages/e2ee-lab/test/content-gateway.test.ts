@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Deferred, Effect, Fiber, Result } from 'effect';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { setEd25519WasmEnabled } from '@lody/e2ee-core/internal';
 import { Bytes } from '@lody/e2ee-core';
 import { encodeCbor, type CborValue } from '@lody/e2ee-core/protocol';
 import { contentPermissions } from '@lody/e2ee-core/protocol';
@@ -20,8 +19,6 @@ const ok = Result.getOrThrow;
 
 describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
   // These tests pause native Web Crypto verification; the WebAssembly verifier is synchronous.
-  beforeAll(() => setEd25519WasmEnabled(false));
-  afterAll(() => setEd25519WasmEnabled(true));
   it('rechecks genuine current permission after the last native verification settles and never forwards a writer revoked during it', async () => {
     const root = mkdtempSync(join(tmpdir(), 'lab-content-admission-revoke-'));
     try {

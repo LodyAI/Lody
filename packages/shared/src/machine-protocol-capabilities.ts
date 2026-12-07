@@ -14,6 +14,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   projectFileRoots: 'projectFileRoots',
   projectRepositoryMembers: 'projectRepositoryMembers',
   operationInbox: 'operationInbox',
+  sessionCancelPolicy: 'sessionCancelPolicy',
   magpieImport: 'magpieImport',
   magpieCodexSkills: 'magpieCodexSkills',
   dshProviderIsolation: 'dshProviderIsolation',
@@ -38,7 +39,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   e2eeSessionFork: 'e2eeSessionFork',
   e2eeSessionEditAndResend: 'e2eeSessionEditAndResend',
   e2eeRemoteControl: 'e2eeRemoteControl',
-  e2eeRoostHistory: 'e2eeRoostHistory',
+  e2eeRoostStreams: 'e2eeRoostStreams',
   acpAuthenticationMethodSelection: 'acpAuthenticationMethodSelection',
   localProjectRemoval: 'localProjectRemoval',
   localProjectCreateDirectory: 'localProjectCreateDirectory',
@@ -73,6 +74,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   providerRateLimitsRefresh: 'providerRateLimitsRefresh',
   codeCollabAllChangesScope: 'codeCollabAllChangesScope',
   codeCollabDiffBlobs: 'codeCollabDiffBlobs',
+  codeCollabOnDemandQueries: 'codeCollabOnDemandQueries',
   sessionHistory: 'sessionHistory',
   sessionHistoryIncremental: 'sessionHistoryIncremental',
   sessionHistorySubscription: 'sessionHistorySubscription',
@@ -90,6 +92,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
   sessionTitleRegeneration: 'sessionTitleRegeneration',
+  sessionAgentSwitch: 'sessionAgentSwitch',
 } as const;
 
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
@@ -99,8 +102,9 @@ export const E2EE_SESSION_FORK_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `session/edit-and-resend` from the machine owner. */
 export const E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION = 1;
 /** Encrypted feature RPC accepts `E2EE_REMOTE_CONTROL_METHODS` (`e2ee-rpc.ts`). */
-export const E2EE_ROOST_HISTORY_PROTOCOL_VERSION = 1;
 export const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION = 1;
+/** Encrypted workspace Roost history syncs directly over `lody-ec` Streams (`LSCE v2` `roost-update`). */
+export const E2EE_ROOST_STREAMS_PROTOCOL_VERSION = 1;
 export const SESSION_DIRECTORY_LISTING_PROTOCOL_VERSION = 1;
 
 export const OPERATION_INBOX_PROTOCOL_VERSION = 2;
@@ -177,6 +181,8 @@ export const ACP_CAPABILITY_REFRESH_CACHE_PROTOCOL_VERSION = 1;
 export const ACP_MODEL_OPTIONS_READ_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_ALL_CHANGES_SCOPE_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_DIFF_BLOBS_PROTOCOL_VERSION = 1;
+/** Daemon serves pure-read on-demand session queries (`code-collab/search-files`, `code-collab/list-dir`, `code-collab/check-paths`). */
+export const CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION = 1;
 /** v5 switches Roost history pages and incremental deltas to message-ID keys without global position/count. */
 export const SESSION_HISTORY_PROTOCOL_VERSION = 5;
 export const SESSION_HISTORY_INCREMENTAL_PROTOCOL_VERSION = 2;
@@ -196,8 +202,10 @@ export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
 /** Daemon answers `session/generate-title` to draft a title from recent session history. */
 export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
+/** Daemon supports switching to another Agent Config on the same machine for the next turn. */
+export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 
-type MachineProtocolCapabilityCarrier = {
+export type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
 };
 
@@ -269,10 +277,23 @@ export function machineSupportsSubagentCancellation(
 export const MULTI_REPO_PROJECT_PROTOCOL_VERSION = 1;
 export const PROJECT_FILE_ROOTS_PROTOCOL_VERSION = 1;
 export const PROJECT_REPOSITORY_MEMBERS_PROTOCOL_VERSION = 1;
+export const SESSION_CANCEL_POLICY_PROTOCOL_VERSION = 1;
+
+export function machineSupportsSessionCancelPolicy(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy,
+    SESSION_CANCEL_POLICY_PROTOCOL_VERSION
+  );
+}
 
 export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities = {
   [MACHINE_PROTOCOL_CAPABILITIES.machineIdentityRestore]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.codeCollabDiffBlobs]: CODE_COLLAB_DIFF_BLOBS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.codeCollabOnDemandQueries]:
+    CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION,
   // `session/live-status` accepts `includeActivity` and may answer with `activity`.
   [MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActivity]: 1,
   // `machine/status` accepts `includeDisk` and may answer with `disk`.
@@ -285,6 +306,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.multiRepoProject]: MULTI_REPO_PROJECT_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.projectFileRoots]: PROJECT_FILE_ROOTS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.operationInbox]: OPERATION_INBOX_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy]: SESSION_CANCEL_POLICY_PROTOCOL_VERSION,
   providerRateLimitsRefresh: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.magpieImport]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.magpieCodexSkills]: 1,
@@ -360,6 +382,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2]: RPC_SECRET_V2_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch]: SESSION_AGENT_SWITCH_PROTOCOL_VERSION,
 };
 
 /**
@@ -485,6 +508,17 @@ export function machineSupportsSessionHistoryProtocol(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionHistory,
     SESSION_HISTORY_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the target daemon syncs encrypted Roost history over `lody-ec` Streams (`LSCE v2`). */
+export function machineSupportsE2eeRoostStreams(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.e2eeRoostStreams,
+    E2EE_ROOST_STREAMS_PROTOCOL_VERSION
   );
 }
 
@@ -918,5 +952,25 @@ export function machineSupportsSessionTitleRegeneration(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration,
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionAgentSwitch(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
+    SESSION_AGENT_SWITCH_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsCodeCollabOnDemandQueries(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.codeCollabOnDemandQueries,
+    CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION
   );
 }

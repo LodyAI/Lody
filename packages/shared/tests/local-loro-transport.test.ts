@@ -555,6 +555,68 @@ describe('local data plane doc-update chunking', () => {
   });
 });
 
+describe('LocalLoroTransportAdapter workspace subscribe retry', () => {
+  it('retries workspace subscribe after workspace_runtime_unavailable and stops once presence arrives', async () => {
+    const sent: LocalLoroDataPlaneClientMessage[] = [];
+    const messageListeners = new Set<(m: LocalLoroDataPlaneServerMessage) => void>();
+    const statusListeners = new Set<(connected: boolean) => void>();
+    const adapter = new LocalLoroTransportAdapter({
+      workspaceId: 'ws',
+      peerId: 'renderer:native',
+      connection: {
+        send: (message) => void sent.push(message),
+        onMessage: (listener) => {
+          messageListeners.add(listener);
+          return () => messageListeners.delete(listener);
+        },
+        onStatusChange: (listener) => {
+          statusListeners.add(listener);
+          listener(true);
+          return () => statusListeners.delete(listener);
+        },
+        isConnected: () => true,
+      },
+    });
+    const deliver = (message: LocalLoroDataPlaneServerMessage) => {
+      for (const listener of messageListeners) listener(message);
+    };
+    try {
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(1);
+      deliver({
+        type: 'error',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        code: 'workspace_runtime_unavailable',
+        message: 'ws',
+        workspaceId: 'ws',
+        peerId: 'renderer:native',
+      });
+      await vi.advanceTimersByTimeAsync(199);
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(2);
+
+      deliver({
+        type: 'error',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        code: 'workspace_runtime_unavailable',
+        message: 'ws',
+        workspaceId: 'ws',
+        peerId: 'renderer:native',
+      });
+      deliver({
+        type: 'presence',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: 'ws',
+        dataBase64: 'AA==',
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sent.filter((m) => m.type === 'subscribe')).toHaveLength(2);
+    } finally {
+      await adapter.close();
+    }
+  });
+});
+
 let writerLegacy: LocalLoroWriterLegacy;
 beforeEach(() => {
   vi.useFakeTimers();

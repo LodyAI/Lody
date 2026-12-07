@@ -3,8 +3,7 @@
  * that own their ledger client, journal and log separately.
  */
 import { Context, Effect, Layer, Schema } from 'effect';
-import type { GenesisHash } from '../foundation/bytes';
-import type { DeviceSigner } from '../foundation/signing';
+import type { GenesisHash, SigningPublicKey } from '../foundation/bytes';
 import type { DeviceKeySigner } from '../crypto/device-signer';
 import type { LedgerTip } from '../ledger';
 import type { LedgerFeedState } from '../ledger/feed-page';
@@ -18,7 +17,7 @@ import type { makeSqliteKeyDistribution } from './components';
 /** `WorkspaceControl` over a harness-owned feed client, checkpoint source, journal and log. */
 export const makeWorkspaceControlHandle = (input: {
   readonly genesis: GenesisHash;
-  readonly signer: DeviceSigner;
+  readonly signer: { readonly publicKey: SigningPublicKey };
   readonly ledgerSigner: DeviceKeySigner;
   readonly checkpoint: () => Effect.Effect<LedgerTip, unknown>;
   readonly client: {

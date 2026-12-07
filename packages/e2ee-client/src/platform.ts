@@ -1,10 +1,5 @@
 import { Context, type Effect, type Layer } from 'effect';
-import type {
-  E2eeWorkflows,
-  LedgerJoin,
-  LedgerView,
-  WorkspaceInvitationSnapshot,
-} from '@lody/e2ee-core';
+import type { E2eeWorkflows, LedgerJoin, LedgerView } from '@lody/e2ee-core';
 import type { RetainedLedgerState } from '@lody/e2ee-core/protocol';
 import {
   ClientKeyCustody,
@@ -47,9 +42,7 @@ import type { PersonalHistoryPages } from './admission';
 export type PersonalApproval = {
   readonly view: LedgerView;
   readonly offer: PersonalPairingOffer;
-  readonly originalOrigin?: import('./ledger').PersonalLedgerOrigin;
 } & (
-  | { readonly kind: 'snapshot'; readonly invitation: WorkspaceInvitationSnapshot }
   | { readonly kind: 'history'; readonly pages: PersonalHistoryPages }
   | { readonly kind: 'checkpoint'; readonly origin: LedgerJoin['origin'] }
   | { readonly kind: 'retained'; readonly state: RetainedLedgerState; readonly offset: string }
@@ -156,6 +149,7 @@ export class PersonalHostPlatform extends Context.Service<
       submit?(input: {
         token: string;
         keyPackageHex: string;
+        requestMac?: string;
       }): Effect.Effect<E2eeMemberReplies['submit'], unknown>;
       /** Relay state for this account's own request. `committed` is a hint; only the
        * verified signed history admits the device. */
@@ -204,10 +198,9 @@ export interface PersonalExchange {
   readonly pairingSessionId: string;
   readonly requestHex: string;
 }
-/** Relay hints are not consent. Approved responses must contain independently verifiable original evidence. */
+/** Relay hints are not consent. Approved responses must be verified from the pinned ledger anchor or signed history. */
 export interface PersonalExchangeResponse extends Omit<PersonalExchange, 'action'> {
   readonly status: 'pending' | 'admitting' | 'cancelled' | 'conflict' | 'approved';
-  readonly invitationHex?: string;
   readonly history?: PersonalHistoryPages;
 }
 /** Remote capability captures the authenticated account; the host additionally compares every echoed scope and request. */

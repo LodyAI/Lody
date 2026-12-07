@@ -1,0 +1,18 @@
+# Side panel
+
+`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only. Ancestor rules in `../AGENTS.md` apply; cross-module implementation details live in `.agents/docs/sessions-side-panel.md`.
+
+## Single authority and type invariants
+
+- `SIDE_PANEL_REGISTRY` (`registry.ts`) is the single source of truth for panel cardinality (`singleton`, `keyed`, `multi`), split eligibility, detachability, `persistSelection`, `redockOnDetachedClose`, and detached window defaults. Derive kind subsets and persistence schemas from it rather than duplicating hardcoded kind sets.
+- Use `parseSidePanelTabId`, `createSidePanelInstance`, `normalizeSidePanelInstance`, and `groupSidePanelVisualSlots` so singleton kinds always use canonical bare IDs (`files`, `changes`, `pr`), multi-instance kinds use bare or `<kind>:<token>` IDs, `SidePanelTabSplit` only holds two distinct open docked splittable tab IDs, and tab-bar visual slots match `reorderSidePanelTabIds` (including `unsplit: true` slot mapping).
+- Keep the desktop side-panel shell (`desktopPanelShell` in `session-detail.tsx`) free of trapping stacking contexts (such as `isolation: 'isolate'` at `z-index: auto`) so `SessionSidePanelTabBar`'s `z-index: 20` header rises above `WebWorkspaceLayout`'s `z-index: 10` Electron `WindowDragStrip` and remains clickable.
+
+## Detached windows and destructive-close safety
+
+- In non-Electron browsers, `window.open('about:blank', ...)` must run synchronously inside the drag/click handler before any `await` so popup blockers do not return `null`. Programmatic popup closes (Dock Back, parent session switch, opener `pagehide`/unmount) must register the popup in `programmaticClosePopupsRef` before calling `popup.close()`, and `pagehide` must unmount portals via `flushSync` before the popup document tears down.
+- `PopupWindowShell` (`popup-window-portal.tsx`) must mirror `<link rel="stylesheet">` and `<style>` across the full document (`head` and `body`, because `vite-boot-shell.ts` moves production entry stylesheets into `<body>`) and fire `onStylesReady` after stylesheets finish loading before revealing an Electron detached window.
+- Clicking files or diffs inside detached `files`, `changes`, or `session` windows drills in-place (`detachedDrillStacks`) with per-destination async staleness guards (`fileLinkRequestSeqsRef`) and Back navigation. Dock Back or OS window close must promote any dirty drilled file into `viewerTabs` before clearing the drill stack, and closing a detached OS window must re-dock any `redockOnDetachedClose` panel (Side Chats) or dirty file editor rather than closing or discarding them. Bulk "Close other tabs" must likewise skip Side Chats and prompt before closing dirty files.
+- Components rendered inside a detached `PopupWindowShell` must bind DOM events, fullscreen checks, observers, and `MessageChannel` to `usePopupWindow()?.ownerWindow` / `ownerDocument` rather than global `window` / `document`.
+- Foreign-document hosts (`host.ownerDocument !== document`) must bypass main-document `moveBefore` iframe parking caches (`managed-preview-frame-cache.ts`, `device-preview-cache.ts`), evict any parked main-document frame for that key so live streams do not linger off-screen, and create document-owned iframes directly.
+- Multi-instance device previews pass `autoAttachExisting={true}` only to the first opened instance per platform. Electron `PublicBrowserService` views survive detach/dock unmount for seamless reparenting and are destroyed only on explicit tab close. Electron main companion-window and `PublicBrowserService` invariants live in `apps/electron/src/main/AGENTS.md` and `apps/electron/src/main/services/AGENTS.md`.

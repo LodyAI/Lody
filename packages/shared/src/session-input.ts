@@ -13,7 +13,7 @@ import type {
 } from './ai';
 import { isSessionFileSourcePath } from './ai';
 import type { SessionHistoryInput } from './schema';
-import type { AgentRoleId, McpServerId } from './ids';
+import type { AgentConfigId, AgentRoleId, McpServerId } from './ids';
 import { reanchorMessageTextSpansForTrim, sanitizeMessageTextSpans } from './message-text-spans';
 import {
   AgentConfigCliTypeSchema,
@@ -59,6 +59,9 @@ export type PendingUserHistoryEntry = {
 
 export type SessionConversationConfig = {
   sourceConfigKey?: string;
+  agentConfigId?: AgentConfigId;
+  cliType?: AgentConfigCliType;
+  agentType?: string;
   modeId?: string;
   modelId?: string;
   configOptionValues?: Record<string, AcpConfigOptionValue>;
@@ -167,6 +170,9 @@ export const resolveSessionConversationConfig = (
 
     return {
       sourceConfigKey,
+      ...(inputConfig.agentConfigId ? { agentConfigId: inputConfig.agentConfigId } : {}),
+      ...(inputConfig.cliType ? { cliType: inputConfig.cliType } : {}),
+      ...(inputConfig.agentType ? { agentType: inputConfig.agentType } : {}),
       ...(inputConfig.modeId ? { modeId: inputConfig.modeId } : {}),
       ...(inputConfig.modelId ? { modelId: inputConfig.modelId } : {}),
       ...(inputConfig.configOptionValues && Object.keys(inputConfig.configOptionValues).length > 0
@@ -695,6 +701,7 @@ export const historyItemsToInputBlocks = (
 
 export const buildSessionTurnInputConfig = (args: {
   inputBlocks: readonly SessionInputBlock[];
+  agentConfigId?: AgentConfigId;
   cliType: AgentConfigCliType;
   agentType: string;
   modeId?: string | null;
@@ -710,10 +717,13 @@ export const buildSessionTurnInputConfig = (args: {
   prompt?: string;
 }): ACPSessionConfig => {
   const normalizedInputBlocks = normalizeSessionInputBlocks(args.inputBlocks, '');
+  const trimmedAgentConfigId =
+    typeof args.agentConfigId === 'string' ? args.agentConfigId.trim() : '';
 
   return {
     prompt: args.prompt ?? extractPromptPreviewFromInputBlocks(normalizedInputBlocks),
     inputBlocks: normalizedInputBlocks.length > 0 ? normalizedInputBlocks : undefined,
+    ...(trimmedAgentConfigId ? { agentConfigId: trimmedAgentConfigId as AgentConfigId } : {}),
     cliType: args.cliType,
     agentType: args.agentType,
     modeId: args.modeId ?? undefined,

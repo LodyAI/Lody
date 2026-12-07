@@ -11,7 +11,6 @@ import { makeSqliteProtectedEpochKeys } from './harness';
 import { commitEpochKey } from '@lody/e2ee-core/protocol';
 import * as Reports from '@lody/e2ee-core/protocol';
 import type { LedgerView } from '@lody/e2ee-core/protocol';
-import type { DeviceSigner } from '@lody/e2ee-core/protocol';
 import { ContentError } from '../../src/internal/foundation/errors';
 import { envelopeFixture, recipientPair, withSignDevice } from './fixture';
 import { synthetic } from './protection-fixture';
@@ -138,10 +137,7 @@ describe('durable finite epoch receive and original-report queue', () => {
               const receiver = yield* makeSqliteEpochReceiver({
                 ...config,
                 mode: 'open',
-                signer: {
-                  publicKey: f.phone.publicKey,
-                  sign: () => Effect.fail(new ContentError({ code: 'sign-failed' })),
-                },
+                signer: { publicKey: f.phone.publicKey },
                 ledgerSigner: withSignDevice(f.phone, () =>
                   Effect.fail(new ContentError({ code: 'sign-failed' }))
                 ),
@@ -817,7 +813,7 @@ describe('durable finite epoch receive and original-report queue', () => {
               }
               return yield* f.ledger();
             });
-          const signer = { publicKey: f.phone.publicKey, sign: f.phone.signer.sign },
+          const signer = { publicKey: f.phone.publicKey },
             ledgerSigner = withSignDevice(f.phone, f.phone.ledgerSigner.signDevice),
             mutablePair = { ...pair },
             remote = { status: recipient.status, report: recipient.report };
@@ -842,7 +838,6 @@ describe('durable finite epoch receive and original-report queue', () => {
           yield* Deferred.await(entered);
           callerFrame.fill(0);
           signer.publicKey = f.owner.publicKey;
-          signer.sign = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
           ledgerSigner.signDevice = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
           mutablePair.privateKey = pair.publicKey;
           config.ledger = () => Effect.fail(new ContentError({ code: 'sign-failed' }));

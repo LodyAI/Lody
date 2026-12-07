@@ -70,7 +70,7 @@ export interface LabWorkspaceSessionInput extends ControlInput {
     | import('@lody/e2ee-core').WorkspaceRecoveryConfiguration
     | ((context: {
         readonly genesis: Bytes.GenesisHash;
-        readonly signer: import('@lody/e2ee-core/protocol').DeviceSigner;
+        readonly signer: { readonly publicKey: Bytes.SigningPublicKey };
         readonly ledger: () => Effect.Effect<
           import('@lody/e2ee-core/protocol').LedgerView,
           unknown
@@ -138,7 +138,6 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
   const ledgerSigner = input.signer.ledgerSigner;
   const signer = Object.freeze({
     publicKey: yield* Effect.fromResult(Bytes.signingPublicKey(input.signer.publicKey.toBytes())),
-    sign: input.signer.sign.bind(input.signer),
     ledgerSigner,
   });
   const deviceId = yield* Effect.fromResult(Bytes.deviceId(ledgerSigner.deviceId));
@@ -303,7 +302,11 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
       Layer.provideMerge(
         Layer.mergeAll(
           Layer.succeed(WorkspaceScope, { genesis }),
-          Layer.succeed(DeviceIdentity, { signer, ledgerSigner, encryptionKeyPair: keys.pair })
+          Layer.succeed(DeviceIdentity, {
+            signer: { publicKey: signer.publicKey },
+            ledgerSigner,
+            encryptionKeyPair: keys.pair,
+          })
         )
       )
     );

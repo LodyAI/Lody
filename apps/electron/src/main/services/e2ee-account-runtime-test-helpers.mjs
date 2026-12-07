@@ -202,7 +202,12 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
           ? { removeNativeWorkspace: async () => {}, nativeLocalIdentityCandidates: async () => [] }
           : id === './native-encrypted-workspaces' ||
               id === '../../services/native-encrypted-workspaces'
-            ? { detachNativeWorkspace() {}, refreshNativeWorkspace() {}, setNativeCatchUp() {} }
+            ? {
+                detachNativeWorkspace() {},
+                refreshNativeWorkspace() {},
+                setNativeWorkspaceHalted() {},
+                setNativeCatchUp() {}
+              }
             : id === '@lody/shared/e2ee-ipc-error'
               ? e2eeIpcError
               : id === '../../services/e2ee-recovery-history.mjs'
@@ -421,6 +426,22 @@ async function personalJoinFixture(t) {
   const client = {
     machineSharing: () => ({}),
     history: () => Effect.fail(new Error('unauthorized history')),
+    joinSource: () => ({
+      readRecords: (fromIndex, limit) =>
+        remote(() => {
+          const all = relay.records ?? []
+          const slice = all.slice(fromIndex, fromIndex + limit)
+          return {
+            records: slice.map((record) => new Uint8Array(record)),
+            tip: {
+              length: all.length,
+              head: hashRecordBytes(all.at(-1))
+            },
+            nextOffset: `p1:${workspaceId}:${fromIndex + slice.length}:source-${fromIndex + slice.length}:0`
+          }
+        }),
+      readSnapshot: () => Effect.fail(new Error('not needed for genesis join'))
+    }),
     // An unclassified rejection (raw error text) must never authorize deletion.
     contentStreamsToken: () =>
       relay.memberRemoved
@@ -654,10 +675,34 @@ async function personalJoinFixture(t) {
     const invitation = await Effect.runPromise(
       owner.host.personalInvitation(workspaceId, offer.pairingSessionId)
     )
+    assert.equal(invitation, null)
+    const ledger = await Effect.runPromise(owner.host.ledgerView(workspaceId))
+    const records = ledger.recordsHex.map((recordHex) => Buffer.from(recordHex, 'hex'))
+    relay.records = records
     const row = rows.get(offer.pairingSessionId)
-    row.status = 'published'
-    row.invitationHex = invitation.invitationHex
-    return invitation
+    if (row) {
+      row.status = 'admitted'
+      row.invitationHex = null
+    }
+    const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(offer.genesisHash, 'hex')))
+    const view = Result.getOrThrow(
+      verifyLedger({
+        anchor: genesis,
+        records,
+        checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+      })
+    )
+    return {
+      origin: {
+        kind: 'genesis',
+        record: new Uint8Array(records[0]),
+        suffix: {
+          records: records.slice(1).map((record) => new Uint8Array(record)),
+          offset: `p1:${workspaceId}:${records.length}:source-${records.length}:0`
+        }
+      },
+      view
+    }
   }
   return { open, rows, relay, db, workspaceId, append, admit, client, remote }
 }

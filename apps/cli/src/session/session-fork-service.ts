@@ -1,7 +1,9 @@
 import { toShared } from '@/platform/process-options';
 import {
   getServerNow,
+  isAgentSwitchedEntry,
   resolveForkableAcpOrigin,
+  resolvePendingAgentSwitchHandover,
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
   getSessionRoomId,
@@ -644,6 +646,28 @@ export class SessionForkService {
         spec,
         'SOURCE_TURN_NOT_FORKABLE',
         'This assistant message has no ACP turn boundary.'
+      );
+    }
+    const sourceTurnIndex = sourceSnapshot.history.findIndex(
+      (entry) => entry.id === spec.sourceTurnId
+    );
+    const pendingHandover = resolvePendingAgentSwitchHandover(source);
+    const pendingSwitchTurnIndex = pendingHandover
+      ? sourceSnapshot.history.findIndex((entry) => entry.id === pendingHandover.triggerUserTurnId)
+      : -1;
+    const hasPendingSwitchAfterTurn =
+      pendingHandover !== undefined &&
+      sourceTurnIndex >= 0 &&
+      (pendingSwitchTurnIndex < 0 || pendingSwitchTurnIndex > sourceTurnIndex);
+    const hasAgentSwitchAfterTurn =
+      (sourceTurnIndex >= 0 &&
+        sourceSnapshot.history.slice(sourceTurnIndex + 1).some(isAgentSwitchedEntry)) ||
+      hasPendingSwitchAfterTurn;
+    if (hasAgentSwitchAfterTurn) {
+      return sessionForkFailure(
+        spec,
+        'SOURCE_TURN_NOT_FORKABLE',
+        'Cannot fork from a turn before an agent switch.'
       );
     }
 

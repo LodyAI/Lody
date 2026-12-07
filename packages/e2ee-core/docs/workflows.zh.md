@@ -135,7 +135,7 @@ _需要 `WorkspaceScope`、`DeviceIdentity`、`VerifiedLedger`、`InstalledEpoch
 
 本地候选信封列表使用独立的规范 CBOR 限制：最多 4096 个信封，编码后不超过 8 MiB。
 账本记录和背书快照仍保留数组最多 32 项的限制。背书快照没有固定的总大小上限：formats-v1 §7.2
-的 2 MiB 只限制单个分块。`verifyLedgerSnapshot`、`verifyWorkspaceInvitationSnapshot` 和 `decodeSnapshotV7`
+的 2 MiB 只限制单个分块。`verifyCheckpointJoin` 和 `decodeSnapshotV7`
 接受接收方的下载预算 `budget`（缺省为已持有的字节数）；以快照为起点的 `LedgerFeed` 使用它的
 `budget.maxBytes`；编码器接受可选的 `budget`。
 
@@ -229,7 +229,7 @@ pin 和工作流日志从不清空。缺失历史、网络或存储失败、证�
 
 `executionIntentBytes`、`signExecutionIntent` 和 `verifyExecutionIntent` 对加密输入将要执行的
 内容签名（formats-v1 §14）。签名字节依次为 UTF-8 `lody-e2ee/execution-intent/v2`、一个零字节、
-类型（1 成员输入，2 机器输入，3 定时任务声明）、已钉住的 genesis（32 字节）、四个 u16be 长度前缀的
+类型（1 成员输入，2 机器输入，3 定时任务声明，4 权限批复）、已钉住的 genesis（32 字节）、四个 u16be 长度前缀的
 UTF-8 字段（工作区 ID、目标机器 ID、作用域、消息 ID，各不超过 1,024 字节）、规范化内容的
 32 字节 SHA-256，以及签名者的 40 字节已验证账本声明（`ledgerPosition` u64be，范围 `0..2^53-1`，
 后接 32 字节 `ledgerHead`），由设备 ECDSA-P384/SHA-384 low-S 私钥签名（96 字节）。

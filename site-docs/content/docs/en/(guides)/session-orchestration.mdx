@@ -92,9 +92,17 @@ integration checks before its changes are ready to merge.
 
 - Each conversation remains an independent task with its own history and active turn.
 - Work can run in parallel when the target machine is online.
-- Lody preserves the relationship to the requesting conversation, so the Agent can continue after
-  the delegated work completes.
-- Temporary conversations can be archived from the session list once their work is complete.
+- **Sub-conversations stay quiet on normal completion**: Delegated sub-conversations return their
+  receipt to the coordinating Agent without lighting up a human unread dot, while permission prompts
+  and failed turns still alert you. Independent spin-off tasks created as standalone (`standalone:
+  true`) run fire-and-forget without waiting on a parent receipt and light up unread when they
+  finish.
+- **Flexible parent hierarchy**: You (from the sidebar `⋯` menu, conversation header menu, or Info
+  Bar relations panel) and Agents (`set_parent`) can attach a standalone conversation under a
+  parent, move it to another parent, or detach it as standalone without losing creation provenance.
+- **Folded parents and settling**: Collapsing a parent row rolls hidden children's status (waiting,
+  working, failed, unread) into the parent row's indicator. Finished sub-conversations can be marked
+  as settled by you or by the coordinating Agent (`settle`), or archived from the session list.
 
 ## Limits
 

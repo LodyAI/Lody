@@ -1,7 +1,7 @@
-import { Context, Effect, Layer, Result, Schema, Semaphore } from 'effect';
+import { Context, Effect, Exit, Layer, Result, Schema, Semaphore } from 'effect';
 import { sha256 } from '@noble/hashes/sha2.js';
 import * as Bytes from '../foundation/bytes';
-import { disposeEpochKey } from '../foundation/epoch-key';
+import { copyEpochKeyBytes, disposeEpochKey } from '../foundation/epoch-key';
 import { keyId } from '../foundation/identifiers';
 import { decodeRecord, deviceIdHex, type DeviceIdHex, type LedgerView } from '../ledger';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
@@ -380,7 +380,10 @@ export class KeyDistributor extends Context.Service<
         return { scheduled, blocked, next: targets.length > limit ? selected.at(-1)! : null };
       });
 
-      const deliver = Effect.fnUntraced(function* (id: string) {
+      const deliver = Effect.fnUntraced(function* (
+        id: string,
+        borrowKey: (epoch: number) => Effect.Effect<Bytes.EpochKey, DistributionFailure>
+      ) {
         const task = yield* load(id),
           reason = disposition(yield* current(), task);
         if (reason) {
@@ -388,7 +391,7 @@ export class KeyDistributor extends Context.Service<
           return true;
         }
         return yield* Effect.acquireUseRelease(
-          protection.withPermit(keys.read(task.epoch)),
+          borrowKey(task.epoch),
           Effect.fnUntraced(function* (key) {
             const context = {
               genesis: anchor,
@@ -425,11 +428,40 @@ export class KeyDistributor extends Context.Service<
         if (!boundedPage(limit, cursor)) return yield* fail('invalid-input');
         const page = yield* store(journal.pending(cursor, limit));
         const blocked: string[] = [];
-        // Each task owns one recipient's slot and original, so their put/read/status
-        // round trips overlap. Outcomes are checked in page order as before.
-        const attempts = yield* Effect.forEach(page.ids, (id) => Effect.result(deliver(id)), {
-          concurrency: RECIPIENT_CONCURRENCY,
-        });
+        const roundKeys = new Map<number, Uint8Array>();
+        const borrowRoundKey = (epoch: number) =>
+          protection.withPermit(
+            Effect.gen(function* () {
+              const cached = roundKeys.get(epoch);
+              if (cached) {
+                return yield* Effect.fromResult(Bytes.epochKey(cached)).pipe(
+                  Effect.mapError(() => fail('corrupt'))
+                );
+              }
+              return yield* Effect.acquireUseRelease(
+                keys.read(epoch),
+                (key) =>
+                  Effect.sync(() => {
+                    roundKeys.set(epoch, copyEpochKeyBytes(key));
+                    return key;
+                  }),
+                (key, exit) =>
+                  Exit.isSuccess(exit) ? Effect.void : Effect.sync(() => disposeEpochKey(key))
+              );
+            })
+          );
+        const attempts = yield* Effect.forEach(
+          page.ids,
+          (id) => Effect.result(deliver(id, borrowRoundKey)),
+          { concurrency: RECIPIENT_CONCURRENCY }
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              for (const raw of roundKeys.values()) raw.fill(0);
+              roundKeys.clear();
+            })
+          )
+        );
         for (const [index, attempt] of attempts.entries()) {
           const id = page.ids[index]!;
           if (Result.isFailure(attempt)) {

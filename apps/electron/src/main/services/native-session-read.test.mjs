@@ -19,7 +19,12 @@ import { createRequire } from 'node:module'
 const { LoroDoc, LoroMap } = createRequire(
   new URL('../../../../../packages/shared/package.json', import.meta.url)
 )('loro-crdt')
-import { authorizeNativeSessionAccess, authorizeNativeShortcutRoom } from './native-session-read.ts'
+import {
+  authorizeNativeSessionAccess,
+  authorizeNativeShortcutRoom,
+  filterReadableNativeSessionIds,
+  listReadableNativeSessionIds
+} from './native-session-read.ts'
 import { createNativeViews } from './native-views.ts'
 
 /**
@@ -49,7 +54,9 @@ const rows = {
 }
 const meta = {
   readDoc: async (docId) =>
-    rows[docId] ? { docId, deleted: false, meta: { ...rows[docId] } } : undefined
+    rows[docId] ? { docId, deleted: false, meta: { ...rows[docId] } } : undefined,
+  listDocs: async () =>
+    Object.entries(rows).map(([docId, value]) => ({ docId, deleted: false, meta: { ...value } }))
 }
 const view = (machineId, change = {}) => ({
   machineId,
@@ -444,4 +451,132 @@ void test('Prompt Shortcuts: every member reads, a Guest never writes shared roo
   assert.ok(isNativeFlockDocId(ws, index.id) && isNativeFlockDocId(ws, ledger('me').id))
   assert.ok(!isNativeFlockDocId(ws, `shortcut-local:other-ws:me`))
   assert.ok(isNativeReplicaDocId(body.id) && isNativeReplicaDocId(working.id))
+})
+
+void test('listReadableNativeSessionIds produces the exact session allow-list for encrypted, cloud, and local workspaces', async () => {
+  const localIds = await listReadableNativeSessionIds(undefined, meta, 'ws')
+  assert.deepEqual([...localIds].sort(), [
+    'assigned',
+    'granted',
+    'mine',
+    'private',
+    'project',
+    'side'
+  ])
+
+  const encryptedIds = await listReadableNativeSessionIds(
+    access({
+      b: view('b', {
+        projects: ['p1'],
+        sessions: [{ sessionId: 'granted', audience: 'team', level: 'read' }]
+      })
+    }),
+    meta,
+    'ws'
+  )
+  assert.deepEqual([...encryptedIds].sort(), ['assigned', 'granted', 'mine', 'side'])
+  assert.equal(encryptedIds.has('private'), false)
+  assert.equal(encryptedIds.has('project'), false)
+
+  const encryptedSharedIds = await listReadableNativeSessionIds(
+    access({
+      b: view('b', {
+        sharedWithTeam: true,
+        projects: ['p1'],
+        sessions: [{ sessionId: 'granted', audience: 'team', level: 'read' }]
+      })
+    }),
+    meta,
+    'ws'
+  )
+  assert.deepEqual([...encryptedSharedIds].sort(), [
+    'assigned',
+    'granted',
+    'mine',
+    'private',
+    'project',
+    'side'
+  ])
+
+  const cloudIds = await listReadableNativeSessionIds(
+    {
+      kind: 'cloud',
+      accountId: 'me',
+      mayWrite: true,
+      readWorkspaceVisibility: async () => ({
+        visibleMachineIds: new Set(['a']),
+        ownedMachineIds: new Set(['a']),
+        visibleProjectKeys: new Set(),
+        readSharedSessions: new Map([
+          [
+            'b',
+            {
+              machineId: 'b',
+              readSharedSessionIds: [],
+              memberReadSharedSessions: [{ sessionId: 'granted', userId: 'me' }]
+            }
+          ]
+        ])
+      })
+    },
+    meta,
+    'ws'
+  )
+  assert.deepEqual([...cloudIds].sort(), ['assigned', 'granted', 'mine', 'side'])
+  assert.equal(cloudIds.has('private'), false)
+})
+
+void test('excludeRoost omits Roost sessions and filterReadableNativeSessionIds deduplicates machine lookups', async () => {
+  const extendedRows = {
+    ...rows,
+    'session-roost': { machineId: 'a', userId: 'me', historyBackend: 'roost' },
+    'session-mine-2': { machineId: 'a', userId: 'me' }
+  }
+  const extendedMeta = {
+    readDoc: async (docId) =>
+      extendedRows[docId] ? { docId, deleted: false, meta: { ...extendedRows[docId] } } : undefined,
+    listDocs: async () =>
+      Object.entries(extendedRows).map(([docId, value]) => ({
+        docId,
+        deleted: false,
+        meta: { ...value }
+      }))
+  }
+
+  const localWithoutRoost = await listReadableNativeSessionIds(undefined, extendedMeta, 'ws', {
+    excludeRoost: true
+  })
+  assert.equal(localWithoutRoost.has('roost'), false)
+  assert.equal(localWithoutRoost.has('mine'), true)
+
+  const machineCalls = []
+  const countingAccess = access(
+    {
+      b: view('b', {
+        sessions: [{ sessionId: 'granted', audience: 'team', level: 'read' }]
+      })
+    },
+    {
+      readMachineSharing: async (machineId) => {
+        machineCalls.push(machineId)
+        return machineId === 'b'
+          ? view('b', {
+              sessions: [{ sessionId: 'granted', audience: 'team', level: 'read' }]
+            })
+          : view(machineId)
+      }
+    }
+  )
+
+  const verified = await filterReadableNativeSessionIds(countingAccess, extendedMeta, 'ws', [
+    'mine',
+    'mine-2',
+    'granted',
+    'side',
+    'private',
+    'missing'
+  ])
+  assert.deepEqual([...verified].sort(), ['granted', 'mine', 'mine-2', 'side'])
+  // Deduplicated to one lookup per unique machine ('a' and 'b'), not one per session hit.
+  assert.deepEqual(machineCalls.sort(), ['a', 'b'])
 })

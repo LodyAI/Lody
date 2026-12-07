@@ -3,6 +3,7 @@ import {
   type LoroStreamsWebSocketOptions,
   type ManagedDaemonUpgradeOptions,
 } from '@lody/shared';
+import { PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS } from '@lody/shared/acp-startup-budget';
 import {
   CodeCollabOpenDiffManifestResponseSchema,
   CodeCollabReadBlobResponseSchema,
@@ -95,14 +96,20 @@ import {
 } from '@loro-dev/streams-client';
 import type {
   AgentConfigId,
+  CodeCollabV2CheckPathsOk,
+  CodeCollabV2CheckPathsRequest,
   CodeCollabV2Error,
   CodeCollabV2InitDirectoryOk,
   CodeCollabV2InitDirectoryRequest,
+  CodeCollabV2ListDirOk,
+  CodeCollabV2ListDirRequest,
   CodeCollabV2LspUnsupported,
   CodeCollabV2OpenAllChangesDiffRequest,
   CodeCollabV2OpenAllChangesDiffResponse,
   CodeCollabV2OpenCurrentDiffRequest,
   CodeCollabV2OpenCurrentDiffResponse,
+  CodeCollabV2SearchFilesOk,
+  CodeCollabV2SearchFilesRequest,
   CodeCollabV2OpenTextOk,
   CodeCollabV2OpenTextRequest,
   CodeCollabV2OpenTurnDiffRequest,
@@ -166,10 +173,13 @@ import type {
 } from '@lody/shared';
 import {
   AgentConfigIdSchema,
+  CodeCollabV2CheckPathsOkSchema,
   CodeCollabV2ErrorCodeSchema,
   CodeCollabV2ErrorSchema,
+  CodeCollabV2ListDirOkSchema,
   CodeCollabV2RpcContentEnvelopeSchema,
   CodeCollabV2RpcResponseSchema,
+  CodeCollabV2SearchFilesOkSchema,
   FILE_PREVIEW_PROTOCOL_VERSION,
   FilePreviewV3ErrorCodeSchema,
   FilePreviewV3ErrorSchema,
@@ -341,6 +351,9 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'code-collab/open-all-changes-diff',
   'code-collab/open-turn-diff',
   'code-collab/init-directory',
+  'code-collab/search-files',
+  'code-collab/list-dir',
+  'code-collab/check-paths',
   'code-collab/lsp-definition',
   'code-collab/lsp-references',
   // File Preview v3. Deliberately outside the `code-collab/` namespace: it is a
@@ -639,6 +652,21 @@ export const LoroCodeCollabV2OpenTurnDiffRpcRequestSchema = BaseRpcRequestSchema
 
 export const LoroCodeCollabV2InitDirectoryRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('code-collab/init-directory'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
+export const LoroCodeCollabV2SearchFilesRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/search-files'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
+export const LoroCodeCollabV2ListDirRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/list-dir'),
+  params: CodeCollabV2RpcContentEnvelopeSchema,
+}).strict();
+
+export const LoroCodeCollabV2CheckPathsRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('code-collab/check-paths'),
   params: CodeCollabV2RpcContentEnvelopeSchema,
 }).strict();
 
@@ -983,6 +1011,9 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroCodeCollabV2OpenAllChangesDiffRpcRequestSchema,
   LoroCodeCollabV2OpenTurnDiffRpcRequestSchema,
   LoroCodeCollabV2InitDirectoryRpcRequestSchema,
+  LoroCodeCollabV2SearchFilesRpcRequestSchema,
+  LoroCodeCollabV2ListDirRpcRequestSchema,
+  LoroCodeCollabV2CheckPathsRpcRequestSchema,
   LoroCodeCollabV2LspDefinitionRpcRequestSchema,
   LoroCodeCollabV2LspReferencesRpcRequestSchema,
   LoroFilePreviewRpcRequestSchema,
@@ -1390,6 +1421,23 @@ export function createLoroStreamsJsonStreamClient(options: {
 }): LoroStreamsJsonStreamClient {
   const fetchImpl = options.fetchImpl ?? fetch;
   const wsEnabled = options.webSocket?.enabled === true;
+  const STREAM_CLIENT_CACHE_LIMIT = 128;
+  const ENSURED_STREAM_CACHE_LIMIT = 256;
+  const ENSURED_STREAM_MAX_TTL_MS = 5 * 60_000;
+  const streamClientCache = new Map<string, StreamsClient>();
+  const ensuredStreams = new Map<
+    string,
+    { readonly streamId: string; readonly expiresAt: number }
+  >();
+  const inFlightEnsures = new Map<string, Promise<void>>();
+
+  const evictEnsuredStream = (streamId: string): void => {
+    for (const [key, entry] of ensuredStreams) {
+      if (entry.streamId === streamId) {
+        ensuredStreams.delete(key);
+      }
+    }
+  };
 
   const getStreamUrl = (streamId: string, operation: JsonStreamOperation = 'ensure'): string => {
     const baseUrl = normalizeLoroGatewayBaseUrl(options.getBaseUrl?.() ?? options.baseUrl);
@@ -1417,8 +1465,13 @@ export function createLoroStreamsJsonStreamClient(options: {
           url: options.webSocket?.url ?? baseUrl,
         } as StreamsClientWebSocketOptions)
       : undefined;
-    return {
-      client: new StreamsClient({
+    const cacheKey = `${operation}\0${url}\0${resolvedWebSocket?.url ?? ''}`;
+    let client = streamClientCache.get(cacheKey);
+    if (client) {
+      streamClientCache.delete(cacheKey);
+      streamClientCache.set(cacheKey, client);
+    } else {
+      client = new StreamsClient({
         url,
         auth: options.auth
           ? async (context) => {
@@ -1438,7 +1491,15 @@ export function createLoroStreamsJsonStreamClient(options: {
                   options.timeout?.uploadTimeoutMs ?? options.timeout?.connectTimeoutMs ?? 10_000,
               }
             : options.timeout,
-      }),
+      });
+      if (streamClientCache.size >= STREAM_CLIENT_CACHE_LIMIT) {
+        const oldestKey = streamClientCache.keys().next().value;
+        if (oldestKey !== undefined) streamClientCache.delete(oldestKey);
+      }
+      streamClientCache.set(cacheKey, client);
+    }
+    return {
+      client,
       context: {
         operation: `json.${operation}`,
         method: operation === 'ensure' ? 'PUT' : method,
@@ -1453,49 +1514,83 @@ export function createLoroStreamsJsonStreamClient(options: {
     ensureJsonStream: async (streamId: string, retentionSeconds?: number): Promise<void> => {
       const { client: streamClient, context } = getStreamClient(streamId);
       const requestedTtlSeconds = normalizeRetentionSeconds(retentionSeconds);
-      const createResult = await streamClient.create({
-        contentType: JSON_STREAM_CONTENT_TYPE,
-        ttlSeconds: requestedTtlSeconds,
-      });
-
-      if (createResult.ok) {
+      const ensureKey = `${context.url}\0${requestedTtlSeconds ?? 'none'}`;
+      const now = Date.now();
+      const cached = ensuredStreams.get(ensureKey);
+      if (cached && cached.expiresAt > now) {
         return;
       }
-
-      if ('status' in createResult.result && createResult.result.status === 409) {
-        const headResult = await streamClient.head();
-        if (
-          headResult.ok &&
-          isCompatibleExistingJsonStream(headResult.result, requestedTtlSeconds)
-        ) {
-          return;
-        }
-
-        if (!headResult.ok) {
-          throw toLoroGatewayError('inspect existing stream', streamId, headResult.result, {
-            ...context,
-            operation: 'json.ensure.head',
-            method: 'HEAD',
-          });
-        }
+      const existingInFlight = inFlightEnsures.get(ensureKey);
+      if (existingInFlight) {
+        return await existingInFlight;
       }
 
-      throw toLoroGatewayError('ensure stream', streamId, createResult.result, context);
+      const promise = (async () => {
+        const createResult = await streamClient.create({
+          contentType: JSON_STREAM_CONTENT_TYPE,
+          ttlSeconds: requestedTtlSeconds,
+        });
+
+        if (!createResult.ok) {
+          let compatibleExisting = false;
+          if ('status' in createResult.result && createResult.result.status === 409) {
+            const headResult = await streamClient.head();
+            if (
+              headResult.ok &&
+              isCompatibleExistingJsonStream(headResult.result, requestedTtlSeconds)
+            ) {
+              compatibleExisting = true;
+            } else if (!headResult.ok) {
+              throw toLoroGatewayError('inspect existing stream', streamId, headResult.result, {
+                ...context,
+                operation: 'json.ensure.head',
+                method: 'HEAD',
+              });
+            }
+          }
+          if (!compatibleExisting) {
+            throw toLoroGatewayError('ensure stream', streamId, createResult.result, context);
+          }
+        }
+
+        const cacheTtlMs =
+          requestedTtlSeconds !== undefined
+            ? Math.min(ENSURED_STREAM_MAX_TTL_MS, Math.max(1_000, Math.floor((requestedTtlSeconds * 1000) / 2)))
+            : ENSURED_STREAM_MAX_TTL_MS;
+        if (ensuredStreams.size >= ENSURED_STREAM_CACHE_LIMIT && !ensuredStreams.has(ensureKey)) {
+          const oldestKey = ensuredStreams.keys().next().value;
+          if (oldestKey !== undefined) ensuredStreams.delete(oldestKey);
+        }
+        ensuredStreams.set(ensureKey, {
+          streamId,
+          expiresAt: Date.now() + cacheTtlMs,
+        });
+      })().finally(() => {
+        if (inFlightEnsures.get(ensureKey) === promise) {
+          inFlightEnsures.delete(ensureKey);
+        }
+      });
+
+      inFlightEnsures.set(ensureKey, promise);
+      return await promise;
     },
 
     appendJson: async (streamId: string, value: unknown): Promise<string | undefined> => {
       const { client: streamClient, context } = getStreamClient(streamId, 'append');
-      const result = unwrapStreamResult(
-        'append to stream',
-        streamId,
-        await streamClient.append({
-          part: {
-            contentType: JSON_STREAM_CONTENT_TYPE,
-            body: JSON.stringify(value),
-          },
-        }),
-        context
-      );
+      const appendResult = await streamClient.append({
+        part: {
+          contentType: JSON_STREAM_CONTENT_TYPE,
+          body: JSON.stringify(value),
+        },
+      });
+      if (
+        !appendResult.ok &&
+        'status' in appendResult.result &&
+        (appendResult.result.status === 404 || appendResult.result.status === 410)
+      ) {
+        evictEnsuredStream(streamId);
+      }
+      const result = unwrapStreamResult('append to stream', streamId, appendResult, context);
 
       return result.nextOffset;
     },
@@ -1586,6 +1681,12 @@ export function createLoroStreamsJsonStreamClient(options: {
             case 'reconnected':
               break;
             case 'error':
+              if (
+                'status' in event.error &&
+                (event.error.status === 404 || event.error.status === 410)
+              ) {
+                evictEnsuredStream(streamId);
+              }
               throw toLoroGatewayError('read live updates from', streamId, event.error, context);
           }
         }
@@ -1783,7 +1884,7 @@ export const encryptCodeCollabV2RpcPayload = async (
   const keyId = deriveCodeCollabV2ContentKeyId(normalizedOwnerSessionId);
   const iv = new Uint8Array(12);
   getCryptoOrThrow().getRandomValues(iv);
-  const plaintext = new TextEncoder().encode(JSON.stringify(payload));
+  const plaintext = sharedRpcTextEncoder.encode(JSON.stringify(payload));
   const ciphertext = new Uint8Array(
     await getSubtleCryptoOrThrow().encrypt(
       {
@@ -1835,7 +1936,7 @@ export const decryptCodeCollabV2RpcPayload = async (
     await importCodeCollabV2ContentKey(normalizedOwnerSessionId),
     copyToArrayBuffer(ciphertext)
   );
-  return JSON.parse(new TextDecoder().decode(plaintext));
+  return JSON.parse(sharedRpcTextDecoder.decode(plaintext));
 };
 
 const copyToArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
@@ -1844,21 +1945,69 @@ const copyToArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
   return buffer;
 };
 
+const sharedRpcTextEncoder = new TextEncoder();
+const sharedRpcTextDecoder = new TextDecoder();
+
+const utf8ByteLength = (text: string): number =>
+  typeof Buffer !== 'undefined'
+    ? Buffer.byteLength(text, 'utf8')
+    : sharedRpcTextEncoder.encode(text).byteLength;
+
+export const createEncryptedCodeCollabV2RpcResponseMeasurer = (args: {
+  readonly id: string;
+  readonly method: LoroStreamsRpcMethod;
+  readonly rpcVersion: string;
+  readonly machineId: string;
+  readonly ownerSessionId: string;
+}): ((value: unknown) => number) => {
+  const normalizedOwnerSessionId = args.ownerSessionId.trim();
+  const keyId = deriveCodeCollabV2ContentKeyId(normalizedOwnerSessionId);
+  const fixedEnvelopeBytes = utf8ByteLength(
+    JSON.stringify({
+      jsonrpc: JSON_RPC_VERSION,
+      id: args.id,
+      method: args.method,
+      rpcVersion: args.rpcVersion,
+      machineId: args.machineId,
+      result: {
+        type: 'code-collab-v2-content-envelope',
+        keyVersion: 1,
+        algorithm: 'AES-256-GCM',
+        ownerSessionId: normalizedOwnerSessionId,
+        keyId,
+        iv: '0'.repeat(16),
+        ciphertext: '',
+      },
+    })
+  );
+  return (value: unknown): number => {
+    const plaintextBytes = utf8ByteLength(JSON.stringify(value));
+    const ciphertextBytes = plaintextBytes + 16; // AES-256-GCM 128-bit auth tag
+    const base64UrlChars = Math.floor((ciphertextBytes * 4 + 2) / 3);
+    return fixedEnvelopeBytes + base64UrlChars;
+  };
+};
+
 const bytesToBase64Url = (bytes: Uint8Array): string => {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64url');
+  }
   let binary = '';
   for (let offset = 0; offset < bytes.byteLength; offset += 0x8000) {
     const chunk = bytes.subarray(offset, Math.min(bytes.byteLength, offset + 0x8000));
     binary += String.fromCharCode(...chunk);
   }
-  const base64 = typeof btoa === 'function' ? btoa(binary) : Buffer.from(bytes).toString('base64');
-  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 };
 
 const base64UrlToBytes = (value: string): Uint8Array => {
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(value, 'base64url');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
   const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
-  const binary =
-    typeof atob === 'function' ? atob(padded) : Buffer.from(padded, 'base64').toString('binary');
+  const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
     bytes[index] = binary.charCodeAt(index);
@@ -2472,15 +2621,20 @@ const parseRpcSuccessResult = async (
       const listParsed = SessionDirectoryListResponseSchema.safeParse(decrypted);
       return listParsed.success ? listParsed.data : null;
     }
-    if (
-      response.method === 'code-collab/open-diff-manifest' ||
-      response.method === 'code-collab/read-blob'
-    ) {
-      const schema =
-        response.method === 'code-collab/read-blob'
+    const methodSchema =
+      response.method === 'code-collab/open-diff-manifest'
+        ? CodeCollabOpenDiffManifestResponseSchema
+        : response.method === 'code-collab/read-blob'
           ? CodeCollabReadBlobResponseSchema
-          : CodeCollabOpenDiffManifestResponseSchema;
-      const parsed = schema.safeParse(decrypted);
+          : response.method === 'code-collab/search-files'
+            ? CodeCollabV2SearchFilesOkSchema
+            : response.method === 'code-collab/list-dir'
+              ? CodeCollabV2ListDirOkSchema
+              : response.method === 'code-collab/check-paths'
+                ? CodeCollabV2CheckPathsOkSchema
+                : null;
+    if (methodSchema) {
+      const parsed = methodSchema.safeParse(decrypted);
       if (parsed.success) return parsed.data;
       const error = CodeCollabV2ErrorSchema.safeParse(decrypted);
       return error.success ? error.data : null;
@@ -3523,7 +3677,7 @@ export class LoroStreamsMachineRpcClient {
     return (await this.sendRequest({
       method: 'machine/provider-rate-limits-refresh',
       params: { configId },
-      timeoutMs: 60_000,
+      timeoutMs: PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS,
     })) as MachineProviderRateLimitsRefreshResponse | null;
   }
 
@@ -4237,6 +4391,54 @@ export class LoroStreamsMachineRpcClient {
     })) as CodeCollabV2InitDirectoryOk | CodeCollabV2Error | null;
   }
 
+  async requestCodeCollabSearchFiles(
+    options: CodeCollabV2SearchFilesRequest & { ownerSessionId?: string; timeoutMs?: number }
+  ): Promise<CodeCollabV2SearchFilesOk | CodeCollabV2Error | null> {
+    return (await this.sendRequest({
+      method: 'code-collab/search-files',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? options.sessionId,
+      params: {
+        sessionId: options.sessionId,
+        query: options.query,
+        ...(options.limit === undefined ? {} : { limit: options.limit }),
+        ...(options.rootId === undefined ? {} : { rootId: options.rootId }),
+      },
+    })) as CodeCollabV2SearchFilesOk | CodeCollabV2Error | null;
+  }
+
+  async requestCodeCollabListDir(
+    options: CodeCollabV2ListDirRequest & { ownerSessionId?: string; timeoutMs?: number }
+  ): Promise<CodeCollabV2ListDirOk | CodeCollabV2Error | null> {
+    return (await this.sendRequest({
+      method: 'code-collab/list-dir',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? options.sessionId,
+      params: {
+        sessionId: options.sessionId,
+        path: options.path,
+        ...(options.limit === undefined ? {} : { limit: options.limit }),
+        ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+        ...(options.rootId === undefined ? {} : { rootId: options.rootId }),
+      },
+    })) as CodeCollabV2ListDirOk | CodeCollabV2Error | null;
+  }
+
+  async requestCodeCollabCheckPaths(
+    options: CodeCollabV2CheckPathsRequest & { ownerSessionId?: string; timeoutMs?: number }
+  ): Promise<CodeCollabV2CheckPathsOk | CodeCollabV2Error | null> {
+    return (await this.sendRequest({
+      method: 'code-collab/check-paths',
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ownerSessionId: options.ownerSessionId ?? options.sessionId,
+      params: {
+        sessionId: options.sessionId,
+        paths: options.paths,
+        ...(options.rootId === undefined ? {} : { rootId: options.rootId }),
+      },
+    })) as CodeCollabV2CheckPathsOk | CodeCollabV2Error | null;
+  }
+
   async requestCodeCollabLspDefinition(options: {
     sessionId: string;
     path: string;
@@ -4774,6 +4976,24 @@ export class LoroStreamsMachineRpcClient {
           params: CodeCollabV2InitDirectoryRequest;
         }
       | {
+          method: 'code-collab/search-files';
+          timeoutMs: number;
+          ownerSessionId: string;
+          params: CodeCollabV2SearchFilesRequest;
+        }
+      | {
+          method: 'code-collab/list-dir';
+          timeoutMs: number;
+          ownerSessionId: string;
+          params: CodeCollabV2ListDirRequest;
+        }
+      | {
+          method: 'code-collab/check-paths';
+          timeoutMs: number;
+          ownerSessionId: string;
+          params: CodeCollabV2CheckPathsRequest;
+        }
+      | {
           method: 'code-collab/lsp-definition' | 'code-collab/lsp-references';
           timeoutMs: number;
           ownerSessionId: string;
@@ -4929,6 +5149,9 @@ export class LoroStreamsMachineRpcClient {
       args.method === 'code-collab/open-all-changes-diff' ||
       args.method === 'code-collab/open-turn-diff' ||
       args.method === 'code-collab/init-directory' ||
+      args.method === 'code-collab/search-files' ||
+      args.method === 'code-collab/list-dir' ||
+      args.method === 'code-collab/check-paths' ||
       args.method === 'code-collab/lsp-definition' ||
       args.method === 'code-collab/lsp-references' ||
       args.method === 'file/preview' ||
@@ -5226,6 +5449,9 @@ export class LoroStreamsMachineRpcClient {
           };
           break;
         case 'code-collab/init-directory':
+        case 'code-collab/search-files':
+        case 'code-collab/list-dir':
+        case 'code-collab/check-paths':
           request = {
             ...envelope,
             method: args.method,

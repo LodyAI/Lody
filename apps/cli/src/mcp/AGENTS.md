@@ -138,10 +138,18 @@ Parent instructions apply. Background: [README.md](README.md).
   ([help](README.md#command-help)).
 
 - Single create/chat attachments require durable Operations and the calling daemon's
-  `sessionInputAttachments` capability. Resolve paths inside the calling Session's
+  `sessionInputAttachments` capability. Resolve relative paths against the calling Session's
   authoritative workspace, never the daemon cwd or target workspace. Freeze references
   before acceptance; retries use stored references. Legacy wait and batch schemas reject
   attachment arguments. See [input Spec](../../../../specs/cli-session-attachments.md).
 
 - The user-owned inherited `collaborationStopped` barrier rejects delegation. Agents and
   completion callbacks must never clear it; execution also fences setup and prompt dispatch.
+- `lody_session_create` enforces mutual exclusion across `standalone`, `parentConversationId`,
+  and `useCurrentSessionAsParent`, authorizes any named parent and its root via
+  `resolveSessionRootConversationId` in both async and legacy wait paths, and skips the
+  Role auto-Tab default when `standalone: true` or `parentConversationId` is set.
+  `lody_session_manage` `set_parent` and `settle` run under `withMcpSessionManagementContext`,
+  authorize target and parent/root before writing, and deduplicate batch ids after selector
+  resolution. Standing guidance stays limited to the two owner-approved sentences in
+  `lody-mcp-server.ts` ([details](README.md#hierarchy-standalone-creates-and-proactive-settle)).

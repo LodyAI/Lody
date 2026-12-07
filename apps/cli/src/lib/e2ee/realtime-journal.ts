@@ -206,15 +206,6 @@ export class RealtimeJournal {
   >();
   private readonly pendingClose = new Map<Database.Database, unknown>();
   private readonly cleanupErrors: unknown[] = [];
-  private readonly memoryPendingAcks = new Map<
-    string,
-    { permit: RealtimeStartPermit; ackJson: string }
-  >();
-  private readonly memoryPendingResponses = new Map<
-    string,
-    { permit: RealtimeStartPermit; frame: Uint8Array }
-  >();
-  private readonly reservedPendingSlots = new Map<string, symbol>();
 
   private journalId?: string;
 
@@ -283,7 +274,7 @@ export class RealtimeJournal {
       } catch (cause) {
         if (!isExists(cause)) throw cause;
       }
-      control = new Database(lockPath, { timeout: 0, fileMustExist: true });
+      control = new Database(lockPath, { timeout: 5000, fileMustExist: true });
       const database = control;
       database.pragma('synchronous = FULL');
       database.exec(exclusive ? 'BEGIN EXCLUSIVE' : 'BEGIN DEFERRED');
@@ -408,7 +399,7 @@ export class RealtimeJournal {
 
   /** Rename/provision steps require confirmed close; retain original operation failures. */
   private withClosedDatabase<A>(body: (db: Database.Database) => A): A {
-    const db = new Database(this.filename, { fileMustExist: true, timeout: 0 });
+    const db = new Database(this.filename, { fileMustExist: true, timeout: 5000 });
     let result: A;
     try {
       result = body(db);
@@ -530,7 +521,7 @@ export class RealtimeJournal {
           throw new RealtimeJournalError('reset_required', undefined, pending.archive_path);
         let db: Database.Database | undefined;
         try {
-          db = new Database(this.filename, { timeout: 0, fileMustExist: true });
+          db = new Database(this.filename, { timeout: 5000, fileMustExist: true });
           this.initializeEmpty(db);
           this.ensureSchema(db);
           const id = z
@@ -806,7 +797,8 @@ export class RealtimeJournal {
              WHERE workspace_id = ? AND genesis = ? AND owner_membership = 1 AND status = 'pending'
              LIMIT 1`
           )
-          .get(parsed.workspaceId, parsed.genesis) !== undefined
+          .get(parsed.workspaceId, parsed.genesis) !== undefined,
+      false
     );
   }
 
@@ -830,7 +822,7 @@ export class RealtimeJournal {
         )
         .all(...params);
       return rows.map((row) => this.toForkConflict(row));
-    });
+    }, false);
   }
 
   resolveForkConflict(input: ForkConflictKey & { readonly resolution: Uint8Array }): {
@@ -910,7 +902,7 @@ export class RealtimeJournal {
           parsed.claimedHead
         );
       return row === undefined ? null : this.toForkConflict(row);
-    });
+    }, false);
   }
 
   private toPendingLedgerClaim(raw: unknown): PendingLedgerClaimRecord {
@@ -947,7 +939,7 @@ export class RealtimeJournal {
           parsed.localProjectId ?? ''
         );
       return raw ? this.toPendingLedgerClaim(raw) : null;
-    });
+    }, false);
   }
 
   findVerifiedPendingLocalHead(
@@ -970,7 +962,7 @@ export class RealtimeJournal {
           parsed.claimedHead
         ) as { verified_local_head?: string | null } | undefined;
       return raw?.verified_local_head ?? null;
-    });
+    }, false);
   }
 
   recordPendingLedgerClaim(input: PendingLedgerClaimInput): PendingLedgerClaimRecord {
@@ -1013,15 +1005,17 @@ export class RealtimeJournal {
     readonly genesis: string;
   }): PendingLedgerClaimRecord[] {
     const parsed = z.object({ workspaceId: z.string().min(1), genesis: hex64 }).parse(scope);
-    return this.withControl((db) =>
-      db
-        .prepare(
-          `SELECT * FROM pending_ledger_claims
+    return this.withControl(
+      (db) =>
+        db
+          .prepare(
+            `SELECT * FROM pending_ledger_claims
            WHERE workspace_id = ? AND genesis = ?
            ORDER BY ledger_position ASC, signer_device_id ASC, claimed_head ASC, local_project_id ASC`
-        )
-        .all(parsed.workspaceId, parsed.genesis)
-        .map((row) => this.toPendingLedgerClaim(row))
+          )
+          .all(parsed.workspaceId, parsed.genesis)
+          .map((row) => this.toPendingLedgerClaim(row)),
+      false
     );
   }
 
@@ -1040,107 +1034,6 @@ export class RealtimeJournal {
         parsed.claimedHead,
         parsed.localProjectId ?? ''
       );
-    });
-  }
-
-  readBackfillProgress(scope: {
-    readonly workspaceId: string;
-    readonly genesis: string;
-    readonly targetPosition: number;
-  }): {
-    readonly nextIndex: number;
-    readonly cursor: string | null;
-    readonly verifiedHashes: Record<string, string>;
-  } | null {
-    const parsed = z
-      .object({
-        workspaceId: z.string().min(1),
-        genesis: hex64,
-        targetPosition: z.number().int().nonnegative().safe(),
-      })
-      .parse(scope);
-    return this.withControl((db) => {
-      const raw = db
-        .prepare(
-          `SELECT next_index, cursor, verified_hashes_json FROM fork_backfill_progress
-           WHERE workspace_id = ? AND genesis = ? AND target_position = ?`
-        )
-        .get(parsed.workspaceId, parsed.genesis, parsed.targetPosition);
-      if (raw === undefined) return null;
-      const row = z
-        .object({
-          next_index: z.number().int().nonnegative().safe(),
-          cursor: z.string().nullable(),
-          verified_hashes_json: z.string(),
-        })
-        .parse(raw);
-      return {
-        nextIndex: row.next_index,
-        cursor: row.cursor,
-        verifiedHashes: z
-          .record(z.string(), z.string())
-          .parse(JSON.parse(row.verified_hashes_json)),
-      };
-    });
-  }
-
-  saveBackfillProgress(input: {
-    readonly workspaceId: string;
-    readonly genesis: string;
-    readonly targetPosition: number;
-    readonly nextIndex: number;
-    readonly cursor: string | null;
-    readonly verifiedHashes: Record<string, string>;
-  }): void {
-    const parsed = z
-      .object({
-        workspaceId: z.string().min(1),
-        genesis: hex64,
-        targetPosition: z.number().int().nonnegative().safe(),
-        nextIndex: z.number().int().nonnegative().safe(),
-        cursor: z.string().nullable(),
-        verifiedHashes: z.record(z.string(), z.string()),
-      })
-      .parse(input);
-    this.withControl((db) => {
-      db.prepare(
-        `INSERT INTO fork_backfill_progress (
-          workspace_id, genesis, target_position, next_index, cursor, verified_hashes_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(workspace_id, genesis, target_position)
-        DO UPDATE SET next_index = excluded.next_index,
-          cursor = excluded.cursor,
-          verified_hashes_json = excluded.verified_hashes_json,
-          updated_at = excluded.updated_at`
-      ).run(
-        parsed.workspaceId,
-        parsed.genesis,
-        parsed.targetPosition,
-        parsed.nextIndex,
-        parsed.cursor,
-        JSON.stringify(parsed.verifiedHashes),
-        timestamp.parse(this.now())
-      );
-    });
-  }
-
-  clearBackfillProgress(scope: {
-    readonly workspaceId: string;
-    readonly genesis: string;
-    readonly targetPosition: number;
-  }): void {
-    const parsed = z
-      .object({
-        workspaceId: z.string().min(1),
-        genesis: hex64,
-        targetPosition: z.number().int().nonnegative().safe(),
-      })
-      .parse(scope);
-    this.withControl((db) => {
-      db.prepare(
-        `DELETE FROM fork_backfill_progress
-         WHERE workspace_id = ? AND genesis = ? AND target_position = ?`
-      ).run(parsed.workspaceId, parsed.genesis, parsed.targetPosition);
     });
   }
 
@@ -1320,12 +1213,6 @@ export class RealtimeJournal {
               ...keyValues(owned.request)
             );
           }
-          if (index === 0) {
-            const memKey = JSON.stringify(keyValues(owned.request));
-            this.memoryPendingAcks.delete(memKey);
-            this.memoryPendingResponses.delete(memKey);
-            this.reservedPendingSlots.delete(memKey);
-          }
           return retained;
         })
         .immediate()
@@ -1341,76 +1228,9 @@ export class RealtimeJournal {
     return this.retainResponse(permit, owned.pendingResponse);
   }
 
-  private occupiedPendingSlotCount(): number {
-    const keys = new Set<string>(this.reservedPendingSlots.keys());
-    for (const key of this.memoryPendingAcks.keys()) keys.add(key);
-    for (const key of this.memoryPendingResponses.keys()) keys.add(key);
-    return keys.size;
-  }
-
-  hasPendingAckCapacity(): boolean {
-    return this.occupiedPendingSlotCount() < 32;
-  }
-
-  reservePendingSlot(input: RealtimeJournalRequest): symbol | null {
-    const memKey = JSON.stringify(keyValues(copyRequest(input)));
-    if (this.reservedPendingSlots.has(memKey)) return null;
-    if (
-      !this.memoryPendingAcks.has(memKey) &&
-      !this.memoryPendingResponses.has(memKey) &&
-      this.occupiedPendingSlotCount() >= 32
-    ) {
-      return null;
-    }
-    const token = Symbol(memKey);
-    this.reservedPendingSlots.set(memKey, token);
-    return token;
-  }
-
-  releasePendingSlot(input: RealtimeJournalRequest, token?: symbol): void {
-    const memKey = JSON.stringify(keyValues(copyRequest(input)));
-    if (token === undefined || this.reservedPendingSlots.get(memKey) === token) {
-      this.reservedPendingSlots.delete(memKey);
-    }
-  }
-
-  retainMemoryPendingResponse(permit: RealtimeStartPermit, frame: Uint8Array): void {
-    const owned = this.permits.get(permit);
-    if (!owned) throw new RealtimeJournalError('permit');
-    const memKey = JSON.stringify(keyValues(owned.request));
-    if (
-      this.occupiedPendingSlotCount() < 32 ||
-      this.reservedPendingSlots.has(memKey) ||
-      this.memoryPendingAcks.has(memKey) ||
-      this.memoryPendingResponses.has(memKey)
-    ) {
-      this.memoryPendingResponses.set(memKey, { permit, frame: Uint8Array.from(frame) });
-    }
-  }
-
-  readPendingResponse(
-    input: RealtimeJournalRequest
-  ): { permit: RealtimeStartPermit; frame: Uint8Array } | null {
-    const memKey = JSON.stringify(keyValues(copyRequest(input)));
-    return this.memoryPendingResponses.get(memKey) ?? null;
-  }
-
-  deletePendingResponse(input: RealtimeJournalRequest): void {
-    const memKey = JSON.stringify(keyValues(copyRequest(input)));
-    this.memoryPendingResponses.delete(memKey);
-  }
-
   retainPendingAck(permit: RealtimeStartPermit, ackJson: string): void {
     const owned = this.permits.get(permit);
     if (!owned) throw new RealtimeJournalError('permit');
-    const memKey = JSON.stringify(keyValues(owned.request));
-    if (
-      this.occupiedPendingSlotCount() < 32 ||
-      this.reservedPendingSlots.has(memKey) ||
-      this.memoryPendingAcks.has(memKey)
-    ) {
-      this.memoryPendingAcks.set(memKey, { permit, ackJson });
-    }
     this.withDatabase((db) =>
       db
         .transaction(() => {
@@ -1426,22 +1246,10 @@ export class RealtimeJournal {
         })
         .immediate()
     );
-    this.memoryPendingAcks.delete(memKey);
-    this.reservedPendingSlots.delete(memKey);
   }
 
   readPendingAck(input: RealtimeJournalRequest): string | null {
     const request = copyRequest(input);
-    const memKey = JSON.stringify(keyValues(request));
-    const inMemory = this.memoryPendingAcks.get(memKey);
-    if (inMemory) {
-      try {
-        this.retainPendingAck(inMemory.permit, inMemory.ackJson);
-      } catch {
-        undefined;
-      }
-      return inMemory.ackJson;
-    }
     return this.withDatabase((db) => {
       this.matching(db, request);
       const hasTable = db
@@ -1457,9 +1265,8 @@ export class RealtimeJournal {
 
   retainResponseForPendingAck(input: RealtimeJournalRequest, frameBytes: Uint8Array): Uint8Array {
     const request = copyRequest(input);
-    const memKey = JSON.stringify(keyValues(request));
     const frame = Uint8Array.from(z.instanceof(Uint8Array).parse(frameBytes));
-    const saved = this.withDatabase((db) =>
+    return this.withDatabase((db) =>
       db
         .transaction(() => {
           const row = this.matching(db, request);
@@ -1484,8 +1291,7 @@ export class RealtimeJournal {
                 .prepare(`SELECT ack_json FROM realtime_pending_acks WHERE ${whereKey}`)
                 .get(...keyValues(request))
             : undefined;
-          if (!pending && !this.memoryPendingAcks.has(memKey))
-            throw new RealtimeJournalError('permit');
+          if (!pending) throw new RealtimeJournalError('permit');
           db.prepare(`INSERT INTO realtime_responses
           (genesis, workspace_id, target_machine_id, request_id, position, frame, digest)
           VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
@@ -1506,10 +1312,6 @@ export class RealtimeJournal {
         })
         .immediate()
     );
-    this.memoryPendingAcks.delete(memKey);
-    this.memoryPendingResponses.delete(memKey);
-    this.reservedPendingSlots.delete(memKey);
-    return saved;
   }
 
   /** Match the full original request before reading an owned response copy.

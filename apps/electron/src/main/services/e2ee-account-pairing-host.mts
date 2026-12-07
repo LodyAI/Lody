@@ -156,7 +156,6 @@ export interface AccountPairingOwner {
       membershipId: string
       pairingSessionId: string
     }): Effect.Effect<unknown, unknown>
-    acceptPersonalJoin(workspaceId: string, invitationHex: string): Effect.Effect<unknown, unknown>
     acceptPersonalHistory(
       workspaceId: string,
       pages: readonly E2eeWorkspaceHistoryPage[]
@@ -637,13 +636,12 @@ export function makeDesktopAccountPairingWorkspaces(
       // Like the per-workspace claim: open, refresh and install current keys now. Best
       // effort: the shared requester only records a failure, and opening repeats this.
       activate: (preview) => Effect.asVoid(activate(workspaceId, preview)),
-      isLocallyJoined: () =>
-        Effect.map(rawStatusOf(workspaceId), (status) =>
-          Boolean(
-            status?.deviceKind === 'personal' &&
-            status.hasCurrentKey &&
-            status.genesisHash?.toLowerCase() === hint.genesisHash.toLowerCase()
-          )
+      deviceCredential: () =>
+        Effect.map(
+          localCredential(workspaceId, hint.genesisHash).pipe(
+            Effect.catch(() => Effect.succeed(undefined))
+          ),
+          (cred) => cred ?? null
         )
     }
   }
@@ -665,7 +663,6 @@ export function makeDesktopAccountPairingWorkspaces(
       })
     )
 
-  let activeFilter: AccountPairingRequesterFilter | undefined
   const portableRequester = makePortableAccountPairingRequester({
     accountId: input.accountId,
     workspaces: input.workspaces,
@@ -718,69 +715,20 @@ export function makeDesktopAccountPairingWorkspaces(
     diagnostics: rememberDesktopE2eeFailure,
     // Workspaces where this device already holds an active personal identity need no
     // pairing. Each status read opens its store, so it is released right after.
-    host: (workspaceId, hint) =>
+    host: (workspaceId, hint, filter) =>
       Effect.map(statusOf(workspaceId), (status) =>
-        !activeFilter?.geneses && status?.deviceKind === 'personal' && status.hasCurrentKey
+        !filter?.geneses && status?.deviceKind === 'personal' && status.hasCurrentKey
           ? null
           : identityHost(hint)
       )
   })
   /** Routing hints come only from this account's workspace list, never from the caller. */
   const requesterWorkspaces = (
-    hints?: readonly { workspaceId: string; name: string; genesisHash: string }[],
+    _hints?: readonly { workspaceId: string; name: string; genesisHash: string }[],
     filter?: AccountPairingRequesterFilter
-  ) => {
-    activeFilter = filter
-    return portableRequester(filter?.includeJoined ? hints : undefined, filter).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          activeFilter = undefined
-        })
-      )
-    )
-  }
+  ) => portableRequester(undefined, filter)
 
-  const locallyJoinedWorkspaces = (geneses: ReadonlySet<string>) =>
-    Effect.gen(function* () {
-      const candidateIds = new Set<string>()
-      for (const hint of input.workspaces()) candidateIds.add(hint.workspaceId)
-      for (const id of input.localWorkspaceIds?.() ?? []) candidateIds.add(id)
-      const results = yield* Effect.forEach(
-        [...candidateIds],
-        (workspaceId) =>
-          Effect.result(
-            rawStatusOf(workspaceId).pipe(
-              Effect.map((status) => {
-                const verifiedGenesis = status?.genesisHash?.toLowerCase()
-                return status?.deviceKind === 'personal' &&
-                  status.hasCurrentKey &&
-                  verifiedGenesis &&
-                  geneses.has(verifiedGenesis)
-                  ? { workspaceId, genesisHex: verifiedGenesis }
-                  : null
-              })
-            )
-          ),
-        { concurrency: 4 }
-      )
-      const matched: { workspaceId: string; genesisHex: string }[] = []
-      const matchedGeneses = new Set<string>()
-      let firstFailure: unknown = undefined
-      for (const res of results) {
-        if (Result.isFailure(res)) {
-          if (firstFailure === undefined) firstFailure = res.failure
-        } else if (res.success !== null) {
-          matched.push(res.success)
-          matchedGeneses.add(res.success.genesisHex)
-        }
-      }
-      if (firstFailure !== undefined && [...geneses].some((g) => !matchedGeneses.has(g))) {
-        return yield* Effect.fail(firstFailure)
-      }
-      return matched
-    })
-
-  return { approverWorkspaces, requesterWorkspaces, locallyJoinedWorkspaces }
+  return { approverWorkspaces, requesterWorkspaces }
 }
 
 export function makeDesktopAccountPairingHost(input: DesktopAccountPairingHostInput) {

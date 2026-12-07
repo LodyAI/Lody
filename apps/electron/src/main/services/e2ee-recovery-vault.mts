@@ -16,7 +16,6 @@ import {
   hasVerifiedRecordHash,
   hasVerifiedTip,
   type DeviceKeySigner,
-  type DeviceSigner,
   type LedgerView
 } from '@lody/e2ee-core/protocol'
 import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
@@ -855,7 +854,8 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     readonly membershipId: string
   }) => Effect.Effect<
     {
-      readonly device: DeviceSigner & {
+      readonly device: {
+        readonly publicKey: Bytes.SigningPublicKey
         readonly enc: Bytes.EncryptionPublicKey
         readonly ledgerSigner: DeviceKeySigner
       }
@@ -1333,22 +1333,18 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
   )
   if (join.view && current.length < join.view.length && join.fetchHistory) {
     let cursor: string | undefined
-    let pinned: { readonly headHash: string; readonly length: number } | undefined
     let expectedStart: number | undefined
     while (current.length < join.view.length) {
       const page = yield* cursor
         ? join.fetchHistory({ cursor })
         : join.fetchHistory({ fromIndex: current.length, limit: 129 })
-      if (!pinned) {
-        pinned = page.checkpoint
-      } else if (
-        page.checkpoint.length !== pinned.length ||
-        page.checkpoint.headHash !== pinned.headHash ||
-        (expectedStart !== undefined && page.startIndex !== expectedStart)
-      ) {
+      if (expectedStart !== undefined && page.startIndex !== expectedStart) {
         return yield* Effect.fail({ code: 'conflict' })
       }
       expectedStart = page.startIndex + page.recordsHex.length
+      if (expectedStart > page.checkpoint.length) {
+        return yield* Effect.fail({ code: 'conflict' })
+      }
       if (expectedStart > current.length) {
         if (page.startIndex > current.length) return yield* Effect.fail({ code: 'conflict' })
         if (!verifyPageMatchesView(join.view, page)) return yield* Effect.fail({ code: 'conflict' })

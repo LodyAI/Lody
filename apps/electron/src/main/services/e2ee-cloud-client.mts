@@ -46,8 +46,8 @@ import {
   type RecoveryVaultStore
 } from '@lody/e2ee-core/services'
 import {
-  readSnapshotChunk,
-  readSnapshotManifest,
+  SnapshotReadError,
+  createSnapshotDownloader,
   type SnapshotRouteAccess
 } from '@lody/e2ee-client'
 import {
@@ -58,7 +58,7 @@ import {
   ownEpochStagedGroup,
   ownEpochStagedGroupKey
 } from '@lody/e2ee-core/host'
-import { Cause, Deferred, Effect, Exit, Result } from 'effect'
+import { Effect, Result } from 'effect'
 import { z } from 'zod'
 import { MemberOfferSchema } from './e2ee-member-join.mjs'
 
@@ -210,7 +210,8 @@ const memberRequest = z.object({
   expiresAt: nonnegative,
   // Passed through unparsed: the host verifies the endorsement itself, and a malformed
   // relay copy must only cost automatic admission, never explicit approval.
-  offer: z.custom<E2eeMemberOffer>(() => true)
+  offer: z.custom<E2eeMemberOffer>(() => true),
+  requestMac: hash.optional()
 })
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex')
 const raw = (value: string) => new Uint8Array(Buffer.from(value, 'hex'))
@@ -428,20 +429,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
   const inlineMailboxReads = new Map<string, string>()
   const inlineMailboxStatuses = new Map<string, z.infer<typeof status>>()
   const inlineStagedGroups = new Map<string, unknown>()
-  type ActiveSnapshotDownload =
-    | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
-        readonly exhausted: false
-        readonly budget: number
-      })
-    | { readonly exhausted: true; readonly consumed: number; readonly budget: number }
-  const snapshotDownloads = new Map<string, ActiveSnapshotDownload>()
-  const snapshotInFlight = new Map<
-    string,
-    {
-      minBudget: number
-      readonly done: Deferred.Deferred<Uint8Array<ArrayBuffer>, LedgerLogError>
-    }
-  >()
+  const snapshotDownloader = createSnapshotDownloader()
   const cacheBounded = <V extends unknown>(map: Map<string, V>, key: string, value: V) => {
     if (map.size >= 512 && !map.has(key)) {
       const oldest = map.keys().next().value
@@ -455,8 +443,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
     inlineMailboxReads.clear()
     inlineMailboxStatuses.clear()
     inlineStagedGroups.clear()
-    snapshotDownloads.clear()
-    snapshotInFlight.clear()
+    snapshotDownloader.clear()
     owner.abort()
   })
   yield* Effect.addFinalizer(() => close)
@@ -744,8 +731,8 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
       return request(work, schema, signal, true)
     }
     const device = { ...access }
-    const selfStatusCache = makeMailboxStatusCache({ ttlMs: 1000 })
-    const withinRoundCache = makeMailboxStatusCache({ ttlMs: 200 })
+    const selfStatusCache = makeMailboxStatusCache({ ttlMs: 5_000 })
+    const withinRoundCache = makeMailboxStatusCache({ ttlMs: 5_000 })
     let knownSelfRecipient: string | undefined
     const readCacheKey = (id: string) =>
       `${device.workspaceId}\0${device.credential}\0${device.cliToken ?? ''}\0${id}`
@@ -763,17 +750,21 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
     return KeyMailbox.of({
       put: (id, frame) => {
         const frameHex = hex(frame)
-        return Effect.suspend(() => {
-          selfStatusCache.invalidateAccess(device)
-          withinRoundCache.invalidateAccess(device)
-          return boundRequest(
+        return Effect.suspend(() =>
+          boundRequest(
             (client) =>
               inlineMailboxPut({ ...device, id, frameHex }, (args) =>
                 client.mutation(api.e2eeMailbox.put, args)
               ),
             z.union([z.null(), z.object({ frameHex: bytesHex(2048), slot: status })])
           )
-        }).pipe(
+        ).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              selfStatusCache.invalidateAccess(device)
+              withinRoundCache.invalidateAccess(device)
+            })
+          ),
           Effect.tap((receipt) =>
             Effect.sync(() => {
               if (receipt !== null) {
@@ -841,19 +832,16 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             try: (fiberSignal) => {
               const waiterSignal = signal ? AbortSignal.any([fiberSignal, signal]) : fiberSignal
               if (waiterSignal.aborted) return Promise.reject(unavailable())
-              let usedSingle = false
               const promise = batchMailboxStatus(
                 { ...device, slot: target },
                 {
-                  single: (args) => {
-                    usedSingle = true
-                    return runConvex(
+                  single: (args) =>
+                    runConvex(
                       (client) => client.query(api.e2eeMailbox.status, args),
                       status,
                       AbortSignal.any([waiterSignal, owner.signal]),
                       true
-                    )
-                  },
+                    ),
                   batch: (args) => {
                     let rawError: unknown
                     return runConvex(
@@ -875,10 +863,8 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   }
                 }
               ).then((value) => {
-                if (usedSingle) {
-                  if (target.recipient === knownSelfRecipient) selfStatusCache.set(device, value)
-                  else withinRoundCache.set(device, value)
-                }
+                if (target.recipient === knownSelfRecipient) selfStatusCache.set(device, value)
+                else withinRoundCache.set(device, value)
                 return value
               })
               return new Promise<z.infer<typeof status>>((resolve, reject) => {
@@ -1547,18 +1533,6 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             const isClosedOrSwitched = () =>
               owner.signal.aborted || signal?.aborted === true || !isAccountActive()
             if (isClosedOrSwitched()) return yield* new LedgerLogError({})
-            const running = snapshotInFlight.get(downloadKey)
-            if (running) {
-              running.minBudget = Math.min(running.minBudget, budget)
-              const bytes = yield* Deferred.await(running.done)
-              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
-              if (bytes.byteLength > budget)
-                return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } })
-              return bytes
-            }
-            const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, LedgerLogError>()
-            const entry = { minBudget: budget, done }
-            snapshotInFlight.set(downloadKey, entry)
             const combinedSignal = (inner?: AbortSignal | null) => {
               const list = [owner.signal, ...(signal ? [signal] : []), ...(inner ? [inner] : [])]
               return list.length === 1 ? list[0]! : AbortSignal.any(list)
@@ -1570,107 +1544,32 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
               }
               return fetch(url, { ...init, signal: merged })
             }
-            const work = Effect.gen(function* () {
-              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
-              const sessionToken = yield* Effect.tryPromise({
-                try: (effectSignal) => snapshotRoutes.sessionToken(combinedSignal(effectSignal)),
-                catch: () => new LedgerLogError({})
-              })
-              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
-              const routeAccess: SnapshotRouteAccess = {
-                origin: snapshotRoutes.origin,
-                workspaceId,
-                stateDigest: digestHex,
-                ...(sessionToken ? { sessionToken } : {}),
-                ...(access?.credential ? { credential: access.credential } : {}),
-                ...(access?.cliToken ? { cliToken: access.cliToken } : {}),
-                fetch: scopedFetch
-              }
-              let active = snapshotDownloads.get(downloadKey)
-              if (active?.exhausted) {
-                const cap = Math.min(budget, entry.minBudget)
-                if (cap <= active.budget)
-                  return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } })
-                const started = yield* readSnapshotManifest(routeAccess, cap, digest).pipe(
-                  Effect.mapError((cause) => new LedgerLogError({ cause }))
-                )
-                if (active.consumed > 0) {
-                  yield* Effect.fromResult(started.download.charge(active.consumed)).pipe(
-                    Effect.mapError((cause) => new LedgerLogError({ cause }))
-                  )
-                }
-                active = { ...started, exhausted: false, budget: cap }
-                snapshotDownloads.set(downloadKey, active)
-              } else if (!active) {
-                const cap = Math.min(budget, entry.minBudget)
-                const started = yield* readSnapshotManifest(routeAccess, cap, digest).pipe(
-                  Effect.mapError((cause) => new LedgerLogError({ cause }))
-                )
-                active = { ...started, exhausted: false, budget: cap }
-                snapshotDownloads.set(downloadKey, active)
-              }
-              const current = active
-              const { manifest, download } = current
-              const releaseIfOwnBudgetExhausted = () => {
-                const nextIndex = download.next()
-                if (
-                  nextIndex < manifest.totalChunks &&
-                  download.remaining() < download.chunkLength(nextIndex)
-                ) {
-                  snapshotDownloads.set(downloadKey, {
-                    exhausted: true,
-                    consumed: download.consumed(),
-                    budget: current.budget
-                  })
-                }
-              }
-              while (download.next() < manifest.totalChunks) {
-                if (isClosedOrSwitched()) return yield* new LedgerLogError({})
-                const cap = Math.min(budget, entry.minBudget)
-                const nextIndex = download.next()
-                if (
-                  manifest.totalBytes > cap ||
-                  download.consumed() + download.chunkLength(nextIndex) > cap
-                ) {
-                  releaseIfOwnBudgetExhausted()
-                  return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } })
-                }
-                const chunkExit = yield* Effect.exit(
-                  readSnapshotChunk(routeAccess, download).pipe(
-                    Effect.mapError((cause) => new LedgerLogError({ cause }))
-                  )
-                )
-                if (Exit.isFailure(chunkExit)) {
-                  releaseIfOwnBudgetExhausted()
-                  return yield* Effect.failCause(chunkExit.cause)
-                }
-              }
-              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
-              const finalCap = Math.min(budget, entry.minBudget)
-              if (manifest.totalBytes > finalCap)
-                return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } })
-              const bytes = yield* Effect.fromResult(download.complete()).pipe(
-                Effect.mapError((cause) => new LedgerLogError({ cause }))
-              )
-              snapshotDownloads.delete(downloadKey)
-              return bytes
+            const sessionToken = yield* Effect.tryPromise({
+              try: (effectSignal) => snapshotRoutes.sessionToken(combinedSignal(effectSignal)),
+              catch: () => new LedgerLogError({})
             })
-            return yield* work.pipe(
-              Effect.onExit((exit) =>
-                Effect.suspend(() => {
-                  if (snapshotInFlight.get(downloadKey) === entry)
-                    snapshotInFlight.delete(downloadKey)
-                  if (Exit.isSuccess(exit)) {
-                    return Deferred.succeed(done, exit.value).pipe(Effect.asVoid)
-                  }
-                  const squashed = Cause.squash(exit.cause)
-                  return Deferred.fail(
-                    done,
-                    squashed instanceof LedgerLogError ? squashed : new LedgerLogError({})
-                  ).pipe(Effect.asVoid)
-                })
-              )
-            )
+            if (isClosedOrSwitched()) return yield* new LedgerLogError({})
+            const routeAccess: SnapshotRouteAccess = {
+              origin: snapshotRoutes.origin,
+              workspaceId,
+              stateDigest: digestHex,
+              ...(sessionToken ? { sessionToken } : {}),
+              ...(access?.credential ? { credential: access.credential } : {}),
+              ...(access?.cliToken ? { cliToken: access.cliToken } : {}),
+              fetch: scopedFetch
+            }
+            return yield* snapshotDownloader
+              .download({
+                key: downloadKey,
+                access: routeAccess,
+                expectedStateDigest: digest,
+                budget,
+                guard: () =>
+                  isClosedOrSwitched()
+                    ? Effect.fail(new SnapshotReadError({ code: 'unavailable' }))
+                    : Effect.void
+              })
+              .pipe(Effect.mapError((cause) => new LedgerLogError({ cause })))
           })
         }
       })

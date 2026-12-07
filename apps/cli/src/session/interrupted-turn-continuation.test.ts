@@ -9,8 +9,8 @@ import {
 const meta = {
   id: 'session-1',
   userId: 'owner',
-  cliType: 'custom',
-  agentType: 'scripted',
+  cliType: 'builtin',
+  agentType: 'codex',
   acpSessionId: 'acp-1',
   latestUserMsgId: 'user-1',
   lastHandledUserMsgId: 'user-1',
@@ -82,6 +82,15 @@ describe('continuing a Turn interrupted by a process end', () => {
     });
     expect(result.entry.inputConfig?.inputBlocks).toBeUndefined();
     expect(JSON.stringify(result.entry)).not.toContain('Refactor the parser');
+
+    const switched = plan({
+      meta: { ...meta, cliType: 'custom', agentType: 'scripted' } as SessionMeta,
+    });
+    expect(switched.kind).toBe('continue');
+    if (switched.kind !== 'continue') return;
+    expect(switched.entry.inputConfig?.cliType).toBe('builtin');
+    expect(switched.entry.inputConfig?.agentType).toBe('codex');
+    expect(switched.entry.inputConfig?.resume).toBeUndefined();
   });
 
   it('never continues an interrupted continuation, so a crash loop cannot keep restarting work', () => {

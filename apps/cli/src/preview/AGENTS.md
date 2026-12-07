@@ -17,7 +17,7 @@
   Audit every distinct artifact's Go version and CGO setting. A release can use
   multiple toolchains; include each runtime/vendor notice set, not only the host's.
   `cloudflared-process.ts` owns the IPC lifecycle child; `cloudflared-worker.ts`
-  runs `cloudflared-native.ts`, which owns the isolated config and native child.
+  owns the isolated config and native child.
   Normal shutdown uses IPC so cleanup errors can return; IPC disconnect also
   triggers cleanup after CLI death. No polling, restart policy or PID registry.
   Never kill the lifecycle child as a normal shutdown shortcut. Wait for its OS
@@ -33,7 +33,7 @@
   Registration, DNS and HTTP share the startup deadline. DNS publication has a
   3-second budget with progressive retry backoff: persistent negative answers (including filtered/split DNS)
   then fall back to the public `/__lody_preview_health` probe, as do transport failures. Never
-  hardcode public IPs or treat DNS/registration as readiness. Health/local viewing skip this gate.
+  hardcode public IPs or treat DNS/registration as readiness. Local viewing skips this gate.
   Public probes hit `/__lody_preview_health` in memory (never the user app) and do not renew idle time.
   Startup retries network-unreachable errors within that deadline; inspect all
   aggregate error branches so permanent TLS failures still fail immediately.
@@ -57,8 +57,12 @@
   the trusted local route without cloud authorization; no remote fallback.
 - Local and device-preview endpoints check token capabilities on every HTTP/WS
   request (`requireToken: true`). Remote Web Quick Tunnels use clean tokenless
-  random `trycloudflare.com` URLs (`requireToken: false`); local and remote
-  listeners never share credentials or ports. Proxied non-HTML responses preserve
+  random `trycloudflare.com` URLs (`requireToken: false`); legacy `previewControl`
+  v1 callers that send a control `proof` on `session/preview-create` or
+  `session/preview-status` receive a non-secret compatibility
+  `__lody_preview_token` query parameter on the RPC response only, keeping stored
+  Session doc URLs and v2 responses tokenless. Local and remote listeners never
+  share credentials or ports. Proxied non-HTML responses preserve
   conditional headers (`If-None-Match`/`If-Modified-Since`) and `Cache-Control`
   (rewritten with `private` remotely to block CDN caching while keeping browser
   cache/304), pass pre-compressed bodies zero-copy, and gzip uncompressed remote
@@ -115,3 +119,7 @@
   `local-preview-proxy.ts`): `terminate()` for 1006, code-less `close()` for 1005. Both
   directions, plus the local-socket `error` handler, which must not pre-empt that mirror once the
   connection is open.
+- `LocalPreviewProxyManager` keys listeners per `(sessionId, targetOrigin)` with an LRU cap of 8
+  per session so concurrent browser panels stay isolated. Serialize per-`(sessionId, origin)`
+  work through `KeyedSerializer`, fence acquires against `sessionGenerations`/`globalGeneration`,
+  and drain in-flight acquires on `closeSession` (`drainPrefix`) and `closeAll` (`drain`).

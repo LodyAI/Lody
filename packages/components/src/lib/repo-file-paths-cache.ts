@@ -29,9 +29,20 @@ const RepoFilePathsResultSchema = z.object({
  * in-flight request per key.
  */
 const CACHE_TTL_MS = 1000 * 60 * 60 * 6; // 6h
+const MEMORY_CACHE_MAX_ENTRIES = 8;
 
 const memoryCache = new Map<string, RepoFilePathsCacheEntry>();
 const inFlight = new Map<string, Promise<RepoFilePathsCacheEntry>>();
+
+function setMemoryCacheEntry(key: string, entry: RepoFilePathsCacheEntry): void {
+  memoryCache.delete(key);
+  memoryCache.set(key, entry);
+  while (memoryCache.size > MEMORY_CACHE_MAX_ENTRIES) {
+    const oldest = memoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    memoryCache.delete(oldest);
+  }
+}
 
 const DB_NAME = 'lody:repo-file-paths';
 const DB_VERSION = 1;
@@ -104,7 +115,7 @@ export async function readCachedRepoFilePaths(
   const memory = memoryCache.get(key);
   if (memory) return memory;
   const persisted = await idbGet(key);
-  if (persisted && !memoryCache.has(key)) memoryCache.set(key, persisted);
+  if (persisted && !memoryCache.has(key)) setMemoryCacheEntry(key, persisted);
   return memoryCache.get(key) ?? persisted;
 }
 
@@ -128,7 +139,7 @@ export function fetchRepoFilePaths(
     .then((result) => {
       const parsed = RepoFilePathsResultSchema.parse({ repoFullName, ...result });
       const entry: RepoFilePathsCacheEntry = { ...parsed, fetchedAt: Date.now() };
-      memoryCache.set(key, entry);
+      setMemoryCacheEntry(key, entry);
       void idbSet(key, entry);
       return entry;
     })

@@ -232,7 +232,9 @@ export function personalEntry(options: PersonalEntryOptions) {
   const retire = (entry: RecordEntry): Promise<void> => {
     entry.retired = true;
     for (const publish of accountWaiters) publish();
-    return (entry.close ??= (async () => {
+    if (entry.close) return entry.close;
+    let closing: Promise<void> | undefined;
+    closing = (async () => {
       await entry.ready.catch(() => {});
       const result = await executeExit(Scope.close(entry.scope, Exit.void));
       if (Exit.isSuccess(result)) {
@@ -259,12 +261,17 @@ export function personalEntry(options: PersonalEntryOptions) {
         void entry.recovery.catch((error) => {
           entry.failure = error;
         });
+      } else if (entry.close === closing) {
+        entry.close = undefined;
       }
       unwrap(result);
     })().catch((error) => {
       if (entry.failure === undefined) entry.failure = error;
+      if (!entry.recovery && entry.close === closing) entry.close = undefined;
       throw error;
-    }));
+    });
+    entry.close = closing;
+    return closing;
   };
   const createRuntime: E2eeRuntimeFactory = ({ session }) => {
     const existingFacade = facades.get(session);
@@ -827,6 +834,8 @@ export function personalEntry(options: PersonalEntryOptions) {
       prepareDispatch: (id, ...args) => call(id, 'prepareDispatch', [id, ...args]),
       // Encrypted schedules saved from this host carry its own signed declaration.
       signScheduleDeclaration: (id, ...args) => call(id, 'signScheduleDeclaration', [id, ...args]),
+      signForkClaimResolution: (id, ...args) => call(id, 'signForkClaimResolution', [id, ...args]),
+      signPermissionResponse: (id, ...args) => call(id, 'signPermissionResponse', [id, ...args]),
       acceptDispatchResponse: (id, ...args) => call(id, 'acceptDispatchResponse', [id, ...args]),
       prepareFeatureRpc: (id, ...args) => call(id, 'prepareFeatureRpc', [id, ...args]),
       // Machine sharing is the shared host every Web/mobile runtime carries; the facade
@@ -839,6 +848,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       updateKeys: (id) => call(id, 'updateKeys', [id]),
       revokeDevice: (id, device, confirmation) =>
         call(id, 'revokeDevice', [id, device, confirmation]),
+      revokeDeviceAndRotate: (id, device) => call(id, 'revokeDeviceAndRotate', [id, device]),
       removeMember: (id, member) => call(id, 'removeMember', [id, member]),
       setMemberRole: (id, member, role) => call(id, 'setMemberRole', [id, member, role]),
       // Team management on the portable runtime (admin side). The member relay port is
@@ -886,14 +896,14 @@ export function personalEntry(options: PersonalEntryOptions) {
       },
       // Joining a team: the identity offer derives from the invitation and is pinned as a
       // member join, so personal pairing never shows it; the portable host verifies admission.
-      prepareMemberJoin: async (invitation) => {
+      prepareMemberJoin: async (invitation, options) => {
         await settleEndedMemberJoin(invitation);
         const { runtime, accountId, entry } = await get(invitation.workspaceId, {
           kind: 'reconcile-pin',
           source: (account) => memberPairingOffer(account, invitation),
           pinKind: 'member',
         });
-        const value = await runtime.prepareMemberJoin!(invitation);
+        const value = await runtime.prepareMemberJoin!(invitation, options);
         check(accountId);
         if (entry.retired) throw fail('closed');
         return value;
@@ -1168,12 +1178,31 @@ export function personalEntry(options: PersonalEntryOptions) {
             const opened = yield* Effect.tryPromise({
               try: () => get(workspaceId),
               catch: (error) => (error instanceof PersonalHostError ? error : fail('storage')),
-            });
+            }).pipe(
+              Effect.catch((error) =>
+                pin.phase !== 'ready' &&
+                (error.code === 'identity-lost' || error.code === 'corrupt')
+                  ? Effect.succeed(undefined)
+                  : Effect.fail(error)
+              )
+            );
+            if (!opened) return undefined;
             const requester = personalRuntimeAccountRequester(opened.runtime);
             if (!requester?.deviceCredential) return undefined;
-            return (yield* requester.deviceCredential()) ?? undefined;
+            return (
+              (yield* requester.deviceCredential().pipe(
+                Effect.catch((error) => {
+                  const code =
+                    error && typeof error === 'object' && 'code' in error
+                      ? (error as { code: unknown }).code
+                      : null;
+                  return pin.phase !== 'ready' && (code === 'identity-lost' || code === 'corrupt')
+                    ? Effect.succeed(null)
+                    : Effect.fail(error);
+                })
+              )) ?? undefined
+            );
           });
-        let includeReadyRequester = false;
         const portableRequester = configured.requester
           ? makePortableAccountPairingRequester({
               accountId: owner,
@@ -1245,7 +1274,7 @@ export function personalEntry(options: PersonalEntryOptions) {
                   if (!hint) return null;
                   const previous = yield* options.pins.read(owner, workspaceId);
                   check(owner);
-                  if (previous?.phase === 'ready' && !includeReadyRequester) return null;
+                  if (previous?.phase === 'ready') return null;
                   const target = async (pin?: {
                     genesisRecordHex: string;
                     membershipId: string;
@@ -1281,11 +1310,8 @@ export function personalEntry(options: PersonalEntryOptions) {
                   return {
                     workspaceId,
                     genesisHash: hint.genesisHash,
-                    ...(previous?.phase === 'cancelled' ||
-                    previous?.phase === 'ready' ||
-                    previous?.needsRevocationCheck
-                      ? { needsRevocationCheck: true }
-                      : {}),
+                    deviceCredential: () =>
+                      Effect.map(localRequesterCredential(workspaceId), (cred) => cred ?? null),
                     pendingPersonalJoin: () => Effect.succeed(null),
                     prepareAccountIdentity: (pin) =>
                       call(async () =>
@@ -1366,25 +1392,9 @@ export function personalEntry(options: PersonalEntryOptions) {
                   );
                 if (!filter?.geneses || requesterHints.length === 0 || missingGenesis)
                   requesterHints = yield* readRequesterHints();
-                includeReadyRequester = filter?.includeJoined === true;
-                return yield* portableRequester(hints, filter).pipe(
-                  Effect.ensuring(
-                    Effect.sync(() => {
-                      includeReadyRequester = false;
-                    })
-                  )
-                );
+                return yield* portableRequester(hints, filter);
               })
             : () => Effect.succeed([]),
-          locallyJoinedWorkspaces: (geneses) =>
-            Effect.map(options.pins.listReady(owner), (pins) =>
-              pins
-                .filter(({ offer }) => geneses.has(offer.genesisHash.toLowerCase()))
-                .map(({ offer }) => ({
-                  workspaceId: offer.workspaceId,
-                  genesisHex: offer.genesisHash.toLowerCase(),
-                }))
-            ),
         });
         const runPairing = <A>(work: Effect.Effect<A, unknown>) =>
           execute(Effect.exit(work)).then(unwrap);

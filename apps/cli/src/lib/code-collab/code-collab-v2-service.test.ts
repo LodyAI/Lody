@@ -209,7 +209,7 @@ describe('CodeCollabV2Service text RPC boundary', () => {
       for (const [name, oid] of [
         ['fetched', existingCommit],
         ['unfetched', '1'.repeat(40)],
-      ]) {
+      ] as const) {
         await git('update-index', '--add', '--cacheinfo', `160000,${oid},${name}`);
         await mkdir(path.join(workspaceRoot, name));
       }

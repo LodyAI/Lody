@@ -38,6 +38,15 @@ export const getCachedLoginShellEnvSyncLegacy = (): NodeJS.ProcessEnv => {
   return exit.value ?? {};
 };
 
+/** @deprecated Starts the application-owned login-shell probe in the background. */
+export const warmupLoginShellEnvLegacy = (): void => {
+  if (process.env.LODY_DISABLE_SHELL_ENV === '1') return;
+  if (!application || application.isClosing()) return;
+  void application.runtime
+    .runPromise(Effect.flatMap(LoginShellCache, (cache) => cache.warmup))
+    .catch(() => {});
+};
+
 /** @deprecated Application exit boundary. Concurrent closes await the same receipt. */
 export const closeLoginShellApplicationLegacy = (): Promise<void> =>
   application?.closeLegacy() ?? Promise.resolve();

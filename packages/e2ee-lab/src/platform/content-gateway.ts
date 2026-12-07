@@ -247,9 +247,9 @@ export const makeLabContentGateway = Effect.fnUntraced(function* (input: {
           // Receipt bytes do not authenticate a retry; the original signer and exact
           // historical signature/context still have to match this authenticated device.
           yield* authenticateStreamsSnapshotEffect(admission(view));
+          if (row?.phase === 'Accepted') return yield* receipt();
           if (!(yield* snapshotBoundary(offset)))
             return yield* new LabContentGatewayError({ status: 409 });
-          if (row?.phase === 'Accepted') return yield* receipt();
           const remote = yield* latest();
           if (remote?.offset === offset) {
             if (!equal(remote.body, body))

@@ -48,15 +48,6 @@ trusted genesis/resource/purpose. Context, signature or tag failure returns no
 plaintext and never falls back to ordinary bytes. The consumer owns plaintext
 cleanup after use. Host admission must independently enforce current permissions.
 
-For Ed25519 objects that have not moved to device signatures, `@lody/e2ee-core/protocol`
-also exposes a borrowed `DeviceSigner`, `signVerified` and `nativeDeviceSigner`. The native adapter borrows an existing Ed25519 CryptoKey,
-creates no identity and starts no runtime. It awaits non-cancellable WebCrypto
-settlement and wipes message scratch on success/failure before interruption
-completes. The owner retains the handle's lifecycle; cancellable custom signers
-must implement cancellation in their Effects. The factory validates key shape;
-`signVerified` proves the signature matches its expected public key, not ledger
-permission. Neither performs platform-specific secure storage.
-
 Non-document generic content, published-SDK protection/admission, recovery and Lab
 composition remain separate migration owners. Canonical epoch history and ordinary
 ledger signing now have their own public subentries. Presence/RPC machine-operation scope requires its
@@ -158,8 +149,9 @@ contains ciphertext/public identity only and supplies no ledger authority.
 
 The host also supplies an actual `snapshotBoundary` capability. It must prove the
 opaque offset exists at a native record boundary no later than head; neither string
-ordering nor an SDK HEAD echo proves this. The Lab's read-only Riverrun adapter
-checks actual row boundaries. Boundary validation is additional to signature/current
+ordering nor an SDK HEAD echo proves this. The Lab checks the last frame of a
+bounded Riverrun backward page or the backend's stored snapshot position at the
+retention floor. Boundary validation is additional to signature/current
 permission; it never establishes independent snapshot trust.
 
 The platform-neutral `SnapshotPublicationJournal` port now exposes the same local

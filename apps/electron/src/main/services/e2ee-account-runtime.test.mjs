@@ -346,6 +346,56 @@ void test('a stalled system proxy lookup counts as direct after its bound', asyn
   assert.deepEqual(probes, ['https://relay-a.example', 'https://relay-b.example'])
 })
 
+void test('resolveSystemProxyEnvCached never negative-caches timed-out or failing lookups', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { resolveSystemProxyEnvCached, SYSTEM_PROXY_LOOKUP_TIMEOUT_MS } = await load(
+    './system-proxy-env.ts',
+    { electron: { session: {} }, '@lody/shared/proxy-env': proxyEnv },
+    globalThis.console,
+    {},
+    { process: { env: {} } }
+  )
+  let attempt = 0
+  const resolveProxy = () => {
+    attempt += 1
+    if (attempt === 1) return new Promise(() => {})
+    if (attempt === 2) return Promise.reject(new Error('transient pac failure'))
+    return Promise.resolve('PROXY recovered:8080')
+  }
+
+  const firstPromise = resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  await Promise.resolve()
+  t.mock.timers.tick(SYSTEM_PROXY_LOOKUP_TIMEOUT_MS)
+  assert.deepEqual({ ...(await firstPromise) }, {})
+
+  const second = await resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  assert.deepEqual({ ...second }, {})
+
+  const third = await resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  assert.deepEqual(
+    { ...third },
+    {
+      HTTP_PROXY: 'http://recovered:8080',
+      HTTPS_PROXY: 'http://recovered:8080',
+      ALL_PROXY: 'http://recovered:8080',
+      NO_PROXY: proxyEnv.DEFAULT_NO_PROXY
+    }
+  )
+  // Authoritative result is now cached and isolated from caller mutation.
+  third.HTTP_PROXY = 'http://mutated:9999'
+  const fourth = await resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  assert.equal(attempt, 3)
+  assert.equal(fourth.HTTP_PROXY, 'http://recovered:8080')
+})
+
 void test('a cold iroh open waiting on the system proxy never holds other workspaces', async () => {
   const identity = { userId: 'acc1', generation: 1 }
   const lookups = []
@@ -1107,7 +1157,7 @@ void test('a window reopening a workspace whose previous reader is still drainin
   assert.equal((await owner.ipc.ledgerView(f.workspaceId)).status.genesisHash, before.genesisHash)
 })
 
-void test('personal join IPC bridges the control-page observation outside the account lock and retains an offline proof', async (t) => {
+void test('personal join IPC verifies checkpoint join and enforces observed head continuity offline', async (t) => {
   const f = await personalJoinFixture(t)
   const first = await f.open('first')
   await first.create()
@@ -1119,27 +1169,13 @@ void test('personal join IPC bridges the control-page observation outside the ac
     length: before.length
   }
   const offer = await first.ipc.personalPairingOffer(f.workspaceId)
+  assert.equal(offer.checkpointPosition, 0)
+  assert.equal(offer.checkpointHash, before.genesisHash)
   await second.ipc.preparePersonalJoin(offer)
-  const invitation = await f.admit(first, second, offer)
-  await Effect.runPromise(
-    second.bootstrap.acceptPersonalJoin(f.workspaceId, invitation.invitationHex)
-  )
-  // Reproduce the claim's native open before the renderer supplies its old control-page point.
-  await second.ipc.open(f.workspaceId)
+  await f.admit(first, second, offer)
+  const claimed = await second.ipc.claimPersonalJoin(f.workspaceId, offer.pairingSessionId)
+  assert.equal(claimed.status, 'admitted')
   await second.ipc.close(f.workspaceId)
-  await assert.rejects(second.ipc.open(f.workspaceId, observed), /unauthorized history/)
-  assert.equal(second.readers.has(f.workspaceId), false)
-  const ledger = await Effect.runPromise(first.host.ledgerView(f.workspaceId))
-  f.client.history = () =>
-    f.remote(() => ({
-      workspaceId: f.workspaceId,
-      genesisHash: before.genesisHash,
-      startIndex: 0,
-      recordsHex: ledger.recordsHex,
-      checkpoint: { length: ledger.status.length, headHash: ledger.status.headHash },
-      position: `p1:${f.workspaceId}:${ledger.status.length}:source:0`,
-      nextCursor: null
-    }))
   assert.equal((await second.ipc.open(f.workspaceId, observed)).length, 3)
   assert.equal(second.readers.get(f.workspaceId).get(23), 1)
   await second.close()
@@ -1151,6 +1187,31 @@ void test('personal join IPC bridges the control-page observation outside the ac
     (error) => error.code === 'local-evidence-conflict'
   )
   assert.equal(second.readers.get(f.workspaceId).get(23), 1)
+})
+
+void test('personal join IPC fails closed on upgrade-required without locking out retry after upgrade', async (t) => {
+  const f = await personalJoinFixture(t)
+  const first = await f.open('first')
+  await first.create()
+  const second = await f.open('second')
+  const offer = await first.ipc.personalPairingOffer(f.workspaceId)
+  await second.ipc.preparePersonalJoin(offer)
+  await f.admit(first, second, offer)
+  const workingJoinSource = f.client.joinSource
+  f.client.joinSource = () => ({
+    readRecords: () =>
+      Effect.fail(Object.assign(new Error('e2ee_upgrade-required'), { code: 'upgrade-required' })),
+    readSnapshot: () => Effect.fail(new Error('unexpected snapshot read'))
+  })
+  await assert.rejects(
+    second.ipc.claimPersonalJoin(f.workspaceId, offer.pairingSessionId),
+    /e2ee_upgrade-required/
+  )
+  assert.ok(await second.ipc.pendingPersonalJoin(f.workspaceId))
+  f.client.joinSource = workingJoinSource
+  const claimed = await second.ipc.claimPersonalJoin(f.workspaceId, offer.pairingSessionId)
+  assert.equal(claimed.status, 'admitted')
+  assert.equal((await second.ipc.open(f.workspaceId)).length, 3)
 })
 
 void test('cold renderer marker recovery reads the real IPC boundary without granting status access', async (t) => {
@@ -1463,7 +1524,7 @@ void test('an immutable published session for another recipient retires only the
     const renewed = await Effect.runPromise(third.bootstrap.preparePersonalJoin(next))
     assert.equal(result.signingPublicKey, original.signingPublicKey)
     assert.equal(renewed.credentialHash, original.credentialHash)
-    assert.equal(f.rows.get(offer.pairingSessionId).status, 'published')
+    assert.equal(f.rows.get(offer.pairingSessionId).status, 'admitted')
     f.db(third, 'creations.sqlite', (db) => {
       const archived = db
         .prepare('SELECT request_hex FROM retired_personal_joins WHERE workspace_id=?')
@@ -1511,7 +1572,7 @@ void test('a pin-only recipient reconciles a foreign published request and accep
     await Effect.runPromise(third.custody.deviceCredential(genesis, reopened.deviceId)),
     credential
   )
-  assert.equal(f.rows.get(offer.pairingSessionId).status, 'published')
+  assert.equal(f.rows.get(offer.pairingSessionId).status, 'admitted')
   f.db(third, 'creations.sqlite', (db) => {
     const archived = db
       .prepare('SELECT pin,request_hex FROM retired_personal_joins WHERE workspace_id=?')
@@ -1606,7 +1667,7 @@ void test('a proven lost approval renews its offer and the same recipient can ca
   assert.equal(renewed.credentialHash, original.credentialHash)
 })
 
-void test('a snapshot-joined approver cancels another recipient without retiring its own origin and retains genuine cleanup causes', async (t) => {
+void test('a checkpoint-joined approver cancels another recipient without retiring its own origin and retains genuine cleanup causes', async (t) => {
   const f = await personalJoinFixture(t)
   const first = await f.open('first')
   await first.create()
@@ -1614,10 +1675,8 @@ void test('a snapshot-joined approver cancels another recipient without retiring
   const third = await f.open('third')
   const offer = await first.ipc.personalPairingOffer(f.workspaceId)
   await second.ipc.preparePersonalJoin(offer)
-  const invitation = await f.admit(first, second, offer)
-  await Effect.runPromise(
-    second.bootstrap.acceptPersonalJoin(f.workspaceId, invitation.invitationHex)
-  )
+  const joined = await f.admit(first, second, offer)
+  await Effect.runPromise(second.bootstrap.acceptPersonalCheckpoint(f.workspaceId, joined))
   await second.attach()
   const preservedOrigin = JSON.stringify(
     await Effect.runPromise(second.bootstrap.creationFor(f.workspaceId))

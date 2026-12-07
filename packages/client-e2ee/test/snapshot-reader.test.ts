@@ -108,29 +108,27 @@ describe('checkpoint snapshot HTTP reader', () => {
     expect(code(await run(readSnapshotManifest(short.access, budget, digest)))).toBe('truncated');
   });
 
-  it('charges a rejected chunk against the budget and refuses a retry it can no longer cover before requesting it', async () => {
+  it('allows bounded chunk retries before refusing once the transfer cap is exhausted', async () => {
     const tampered = new Uint8Array(snapshotBytes);
     tampered[3]! ^= 1;
     let served = 0;
-    const second = { state: { pulled: 0, cancelled: false } };
     const { access } = route({
       [manifestPath]: () => reply([manifestBytes], length(manifestBytes)).response,
       [chunkPath]: () => {
-        if (served++ === 0) return reply([tampered], length(tampered)).response;
-        const next = reply([], length(snapshotBytes), 200, true);
-        second.state = next.state;
-        return next.response;
+        served++;
+        return reply([tampered], length(tampered)).response;
       },
     });
-    const tight = snapshot.totalBytes + 4096;
+    const tight = snapshot.totalBytes;
     const { download } = Result.getOrThrow(await run(readSnapshotManifest(access, tight, digest)));
+    // Transfer cap is 3 * totalBytes: three tampered attempts are charged, and the fourth is refused pre-request.
     expect(code(await run(readSnapshotChunk(access, download)))).toBe('invalid');
-    expect(download.consumed()).toBe(snapshot.totalBytes);
+    expect(code(await run(readSnapshotChunk(access, download)))).toBe('invalid');
+    expect(code(await run(readSnapshotChunk(access, download)))).toBe('invalid');
+    expect(download.consumed()).toBe(3 * snapshot.totalBytes);
     expect(download.remaining()).toBe(0);
     expect(code(await run(readSnapshotChunk(access, download)))).toBe('oversize');
-    expect(served).toBe(1);
-    expect(second.state.pulled).toBe(0);
-    expect(download.consumed()).toBe(snapshot.totalBytes);
+    expect(served).toBe(3);
     expect(download.retained()).toBe(0);
   });
 

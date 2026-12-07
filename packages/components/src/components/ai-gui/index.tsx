@@ -1,4 +1,5 @@
 import { forwardRef, memo, useCallback, useMemo, useState, type ReactNode } from 'react';
+import { useAtomValue } from 'jotai';
 import {
   isHumanOrLegacyMessageAuthor,
   isSessionHistoryStatusAwaitingStart,
@@ -9,6 +10,7 @@ import {
   type SessionInputBlock,
   type WorkspaceId,
 } from '@lody/shared';
+import { conversationSearchJumpTargetAtom } from '@/atoms';
 import { DEFAULT_CONVERSATION_FONT_SIZE, type ConversationFontSize } from '@/atoms/settings';
 import { getSavedAnchorTurnId } from '@/lib/conversation-scroll/saved-state';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
@@ -84,6 +86,7 @@ export interface SessionChatStreamProps {
   /** Presence-derived activity; gates the running turn's timing and liveness. */
   liveTurnActivity?: LiveTurnActivity | null;
   historyLive?: HistoryLiveWindow;
+  presenceLastOutputAt?: number | null;
   onFileDiffClick?: (turnId: string, filePath: string) => void;
   onFilePathClick?: (filePath: string) => void;
   /** Routes HTML attachment clicks to a live file or Browser surface. */
@@ -191,6 +194,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
       agentActivityShimmer,
       liveTurnActivity = null,
       historyLive,
+      presenceLastOutputAt = null,
       onFileDiffClick,
       onFilePathClick,
       onOpenHtmlFile,
@@ -247,7 +251,11 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
       return candidate;
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [unreadEntry?.active, view, version]);
-    const initialFocusTurnId = unreadEntry?.active ? lastUnreadAnchorTurnId : savedFocusTurnId;
+    const searchJumpTarget = useAtomValue(conversationSearchJumpTargetAtom);
+    const searchJumpTurnId =
+      searchJumpTarget?.sessionId === sessionId ? searchJumpTarget.messageId : null;
+    const initialFocusTurnId =
+      searchJumpTurnId ?? (unreadEntry?.active ? lastUnreadAnchorTurnId : savedFocusTurnId);
     const {
       initialWindowReady,
       items,
@@ -361,6 +369,7 @@ const SessionChatStreamImpl = forwardRef<SessionChatStreamHandle, SessionChatStr
         agentActivityShimmer={agentActivityShimmer}
         liveTurnActivity={liveTurnActivity}
         {...(historyLive ? { historyLive } : {})}
+        presenceLastOutputAt={presenceLastOutputAt}
         conversationFontSize={conversationFontSize}
         suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
         outlineOverlayRoot={outlineOverlayRoot}

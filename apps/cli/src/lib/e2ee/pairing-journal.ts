@@ -138,7 +138,7 @@ export const acquirePairingMutex = Effect.fnUntraced(function* (directory: strin
   yield* Effect.acquireRelease(
     sql(() => {
       try {
-        mutex.exec('BEGIN EXCLUSIVE');
+        mutex.exec('PRAGMA busy_timeout=500; BEGIN EXCLUSIVE');
       } catch (cause) {
         throw failure('busy', cause);
       }
@@ -647,8 +647,15 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       const preparations = yield* sql(
         () =>
           db
-            .prepare('SELECT context,material,admission FROM pairings WHERE material IS NOT NULL')
-            .all() as Array<{ context: string; material: string; admission: Uint8Array | null }>
+            .prepare(
+              'SELECT session,context,material,admission FROM pairings WHERE material IS NOT NULL'
+            )
+            .all() as Array<{
+            session: string;
+            context: string;
+            material: string;
+            admission: Uint8Array | null;
+          }>
       );
       const verified: Array<{
         prior: MachinePairingContext;
@@ -656,10 +663,23 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         admission: Uint8Array | null;
       }> = [];
       for (const original of preparations) {
-        const prior = yield* sql(() => context(ContextSchema.parse(JSON.parse(original.context))));
-        const retained = yield* sql(() => MaterialSchema.parse(JSON.parse(original.material)));
-        yield* verifyMaterial(prior, retained);
-        verified.push({ prior, material: retained, admission: original.admission });
+        const parsedRow = yield* Effect.result(
+          Effect.gen(function* () {
+            const prior = yield* sql(() =>
+              context(ContextSchema.parse(JSON.parse(original.context)))
+            );
+            const retained = yield* sql(() => MaterialSchema.parse(JSON.parse(original.material)));
+            yield* verifyMaterial(prior, retained);
+            return { prior, material: retained, admission: original.admission };
+          })
+        );
+        if (Result.isFailure(parsedRow)) {
+          if (original.session === expected.pairingSessionId) {
+            return yield* parsedRow.failure;
+          }
+          continue;
+        }
+        verified.push(parsedRow.success);
       }
       yield* sql(() => {
         const { row } = load(input);

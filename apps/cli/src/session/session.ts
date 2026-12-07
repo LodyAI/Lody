@@ -8,7 +8,15 @@ import { clearGitHubTokenEnv } from '@/lib/gh-token-env';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import { prependGhShimBinDirToPath } from '@/lib/gh-shim-script';
 import { applyRyugiHostsConfigEnv } from '@/lib/ryugi-host';
-import { ACPSessionId, getServerNow, MachineId, SessionId } from '@lody/shared';
+import {
+  ACPSessionId,
+  type AgentConfigCliType,
+  type AgentConfigId,
+  type AgentType,
+  getServerNow,
+  MachineId,
+  SessionId,
+} from '@lody/shared';
 import type { CreateAgentConfig, ISession, SessionMonitorRuntimeInfo } from './session-manager';
 import {
   SessionConfig,
@@ -347,16 +355,19 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     await this.sandbox.applyLimits(limits);
   }
 
-  async getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo> {
-    let accounting: SessionMonitorRuntimeInfo['accounting'];
+  async readResourceAccounting(): Promise<SessionMonitorRuntimeInfo['accounting']> {
     try {
-      accounting = await this.sandbox.readResourceAccounting();
+      return await this.sandbox.readResourceAccounting();
     } catch (error) {
-      accounting = {
+      return {
         kind: 'unavailable',
         reason: formatErrorMessage(error),
       };
     }
+  }
+
+  async getMonitorRuntimeInfo(): Promise<SessionMonitorRuntimeInfo> {
+    const accounting = await this.readResourceAccounting();
     return {
       sessionId: this.sessionId,
       parentSessionId: this.config.parentSessionId ?? null,
@@ -467,6 +478,18 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
         codexAuth: config.codexAuth,
         magpieGatewayUrl: config.magpieGatewayUrl,
       }),
+    };
+  }
+
+  getAgentIdentity(): {
+    agentConfigId?: AgentConfigId;
+    cliType: AgentConfigCliType;
+    agentType: AgentType;
+  } {
+    return {
+      ...(this.config.agentConfigId ? { agentConfigId: this.config.agentConfigId } : {}),
+      cliType: this.config.agentCliType,
+      agentType: this.config.agentType,
     };
   }
 

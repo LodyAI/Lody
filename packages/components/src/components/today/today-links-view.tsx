@@ -10,6 +10,7 @@ import {
   TODAY_EMBED_FRAME_ORIGINS,
   todayEmbedFrameSrc,
   type TodayEmbed,
+  type TodayLink,
 } from './today-links';
 
 const styles = stylex.create({
@@ -48,12 +49,20 @@ export function openTodayLink(href: string) {
  * Plain text of a static row with its links drawn. Each link is one `<a>` around the
  * same characters, so caret geometry counts it like text.
  */
-export function TodayLinkedText(props: { text: string; offset: number; full: string }) {
+export function TodayLinkedText(props: {
+  text: string;
+  offset: number;
+  full: string;
+  /** Precomputed `findTodayLinks(full)` shared across segments of one row. */
+  links?: readonly TodayLink[];
+}) {
   const { text, offset, full } = props;
+  const links = props.links ?? findTodayLinks(full);
+  if (links.length === 0) return text;
   const parts: ReactNode[] = [];
   let cursor = 0;
   // Links are found in the whole node text, so a mention always ends one.
-  for (const link of findTodayLinks(full)) {
+  for (const link of links) {
     const start = link.start - offset;
     const end = link.end - offset;
     if (end <= 0 || start >= text.length) continue;

@@ -5,7 +5,6 @@ import hpke from '../../e2ee-core/test/hpke-vector.json';
 import {
   Bytes,
   hashRecordBytes,
-  signLedgerSnapshot,
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
 } from '@lody/e2ee-core/protocol';
@@ -14,59 +13,59 @@ import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import {
   PersonalPairingOfferSchema,
   decodePersonalRequest,
-  encodePersonalInvitation,
-  decodePersonalInvitation,
+  verifyPersonalOffer,
   verifyPersonalRequest,
-  verifyPersonalApproval,
 } from '../src/pairing';
 import {
   MemberOfferSchema,
+  computeMemberJoinRequestMac,
+  generateMemberLinkSecret,
   memberOfferCheckpoint,
   memberCheckpointHolds,
   memberOfferWithGenesis,
   memberPairingOffer,
+  parseMemberLinkSecret,
   signMemberOffer,
+  verifyMemberJoinRequestMac,
   verifyMemberOffer,
 } from '../src/member';
 
 describe('shared desktop and portable personal pairing proofs', () => {
-  it('roundtrips the existing public invitation bytes and rejects a different independently pinned endorser/workspace', async () => {
+  it('validates personal pairing offers with optional paired checkpoint anchors', () => {
     const f = envelopeFixture();
-    const signed = await Effect.runPromise(
-      signLedgerSnapshot({ signer: f.owner.signer, ledger: f.ledger })
-    );
-    const receipt = {
-      workspaceId: 'workspace-A',
-      snapshot: signed.snapshot,
-      head: signed.head,
-      length: signed.length,
-      headSignature: signed.headSignature,
-      offset: 'opaque/native',
-    };
-    const encoded = encodePersonalInvitation(receipt);
-    expect(decodePersonalInvitation(encoded)).toEqual(receipt);
-    const offer = PersonalPairingOfferSchema.parse({
-      version: 1,
+    const baseOffer = {
+      version: 1 as const,
       workspaceId: 'workspace-A',
       genesisHash: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
       genesisRecordHex: Buffer.from(f.genesisRecord).toString('hex'),
       endorser: Buffer.from(f.owner.raw).toString('hex'),
       membershipId: '0a'.repeat(16),
       pairingSessionId: '11'.repeat(16),
+    };
+    const withoutCheckpoint = PersonalPairingOfferSchema.parse(baseOffer);
+    expect(Result.isSuccess(verifyPersonalOffer(withoutCheckpoint))).toBe(true);
+    const withCheckpoint = PersonalPairingOfferSchema.parse({
+      ...baseOffer,
+      checkpointPosition: 0,
+      checkpointHash: baseOffer.genesisHash,
     });
-    expect(Result.isSuccess(verifyPersonalApproval(offer, receipt))).toBe(true);
+    expect(Result.isSuccess(verifyPersonalOffer(withCheckpoint))).toBe(true);
     expect(
-      Result.isFailure(verifyPersonalApproval({ ...offer, workspaceId: 'other' }, receipt))
-    ).toBe(true);
+      PersonalPairingOfferSchema.safeParse({ ...baseOffer, checkpointPosition: 0 }).success
+    ).toBe(false);
     expect(
-      Result.isFailure(
-        verifyPersonalApproval(
-          { ...offer, endorser: Buffer.from(f.phone.raw).toString('hex') },
-          receipt
-        )
-      )
-    ).toBe(true);
-    expect(() => decodePersonalInvitation(encoded + '00')).toThrow();
+      PersonalPairingOfferSchema.safeParse({
+        ...baseOffer,
+        checkpointHash: baseOffer.genesisHash,
+      }).success
+    ).toBe(false);
+    expect(
+      PersonalPairingOfferSchema.safeParse({
+        ...baseOffer,
+        checkpointPosition: 1,
+        checkpointHash: baseOffer.genesisHash,
+      }).success
+    ).toBe(false);
     expect(() => decodePersonalRequest('00')).toThrow();
   });
   it('verifies possession and credential proofs for both protection disclosures without treating them as approval', async () => {
@@ -124,10 +123,21 @@ describe('shared desktop and portable personal pairing proofs', () => {
       { deviceId: hex(f.owner.deviceId.toBytes()) },
       { possessionEvidence: hex(proof.evidence).slice(0, -2) + '00' },
       { protection: 'file' },
+      { checkpointPosition: 0, checkpointHash: offer.genesisHash },
     ])
       expect(Result.isFailure(verifyPersonalRequest(offer, encode({ ...request, ...wrong })))).toBe(
         true
       );
+    const pinnedOffer = { ...offer, checkpointPosition: 0, checkpointHash: offer.genesisHash };
+    expect(Result.isFailure(verifyPersonalRequest(pinnedOffer, encode(request)))).toBe(true);
+    expect(
+      Result.isSuccess(
+        verifyPersonalRequest(
+          pinnedOffer,
+          encode({ ...request, checkpointPosition: 0, checkpointHash: offer.genesisHash })
+        )
+      )
+    ).toBe(true);
   });
 
   it('authenticates retained offer pins in the protected credential package, excluding only retry session identity', () => {
@@ -238,4 +248,46 @@ describe('member invitation v2 (formats-v1 §18.1)', () => {
     expect(memberCheckpointHolds(view, { ...signed, checkpointHash: other })).toBe(false);
     expect(memberCheckpointHolds(view, { ...signed, checkpointPosition: 258 })).toBe(false);
   }, 30_000);
+
+  it('computes and verifies domain-separated invitation-link requestMac in constant time', () => {
+    const linkSecret = generateMemberLinkSecret();
+    expect(linkSecret).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(parseMemberLinkSecret(linkSecret)?.byteLength).toBe(16);
+    expect(parseMemberLinkSecret('too-short')).toBeNull();
+    expect(parseMemberLinkSecret('A'.repeat(21) + 'B')).toBeNull();
+
+    const base = {
+      linkSecret,
+      workspaceId: 'workspace-A',
+      genesisHash: '11'.repeat(32),
+      token: '22'.repeat(32),
+      keyPackageHex: JSON.stringify({ version: 2, evidenceHex: 'aa'.repeat(32) }),
+    };
+    const requestMac = computeMemberJoinRequestMac(base);
+    expect(requestMac).toMatch(/^[0-9a-f]{64}$/);
+    expect(verifyMemberJoinRequestMac({ ...base, requestMac })).toBe(true);
+    expect(verifyMemberJoinRequestMac({ ...base, requestMac: undefined })).toBe(false);
+    expect(verifyMemberJoinRequestMac({ ...base, requestMac: '00'.repeat(32) })).toBe(false);
+    expect(
+      verifyMemberJoinRequestMac({
+        ...base,
+        keyPackageHex: JSON.stringify({ version: 2, evidenceHex: 'bb'.repeat(32) }),
+        requestMac,
+      })
+    ).toBe(false);
+    expect(verifyMemberJoinRequestMac({ ...base, token: '33'.repeat(32), requestMac })).toBe(false);
+    expect(verifyMemberJoinRequestMac({ ...base, workspaceId: 'workspace-B', requestMac })).toBe(
+      false
+    );
+    expect(verifyMemberJoinRequestMac({ ...base, genesisHash: '44'.repeat(32), requestMac })).toBe(
+      false
+    );
+    expect(
+      verifyMemberJoinRequestMac({
+        ...base,
+        linkSecret: generateMemberLinkSecret(),
+        requestMac,
+      })
+    ).toBe(false);
+  });
 });

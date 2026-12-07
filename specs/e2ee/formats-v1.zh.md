@@ -842,14 +842,14 @@ ClientCustodyAad = encodeDagCbor([
 
 ## 14. 执行意图 v2 与定时任务声明
 
-执行意图覆盖成员输入（`kind = 1`）、机器输入（`kind = 2`）与定时任务声明（`kind = 3`）。每条 v2 意图均携带 40 字节账本声明（`ledgerPosition(8) || ledgerHead(32)`）；定时任务声明携带签名当时的账本声明。
+执行意图覆盖成员输入（`kind = 1`）、机器输入（`kind = 2`）、定时任务声明（`kind = 3`）和加密 Roost 权限批复（`kind = 4`）。每条 v2 意图均携带 40 字节账本声明（`ledgerPosition(8) || ledgerHead(32)`）；定时任务声明携带签名当时的账本声明。
 
 ### 14.1 签名输入
 
 ```text
 ExecutionIntentV2SigningBytes =
   "lody-e2ee/execution-intent/v2\0"
-  || kind(u8: 1 | 2 | 3)
+  || kind(u8: 1 | 2 | 3 | 4)
   || genesis(32)
   || u16be(len(workspaceId))     || workspaceId(utf8, 0..1024)
   || u16be(len(targetMachineId)) || targetMachineId(utf8, 0..1024)
@@ -879,6 +879,9 @@ ExecutionIntentV2SigningBytes =
 - **`kind = 3`（`scheduleDeclaration`）：**
   - **签名主体字段：** `targetMachineId = definition.machineId`；`scope = definition.scheduleId`；`messageId = manualRunKey ? "manual:" + manualRunKey : "definition"`。
   - **`contentDigest`：** `SHA-256(utf8(canonicalJson({ definition: <已规范化的执行定义>, prompt: <字符串>, message?: <存在时包含> })))`。
+- **`kind = 4`（`permissionResponse`）：**
+  - **签名主体字段：** `targetMachineId` 为目标机器的 `machineId`（非空），`scope` 为 `sessionId`，`messageId` 为待审批的请求 ID。
+  - **`contentDigest`：** `SHA-256(utf8(canonicalJson({ v: 1, outcome, prompt })))`。`permissionResponseContent` 负责规范化，绑定工具提示与选项，并从批复中移除内嵌签名。
 
 *（测试向量要求：独立跨实现向量从**已规范化**的意图对象出发，验证规范 JSON 序列化、`contentDigest` 与 ECDSA-P384 签名，并覆盖键序边界 `"2"` 在 `"10"` 前、`"01"` 在数组索引后、`"4294967294"` 与 `"4294967295"`，以及 ECMAScript 数字舍入 `1000000000000000128` → `1000000000000000100`。）*
 
@@ -887,7 +890,7 @@ ExecutionIntentV2SigningBytes =
 ```text
 ExecutionIntentRecordV2 (170 B) =
   version(u8 = 2)
-  || kind(u8: 1 | 2 | 3)
+  || kind(u8: 1 | 2 | 3 | 4)
   || signerDeviceId(32)
   || ledgerPosition(u64be)
   || ledgerHead(32)
@@ -1169,7 +1172,7 @@ PairingApprovalRowV2 = [
 
 ### 19.3 会话分享投递 v2
 
-- **公钥**：`2,432` 位小写 hex（`1,216 B` X-Wing 公钥），过渡期内与 RSA-2048 SPKI 公钥并列发送。双公钥分享请求以及托管端签发的自动化和预览请求中的 v2 `responseKey`，均须等托管端支持 v2 后才开始发送；在客户端由 `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2` 控制（当前默认关闭，关闭时分享请求只发 RSA，托管端签发的自动化与预览请求继续使用 v1 `responseKey`）。
+- **公钥**：`2,432` 位小写 hex（`1,216 B` X-Wing 公钥），过渡期内与 RSA-2048 SPKI 公钥并列发送。双公钥分享请求以及托管端签发的自动化和预览请求中的 v2 `responseKey` 在客户端由 `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2` 控制（托管端支持 v2 上线后默认开启；未宣告 `rpcSecretV2` 的旧机器与旧客户端分享投递继续回退到 v1）。
 - **信封**（JSON）：
   ```json
   {

@@ -1,10 +1,88 @@
 import { expect, type Locator, type Page } from '@playwright/test';
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
 export class ReviewPage {
   private readonly sidePanel: Locator;
 
   constructor(private readonly page: Page) {
     this.sidePanel = page.locator('[data-lody-session-tab-region="side-panel"]');
+  }
+
+  async openFilesPanel(): Promise<void> {
+    const showSidebar = this.page.getByRole('button', { name: /^(Show sidebar|显示侧边栏)$/u });
+    if (await showSidebar.isVisible()) {
+      await showSidebar.click();
+      await this.waitForSidebarState(false);
+    }
+
+    const existingTab = this.filesTabs().first();
+    if ((await existingTab.count()) > 0) {
+      await existingTab.click();
+    } else {
+      const emptyStateButton = this.sidePanel.getByRole('button', {
+        name: /^(Files|文件)$/iu,
+      });
+      if (await emptyStateButton.isVisible()) {
+        await emptyStateButton.click();
+      } else {
+        await this.sidePanel.getByRole('button', { name: /^(Add panel|添加面板)$/u }).click();
+        await this.page.getByRole('menuitem', { name: /^(Files|文件)$/iu }).click();
+      }
+    }
+
+    await expect(this.activeSidePanelTab()).toContainText(/^(Files|文件)$/iu);
+    await expect(this.sidePanel.getByRole('tree')).toBeVisible({ timeout: 60_000 });
+  }
+
+  async openFileFromTree(folders: readonly string[], fileName: string): Promise<void> {
+    const tree = this.sidePanel.getByRole('tree');
+    for (const folder of folders) {
+      const folderRow = tree
+        .locator('[role="treeitem"]')
+        .filter({ hasText: new RegExp(`^${escapeRegExp(folder)}$`, 'u') })
+        .first();
+      await expect(folderRow).toBeVisible({ timeout: 30_000 });
+      if ((await folderRow.getAttribute('aria-expanded')) !== 'true') {
+        await folderRow.click();
+      }
+      await expect(folderRow).toHaveAttribute('aria-expanded', 'true');
+    }
+
+    const fileRow = tree
+      .locator('[role="treeitem"]')
+      .filter({ hasText: new RegExp(`^${escapeRegExp(fileName)}$`, 'u') })
+      .first();
+    await expect(fileRow).toBeVisible({ timeout: 30_000 });
+    await fileRow.click();
+
+    await expect(this.activeSidePanelTab()).toContainText(fileName, { timeout: 30_000 });
+  }
+
+  async closeActiveFileTab(fileName: string): Promise<void> {
+    const activeTab = this.activeSidePanelTab();
+    await expect(activeTab).toContainText(fileName);
+    await activeTab
+      .getByRole('button', {
+        name: new RegExp(
+          `^(Close ${escapeRegExp(fileName)}|关闭\\s*${escapeRegExp(fileName)})$`,
+          'iu'
+        ),
+      })
+      .click();
+  }
+
+  async closeFilesPanel(): Promise<void> {
+    const filesTab = this.filesTabs().first();
+    if ((await filesTab.count()) === 0) return;
+    await filesTab.click();
+    await expect(this.activeSidePanelTab()).toContainText(/^(Files|文件)$/iu);
+    await this.activeSidePanelTab()
+      .getByRole('button', { name: /^(Close Files|关闭\s*文件)$/iu })
+      .click();
+    await expect(this.filesTabs()).toHaveCount(0);
   }
 
   async openChangesPanel(expectedPaths: readonly string[]): Promise<void> {
@@ -40,11 +118,35 @@ export class ReviewPage {
     await this.changeRow(path).click();
     await expect(this.activeSidePanelTab()).toContainText(/^(All Changes|全部变更)$/iu);
 
-    const readyDiffs = this.sidePanel.locator('[data-section-id="diff-viewer"]');
-    await expect(readyDiffs).toHaveCount(expectedPaths.length, { timeout: 60_000 });
-    const focusedCard = readyDiffs.filter({ has: this.page.getByTitle(path, { exact: true }) });
-    await expect(focusedCard).toHaveCount(1);
+    const diffBlocks = this.sidePanel.locator('[data-diff-path]');
+    await expect(diffBlocks).toHaveCount(expectedPaths.length, { timeout: 60_000 });
+    const focusedCard = this.diffBlock(path).locator('[data-section-id="diff-viewer"]');
+    await expect(focusedCard).toHaveCount(1, { timeout: 60_000 });
     await expect(focusedCard).toBeInViewport();
+    await expect(focusedCard.locator('[aria-expanded]').first()).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    );
+    for (const otherPath of expectedPaths) {
+      if (otherPath === path) continue;
+      await expect(this.diffBlock(otherPath).locator('[aria-expanded]').first()).toHaveAttribute(
+        'aria-expanded',
+        'false'
+      );
+    }
+  }
+
+  async expandCollapsedDiffCard(path: string): Promise<void> {
+    const block = this.diffBlock(path);
+    const trigger = block.locator('[aria-expanded]').first();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await block.getByTitle(path, { exact: true }).click();
+    const viewer = block.locator('[data-section-id="diff-viewer"]');
+    await expect(viewer).toHaveCount(1, { timeout: 60_000 });
+    await expect(viewer.locator('[aria-expanded]').first()).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    );
   }
 
   async hide(): Promise<void> {
@@ -91,6 +193,14 @@ export class ReviewPage {
 
   private allChangesTabs(): Locator {
     return this.sidePanel.locator('[role="tab"]').filter({ hasText: /^(All Changes|全部变更)$/iu });
+  }
+
+  private filesTabs(): Locator {
+    return this.sidePanel.locator('[role="tab"]').filter({ hasText: /^(Files|文件)$/iu });
+  }
+
+  private diffBlock(path: string): Locator {
+    return this.sidePanel.locator(`[data-diff-path=${JSON.stringify(path)}]`);
   }
 
   private activeSidePanelTab(): Locator {

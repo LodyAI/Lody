@@ -1184,6 +1184,7 @@ void test('remote commands use workspace custody and never create an account con
           client: {
             machineBegin: ({ workspaceId, offer }) =>
               Effect.sync(() => {
+                assert.equal(offer.claimSecret, undefined)
                 sessions.set(workspaceId, {
                   pairingSessionId: offer.pairingSessionId,
                   status: 'pending',
@@ -1235,6 +1236,7 @@ void test('remote commands use workspace custody and never create an account con
     )
     assert.equal(offer.approverDeviceId, expected.deviceId)
     assert.equal(offer.genesisHash, expected.creation.genesisHashHex)
+    assert.match(offer.claimSecret, /^[0-9a-f]{64}$/)
     await assert.rejects(
       ipcBridge.invoke(
         'e2ee.approveRemoteMachinePairing',
@@ -1257,6 +1259,39 @@ void test('remote commands use workspace custody and never create an account con
         )
       ).status,
       'pending'
+    )
+    sessions.set(workspaceId, {
+      ...sessions.get(workspaceId),
+      status: 'claimed',
+      material: {
+        ok: true,
+        version: 2,
+        type: 'prepare',
+        machineId: 'machine-mitm',
+        pairingSessionId: offer.pairingSessionId,
+        deviceId: '11'.repeat(32),
+        possessionEvidenceHex: '22'.repeat(64),
+        credentialHash: '33'.repeat(32),
+        bindingSignature: '44'.repeat(96),
+        protection: 'file'
+      },
+      claimMac: '00'.repeat(32)
+    })
+    const unverified = await ipcBridge.invoke(
+      'e2ee.inspectRemoteMachinePairing',
+      workspaceId,
+      offer.pairingSessionId
+    )
+    assert.equal(unverified.macVerified, false)
+    assert.equal(unverified.summary, null)
+    await assert.rejects(
+      ipcBridge.invoke(
+        'e2ee.approveRemoteMachinePairing',
+        workspaceId,
+        offer.pairingSessionId,
+        Array(8).fill('00000000').join(' ')
+      ),
+      /e2ee_pairing_mac_invalid/
     )
     assert.equal(
       (
@@ -1369,28 +1404,26 @@ void test('a background reader closes only the namespace returned by its own ope
   await assert.rejects(f.ipc.open('team', undefined, 'A'), /e2ee_account_mismatch/)
 })
 
-for (const publish of [true, false])
-  void test(`personal approval publishes before a blocked key round; publication succeeds: ${publish}`, async () => {
-    const f = await personalApprovalFixture({ publish })
-    const approval = f.ipc.approvePersonalJoin('team', f.session)
-    try {
-      await f.keyEntered.promise
-      // The old full-refresh sequence reaches this gate before it can publish.
-      assert.equal(f.publicationAttempted(), true)
-      assert.equal(f.published(), publish)
-      assert.deepEqual(plain(await approval), { admitted: true, invitationPublished: publish })
-      assert.equal(keyDeliveryState(f, personalApprovalRequest).state, 'delivering')
-      // Closing the approving window cannot abandon a committed device's delivery.
-      f.owner().readers.get('team').delete(1)
-      assert.deepEqual(f.closed, [])
-    } finally {
-      f.keyGate.resolve()
-      await approval.catch(() => {})
-      await f.ipc.keyDeliveryIdle('A', 'team')
-    }
-    assert.equal(keyDeliveryState(f, personalApprovalRequest).state, 'delivered')
-    assert.deepEqual(f.closed, ['original-A'])
-  })
+void test('personal approval admits without snapshot publication and does not block on key round', async () => {
+  const f = await personalApprovalFixture({ publish: true })
+  const approval = f.ipc.approvePersonalJoin('team', f.session)
+  try {
+    await f.keyEntered.promise
+    assert.equal(f.publicationAttempted(), false)
+    assert.equal(f.published(), false)
+    assert.deepEqual(plain(await approval), { admitted: true, invitationPublished: false })
+    assert.equal(keyDeliveryState(f, personalApprovalRequest).state, 'delivering')
+    // Closing the approving window cannot abandon a committed device's delivery.
+    f.owner().readers.get('team').delete(1)
+    assert.deepEqual(f.closed, [])
+  } finally {
+    f.keyGate.resolve()
+    await approval.catch(() => {})
+    await f.ipc.keyDeliveryIdle('A', 'team')
+  }
+  assert.equal(keyDeliveryState(f, personalApprovalRequest).state, 'delivered')
+  assert.deepEqual(f.closed, ['original-A'])
+})
 
 void test('personal approval cannot publish or start delivery before ledger confirmation', async () => {
   const f = await personalApprovalFixture({ confirmed: false })
@@ -1404,26 +1437,22 @@ void test('personal approval cannot publish or start delivery before ledger conf
   }
 })
 
-void test('a late personal invitation publication cannot restart delivery after workspace reset', async () => {
-  const publication = { entered: deferredMember(), release: deferredMember() }
-  const f = await personalApprovalFixture({ publication })
+void test('workspace reset drains in-flight personal key delivery without restarting it', async () => {
+  const f = await personalApprovalFixture()
   const approval = f.ipc.approvePersonalJoin('team', f.session)
   let delivery
   try {
-    await publication.entered.promise
     await f.keyEntered.promise
+    assert.deepEqual(plain(await approval), { admitted: true, invitationPublished: false })
     delivery = f.ipc.keyDeliveryIdle('A', 'team')
     await f.ipc
       .resetIdentity({ workspaceId: 'team', resetId: randomUUID(), confirm: true })
       .catch(() => {})
     f.keyGate.resolve()
     await delivery
-    publication.release.resolve()
-    await assert.rejects(approval, /e2ee_account_mismatch/)
     assert.equal(f.ipc.keyDelivery.slots.has('A\nteam'), false)
   } finally {
     f.keyGate.resolve()
-    publication.release.resolve()
     await approval.catch(() => {})
     await delivery
   }
@@ -1518,7 +1547,7 @@ for (const resetScope of ['workspace', 'account'])
         assert.ok(result.error)
         assert.equal(f.ipc.keyDelivery.slots.has('A\nother'), false)
       } else {
-        assert.deepEqual(plain(result.value), { admitted: true, invitationPublished: true })
+        assert.deepEqual(plain(result.value), { admitted: true, invitationPublished: false })
         await f.keyEntered.promise
         f.keyGate.resolve()
         await f.ipc.keyDeliveryIdle('A', 'other')
@@ -1557,7 +1586,7 @@ void test('a control-only personal approver receives its missing current key bef
   try {
     assert.deepEqual(plain(await f.ipc.approvePersonalJoin('team', f.session)), {
       admitted: true,
-      invitationPublished: true
+      invitationPublished: false
     })
     await Promise.race([received.promise, f.ipc.keyDeliveryIdle('A', 'team')])
     assert.equal(receiving, true)
@@ -1589,7 +1618,7 @@ void test('personal key failures keep admission, exhaust bounded backoff, and ac
   f.ipc.keyDeliveryNow = () => now
   assert.deepEqual(plain(await f.ipc.approvePersonalJoin('team', f.session)), {
     admitted: true,
-    invitationPublished: true
+    invitationPublished: false
   })
   for (let retry = 0; retry <= 8; retry++) {
     await f.ipc.keyDeliveryIdle('A', 'team')
@@ -1624,7 +1653,7 @@ for (const Terminal of [E2eeDeviceRevokedError, E2eeMemberRemovedError])
     f.ipc.keyDeliveryTimers = clock.timers
     assert.deepEqual(plain(await f.ipc.approvePersonalJoin('team', f.session)), {
       admitted: true,
-      invitationPublished: true
+      invitationPublished: false
     })
     await f.ipc.keyDeliveryIdle('A', 'team')
     assert.equal(f.ipc.keyDelivery.slots.has('A\nteam'), false)

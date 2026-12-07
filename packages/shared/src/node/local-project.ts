@@ -262,10 +262,10 @@ function resolveCommitAtRefImpl(
     // `rev-parse --verify` accepts revision expressions such as `foo~0`; branch
     // selectors must resolve one exact ref so a failed lookup cannot mutate the
     // registered repository before reporting branch-not-found.
-    const exists = yield* runGitCommandImpl(rootPath, ['show-ref', '--verify', '--quiet', refName]);
-    yield* checkGitStatus(exists, 'Failed to inspect git ref', [0, 1]);
-    if (exists.status === 1) return null;
     const result = yield* runGitCommandImpl(rootPath, ['show-ref', '--verify', '--hash', refName]);
+    if (result.status === 1 || (result.status === 128 && /not a valid ref/i.test(result.stderr))) {
+      return null;
+    }
     yield* checkGitStatus(result, 'Failed to resolve git ref');
     const commitHash = result.stdout.trim();
     return commitHash || null;

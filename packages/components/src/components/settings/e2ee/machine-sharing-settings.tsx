@@ -249,10 +249,13 @@ export function MachineForkConflictBanner({
 }) {
   const [targetMachineDeviceId, setTargetMachineDeviceId] = useState<string>('');
   const [conflicts, setConflicts] = useState<readonly ForkConflictItem[]>([]);
+  const [loading, setLoading] = useState(false);
   const [resolving, setResolving] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const loadConflicts = useCallback(async () => {
     if (!workspaceRuntime?.requestMachineListForkConflicts) return;
+    setLoading(true);
     try {
       const response = await workspaceRuntime.requestMachineListForkConflicts(machineId);
       if (
@@ -262,10 +265,23 @@ export function MachineForkConflictBanner({
       ) {
         setTargetMachineDeviceId(response.result.targetMachineDeviceId);
         setConflicts(response.result.conflicts);
+        setLoadError(null);
         setError(null);
+      } else if (!response.ok) {
+        if ('code' in response && response.code === 'e2ee_machine_not_owned') {
+          setLoadError(null);
+          return;
+        }
+        setLoadError(
+          ('error' in response && typeof response.error === 'string' && response.error) ||
+            ('code' in response && typeof response.code === 'string' && response.code) ||
+            'Failed to load fork conflicts'
+        );
       }
-    } catch {
-      return;
+    } catch (cause) {
+      setLoadError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setLoading(false);
     }
   }, [machineId, workspaceRuntime]);
 
@@ -273,7 +289,28 @@ export function MachineForkConflictBanner({
     void loadConflicts();
   }, [loadConflicts]);
 
-  if (conflicts.length === 0) return null;
+  if (conflicts.length === 0 && !loadError) return null;
+
+  if (conflicts.length === 0 && loadError) {
+    return (
+      <Alert.Root tone="warning" data-testid="e2ee-machine-fork-conflict-error">
+        <Alert.Title>Unable to check machine fork conflicts</Alert.Title>
+        <Alert.Description>
+          <div>{loadError}</div>
+          <Button
+            variant="secondary"
+            disabled={loading}
+            data-testid="e2ee-machine-fork-retry"
+            onClick={() => {
+              void loadConflicts();
+            }}
+          >
+            {loading ? 'Retrying...' : 'Retry'}
+          </Button>
+        </Alert.Description>
+      </Alert.Root>
+    );
+  }
 
   const handleResolve = async () => {
     if (

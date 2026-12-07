@@ -4,7 +4,8 @@
 
 Discover archive/restore/delete from one ready Repo snapshot, never UI caches.
 Archive uses `collectSessionArchiveTargets`; restore/delete keep direct containment.
-Exact deletion bypasses discovery: [relations](../../specs/session-relations.md).
+Exact deletion bypasses discovery: [relations](../../specs/session-relations.md),
+[parent/unread contracts](src/AGENTS.md#session-relations-and-unread).
 
 Snapshot compression is available only through `@lody/shared/streams-snapshot-codec`. Keep its runtime imports out of the shared root so Convex isolate bundles can use protocol helpers without loading Node compression dependencies.
 
@@ -77,6 +78,7 @@ Cloud auth callbacks reject credential failures; undefined permits anonymous tra
   exists and no storage schema or write validation depends on it.
 - Subagent events must preserve run identity and root ownership.
 - External host inputs carry `kind: "external"` `author` metadata on queue and history rows.
+- `src/session-agent-switch.ts` is the sole authority for agent identity comparison and switch boundaries (hydrated `agent_switched` notices and unhydrated `agent-switched:<turnId>` rows); `replay-prompt-builder.ts` produces bounded cross-provider replays (stripping thoughts and raw tool output without prose secret redaction), automatically downgrades `resume` replay when history crosses an `agent_switched` boundary, and `sessionAgentSwitch` in `MachineMeta.protocolCapabilities` gates per-turn `agentConfigId`.
 
 Missing-history acknowledgements are exact-ID receipts; only the serialized host watcher adds them. `isMissingHistoryUserTurn`
 reads the retained map and legacy scalar; new activation must not clear old acknowledgements.

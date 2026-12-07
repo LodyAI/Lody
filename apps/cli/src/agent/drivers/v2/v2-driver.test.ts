@@ -53,9 +53,14 @@ import {
 import {
   createProtocolVersionCacheStore,
   negotiateWireDriverOnStream,
+  withStandaloneNegotiatedConnection,
 } from '../negotiate-connection';
-import { mapV2SessionNotification } from './v2-event-mapper';
-import { projectEntityTransitionsToLegacyNotifications } from './v2-legacy-compat';
+import { assembleV2SessionPorts } from './v2-driver';
+import { mapV2NegotiatedCapabilities, mapV2SessionNotification } from './v2-event-mapper';
+import {
+  projectEntityTransitionsToLegacyNotifications,
+  toLegacyRequestPermission,
+} from './v2-legacy-compat';
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -794,6 +799,73 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
     );
   });
 
+  it.each([
+    { detail: 'Keyed prompts are not supported', retriesWithoutKey: true },
+    { detail: 'Invalid prompt content', retriesWithoutKey: false },
+    { detail: 'Connection closed before a receipt', retriesWithoutKey: false, disconnect: true },
+  ])(
+    'only resends before insertion when the peer rejects keyed prompts ($detail)',
+    async ({ detail, retriesWithoutKey, disconnect }) => {
+      const sessionId = asAgentWireSessionId('prompt-session');
+      const prompt = [{ type: 'text' as const, text: 'Inspect the current status' }];
+      const meta = { 'example.test/context': 'preserve this metadata' };
+      const received: v2.PromptRequest[] = [];
+      let closeConnection: (() => void) | undefined;
+      const agent = v2
+        .agent({ name: 'prompt-peer', version: '1.0.0' })
+        .onRequest(v2.methods.agent.initialize, async () => ({
+          protocolVersion: 2,
+          info: { name: 'prompt-peer', version: '1.0.0' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2.methods.agent.session.prompt, async ({ params }) => {
+          received.push(params);
+          if (disconnect) closeConnection?.();
+          if (params.idempotencyKey !== undefined) throw v2.RequestError.invalidParams(detail);
+          return { messageId: 'accepted-message' };
+        });
+
+      const { clientStream, agentStream } = createDuplexStreams();
+      const agentConn = agent.connect(agentStream);
+      try {
+        await withStandaloneNegotiatedConnection(clientStream, 'lody-test', async (handshake) => {
+          if (handshake.protocolVersion !== 2) throw new Error('Expected ACP v2');
+          closeConnection = () => handshake.connection.close(new Error('Transport interrupted'));
+          const lodyCapabilities = {};
+          const ports = assembleV2SessionPorts({
+            connection: handshake.connection,
+            capabilities: mapV2NegotiatedCapabilities({
+              initResponse: handshake.initResponse,
+              lodyCapabilities,
+            }),
+            lodyCapabilities,
+          });
+          const outcome = await ports.submitPrompt({
+            sessionId,
+            content: prompt,
+            idempotencyKey: 'submission-key',
+            deliveryIntent: 'prompt',
+            meta,
+          });
+          const request = { sessionId, prompt, _meta: meta };
+          if (retriesWithoutKey) {
+            expect(outcome).toEqual({ status: 'inserted', messageId: 'accepted-message' });
+            expect(received).toEqual([{ ...request, idempotencyKey: 'submission-key' }, request]);
+          } else {
+            expect(outcome).toMatchObject(
+              disconnect
+                ? { status: 'transport_ambiguous' }
+                : { status: 'rejected_before_insert', code: -32602 }
+            );
+            expect(received).toEqual([{ ...request, idempotencyKey: 'submission-key' }]);
+          }
+        });
+      } finally {
+        agentConn.close();
+      }
+    }
+  );
+
   it('bridges V2 mcp/message requests and SSE notifications out-of-process to lody-mcp-http-host and enforces session admission', async () => {
     const observedHeaders: Record<string, string | string[] | undefined>[] = [];
     const httpHost = http.createServer((req, res) => {
@@ -1483,5 +1555,228 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
         ).rejects.toThrow(/ACP_MODE_SWITCH_UNSUPPORTED/);
       }
     );
+  });
+
+  it('sends _meta.lody.sessionConfig alongside ordered V2 configOptions on new/resume/fork and splits legacy Codex model[effort]', async () => {
+    const seenResumes: v2.ResumeSessionRequest[] = [];
+    const seenSetConfigs: v2.SetSessionConfigOptionRequest[] = [];
+    let currentModel = 'gpt-6.2-sol';
+    let currentEffort = 'medium';
+
+    const buildOptions = (): v2.SessionConfigOption[] => [
+      {
+        configId: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: currentModel,
+        options: [
+          { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+          { value: 'gpt-6.2-astra', name: '6.2 Astra' },
+        ],
+      },
+      {
+        configId: 'reasoning_effort',
+        name: 'Reasoning effort',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: currentEffort,
+        options:
+          currentModel === 'gpt-6.2-astra'
+            ? [
+                { value: 'medium', name: 'Medium' },
+                { value: 'xhigh', name: 'XHigh' },
+              ]
+            : [{ value: 'medium', name: 'Medium' }],
+      },
+      {
+        configId: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: 'agent-full-access',
+        options: [
+          { value: 'agent', name: 'Agent' },
+          { value: 'agent-full-access', name: 'Agent (full access)' },
+        ],
+      },
+    ];
+
+    const codexV2Agent = v2
+      .agent({ name: 'codex-acp', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'codex-acp', title: 'Codex', version: '2.0.0' },
+        capabilities: { session: { options: {}, fork: {} } },
+      }))
+      .onRequest(v2.methods.agent.session.options, async () => ({
+        configOptions: buildOptions(),
+        _meta: {
+          lody: {
+            modelCapabilities: {
+              version: 1,
+              models: {
+                'gpt-6.2-sol': { effortValues: ['medium'], fastMode: false },
+                'gpt-6.2-astra': { effortValues: ['medium', 'xhigh'], fastMode: true },
+              },
+            },
+          },
+        },
+      }))
+      .onRequest(v2.methods.agent.session.resume, async ({ params }) => {
+        seenResumes.push(params);
+        for (const entry of params.configOptions ?? []) {
+          if (entry.configId === 'model' && entry.type === 'id') currentModel = entry.value;
+          if (entry.configId === 'reasoning_effort' && entry.type === 'id') {
+            currentEffort = entry.value;
+          }
+        }
+        return { configOptions: buildOptions() };
+      })
+      .onRequest(v2.methods.agent.session.setConfigOption, async ({ params }) => {
+        seenSetConfigs.push(params);
+        if (params.configId === 'model' && params.type === 'id') currentModel = params.value;
+        if (params.configId === 'reasoning_effort' && params.type === 'id') {
+          currentEffort = params.value;
+        }
+        return { configOptions: buildOptions() };
+      })
+      .onRequest(v2.methods.agent.session.prompt, async () => ({ messageId: 'm-1' }))
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    // 1. Options probe forwards _meta.lody.modelCapabilities and backfills modes + modelReasoningEfforts.
+    await withTestClient(
+      codexV2Agent,
+      {
+        sessionId: 'lody-codex-v2-probe' as SessionId,
+        agentConfig: { cliType: 'builtin', agentType: 'codex' },
+        probeOptionsOnly: true,
+      },
+      async ({ client, clientStream }) => {
+        const probeRes = await client.startSession(clientStream, '/workspace');
+        const normalized = normalizeAcpSessionCapabilities(probeRes, {
+          agent: { cliType: 'builtin', agentType: 'codex' },
+        });
+        expect(normalized.modes).toEqual([
+          { id: 'agent', name: 'Agent', description: undefined },
+          { id: 'agent-full-access', name: 'Agent (full access)', description: undefined },
+        ]);
+        expect(normalized.modelCapabilities).toEqual({
+          'gpt-6.2-sol': { effortValues: ['medium'], fastMode: false },
+          'gpt-6.2-astra': { effortValues: ['medium', 'xhigh'], fastMode: true },
+        });
+        expect(normalized.modelReasoningEfforts).toEqual({
+          'gpt-6.2-sol': ['medium'],
+          'gpt-6.2-astra': ['medium', 'xhigh'],
+        });
+      }
+    );
+
+    // 2. Resume sends _meta.lody.sessionConfig even with session.options advertised,
+    // orders mode/model before reasoning_effort, and splits legacy model[effort] ids.
+    await withTestClient(
+      codexV2Agent,
+      {
+        sessionId: 'lody-codex-v2-resume' as SessionId,
+        agentConfig: { cliType: 'builtin', agentType: 'codex' },
+        modelId: 'gpt-6.2-astra[xhigh]',
+        configOptionValues: {
+          'fast-mode': true,
+          mode: 'agent-full-access',
+        },
+      },
+      async ({ client, clientStream }) => {
+        await client.startSession(clientStream, '/workspace', 'codex-thread-1' as ACPSessionId);
+        expect(seenResumes).toHaveLength(1);
+        const req = seenResumes[0]!;
+        expect(req._meta).toMatchObject({
+          lody: {
+            sessionConfig: {
+              version: 1,
+              modelId: 'gpt-6.2-astra[xhigh]',
+            },
+          },
+          'ai.lody/session_config': {
+            version: 1,
+            modelId: 'gpt-6.2-astra[xhigh]',
+          },
+        });
+        expect(req.configOptions?.map((opt) => opt.configId)).toEqual([
+          'mode',
+          'model',
+          'fast-mode',
+          'reasoning_effort',
+        ]);
+        expect(req.configOptions).toContainEqual({
+          configId: 'model',
+          type: 'id',
+          value: 'gpt-6.2-astra',
+        });
+        expect(req.configOptions).toContainEqual({
+          configId: 'reasoning_effort',
+          type: 'id',
+          value: 'xhigh',
+        });
+
+        await client.unstable_setSessionModel(
+          'codex-thread-1' as ACPSessionId,
+          'gpt-6.2-sol[medium]'
+        );
+        expect(seenSetConfigs).toEqual([
+          { sessionId: 'codex-thread-1', configId: 'model', type: 'id', value: 'gpt-6.2-sol' },
+          {
+            sessionId: 'codex-thread-1',
+            configId: 'reasoning_effort',
+            type: 'id',
+            value: 'medium',
+          },
+        ]);
+      }
+    );
+  });
+
+  it('preserves V2 request_permission toolCall content, locations, and tool name in legacy projection', () => {
+    const legacy = toLegacyRequestPermission('req-perm-1', {
+      sessionId: 'v2-sess',
+      title: 'Edit file',
+      subject: {
+        type: 'tool_call',
+        toolCall: {
+          toolCallId: 'tc-edit-1',
+          name: 'Edit',
+          kind: 'edit',
+          status: 'pending',
+          locations: [{ path: '/repo/src/app.ts', line: 42 }],
+          content: [
+            {
+              type: 'diff',
+              changes: [{ operation: 'modify', path: '/repo/src/app.ts' }],
+              patch: { text: '@@ -1 +1 @@\n-old\n+new\n' },
+            },
+          ],
+          rawInput: { file_path: '/repo/src/app.ts' },
+        },
+      },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    });
+
+    expect(legacy.toolCall).toMatchObject({
+      toolCallId: 'tc-edit-1',
+      title: 'Edit file',
+      kind: 'edit',
+      locations: [{ path: '/repo/src/app.ts', line: 42 }],
+      content: [
+        {
+          type: 'diff',
+          path: '/repo/src/app.ts',
+          oldText: '',
+          newText: '@@ -1 +1 @@\n-old\n+new\n',
+        },
+      ],
+      _meta: {
+        'ai.lody/tool_name': 'Edit',
+        lody: { toolName: 'Edit' },
+      },
+    });
   });
 });

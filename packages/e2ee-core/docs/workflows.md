@@ -238,8 +238,8 @@ retry and `resume` path.
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
 envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep
 their 32-item array limit. An endorsed snapshot has no fixed total size: the
-2 MiB of formats-v1 §7.2 limits each chunk. `verifyLedgerSnapshot`,
-`verifyWorkspaceInvitationSnapshot` and `decodeSnapshotV7` take the receiver's
+2 MiB of formats-v1 §7.2 limits each chunk. `verifyCheckpointJoin` and
+`decodeSnapshotV7` take the receiver's
 download `budget` (default: the bytes already held); a snapshot-origin `LedgerFeed`
 uses its `budget.maxBytes`; encoders accept an optional `budget`.
 
@@ -430,7 +430,7 @@ commitment, disposing its temporary material instead of returning a secret to a 
 `executionIntentBytes`, `signExecutionIntent` and `verifyExecutionIntent` sign what an
 encrypted input will run (formats-v1 §14). The bytes are UTF-8
 `lody-e2ee/execution-intent/v2` followed by a zero byte, then the kind (1 member input,
-2 machine input, 3 schedule declaration), the pinned genesis (32 bytes), four
+2 machine input, 3 schedule declaration, 4 permission response), the pinned genesis (32 bytes), four
 u16be-length-prefixed UTF-8 fields (workspace ID, target machine ID, scope, message ID,
 each at most 1,024 bytes), the 32-byte SHA-256 of the canonical content, and the signer's
 40-byte verified ledger claim (`ledgerPosition` u64be in `0..2^53-1` followed by the
