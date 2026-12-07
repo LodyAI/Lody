@@ -357,7 +357,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
     const cliRoot = fileURLToPath(new URL('../../cli/', import.meta.url))
     const stagedNodeModules = path.join(root, 'node_modules')
     const stagedSorbetDir = path.join(stagedNodeModules, '@sorbetai', 'acp')
-    stageSorbetRuntimePackage(cliRoot, stagedNodeModules)
+    await stageSorbetRuntimePackage(cliRoot, stagedNodeModules)
     installSorbetTargetBinaries(
       { platform: process.platform, arch: process.arch },
       { sorbetRoot: stagedSorbetDir, sourceRoot: cliRoot }
@@ -391,11 +391,16 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       fs.existsSync(path.join(stagedSorbetDir, 'node_modules', 'effect', 'dist', 'http-api')),
       false
     )
+    const distFiles = fs.readdirSync(path.join(stagedSorbetDir, 'dist'))
     assert.equal(
-      fs
-        .readdirSync(path.join(stagedSorbetDir, 'dist'))
-        .some((name) => name.startsWith('typescript-')),
+      distFiles.some((name) => name.startsWith('typescript-')),
       false
+    )
+    assert.deepEqual(
+      distFiles.filter((name) => name.startsWith('openai-responses-') && name.endsWith('.js'))
+        .length,
+      1,
+      'Expected a single openai-responses provider chunk (no peer-split duplicate pi-ai/openai)'
     )
     assert.ok(
       stagedFiles.length < 1000,
@@ -463,6 +468,27 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       assert.equal(typeof sorbetIndex.createSorbetAcpAgent, 'function');
       const ext = await import(${JSON.stringify(pathToFileURL(path.join(stagedSorbetDir, 'dist', 'extensions.js')).href)});
       assert.equal(ext.SORBET_CUSTOM_PROVIDERS_VERSION, 1);
+      const distDir = ${JSON.stringify(path.join(stagedSorbetDir, 'dist'))};
+      const distEntries = fs.readdirSync(distDir).filter((name) => name.endsWith('.js'));
+      const undiciChunks = [];
+      const hpaChunks = [];
+      for (const name of distEntries) {
+        const text = fs.readFileSync(distDir + '/' + name, 'utf8');
+        if (text.includes('as EnvHttpProxyAgent') && text.includes('as getGlobalDispatcher')) {
+          undiciChunks.push(name);
+        }
+        if (text.includes('as HttpsProxyAgent')) {
+          hpaChunks.push(name);
+        }
+      }
+      assert.ok(undiciChunks.length > 0, 'Expected wrapped undici dynamic-import chunk');
+      const undiciMod = await import(new URL(undiciChunks[0], ${JSON.stringify(pathToFileURL(path.join(stagedSorbetDir, 'dist', 'index.js')).href)}).href);
+      assert.equal(typeof undiciMod.EnvHttpProxyAgent, 'function');
+      assert.equal(typeof undiciMod.getGlobalDispatcher, 'function');
+      assert.equal(typeof undiciMod.setGlobalDispatcher, 'function');
+      assert.ok(hpaChunks.length > 0, 'Expected wrapped https-proxy-agent dynamic-import chunk');
+      const hpaMod = await import(new URL(hpaChunks[0], ${JSON.stringify(pathToFileURL(path.join(stagedSorbetDir, 'dist', 'index.js')).href)}).href);
+      assert.equal(typeof hpaMod.HttpsProxyAgent, 'function');
       console.log(JSON.stringify({ sandboxAvailable: deps.errors.length === 0, sandboxErrors: deps.errors }));
     `
     const moduleProbe = spawnSync(
@@ -490,7 +516,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
     const workDir = path.join(root, 'workspace')
     await mkdir(workDir, { recursive: true })
     if (sandboxAvailable) {
-      const runAcpSession = (args, sessionDataDir) =>
+      const runAcpSession = (args, sessionDataDir, extraEnv = {}) =>
         new Promise((resolve, reject) => {
           const child = spawn(process.execPath, [entry, ...args], {
             cwd: workDir,
@@ -501,7 +527,8 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
               SORBET_DATA_DIR: sessionDataDir,
               SORBET_OBSERVABILITY_RECORDING: 'false',
               SORBET_OBSERVABILITY_CONFIG: '',
-              NODE_PATH: ''
+              NODE_PATH: '',
+              ...extraEnv
             },
             stdio: ['pipe', 'pipe', 'pipe']
           })
@@ -586,9 +613,30 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
         true
       )
 
+      const standaloneProxy = await runAcpSession(
+        ['--standalone', '--no-session-title'],
+        path.join(root, 'data-proxy'),
+        {
+          HTTP_PROXY: 'http://127.0.0.1:7890',
+          HTTPS_PROXY: 'http://127.0.0.1:7890',
+          NO_PROXY: 'localhost,127.0.0.1'
+        }
+      )
+      assert.equal(standaloneProxy.init?.id, 1)
+      assert.equal(standaloneProxy.init?.result?.agentInfo?.name, 'sorbet-acp')
+      assert.equal(standaloneProxy.init?.result?.agentInfo?.version, sorbetPkg.version)
+      assert.ok(
+        typeof standaloneProxy.session?.result?.sessionId === 'string' &&
+          standaloneProxy.session.result.sessionId.length > 0
+      )
+
       const svcDataDir = path.join(root, 'data-service')
       try {
-        const service = await runAcpSession(['--no-session-title'], svcDataDir)
+        const service = await runAcpSession(['--no-session-title'], svcDataDir, {
+          HTTP_PROXY: 'http://127.0.0.1:7890',
+          HTTPS_PROXY: 'http://127.0.0.1:7890',
+          NO_PROXY: 'localhost,127.0.0.1'
+        })
         assert.equal(service.init?.result?.agentInfo?.name, 'sorbet-acp')
         assert.ok(
           typeof service.session?.result?.sessionId === 'string' &&
@@ -627,6 +675,9 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
             SORBET_DATA_DIR: dataDir,
             SORBET_OBSERVABILITY_RECORDING: 'false',
             SORBET_OBSERVABILITY_CONFIG: '',
+            HTTP_PROXY: 'http://127.0.0.1:7890',
+            HTTPS_PROXY: 'http://127.0.0.1:7890',
+            NO_PROXY: 'localhost,127.0.0.1',
             NODE_PATH: ''
           },
           input: '',
@@ -640,6 +691,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
         true,
         sandboxFailProbe.stderr
       )
+      assert.equal(/^\s*TypeError:/m.test(sandboxFailProbe.stderr), false, sandboxFailProbe.stderr)
     }
 
     for (const workerFile of ['isolate-worker.mjs', 'filesystem-worker.js', 'managed-worker.js']) {

@@ -60,6 +60,7 @@ test('cloud preserves flat workers, externals, WASM alias and separate adapter p
     '@napi-rs/keyring',
     '@loro-dev/roost-node',
     'better-sqlite3',
+    'loro-crdt',
     '@lydell/node-pty',
     '@sqlite.org/sqlite-wasm',
     'broadcast-channel',
@@ -67,11 +68,10 @@ test('cloud preserves flat workers, externals, WASM alias and separate adapter p
     'tinypool',
   ])
     assert.equal(built.build.rollupOptions.external(id), true, id);
-  const alias = built.resolve.alias.find(
+  const loroAlias = built.resolve.alias.find(
     (a) => a.find instanceof RegExp && a.find.test('loro-crdt')
   );
-  assert.equal(alias.replacement, 'loro-crdt/bundler');
-  assert.equal(alias.find.test('loro-crdt/bundler/foo'), false);
+  assert.equal(loroAlias, undefined);
   const output = built.build.rollupOptions.output;
   assert.equal(output.entryFileNames, '[name].js');
   assert.equal(output.chunkFileNames({ name: 'worker-owner' }), '[name]-[hash].js');
