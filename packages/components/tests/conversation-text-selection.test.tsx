@@ -579,3 +579,150 @@ it('delegates quoting to the Capacitor Android ActionMode bridge and hides the w
     else win.LodySelectionMenu = previousBridge;
   }
 });
+
+it('arms the native selection menu on pointerdown before long-press completes and clears on non-quoteable targets', async () => {
+  const win = window as Window & {
+    webkit?: {
+      messageHandlers?: {
+        lodySelectionMenu?: { postMessage: (msg: { active: boolean; label: string }) => void };
+      };
+    };
+  };
+  const previousWebkit = win.webkit;
+  const messages: Array<{ active: boolean; label: string }> = [];
+  win.webkit = {
+    messageHandlers: {
+      lodySelectionMenu: {
+        postMessage: (msg) => messages.push(msg),
+      },
+    },
+  };
+  const fixture = createQuoteSelectionFixture();
+  const textarea = document.createElement('textarea');
+  host.append(textarea);
+  const quoted: string[] = [];
+  try {
+    await act(async () =>
+      root.render(
+        <MessageQuoteAction
+          root={fixture.area}
+          enabled
+          onQuote={(text) => {
+            quoted.push(text);
+            return true;
+          }}
+        />
+      )
+    );
+
+    // Touch down inside quoteable text immediately arms the native menu before pointerup / rAF.
+    const paragraph = fixture.area.querySelector('p')!;
+    await act(async () => {
+      paragraph.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(messages.at(-1)).toEqual({ active: true, label: 'Quote' });
+
+    // Selection established while finger is still down syncs synchronously and can be quoted immediately.
+    await act(async () => {
+      fixture.selectPassage();
+      window.dispatchEvent(new CustomEvent('lody:selection-quote'));
+    });
+    expect(quoted).toEqual(['Selected passage for quoting']);
+    expect(messages.at(-1)).toEqual({ active: false, label: '' });
+
+    // Re-arming then tapping inside a textarea clears the native menu so composer edits never show Quote.
+    await act(async () => {
+      paragraph.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(messages.at(-1)).toEqual({ active: true, label: 'Quote' });
+    await act(async () => {
+      textarea.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(messages.at(-1)).toEqual({ active: false, label: '' });
+  } finally {
+    textarea.remove();
+    fixture.restore();
+    if (previousWebkit === undefined) delete win.webkit;
+    else win.webkit = previousWebkit;
+  }
+});
+
+it('prevents an inactive or unmounting MessageQuoteAction instance from clearing another active instance', async () => {
+  const win = window as Window & {
+    webkit?: {
+      messageHandlers?: {
+        lodySelectionMenu?: { postMessage: (msg: { active: boolean; label: string }) => void };
+      };
+    };
+  };
+  const previousWebkit = win.webkit;
+  const messages: Array<{ active: boolean; label: string }> = [];
+  win.webkit = {
+    messageHandlers: {
+      lodySelectionMenu: {
+        postMessage: (msg) => messages.push(msg),
+      },
+    },
+  };
+  const activeFixture = createQuoteSelectionFixture();
+  const inactiveArea = document.createElement('div');
+  host.append(inactiveArea);
+  const activeQuoted: string[] = [];
+  const inactiveQuoted: string[] = [];
+  try {
+    await act(async () =>
+      root.render(
+        <>
+          <MessageQuoteAction
+            root={activeFixture.area}
+            enabled
+            onQuote={(text) => {
+              activeQuoted.push(text);
+              return true;
+            }}
+          />
+          <MessageQuoteAction
+            root={inactiveArea}
+            enabled={false}
+            onQuote={(text) => {
+              inactiveQuoted.push(text);
+              return true;
+            }}
+          />
+        </>
+      )
+    );
+
+    await act(async () => {
+      activeFixture.selectPassage();
+    });
+    expect(messages.at(-1)).toEqual({ active: true, label: 'Quote' });
+    const countBeforeUnmount = messages.length;
+
+    // Unmounting the inactive instance must not publish active: false or disturb the active owner.
+    await act(async () =>
+      root.render(
+        <MessageQuoteAction
+          root={activeFixture.area}
+          enabled
+          onQuote={(text) => {
+            activeQuoted.push(text);
+            return true;
+          }}
+        />
+      )
+    );
+    expect(messages.length).toBe(countBeforeUnmount);
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('lody:selection-quote'));
+    });
+    expect(activeQuoted).toEqual(['Selected passage for quoting']);
+    expect(inactiveQuoted).toEqual([]);
+  } finally {
+    inactiveArea.remove();
+    activeFixture.restore();
+    if (previousWebkit === undefined) delete win.webkit;
+    else win.webkit = previousWebkit;
+  }
+});

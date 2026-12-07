@@ -1,9 +1,11 @@
 package ai.lody.android;
 
+import android.graphics.Rect;
 import android.os.Bundle;
 import android.view.ActionMode;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.view.View;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import com.getcapacitor.BridgeActivity;
@@ -37,15 +39,16 @@ public class MainActivity extends BridgeActivity {
             quoteMenuLabel = nextLabel;
             runOnUiThread(() -> {
                 ActionMode mode = activeActionMode.get();
-                if (mode != null && syncQuoteActionModeItem(mode)) {
+                if (mode != null) {
+                    // Re-runs wrapped onPrepareActionMode so Chromium rebuilds its menu
+                    // and our wrapper immediately re-inserts (or omits) the Quote item.
                     mode.invalidate();
                 }
             });
         }
     }
 
-    private boolean syncQuoteActionModeItem(ActionMode mode) {
-        Menu menu = mode.getMenu();
+    private boolean syncQuoteActionModeItem(Menu menu) {
         if (menu == null) return false;
         MenuItem existing = menu.findItem(QUOTE_MENU_ITEM_ID);
         if (!quoteMenuActive || quoteMenuLabel.isEmpty()) {
@@ -64,18 +67,97 @@ public class MainActivity extends BridgeActivity {
         }
         MenuItem item = menu.add(Menu.NONE, QUOTE_MENU_ITEM_ID, 0, quoteMenuLabel);
         item.setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
-        item.setOnMenuItemClickListener(clicked -> {
-            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
-            if (webView != null) {
-                webView.post(() -> webView.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('lody:selection-quote'))",
-                    null
-                ));
-            }
-            mode.finish();
-            return true;
-        });
         return true;
+    }
+
+    private void dispatchQuoteAndFinish(ActionMode mode) {
+        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+        if (webView == null) {
+            mode.finish();
+            return;
+        }
+        // Finish only after JS commits the quote so onDestroyActionMode cannot clear
+        // the selection before lody:selection-quote reads it.
+        webView.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('lody:selection-quote'))",
+            ignored -> mode.finish()
+        );
+    }
+
+    private ActionMode.Callback wrapActionModeCallback(ActionMode.Callback delegate) {
+        if (delegate == null) return null;
+        if (delegate instanceof ActionMode.Callback2) {
+            ActionMode.Callback2 delegate2 = (ActionMode.Callback2) delegate;
+            return new ActionMode.Callback2() {
+                @Override
+                public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+                    boolean created = delegate2.onCreateActionMode(mode, menu);
+                    if (created) syncQuoteActionModeItem(menu);
+                    return created;
+                }
+
+                @Override
+                public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+                    boolean prepared = delegate2.onPrepareActionMode(mode, menu);
+                    boolean synced = syncQuoteActionModeItem(menu);
+                    return prepared || synced;
+                }
+
+                @Override
+                public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+                    if (item != null && item.getItemId() == QUOTE_MENU_ITEM_ID) {
+                        dispatchQuoteAndFinish(mode);
+                        return true;
+                    }
+                    return delegate2.onActionItemClicked(mode, item);
+                }
+
+                @Override
+                public void onDestroyActionMode(ActionMode mode) {
+                    if (activeActionMode.get() == mode) {
+                        activeActionMode = new WeakReference<>(null);
+                    }
+                    delegate2.onDestroyActionMode(mode);
+                }
+
+                @Override
+                public void onGetContentRect(ActionMode mode, View view, Rect outRect) {
+                    delegate2.onGetContentRect(mode, view, outRect);
+                }
+            };
+        }
+        return new ActionMode.Callback() {
+            @Override
+            public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+                boolean created = delegate.onCreateActionMode(mode, menu);
+                if (created) syncQuoteActionModeItem(menu);
+                return created;
+            }
+
+            @Override
+            public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+                boolean prepared = delegate.onPrepareActionMode(mode, menu);
+                boolean synced = syncQuoteActionModeItem(menu);
+                return prepared || synced;
+            }
+
+            @Override
+            public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+                if (item != null && item.getItemId() == QUOTE_MENU_ITEM_ID) {
+                    dispatchQuoteAndFinish(mode);
+                    return true;
+                }
+                return delegate.onActionItemClicked(mode, item);
+            }
+
+            @Override
+            public void onDestroyActionMode(ActionMode mode) {
+                if (activeActionMode.get() == mode) {
+                    activeActionMode = new WeakReference<>(null);
+                }
+                delegate.onDestroyActionMode(mode);
+            }
+        };
     }
 
     @Override
@@ -98,11 +180,20 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public ActionMode onWindowStartingActionMode(ActionMode.Callback callback) {
+        return super.onWindowStartingActionMode(wrapActionModeCallback(callback));
+    }
+
+    @Override
+    public ActionMode onWindowStartingActionMode(ActionMode.Callback callback, int type) {
+        return super.onWindowStartingActionMode(wrapActionModeCallback(callback), type);
+    }
+
+    @Override
     public void onActionModeStarted(ActionMode mode) {
         super.onActionModeStarted(mode);
         if (mode == null) return;
         activeActionMode = new WeakReference<>(mode);
-        syncQuoteActionModeItem(mode);
     }
 
     @Override
