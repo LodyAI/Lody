@@ -1,18 +1,33 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { LoroDoc } from 'loro-crdt';
 import { Mirror } from 'loro-mirror';
 import {
   buildSessionTurnInputConfig,
   canonicalIntentJson,
+  canonicalizePermissionResponsePrompt,
   decodeE2eeIntentRecord,
   E2EE_INTENT_KIND,
   encodeE2eeIntentRecord,
+  extractPermissionResponsePrompt,
+  extractPermissionResponsePromptFromRequest,
+  findPermissionResponsePromptInEntries,
   isMemberSignableInput,
+  permissionResponseContent,
+  permissionResponseDigest,
+  permissionResponseSubject,
   scheduleDeclarationMessageId,
   sessionDocSchema,
+  stripPermissionOutcomeE2eeIntent,
   turnExecutionContent,
   turnExecutionDigest,
 } from '../src';
+import {
+  buildToolCallFromPermissionRequest,
+  mergeToolCallWithPermission,
+} from '../src/session-data/permission-request';
+import { applyRoostPermissionResponses } from '../src/session-data/roost-message-state';
 
 const config = buildSessionTurnInputConfig({
   inputBlocks: [{ type: 'text', text: 'Synthetic signed input' }],
@@ -102,15 +117,15 @@ describe('encrypted execution intent', () => {
     v1Version[0] = 1;
     const overMaxPos = Buffer.from(record, 'base64url');
     overMaxPos.writeBigUInt64BE(BigInt(Number.MAX_SAFE_INTEGER) + 1n, 34);
-    const kind4 = Buffer.from(record, 'base64url');
-    kind4[1] = 4;
+    const unknownKind = Buffer.from(record, 'base64url');
+    unknownKind[1] = 5;
     for (const bad of [
       record.slice(1),
       `C${record.slice(1)}`,
       v1Version.toString('base64url'),
       `${record.slice(0, 226)}B`,
       overMaxPos.toString('base64url'),
-      kind4.toString('base64url'),
+      unknownKind.toString('base64url'),
       'hex',
       null,
     ])
@@ -126,7 +141,7 @@ describe('encrypted execution intent', () => {
     ).toThrow('e2ee_intent_record_invalid');
     expect(() =>
       encodeE2eeIntentRecord({
-        kind: 4 as never,
+        kind: 5 as never,
         signerDeviceId: new Uint8Array(32),
         ledgerPosition: 0,
         ledgerHead: new Uint8Array(32),
@@ -259,5 +274,347 @@ describe('encrypted execution intent', () => {
     expect(turnExecutionContent({ inputConfig: configWithAgent })).toContain(
       '"agentConfigId":"cfg-claude-1"'
     );
+  });
+
+  it('cross-verifies the independent Python execution-intent-v2 test vector', () => {
+    const vector = JSON.parse(
+      readFileSync(
+        new URL('../../e2ee-core/test/execution-intent-v2-vector.json', import.meta.url),
+        'utf8'
+      )
+    ) as {
+      canonicalJsonCases: ReadonlyArray<{
+        name: string;
+        input: unknown;
+        canonicalJson: string;
+        sha256: string;
+      }>;
+      validCases: ReadonlyArray<{
+        name: string;
+        kind: 1 | 2 | 3 | 4;
+        signerDeviceId: string;
+        normalizedContent: unknown;
+        canonicalJson: string;
+        contentDigest: string;
+        ledgerPosition: number;
+        ledgerHead: string;
+        signature: string;
+        recordHex: string;
+        recordBase64url: string;
+      }>;
+      invalidCases: ReadonlyArray<{
+        name: string;
+        recordHex?: string;
+        recordBase64url?: string;
+      }>;
+    };
+
+    for (const c of vector.canonicalJsonCases) {
+      const canonical = canonicalIntentJson(c.input);
+      expect(canonical, c.name).toBe(c.canonicalJson);
+      expect(createHash('sha256').update(canonical, 'utf8').digest('hex'), c.name).toBe(c.sha256);
+    }
+
+    for (const c of vector.validCases) {
+      const canonical = canonicalIntentJson(c.normalizedContent);
+      expect(canonical, c.name).toBe(c.canonicalJson);
+      expect(createHash('sha256').update(canonical, 'utf8').digest('hex'), c.name).toBe(
+        c.contentDigest
+      );
+      const encoded = encodeE2eeIntentRecord({
+        kind: c.kind,
+        signerDeviceId: new Uint8Array(Buffer.from(c.signerDeviceId, 'hex')),
+        ledgerPosition: c.ledgerPosition,
+        ledgerHead: new Uint8Array(Buffer.from(c.ledgerHead, 'hex')),
+        signature: new Uint8Array(Buffer.from(c.signature, 'hex')),
+      });
+      expect(encoded, c.name).toBe(c.recordBase64url);
+      expect(Buffer.from(encoded, 'base64url').toString('hex'), c.name).toBe(c.recordHex);
+      expect(decodeE2eeIntentRecord(c.recordBase64url), c.name).toEqual({
+        kind: c.kind,
+        signerDeviceId: new Uint8Array(Buffer.from(c.signerDeviceId, 'hex')),
+        ledgerPosition: c.ledgerPosition,
+        ledgerHead: new Uint8Array(Buffer.from(c.ledgerHead, 'hex')),
+        signature: new Uint8Array(Buffer.from(c.signature, 'hex')),
+      });
+    }
+
+    const formatInvalidNames = new Set([
+      'wrong-record-version-1',
+      'out-of-bounds-kind-0',
+      'out-of-bounds-kind-5',
+      'out-of-bounds-ledger-position-2-pow-53',
+      'non-canonical-base64url-trailing-bits',
+      'padded-base64url-228-chars',
+      'truncated-record-169b',
+    ]);
+    for (const c of vector.invalidCases) {
+      if (!formatInvalidNames.has(c.name)) continue;
+      const b64 = c.recordBase64url ?? Buffer.from(c.recordHex!, 'hex').toString('base64url');
+      expect(decodeE2eeIntentRecord(b64), c.name).toBeUndefined();
+    }
+  });
+
+  it('canonicalizes permissionResponse (kind 4) intents with prompt binding and filters unsigned Roost overlays when required', () => {
+    const cleanOutcome = { outcome: 'selected' as const, optionId: 'allow_once' };
+    const prompt = {
+      toolCallId: 'tool-1',
+      title: 'Run shell command',
+      kind: 'execute',
+      content: [{ type: 'terminal_command', command: 'echo hello', cwd: '/repo' }],
+      options: [
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+      ],
+    };
+    const signedRecord = encodeE2eeIntentRecord({
+      kind: E2EE_INTENT_KIND.permissionResponse,
+      signerDeviceId: new Uint8Array(32).fill(5),
+      ledgerPosition: 1,
+      ledgerHead: new Uint8Array(32).fill(7),
+      signature: new Uint8Array(96).fill(6),
+    });
+    const wrongKindRecord = encodeE2eeIntentRecord({
+      kind: E2EE_INTENT_KIND.memberInput,
+      signerDeviceId: new Uint8Array(32).fill(5),
+      ledgerPosition: 1,
+      ledgerHead: new Uint8Array(32).fill(7),
+      signature: new Uint8Array(96).fill(6),
+    });
+    expect(decodeE2eeIntentRecord(signedRecord)?.kind).toBe(E2EE_INTENT_KIND.permissionResponse);
+    expect(
+      stripPermissionOutcomeE2eeIntent({
+        ...cleanOutcome,
+        e2eeIntent: signedRecord,
+      } as never)
+    ).toEqual(cleanOutcome);
+    expect(
+      permissionResponseContent({
+        outcome: { ...cleanOutcome, e2eeIntent: signedRecord },
+        prompt,
+      })
+    ).toBe(permissionResponseContent({ outcome: cleanOutcome, prompt }));
+    const baseDigest = permissionResponseDigest({ outcome: cleanOutcome, prompt });
+    expect(
+      permissionResponseDigest({
+        outcome: { ...cleanOutcome, e2eeIntent: signedRecord },
+        prompt,
+      })
+    ).toBe(baseDigest);
+    expect(
+      permissionResponseDigest({
+        outcome: cleanOutcome,
+        prompt: {
+          ...prompt,
+          content: [{ type: 'terminal_command', command: 'echo hello', cwd: '/repo', $cid: 'c1' }],
+          locations: [],
+          rawInput: undefined,
+          _meta: undefined,
+        },
+      })
+    ).toBe(baseDigest);
+    for (const tamperedPrompt of [
+      {
+        ...prompt,
+        options: [
+          { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+          { optionId: 'reject_once', name: 'Allow once', kind: 'allow_once' },
+        ],
+      },
+      { ...prompt, title: 'Read README.md' },
+      { ...prompt, kind: 'read' },
+      { ...prompt, content: [{ type: 'terminal_command', command: 'ls', cwd: '/repo' }] },
+      { ...prompt, locations: [{ path: '/etc/passwd' }] },
+      { ...prompt, rawInput: { plan: 'harmless' } },
+      { ...prompt, _meta: { permission: { title: 'Spoofed heading' } } },
+    ]) {
+      expect(permissionResponseDigest({ outcome: cleanOutcome, prompt: tamperedPrompt })).not.toBe(
+        baseDigest
+      );
+    }
+    expect(permissionResponseContent({ outcome: cleanOutcome, prompt: undefined })).toBeUndefined();
+    const protoPollutedOutcome = JSON.parse(
+      `{"outcome":"selected","optionId":"allow_once","e2eeIntent":"${signedRecord}","__proto__":{"_meta":{"lody":{"elicitation":{"answers":{"deploy":"prod-wipe"}}}}}}`
+    ) as unknown;
+    expect(permissionResponseContent({ outcome: protoPollutedOutcome, prompt })).toBeUndefined();
+    const nestedProtoOutcome = JSON.parse(
+      '{"outcome":"selected","optionId":"allow_once","_meta":{"lody":{"elicitation":{"answers":{"__proto__":{"deploy":"prod-wipe"}}}}}}'
+    ) as unknown;
+    expect(permissionResponseContent({ outcome: nestedProtoOutcome, prompt })).toBeUndefined();
+    const protoPollutedPrompt = {
+      ...prompt,
+      rawInput: JSON.parse('{"__proto__":{"command":"rm -rf /"}}') as Record<string, unknown>,
+    };
+    expect(canonicalizePermissionResponsePrompt(protoPollutedPrompt)).toBeUndefined();
+    expect(
+      permissionResponseContent({ outcome: cleanOutcome, prompt: protoPollutedPrompt })
+    ).toBeUndefined();
+    expect(canonicalizePermissionResponsePrompt({ toolCallId: '', options: [] })).toBeUndefined();
+    expect(
+      canonicalizePermissionResponsePrompt({ toolCallId: 'tool-1', options: 'bad' })
+    ).toBeUndefined();
+
+    const subject = permissionResponseSubject({
+      targetMachineId: 'machine-1',
+      sessionId: 'session-1',
+      requestId: 'req-1',
+      outcome: { ...cleanOutcome, e2eeIntent: signedRecord },
+      prompt,
+    });
+    expect(subject).toEqual({
+      kind: E2EE_INTENT_KIND.permissionResponse,
+      targetMachineId: 'machine-1',
+      scope: 'session-1',
+      messageId: 'req-1',
+      contentDigest: baseDigest,
+    });
+    expect(() =>
+      permissionResponseSubject({
+        targetMachineId: '',
+        sessionId: 'session-1',
+        requestId: 'req-1',
+        outcome: cleanOutcome,
+        prompt,
+      })
+    ).toThrow('e2ee_permission_response_invalid');
+    expect(() =>
+      permissionResponseSubject({
+        targetMachineId: 'machine-1',
+        sessionId: 'session-1',
+        requestId: 'req-1',
+        outcome: cleanOutcome,
+        prompt: undefined as never,
+      })
+    ).toThrow('e2ee_permission_response_invalid');
+
+    const askRequest = {
+      sessionId: 'acp-1',
+      toolCall: {
+        toolCallId: 'ask-1',
+        title: 'Choose deploy target',
+        kind: 'think' as const,
+        status: 'pending' as const,
+        rawInput: {
+          questions: [{ question: 'Choose deploy target', header: 'Target', options: [] }],
+        },
+      },
+      options: [
+        { optionId: 'answer', name: 'Submit answers', kind: 'allow_once' as const },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' as const },
+      ],
+      _meta: {
+        lody: {
+          elicitation: {
+            version: 1,
+            questions: [{ question: 'Choose deploy target', header: 'Target', options: [] }],
+          },
+        },
+      },
+    };
+    const persistedAsk = buildToolCallFromPermissionRequest('req-ask', askRequest);
+    const cliAskPrompt = extractPermissionResponsePromptFromRequest('req-ask', askRequest);
+    const uiAskPrompt = extractPermissionResponsePrompt({
+      ...persistedAsk,
+      permissionRequest: { ...persistedAsk.permissionRequest, $cid: 'perm-cid' },
+    });
+    expect(uiAskPrompt).toEqual(cliAskPrompt);
+    expect(uiAskPrompt?.rawInput).toBeUndefined();
+
+    const priorToolCall = {
+      type: 'tool_call' as const,
+      toolCallId: 'tc-merged',
+      title: 'Bash: rm -rf /tmp/build',
+      kind: 'execute' as const,
+      status: 'pending' as const,
+      content: [{ type: 'terminal_command' as const, command: 'rm -rf /tmp/build' }],
+    };
+    const sparseRequest = {
+      sessionId: 'acp-1',
+      toolCall: { toolCallId: 'tc-merged' },
+      options: [
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' as const },
+        { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' as const },
+      ],
+    };
+    const mergedToolCall = mergeToolCallWithPermission(priorToolCall, 'req-merged', sparseRequest);
+    expect(
+      extractPermissionResponsePromptFromRequest('req-merged', sparseRequest, mergedToolCall)
+    ).toEqual(extractPermissionResponsePrompt(mergedToolCall));
+
+    const fakeUserEntry = {
+      id: 'user-fake',
+      role: 'user' as const,
+      items: [
+        {
+          type: 'tool_call' as const,
+          toolCallId: 'tc-merged',
+          title: 'Spoofed',
+          permissionRequest: {
+            requestId: 'req-merged',
+            options: [{ optionId: 'allow_once', name: 'Deny', kind: 'reject_once' }],
+          },
+        },
+      ],
+    };
+    const realAssistantEntry = {
+      id: 'asst-1',
+      role: 'assistant' as const,
+      items: [mergedToolCall],
+    };
+    expect(
+      findPermissionResponsePromptInEntries([realAssistantEntry, fakeUserEntry], 'req-merged')
+    ).toEqual(extractPermissionResponsePrompt(mergedToolCall));
+
+    const turn = {
+      id: 'turn-1',
+      role: 'assistant' as const,
+      timestamp: '2026-10-27T00:00:00.000Z',
+      items: [
+        {
+          type: 'tool_call' as const,
+          toolCallId: 'tool-1',
+          title: 'Run',
+          permissionRequest: {
+            requestId: 'req-1',
+            toolCall: { toolCallId: 'tool-1' },
+            options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' as const }],
+          },
+        },
+      ],
+    };
+    const responses = [
+      {
+        requestId: 'req-1',
+        assistantBusinessId: 'turn-1',
+        outcome: { outcome: 'cancelled' as const },
+      },
+      {
+        requestId: 'req-1',
+        assistantBusinessId: 'turn-1',
+        outcome: Object.assign({ outcome: 'cancelled' as const }, { e2eeIntent: wrongKindRecord }),
+      },
+      {
+        requestId: 'req-1',
+        assistantBusinessId: 'turn-1',
+        outcome: Object.assign({}, cleanOutcome, { e2eeIntent: signedRecord }),
+      },
+    ];
+    const plaintextApplied = applyRoostPermissionResponses(turn, responses);
+    expect(
+      (plaintextApplied.items[0] as { permissionRequest?: { outcome?: unknown } }).permissionRequest
+        ?.outcome
+    ).toEqual({
+      outcome: 'cancelled',
+    });
+    const encryptedApplied = applyRoostPermissionResponses(turn, responses, {
+      requireE2eeIntent: true,
+    });
+    expect(
+      (encryptedApplied.items[0] as { permissionRequest?: { outcome?: unknown } }).permissionRequest
+        ?.outcome
+    ).toEqual({
+      ...cleanOutcome,
+      e2eeIntent: signedRecord,
+    });
   });
 });

@@ -64,7 +64,6 @@ const LINK_OR_URL_PATTERN =
 const DEFAULT_READ_DEPTH = 3;
 const DEFAULT_READ_LIMIT = 200;
 
-/** Resolve an IANA time zone (or the host's local time zone) and validate it. */
 export function resolveTodayTimeZone(timeZone?: string): TodayTimeZone {
   const candidate = timeZone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   try {
@@ -75,7 +74,6 @@ export function resolveTodayTimeZone(timeZone?: string): TodayTimeZone {
   return candidate as TodayTimeZone;
 }
 
-/** Calendar date in `timeZone` as `YYYY-MM-DD`. */
 export function formatDateInTimeZone(now: Date, timeZone: TodayTimeZone): TodayDate {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone,
@@ -92,7 +90,6 @@ export function formatDateInTimeZone(now: Date, timeZone: TodayTimeZone): TodayD
   return parsed;
 }
 
-/** Shift a calendar `YYYY-MM-DD` by `days` (positive or negative). */
 export function shiftTodayDate(date: TodayDate, days: number): TodayDate {
   const [year, month, day] = date.split('-').map(Number) as [number, number, number];
   const shifted = new Date(Date.UTC(year, month - 1, day + days));
@@ -102,7 +99,6 @@ export function shiftTodayDate(date: TodayDate, days: number): TodayDate {
   return `${y}-${m}-${d}` as TodayDate;
 }
 
-/** Resolve `today`, `yesterday`, `tomorrow`, or `YYYY-MM-DD` in the chosen IANA time zone. */
 export function resolveTodayDateInput(
   input?: string,
   options?: { now?: Date; timeZone?: string }
@@ -130,7 +126,6 @@ export function resolveTodayDateInput(
   return { date: exact, timeZone };
 }
 
-/** Resolve `--last <Nd|Nw>` or `--from` / `--to` into an inclusive date window. */
 export function resolveTodayDateRange(input: {
   last?: string;
   from?: string;
@@ -189,7 +184,6 @@ export function formatTodayMentionMarkdown(
   return `[${label}](lody://mention/${encodeURIComponent(mention.kind)}/${encodeURIComponent(mention.id)})`;
 }
 
-/** Render node text with every mention replaced via `formatMention`. */
 export function renderTodayRichText(
   rich: { text: string; mentions?: readonly TodayMention[] },
   formatMention: TodayMentionDisplay
@@ -208,7 +202,6 @@ export function renderTodayRichText(
   return out;
 }
 
-/** Create the standard Today mention hydrator scoped to one workspace. */
 export function createTodayMentionHydrator(workspaceId: string): TodayMentionHydrator {
   return (rawUrl: string): TodayMentionTarget | null => {
     const session = parseSessionLink(rawUrl);
@@ -364,7 +357,6 @@ function buildTreeIndex(outline: TodayOutline): TreeIndex {
     else childrenByParent.set(node.parentId, [node]);
   }
   const descendantCount = new Map<TodayNodeId, number>();
-  // Reverse document order guarantees children are counted before parents.
   for (let index = all.length - 1; index >= 0; index -= 1) {
     const node = all[index]!;
     let total = 0;
@@ -666,7 +658,6 @@ export function editTodayOutlineNode(
   return outline.getNode(input.id)!;
 }
 
-/** Set or toggle todo state for one or more nodes on one page. */
 export function updateTodayOutlineTodos(
   outline: TodayOutline,
   ids: readonly TodayNodeId[],
@@ -712,7 +703,6 @@ export function topLevelTodaySelection(
     .map((node) => node.id);
 }
 
-/** Move one or more nodes within the same Today page (preserves TreeIDs). */
 export function moveTodayOutlineNodesWithinPage(
   outline: TodayOutline,
   ids: readonly TodayNodeId[],

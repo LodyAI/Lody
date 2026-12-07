@@ -106,39 +106,45 @@ export const exportCommand = new Command('export')
       const warnings: string[] = [];
       for (const workspace of workspaces) {
         const workspaceOutputDir = path.join(outputDir, toWorkspaceDirName(workspace));
-        const result = await withWorkspaceManager(auth, workspace, 'export', async (manager) => {
-          if (options.offline !== true) {
-            await syncWorkspaceSessionsForExport(manager, workspace);
-          }
-          const exported = await exportWorkspaceData({
-            manager,
-            workspace,
-            cliToken: auth.token,
-            outputDir: workspaceOutputDir,
-            downloadImages: options.images,
-          });
-          if (options.today !== false) {
-            const { pages } = await collectTodayExportPages(
-              {
-                manager,
-                workspace,
-                requesterUserId: auth.userId,
-                offline: options.offline,
-              },
-              { allMembers: true }
-            );
-            if (pages.length > 0) {
-              await writeTodayExportToDirectory({
-                pages,
-                workspaceId: workspace.id,
-                outputDir: path.join(workspaceOutputDir, 'today'),
-                format: 'md',
-                encrypted: workspace.contentMode === 'e2ee',
-              });
+        const result = await withWorkspaceManager(
+          auth,
+          workspace,
+          'export',
+          async (manager) => {
+            if (options.offline !== true) {
+              await syncWorkspaceSessionsForExport(manager, workspace);
             }
-          }
-          return exported;
-        });
+            const exported = await exportWorkspaceData({
+              manager,
+              workspace,
+              cliToken: auth.token,
+              outputDir: workspaceOutputDir,
+              downloadImages: options.images,
+            });
+            if (options.today !== false) {
+              const { pages } = await collectTodayExportPages(
+                {
+                  manager,
+                  workspace,
+                  requesterUserId: auth.userId,
+                  offline: options.offline,
+                },
+                { allMembers: true }
+              );
+              if (pages.length > 0) {
+                await writeTodayExportToDirectory({
+                  pages,
+                  workspaceId: workspace.id,
+                  outputDir: path.join(workspaceOutputDir, 'today'),
+                  format: 'md',
+                  encrypted: workspace.contentMode === 'e2ee',
+                });
+              }
+            }
+            return exported;
+          },
+          { offline: options.offline }
+        );
         totalSessions += result.manifest.sessionCount;
         warnings.push(
           ...result.warnings.map((warning) => `[${toWorkspaceDirName(workspace)}] ${warning}`)

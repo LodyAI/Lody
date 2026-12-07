@@ -423,3 +423,41 @@ In a multi-target Operation, only the manually stopped targets are omitted from
 the automatic receipt; other targets retain normal result delivery. If all
 targets are omitted, no receipt or wake is created. Errors, deadlines, and
 explicit requester Operation cancellation keep their existing behavior.
+
+## Subtask vs. standalone creation, unread suppression, and proactive settle
+
+- **Receipt symmetry (`standalone: true`)**: By default, `lody_session_create`
+  spawns a sub-conversation under the calling session and delivers its completion
+  receipt back to the caller. Passing `standalone: true` creates a fire-and-forget
+  top-level conversation (`parentConversationId: null`, `_lodyStandaloneCreate: true`,
+  preserving `openedBySessionId` provenance): the Operation finishes immediately
+  once the target input is durable, without waiting for an assistant reply or
+  enqueueing an Inbox wake-up for the caller. `standalone: true` is mutually
+  exclusive with `useCurrentSessionAsParent: true` and `parentConversationId`,
+  and skips the Role auto-Tab default.
+- **Explicit parent attachment (`parentConversationId`)**: `lody_session_create`
+  accepts `parentConversationId` (`SessionId`, mutually exclusive with
+  `useCurrentSessionAsParent: true` and `standalone: true`; use `standalone: true`
+  to detach at creation time) to attach a newly created conversation under another
+  active root conversation. `lody_session_manage` exposes `action: "set_parent"` to attach,
+  reparent, or detach (`null`) an existing root conversation post-hoc using the
+  shared validation rules in [Session relations](session-relations.md), and
+  `lody_session_list` exposes `parentConversation` filtering plus
+  `parentConversationId` and `settledAt` fields.
+- **Agent-consumed unread suppression (`unreadMessageAt`)**: Turns with an Agent
+  receipt consumer (subtask creation and `lody_session_chat`) advance
+  `lastMessageAt` on completion while keeping `unreadMessageAt` quiet (preserving
+  any prior human unread watermark rather than erasing it). Normal completion of
+  such turns does not light a human unread dot; permission/question waits
+  (`Waiting`) and unseen failed turns (`hasFailedTurn`) still surface. Standalone
+  creates (`_lodyStandaloneCreate: true`) and human-authored turns advance
+  `unreadMessageAt` normally.
+- **Proactive settle (`lody_session_manage(action: "settle")`)**: Orchestrating
+  Agents can settle one or up to 20 finished sub-conversations (defaulting to the
+  calling session when omitted) by writing `settledAt = max(serverNow, lastMessageAt)`
+  and clearing `snoozedUntil`. When settling a locally running
+  session, the daemon also stamps `settledAt` at turn completion so the final
+  activity timestamp does not bounce it back into Focus. Product-owner-approved
+  one-sentence standing guidance in MCP help notes preferring native subagents for
+  quick read-only research and settling finished sub-conversations
+  ([decision note](../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md)).

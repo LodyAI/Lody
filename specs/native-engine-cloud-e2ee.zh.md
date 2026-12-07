@@ -1,7 +1,6 @@
 # native 引擎上的云同步与加密工作区
 
-Status: approved · 第 6 节系统备份排除，owner 2026-12-05 在协调会话中批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#加密工作区不进系统备份)） · 白皮书 0.21 后量子内容帧与签名密钥修订（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021) · 第 9 节 Prompt Shortcuts、Code Collab 文件索引与 Today 每日页，owner 2026-12-06 批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#原生引擎-prompt-shortcutscode-collab-与-today)）
-Previously approved revision: [批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
+Status: draft
 Translation: current
 
 [English](native-engine-cloud-e2ee.md)
@@ -40,7 +39,7 @@ native 房间同步到**现有的 Loro Streams stream，使用现有格式**：
 
 - **stream**：同一个 bucket，同样的 `<workspaceId>:meta`、`:s:`、`:schedule:`、`:pc:`、`:wf:`、`:mf:`、`:sr`、`:shortcut-index`、`:shortcut:`、`:fi:`、`:fis:`、`:td:` stream id，即 SDK 里的 Lody 路由表；
 - **格式**：带长度前缀的 update 追加、共享的快照编码，以及 HEAD/bootstrap 追赶；
-- **加密工作区**：LSCE v2（provider header 为 `[3]`/`[4]`）、基于命名空间 `lody-e2ee:<genesis>` 的 loro-repo 房间 AAD 包装，以及当前的 E2EE 内容帧。目前是 content-v0；[白皮书 0.21](e2ee/whitepaper.zh.md#42-内容更新) 在格式冻结前把它换成内容帧 v1（签名者为 deviceId，签名为 ECDSA-P384）。
+- **加密工作区**：LSCE v2（provider header 为 `[3]`/`[4]`）、基于命名空间 `lody-e2ee:<genesis>` 的 loro-repo 房间 AAD 包装，以及使用 deviceId 和 ECDSA-P384 签名的[内容帧 v1](e2ee/formats-v1.zh.md#11-内容帧-v1)。
 
 已有的线上格式和持久化格式都不改，本设计也不需要改。后量子修订为所有客户端更换内容帧，并非本设计引起；引擎写出的帧与 JS 客户端相同。格式一致，因此：
 
@@ -203,12 +202,7 @@ main 和 daemon 里的 core 保留所有授权决定：账本验证、密钥接�
 
 **本地存储：** 引擎的本地存储是明文，和旧存储一样。[白皮书 §1.2](e2ee/whitepaper.zh.md) 规定本地内容沿用现有存储，所以这不是新的落盘泄露。
 
-"本地明文"不只是数据库文件本身，还包括 SQLite 的预写日志（`-wal`、`-shm`），以及把它们复制走的系统备份。备份会在设备上删除内容之后、或设备失去访问权之后继续保留这些内容。因此加密工作区的本地存储要排除出系统备份（owner 2026-12-05 决定并批准）：
-
-- **macOS**：Lody 给每个存储目录设置随目录走的 Time Machine 排除标记，之后在目录里新建的文件同样被排除。
-- **Windows 和 Linux**：没有系统级机制，备份工具各自维护排除列表。
-- **本地工作区一律不排除**：在没有云端副本的设备上，系统备份是唯一的另一份副本。
-- **和其他数据共用目录的存储，暂时无法单独排除**，例如渲染端的 IndexedDB。哪些已覆盖、剩下的要怎样调整目录结构，见[备份排除说明](../.agents/docs/e2ee-backup-exclusion.md)。
+**系统备份：** 本地存储（含加密工作区）**不排除**出 Time Machine 等操作系统备份（owner 于 2026-12-06 决定，取代 2026-12-05 的排除要求）。E2EE 的主要目标是抵御云端被入侵或中间人劫持，不包含用户自有设备被入侵后的防护；本地数据的可用性与备份可恢复性优先。
 
 新增的本地泄露面有两个。
 
@@ -233,12 +227,12 @@ Roost 与 native 云同步**共存**。本设计里，两者都不迁移进对�
 
 **两者各自承载的内容：**
 
-- Roost 历史仍由所属机器持有，通过所有者订阅和 RPC 读取；
+- 明文和加密 Roost 历史均通过工作区 Loro Streams（`{workspaceId}:sh:{sessionId}`）的 explicit 模式直接同步：明文走 `lody` bucket，加密工作区走 `lody-ec` bucket 并使用 `LSCE v2`（`roost-update`，purpose code `10`，仅 update batch、禁止快照），同时保持独立的 Roost 内部作者签名键，并由执行机器对用户 turn（`entry.e2eeIntent`）与工具权限回复（`outcome.e2eeIntent`，kind `4`，绑定实际渲染提示与回复结果）均执行签名 `e2eeIntent` 验签授权；在工作区统一 epoch 密钥下，Roost 与 Loro 共用同一已接受的共享工作区内容边界（见[会话访问](session-access.zh.md#已接受的信任边界及后续阶段)），针对未共享机器成员的密码学强隔离落在执行与权限验签上；
+- 加密 Roost 历史 RPC（`session/history-read` / `session/history-write`）已移除；
 - native 的 Streams 房间承载 Meta、目录和 Session 的控制面文档；
-- LSCE 不覆盖 Roost stream；
-- Lody 在这里不使用引擎自带的 RoostStream 房间。
+- Lody 在这里暂不使用引擎自带的 RoostStream 房间（加密 Roost 当前走 JS Streams 桥接，线格式与未来 native 引擎接管保持一致）。
 
-**授权语义一致：** 会话读权限与后端无关。将来 Roost 成为默认历史后端时，以及 E2EE 支持 Roost 时，都使用同一套[会话读准入](session-access.zh.md)，不增加按后端区分的授权。
+**授权语义一致：** 会话读权限与后端无关。明文和加密 Roost 均使用同一套[会话读准入](session-access.zh.md)，不增加按后端区分的授权。
 
 ### 8. Web 与手机 webview
 

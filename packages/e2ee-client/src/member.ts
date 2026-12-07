@@ -15,6 +15,7 @@ import {
   type LedgerView,
   type MemberAdmission,
 } from '@lody/e2ee-core/protocol';
+import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { E2eeMemberKeyPackage, E2eeMemberOffer } from '@lody/cloud-api';
 import { fromHex, toHex } from './bytes';
@@ -366,4 +367,132 @@ export function memberPairingOfferFor(
     membershipId: requestId,
     pairingSessionId: requestId,
   };
+}
+
+/** Domain separator for out-of-band invitation-link join-request MACs (invitation-trust §2). */
+export const MEMBER_JOIN_REQUEST_MAC_DOMAIN = 'lody-e2ee/member-join-request-mac/v1\0';
+const MEMBER_LINK_SECRET_BYTES = 16;
+const MEMBER_LINK_SECRET_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+const MEMBER_REQUEST_MAC_PATTERN = /^[0-9a-f]{64}$/;
+const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function encodeBase64Url(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i]!;
+    const b = i + 1 < bytes.length ? bytes[i + 1]! : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2]! : 0;
+    out += BASE64URL_ALPHABET[a >> 2]!;
+    out += BASE64URL_ALPHABET[((a & 0x03) << 4) | (b >> 4)]!;
+    if (i + 1 < bytes.length) out += BASE64URL_ALPHABET[((b & 0x0f) << 2) | (c >> 6)]!;
+    if (i + 2 < bytes.length) out += BASE64URL_ALPHABET[c & 0x3f]!;
+  }
+  return out;
+}
+
+function decodeBase64Url(value: string): Uint8Array | null {
+  if (!MEMBER_LINK_SECRET_PATTERN.test(value)) return null;
+  const out = new Uint8Array(MEMBER_LINK_SECRET_BYTES);
+  let outOffset = 0;
+  for (let i = 0; i < value.length; i += 4) {
+    const c0 = BASE64URL_ALPHABET.indexOf(value[i]!);
+    const c1 = BASE64URL_ALPHABET.indexOf(value[i + 1]!);
+    const c2 = i + 2 < value.length ? BASE64URL_ALPHABET.indexOf(value[i + 2]!) : -1;
+    const c3 = i + 3 < value.length ? BASE64URL_ALPHABET.indexOf(value[i + 3]!) : -1;
+    if (c0 < 0 || c1 < 0) return null;
+    out[outOffset++] = (c0 << 2) | (c1 >> 4);
+    if (c2 >= 0) out[outOffset++] = ((c1 & 0x0f) << 4) | (c2 >> 2);
+    if (c3 >= 0) out[outOffset++] = ((c2 & 0x03) << 6) | c3;
+  }
+  if (outOffset !== MEMBER_LINK_SECRET_BYTES) return null;
+  return encodeBase64Url(out) === value ? out : null;
+}
+
+/** Generate a 128-bit out-of-band link secret (22 unpadded base64url chars) for `#fragment`. */
+export function generateMemberLinkSecret(): string {
+  return encodeBase64Url(
+    globalThis.crypto.getRandomValues(new Uint8Array(MEMBER_LINK_SECRET_BYTES))
+  );
+}
+
+/** Validate and decode a 128-bit base64url `#fragment` link secret; returns `null` if malformed. */
+export function parseMemberLinkSecret(raw: string | null | undefined): Uint8Array | null {
+  if (typeof raw !== 'string') return null;
+  return decodeBase64Url(raw.trim());
+}
+
+function requestMacMessage(input: {
+  workspaceId: string;
+  genesisHash: string;
+  token: string;
+  keyPackageHex: string;
+}): Uint8Array {
+  const encoder = new TextEncoder();
+  const domain = encoder.encode(MEMBER_JOIN_REQUEST_MAC_DOMAIN);
+  const workspace = encoder.encode(input.workspaceId);
+  const genesis = encoder.encode(input.genesisHash);
+  const tokenHash = sha256(encoder.encode(input.token));
+  const keyPackageHash = sha256(encoder.encode(input.keyPackageHex));
+  const total =
+    domain.length +
+    workspace.length +
+    1 +
+    genesis.length +
+    1 +
+    tokenHash.length +
+    keyPackageHash.length;
+  const message = new Uint8Array(total);
+  let offset = 0;
+  message.set(domain, offset);
+  offset += domain.length;
+  message.set(workspace, offset);
+  offset += workspace.length;
+  message[offset++] = 0;
+  message.set(genesis, offset);
+  offset += genesis.length;
+  message[offset++] = 0;
+  message.set(tokenHash, offset);
+  offset += tokenHash.length;
+  message.set(keyPackageHash, offset);
+  return message;
+}
+
+/**
+ * Compute `HMAC-SHA256(linkSecret, "lody-e2ee/member-join-request-mac/v1\0" || workspaceId || "\0" || genesisHash || "\0" || sha256(token) || sha256(keyPackageHex))`
+ * as 64 lowercase hex characters. Throws `e2ee_invalid-input` if `linkSecret` is malformed.
+ */
+export function computeMemberJoinRequestMac(input: {
+  linkSecret: string;
+  workspaceId: string;
+  genesisHash: string;
+  token: string;
+  keyPackageHex: string;
+}): string {
+  const secretBytes = parseMemberLinkSecret(input.linkSecret);
+  if (!secretBytes) throw fail('invalid-input');
+  return toHex(hmac(sha256, secretBytes, requestMacMessage(input)));
+}
+
+/** Constant-time verification of `requestMac` against the creating device's local `linkSecret`. */
+export function verifyMemberJoinRequestMac(input: {
+  linkSecret: string;
+  workspaceId: string;
+  genesisHash: string;
+  token: string;
+  keyPackageHex: string;
+  requestMac: string | null | undefined;
+}): boolean {
+  if (typeof input.requestMac !== 'string' || !MEMBER_REQUEST_MAC_PATTERN.test(input.requestMac)) {
+    return false;
+  }
+  const secretBytes = parseMemberLinkSecret(input.linkSecret);
+  if (!secretBytes) return false;
+  const expected = hmac(sha256, secretBytes, requestMacMessage(input));
+  const actual = fromHex(input.requestMac);
+  if (expected.length !== actual.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected[i]! ^ actual[i]!;
+  }
+  return diff === 0;
 }

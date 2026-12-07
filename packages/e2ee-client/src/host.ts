@@ -24,6 +24,7 @@ import {
 } from '@lody/e2ee-core/protocol';
 import type { E2eeMemberOffer } from '@lody/cloud-api';
 import {
+  computeMemberJoinRequestMac,
   decodeMemberKeyPackage,
   encodeMemberKeyPackage,
   memberPairingOffer,
@@ -1176,6 +1177,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     kind: 'member';
     offer: E2eeMemberOffer;
     keyPackageHex: string;
+    requestMac?: string;
   };
   const memberOriginal = (p: PreparedPersonalIdentity) =>
     Effect.gen(function* () {
@@ -1255,10 +1257,10 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
   /** Joining a team: sign a core JoinRequest with this workspace's prepared device and
    * submit its key package. The original is retained before the network; a retry of the
    * same invitation resubmits it and never signs another. */
-  const prepareMember = (source: E2eeMemberOffer) =>
+  const prepareMember = (source: E2eeMemberOffer, options?: { readonly linkSecret?: string }) =>
     Effect.gen(function* () {
       const ports = yield* relay();
-      const { offer, pairingOffer, saved } = yield* Effect.scoped(
+      const { offer, pairingOffer, saved, requestMac } = yield* Effect.scoped(
         Effect.gen(function* () {
           const offer = yield* Effect.try({
             try: () => MemberOfferSchema.parse(source),
@@ -1311,7 +1313,27 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             const keyPackageHex = opened
               ? yield* buildKeyPackage(opened)
               : yield* withIdentity(p, buildKeyPackage);
-            const original: MemberOriginal = { version: 1, kind: 'member', offer, keyPackageHex };
+            const mac =
+              options?.linkSecret === undefined
+                ? undefined
+                : yield* Effect.try({
+                    try: () =>
+                      computeMemberJoinRequestMac({
+                        linkSecret: options.linkSecret!,
+                        workspaceId: offer.workspaceId,
+                        genesisHash: offer.genesisHash,
+                        token: offer.token,
+                        keyPackageHex,
+                      }),
+                    catch: (cause) => fail('invalid-input', cause),
+                  });
+            const original: MemberOriginal = {
+              version: 1,
+              kind: 'member',
+              offer,
+              keyPackageHex,
+              ...(mac === undefined ? {} : { requestMac: mac }),
+            };
             yield* pairings.compareAndSet(key(p, 'claim'), null, {
               revision: 1,
               original: encode(original),
@@ -1320,12 +1342,31 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             saved = yield* memberOriginal(p);
             if (!saved || saved.keyPackageHex !== keyPackageHex) return yield* fail('conflict');
           }
-          return { offer, pairingOffer, saved };
+          const requestMac =
+            saved.requestMac ??
+            (options?.linkSecret === undefined
+              ? undefined
+              : yield* Effect.try({
+                  try: () =>
+                    computeMemberJoinRequestMac({
+                      linkSecret: options.linkSecret!,
+                      workspaceId: offer.workspaceId,
+                      genesisHash: offer.genesisHash,
+                      token: offer.token,
+                      keyPackageHex: saved!.keyPackageHex,
+                    }),
+                  catch: (cause) => fail('invalid-input', cause),
+                }));
+          return { offer, pairingOffer, saved, requestMac };
         })
       );
       yield* guard;
       const reply = yield* bounded(
-        ports.submit({ token: offer.token, keyPackageHex: saved.keyPackageHex })
+        ports.submit({
+          token: offer.token,
+          keyPackageHex: saved.keyPackageHex,
+          ...(requestMac === undefined ? {} : { requestMac }),
+        })
       );
       yield* guard;
       if (
@@ -1467,7 +1508,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     close: () => close,
     /** Join a team from an independently transferred member invitation. Returns the
      * relay's request and the identity offer to retain for this workspace. */
-    prepareMember: (offer: E2eeMemberOffer) => run(prepareMember(offer)),
+    prepareMember: (offer: E2eeMemberOffer, options?: { readonly linkSecret?: string }) =>
+      run(prepareMember(offer, options)),
     /** Accept this device's admission once its signed history shows it; the retained
      * identity offer then opens the workspace like any approved pairing. */
     claimMember: (

@@ -57,6 +57,7 @@ import {
   sessionLiveStatusAtomFamily,
 } from '@/atoms/presence';
 import { useScheduleDocument, useSchedules } from '@/hooks/use-schedules';
+import { useMachineMcpDefault } from '@/hooks/use-scoped-mcp-defaults';
 import { useScheduledMessageContents } from './use-scheduled-message-content';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
@@ -1357,19 +1358,24 @@ function ScheduleEditor({
       ),
     [local.projects, selected?.machineId]
   );
-  const mcpProjectKey =
-    destination.kind === 'new_session' ? getProjectMcpKey(project, machineId) : undefined;
-  const defaultMcpIds = useMemo(
-    () =>
-      getEffectiveDefaultMcpIds(
-        mcpCatalog.servers,
-        mcpProjectKey ? mcpCatalog.projectMcpDefaults[mcpProjectKey] : undefined
-      ),
-    [mcpCatalog.projectMcpDefaults, mcpCatalog.servers, mcpProjectKey]
-  );
   const inheritsChatMcp =
     destination.kind === 'existing_session' ||
     (destination.kind === 'own_session' && Boolean(destinationMeta));
+  const mcpProjectKey = !inheritsChatMcp ? getProjectMcpKey(project, machineId) : undefined;
+  const projectMcpPreference = mcpProjectKey
+    ? mcpCatalog.projectMcpDefaults[mcpProjectKey]
+    : undefined;
+  const machineMcpDefault = useMachineMcpDefault(
+    !inheritsChatMcp && !projectMcpPreference ? machineId : null
+  );
+  const defaultMcpIds = useMemo(
+    () =>
+      getEffectiveDefaultMcpIds(mcpCatalog.servers, {
+        project: projectMcpPreference,
+        machine: machineMcpDefault.status === 'ready' ? machineMcpDefault.preference : undefined,
+      }),
+    [machineMcpDefault, mcpCatalog.servers, projectMcpPreference]
+  );
   const missingMcpIds = useMemo(
     () => getMissingScheduleMcpIds(mcpServerIds, mcpCatalog.servers, mcpCatalog.synced),
     [mcpCatalog.servers, mcpCatalog.synced, mcpServerIds]

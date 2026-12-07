@@ -34,6 +34,7 @@ import {
 } from './worktree/worktree-manager';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
+import * as agentSetting from '../agent/setting';
 import { sessionMcpAuthRevisionsChanged } from '../agent/session-mcp-resolver';
 import { useTestDataDirectory } from '../../tests/temporary-installation';
 
@@ -1915,5 +1916,75 @@ describe('SessionManager failed agent creation', () => {
       })
     );
     expect(freshPhases).toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+  });
+
+  it('aborts overlapped runtime resolution and silences late progress events when startup fails early', async () => {
+    const tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-sm-abort-'));
+    try {
+      const docs = new Map<SessionId, FakeSessionDoc>();
+      const manager = new SessionManager(
+        createLogger(),
+        'token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        createWorkspaceDocument(docs),
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+
+      let capturedSignal: AbortSignal | undefined;
+      let emitProgress:
+        | ((event: {
+            runtimeName: 'claude' | 'codex' | 'kimi' | 'pi';
+            phase: 'downloading' | 'extracting' | 'complete';
+            percent?: number;
+          }) => void)
+        | undefined;
+      vi.spyOn(agentSetting, 'resolveACPProcessLaunchAsync').mockImplementation(async (options) => {
+        capturedSignal = options.signal;
+        emitProgress = options.onManagedRuntimeProgress;
+        return await new Promise((_resolve, reject) => {
+          options.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true }
+          );
+        });
+      });
+
+      const worktreeError = new Error('synthetic worktree failure');
+      vi.spyOn(
+        manager as unknown as { createSessionInner: () => Promise<never> },
+        'createSessionInner'
+      ).mockRejectedValueOnce(worktreeError);
+
+      const phases: Array<{ phase: string; detail?: string }> = [];
+      const sessionId = 'abort-prestart-session' as SessionId;
+      docs.set(sessionId, {
+        getMetaState: async () => ({}),
+        setACPSessionId: async () => undefined,
+      } as unknown as FakeSessionDoc);
+
+      await expect(
+        manager.createSession(
+          createSessionConfig({
+            sessionId,
+            agentCliType: 'builtin',
+            agentType: 'claude',
+            workdir: tempHome,
+            onPresencePhase: (phase, detail) => phases.push({ phase, detail }),
+          })
+        )
+      ).rejects.toBe(worktreeError);
+
+      expect(capturedSignal?.aborted).toBe(true);
+      emitProgress?.({ runtimeName: 'claude', phase: 'downloading', percent: 50 });
+      emitProgress?.({ runtimeName: 'claude', phase: 'complete' });
+      expect(phases.some((entry) => entry.phase === 'managed-runtime')).toBe(false);
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
   });
 });

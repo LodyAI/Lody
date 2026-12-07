@@ -19,7 +19,6 @@ import {
 
 describe('today-outline-ops', () => {
   it('resolves calendar dates accurately across IANA time zones', () => {
-    // 2026-12-07T00:30:00+08:00 is still 2026-12-06T16:30:00Z in UTC.
     const instant = new Date('2026-12-06T16:30:00.000Z');
     expect(resolveTodayDateInput('today', { now: instant, timeZone: 'Asia/Shanghai' })).toEqual({
       date: '2026-12-07',
@@ -95,8 +94,6 @@ describe('today-outline-ops', () => {
       text: '- [ ] Release plan\n  - [ ] Hidden child [@OAuth](lody://session/s_1?workspace=ws_1)',
     });
     outline.setCollapsed(parentId!, true);
-
-    // Visible snapshot hides the child, but headless ops see the full tree.
     expect(outline.getSnapshot().visible).toHaveLength(1);
 
     const bounded = readTodayOutlineNodes(outline, { depth: 1 });
@@ -158,18 +155,15 @@ describe('today-outline-ops', () => {
     expect(edited.mentions).toHaveLength(1);
     expect(edited.text).toContain('\nSecond line');
 
-    // Conflicting before + after on move is rejected.
     expect(() =>
       moveTodayOutlineNodesWithinPage(outline, [rootA!], { before: rootB!, after: rootB! })
     ).toThrow(/at most one/);
 
-    // Moving [rootA, childA] under rootB must move rootA once without duplicating childA.
     const moved = moveTodayOutlineNodesWithinPage(outline, [rootA!, childA!], { under: rootB! });
     expect(moved).toEqual([rootA!]);
     expect(outline.childIds(rootB!)).toEqual([rootA!]);
     expect(outline.childIds(rootA!)).toEqual([childA!]);
 
-    // Todo update & toggle.
     updateTodayOutlineTodos(outline, [childA!], 'open');
     expect(outline.getNode(childA!)?.todo).toBe('todo');
     updateTodayOutlineTodos(outline, [childA!], 'toggle');

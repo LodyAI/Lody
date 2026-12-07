@@ -74,6 +74,31 @@ export function validateTodaySearch(search: Record<string, unknown>): TodaySearc
  * "Today" with the full date beside it; other days read the date with the
  * weekday beside it.
  */
+type TodayHeadingFormatters = {
+  readonly day: Intl.DateTimeFormat;
+  readonly todayMeta: Intl.DateTimeFormat;
+  readonly weekday: Intl.DateTimeFormat;
+};
+
+const headingFormattersByLocale = new Map<string, TodayHeadingFormatters>();
+
+function getTodayHeadingFormatters(locale: string): TodayHeadingFormatters {
+  let formatters = headingFormattersByLocale.get(locale);
+  if (!formatters) {
+    formatters = {
+      day: new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }),
+      todayMeta: new Intl.DateTimeFormat(locale, {
+        weekday: 'long',
+        month: 'long',
+        day: 'numeric',
+      }),
+      weekday: new Intl.DateTimeFormat(locale, { weekday: 'long' }),
+    };
+    headingFormattersByLocale.set(locale, formatters);
+  }
+  return formatters;
+}
+
 export function formatTodayHeading(
   date: TodayDate,
   today: TodayDate,
@@ -82,11 +107,8 @@ export function formatTodayHeading(
   const locale = toIntlLocaleOrEn(language);
   const value = todayDateToLocalDate(date);
   const isToday = date === today;
-  const day = new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }).format(value);
-  const meta = isToday
-    ? new Intl.DateTimeFormat(locale, { weekday: 'long', month: 'long', day: 'numeric' }).format(
-        value
-      )
-    : new Intl.DateTimeFormat(locale, { weekday: 'long' }).format(value);
+  const formatters = getTodayHeadingFormatters(locale);
+  const day = formatters.day.format(value);
+  const meta = isToday ? formatters.todayMeta.format(value) : formatters.weekday.format(value);
   return { date: day, meta, isToday };
 }

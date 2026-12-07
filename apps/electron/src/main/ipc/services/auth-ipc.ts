@@ -8,6 +8,22 @@ import {
 } from '@lody/shared/electron-ipc'
 import { assertProductWindowSender } from '../assert-sender'
 import { getIpcServiceDeps } from '../ipc-service-deps'
+import {
+  dropAllWorkspaceConversationSearch,
+  dropWorkspaceConversationSearch
+} from './native-workspace-meta-ipc'
+
+function organizationIdFromPayload(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  const record = payload as { organizationId?: unknown; workspaceId?: unknown }
+  if (typeof record.organizationId === 'string' && record.organizationId) {
+    return record.organizationId
+  }
+  if (typeof record.workspaceId === 'string' && record.workspaceId) {
+    return record.workspaceId
+  }
+  return undefined
+}
 
 function assertAuthSender(): void {
   const { event } = getIpcContext()
@@ -48,6 +64,7 @@ export class AuthIpc extends ProductWindowIpcService {
     for (const window of productWindows) {
       if (window.webContents !== sender) window.destroy()
     }
+    await dropAllWorkspaceConversationSearch().catch(() => {})
     await closeDesktopE2eeAccount({ signOut: () => getIpcServiceDeps().authService.signOut() })
   }
 
@@ -204,12 +221,22 @@ export class AuthIpc extends ProductWindowIpcService {
   @IpcMethod()
   async deleteOrganization(payload: unknown) {
     assertAuthSender()
-    return await getIpcServiceDeps().authService.organizationDelete(payload)
+    const organizationId = organizationIdFromPayload(payload)
+    const result = await getIpcServiceDeps().authService.organizationDelete(payload)
+    if (organizationId) {
+      await dropWorkspaceConversationSearch(organizationId).catch(() => {})
+    }
+    return result
   }
 
   @IpcMethod()
   async leaveOrganization(payload: unknown) {
     assertAuthSender()
-    return await getIpcServiceDeps().authService.organizationLeave(payload)
+    const organizationId = organizationIdFromPayload(payload)
+    const result = await getIpcServiceDeps().authService.organizationLeave(payload)
+    if (organizationId) {
+      await dropWorkspaceConversationSearch(organizationId).catch(() => {})
+    }
+    return result
   }
 }

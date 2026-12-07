@@ -47,6 +47,9 @@ vi.mock('../src/components/settings/settings-data-cache', async (importOriginal)
     usageCalendar: null,
   }),
   useSettingsUsageDay: () => ({ day: undefined, loading: false }),
+  useSettingsUsageTimeline: (range: 'day' | 'week' | 'month' | 'total' | null) =>
+    range ? usageCache.value?.usageTimelineByRange[range] : undefined,
+  useSettingsUsageCalendar: () => undefined,
 }));
 
 const route = vi.hoisted(() => ({ pathname: '/acme/settings/ai-usage' }));

@@ -2,7 +2,7 @@ import { syncSdkUsageSharing, usageSharingAllowed } from '@/lib/usage-sharing';
 import { isHandledShortcutTokenEvent } from '@/lib/shortcut-token-attempt';
 import type posthog from 'posthog-js';
 import { isConvexAuthErrorData } from '@lody/shared';
-import { POSTHOG_INIT_PROPERTY_DENYLIST } from '@/lib/posthog-analytics';
+import { getPostHogInitPropertyDenylist } from '@/lib/posthog-analytics';
 import { isResizeObserverLoopError } from '@/lib/resize-observer';
 import { postHogPrivacy } from '@/lib/posthog-privacy';
 
@@ -95,7 +95,9 @@ export const POSTHOG_OPTIONS: PostHogOptions = {
   // are reported explicitly from ErrorBoundary via posthog.captureException.
   capture_exceptions: true,
   capture_performance: false,
-  property_denylist: POSTHOG_INIT_PROPERTY_DENYLIST,
+  get property_denylist() {
+    return getPostHogInitPropertyDenylist();
+  },
   debug: false,
   disable_session_recording: true,
   disable_external_dependency_loading: true,

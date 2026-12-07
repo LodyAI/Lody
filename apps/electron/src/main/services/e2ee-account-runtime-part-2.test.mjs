@@ -1184,6 +1184,7 @@ void test('remote commands use workspace custody and never create an account con
           client: {
             machineBegin: ({ workspaceId, offer }) =>
               Effect.sync(() => {
+                assert.equal(offer.claimSecret, undefined)
                 sessions.set(workspaceId, {
                   pairingSessionId: offer.pairingSessionId,
                   status: 'pending',
@@ -1235,6 +1236,7 @@ void test('remote commands use workspace custody and never create an account con
     )
     assert.equal(offer.approverDeviceId, expected.deviceId)
     assert.equal(offer.genesisHash, expected.creation.genesisHashHex)
+    assert.match(offer.claimSecret, /^[0-9a-f]{64}$/)
     await assert.rejects(
       ipcBridge.invoke(
         'e2ee.approveRemoteMachinePairing',
@@ -1257,6 +1259,39 @@ void test('remote commands use workspace custody and never create an account con
         )
       ).status,
       'pending'
+    )
+    sessions.set(workspaceId, {
+      ...sessions.get(workspaceId),
+      status: 'claimed',
+      material: {
+        ok: true,
+        version: 2,
+        type: 'prepare',
+        machineId: 'machine-mitm',
+        pairingSessionId: offer.pairingSessionId,
+        deviceId: '11'.repeat(32),
+        possessionEvidenceHex: '22'.repeat(64),
+        credentialHash: '33'.repeat(32),
+        bindingSignature: '44'.repeat(96),
+        protection: 'file'
+      },
+      claimMac: '00'.repeat(32)
+    })
+    const unverified = await ipcBridge.invoke(
+      'e2ee.inspectRemoteMachinePairing',
+      workspaceId,
+      offer.pairingSessionId
+    )
+    assert.equal(unverified.macVerified, false)
+    assert.equal(unverified.summary, null)
+    await assert.rejects(
+      ipcBridge.invoke(
+        'e2ee.approveRemoteMachinePairing',
+        workspaceId,
+        offer.pairingSessionId,
+        Array(8).fill('00000000').join(' ')
+      ),
+      /e2ee_pairing_mac_invalid/
     )
     assert.equal(
       (

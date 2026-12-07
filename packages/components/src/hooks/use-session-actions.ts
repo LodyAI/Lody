@@ -49,23 +49,20 @@ import {
   sanitizeMessageTextSpans,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
-  OPERATION_INBOX_PROTOCOL_VERSION,
   planStatusViewCommand,
+  resolveSessionEffectiveUnreadAt,
+  resolveSessionTreeParentId,
+  validateSetParentConversation,
   type StatusViewCommand,
   type StatusViewState,
   type StatusViewWrite,
-  getSessionCancelRequestMarker,
 } from '@lody/shared';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 // Default import: `debug` is CJS. Named `{ debug }` breaks Vite 8 / TanStack
 // module-runner interop used by site-docs SSR (UNEXPECTED named-export error).
 import debug from 'debug';
-import {
-  activeWorkspaceRuntimeAtom,
-  type SessionDocDraft,
-  type WorkspaceRuntime,
-} from '@/atoms/runtime';
+import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import {
   clearSessionRunConfigDraftsAtom,
   sessionRunConfigDraftAccountAtom,
@@ -91,6 +88,7 @@ import {
   type CreateSessionResult,
   type StartSessionResult,
 } from '@/lib/session-submission';
+import { cancelSessionTurn } from '@/lib/session-send-delivery';
 
 const log = debug('lody:session-actions');
 
@@ -270,7 +268,12 @@ export type SessionActions = {
   requestSessionDispatch: (
     sessionId: SessionId,
     userTurnId: string,
-    options?: { inputConfig?: SessionTurnInputConfig; machineId?: MachineId | null }
+    options?: {
+      entry?: SessionHistory;
+      inputConfig?: SessionTurnInputConfig;
+      machineId?: MachineId | null;
+      receiptPersisted?: boolean;
+    }
   ) => Promise<void>;
   /**
    * Stop by default. `interrupt` only ends the turn so queued input runs next
@@ -305,6 +308,11 @@ export type SessionActions = {
   updateSessionMetadata: (sessionId: SessionId, patch: Record<string, unknown>) => Promise<void>;
   /** Reassign `SessionMeta.userId` to another workspace member. */
   transferSessionOwner: (sessionId: SessionId, nextUserId: string) => Promise<void>;
+  /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
+  setSessionParentConversation: (
+    sessionId: SessionId,
+    parentConversationId: SessionId | null
+  ) => Promise<void>;
   markSessionRead: (sessionId: SessionId, lastMessageAt?: number | null) => Promise<void>;
   acknowledgeSessionFailure: (sessionId: SessionId, failedUserMsgId: string) => Promise<void>;
   markSessionUnread: (sessionId: SessionId) => Promise<void>;
@@ -615,6 +623,7 @@ export function useSessionActions(): SessionActions {
         pinSectionId?: string | undefined;
         orderKey?: string | undefined;
         lastReadAt?: number;
+        unreadMessageAt?: number | null;
       }
     ) => {
       if (!runtime) throw new Error('Runtime not ready');
@@ -658,56 +667,11 @@ export function useSessionActions(): SessionActions {
         throw new Error('Runtime not ready');
       }
       await assertCanManageSessions([sessionId]);
-      const roomId = getSessionRoomId(sessionId);
-      const existing = await runtime.repo.getDocMeta(roomId);
-      if (isLoroRepoDocDeleted(existing)) return;
-      const interrupt = options?.interrupt === true;
-      const meta = existing?.meta as SessionMeta | undefined;
-      const machineId = meta?.machineId;
-      const machine = machineId
-        ? await runtime.repo.getDocMeta(getMachineRoomId(machineId))
-        : undefined;
-      const supportsInbox = machineSupportsProtocolCapability(
-        machine?.meta,
-        MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
-        OPERATION_INBOX_PROTOCOL_VERSION
-      );
-      const cancelId = supportsInbox && !interrupt ? crypto.randomUUID() : undefined;
-      if (machineId) {
-        // RPC and the durable control request share an identity, even if either arrives late.
-        void runtime
-          .requestSessionCancel(machineId, sessionId, turnId, {
-            timeoutMs: 2_000,
-            ...(cancelId ? { cancelId } : {}),
-            ...(interrupt && supportsInbox ? { pauseInbox: false } : {}),
-          })
-          .then((response) => {
-            if (response && !response.success) {
-              log('session cancel rpc failed for %s/%s: %s', sessionId, turnId, response.error);
-            }
-          })
-          .catch((error) => {
-            log('session cancel rpc threw for %s/%s: %o', sessionId, turnId, error);
-          });
-      }
-      if (!interrupt) {
-        // Keep the observed drafts paused before publishing the durable Stop
-        // marker. The immediate RPC above must not wait for a store read.
-        await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
-          sessionStore.setState((draft: SessionDocDraft) => {
-            for (const item of draft.mq ?? []) item.paused = true;
-            if (cancelId) draft.cancelRequest = { id: cancelId, turnId };
-          });
-        });
-      }
-      if (cancelId) {
-        await runtime.repo.flush();
-      }
-      await updateSessionMetadata(sessionId, {
-        lastCanceledTurn: cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
-      } as Partial<SessionMeta>);
+      await cancelSessionTurn(runtime, sessionId, turnId, {
+        mode: options?.interrupt === true ? 'interrupt' : 'stop',
+      });
     },
-    [runtime, updateSessionMetadata, assertCanManageSessions]
+    [runtime, assertCanManageSessions]
   );
 
   const requestSessionGoal = useCallback(
@@ -806,6 +770,70 @@ export function useSessionActions(): SessionActions {
     [runtime, updateSessionMetadata, assertCanManageSessions, getOwnerAccessReason]
   );
 
+  const setSessionParentConversation = useCallback(
+    async (sessionId: SessionId, parentConversationId: SessionId | null) => {
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      await assertCanManageSessions([sessionId]);
+      const sessionsById = new Map<SessionId, SessionMeta>();
+      for (const cached of Object.values(store.get(sessionMetaCacheAtom))) {
+        if (cached?.id) sessionsById.set(cached.id, cached);
+      }
+
+      const loadFreshMeta = async (id: SessionId): Promise<SessionMeta | undefined> => {
+        const entry = await runtime.repo.getDocMeta(getSessionRoomId(id));
+        if (isLoroRepoDocDeleted(entry)) {
+          sessionsById.delete(id);
+          return undefined;
+        }
+        if (entry?.meta) {
+          const meta = { ...(entry.meta as SessionMeta), id };
+          sessionsById.set(id, meta);
+          return meta;
+        }
+        return sessionsById.get(id);
+      };
+
+      const targetMeta = await loadFreshMeta(sessionId);
+      if (!targetMeta) {
+        throw new Error('Session not found');
+      }
+
+      if (parentConversationId !== null) {
+        let cursor: SessionId | null = parentConversationId;
+        const visited = new Set<string>();
+        while (cursor && !visited.has(cursor)) {
+          visited.add(cursor);
+          const meta = await loadFreshMeta(cursor);
+          if (!meta) break;
+          cursor = (resolveSessionTreeParentId(meta) as SessionId | undefined) ?? null;
+        }
+      }
+
+      if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
+        throw new Error('Workspace changed before updating parent conversation');
+      }
+
+      const validation = validateSetParentConversation({
+        sessionId,
+        parentConversationId,
+        sessionsById,
+      });
+      if (!validation.ok) {
+        throw new Error(validation.error.message);
+      }
+      if (validation.resolvedParentId !== null) {
+        await assertCanManageSessions([sessionId, validation.resolvedParentId]);
+      }
+
+      await updateSessionMetadata(sessionId, {
+        parentConversationId: validation.resolvedParentId,
+      });
+    },
+    [runtime, store, assertCanManageSessions, updateSessionMetadata]
+  );
+
   const markSessionRead = useCallback(
     async (sessionId: SessionId, lastMessageAt?: number | null) => {
       if (!runtime) {
@@ -815,9 +843,10 @@ export function useSessionActions(): SessionActions {
       const baseReadAt = getFiniteTimestamp(lastMessageAt) ?? now;
       const roomId = getSessionRoomId(sessionId);
       const cachedMeta = store.get(sessionMetaCacheAtom)[roomId] as SessionMeta | undefined;
+      const unreadMessageAt = getFiniteTimestamp(cachedMeta?.unreadMessageAt) ?? 0;
       const snoozedUntil = getFiniteTimestamp(cachedMeta?.snoozedUntil);
       const expiredSnoozeAt = snoozedUntil !== null && snoozedUntil <= now ? snoozedUntil : 0;
-      const readAt = Math.max(baseReadAt, expiredSnoozeAt);
+      const readAt = Math.max(baseReadAt, unreadMessageAt, expiredSnoozeAt);
       const seenFailedUserMsgId =
         cachedMeta && hasUnseenFailedLatestTurn(cachedMeta)
           ? cachedMeta.lastFailedUserMsgId
@@ -897,12 +926,19 @@ export function useSessionActions(): SessionActions {
           : (lastMessageAt ?? expiredSnoozeAt);
       if (effectiveLastMessageAt === null) return;
 
-      // Unread is the durable comparison `effectiveLastMessageAt > lastReadAt`. Move
-      // only this receipt behind the latest known activity; do not touch the
-      // activity timestamp, which would reorder the sidebar.
+      // Unread is the durable comparison `effectiveUnreadAt > lastReadAt`. Move
+      // this receipt behind the latest known activity, and if this session had
+      // quiet Agent-consumed turns (`unreadMessageAt: null` or lagging), lift
+      // `unreadMessageAt` so the manual unread mark actually shows without
+      // touching `lastMessageAt` (which would reorder the sidebar).
+      const sourceMeta = repoMeta ?? cachedMeta;
+      const currentUnreadAt = sourceMeta ? resolveSessionEffectiveUnreadAt(sourceMeta) : null;
+      const needsUnreadWatermark =
+        currentUnreadAt === null || currentUnreadAt < effectiveLastMessageAt;
       await updateSessionPreference(sessionId, {
         lastReadAt: effectiveLastMessageAt - 1,
-      } as Partial<SessionMeta>);
+        ...(needsUnreadWatermark ? { unreadMessageAt: effectiveLastMessageAt } : {}),
+      });
     },
     [runtime, store, updateSessionPreference]
   );
@@ -1403,6 +1439,7 @@ export function useSessionActions(): SessionActions {
     acknowledgeSessionFailure,
     setSessionTabClosed,
     transferSessionOwner,
+    setSessionParentConversation,
     deleteSessions,
     archiveSession,
     setTreeCollaborationStopped,

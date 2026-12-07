@@ -593,16 +593,27 @@ resident ACP process when the next turn changes identity. See the
 
 ## Encrypted Roost history
 
-The owner keeps SQLite history, its sidecars, and its writer identity in the retained
-device's content directory under `roost/`. Member removal and device revocation drain
-the owner and erase this directory. A durable identity receipt retries cleanup before
-reopen. Other devices and workspaces keep their own files. Roost streams stay local.
+The owner keeps SQLite history (`history.sqlite3`), its remote-read replica
+(`remote-read.sqlite3`), sidecars, and writer identity in the retained device's content
+directory under `roost/`. Owned and remote-read Roost streams sync over bucket `lody-ec`
+using `LSCE v2` (`roost-update`, purpose code `10`, update batches only — never snapshots),
+with independent Roost author signing keys. Member removal and device revocation drain the
+owner and erase `roost/`. A durable identity receipt retries cleanup before reopen. Other
+devices and workspaces keep their own files.
 
-Remote clients require `e2eeRoostHistory: 1` and use encrypted feature RPC.
-A read uses exact-session read authority. Input acceptance requires session execution
-authority and a signed user entry. The owner verifies the intent and the sender before
-writing, and verifies the stored input again at execution. Fork and edit-and-resend run
-on the owner. Attachment manifests retain their original storage session.
+Encrypted daemons advertise `e2eeRoostStreams: 1`. Remote browsers and desktops
+sync directly over `lody-ec` via `RoostHistoryReplica` and write signed user turns
+carrying `entry.e2eeIntent`. Daemon-hosted cross-machine writes sync over `lody-ec`
+from isolated ephemeral `remote-write-*.sqlite3` stores under `roost/`. Standalone
+CLI commands use local `history.sqlite3` for sessions owned by the current
+machine, including offline exports. Trusted same-machine IPC supports
+`session/history-read` for those sessions. The owner verifies stored input and
+`e2eeIntent` against the workspace ledger at execution. Fork, steer, and
+edit-and-resend remain on encrypted feature RPC. Attachment manifests retain
+their original storage session.
+
+A failed native close releases ownership once the Roost Worker has exited.
+Failures with unconfirmed release continue to fence reuse and erasure.
 
 ## Roost history paging
 
@@ -1051,12 +1062,18 @@ activation; execution restores the matching receipt through ordinary history dis
 RPC is redundant, including for large inputs. Generic history imports and Agent chat
 do not stamp this map, and canceled/terminal input IDs cannot clear a later pause.
 
-Stop details occupy one replaceable `cancelRequest` slot in the Session control doc.
-The existing `lastCanceledTurn` metadata field carries only `cancel-request:<id>`;
-legacy values still directly name a turn. Publish that marker after persisting the
-payload. The watcher waits for matching control data and checks control arrivals on
-its separate cancellation chain. RPC uses the same ID, so a late fallback cannot
-pause fresh input again; a second click gets a new ID even for the same target turn.
+Cancellation details (Stop and `pauseInbox: false` interrupt-and-send) occupy one
+replaceable `cancelRequest` slot in the Session control doc. The existing
+`lastCanceledTurn` metadata field carries only `cancel-request:<id>`; legacy values
+still directly name a turn. Persist `cancelRequest` before publishing the marker, and
+never await whole-Repo `flush()`. Stop writes `pauseInbox: undefined` (which
+`loro-mirror` treats as absent, preserving legacy Stop semantics for older peers),
+while interrupt writes `pauseInbox: false` only when the target machine advertises
+`sessionCancelPolicy`; daemons lacking `sessionCancelPolicy` receive only the immediate interrupt RPC and never a raw `lastCanceledTurn` marker
+that could pause queued input. The watcher waits for matching control data and checks
+control arrivals on its separate cancellation chain. RPC uses the same ID, so a late
+fallback cannot pause fresh input again; a second click gets a new ID even for the
+same target turn.
 
 Execution retains a terminate handle for every attached Session owner, including
 replacements within one turn, so bounded background cleanup can reach the old process

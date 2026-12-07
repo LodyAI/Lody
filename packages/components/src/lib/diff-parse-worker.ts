@@ -5,7 +5,7 @@ import { logDiffPerf, logDiffPerfDurationLazy, getDiffPerfNow } from './diff-per
 import { createWebWorkerRequestClient } from './web-worker-request-client';
 
 const DEFAULT_DIFF_PARSE_WORKER_TIMEOUT_MS = 8_000;
-export const DIFF_PARSE_WORKER_TEXT_CHUNK_LENGTH = 64 * 1024;
+export const DIFF_PARSE_WORKER_TEXT_CHUNK_LENGTH = 512 * 1024;
 
 type DiffParseWorkerInput = {
   readonly path: string;
@@ -318,9 +318,7 @@ function countTextChunksByLength(textLength: number): number {
 }
 
 async function yieldToMainThread(): Promise<void> {
-  await new Promise<void>((resolve) => {
-    globalThis.setTimeout(resolve, 0);
-  });
+  await Promise.resolve();
 }
 
 function formatUnknownError(error: unknown): string {

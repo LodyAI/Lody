@@ -1119,12 +1119,19 @@ void test('the send-time halt read reports an open workspace halt without the fu
   const directory = await fixture(t)
   await execute(
     Effect.gen(function* () {
-      const owner = yield* ownerWithHost(directory)
+      const verifiedChanges = []
+      const upgradeHalts = []
+      const owner = yield* ownerWithHost(directory, {
+        onVerifiedChange: (id) => verifiedChanges.push(id),
+        onUpgradeHalt: (id) => upgradeHalts.push(id)
+      })
       const saved = yield* bind(owner)
       const records = yield* makeRecords(owner.custody, saved, 3)
       yield* owner.host.open(workspaceId)
       yield* owner.host.ingestLedgerRecords(workspaceId, page(records, saved.genesisHashHex, 0))
       assert.equal(yield* owner.host.upgradeHalt(workspaceId), null)
+      assert.deepEqual(verifiedChanges, [workspaceId])
+      assert.deepEqual(upgradeHalts, [])
       const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(saved.genesisHashHex, 'hex')))
       const signer = yield* owner.custody.openDevice(genesis)
       const body = Result.getOrThrow(
@@ -1145,6 +1152,21 @@ void test('the send-time halt read reports an open workspace halt without the fu
         )
       )
       assert.equal(yield* owner.host.upgradeHalt(workspaceId), records.length)
+      assert.deepEqual(verifiedChanges, [workspaceId])
+      assert.deepEqual(upgradeHalts, [workspaceId])
+      const signResult = yield* Effect.result(
+        owner.host.signForkClaimResolution(workspaceId, {
+          targetMachineDeviceIdHex: '11'.repeat(32),
+          conflictSignerDeviceIdHex: '22'.repeat(32),
+          conflictPosition: 1,
+          localHeadHex: '33'.repeat(32),
+          claimedHeadHex: '44'.repeat(32)
+        })
+      )
+      assert.equal(Result.isFailure(signResult), true)
+      if (Result.isFailure(signResult)) {
+        assert.equal(signResult.failure.code, 'upgrade-required')
+      }
     })
   )
 })
@@ -1502,7 +1524,10 @@ for (const kind of ['update_batch', 'snapshot'])
           { kind: 'flock', flockDocId: `${workspaceId}:wf:workspace` },
           { kind: 'doc', docId: 'preview-comment-synthetic' },
           { kind: 'flock', flockDocId: `${workspaceId}:fi:synthetic` },
-          { kind: 'flock', flockDocId: `${workspaceId}:fis:synthetic` }
+          { kind: 'flock', flockDocId: `${workspaceId}:fis:synthetic` },
+          ...(kind === 'update_batch'
+            ? [{ kind: 'roost', streamId: `${workspaceId}:sh:synthetic-session` }]
+            : [])
         ]) {
           const sealed = yield* owner.host.seal(workspaceId, {
             epoch: 0,
@@ -1544,6 +1569,53 @@ for (const kind of ['update_batch', 'snapshot'])
               owner.host.seal(workspaceId, {
                 epoch: 0,
                 room: { kind: 'flock', flockDocId: 'code-index' },
+                context,
+                plaintext,
+                additionalData
+              })
+            )
+          ),
+          true
+        )
+        const snapshotContext = {
+          protocol: 'loro-streams-crdt-payload-protection',
+          version: 2,
+          kind: 'snapshot'
+        }
+        assert.equal(
+          Result.isFailure(
+            yield* Effect.result(
+              owner.host.seal(workspaceId, {
+                epoch: 0,
+                room: { kind: 'roost', streamId: `${workspaceId}:sh:synthetic-session` },
+                context: snapshotContext,
+                plaintext,
+                additionalData
+              })
+            )
+          ),
+          true
+        )
+        assert.equal(
+          Result.isFailure(
+            yield* Effect.result(
+              owner.host.openContent(workspaceId, {
+                room: { kind: 'roost', streamId: `${workspaceId}:sh:synthetic-session` },
+                context: snapshotContext,
+                header: new Uint8Array([4]),
+                sealed: plaintext,
+                additionalData
+              })
+            )
+          ),
+          true
+        )
+        assert.equal(
+          Result.isFailure(
+            yield* Effect.result(
+              owner.host.seal(workspaceId, {
+                epoch: 0,
+                room: { kind: 'roost', streamId: 'other-workspace:sh:synthetic-session' },
                 context,
                 plaintext,
                 additionalData

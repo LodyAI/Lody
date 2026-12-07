@@ -376,15 +376,21 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
   };
   /**
    * Every node's fold as this viewer first sees it: an imported change then
-   * keeps this viewer's previous fold of that node.
+   * keeps this viewer's previous fold of that node. Populates `kids` in the same
+   * pass so the first `getSnapshot()` does not walk the entire WASM tree twice.
    */
-  const registerAll = (nodes: Node[]) => {
+  const registerAll = (parentKey: string, nodes: Node[]) => {
+    const childIds: string[] = [];
     for (const node of nodes) {
       readAttrs(node);
-      registerAll(node.children() ?? []);
+      const id = node.id as string;
+      childIds.push(id);
+      registerAll(id, node.children() ?? []);
     }
+    if (childIds.length > 0 || parentKey === ROOT_KEY) kids.set(parentKey, childIds);
   };
-  registerAll(tree.roots());
+  registerAll(ROOT_KEY, tree.roots());
+  mirrorBroken = false;
   const stopFoldWatch = doc.subscribe((batch) => {
     for (const event of batch.events) {
       if (event.diff.type === 'tree') {
@@ -706,9 +712,27 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       let isEmpty = true;
       ensureMirror();
       const visit = (key: string, depth: number, hidden: boolean, parentId: TodayNodeId | null) => {
+        if (hidden && !isEmpty) return;
         for (const raw of kids.get(key) ?? []) {
           const id = raw as TodayNodeId;
           const children = kids.get(raw);
+          if (hidden) {
+            // Inside a collapsed subtree while `isEmpty` is still unknown: only check
+            // whether any hidden descendant has non-empty text, then stop descending.
+            if (!isEmpty) return;
+            let rich = richCache.get(raw);
+            if (!rich) {
+              const node = live(id);
+              if (!node) continue;
+              rich = cachedRich(node);
+            }
+            if (rich.text.trim()) {
+              isEmpty = false;
+              return;
+            }
+            if (children && children.length > 0) visit(raw, depth + 1, true, id);
+            continue;
+          }
           let rich = richCache.get(raw);
           let attrs = attrCache.get(raw);
           if (!rich || !attrs) {
@@ -720,34 +744,32 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
           const collapsed = viewFolds.get(raw) ?? attrs.collapsed;
           const hasChildren = !!children && children.length > 0;
           if (isEmpty && rich.text.trim()) isEmpty = false;
-          if (!hidden) {
-            // Unchanged rows keep their object, so memoized rows skip rendering.
-            const old = viewById.get(raw);
-            const nodeView =
-              old &&
-              old.text === rich.text &&
-              old.mentions === rich.mentions &&
-              old.parentId === parentId &&
-              old.depth === depth &&
-              old.collapsed === collapsed &&
-              old.hasChildren === hasChildren &&
-              old.todo === attrs.todo
-                ? old
-                : {
-                    id,
-                    parentId,
-                    depth,
-                    text: rich.text,
-                    mentions: rich.mentions,
-                    collapsed,
-                    hasChildren,
-                    ...(attrs.todo ? { todo: attrs.todo } : {}),
-                  };
-            if (nodeView !== old) viewById.set(raw, nodeView);
-            nextIndex.set(raw, visible.length);
-            visible.push(nodeView);
-          }
-          visit(raw, depth + 1, hidden || collapsed, id);
+          // Unchanged rows keep their object, so memoized rows skip rendering.
+          const old = viewById.get(raw);
+          const nodeView =
+            old &&
+            old.text === rich.text &&
+            old.mentions === rich.mentions &&
+            old.parentId === parentId &&
+            old.depth === depth &&
+            old.collapsed === collapsed &&
+            old.hasChildren === hasChildren &&
+            old.todo === attrs.todo
+              ? old
+              : {
+                  id,
+                  parentId,
+                  depth,
+                  text: rich.text,
+                  mentions: rich.mentions,
+                  collapsed,
+                  hasChildren,
+                  ...(attrs.todo ? { todo: attrs.todo } : {}),
+                };
+          if (nodeView !== old) viewById.set(raw, nodeView);
+          nextIndex.set(raw, visible.length);
+          visible.push(nodeView);
+          if (hasChildren) visit(raw, depth + 1, collapsed, id);
         }
       };
       visit(ROOT_KEY, 0, false, null);

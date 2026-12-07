@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, readdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -295,4 +296,66 @@ it('binds version 2 to the request ID and origin and refuses it without the X-Wi
   await expect(decryptShareDelivery(key.privateKey, 'request', envelope)).rejects.toThrow(
     'version 2'
   );
+});
+
+it('cross-verifies the independent Python session-share-delivery-v2 test vector', async () => {
+  const vector = JSON.parse(
+    readFileSync(
+      new URL(
+        '../../../packages/e2ee-core/test/session-share-delivery-v2-vector.json',
+        import.meta.url
+      ),
+      'utf8'
+    )
+  ) as {
+    validCases: ReadonlyArray<{
+      name: string;
+      shareRequestId: string;
+      callerRetryRequestId: string;
+      origin: string;
+      secret: string;
+      xwingSeed: string;
+      xwingPublicKey: string;
+      aadUtf8: string;
+      aadHex: string;
+      envelope: { version: 2; origin: string; sealed: string };
+    }>;
+    invalidCases: ReadonlyArray<{
+      name: string;
+      xwingSeed: string;
+      xwingPublicKey: string;
+      decryptRequestId: string;
+      envelope: { version: 2; origin: string; sealed: string };
+    }>;
+  };
+
+  for (const c of vector.validCases) {
+    expect(c.shareRequestId, c.name).not.toBe(c.callerRetryRequestId);
+    expect(JSON.stringify(['lody-share-delivery-v2', c.shareRequestId, c.origin]), c.name).toBe(
+      c.aadUtf8
+    );
+    expect(Buffer.from(c.aadUtf8, 'utf8').toString('hex'), c.name).toBe(c.aadHex);
+    const xwing = {
+      key: { xwingPublicKey: c.xwingPublicKey, xwingSeed: c.xwingSeed },
+      box: xwingSealedBoxPort,
+    };
+    expect(await decryptShareDelivery('', c.shareRequestId, c.envelope, xwing), c.name).toBe(
+      c.secret
+    );
+    await expect(
+      decryptShareDelivery('', c.callerRetryRequestId, c.envelope, xwing),
+      `${c.name}:retry-id-rejected`
+    ).rejects.toThrow();
+  }
+
+  for (const c of vector.invalidCases) {
+    const xwing = {
+      key: { xwingPublicKey: c.xwingPublicKey, xwingSeed: c.xwingSeed },
+      box: xwingSealedBoxPort,
+    };
+    await expect(
+      decryptShareDelivery('', c.decryptRequestId, c.envelope, xwing),
+      c.name
+    ).rejects.toThrow();
+  }
 });

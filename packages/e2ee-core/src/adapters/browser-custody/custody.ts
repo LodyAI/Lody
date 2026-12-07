@@ -310,7 +310,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
           );
         });
       };
-      const available = (r: Effect.Success<ReturnType<typeof read>>) =>
+      const available = (r: Effect.Success<ReturnType<typeof read>>, requireWritable = true) =>
         Effect.gen(function* () {
           if (!r.marker) {
             if (r.key) return yield* fail('indeterminate');
@@ -322,7 +322,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
           yield* db.run<void>('ClientKeyCustody', ['nonces'], 'readonly', (tx, done) =>
             checkNonces(tx, r.marker!, () => done(undefined))
           );
-          yield* assertClientWritable(db);
+          if (requireWritable) yield* assertClientWritable(db);
           const probe = yield* open(r.key, 'device-credential', r.marker.probe);
           try {
             if (!bytesEqual(probe, PROBE)) return yield* fail('corrupt');
@@ -585,7 +585,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
                 return yield* fail('corrupt');
               const blob = new Uint8Array(inputBlob);
               yield* eligibility;
-              const k = yield* available(yield* read());
+              const k = yield* available(yield* read(), false);
               return yield* open(k, purpose, blob);
             })
           ),

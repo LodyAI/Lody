@@ -7,7 +7,13 @@ import {
 } from '@loro-dev/roost/lody-history';
 import { decodeJson } from '@loro-dev/roost';
 import {
+  isValidRoostDispatchScalars,
+  isValidRoostPrimaryContent,
+  normalizeRoostSessionEntry,
+  projectRoostEntry,
   projectRoostSegments,
+  ROOST_CLEAR_FIELDS_KEY,
+  sanitizeInheritedInvalidRoostFields,
   type SessionEntry,
   type RoostHistorySegment,
 } from '@lody/shared/session-data';
@@ -183,6 +189,22 @@ function fullTextShape(shape: Shape): Shape {
     Object.entries(shape).map(([name, part]) => [name, fullTextShape(part)])
   );
 }
+function cropToShape(value: unknown, shape: Shape): unknown {
+  if (shape === textPresence) return typeof value === 'string' ? (value.trim() ? 'x' : '') : value;
+  if (shape === true) return value;
+  if (Array.isArray(shape)) {
+    return Array.isArray(value) ? value.map((item) => cropToShape(item, shape[0]!)) : value;
+  }
+  if (!plain(value)) return value;
+  const result: Record<string, unknown> = {};
+  for (const [name, part] of Object.entries(shape)) {
+    if (Object.hasOwn(value, name) && value[name] !== undefined) {
+      result[name] = cropToShape(value[name], part);
+    }
+  }
+  return result;
+}
+
 function textPresenceOnly(value: unknown, shape: Shape): unknown {
   if (shape === textPresence) return typeof value === 'string' ? (value.trim() ? 'x' : '') : value;
   if (shape === true) return value;
@@ -331,13 +353,22 @@ async function validateIdentity(
     throw new Error('Roost selected history identity is incomplete');
 }
 
+const bytesEqual = (left: Uint8Array, right: Uint8Array): boolean => {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+};
+
 /** Project segments in stored order using primary-state precedence.
  * The owner supplies the generation/event observation. */
 export async function readRoostSelectedEntries(
   host: RoostNodeStream,
   history: NodeLodyHistory,
   members: readonly Member[],
-  shape: Shape = roostInspectionShape
+  shape: Shape = roostInspectionShape,
+  options?: { readonly encrypted?: boolean; readonly localOwner?: Uint8Array }
 ): Promise<SessionEntry[]> {
   const segments: RoostHistorySegment[] = [];
   const primaries = new Map<string, { member: Member; content: unknown }>();
@@ -349,8 +380,19 @@ export async function readRoostSelectedEntries(
       member.physicalSegmentId ?? member.segmentId
     );
     const content = await selectedValue(host, member.turnId, { path: [key('content')] }, shape);
+    if (isPrimarySegmentId(member.segmentId)) {
+      if (!isValidRoostPrimaryContent(content, member.businessId)) continue;
+      let cleanPrimary = content;
+      if (ROOST_CLEAR_FIELDS_KEY in content) {
+        cleanPrimary = { ...content };
+        delete cleanPrimary[ROOST_CLEAR_FIELDS_KEY];
+      }
+      primaries.set(member.businessId, { member, content: cleanPrimary });
+      segments.push({ ...member, content: cleanPrimary, sealed: false });
+      continue;
+    }
+    if (!primaries.has(member.businessId)) continue;
     segments.push({ ...member, content, sealed: false });
-    if (isPrimarySegmentId(member.segmentId)) primaries.set(member.businessId, { member, content });
   }
   const entries = projectRoostSegments(segments) as SessionEntry[];
   for (let index = 0; index < entries.length; index++) {
@@ -359,21 +401,90 @@ export async function readRoostSelectedEntries(
     if (!primary) continue;
     const primaryId = Buffer.from(primary.member.turnId).toString('hex');
     const states = await history.listStateSegments(primary.member.turnId);
-    const state = states.at(-1);
-    if (!state) continue;
-    await validateIdentity(host, state.turnId, entry.id, state.segmentId);
+    if (!states.length) continue;
+    const header = await host.readTurnHeader(primary.member.turnId);
+    if (header.kind !== 'found') throw stale();
+    const requirePrimaryOwner =
+      !header.turn.sealed || (options?.encrypted === true && entry.role === 'assistant');
+    const eligibleStates = requirePrimaryOwner
+      ? states.filter((state) => bytesEqual(state.owner, header.turn.owner))
+      : options?.encrypted === true && entry.role === 'user' && options.localOwner
+        ? (() => {
+            const localStates = states.filter((state) =>
+              bytesEqual(state.owner, options.localOwner!)
+            );
+            return localStates.length > 0
+              ? localStates
+              : states.filter((state) => bytesEqual(state.owner, header.turn.owner));
+          })()
+        : states;
+    if (!eligibleStates.length) continue;
+    if (options?.encrypted === true && (entry.role === 'user' || entry.role === 'system')) {
+      const fullPrimary = await selectedValue(
+        host,
+        primary.member.turnId,
+        { path: [key('content')] },
+        true
+      );
+      const validStates: { readonly owner: Uint8Array; readonly content: unknown }[] = [];
+      for (const state of eligibleStates) {
+        try {
+          await validateIdentity(host, state.turnId, entry.id, state.segmentId);
+          const content = await selectedValue(host, state.turnId, { path: [key('content')] }, true);
+          validStates.push({ owner: state.owner, content });
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'stale') throw error;
+        }
+      }
+      if (validStates.length) {
+        const projected = projectRoostEntry(
+          fullPrimary,
+          primaryId,
+          validStates.map((state) => state.content),
+          undefined,
+          {
+            businessId: entry.id,
+            strictState: false,
+            encrypted: true,
+            isPrimaryOwnerState: (stateIdx) =>
+              bytesEqual(validStates[stateIdx]!.owner, header.turn.owner),
+          }
+        );
+        const normalized = normalizeRoostSessionEntry(entry.id, projected);
+        entries[index] = cropToShape(normalized, shape) as SessionEntry;
+      }
+      continue;
+    }
     const stateShape = shape === roostTranscriptShape ? fullTextShape(shape) : shape;
     const baseline =
       shape === roostTranscriptShape
         ? await selectedValue(host, primary.member.turnId, { path: [key('content')] }, stateShape)
         : primary.content;
-    const projected = textPresenceOnly(
-      await selectedState(host, state.turnId, primaryId, baseline, stateShape),
-      shape
-    );
-    if (!plain(projected) || projected.id !== entry.id)
-      throw new Error('Roost projected state identity mismatch');
-    entries[index] = projected as SessionEntry;
+    for (let stateIndex = eligibleStates.length - 1; stateIndex >= 0; stateIndex--) {
+      const state = eligibleStates[stateIndex]!;
+      try {
+        await validateIdentity(host, state.turnId, entry.id, state.segmentId);
+        const rawState = await selectedState(host, state.turnId, primaryId, baseline, stateShape);
+        if (!plain(rawState)) continue;
+        const sanitizedState = sanitizeInheritedInvalidRoostFields(baseline, rawState);
+        const projected = textPresenceOnly(sanitizedState, shape);
+        if (
+          !plain(projected) ||
+          projected.id !== entry.id ||
+          projected.role !== entry.role ||
+          typeof projected.timestamp !== 'string' ||
+          !isValidRoostDispatchScalars(projected) ||
+          (projected.items !== undefined &&
+            (!Array.isArray(projected.items) || !projected.items.every(plain)))
+        ) {
+          continue;
+        }
+        entries[index] = projected as SessionEntry;
+        break;
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'stale') throw error;
+      }
+    }
   }
   return entries;
 }

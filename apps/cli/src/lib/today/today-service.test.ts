@@ -79,12 +79,10 @@ describe('today-service real-boundary invariants', () => {
     const day = '2026-12-07' as TodayDate;
     const docId = getTodayDocId('alice', day);
 
-    // Unregistered day returns exists:false without registering meta in the real LoroRepo.
     const emptyRead = await readTodayPage(ctx, { date: day });
     expect(emptyRead.exists).toBe(false);
     expect(await manager.repo.getDocMeta(docId)).toBeUndefined();
 
-    // Seed two real session metas: one owned by alice (visible), one owned by bob (hidden).
     const aliceSession = 'ses_alice' as SessionId;
     const bobSession = 'ses_bob' as SessionId;
     await manager.repo.upsertDocMeta(getSessionRoomId(aliceSession), {
@@ -102,7 +100,6 @@ describe('today-service real-boundary invariants', () => {
       isArchived: false,
     } as SessionMeta);
 
-    // Read-only role cannot mutate Today.
     await expect(
       addToTodayPage(makeCtx({ workspace: { ...ctx.workspace, role: 'guest' } }), {
         date: day,
@@ -110,7 +107,6 @@ describe('today-service real-boundary invariants', () => {
       })
     ).rejects.toThrow(/Read-only workspace role/);
 
-    // Authorized member writes a node referencing both sessions.
     const added = await addToTodayPage(ctx, {
       date: day,
       todo: true,
@@ -122,7 +118,6 @@ describe('today-service real-boundary invariants', () => {
     const listed = await listTodayPages(ctx, { date: day });
     expect(listed.entries.map((entry) => entry.docId)).toEqual([docId]);
 
-    // Reading back resolves Alice's visible title + status and redacts Bob's hidden session.
     const read = await readTodayPage(ctx, { date: day });
     expect(read.exists).toBe(true);
     expect(read.nodes[0]?.text).toContain('Alice OAuth Debug');
@@ -142,7 +137,6 @@ describe('today-service real-boundary invariants', () => {
       expect.objectContaining({ kind: 'session', id: bobSession, accessible: false }),
     ]);
 
-    // E2EE export redacts restricted titles on disk and enforces 0600 even on overwrite.
     const outDir = path.join(tempDir, 'export');
     const { pages } = await collectTodayExportPages(ctx, { date: day });
     await writeTodayExportToDirectory({
@@ -160,7 +154,6 @@ describe('today-service real-boundary invariants', () => {
 
     if (process.platform !== 'win32') {
       expect(statSync(exportedPath).mode & 0o777).toBe(0o600);
-      // Pre-existing looser 0644 file must be tightened back to 0600 on E2EE overwrite.
       const overwriteTarget = path.join(tempDir, 'existing-loose.md');
       writeFileSync(overwriteTarget, 'old', { mode: 0o644 });
       chmodSync(overwriteTarget, 0o644);

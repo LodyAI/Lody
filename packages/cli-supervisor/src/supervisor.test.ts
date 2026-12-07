@@ -1028,4 +1028,76 @@ describe('CliSupervisor lifecycle actor', () => {
     expect(decideExit).toHaveBeenCalledTimes(2);
     expect(supervisor.getState().phase).toBe('fatal');
   });
+
+  it('keeps startup grace across fast startup probes and falls back to probeIntervalMs after grace or runtime loss', async () => {
+    const run = createRun(910);
+    const runtime = {
+      schemaVersion: 1 as const,
+      phase: 'running' as const,
+      pid: 910,
+      updatedAtMs: 1,
+      issues: [],
+    };
+    let available = false;
+    let probeCalls = 0;
+    const phases: string[] = [];
+    const fetchRuntimeState = vi.fn(async () => {
+      probeCalls += 1;
+      return available ? runtime : null;
+    });
+    const supervisor = createSupervisor(async () => ({ spawn: () => run.handle }), {
+      fetchRuntimeState,
+      probeIntervalMs: 1_000,
+      startupProbeIntervalMs: 75,
+      probeFailureThreshold: 3,
+      onStateChange: (state) => phases.push(state.phase),
+    });
+
+    await supervisor.start();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(supervisor.getState().phase).toBe('starting');
+    expect(phases).not.toContain('reconnecting');
+
+    available = true;
+    await vi.advanceTimersByTimeAsync(75);
+    expect(supervisor.getState().phase).toBe('running');
+
+    available = false;
+    const callsAtHealthy = probeCalls;
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(supervisor.getState().phase).toBe('reconnecting');
+    expect(probeCalls - callsAtHealthy).toBeLessThanOrEqual(4);
+
+    const callsAtUnavailable = probeCalls;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(probeCalls - callsAtUnavailable).toBe(1);
+    const stopFirst = supervisor.stop();
+    run.exit({ code: 0, stdout: '', stderr: '' });
+    await stopFirst;
+
+    const hungRun = createRun(911);
+    let hungProbes = 0;
+    const hungSupervisor = createSupervisor(async () => ({ spawn: () => hungRun.handle }), {
+      fetchRuntimeState: vi.fn(async () => {
+        hungProbes += 1;
+        return null;
+      }),
+      probeIntervalMs: 1_000,
+      startupProbeIntervalMs: 75,
+      probeFailureThreshold: 3,
+    });
+    await hungSupervisor.start();
+    await vi.advanceTimersByTimeAsync(2_925);
+    expect(hungSupervisor.getState().phase).toBe('starting');
+
+    await vi.advanceTimersByTimeAsync(75);
+    expect(hungSupervisor.getState().phase).toBe('reconnecting');
+
+    const probesAfterGrace = hungProbes;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hungProbes - probesAfterGrace).toBe(1);
+    const stopHung = hungSupervisor.stop();
+    hungRun.exit({ code: 0, stdout: '', stderr: '' });
+    await stopHung;
+  });
 });

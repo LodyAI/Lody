@@ -217,6 +217,7 @@ function derivePersistentSessionStatus(
     statusViewUnread(
       {
         lastMessageAt: meta.lastMessageAt ?? null,
+        unreadMessageAt: meta.unreadMessageAt,
         lastReadAt: meta.lastReadAt ?? null,
         snoozedUntil: meta.snoozedUntil ?? null,
       },
@@ -466,7 +467,6 @@ function groupTodayTargetsByPage(
   return grouped;
 }
 
-/** Collect known workspace members from current login + alive Today & Session metas. */
 export async function collectWorkspaceMembersFromManager(args: {
   manager: Parameters<typeof listAliveSessionMetas>[0];
   currentUserId: string;
@@ -517,7 +517,6 @@ export async function collectWorkspaceMembersFromManager(args: {
   });
 }
 
-/** List registered Today pages in Workspace Meta (read-only, never creates pages). */
 export async function listTodayPages(
   ctx: TodayServiceContext,
   options: {
@@ -597,7 +596,6 @@ export async function listTodayPages(
   return { entries: checked.filter((entry): entry is TodayListEntry => entry !== null), timeZone };
 }
 
-/** Read a single Today page (bounded by depth/limit unless `all: true`; read-pure on empty days). */
 export async function readTodayPage(
   ctx: TodayServiceContext,
   options: {
@@ -711,7 +709,6 @@ export async function readTodayPage(
   };
 }
 
-/** Search Today pages by optional query and/or todo filter (defaults to last 30d). */
 export async function searchTodayPages(
   ctx: TodayServiceContext,
   options: {
@@ -789,7 +786,6 @@ export async function searchTodayPages(
   return { hits, scannedPages: entries.length, truncated, timeZone };
 }
 
-/** Add one node (default) or an indented outline (`outline: true`) to a Today page. */
 export async function addToTodayPage(
   ctx: TodayServiceContext,
   input: {
@@ -873,7 +869,6 @@ export async function addToTodayPage(
   };
 }
 
-/** Edit one existing node's text (preserving newlines and protecting existing mentions). */
 export async function editTodayNode(
   ctx: TodayServiceContext,
   input: {
@@ -929,7 +924,6 @@ export async function editTodayNode(
   return { node: tx.value, sync: tx.sync };
 }
 
-/** Toggle or set todo state on one or more nodes (grouped by page). */
 export async function updateTodayTodos(
   ctx: TodayServiceContext,
   input: {
@@ -1078,7 +1072,6 @@ export async function moveTodayNodes(
   };
 }
 
-/** Remove one or more nodes (checks full tree including folded children; idempotent on missing nodes). */
 export async function removeTodayNodes(
   ctx: TodayServiceContext,
   input: {
@@ -1147,7 +1140,6 @@ export type ExportedTodayPage = {
   nodes: TodayOutputNode[];
 };
 
-/** Full unbounded export of matching Today pages (walks `getAllNodes()`, includes folded subtrees). */
 export async function collectTodayExportPages(
   ctx: TodayServiceContext,
   options: {
@@ -1253,7 +1245,6 @@ export async function writeTodayExportFile(args: {
   }
 }
 
-/** Write exported Today pages to a directory with 0600 file permissions for E2EE workspaces. */
 export async function writeTodayExportToDirectory(args: {
   pages: readonly ExportedTodayPage[];
   workspaceId: string;

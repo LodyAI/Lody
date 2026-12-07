@@ -171,7 +171,8 @@ workspaceCommand.addCommand(
               currentUserName: auth.userName,
               currentUserEmail: auth.userEmail,
             });
-          }
+          },
+          { offline: options.offline }
         );
 
         if (options.json) {

@@ -23,7 +23,12 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useStableSession } from '@/hooks/useStableSession';
 import { E2eeMemberWaitingArt } from '../e2ee/e2ee-illustrations';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { desktopMemberJoinLink, parseMemberOffer, sameMemberOffer } from '@/lib/e2ee-member-offer';
+import {
+  clearPendingJoinLinkSecret,
+  desktopMemberJoinLink,
+  parseMemberOffer,
+  sameMemberOffer,
+} from '@/lib/e2ee-member-offer';
 import { memberOfferWithGenesis } from '@lody/e2ee-client/member';
 import {
   attemptDesktopInviteHandoff,
@@ -191,6 +196,7 @@ type Runtime = Pick<
 >;
 type Props = {
   offer: E2eeMemberOffer;
+  linkSecret?: string;
   runtime?: Runtime;
   watchClaim?: boolean;
   initialUpgradeRequired?: boolean;
@@ -208,7 +214,10 @@ type Props = {
   onWorkspaceRequested: (workspaceSlug: string | null, workspaceId?: string) => void;
   onHomeRequested: () => void;
 };
-const CLAIM_INTERVAL_MS = 10_000;
+const CLAIM_FAST_WINDOW_MS = 30_000;
+const CLAIM_MEDIUM_WINDOW_MS = 90_000;
+const claimPollDelayMs = (elapsedMs: number): number =>
+  elapsedMs < CLAIM_FAST_WINDOW_MS ? 1_500 : elapsedMs < CLAIM_MEDIUM_WINDOW_MS ? 3_000 : 5_000;
 /** While the request is committed and the key not yet installed. */
 const KEY_WAIT_INTERVALS_MS = [500, 1000, 2000, 3000];
 /** Upper bound of the faster cadence, after which claims return to 10 s. */
@@ -237,6 +246,7 @@ export function E2eeMemberJoinSurface(
   props: Pick<
     Props,
     | 'offer'
+    | 'linkSecret'
     | 'onSignInRequested'
     | 'onEmailVerificationRequested'
     | 'onWorkspaceRequested'
@@ -458,6 +468,7 @@ export function E2eeMemberJoin(props: Props) {
 }
 function JoinSession({
   offer,
+  linkSecret,
   runtime,
   watchClaim,
   initialUpgradeRequired,
@@ -567,6 +578,7 @@ function JoinSession({
     let checking = false;
     let wakePending = false;
     let committedSince: number | undefined;
+    let waitingSince = Date.now();
     let keyWaitAttempt = 0;
     setSlowWait(false);
     const armSlowWait = () => {
@@ -576,7 +588,7 @@ function JoinSession({
       }, KEY_WAIT_SLOW_UI_MS);
     };
     const claim = async () => {
-      let delay = CLAIM_INTERVAL_MS;
+      let delay = claimPollDelayMs(Date.now() - waitingSince);
       checking = true;
       setCheckingKey(true);
       try {
@@ -643,6 +655,7 @@ function JoinSession({
         clearTimeout(slowTimer);
         slowTimer = undefined;
         committedSince = undefined;
+        waitingSince = Date.now();
         keyWaitAttempt = 0;
         setSlowWait(false);
       }
@@ -668,8 +681,10 @@ function JoinSession({
     setError(null);
     try {
       const result = await runtime.prepareMemberJoin(
-        memberOfferWithGenesis(offer, available?.genesisRecordHex)
+        memberOfferWithGenesis(offer, available?.genesisRecordHex),
+        linkSecret ? { linkSecret } : undefined
       );
+      clearPendingJoinLinkSecret(offer.token);
       if (current()) setRequest({ requestId: result.requestId, state: result.state });
     } catch (cause) {
       if (current()) setError(memberJoinFailureKey(cause));
@@ -869,7 +884,11 @@ function JoinSession({
               )}
               {!loading && accountId && emailVerified && !native && !runtime && canOpenDesktop && (
                 <>
-                  <Button onClick={() => attemptDesktopInviteHandoff(desktopMemberJoinLink(offer))}>
+                  <Button
+                    onClick={() =>
+                      attemptDesktopInviteHandoff(desktopMemberJoinLink(offer, linkSecret))
+                    }
+                  >
                     {t('e2ee.team.openDesktop')}
                   </Button>
                   <Button

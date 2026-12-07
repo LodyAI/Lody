@@ -2,6 +2,7 @@ import { Effect, Result } from 'effect';
 import { genesisHash, recordHash, type GenesisHash } from '../foundation/bytes';
 import { keyId } from '../foundation/identifiers';
 import { verifyComposite } from '../crypto/composite-signature';
+import { deviceIdOf } from '../crypto/device-keys';
 import { LedgerError } from './errors';
 import { activeDevice } from './policy';
 import {
@@ -64,14 +65,30 @@ const auditLedgerEffect = Effect.fnUntraced(function* (
     yield* Effect.yieldNow;
     const batch = records.slice(start, start + 32);
     const known = view ? internalViewState(view) : undefined;
+    const batchKeys = new Map<string, Uint8Array>();
     for (const bytes of batch) {
       const parsed = decodeRecord(bytes);
       if (Result.isFailure(parsed)) continue;
       const body = parsed.success.body;
+      const signerId = keyId(body.signer.toBytes());
+      if (body.type === 'genesis') {
+        batchKeys.set(signerId, body.keyBundle.controlPublicKey);
+      } else {
+        const op = body.operation;
+        if (op.type === 'admitMember') {
+          batchKeys.set(
+            keyId(deviceIdOf(op.request.keyBundle)),
+            op.request.keyBundle.controlPublicKey
+          );
+        } else if (op.type === 'admitDevice') {
+          batchKeys.set(keyId(deviceIdOf(op.keyBundle)), op.keyBundle.controlPublicKey);
+        }
+      }
       const controlKey =
         body.type === 'genesis'
           ? body.keyBundle.controlPublicKey
-          : known && activeDevice(known, keyId(body.signer.toBytes()))?.keyBundle.controlPublicKey;
+          : ((known && activeDevice(known, signerId)?.keyBundle.controlPublicKey) ??
+            batchKeys.get(signerId));
       if (!controlKey) continue;
       yield* verifyComposite(
         controlKey,

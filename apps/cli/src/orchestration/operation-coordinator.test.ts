@@ -1,6 +1,8 @@
 import { SessionExecutionService } from '../session/session-execution-service';
 import { Cause, Effect, Exit, FiberMap, Semaphore } from 'effect';
 import { CoordinatorWorkflow } from './coordinator-workflow';
+import { progressIsSettled } from './coordinator-model';
+import { operationInboxCompletion } from './inbox/rules';
 import type { CoordinatorActivity } from './coordinator-activity';
 import type { CoordinatorPorts } from './coordinator-ports';
 import { OperationRepository } from './operation-repository';
@@ -2477,4 +2479,169 @@ it('closes Inbox and SQLite even when an execution drain has a release failure',
   await expect(h.coordinator.stop()).resolves.toBeUndefined();
   expect(internal.store).toBeNull();
   await expect(inbox.wake()).rejects.toBeDefined();
+});
+
+it('finalizes standalone session_create items as fire-and-forget without waiting or enqueueing an inbox wake', async () => {
+  const harness = await makeHarness({ targetInputDurable: true });
+  const standaloneTargetId = 'standalone-target' as SessionId;
+  harness.metas.set(standaloneTargetId, {
+    id: standaloneTargetId,
+    workspaceId: 'workspace-1' as WorkspaceId,
+    machineId: 'machine-1' as MachineId,
+    userId: 'user-1',
+    cliType: 'builtin',
+    agentType: 'codex',
+    parentConversationId: null,
+    latestUserMsgId: 'standalone-turn-1',
+  });
+  // Only the user turn exists — the assistant has NOT finished yet.
+  harness.histories.set(standaloneTargetId, [
+    {
+      id: 'standalone-turn-1',
+      role: 'user',
+      timestamp: '2026-07-20T00:00:00.000Z',
+      items: [{ type: 'text', text: 'independent analysis' }],
+      fileDiff: [],
+      status: 'pending',
+    },
+  ]);
+
+  const seedStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+  seedStore.accept({
+    workspaceId: 'workspace-1' as WorkspaceId,
+    ownerMachineId: 'machine-1' as MachineId,
+    requesterSessionId: harness.requesterSessionId,
+    requesterUserId: 'user-1',
+    operationId: 'standalone-create-op',
+    kind: 'session_create',
+    canonicalCommand: { prompt: 'independent analysis', standalone: true },
+    frozenContinuationConfig: {
+      inputConfig: { cliType: 'builtin', agentType: 'codex', chainDepth: 0 },
+    },
+    initiatorChainDepth: 0,
+    createdAt: '2026-07-19T00:00:00.000Z',
+    deadlineAt: '2026-07-21T00:00:00.000Z',
+    items: [
+      {
+        status: 'active',
+        target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+        inputDurable: true,
+      },
+    ],
+  });
+  seedStore.close();
+
+  harness.coordinator.start();
+  try {
+    await harness.coordinator.wake('reconcile-standalone');
+    await harness.coordinator.idle();
+    const inspectStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    try {
+      const finished = inspectStore.get(harness.requesterSessionId, 'standalone-create-op');
+      expect(finished).toMatchObject({
+        state: 'finished',
+        completion: {
+          type: 'result',
+          value: {
+            items: [
+              {
+                status: 'succeeded',
+                target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+                standalone: true,
+              },
+            ],
+          },
+        },
+      });
+      const unread = inspectStore.inbox.unreadCompleted(
+        {
+          workspaceId: 'workspace-1' as WorkspaceId,
+          sessionId: harness.requesterSessionId,
+          userId: 'user-1',
+        },
+        20
+      );
+      expect(unread.members.some((entry) => entry.operationId === 'standalone-create-op')).toBe(
+        false
+      );
+      // Operation progress publishes 'created' (not prematurely 'succeeded') and settles immediately,
+      // even if a target started running before finalization.
+      expect(inspectStore.listPendingProgress('machine-1' as MachineId)).toEqual([]);
+      const progressRow = harness.histories
+        .get(harness.requesterSessionId)
+        ?.find((row) => row.id === 'operation-progress:requester-1:standalone-create-op');
+      expect(progressRow?.items).toEqual([
+        {
+          type: 'operation_progress',
+          operationId: 'standalone-create-op',
+          operationKind: 'session_create',
+          items: [
+            {
+              target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+              status: 'created',
+            },
+          ],
+        },
+      ]);
+      // Standalone progress also settles when a pre-existing progress card had already reached 'running'.
+      expect(
+        progressIsSettled(
+          finished,
+          {
+            id: 'operation-progress:requester-1:standalone-create-op',
+            role: 'system',
+            timestamp: '2026-07-20T00:00:00.000Z',
+            items: [
+              {
+                type: 'operation_progress',
+                operationId: 'standalone-create-op',
+                operationKind: 'session_create',
+                items: [
+                  {
+                    target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+                    status: 'running',
+                  },
+                ],
+              },
+            ],
+            fileDiff: [],
+          },
+          new Map()
+        )
+      ).toBe(true);
+      // Mixed-batch cancellation strips standalone items from synced completion history.
+      expect(
+        operationInboxCompletion({
+          type: 'cancelled',
+          partial: {
+            items: [
+              {
+                status: 'succeeded',
+                target: { sessionId: standaloneTargetId, userTurnId: 'standalone-turn-1' },
+                standalone: true,
+              },
+              {
+                status: 'cancelled',
+                target: { sessionId: 'target-2' as SessionId, userTurnId: 'turn-2' },
+              },
+            ],
+          },
+        })
+      ).toEqual({
+        type: 'cancelled',
+        partial: {
+          items: [
+            {
+              status: 'cancelled',
+              target: { sessionId: 'target-2' as SessionId, userTurnId: 'turn-2' },
+            },
+          ],
+        },
+      });
+    } finally {
+      inspectStore.close();
+    }
+  } finally {
+    await harness.coordinator.stop();
+  }
 });

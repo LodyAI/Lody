@@ -24,7 +24,10 @@ import { pendingSessionLinkAtom } from '@/lib/session-deep-link';
 import { windowPreparationAtom } from '@/lib/window-preparation';
 import { useEmptySessionDraft } from '@/hooks/use-empty-session-draft';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
-import { getEffectiveSessionActivitySummary } from './session-list-rows';
+import {
+  getEffectiveSessionActivitySummary,
+  resolveSidebarLogicalParentRowId,
+} from './session-list-rows';
 import { MobileLaterSheet } from '../mobile/mobile-later-sheet';
 import {
   useCanManageSessionStatus,
@@ -41,6 +44,7 @@ import {
   FileText,
   Folder,
   GitBranch,
+  GitBranchPlus,
   GitFork,
   Github,
   Image,
@@ -50,6 +54,7 @@ import {
   Pencil,
   Search,
   Trash2,
+  Unlink,
   Users,
   SquareArrowOutUpRight,
 } from 'lucide-react';
@@ -106,6 +111,7 @@ import {
   RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
+import { useOpenParentConversationPicker } from '@/components/sessions/parent-conversation-picker-dialog';
 import { ChatShareImageDialog } from '@/components/sessions/chat-share-image-dialog';
 import {
   DraftSessionChatInterface,
@@ -1197,10 +1203,18 @@ const SessionDetail = ({
   const desktopActionRootRef = useRef<HTMLDivElement>(null);
   const semanticRouterRef = useRef<SemanticActionRouter | null>(null);
   const semanticShortcutsEnabled = useAtomValue(semanticShortcutsFeatureEnabledAtom);
-  const initialTabState = getSessionDetailInitialTabState(sessionId, urlTab, {
-    oneActiveSurface: isMobile,
-  });
-  const [isSidebarOpen, setIsSidebarOpen] = useState(() => initialTabState.sidePanel.open);
+  const initialTabStateRef = useRef<ReturnType<typeof getSessionDetailInitialTabState> | null>(
+    null
+  );
+  const getInitialTabState = () => {
+    if (initialTabStateRef.current === null) {
+      initialTabStateRef.current = getSessionDetailInitialTabState(sessionId, urlTab, {
+        oneActiveSurface: isMobile,
+      });
+    }
+    return initialTabStateRef.current;
+  };
+  const [isSidebarOpen, setIsSidebarOpen] = useState(() => getInitialTabState().sidePanel.open);
   const isSidebarVisible = isSidebarOpen && !isZenLayoutMode;
   const revealRightSidebar = useCallback(() => {
     setZenLayoutMode(false);
@@ -1221,18 +1235,18 @@ const SessionDetail = ({
     repoFullName?: string;
   } | null>(null);
   const [activeSidebarTab, setActiveSidebarTab] = useState<SidebarTab | null>(
-    () => initialTabState.sidePanel.tab
+    () => getInitialTabState().sidePanel.tab
   );
   const [activeSideSessionId, setActiveSideSessionId] = useState<SessionId | null>(
-    () => initialTabState.sidePanel.sideSessionId
+    () => getInitialTabState().sidePanel.sideSessionId
   );
   const [openedSidebarTabs, setOpenedSidebarTabs] = useState<SidebarTab[]>(
-    () => initialTabState.sidePanel.tabs
+    () => getInitialTabState().sidePanel.tabs
   );
   /* Two fixed panels the user dragged together; both render side by side
      whenever either is selected. Closing either dissolves it. */
   const [sidePanelSplit, setSidePanelSplit] = useState<readonly [SidebarTab, SidebarTab] | null>(
-    () => initialTabState.sidePanel.split
+    () => getInitialTabState().sidePanel.split
   );
   /** The start half's share of a split; kept per member pair, not persisted. */
   const [sidePanelSplitRatio, setSidePanelSplitRatio] = useState(SIDE_PANEL_SPLIT_RATIO_DEFAULT);
@@ -1252,9 +1266,9 @@ const SessionDetail = ({
   const [cachedBrowserSessions, setCachedBrowserSessions] = useState<
     BackgroundBrowserSessionEntry<SessionMeta>[]
   >([]);
-  const [viewerTabs, setViewerTabs] = useState<ViewerTab[]>(() => initialTabState.viewerTabs);
+  const [viewerTabs, setViewerTabs] = useState<ViewerTab[]>(() => getInitialTabState().viewerTabs);
   const [activeViewerTabId, setActiveViewerTabId] = useState<string | null>(
-    () => initialTabState.activeViewerTabId
+    () => getInitialTabState().activeViewerTabId
   );
   const selectSidePanelTab = useCallback((tabId: string | null) => {
     if (tabId !== null) {
@@ -1411,8 +1425,18 @@ const SessionDetail = ({
   );
   const codeCollabRequestedRole = useCodeCollabRequestedRole();
   const hasFileProviderViewerTabs = useMemo(
-    () => viewerTabs.some((tab) => tab.type === 'file' || tab.type === 'diff'),
-    [viewerTabs]
+    () =>
+      viewerTabs.some(
+        (tab) =>
+          (tab.type === 'file' || tab.type === 'diff') &&
+          (!isMobile || tab.id === activeViewerTabId)
+      ),
+    [activeViewerTabId, isMobile, viewerTabs]
+  );
+  const hasDiffViewerTabs = useMemo(
+    () =>
+      viewerTabs.some((tab) => tab.type === 'diff' && (!isMobile || tab.id === activeViewerTabId)),
+    [activeViewerTabId, isMobile, viewerTabs]
   );
   const isChangesSidebarActive =
     isSidebarVisible &&
@@ -1439,6 +1463,12 @@ const SessionDetail = ({
       isFileProviderSidebarActive ||
       fileProviderRequestedByInteraction)
   );
+  const activeSessionNeedsFileIndex = Boolean(
+    isFileProviderSidebarActive ||
+    mobileDiffState !== null ||
+    mobileFilesBrowserOpen ||
+    hasDiffViewerTabs
+  );
   const activeSessionFileProviderEnabled = Boolean(
     activeSessionFileProviderRequested && effectiveCodeCollabWorkspaceId
   );
@@ -1446,6 +1476,7 @@ const SessionDetail = ({
     workspaceId: effectiveCodeCollabWorkspaceId,
     sessionId: activeSession?.id ?? sessionId,
     enabled: activeSessionFileProviderEnabled,
+    acquireFileIndex: activeSessionNeedsFileIndex,
     requestedRole: codeCollabRequestedRole,
     machineId: activeSession?.machineId,
     requestedByUserId: user?.id ?? activeSession?.userId,
@@ -1561,8 +1592,10 @@ const SessionDetail = ({
     sendingDraftIdsRef.current.clear();
     desktopTabFocusRegionRef.current = 'conversation';
     setLocalStateSessionId(sessionId);
-    setSidebarRestoreSeq((seq) => seq + 1);
-    setIsSidebarOpen(nextInitialTabState.sidePanel.open);
+    if (isSidebarOpen !== nextInitialTabState.sidePanel.open) {
+      setSidebarRestoreSeq((seq) => seq + 1);
+      setIsSidebarOpen(nextInitialTabState.sidePanel.open);
+    }
     setActiveSidebarTab(nextInitialTabState.sidePanel.tab);
     setActiveSideSessionId(nextInitialTabState.sidePanel.sideSessionId);
     setOpenedSidebarTabs(nextInitialTabState.sidePanel.tabs);
@@ -2445,6 +2478,7 @@ const SessionDetail = ({
     deleteSessions,
     deleteArchivedSession,
     setSessionPinned,
+    setSessionParentConversation,
     transferSessionOwner,
   } = useSessionActions();
   const getOwnerAccessReason = useSessionOwnerAccess();
@@ -3281,6 +3315,7 @@ const SessionDetail = ({
   const [renameDialogTarget, setRenameDialogTarget] = useState<RenameSessionDialogTarget | null>(
     null
   );
+  const openParentPicker = useOpenParentConversationPicker();
 
   // Share-as-image preview target: the selected tab's session plus the plain-text
   // conversation snapshot pulled from its chat surface when the menu item fires.
@@ -4549,7 +4584,11 @@ const SessionDetail = ({
   // into a top tab, the side-panel launcher forks into a right-hand panel.
   const forkActiveConversation = useCallback(
     (placement: 'tab' | 'side-panel' | 'worktree' = 'tab') => {
-      if (!canForkActiveTab || !activeTabSession || forkController.getForkingTurnId(activeTabSession.id)) {
+      if (
+        !canForkActiveTab ||
+        !activeTabSession ||
+        forkController.getForkingTurnId(activeTabSession.id)
+      ) {
         return;
       }
       const activeChatRef = chatRefsMap.current.get(activeTabSessionId);
@@ -4779,12 +4818,7 @@ const SessionDetail = ({
       pending: isCreatingSideSession,
       disabled: launcherState === 'disabled' || isCreatingSideSession,
     };
-  }, [
-    activeTabSessionMachineOnlineStatus,
-    canForkActiveTab,
-    isCreatingSideSession,
-    t,
-  ]);
+  }, [activeTabSessionMachineOnlineStatus, canForkActiveTab, isCreatingSideSession, t]);
   const sidePanelOptions = useMemo<SessionSidePanelOption[]>(
     () => (sideChatOption ? [sideChatOption, ...sidePanelFixedOptions] : sidePanelFixedOptions),
     [sideChatOption, sidePanelFixedOptions]
@@ -6551,6 +6585,43 @@ const SessionDetail = ({
           activeSessionSharing.privateReason === 'machine-not-registered' ||
           (activeSessionSharing.visibility === 'private' && !activeSessionSharing.canManage),
       });
+    }
+    if (
+      activeTabSession &&
+      !activeDraftTab &&
+      !hasActiveViewerTab &&
+      !activeTabSession.parentSessionId &&
+      !activeTabSession.isArchived &&
+      activeSessionSharing?.access !== 'read'
+    ) {
+      const currentParentId = resolveSidebarLogicalParentRowId(
+        activeTabSession
+      ) as SessionId | null;
+      mobileMenuActions.push({
+        id: 'set-parent-conversation',
+        icon: <GitBranchPlus {...stylex.props(detailStyles.icon14)} />,
+        label: currentParentId
+          ? t('sessions.contextMenu.changeParentConversation', 'Change parent conversation…')
+          : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…'),
+        onClick: () => {
+          openParentPicker({
+            sessionId: activeTabSession.id,
+            sessionTitle: activeTabSession.title ?? '',
+          });
+        },
+      });
+      if (currentParentId) {
+        mobileMenuActions.push({
+          id: 'detach-parent-conversation',
+          icon: <Unlink {...stylex.props(detailStyles.icon14)} />,
+          label: t('sessions.contextMenu.detachFromParent', 'Detach as standalone'),
+          onClick: () => {
+            void setSessionParentConversation(activeTabSession.id, null).catch((error: unknown) =>
+              toast.error(error instanceof Error ? error.message : String(error))
+            );
+          },
+        });
+      }
     }
     if (activeSession?.isArchived) {
       mobileMenuActions.push(

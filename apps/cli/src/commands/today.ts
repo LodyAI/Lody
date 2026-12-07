@@ -96,14 +96,19 @@ async function runWithTodayContext<T>(
   const workspace = await resolveWorkspaceOrThrow(auth, options.workspace, {
     offline: options.offline,
   });
-  return await withWorkspaceManager(auth, workspace, commandName, async (manager) =>
-    fn({
-      manager,
-      workspace,
-      requesterUserId: auth.userId,
-      offline: options.offline,
-      origin: 'cli:today',
-    })
+  return await withWorkspaceManager(
+    auth,
+    workspace,
+    commandName,
+    async (manager) =>
+      fn({
+        manager,
+        workspace,
+        requesterUserId: auth.userId,
+        offline: options.offline,
+        origin: 'cli:today',
+      }),
+    { offline: options.offline }
   );
 }
 

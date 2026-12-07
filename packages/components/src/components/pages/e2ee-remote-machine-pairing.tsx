@@ -70,6 +70,7 @@ const styles = stylex.create({
 });
 function remotePairingFailureKey(cause: unknown) {
   const code = requestFailureCode(cause);
+  if (code === 'e2ee_pairing_mac_invalid') return 'e2ee.remoteMachine.macInvalid';
   if (code === 'e2ee_pairing_key_revoked') return 'e2ee.remoteMachine.keyRevoked';
   if (/^(?:e2ee_(?:pairing_)?)?(?:expired|conflict)(?:_create_new_command)?$/.test(code ?? ''))
     return 'e2ee.remoteMachine.expiredOrConflict';
@@ -242,6 +243,9 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
           )}
         </p>
       )}
+      {preview?.status === 'claimed' && preview.macVerified === false && (
+        <p role="alert">{t('e2ee.remoteMachine.macInvalid')}</p>
+      )}
       {preview?.summary && (
         <>
           <div {...stylex.props(styles.machine)}>
@@ -250,6 +254,9 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
               {t('e2ee.remoteMachine.machine', { id: preview.material?.machineId })}
             </span>
           </div>
+          {preview.macVerified && (
+            <p {...stylex.props(styles.message)}>{t('e2ee.remoteMachine.macVerified')}</p>
+          )}
           <p {...stylex.props(styles.message)}>
             {t('e2ee.remoteMachine.location', { location })} ·{' '}
             {t(
@@ -278,6 +285,7 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
         )}
         {session &&
           preview?.summary &&
+          preview.macVerified !== false &&
           ['claimed', 'admitting', 'admitted'].includes(preview.status) && (
             <Button disabled={busy} onClick={approveMachine}>
               {t(

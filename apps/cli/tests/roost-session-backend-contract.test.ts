@@ -953,115 +953,80 @@ describe('Production Roost history semantics', () => {
       await source.close();
     }
   });
-  it('routes encrypted remote owner reads and input acceptance through the feature channel', async () => {
-    const ledger = envelopeFixture(1);
-    const workspaceId = 'test-workspace';
-    const machineId = 'fixture-machine';
-    const requesterDevice = Buffer.from(ledger.owner.raw).toString('hex');
+  it('serves encrypted Roost history through local control on the owning machine', async () => {
+    const machineId = 'fixture-machine' as MachineId;
     const owner = await coldHistoryHandlerFixture(1, {
       machineId,
-      resolveVerifiedExecutionOriginal: makeVerifiedExecutionIntent({
-        workspaceId,
-        genesis: ledger.context.genesis,
-        selfDevice: Buffer.from(ledger.phone.raw).toString('hex'),
-        ledger: ledger.ledger,
-        refreshLedger: Effect.void,
-        isClosed: () => false,
-        readIncoming: () => Effect.succeed(null),
-        openDispatch: () => Effect.die('unexpected dispatch'),
-      }),
+      resolveVerifiedExecutionOriginal: () => Effect.succeed(undefined),
     });
     const doc = [...owner.docs.values()][0]!;
-    await owner.ready(doc.sessionId);
-    await owner.repo.upsertDocMeta(getMachineRoomId(machineId), {
-      id: machineId,
-      protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES, e2eeRoostHistory: 1 },
-    });
-    const context = {
-      requestId: 'verified-request',
-      requesterDevice,
-      expiresAt: Number.MAX_SAFE_INTEGER,
-      signal: new AbortController().signal,
-      authority: { signal: new AbortController().signal, isCurrent: () => true },
-      requester: { accountId: 'test-user', executionUserId: 'test-user' },
-    };
-    const manager = {
-      repo: owner.repo,
-      isEncryptedWorkspace: () => true,
-      requestEncryptedFeature: async (
-        request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest
-      ) => {
-        if (request.method === 'session/history-write')
-          return owner.handler.handleLocalMachineRpc(request, context.signal, context);
-        if (request.method !== 'session/history-read') throw new Error('unexpected owner request');
-        return {
-          ok: true,
-          result: await owner.rpc.readSessionHistoryForRpc(doc.sessionId, request.params.query),
-        };
-      },
-    };
-    const factory = createCommandSessionHistoryFactory(
-      () => manager as never,
-      { machineId: 'remote', userId: 'test-user' } as AuthContext,
-      'test-workspace',
-      async () => {
-        throw new Error('unexpected plaintext request');
-      }
-    );
-    const route = routeRemoteOwnedSessionHistory('remote', factory);
-    const remote = await route(doc, await doc.getMetaState());
     try {
-      const entry = {
-        ...nativeUser('signed-turn'),
-        inputConfig: { prompt: 'signed content', cliType: 'builtin', agentType: 'codex' },
+      await owner.ready(doc.sessionId);
+      doc.handle = await owner.repo.openPersistedDoc(getSessionRoomId(doc.sessionId));
+      doc.composeSessionData(doc.handle.doc, undefined, await doc.getMetaState());
+      const backend = await createSessionBackend(doc);
+      await backend.appendHistoryTurn(nativeUser('local-read'));
+      const message = {
+        type: 'session/history-read',
+        workspaceId: 'test-workspace' as WorkspaceId,
+        machineId,
+        sessionId: doc.sessionId,
+        query: { kind: 'readTurn', turnId: 'local-read' },
+      } as const;
+      const read = async (source: 'local' | 'runtime', targetMachineId: MachineId = machineId) => {
+        const replies: unknown[] = [];
+        await owner.handler.handleMessage(
+          { ...message, machineId: targetMachineId },
+          { source, send: (reply) => replies.push(reply) }
+        );
+        return replies;
       };
-      const ledgerView = ledger.view();
-      const ledgerPosition = ledgerView.length - 1;
-      const signature = await Effect.runPromise(
-        signExecutionIntent({
-          kind: E2EE_INTENT_KIND.memberInput,
-          genesis: ledger.context.genesis,
-          workspaceId,
-          targetMachineId: machineId,
-          scope: doc.sessionId,
-          messageId: entry.id,
-          contentDigest: Buffer.from(turnExecutionDigest(entry)!, 'hex'),
-          ledgerPosition,
-          ledgerHead: ledgerView.head,
-          signer: ledger.owner.ledgerSigner,
-        })
-      );
-      entry.e2eeIntent = encodeE2eeIntentRecord({
-        kind: E2EE_INTENT_KIND.memberInput,
-        signerDeviceId: ledger.owner.deviceId.toBytes(),
-        ledgerPosition,
-        ledgerHead: ledgerView.head.toBytes(),
-        signature,
-      });
-      await expect(
-        remote.inputAcceptance!.accept({
-          ...entry,
-          inputConfig: { ...entry.inputConfig, prompt: 'altered' },
-        })
-      ).rejects.toThrow();
-      expect(await remote.readTurn(entry.id)).toMatchObject({ state: 'missing' });
-      await expect(remote.inputAcceptance!.accept(entry)).resolves.toMatchObject({
-        status: 'accepted',
-        turnId: entry.id,
-      });
-      await expect(remote.readTurn(entry.id)).resolves.toMatchObject({
-        state: 'ready',
-        turn: { id: entry.id, e2eeIntent: entry.e2eeIntent },
-      });
-      await owner.repo.upsertDocMeta(getMachineRoomId(machineId), {
-        id: machineId,
-        protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
-      });
-      await expect(route(doc, await doc.getMetaState())).rejects.toThrow(
-        'Update the owner machine'
-      );
+      expect(await read('local')).toMatchObject([
+        {
+          type: 'session/history-read_response',
+          sessionId: doc.sessionId,
+          success: true,
+          result: { state: 'ready', turn: { id: 'local-read' } },
+        },
+      ]);
+      const refused = [{ success: false, error: 'Session history read access was refused.' }];
+      expect(await read('runtime')).toMatchObject(refused);
+      expect(await read('local', 'other-machine' as MachineId)).toMatchObject(refused);
     } finally {
-      await remote.dispose();
+      await owner.close();
+    }
+  });
+
+  it('opens encrypted Roost stores for standalone --offline commands on their owning machine', async () => {
+    const directory = join(nativeDirectory, 'encrypted-command');
+    const owner = await nativeFixture(undefined, false, undefined, directory);
+    const factory = (machineId: string) =>
+      createCommandSessionHistoryFactory(
+        () => ({ isEncryptedWorkspace: () => true }) as LoroDocumentManager,
+        { machineId, userId: 'test-user' } as AuthContext,
+        'test-workspace',
+        async () => {
+          throw new Error('unexpected plaintext request');
+        },
+        { offline: true }
+      );
+    try {
+      await owner.backend.appendHistoryTurn(nativeUser('local-command'));
+      await expect(
+        nativeFixture(owner.doc.sessionId, false, factory('other-machine'), directory)
+      ).rejects.toThrow('requires a session owned by this machine');
+      const local = await nativeFixture(
+        owner.doc.sessionId,
+        false,
+        factory('test-machine'),
+        directory
+      );
+      try {
+        expect(await local.backend.readHistory()).toMatchObject([{ id: 'local-command' }]);
+      } finally {
+        await local.close();
+      }
+    } finally {
       await owner.close();
     }
   });

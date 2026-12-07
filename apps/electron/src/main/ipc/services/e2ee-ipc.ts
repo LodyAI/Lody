@@ -24,6 +24,7 @@ import type { E2eeRefreshKeyMode, E2eeRefreshOptions, E2eeWorkspaceRuntime } fro
 import { LedgerJoinSource, LedgerLogError, type RecoveryVaultStore } from '@lody/e2ee-core/services'
 import { Bytes, deviceIdOf, type JoinAnchor } from '@lody/e2ee-core/protocol'
 import { joinWorkspaceFromAnchor } from '@lody/e2ee-client/checkpoint-join'
+import { computeMemberJoinRequestMac } from '@lody/e2ee-client/member'
 import { PersonalHostError } from '@lody/e2ee-client/errors'
 import { isLocalPlatform } from '../../platform'
 import {
@@ -943,9 +944,13 @@ export class E2eeIpc extends ProductWindowIpcService {
     return false
   }
   @IpcMethod()
-  async prepareMemberJoin(source: E2eeMemberOffer) {
+  async prepareMemberJoin(source: E2eeMemberOffer, options?: { readonly linkSecret?: string }) {
     sender()
     const offer = MemberOfferSchema.parse(source)
+    const linkSecret =
+      options?.linkSecret === undefined
+        ? undefined
+        : z.string().min(1).max(64).parse(options.linkSecret)
     const identity = getIpcServiceDeps().authService.getCachedSessionIdentity()
     const scope = this.memberScope(offer.workspaceId, identity)
     const cloud = await desktopE2eeCloudClient()
@@ -982,8 +987,22 @@ export class E2eeIpc extends ProductWindowIpcService {
         ? owner.bootstrap.prepareMemberJoin(offer)
         : Effect.fail(new Error('e2ee_account_mismatch'))
     )
+    const requestMac =
+      linkSecret === undefined
+        ? undefined
+        : computeMemberJoinRequestMac({
+            linkSecret,
+            workspaceId: offer.workspaceId,
+            genesisHash: offer.genesisHash,
+            token: offer.token,
+            keyPackageHex: original.keyPackageHex
+          })
     const result = await Effect.runPromise(
-      cloud.client.memberSubmit({ token: offer.token, keyPackageHex: original.keyPackageHex })
+      cloud.client.memberSubmit({
+        token: offer.token,
+        keyPackageHex: original.keyPackageHex,
+        ...(requestMac === undefined ? {} : { requestMac })
+      })
     )
     if (
       result.accountId !== cloud.accountId ||
@@ -2484,6 +2503,24 @@ export class E2eeIpc extends ProductWindowIpcService {
       )
     )
   }
+  /** Sign a permission response this window is writing; the host derives the digest. */
+  @IpcMethod()
+  async signPermissionResponse(
+    workspaceId: string,
+    input: Parameters<NonNullable<E2eeWorkspaceRuntime['signPermissionResponse']>>[1]
+  ) {
+    const id = sender()
+    return observeClientLossOperation('seal', workspaceId, id, () =>
+      withDesktopE2eeAccount(
+        (owner) =>
+          owner.readers.get(workspaceId)?.has(id)
+            ? owner.host.signPermissionResponse(workspaceId, input)
+            : refuseUnopened(owner, workspaceId),
+        workspaceId,
+        false
+      )
+    )
+  }
   @IpcMethod()
   async openContent(
     workspaceId: string,
@@ -2623,30 +2660,6 @@ export class E2eeIpc extends ProductWindowIpcService {
       (owner) =>
         owner.readers.get(workspaceId)?.has(id)
           ? owner.host.signForkClaimResolution(workspaceId, input)
-          : refuseUnopened(owner, workspaceId),
-      workspaceId,
-      false
-    )
-  }
-  @IpcMethod()
-  async prepareForkClaimResolutionRpc(
-    workspaceId: string,
-    input: {
-      readonly targetMachineId: string
-      readonly targetMachineDeviceIdHex: string
-      readonly conflictSignerDeviceIdHex: string
-      readonly conflictPosition: number
-      readonly localHeadHex: string
-      readonly claimedHeadHex: string
-      readonly requestIdHex?: string
-      readonly timeoutMs?: number
-    }
-  ) {
-    const id = sender()
-    return withDesktopE2eeAccount(
-      (owner) =>
-        owner.readers.get(workspaceId)?.has(id)
-          ? owner.host.prepareForkClaimResolutionRpc(workspaceId, input)
           : refuseUnopened(owner, workspaceId),
       workspaceId,
       false

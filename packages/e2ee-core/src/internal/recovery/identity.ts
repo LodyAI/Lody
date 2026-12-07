@@ -1,6 +1,7 @@
 import { Effect, Result } from 'effect';
 import { deriveDeviceKeySet, type DeviceKeyBundle } from '../crypto/device-keys';
 import { openDeviceKeySigner, type DeviceKeySigner } from '../crypto/device-signer';
+import { wasmEd25519PublicKey } from '../crypto/pq-signature-wasm';
 import { deriveXWingPublicKey } from '../crypto/xwing';
 import * as Bytes from '../foundation/bytes';
 import { createEncryptionHandle } from '../foundation/encryption-handle';
@@ -57,9 +58,13 @@ export function disposeRecoveryIdentity(identity: RecoveryIdentity): Effect.Effe
   return closers.get(identity) ?? Effect.void;
 }
 
+/** RFC 8410 Ed25519 PKCS#8 v1 PrivateKeyInfo prefix (16 bytes) preceding the 32-byte seed. */
+const ED25519_PKCS8_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+
 /** Fresh keys only for temporary R. Exports are operation-owned vault plaintext,
- * never a device-store fallback. WebCrypto cannot zeroize imported native signing handles;
- * the X-Wing seed and independent credential secret are wiped explicitly. */
+ * never a device-store fallback. Seeds and private buffers are wiped explicitly on failure. */
 export const generateRecoveryPackage = Effect.fnUntraced(function* (
   binding: Omit<
     RecoveryPrivatePackage,
@@ -74,23 +79,21 @@ export const generateRecoveryPackage = Effect.fnUntraced(function* (
   >
 ) {
   return yield* native(async () => {
-    const signing = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
-    if (!('privateKey' in signing) || !('publicKey' in signing)) {
-      throw vaultError('authentication');
-    }
+    const transportSeed = random(32);
     const encryptionPrivate = random(32);
     const credentialSecret = random(32);
     const signatureSeed = random(32);
-    let transportPrivate: Uint8Array | undefined;
+    const transportPrivate = new Uint8Array(48);
+    transportPrivate.set(ED25519_PKCS8_PREFIX, 0);
+    transportPrivate.set(transportSeed, 16);
     let returned = false;
     try {
       const encryptionPublic = deriveXWingPublicKey(encryptionPrivate);
       if (encryptionPublic === undefined) throw vaultError('wasm-unavailable');
       if (!encryptionPublic) throw vaultError('authentication');
-      const transportPublic = new Uint8Array(
-        await crypto.subtle.exportKey('raw', signing.publicKey)
-      );
-      transportPrivate = new Uint8Array(await crypto.subtle.exportKey('pkcs8', signing.privateKey));
+      const transportPublic = wasmEd25519PublicKey(transportSeed);
+      if (transportPublic === undefined) throw vaultError('wasm-unavailable');
+      if (!transportPublic) throw vaultError('authentication');
       const set = keySetOf(signatureSeed, encryptionPrivate, transportPrivate);
       const result: RecoveryPrivatePackage = {
         ...binding,
@@ -106,11 +109,12 @@ export const generateRecoveryPackage = Effect.fnUntraced(function* (
       returned = true;
       return result;
     } finally {
+      transportSeed.fill(0);
       if (!returned) {
         encryptionPrivate.fill(0);
         credentialSecret.fill(0);
         signatureSeed.fill(0);
-        transportPrivate?.fill(0);
+        transportPrivate.fill(0);
       }
     }
   });

@@ -247,14 +247,16 @@ plain action, never staged: one click toggles `PopoverActionChip`'s popover,
 which anchors to the pill (the `@lody/ui` Popover `anchor` resolving the enclosing
 `[data-info-bar-surface]`) and takes its width.
 
-The popover shows the complete tree: every ancestor from the topmost live
-opener down, and every descendant. Edges connect rows (root Sessions); a Tab
-opener resolves to its root like the sidebar tree, without the sidebar's depth
-cap. A row is its root Session plus its top Tabs as equal pills; closed Tabs
-are hidden unless current. Each pill is agent icon, live title, and the sidebar's
-`SessionRowStatusIndicator` (waiting > working > unread); the current Session is
-highlighted. Tab pills navigate with root + exact tab ids. The page reads only
-a boolean (`useHasSessionRelations`); the chip builds the tree in the leaf.
+The popover shows the complete logical tree (following `parentConversationId`, falling back
+to `openedBySessionId` when `undefined`): every ancestor from the topmost live parent down,
+and every descendant. Edges connect rows (root Sessions); a Tab opener resolves to its root
+like the sidebar tree, without the sidebar's depth cap. A row is its root Session plus its
+top Tabs as equal pills; closed Tabs are hidden unless current. Each pill is agent icon,
+live title, and the sidebar's `SessionRowStatusIndicator` (`waiting > working > failed > unread`);
+the current Session is highlighted. Tab pills navigate with root + exact tab ids. In writable
+views (`!readOnly` on active root sessions), the tree header also exposes **Parent…** to open
+the workspace-singleton `ParentConversationPickerHost`. The page reads only a boolean
+(`useHasSessionRelations`); the chip builds the tree in the leaf.
 Decision: [relations note](../notes/implemented/feature/2026-09-24-session-relations-chip.md).
 
 The tree header provides **Stop all conversation collaboration**, with a nested

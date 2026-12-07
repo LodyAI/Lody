@@ -15,6 +15,7 @@ import {
   type NativeCloudStreamsToken,
   type NativeCloudWorkspace
 } from '@lody/shared/node/native-cloud-workspace'
+import { scheduleConversationSearchDrop } from '@lody/shared/node/native-conversation-search'
 import type { NativeRepoConnection } from '@lody/shared/node/native-repo'
 import {
   getLocalProjectVisibilityKey,
@@ -39,7 +40,12 @@ const ConvexTokenSchema = z.union([
 
 const attached = new Map<
   string,
-  { accountId: string; handle: Promise<NativeCloudWorkspace>; dataDir: string }
+  {
+    accountId: string
+    handle: Promise<NativeCloudWorkspace>
+    dataDir: string
+    client: RepoClient
+  }
 >()
 const visibilityCache = new Map<
   string,
@@ -57,6 +63,9 @@ function observeIdentity() {
     for (const [workspaceId, entry] of [...attached.entries()]) {
       if (entry.accountId === current) continue
       detachCloudWorkspace(workspaceId)
+      void scheduleConversationSearchDrop(entry.dataDir, workspaceId, async () => ({
+        client: entry.client
+      })).catch(() => {})
     }
     for (const [key, entry] of [...visibilityCache.entries()]) {
       if (entry.accountId !== current) visibilityCache.delete(key)
@@ -174,6 +183,7 @@ async function requestPlaintextStreamsToken(
   dataDir: string,
   accountId: string,
   workspaceId: string,
+  client: RepoClient,
   rejectedToken?: string
 ): Promise<NativeCloudStreamsToken> {
   const siteUrl = import.meta.env.VITE_CONVEX_SITE_URL?.trim()
@@ -193,6 +203,9 @@ async function requestPlaintextStreamsToken(
   })
   if (response.status === 401 || response.status === 403) {
     detachCloudWorkspace(workspaceId)
+    await scheduleConversationSearchDrop(dataDir, workspaceId, async () => ({ client })).catch(
+      () => {}
+    )
     await clearAdmittedPlaintextMarker(dataDir, accountId, workspaceId)
     throw Object.assign(new Error(`native_cloud_token_refused_${response.status}`), {
       status: response.status
@@ -326,7 +339,12 @@ export async function admitNativeCloudReader(
   if (!entry) {
     let initialGrant: NativeCloudStreamsToken | undefined
     try {
-      initialGrant = await requestPlaintextStreamsToken(connection.dataDir, accountId, workspaceId)
+      initialGrant = await requestPlaintextStreamsToken(
+        connection.dataDir,
+        accountId,
+        workspaceId,
+        connection.client
+      )
       const existing = await readAdmittedPlaintextMarker(connection.dataDir, accountId, workspaceId)
       await writeAdmittedPlaintextMarker(
         connection.dataDir,
@@ -359,6 +377,7 @@ export async function admitNativeCloudReader(
           connection.dataDir,
           accountId,
           workspaceId,
+          connection.client,
           rejectedToken
         )
       },
@@ -375,7 +394,7 @@ export async function admitNativeCloudReader(
         import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
       )
     })
-    entry = { accountId, handle, dataDir: connection.dataDir }
+    entry = { accountId, handle, dataDir: connection.dataDir, client: connection.client }
     attached.set(workspaceId, entry)
     handle.catch(() => {
       if (attached.get(workspaceId) === entry) attached.delete(workspaceId)

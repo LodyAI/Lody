@@ -9,6 +9,7 @@ import {
   getMachineFlockAgentConfigs,
   getMachineFlockBuiltinAgentOptOuts,
   getMachineFlockLocalProjects,
+  getMachineFlockMcpDefault,
   getMachineFlockMcpReadiness,
   getMachineFlockRateLimits,
   getMachineFlockSorbetStore,
@@ -1054,6 +1055,26 @@ describe('MCP readiness rows', () => {
     expect(() =>
       writeMcpReadinessToFlock(flock, id, { ...readiness('ready', 1), token: 'secret' } as never, 1)
     ).toThrow();
+  });
+});
+
+describe('machine Flock MCP default rows', () => {
+  it('reads, deduplicates, preserves empty lists, and drops malformed machine MCP default rows', () => {
+    const flock = new FakeMachineFlock();
+    expect(getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock))).toBeUndefined();
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: ['mac-mcp', 'mac-mcp'] });
+    expect(
+      getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock, { families: ['mcpDefault'] }))
+    ).toEqual({ ids: ['mac-mcp'] });
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: [] });
+    expect(
+      getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock, { families: ['mcpDefault'] }))
+    ).toEqual({ ids: [] });
+
+    flock.set(machineFlockKeys.mcpDefault(), { ids: [''] });
+    expect(getMachineFlockMcpDefault(readMachineFlockRowsFromFlock(flock))).toBeUndefined();
   });
 });
 

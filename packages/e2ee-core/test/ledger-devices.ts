@@ -1,6 +1,13 @@
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { p384 } from '@noble/curves/nist.js';
 import { Effect, Result } from 'effect';
+import {
+  prepareDeviceAdmission,
+  prepareLedgerCommand,
+  signGenesisRecord,
+  signLedgerRecord,
+  verifyLedger,
+} from '@lody/e2ee-core/protocol';
 import * as Bytes from '../src/internal/foundation/bytes';
 import { encodeCbor, encodeEvidenceCbor, type CborValue } from '../src/internal/foundation/cbor';
 import {
@@ -162,6 +169,49 @@ export const initialDeclaration = (genesis: Uint8Array, creator: TestDevice) =>
   signRecord(creator, ordinaryBody(hashRecordBytes(genesis).toBytes(), creator, [9, [1, 2]]));
 /** Record hash of a record's body (formats-v1 §4.1). */
 export const recordHashOf = (record: Uint8Array): Bytes.RecordHash => hashRecordBytes(record);
+
+/** Real verified authority for Roost content providers on one synthetic workspace. */
+export const makeRoostTestLedger = Effect.fnUntraced(function* (
+  ownerSeed: number,
+  epochKeyBytes: Uint8Array,
+  peerSeed?: number
+) {
+  const owner = testDevice(ownerSeed);
+  const peer = peerSeed === undefined ? undefined : testDevice(peerSeed);
+  const membershipId = ok(Bytes.membershipId(new Uint8Array(16).fill(ownerSeed)));
+  const created = yield* signGenesisRecord({
+    userId: ok(Bytes.userId(fill(ownerSeed))),
+    membershipId,
+    initialKey: ok(Bytes.epochKey(epochKeyBytes.slice())),
+    signer: owner.ledgerSigner,
+  });
+  const records: Uint8Array[] = [created.record, initialDeclaration(created.record, owner)];
+  const verify = () =>
+    ok(
+      verifyLedger({
+        anchor: created.genesis,
+        records,
+        checkpoint: { length: records.length, head: hashRecordBytes(records.at(-1)!) },
+      })
+    );
+  if (peer) {
+    const consent = yield* prepareDeviceAdmission({
+      genesis: created.genesis,
+      membershipId,
+      kind: 'personal',
+      signer: peer.ledgerSigner,
+    });
+    records.push(
+      yield* signLedgerRecord(
+        ok(prepareLedgerCommand(verify(), owner.deviceId, consent.command)),
+        owner.ledgerSigner
+      )
+    );
+  }
+  const view = verify();
+  return { owner, peer, genesis: created.genesis, view, ledger: () => Effect.succeed(view) };
+});
+
 /** The genesis body (formats-v1 §4.2). */
 export const genesisBody = (
   creator: TestDevice,

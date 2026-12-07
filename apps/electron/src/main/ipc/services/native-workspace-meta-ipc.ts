@@ -44,7 +44,22 @@ import {
   type NativeWorkspaceMeta
 } from '@lody/shared/node/native-workspace-meta'
 import {
+  cancelConversationSearchQuery,
+  dropAllConversationSearchIndices,
+  ensureConversationSearchIndex,
+  finishPendingConversationSearchDrops,
+  queryConversationSearch,
+  readConversationSearchEnabled,
+  readConversationSearchStatus,
+  scheduleConversationSearchDrop,
+  writeConversationSearchEnabled
+} from '@lody/shared/node/native-conversation-search'
+import {
   authorizeSessionPatch,
+  NativeConversationSearchCancelSchema,
+  NativeConversationSearchQuerySchema,
+  NativeConversationSearchSetEnabledSchema,
+  NativeConversationSearchStatusSchema,
   NATIVE_DOC_PATHS_CHANNEL,
   NativeDocListFieldsSchema,
   NativeDocObservePathsSchema,
@@ -98,6 +113,8 @@ import { admitNativeCloudReader, cloudReaderAccount } from '../../services/nativ
 import {
   authorizeNativeSessionAccess,
   authorizeNativeShortcutRoom,
+  filterReadableNativeSessionIds,
+  listReadableNativeSessionIds,
   type NativeSessionAccess
 } from '../../services/native-session-read'
 import { createNativeViews } from '../../services/native-views'
@@ -223,6 +240,7 @@ function refuseCloudImport() {
 }
 
 let swept: Promise<unknown> | undefined
+let searchDropSwept: Promise<void> | undefined
 const nativeDataDir = () => nativeRepoDataDir(isLocalPlatform() ? 'local' : 'cloud')
 const connect = async () => {
   const connection = await connectNativeRepo({
@@ -231,7 +249,44 @@ const connect = async () => {
   })
   if (!isLocalPlatform())
     await (swept ??= finishPendingNativeWipes(connection.client, connection.dataDir))
+  const sweep = (searchDropSwept ??= finishPendingConversationSearchDrops(
+    connection.client,
+    connection.dataDir
+  ).then(
+    (allSucceeded) => {
+      if (!allSucceeded && searchDropSwept === sweep) searchDropSwept = undefined
+    },
+    () => {
+      if (searchDropSwept === sweep) searchDropSwept = undefined
+    }
+  ))
+  await sweep
   return connection
+}
+
+/**
+ * Persists a durable pending-drop marker and drops the local conversation search
+ * index for one workspace (leave/delete workspace, access loss).
+ */
+export async function dropWorkspaceConversationSearch(workspaceId: string): Promise<void> {
+  if (!workspaceId) return
+  if (!enabled(workspaceId)) searchDropSwept = undefined
+  await scheduleConversationSearchDrop(
+    nativeDataDir(),
+    workspaceId,
+    enabled(workspaceId) ? connect : undefined
+  )
+}
+
+/**
+ * Persists durable pending-drop markers and drops every local conversation search
+ * index on this device (sign-out, disabling search).
+ */
+export async function dropAllWorkspaceConversationSearch(): Promise<void> {
+  if (!enabled()) searchDropSwept = undefined
+  await dropAllConversationSearchIndices(nativeDataDir(), {
+    ...(enabled() ? { connect } : {})
+  })
 }
 
 /**
@@ -239,7 +294,7 @@ const connect = async () => {
  * workspace closes and late replies are discarded, then the namespace is retired
  * or dropped.
  */
-export function removeNativeWorkspace(
+export async function removeNativeWorkspace(
   workspaceId: string,
   reason: 'member_removed' | 'device_revoked',
   revoked: {
@@ -247,8 +302,13 @@ export function removeNativeWorkspace(
     stillCurrent: (writers: readonly string[]) => Promise<boolean>
   }
 ) {
-  if (!enabled(workspaceId) || !encryptedMode(workspaceId)) return Promise.resolve()
-  return removeNativeEncryptedWorkspace(workspaceId, reason, {
+  await scheduleConversationSearchDrop(
+    nativeDataDir(),
+    workspaceId,
+    enabled(workspaceId) ? connect : undefined
+  )
+  if (!enabled(workspaceId) || !encryptedMode(workspaceId)) return
+  await removeNativeEncryptedWorkspace(workspaceId, reason, {
     ...revoked,
     connect,
     dataDir: nativeDataDir()
@@ -356,6 +416,9 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
     const { workspaceId, observationId } = NativeMetaOpenSchema.parse(input)
     const generation = views.generation(workspaceId)
     await admit(workspaceId)
+    void connect()
+      .then(({ client, dataDir }) => ensureConversationSearchIndex(client, dataDir, workspaceId))
+      .catch(() => {})
     const sender = viewOwner()
     return views.establish({
       owner: sender,
@@ -764,6 +827,94 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
         throw error
       }
     })
+  }
+
+  /**
+   * Full-text search over readable Sessions of one admitted workspace
+   * (specs/conversation-search.md). Re-verifies every hit before replying and
+   * discards replies started before access loss. Never logs queries or snippets.
+   */
+  @IpcMethod()
+  async searchConversations(input: unknown) {
+    const parsed = NativeConversationSearchQuerySchema.parse(input)
+    const { workspaceId } = parsed
+    return views.fenced(workspaceId, async (check) => {
+      const access = await admit(workspaceId)
+      const meta = await workspaceMeta(workspaceId)
+      const allowedSessionIds = await listReadableNativeSessionIds(access, meta, workspaceId, {
+        excludeRoost: true
+      })
+      const { client, dataDir } = await connect()
+      check()
+      const result = await queryConversationSearch(
+        client,
+        dataDir,
+        workspaceId,
+        allowedSessionIds,
+        {
+          query: parsed.query,
+          ...(parsed.queryId ? { queryId: parsed.queryId } : {}),
+          ...(parsed.order ? { order: parsed.order } : {}),
+          ...(parsed.typing !== undefined ? { typing: parsed.typing } : {}),
+          ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
+          ...(parsed.cursor ? { cursor: parsed.cursor } : {}),
+          ...(parsed.snippetsPerSession !== undefined
+            ? { snippetsPerSession: parsed.snippetsPerSession }
+            : {})
+        }
+      )
+      check()
+      if (!access || result.groups.length === 0) return result
+      const verifiedIds = await filterReadableNativeSessionIds(
+        access,
+        meta,
+        workspaceId,
+        result.groups.map((group) => group.sessionId)
+      )
+      check()
+      return {
+        ...result,
+        groups: result.groups.filter((group) => verifiedIds.has(group.sessionId))
+      }
+    })
+  }
+
+  @IpcMethod()
+  async cancelConversationSearch(input: unknown) {
+    const { workspaceId, queryId } = NativeConversationSearchCancelSchema.parse(input)
+    await admit(workspaceId)
+    const { client } = await connect()
+    await cancelConversationSearchQuery(client, workspaceId, queryId)
+  }
+
+  @IpcMethod()
+  async conversationSearchStatus(input: unknown) {
+    const { workspaceId } = NativeConversationSearchStatusSchema.parse(input)
+    return views.fenced(workspaceId, async (check) => {
+      const access = await admit(workspaceId)
+      const meta = await workspaceMeta(workspaceId)
+      const allowedSessionIds = await listReadableNativeSessionIds(access, meta, workspaceId, {
+        excludeRoost: true
+      })
+      const { client, dataDir } = await connect()
+      check()
+      return readConversationSearchStatus(client, dataDir, workspaceId, allowedSessionIds.size)
+    })
+  }
+
+  @IpcMethod()
+  async getConversationSearchEnabled() {
+    return { enabled: readConversationSearchEnabled(nativeDataDir()) }
+  }
+
+  @IpcMethod()
+  async setConversationSearchEnabled(input: unknown) {
+    const { enabled: nextEnabled } = NativeConversationSearchSetEnabledSchema.parse(input)
+    writeConversationSearchEnabled(nativeDataDir(), nextEnabled)
+    if (!nextEnabled) {
+      await dropAllWorkspaceConversationSearch()
+    }
+    return { enabled: nextEnabled }
   }
 }
 

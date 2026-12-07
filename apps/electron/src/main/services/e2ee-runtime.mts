@@ -106,11 +106,13 @@ import { makeDesktopIrohClient, type DesktopIrohClient } from './e2ee-iroh.mjs'
 import type { IrohNative } from '@lody/iroh-native'
 import type { E2eeDispatchInput } from '@lody/shared/e2ee-rpc'
 import {
+  E2EE_INTENT_KIND,
   encodeE2eeIntentRecord,
+  permissionResponseSubject,
   scheduleDeclarationSubject
 } from '@lody/shared/e2ee-execution-intent'
 import type { ScheduleDocument } from '@lody/shared'
-import { encryptedWorkspaceRoom } from '@lody/shared/workspace-streams-content'
+import { encryptedContentRoom } from '@lody/shared/workspace-streams-content'
 import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api'
 type E2eeWorkspaceHistoryPage = Parameters<E2eeWorkspaceRuntime['ingestLedgerRecords']>[1]
 import type { E2eeRuntimeLedgerView, E2eeRuntimeStatus } from '@lody/platform'
@@ -342,6 +344,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
     }
     /** A key round or ledger ingest succeeded: the native engine keyring reinstalls. */
     readonly onVerifiedChange?: (workspaceId: string) => void
+    /** Ledger ingest recorded an upgrade-required halt: hold the native engine keyring. */
+    readonly onUpgradeHalt?: (workspaceId: string) => void
   }) {
     const serial = yield* Semaphore.make(1)
     const verifiedChange =
@@ -386,6 +390,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           ) => DesktopE2eeManagementRemote
         ) => Effect.Effect<unknown, unknown>
         managementState: () => Effect.Effect<import('@lody/platform').E2eeManagementState, unknown>
+        ownedMachineSessionView: (
+          machineId: string
+        ) => Effect.Effect<import('@lody/platform').E2eeMachineSharingView | null, unknown>
         scope: Scope.Closeable
         pairing: ReturnType<typeof makeDesktopLocalPairing>
         remotePairing: ReturnType<typeof makeDesktopRemotePairing>
@@ -1516,26 +1523,36 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           refreshLedger: () => Effect.void
         })
         sharingOwner = sharing
-        const signIntent = (request: E2eeIntentSigningRequest) =>
-          verified.current().pipe(
-            Effect.flatMap((view) => {
-              const ledgerPosition = view.length - 1
-              return signExecutionIntent({
-                ...request,
-                genesis,
-                ledgerPosition,
-                ledgerHead: view.head,
-                signer: device.ledgerSigner
-              }).pipe(
-                Effect.map((signature) => ({
-                  signerDeviceId: device.deviceId,
-                  ledgerPosition,
-                  ledgerHead: view.head.toBytes(),
-                  signature
-                }))
-              )
-            })
-          )
+        const signIntent = Effect.fnUntraced(function* (request: E2eeIntentSigningRequest) {
+          const view = yield* verified.current()
+          if (request.kind === E2EE_INTENT_KIND.permissionResponse) {
+            const state = view.inspectState()
+            const own = deviceByTransportKey(state, device.publicKey)
+            const member = own ? state.members.get(hex(own.membershipId.toBytes())) : undefined
+            if (
+              pending(view) ||
+              (own?.kind !== 'personal' && own?.kind !== 'machine') ||
+              !member ||
+              member.role === 'guest'
+            ) {
+              return yield* fail('management_unauthorized')
+            }
+          }
+          const ledgerPosition = view.length - 1
+          const signature = yield* signExecutionIntent({
+            ...request,
+            genesis,
+            ledgerPosition,
+            ledgerHead: view.head,
+            signer: device.ledgerSigner
+          })
+          return {
+            signerDeviceId: device.deviceId,
+            ledgerPosition,
+            ledgerHead: view.head.toBytes(),
+            signature
+          }
+        })
         const rpc = makeE2eeRpcNative({
           workspaceId,
           requesterDevice: hex(device.publicKey.toBytes()),
@@ -1569,7 +1586,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         >()
         const binding = Effect.fnUntraced(function* (room: E2eeContentSeal['room']) {
           const descriptor = yield* Effect.try({
-            try: () => encryptedWorkspaceRoom(workspaceId, room),
+            try: () => encryptedContentRoom(workspaceId, room),
             catch: () => fail('invalid-input')
           })
           let value = bindings.get(descriptor.resource)
@@ -1596,6 +1613,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             !Number.isSafeInteger(input.epoch) ||
             input.epoch < 0 ||
             !['update_batch', 'snapshot'].includes(input.context?.kind) ||
+            (input.room?.kind === 'roost' && input.context?.kind === 'snapshot') ||
             !checkBytes(input.plaintext, 16 * 1024 * 1024) ||
             !checkBytes(input.additionalData, 65536)
           )
@@ -1609,6 +1627,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         const openContent = Effect.fnUntraced(function* (input: E2eeContentOpen) {
           if (
             !input ||
+            (input.room?.kind === 'roost' && input.context?.kind === 'snapshot') ||
             !checkBytes(input.sealed, 16 * 1024 * 1024 + 4096) ||
             !checkBytes(input.header, 512) ||
             !checkBytes(input.additionalData, 65536)
@@ -1638,17 +1657,20 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           input: E2eeContentOpen,
           original: ContentError
         ) {
-          const model = encryptedWorkspaceRoom(workspaceId, input.room).model
+          const model = encryptedContentRoom(workspaceId, input.room).model
           const snapshot = input.context?.kind === 'snapshot'
+          if (model === 'roost' && snapshot) return yield* original
           const metadata = inspectContentFrame(
             input.sealed,
             model === 'loro'
               ? snapshot
                 ? 'doc-snapshot'
                 : 'doc-update'
-              : snapshot
-                ? 'flock-snapshot'
-                : 'flock-update'
+              : model === 'roost'
+                ? 'roost-update'
+                : snapshot
+                  ? 'flock-snapshot'
+                  : 'flock-update'
           )
           if (Result.isFailure(metadata)) return yield* original
           const state = (yield* verified.current()).inspectState()
@@ -2287,6 +2309,44 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             }),
           keyRound,
           /**
+           * Same-member machine ownership proven solely from the local verified
+           * ledger (independent of remote sharing policy storage), matching
+           * `authorizeOwner` so owned-machine reads and search stay instant and
+           * work offline.
+           */
+          ownedMachineSessionView: (machineId: string) =>
+            Effect.map(
+              verified.current(),
+              (view): import('@lody/platform').E2eeMachineSharingView | null => {
+                const state = view.inspectState()
+                const own = deviceByTransportKey(state, device.publicKey)
+                if (!own) return null
+                const ownMembershipId = hex(own.membershipId.toBytes())
+                if (!state.members.has(ownMembershipId)) return null
+                const machines = [...state.devices.values()].filter(
+                  (entry) => entry.kind === 'machine' && entry.machineId === machineId
+                )
+                if (machines.length !== 1) return null
+                const machine = machines[0]!
+                const ownerMembershipId = hex(machine.membershipId.toBytes())
+                if (ownerMembershipId !== ownMembershipId) return null
+                return {
+                  machineId,
+                  ownerMembershipId,
+                  generation: '',
+                  head: null,
+                  sharedWithTeam: false,
+                  projects: [],
+                  sessions: [],
+                  canManage: own.kind === 'personal',
+                  signer: null,
+                  needsResign: false,
+                  removed: false,
+                  unavailable: true
+                }
+              }
+            ),
+          /**
            * Installs this device's verified state into the native engine keyring
            * (core EngineKeyringSync). The derived P-384 device key reaches
            * `installDeviceSigner` only through custody's purpose-limited
@@ -2345,6 +2405,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             readonly requestIdHex?: string
           }) =>
             Effect.gen(function* () {
+              const stopped = (yield* verified.upgradeRequired()) ?? upgradeRequiredAt
+              if (stopped !== undefined) return yield* fail('upgrade-required')
               const targetMachineDeviceId = yield* Effect.fromResult(
                 Bytes.deviceId(unhex(input.targetMachineDeviceIdHex))
               )
@@ -2785,6 +2847,30 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         Effect.flatMap(run(openWorkspace(workspaceId)), (entry) =>
           entry.sharing.read(machineId, withSharingHistory(entry, workspaceId, remote, readHistory))
         ).pipe(boundary),
+      /**
+       * Cached machine-sharing read for native session access and workspace search:
+       * resolves same-member owned machines from the verified local ledger with
+       * zero network calls (working offline too), and uses the 15-minute RAM cache
+       * (`readSessionAccess`, `force = false`) for machines owned by other members.
+       */
+      readMachineSessionAccess: (
+        workspaceId: string,
+        machineId: string,
+        remote: SharingRemote,
+        readHistory?: DesktopE2eeManagementRemote['history']
+      ) =>
+        Effect.flatMap(run(openWorkspace(workspaceId)), (entry) =>
+          Effect.flatMap(entry.ownedMachineSessionView(machineId), (owned) =>
+            owned
+              ? Effect.succeed(owned)
+              : entry.sharing
+                  .readSessionAccess(
+                    machineId,
+                    withSharingHistory(entry, workspaceId, remote, readHistory)
+                  )
+                  .pipe(Effect.map((result) => result.view))
+          )
+        ).pipe(boundary),
       updateMachineSharing: (
         workspaceId: string,
         machineId: string,
@@ -2814,6 +2900,29 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.gen(function* () {
             const subject = yield* Effect.try({
               try: () => scheduleDeclarationSubject(document, manualRunKey),
+              catch: () => fail('invalid-input')
+            })
+            const signed = yield* entry.signIntent({
+              ...subject,
+              workspaceId,
+              contentDigest: Uint8Array.from(Buffer.from(subject.contentDigest, 'hex'))
+            })
+            return encodeE2eeIntentRecord({
+              kind: subject.kind,
+              ...signed
+            })
+          })
+        ).pipe(boundary),
+      /** Sign one permission prompt response. The host computes the canonical prompt+outcome
+       * digest and rejects guest/recovery devices; the renderer never supplies a digest. */
+      signPermissionResponse: (
+        workspaceId: string,
+        input: Parameters<typeof permissionResponseSubject>[0]
+      ) =>
+        Effect.flatMap(run(openWorkspace(workspaceId)), (entry) =>
+          Effect.gen(function* () {
+            const subject = yield* Effect.try({
+              try: () => permissionResponseSubject(input),
               catch: () => fail('invalid-input')
             })
             const signed = yield* entry.signIntent({
@@ -2914,43 +3023,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         run(
           Effect.flatMap(openWorkspace(workspaceId), (entry) =>
             entry.signForkClaimResolution(input)
-          )
-        ),
-      prepareForkClaimResolutionRpc: (
-        workspaceId: string,
-        input: {
-          readonly targetMachineId: string
-          readonly targetMachineDeviceIdHex: string
-          readonly conflictSignerDeviceIdHex: string
-          readonly conflictPosition: number
-          readonly localHeadHex: string
-          readonly claimedHeadHex: string
-          readonly requestIdHex?: string
-          readonly timeoutMs?: number
-        }
-      ) =>
-        run(
-          Effect.flatMap(openWorkspace(workspaceId), (entry) =>
-            Effect.gen(function* () {
-              const requestIdHex =
-                input.requestIdHex ?? hex(crypto.getRandomValues(new Uint8Array(16)))
-              const { envelopeHex } = yield* entry.signForkClaimResolution({
-                ...input,
-                requestIdHex
-              })
-              const featureInput: import('@lody/shared/e2ee-rpc').E2eeFeatureInput = {
-                requestId: requestIdHex,
-                request: {
-                  workspaceId,
-                  machineId: input.targetMachineId,
-                  method: 'machine/resolve-fork-claim',
-                  params: { envelopeHex },
-                  ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {})
-                }
-              }
-              const prepared = yield* entry.rpc.prepareFeature(featureInput)
-              return { prepared, input: featureInput, envelopeHex }
-            })
           )
         ),
       acceptFeatureRpcResponse: (
@@ -3095,7 +3167,12 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             return entry && !entry.isClosing() ? entry.ingest(page) : Effect.fail(fail('closed'))
           })
         ).pipe(
-          verifiedChange(workspaceId),
+          Effect.tap((result) =>
+            Effect.sync(() => {
+              if (result.upgradeRequiredAt !== undefined) options.onUpgradeHalt?.(workspaceId)
+              else options.onVerifiedChange?.(workspaceId)
+            })
+          ),
           Effect.onError((cause) =>
             cause.reasons.every(
               (reason) =>
