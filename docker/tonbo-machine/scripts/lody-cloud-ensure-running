@@ -435,6 +435,7 @@ export LODY_SECRET_TOKEN_FILE="${SECRETS_DIR}/LODY_CLI_TOKEN"
 HOLD_SOCKET="${LODY_TONBO_HOLD_SOCKET:-/run/tonbo-hold.sock}"
 SYNC_LOCK_FILE="${LODY_DATA_DIR}/cloud-sync.lock"
 SYNC_LOCK_WAIT_SECONDS="${LODY_SYNC_LOCK_WAIT_SECONDS:-30}"
+RESTART_REQUIRED_FILE="${LODY_DATA_DIR}/restart-required"
 LIFECYCLE_LOCK_FILE="${LODY_DATA_DIR}/cloud-lifecycle.lock"
 LIFECYCLE_LOCK_WAIT_SECONDS="${LODY_LIFECYCLE_LOCK_WAIT_SECONDS:-60}"
 READY_TIMEOUT_SECONDS="${LODY_READY_TIMEOUT_SECONDS:-30}"
@@ -472,6 +473,7 @@ const dataDir = process.env.LODY_DATA_DIR;
 const secretTokenFile = process.env.LODY_SECRET_TOKEN_FILE;
 const machineIdPath = path.join(dataDir, "machine-id");
 const credentialsPath = path.join(dataDir, "credentials.json");
+const restartRequiredPath = path.join(dataDir, "restart-required");
 const MACHINE_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 
 function parseMachineId(raw) {
@@ -676,6 +678,11 @@ if (rawSecret) {
   }
 }
 
+if (stateChanged) {
+  const markerValue = `${Date.now()}-${crypto.randomBytes(8).toString("hex")}\n`;
+  writeAtomicPrivate(restartRequiredPath, markerValue);
+}
+
 process.stdout.write(`${machineId}\n${stateChanged ? "1" : "0"}\n`);
 ' 8>&-)" || sync_rc=$?
 exec 8>&-
@@ -846,6 +853,29 @@ stop_existing_daemon_under_lock() {
   fi
 }
 
+read_restart_required_marker() {
+  if [ -f "${RESTART_REQUIRED_FILE}" ]; then
+    cat "${RESTART_REQUIRED_FILE}" 2>/dev/null || true
+  fi
+}
+
+clear_restart_required_if_unchanged() {
+  local expected_marker="$1"
+  [ -n "${expected_marker}" ] || return 0
+  [ -f "${RESTART_REQUIRED_FILE}" ] || return 0
+  (
+    if flock -w "${SYNC_LOCK_WAIT_SECONDS}" 8; then
+      local current_marker=""
+      if [ -f "${RESTART_REQUIRED_FILE}" ]; then
+        current_marker="$(cat "${RESTART_REQUIRED_FILE}" 2>/dev/null || true)"
+      fi
+      if [ "${current_marker}" = "${expected_marker}" ]; then
+        rm -f "${RESTART_REQUIRED_FILE}"
+      fi
+    fi
+  ) 8>"${SYNC_LOCK_FILE}" || true
+}
+
 UPGRADED=false
 OLD_DAEMON_PID=""
 CLI_VERSION="$(read_installed_cli_version)"
@@ -889,14 +919,16 @@ fi
 probe_status_out=""
 probe_status_rc=0
 probe_status_out="$(lody daemon status 9>&- 2>/dev/null)" || probe_status_rc=$?
+restart_marker_snapshot="$(read_restart_required_marker)"
 
 if [ "${probe_status_rc}" -eq 0 ]; then
-  if [ "${CREDS_CHANGED}" -eq 1 ] || is_status_output_terminal_failure "${probe_status_out}"; then
+  if [ "${CREDS_CHANGED}" -eq 1 ] || [ -n "${restart_marker_snapshot}" ] || is_status_output_terminal_failure "${probe_status_out}"; then
     stop_fail_state="running"
     if is_status_output_terminal_failure "${probe_status_out}"; then
       stop_fail_state="fatal"
     fi
     stop_existing_daemon_under_lock "${probe_status_out}" "${probe_status_rc}" "${stop_fail_state}" "failed to stop existing daemon before restart"
+    clear_restart_required_if_unchanged "${restart_marker_snapshot}"
     start_daemon_under_lock
     DAEMON_ACTION="started"
     START_ATTEMPTED=1
@@ -910,6 +942,7 @@ if [ "${probe_status_rc}" -eq 0 ]; then
     exec 9>&-
   fi
 else
+  clear_restart_required_if_unchanged "${restart_marker_snapshot}"
   start_daemon_under_lock
   DAEMON_ACTION="started"
   START_ATTEMPTED=1
@@ -972,12 +1005,18 @@ while true; do
         recheck_out=""
         recheck_rc=0
         recheck_out="$(lody daemon status 9>&- 2>&1)" || recheck_rc=$?
-        if [ "${recheck_rc}" -eq 0 ] && is_daemon_ready "${recheck_out}"; then
+        restart_marker_snapshot="$(read_restart_required_marker)"
+        if [ "${recheck_rc}" -eq 0 ] && [ -z "${restart_marker_snapshot}" ] && is_daemon_ready "${recheck_out}"; then
           exec 9>&-
           emit_ready_and_exit "running" "${recheck_out}"
         fi
-        if [ "${recheck_rc}" -eq 0 ] && is_status_output_terminal_failure "${recheck_out}"; then
-          stop_existing_daemon_under_lock "${recheck_out}" "${recheck_rc}" "fatal" "failed to stop existing daemon before restart"
+        if [ "${recheck_rc}" -eq 0 ] && { [ -n "${restart_marker_snapshot}" ] || is_status_output_terminal_failure "${recheck_out}"; }; then
+          stop_fail_state="fatal"
+          if ! is_status_output_terminal_failure "${recheck_out}"; then
+            stop_fail_state="running"
+          fi
+          stop_existing_daemon_under_lock "${recheck_out}" "${recheck_rc}" "${stop_fail_state}" "failed to stop existing daemon before restart"
+          clear_restart_required_if_unchanged "${restart_marker_snapshot}"
           start_daemon_under_lock
           DAEMON_ACTION="started"
           START_ATTEMPTED=1
@@ -989,6 +1028,7 @@ while true; do
           continue
         fi
         if [ "${recheck_rc}" -ne 0 ]; then
+          clear_restart_required_if_unchanged "${restart_marker_snapshot}"
           start_daemon_under_lock
           DAEMON_ACTION="started"
           START_ATTEMPTED=1
@@ -1027,6 +1067,8 @@ while true; do
           break
         fi
       else
+        restart_marker_snapshot="$(read_restart_required_marker)"
+        clear_restart_required_if_unchanged "${restart_marker_snapshot}"
         start_daemon_under_lock
         DAEMON_ACTION="started"
         START_ATTEMPTED=1
