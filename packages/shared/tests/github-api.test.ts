@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   GitHubFileTooLargeError,
   githubCreatePRReviewComment,
+  githubEnablePullRequestAutoMerge,
   githubFetchBranches,
   githubFetchBranchesFirstPage,
   githubFetchBranchesPage,
@@ -17,6 +18,7 @@ import {
   githubFetchPullRequestReviews,
   githubSearchBranches,
   githubMergePullRequest,
+  isGitHubAutoMergeCleanStatusError,
   normalizeCheckRunsSummary,
 } from '../src/github-api';
 
@@ -96,6 +98,64 @@ describe('GitHub pull request merge', () => {
     await expect(
       githubMergePullRequest('fake-token', 'owner/repo', 42, input)
     ).rejects.toMatchObject({ status: 409, message: 'Pending' });
+  });
+
+  it('enqueues directly via merge-async when mergeQueue is true without hitting /merge first', async () => {
+    vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
+      if (url === `${base}-async` && options?.method === 'PUT') {
+        expect(JSON.parse(String(options.body))).toEqual({ merge_action: 'merge_queue', sha });
+        return Response.json({ status: 'enqueued', details: { message: 'Enqueued' } });
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+    await expect(
+      githubMergePullRequest('fake-token', 'owner/repo', 42, { ...input, mergeQueue: true })
+    ).resolves.toEqual({
+      merged: false,
+      queued: true,
+      message: 'Enqueued',
+    });
+  });
+
+  it('shapes GraphQL auto-merge requests and classifies clean-status errors', async () => {
+    const requests: Array<{ variables: Record<string, unknown> }> = [];
+    let returnCleanStatusError = false;
+    vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
+      expect(url).toBe('https://api.github.com/graphql');
+      const body = JSON.parse(String(options?.body)) as { variables: Record<string, unknown> };
+      requests.push(body);
+      if (returnCleanStatusError) {
+        return Response.json({ errors: [{ message: 'Pull request is in clean status' }] });
+      }
+      return Response.json({
+        data: {
+          enablePullRequestAutoMerge: {
+            pullRequest: {
+              isInMergeQueue: false,
+              mergeQueueEntry: null,
+              autoMergeRequest: { mergeMethod: 'SQUASH' },
+            },
+          },
+        },
+      });
+    });
+
+    await expect(
+      githubEnablePullRequestAutoMerge('fake-token', 'PR_42', {
+        method: 'squash',
+        expectedHeadOid: sha,
+      })
+    ).resolves.toEqual({ enabled: true, queued: false, mergeMethod: 'squash' });
+    expect(requests[0]?.variables).toEqual({
+      input: { pullRequestId: 'PR_42', mergeMethod: 'SQUASH', expectedHeadOid: sha },
+    });
+
+    returnCleanStatusError = true;
+    const error = await githubEnablePullRequestAutoMerge('fake-token', 'PR_42', {
+      method: 'squash',
+      expectedHeadOid: sha,
+    }).catch((err: unknown) => err);
+    expect(isGitHubAutoMergeCleanStatusError(error)).toBe(true);
   });
 });
 
@@ -191,6 +251,28 @@ describe('GitHub PR live reads', () => {
           })
         );
       }
+      if (url === 'https://api.github.com/graphql') {
+        return new Response(
+          JSON.stringify({
+            data: {
+              repository: {
+                autoMergeAllowed: true,
+                mergeCommitAllowed: false,
+                squashMergeAllowed: true,
+                rebaseMergeAllowed: false,
+                mergeQueue: { id: 'MQ_1', configuration: { mergeMethod: 'SQUASH' } },
+                pullRequest: {
+                  isInMergeQueue: false,
+                  mergeQueueEntry: null,
+                  autoMergeRequest: null,
+                  viewerCanEnableAutoMerge: true,
+                  viewerCanDisableAutoMerge: false,
+                },
+              },
+            },
+          })
+        );
+      }
       if (url.includes('/check-runs')) {
         return new Response(JSON.stringify({ check_runs: [] }));
       }
@@ -207,8 +289,9 @@ describe('GitHub PR live reads', () => {
       githubFetchCheckRuns('token', 'owner/repo', 'head-sha', options),
     ]);
 
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
     expect(fetchMock.mock.calls.map(([, init]) => init?.cache)).toEqual([
+      'reload',
       'reload',
       'reload',
       'reload',
@@ -217,6 +300,15 @@ describe('GitHub PR live reads', () => {
     ]);
     await expect(githubFetchPullRequestDetails('token', 'owner/repo', 42)).resolves.toMatchObject({
       baseSha: 'base-sha',
+      allowedMergeMethods: ['squash'],
+      mergeQueue: { enabled: true, inQueue: false, mergeMethod: 'squash', entry: null },
+      autoMerge: {
+        enabled: false,
+        mergeMethod: null,
+        allowed: true,
+        viewerCanEnable: true,
+        viewerCanDisable: false,
+      },
     });
   });
 });

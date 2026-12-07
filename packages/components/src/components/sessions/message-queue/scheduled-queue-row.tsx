@@ -29,6 +29,7 @@ export function ScheduledQueueRow({
   item,
   roomy,
   compact,
+  touch,
   onOpen,
   onEditTime,
   onCancel,
@@ -36,6 +37,7 @@ export function ScheduledQueueRow({
   item: ScheduledQueueItem;
   roomy?: boolean | 'airy';
   compact?: boolean;
+  touch?: boolean;
   onOpen?: (item: ScheduledQueueItem) => void;
   onEditTime?: (item: ScheduledQueueItem) => void;
   onCancel?: (item: ScheduledQueueItem) => void;
@@ -56,22 +58,35 @@ export function ScheduledQueueRow({
   ]
     .filter(Boolean)
     .join(' · ');
-  const menu = (mobile && roomy) || compact;
+  const useTouchMenu = Boolean(touch) || (mobile && Boolean(roomy));
+  const menu = useTouchMenu || Boolean(compact);
+  const fine = !useTouchMenu && !roomy;
   const hasActions = !!onOpen || !!onCancel || (menu && !!onEditTime);
 
   return (
     <div
       data-scheduled-row=""
       title={item.content}
-      {...stylex.props(queueSurface.row, roomy && queueSurface.roomyRow)}
+      {...stylex.props(
+        queueSurface.row,
+        roomy && queueSurface.roomyRow,
+        touch && queueSurface.touchRow
+      )}
     >
-      <span {...stylex.props(roomy && queueSurface.leading)}>
-        <span aria-hidden="true" {...stylex.props(queueSurface.gutter)} />
-      </span>
+      {touch ? null : (
+        <span {...stylex.props(roomy && queueSurface.leading)}>
+          <span aria-hidden="true" {...stylex.props(queueSurface.gutter)} />
+        </span>
+      )}
       <div
-        {...stylex.props(styles.content, queueSurface.text, roomy && queueSurface.roomyBody)}
+        {...stylex.props(
+          styles.content,
+          queueSurface.text,
+          roomy && queueSurface.roomyBody,
+          touch && queueSurface.touchBody
+        )}
         style={{
-          ...queuePreviewStyle(!!(roomy || compact)),
+          ...queuePreviewStyle(!!(roomy || compact || touch)),
         }}
       >
         <button
@@ -86,10 +101,16 @@ export function ScheduledQueueRow({
         {item.content}
       </div>
       {hasActions ? (
-        <div {...stylex.props(queueSurface.actions, roomy && queueSurface.roomyActions)}>
+        <div
+          {...stylex.props(
+            queueSurface.actions,
+            roomy && queueSurface.roomyActions,
+            touch && queueSurface.touchActions
+          )}
+        >
           {menu ? (
             <Menu.Root>
-              <Menu.Trigger render={<MoreTrigger fine={!roomy} />} />
+              <Menu.Trigger render={<MoreTrigger fine={fine} />} />
               <Menu.Content align="end" width="compact">
                 {onEditTime ? (
                   <Menu.Item icon={Clock} onClick={() => onEditTime(item)}>

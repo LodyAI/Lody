@@ -274,7 +274,7 @@ function CloudAccountSettings({
   );
 
   useEffect(() => {
-    if (!activeOrganizationId || encrypted) {
+    if (!activeOrganizationId || encrypted || !hasAdminPermission) {
       setPendingInvitations([]);
       return;
     }
@@ -285,7 +285,7 @@ function CloudAccountSettings({
       );
     };
     void fetchPendingInvitations();
-  }, [activeOrganizationId, encrypted, listOrganizationInvitations]);
+  }, [activeOrganizationId, encrypted, hasAdminPermission, listOrganizationInvitations]);
 
   useEffect(() => {
     if (memberLimitState?.canInvite === true) {

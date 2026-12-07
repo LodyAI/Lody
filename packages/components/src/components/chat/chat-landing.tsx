@@ -4984,6 +4984,11 @@ function WorkspaceChatLanding({
           options={desktopMachineOptions}
           onChange={handleMachineChange}
           disabled={isInitialDataLoading}
+          onOpenCloudMachineSettings={
+            desktopSelectedCloudMachine
+              ? (machineId) => openSettings('machines', { machineId })
+              : undefined
+          }
           onAddMachine={
             isE2eeWorkspace
               ? e2eeRemoteMachinePairingRuntime
@@ -4992,28 +4997,6 @@ function WorkspaceChatLanding({
               : handleAddMachine
           }
         />
-        {desktopSelectedCloudMachine && desktopSelectedMachineId ? (
-          <Tooltip.Root>
-            <Tooltip.Trigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="mini"
-                  icon
-                  data-testid="chat-cloud-machine-settings"
-                  aria-label={t('cloudMachines.openSettingsAction', 'Cloud machine settings')}
-                  onClick={() => openSettings('machines', { machineId: desktopSelectedMachineId })}
-                />
-              }
-            >
-              <SlidersHorizontal {...stylex.props(composerSurface.glyph12)} aria-hidden="true" />
-            </Tooltip.Trigger>
-            <Tooltip.Content side="top">
-              {t('cloudMachines.openSettingsTooltip', 'Cloud machine power & compute size')}
-            </Tooltip.Content>
-          </Tooltip.Root>
-        ) : null}
         {/* Embedded, the project label is the one that gives way first, but
             never below its icon and a few characters. */}
         <div
