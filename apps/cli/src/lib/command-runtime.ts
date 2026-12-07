@@ -94,6 +94,7 @@ import {
   makeLocalWorkspaceCatalog,
   type LocalWorkspaceCatalogService,
 } from './local-workspace-catalog';
+import { readDefaultWorkspaceId } from './default-workspace-config';
 
 export function getCommandSessionSharingPort(): CloudSessionSharingPort | null {
   if (getCliPlatformKind() !== 'cloud') return null;
@@ -271,7 +272,7 @@ export function selectWorkspaceSummary(
   }
 
   throw new Error(
-    `Multiple workspaces are available; pass --workspace. Candidates: ${formatWorkspaceCandidates(workspaces)}`
+    `Multiple workspaces are available; pass --workspace or run \`lody workspace use <selector>\`. Candidates: ${formatWorkspaceCandidates(workspaces)}`
   );
 }
 
@@ -356,7 +357,9 @@ export async function resolveWorkspaceOrThrow(
     return selectWorkspaceSummary([environment.workspace], selector);
   }
   const effectiveSelector =
-    normalizeCliValue(selector) ?? normalizeCliValue(process.env.LODY_WORKSPACE_ID);
+    normalizeCliValue(selector) ??
+    normalizeCliValue(process.env.LODY_WORKSPACE) ??
+    normalizeCliValue(process.env.LODY_WORKSPACE_ID);
   // A daemon command is bound to the daemon's workspace, whose access the daemon
   // already tracks; enumerating every workspace of the login adds only a
   // network dependency.
@@ -377,9 +380,10 @@ export async function resolveWorkspaceOrThrow(
       throw new Error('Daemon command workspace mismatch');
     return access.workspace;
   }
+  const fallbackSelector = effectiveSelector ?? readDefaultWorkspaceId(auth.userId);
   return selectWorkspaceSummary(
-    await listWorkspaceCandidates(auth, { ...options, selector: effectiveSelector }),
-    effectiveSelector
+    await listWorkspaceCandidates(auth, { ...options, selector: fallbackSelector }),
+    fallbackSelector
   );
 }
 

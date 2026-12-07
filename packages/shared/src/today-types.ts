@@ -75,7 +75,24 @@ export function getLoroTodayStreamId(
   return `${workspaceId}:${LORO_TODAY_STREAM_SEGMENT}:${encodeTodayUserId(userId)}:${date}`;
 }
 
-/** `lody://today/<userId>/<date>?workspace=<id>`: a member's page for one day. */
-export function buildTodayLink(workspaceId: string, userId: string, date: TodayDate): string {
-  return `${LODY_PROTOCOLS.resource}://today/${encodeTodayUserId(userId)}/${date}?workspace=${encodeURIComponent(workspaceId)}`;
+/** Valid Today focus target: the day itself or a Loro TreeID (`<counter>@<peer>`). */
+export const TODAY_FOCUS_PATTERN = /^(day|\d+@\d+)$/;
+
+export function parseTodayFocus(value: string): string | null {
+  return TODAY_FOCUS_PATTERN.test(value) ? value : null;
+}
+
+/** `lody://today/<userId>/<date>?workspace=<id>[&focus=<focus>]`: a member's page or focused node. */
+export function buildTodayLink(
+  workspaceId: string,
+  userId: string,
+  date: TodayDate,
+  focus?: string
+): string {
+  const base = `${LODY_PROTOCOLS.resource}://today/${encodeTodayUserId(userId)}/${date}?workspace=${encodeURIComponent(workspaceId)}`;
+  if (focus === undefined) return base;
+  if (!parseTodayFocus(focus)) {
+    throw new Error(`Invalid Today focus target: ${focus}`);
+  }
+  return `${base}&focus=${encodeURIComponent(focus)}`;
 }

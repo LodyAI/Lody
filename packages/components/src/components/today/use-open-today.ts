@@ -17,6 +17,7 @@ export function useOpenToday(): (input: {
   sameWorkspace: boolean;
   member?: string;
   date?: string;
+  focus?: string;
 }) => void {
   const navigate = useNavigate();
   const pinned = useAtomValue(todayPinnedAtom);
@@ -24,8 +25,12 @@ export function useOpenToday(): (input: {
   const isMobile = useIsMobile();
   const setPinnedTarget = useSetAtom(todayPinnedTargetAtom);
   return useCallback(
-    ({ workspaceSlug, sameWorkspace, member, date }) => {
-      const target = { ...(member ? { member } : {}), ...(date ? { date } : {}) };
+    ({ workspaceSlug, sameWorkspace, member, date, focus }) => {
+      const target = {
+        ...(member ? { member } : {}),
+        ...(date ? { date } : {}),
+        ...(focus ? { focus } : {}),
+      };
       if (
         sameWorkspace &&
         todayRouteOutcome({ pinned, compact: compact || isMobile }) === 'to-column'

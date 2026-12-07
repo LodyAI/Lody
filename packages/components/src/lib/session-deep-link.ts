@@ -1,9 +1,11 @@
+import { buildTodayLink, type TodayDate } from '@lody/shared';
 import {
   buildAppActionLink,
   buildSessionLink,
   parseSessionLink,
   type AppActionLink,
   type SessionLink,
+  type TodayLink,
 } from '@lody/shared/session-link';
 import { atom, type createStore } from 'jotai';
 import type { WorkspacesState } from '@lody/platform';
@@ -50,6 +52,19 @@ export function openSessionDeepLink(target: SessionLink): void {
 export function openAppActionDeepLink(target: AppActionLink): void {
   window.dispatchEvent(
     new CustomEvent(SESSION_DEEP_LINK_EVENT, { detail: buildAppActionLink(target) })
+  );
+}
+
+export function openTodayDeepLink(target: TodayLink): void {
+  window.dispatchEvent(
+    new CustomEvent(SESSION_DEEP_LINK_EVENT, {
+      detail: buildTodayLink(
+        target.workspaceId,
+        target.userId,
+        target.date as TodayDate,
+        target.focus
+      ),
+    })
   );
 }
 
