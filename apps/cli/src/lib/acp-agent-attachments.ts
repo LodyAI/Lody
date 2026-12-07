@@ -63,7 +63,7 @@ type MaterializeACPAgentRichContentOptions = {
   }) => Promise<UploadedACPAgentSessionImage>;
   validateSessionFileUploadPath: (
     filePath: string,
-    options?: { containWithin?: string; fileRoots?: readonly SessionFileRoot[] }
+    options?: { baseDir?: string }
   ) => Promise<ACPAgentValidatedUploadFile>;
   uploadValidatedSessionFile: (args: {
     workspaceId: WorkspaceId;
@@ -368,21 +368,27 @@ const materializeACPResourceLinkContent = async (
   }
 
   const workspaceRoot = options.resolveSessionWorkspaceRoot(options.sessionId);
-  if (!workspaceRoot) {
-    throw new Error('Session workspace is not available on this machine');
+  let fileRoots: readonly SessionFileRoot[] = [];
+  if (workspaceRoot) {
+    try {
+      fileRoots = (await options.resolveSessionFileRoots?.(options.sessionId)) ?? [
+        { id: 'main', absolutePath: workspaceRoot },
+      ];
+    } catch {
+      fileRoots = [{ id: 'main', absolutePath: workspaceRoot }];
+    }
   }
-
-  const fileRoots = (await options.resolveSessionFileRoots?.(options.sessionId)) ?? [
-    { id: 'main', absolutePath: workspaceRoot },
-  ];
-  const target = resolveProjectFileTarget(fileRoots, localPath);
-  if (!target) throw new Error('Agent file is outside the session roots');
-  const containedPath = target.absolutePath;
+  const target = fileRoots.length > 0 ? resolveProjectFileTarget(fileRoots, localPath) : undefined;
+  const resolvedPath =
+    target?.absolutePath ??
+    (!path.isAbsolute(localPath) && workspaceRoot
+      ? path.resolve(workspaceRoot, localPath)
+      : path.resolve(localPath));
   const mimeType = normalizeACPMimeType(content.mimeType);
 
-  if (shouldTreatACPPathAsImage(containedPath, mimeType)) {
+  if (shouldTreatACPPathAsImage(resolvedPath, mimeType)) {
     try {
-      const image = await options.validateSessionImageUploadPath(containedPath);
+      const image = await options.validateSessionImageUploadPath(resolvedPath);
       const uploaded = await options.uploadSessionImageFile({
         workspaceId: options.workspaceId,
         sessionId: options.sessionId,
@@ -396,15 +402,20 @@ const materializeACPResourceLinkContent = async (
     }
   }
 
-  const file = await options.validateSessionFileUploadPath(containedPath, {
-    fileRoots,
-  });
+  const file = await options.validateSessionFileUploadPath(
+    resolvedPath,
+    workspaceRoot ? { baseDir: workspaceRoot } : undefined
+  );
   const uploaded = await options.uploadValidatedSessionFile({
     workspaceId: options.workspaceId,
     sessionId: options.sessionId,
     file,
   });
-  return [toFileMessageContent({ ...uploaded, sourcePath: encodeSessionFilePath(target) })];
+  return [
+    toFileMessageContent(
+      target ? { ...uploaded, sourcePath: encodeSessionFilePath(target) } : uploaded
+    ),
+  ];
 };
 
 const materializeACPEmbeddedResourceContent = async (

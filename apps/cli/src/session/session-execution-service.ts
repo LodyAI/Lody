@@ -29,7 +29,11 @@ import {
   resolveOperationBatchDeliveryStatus,
   type PromptHandoffRun,
 } from './turn-prompt-lifecycle';
-import { isLoroRepoDocDeleted, normalizeSessionTurnInputConfig } from '@lody/shared';
+import {
+  isLoroRepoDocDeleted,
+  normalizeSessionTurnInputConfig,
+  redactFailureDetail,
+} from '@lody/shared';
 import {
   isSubscriptionQuotaEligible,
   type MachineProviderRateLimitsRefreshResponse,
@@ -4812,10 +4816,21 @@ export class SessionExecutionService {
       void this.deps.syncSessionBranchName(options.sessionId, options.runtime.session);
     }
     this.deps.logger.error(options.describe(options.error), options.error);
-    if (options.userTurnId) {
+    let markedFailed = false;
+    const markFailedOnce = async () => {
+      if (!options.userTurnId || markedFailed) return;
+      markedFailed = true;
       await this.markTurnFailed(options.sessionId, options.sessionDoc, options.userTurnId);
+    };
+    try {
+      await this.handleTurnError(options.sessionId, options.sessionDoc, options.error, {
+        recordFallbackFailure:
+          !options.runtime.prePromptFailureRecorded && !options.runtime.cancelRequested,
+        afterNoticeRecorded: markFailedOnce,
+      });
+    } finally {
+      await markFailedOnce();
     }
-    await this.handleTurnError(options.sessionId, options.sessionDoc, options.error);
     options.runtime.failureFinalized = true;
     await options.onUnhandledError?.(options.error);
   }
@@ -4942,7 +4957,11 @@ export class SessionExecutionService {
   private async handleTurnError(
     sessionId: SessionId,
     sessionDoc: SessionDocument,
-    error?: unknown
+    error?: unknown,
+    options?: {
+      readonly recordFallbackFailure?: boolean;
+      readonly afterNoticeRecorded?: () => Promise<void>;
+    }
   ): Promise<void> {
     const acpError = error ? parseACPError(error) : null;
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
@@ -5025,6 +5044,16 @@ export class SessionExecutionService {
             `[${sessionId}] Failed to terminate disconnected session: ${formatErrorMessage(terminateError)}`
           );
         }
+      } else if (options?.recordFallbackFailure) {
+        const fallbackMessage =
+          redactFailureDetail(formatReportedError(error)) || 'Turn execution failed.';
+        this.captureTurnFailed(
+          sessionId,
+          this.turnControl.get(sessionId)?.turnId,
+          'acp_unknown_error',
+          false
+        );
+        await this.deps.recordChatFailure(sessionDoc, 'acp_unknown_error', fallbackMessage);
       } else {
         this.deps.logger.debug(
           `[${sessionId}] Turn error was not an ACP or disconnection error, not recording to history`
@@ -5032,6 +5061,7 @@ export class SessionExecutionService {
       }
     }
 
+    await options?.afterNoticeRecorded?.();
     await this.runWorkspaceFinalization(
       sessionId,
       this.turnControl.get(sessionId)?.turnId ?? '',

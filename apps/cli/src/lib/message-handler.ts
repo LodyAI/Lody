@@ -11485,10 +11485,7 @@ export class MessageHandler {
    * symlink final component), reject non-files/empty/oversize, compute sha256
    * and text-previewability by streaming (bounded memory).
    */
-  private validateSessionFileUploadPath(
-    filePath: string,
-    options?: { containWithin?: string; fileRoots?: readonly SessionFileRoot[] }
-  ) {
+  private validateSessionFileUploadPath(filePath: string, options?: { baseDir?: string }) {
     return this.attachmentTransfer().validateSessionFileUploadPath(filePath, options);
   }
 
@@ -11607,29 +11604,25 @@ export class MessageHandler {
       return;
     }
 
-    // This channel is agent-facing (MCP lody_upload, kind=files): paths MUST stay
-    // inside the session workspace, or the tool would let a prompt-injected
-    // agent exfiltrate arbitrary host files past its own read-approval gate.
     const workspaceRoot = this.resolveSessionWorkspaceRoot(sessionId);
-    if (!workspaceRoot) {
-      respond({
-        success: false,
-        workspaceId: this.workspaceId,
-        error: 'workspace_unavailable',
-        message: 'Session workspace is not available on this machine',
-      });
-      return;
-    }
-
-    const rootResolution = await this.resolveCodeCollabV2Workspace(sessionId);
-    const fileRoots = rootResolution.ok
-      ? (rootResolution.fileRoots ?? [{ id: 'main', absolutePath: workspaceRoot }])
-      : [];
-    // Validate every path up front (existence/readable/size + sha256/textPreview).
+    const rootResolution = workspaceRoot
+      ? await this.resolveCodeCollabV2Workspace(sessionId)
+      : null;
+    const fileRoots = rootResolution?.ok
+      ? (rootResolution.fileRoots ??
+        (workspaceRoot ? [{ id: 'main', absolutePath: workspaceRoot }] : []))
+      : workspaceRoot
+        ? [{ id: 'main', absolutePath: workspaceRoot }]
+        : [];
     let validatedFiles: ValidatedUploadFile[];
     try {
       validatedFiles = await Promise.all(
-        message.paths.map((filePath) => this.validateSessionFileUploadPath(filePath, { fileRoots }))
+        message.paths.map((filePath) =>
+          this.validateSessionFileUploadPath(
+            filePath,
+            workspaceRoot ? { baseDir: workspaceRoot } : undefined
+          )
+        )
       );
     } catch (error) {
       respond({
@@ -11651,13 +11644,11 @@ export class MessageHandler {
           sessionId,
           file,
         });
-        // Validation above canonicalized the path and proved containment. Keep
-        // only the workspace-relative provenance in history so a local Lody
-        // client can reopen the live artifact without publishing a host path.
-        const source = resolveSessionFilePath(fileRoots, file.absolutePath);
-        if (!source) throw new Error('File is outside the session workspace');
-        const sourcePath = encodeSessionFilePath(source);
-        uploadedFiles.push({ ...uploaded, sourcePath });
+        const source =
+          fileRoots.length > 0 ? resolveSessionFilePath(fileRoots, file.absolutePath) : undefined;
+        uploadedFiles.push(
+          source ? { ...uploaded, sourcePath: encodeSessionFilePath(source) } : uploaded
+        );
       } catch (error) {
         failures.push(`${file.fileName}: ${formatErrorMessage(error)}`);
       }

@@ -103,7 +103,7 @@ export function getCommandSessionSharingPort(): CloudSessionSharingPort | null {
   return createCloudSessionSharingPort({ token: auth.token, authBaseUrl: LODY_AUTH_URL });
 }
 
-export { listAliveRoomIds } from '@/lib/loro/repo-existence';
+export { getAliveDocMeta, hasAliveDoc, listAliveRoomIds } from '@/lib/loro/repo-existence';
 
 const DEFAULT_LOCAL_CONTROL_TIMEOUT_MS = 30_000;
 const DAEMON_HEALTH_PROBE_TIMEOUT_MS = 2_000;

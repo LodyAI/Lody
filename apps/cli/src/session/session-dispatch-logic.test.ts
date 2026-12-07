@@ -15,6 +15,7 @@ import {
   shouldWatchSession,
 } from './session-dispatch-logic';
 import { SessionExecutionService } from './session-execution-service';
+import { targetFailureError } from '@/orchestration/coordinator-model';
 import { LoroDoc } from 'loro-crdt';
 import { createLoroSessionData } from '@lody/shared/session-data';
 import { readDispatchHistory, readDispatchSelection } from './session-dispatch-history';
@@ -555,5 +556,171 @@ describe('isImportFencedQueueItem', () => {
     );
     expect(isImportFencedQueueItem(meta, 'ws_b', { $cid: 'new' })).toBe(false);
     expect(isImportFencedQueueItem(meta, 'ws_a', { $cid: 'cid:1@2:Map' })).toBe(false);
+  });
+});
+
+describe('SessionExecutionService failure notice ordering', () => {
+  const createFailureHarness = () => {
+    const doc = new LoroDoc();
+    const list = doc.getList('history');
+    list.insert(0, {
+      id: 'user-turn-1',
+      role: 'user',
+      status: 'processing',
+      timestamp: '2026-12-07T00:00:00.000Z',
+      items: [{ type: 'text', text: 'review the PR' }],
+    });
+    doc.commit();
+    const sessionId = 'session-fail-order' as SessionId;
+    const writer = createHistoryWriter(doc);
+    const sessionData = createLoroSessionData({
+      doc,
+      sessionId,
+      writer,
+    });
+    const events: string[] = [];
+    let errorObservedAtFailedMark: ReturnType<typeof targetFailureError> | undefined;
+    const unsubscribe = doc.subscribe(() => {
+      const entries = list.toJSON() as Array<{ id?: string; status?: string }>;
+      const userTurn = entries.find((entry) => entry.id === 'user-turn-1');
+      if (userTurn?.status === 'failed' && !errorObservedAtFailedMark) {
+        events.push('turn_status:failed');
+        const output = sessionData.history.readTurnOutput('user-turn-1');
+        errorObservedAtFailedMark = targetFailureError(Array.isArray(output) ? output : []);
+      }
+    });
+    const sessionDoc = {
+      sessionId,
+      sessionData,
+      waitUntilSynced: async () => {
+        events.push('wait_synced');
+      },
+      setStatus: async (status: { type: string }) => {
+        events.push(`session_status:${status.type}`);
+      },
+    };
+    const service = new SessionExecutionService({
+      logger: {
+        debug: () => undefined,
+        warn: () => undefined,
+        error: () => undefined,
+      } as never,
+      sessionManager: {
+        getPendingSession: () => undefined,
+        getSession: () => undefined,
+        terminateSession: async () => undefined,
+      },
+      workspaceDocument: {
+        repo: { getDocMeta: async () => undefined },
+        upsertSessionMeta: async () => undefined,
+      },
+      turnFinalization: {
+        finalizeACPState: async () => undefined,
+      },
+      recordChatFailure: async (_doc: unknown, reason: string, message: string) => {
+        events.push(`chat_failed:${reason}`);
+        list.push({
+          id: `notice-${events.length}`,
+          role: 'system',
+          timestamp: '2026-12-07T00:00:01.000Z',
+          items: [{ type: 'system_notice', name: 'chat_failed', meta: { reason, message } }],
+          fileDiff: [],
+        });
+        doc.commit();
+      },
+      syncSessionBranchName: async () => undefined,
+    } as never);
+    return {
+      sessionId,
+      sessionDoc,
+      sessionData,
+      service,
+      events,
+      dispose: () => {
+        unsubscribe();
+        sessionData.dispose();
+      },
+      getObservedFailure: () => errorObservedAtFailedMark,
+    };
+  };
+
+  it('records classified ACP chat_failed notices before marking the user turn failed', async () => {
+    const harness = createFailureHarness();
+    try {
+      await (
+        harness.service as unknown as {
+          handleVisibleTurnUnhandledError: (options: Record<string, unknown>) => Promise<void>;
+        }
+      ).handleVisibleTurnUnhandledError({
+        sessionId: harness.sessionId,
+        sessionDoc: harness.sessionDoc,
+        userTurnId: 'user-turn-1',
+        runtime: {
+          turnId: 'assistant-1',
+          promptStarted: true,
+          cancelRequested: false,
+          prePromptFailureRecorded: false,
+          failureFinalized: false,
+        },
+        error: {
+          code: -32603,
+          message: 'Internal error',
+          data: { details: "You've hit your usage limit. Try again at 7:20 AM." },
+        },
+        code: 'session_chat_failed',
+        describe: () => 'acp failed',
+      });
+
+      const noticeIndex = harness.events.findIndex((event) => event.startsWith('chat_failed:'));
+      expect(noticeIndex).toBeGreaterThanOrEqual(0);
+      expect(noticeIndex).toBeLessThan(harness.events.indexOf('turn_status:failed'));
+      expect(harness.events.indexOf('turn_status:failed')).toBeLessThan(
+        harness.events.indexOf('session_status:idle')
+      );
+      expect(harness.getObservedFailure()).toMatchObject({
+        code: 'TARGET_FAILED',
+        reason: 'usage_limit',
+        retryable: true,
+      });
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it('records a redacted fallback chat_failed notice for post-prompt non-ACP errors before marking failed', async () => {
+    const harness = createFailureHarness();
+    try {
+      await (
+        harness.service as unknown as {
+          handleVisibleTurnUnhandledError: (options: Record<string, unknown>) => Promise<void>;
+        }
+      ).handleVisibleTurnUnhandledError({
+        sessionId: harness.sessionId,
+        sessionDoc: harness.sessionDoc,
+        userTurnId: 'user-turn-1',
+        runtime: {
+          turnId: 'assistant-1',
+          promptStarted: true,
+          cancelRequested: false,
+          prePromptFailureRecorded: false,
+          failureFinalized: false,
+        },
+        error: new Error('Upstream gateway timeout with Authorization: Bearer secret_token_value'),
+        code: 'session_chat_failed',
+        describe: () => 'generic error',
+      });
+
+      expect(harness.events.indexOf('chat_failed:acp_unknown_error')).toBeGreaterThanOrEqual(0);
+      expect(harness.events.indexOf('chat_failed:acp_unknown_error')).toBeLessThan(
+        harness.events.indexOf('turn_status:failed')
+      );
+      expect(harness.getObservedFailure()).toMatchObject({
+        code: 'TARGET_FAILED',
+        reason: 'model_error',
+        detail: 'Upstream gateway timeout with Authorization: Bearer [redacted]',
+      });
+    } finally {
+      harness.dispose();
+    }
   });
 });

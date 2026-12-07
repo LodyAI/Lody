@@ -80,6 +80,7 @@ import {
   getReadableAcpCapabilityCacheEntry,
   getServerNow,
   shouldRenewAcpCapabilityFetchTime,
+  isAliveDocMetaRecord,
   isLoroRepoDocDeleted,
   hasPendingUserTurnActivation,
   NEW_SESSION_HISTORY_BACKEND,
@@ -4636,6 +4637,20 @@ export class LoroDocumentManager {
     const meta = record?.meta as Pick<SessionMeta, 'historyBackend'> | undefined;
     if (!meta || resolveSessionHistoryBackendKind(meta) !== 'loro') return undefined;
     return openNativeSessionReader(this.workspaceId, roomId);
+  }
+
+  /** True when `docId` exists in workspace repo metadata and is not deleted. */
+  async hasAliveDoc(docId: string): Promise<boolean> {
+    return isAliveDocMetaRecord(await this.repo.getDocMeta(docId));
+  }
+
+  /** Return the metadata payload for an existing, non-deleted document, else `undefined`. */
+  async getAliveDocMeta<T extends Record<string, unknown> = Record<string, unknown>>(
+    docId: string
+  ): Promise<T | undefined> {
+    const record = await this.repo.getDocMeta(docId);
+    if (!isAliveDocMetaRecord(record)) return undefined;
+    return record.meta as T | undefined;
   }
 
   /** A cached, live Session doc without opening one or counting as an access. */
