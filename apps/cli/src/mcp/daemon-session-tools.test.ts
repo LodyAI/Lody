@@ -2686,6 +2686,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const ordinaryTools = (await ordinaryClient.listTools()).tools.map((tool) => tool.name);
       expect(ordinaryTools).not.toContain('lody_coordinator_send_message');
       expect(ordinaryTools).not.toContain('lody_coordinator_set_status');
+      expect(ordinaryTools).not.toContain('lody_coordinator_react');
       expect(ordinaryTools).not.toContain('lody_coordinator_work_item');
 
       const coordinatorTools = (await coordinatorClient.listTools()).tools;
@@ -2695,11 +2696,13 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const statusTool = coordinatorTools.find(
         (tool) => tool.name === 'lody_coordinator_set_status'
       );
+      const reactTool = coordinatorTools.find((tool) => tool.name === 'lody_coordinator_react');
       const workItemTool = coordinatorTools.find(
         (tool) => tool.name === 'lody_coordinator_work_item'
       );
       expect(sendTool?.description).not.toContain('Before execution, read lody_help');
       expect(statusTool?.description).not.toContain('Before execution, read lody_help');
+      expect(reactTool?.description).not.toContain('Before execution, read lody_help');
       expect(workItemTool?.description).not.toContain('Before execution, read lody_help');
     } finally {
       await ordinaryClient.close();
@@ -2799,6 +2802,25 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     );
     const afterClear = await backend.readTurn('coord-turn-1');
     expect(afterClear.state === 'ready' ? afterClear.turn.items : []).toHaveLength(2);
+
+    const reactDefault = await runWithDaemonWorkspace(coordinatorDaemon, () =>
+      executeDaemonSessionTool(context(), 'lody_coordinator_react', {})
+    );
+    expect(reactDefault.isError).not.toBe(true);
+    const reactCustom = await runWithDaemonWorkspace(coordinatorDaemon, () =>
+      executeDaemonSessionTool(context(), 'lody_coordinator_react', { emoji: '👌' })
+    );
+    expect(reactCustom.isError).not.toBe(true);
+    const afterReact = await backend.readTurn('coord-turn-1');
+    expect(afterReact.state).toBe('ready');
+    if (afterReact.state !== 'ready') throw new Error('Expected ready turn after react');
+    expect(afterReact.turn.items.filter((item) => item.type === 'coordinator_reaction')).toEqual([
+      {
+        type: 'coordinator_reaction',
+        emoji: '👌',
+        createdAt: expect.any(Number),
+      },
+    ]);
 
     const childSessionId = 'child-media-session' as SessionId;
     const childDoc = await manager.getOrCreateSessionDoc(childSessionId);

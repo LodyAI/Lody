@@ -235,6 +235,13 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
         typeof value.status === 'string' &&
         (value.updatedAt === undefined || typeof value.updatedAt === 'number')
       );
+    case 'coordinator_reaction':
+      return (
+        typeof value.emoji === 'string' &&
+        value.emoji.trim().length > 0 &&
+        (value.targetTurnId === undefined || typeof value.targetTurnId === 'string') &&
+        (value.createdAt === undefined || typeof value.createdAt === 'number')
+      );
     default:
       return false;
   }

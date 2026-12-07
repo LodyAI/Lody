@@ -8,6 +8,7 @@ import {
 import {
   areAssistantChatVirtualRowsEqual,
   buildChatVirtualRows,
+  buildCoordinatorUserReactionsByTurnId,
   resolveActiveCoordinatorStatus,
   type AssistantChatVirtualRow,
   type ChatStreamItem,
@@ -347,7 +348,7 @@ describe('coordinator conversation bubbles and search', () => {
     ]);
   });
 
-  it('hides child operation receipts and created_session system rows in coordinatorBubbles mode while preserving system_notice rows', () => {
+  it('preserves operation_progress dispatch rows and system_notice rows in coordinatorBubbles mode while hiding completion receipts', () => {
     const progressSys = wrap(
       makeMessage(
         'sys-progress',
@@ -459,9 +460,105 @@ describe('coordinator conversation bubbles and search', () => {
     });
 
     expect(rows.map((row) => row.key)).toEqual([
+      'sys-progress',
       'sys-schedule-proposal',
       'assistant:coord-turn-clean:bubble:b-clean',
     ]);
+  });
+
+  it('derives automatic salute reactions on dispatched user turns and lets explicit coordinator_reaction override or stand alone', () => {
+    const userDispatch = wrap(
+      makeMessage('u-dispatch', 'user', [{ type: 'text', text: '让 Neo 改一下按钮' }], true)
+    );
+    const assistantDispatch = wrap(makeMessage('assistant:u-dispatch', 'assistant', [], true));
+    const progressDispatch = wrap(
+      makeMessage(
+        'sys-op-1',
+        'system',
+        [
+          {
+            type: 'operation_progress',
+            operationId: 'op-1',
+            operationKind: 'session_create',
+            items: [
+              {
+                status: 'created',
+                target: { sessionId: 'child-1' as SessionId, userTurnId: 'cu-1' },
+                label: '移除手动刷新',
+              },
+            ],
+          } as unknown as MessageContent,
+        ],
+        true
+      )
+    );
+    const userOverride = wrap(
+      makeMessage('u-override', 'user', [{ type: 'text', text: '好的知道了' }], true)
+    );
+    const assistantOverride = wrap(
+      makeMessage(
+        'assistant:u-override',
+        'assistant',
+        [{ type: 'coordinator_reaction', emoji: '👌', createdAt: 100 }],
+        true
+      )
+    );
+    const userBeforeWake = wrap(
+      makeMessage('u-question', 'user', [{ type: 'text', text: '今天天气怎么样' }], true)
+    );
+    const wakeCompletion = wrap(
+      makeMessage(
+        'sys-wake',
+        'system',
+        [
+          {
+            type: 'operation_completion',
+            deliveryId: 'd-wake',
+            operationId: 'op-1',
+            operationKind: 'session_create',
+            completion: { type: 'result', value: { items: [] } },
+          } as unknown as MessageContent,
+        ],
+        true
+      )
+    );
+    const followUpProgressAfterWake = wrap(
+      makeMessage(
+        'sys-op-2',
+        'system',
+        [
+          {
+            type: 'operation_progress',
+            operationId: 'op-2',
+            operationKind: 'session_create',
+            items: [
+              {
+                status: 'created',
+                target: { sessionId: 'child-2' as SessionId, userTurnId: 'cu-2' },
+                label: 'Review child',
+              },
+            ],
+          } as unknown as MessageContent,
+        ],
+        true
+      )
+    );
+
+    const reactions = buildCoordinatorUserReactionsByTurnId([
+      userDispatch,
+      assistantDispatch,
+      progressDispatch,
+      userOverride,
+      assistantOverride,
+      userBeforeWake,
+      wakeCompletion,
+      followUpProgressAfterWake,
+    ]);
+
+    expect(reactions.get('u-dispatch')).toEqual({ emoji: '🫡', source: 'dispatch' });
+    expect(reactions.get('u-override')).toEqual({ emoji: '👌', source: 'explicit' });
+    // Dispatch created during a child-completion wake must not react onto an unrelated earlier user bubble.
+    expect(reactions.get('u-question')).toBeUndefined();
   });
 
   it('collects unresolved coordinator decisions including standalone non-child questions and drops resolved or superseded items', () => {

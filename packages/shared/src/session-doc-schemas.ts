@@ -269,6 +269,13 @@ const historyMessageItemSchema = schema
               (v.updatedAt === undefined || typeof v.updatedAt === 'number')
               ? true
               : 'Missing coordinator status metadata';
+          case 'coordinator_reaction':
+            return typeof v.emoji === 'string' &&
+              v.emoji.trim().length > 0 &&
+              (v.targetTurnId === undefined || typeof v.targetTurnId === 'string') &&
+              (v.createdAt === undefined || typeof v.createdAt === 'number')
+              ? true
+              : 'Missing coordinator reaction metadata';
           default:
             // Synced history may contain variants written by newer peers.
             // Rejecting one here blocks every subsequent Mirror.setState,

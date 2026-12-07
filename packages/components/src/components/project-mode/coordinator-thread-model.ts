@@ -166,6 +166,7 @@ export function filterThreadStreamItems(
   }
 
   const filtered: ChatStreamItem[] = [];
+  let inRootUserRound = false;
   for (const item of items) {
     if (item.type !== 'message') continue;
     const msg = item.message;
@@ -181,6 +182,7 @@ export function filterThreadStreamItems(
 
     if (msg.id === rootAnchor.turnId) {
       if (rootAnchor.kind === 'user_turn' && msg.role === 'user') {
+        inRootUserRound = true;
         filtered.push(item);
         continue;
       }
@@ -213,6 +215,9 @@ export function filterThreadStreamItems(
         if (entry.type === 'coordinator_status') {
           return isLiveTurn;
         }
+        if (entry.type === 'coordinator_reaction') {
+          return !entry.targetTurnId || entry.targetTurnId === rootAnchor.turnId;
+        }
         if (entry.type !== 'coordinator_message') return false;
         return !entry.replyTo || entry.replyTo.threadRootId === canonicalRootId;
       });
@@ -226,6 +231,7 @@ export function filterThreadStreamItems(
     }
 
     if (msg.role === 'user') {
+      inRootUserRound = false;
       const config = normalizeSessionTurnInputConfig(msg.inputConfig);
       const roots = parseThreadRootsScalar(msg.threadRoots);
       if (config?.replyTo?.threadRootId === canonicalRootId || roots.includes(canonicalRootId)) {
@@ -241,6 +247,9 @@ export function filterThreadStreamItems(
       const keptItems = msg.items.filter((entry) => {
         if (entry.type === 'coordinator_status') {
           return isLiveThreadTurn;
+        }
+        if (entry.type === 'coordinator_reaction') {
+          return roots.includes(canonicalRootId);
         }
         if (entry.type === 'system_notice') {
           return roots.includes(canonicalRootId);
@@ -261,14 +270,19 @@ export function filterThreadStreamItems(
       const keptSystemItems: MessageContent[] = [];
       for (const entry of msg.items) {
         if (entry.type === 'operation_progress') {
-          if (entry.originThreadId === canonicalRootId) {
+          if (
+            entry.originThreadId === canonicalRootId ||
+            (inRootUserRound && !entry.originThreadId)
+          ) {
             keptSystemItems.push(entry);
           }
         } else if (entry.type === 'operation_completion') {
+          inRootUserRound = false;
           if (entry.originThreadId === canonicalRootId) {
             keptSystemItems.push(entry);
           }
         } else if (entry.type === 'operation_completion_batch') {
+          inRootUserRound = false;
           const matchingMembers = (entry.members ?? []).filter(
             (member) => member.originThreadId === canonicalRootId
           );

@@ -291,7 +291,9 @@ import { ConversationColumn } from '@/components/shared/conversation-column';
 import type { TurnIndexRow } from '@/lib/conversation-view';
 import { TurnPlaceholderRow, estimatePlaceholderHeight } from './turn-placeholder-row';
 import {
+  CoordinatorDispatchedSessionList,
   CreatedSessionList,
+  getCoordinatorOperationProgressGroup,
   getOperationProgressGroup,
   getOperationProgressGroupKind,
   summarizeOperationOutput,
@@ -345,6 +347,7 @@ import { SessionLimitContinueAction } from '@/components/schedules/quota-continu
 import { isClaudeSessionLimitMessage } from '@/components/schedules/quota-continue';
 import { isOperationSurfaceItem, shouldRenderSystemRowItem } from './message-content-guards';
 import { useCoordinatorConversation } from '@/components/project-mode/coordinator-conversation';
+import { resolveAssistantCausalTurnId } from '@/components/project-mode/coordinator-thread-model';
 import { CoordinatorProactiveCard } from '@/components/project-mode/coordinator-action-bar';
 import { seedCoordinatorAvatarStreamSnapshot } from '@/components/project-mode/coordinator-avatar-mood';
 import { CoordinatorBubbleAvatar } from '@/components/project-mode/coordinator-bubble-avatar';
@@ -2574,23 +2577,83 @@ type AssistantTurnRowsCacheEntry = {
 };
 const assistantTurnRowsCache = new WeakMap<SessionMessageItem, AssistantTurnRowsCacheEntry>();
 
+export type CoordinatorUserReaction = {
+  readonly emoji: string;
+  readonly source: 'explicit' | 'dispatch';
+};
+
+const DEFAULT_COORDINATOR_DISPATCH_REACTION_EMOJI = '🫡';
+
+/**
+ * Resolves lightweight emoji reactions shown on user message bubbles in a
+ * coordinator conversation. Explicit `lody_coordinator_react` items always win;
+ * otherwise a direct dispatch round (`operation_progress`) automatically adds
+ * a salute acknowledgement onto the triggering user bubble.
+ */
+export function buildCoordinatorUserReactionsByTurnId(
+  items: readonly ChatStreamItem[]
+): ReadonlyMap<string, CoordinatorUserReaction> {
+  const reactions = new Map<string, CoordinatorUserReaction>();
+  let activeUserTurnId: string | null = null;
+
+  for (const item of items) {
+    if (item.type !== 'message') continue;
+    const msg = item.message;
+    if (msg.role === 'user') {
+      const triggerWake = parseCoordinatorTriggerWakePrompt(getTextContentFromMessageItems(msg.items));
+      activeUserTurnId = triggerWake ? null : msg.id;
+      continue;
+    }
+    if (msg.role === 'assistant') {
+      for (const entry of msg.items) {
+        if (entry.type !== 'coordinator_reaction') continue;
+        const emoji = entry.emoji.trim();
+        if (!emoji) continue;
+        const targetTurnId =
+          entry.targetTurnId?.trim() ||
+          resolveAssistantCausalTurnId(msg.id, msg.userTurnId) ||
+          activeUserTurnId;
+        if (!targetTurnId) continue;
+        reactions.set(targetTurnId, { emoji, source: 'explicit' });
+      }
+      continue;
+    }
+    if (msg.role === 'system') {
+      let hasWakeReceipt = false;
+      let hasDispatchProgress = false;
+      for (const entry of msg.items) {
+        if (entry.type === 'operation_completion' || entry.type === 'operation_completion_batch') {
+          hasWakeReceipt = true;
+        } else if (entry.type === 'operation_progress' && entry.items.length > 0) {
+          hasDispatchProgress = true;
+        }
+      }
+      if (hasWakeReceipt) {
+        activeUserTurnId = null;
+      } else if (hasDispatchProgress && activeUserTurnId && !reactions.has(activeUserTurnId)) {
+        reactions.set(activeUserTurnId, {
+          emoji: DEFAULT_COORDINATOR_DISPATCH_REACTION_EMOJI,
+          source: 'dispatch',
+        });
+      }
+    }
+  }
+
+  return reactions;
+}
+
 const isHiddenCoordinatorSystemMessage = (message: SessionHistoryParsed): boolean => {
-  if (getOperationProgressGroup(message)) return true;
-  let sawOperationItem = false;
+  let sawHiddenOperationItem = false;
   for (const entry of message.items) {
-    if (
-      entry.type === 'operation_progress' ||
-      entry.type === 'operation_completion' ||
-      entry.type === 'operation_completion_batch'
-    ) {
-      sawOperationItem = true;
+    if (entry.type === 'operation_completion' || entry.type === 'operation_completion_batch') {
+      sawHiddenOperationItem = true;
       continue;
     }
     if (shouldRenderSystemRowItem(entry) && hasVisibleOperationContent(entry)) {
       return false;
     }
   }
-  return sawOperationItem;
+  return sawHiddenOperationItem;
 };
 
 // Exported for tests only (chat-virtual-rows-identity.test.ts).
@@ -2791,14 +2854,17 @@ export const buildChatVirtualRows = ({
       continue;
     if (item.message.role !== 'assistant') {
       const groupedItems = [item];
-      const progressGroup = groupCreatedSessions ? getOperationProgressGroup(item.message) : null;
+      const readProgressGroup = coordinatorBubbles
+        ? getCoordinatorOperationProgressGroup
+        : getOperationProgressGroup;
+      const progressGroup = groupCreatedSessions ? readProgressGroup(item.message) : null;
       if (progressGroup) {
         while (position + 1 < items.length) {
           const next = items[position + 1];
           if (
             next?.type !== 'message' ||
             next.sessionId !== item.sessionId ||
-            getOperationProgressGroup(next.message)?.kind !== progressGroup.kind
+            readProgressGroup(next.message)?.kind !== progressGroup.kind
           )
             break;
           groupedItems.push(next);
@@ -3609,6 +3675,10 @@ export const SessionChatStreamView = forwardRef<
             })
           : undefined,
       [coordinatorBubbles, coordinatorContext?.tasks, items, localUserMessages?.length]
+    );
+    const coordinatorUserReactions = useMemo(
+      () => (coordinatorBubbles ? buildCoordinatorUserReactionsByTurnId(items) : undefined),
+      [coordinatorBubbles, items]
     );
     const coordinatorAvatarScopeKey = coordinatorContext?.activeThreadRootId
       ? `${sessionId}:thread:${coordinatorContext.activeThreadRootId}`
@@ -4717,7 +4787,8 @@ export const SessionChatStreamView = forwardRef<
     return (
       <CoordinatorStreamLatestBubbleContext.Provider value={latestCoordinatorBubbleByTaskId}>
         <CoordinatorSupersededCardsContext.Provider value={supersededCoordinatorCardKeys}>
-          <SessionChatActionContext.Provider value={chatActionContextValue}>
+          <CoordinatorUserReactionsContext.Provider value={coordinatorUserReactions}>
+            <SessionChatActionContext.Provider value={chatActionContextValue}>
             <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
               <LiveTurnContext.Provider value={liveTurnContextValue}>
                 <QueuedUserTurnIdsContext.Provider value={queuedBehindActiveTurnIds}>
@@ -4918,7 +4989,8 @@ export const SessionChatStreamView = forwardRef<
                 </QueuedUserTurnIdsContext.Provider>
               </LiveTurnContext.Provider>
             </SessionImagePreviewContext.Provider>
-          </SessionChatActionContext.Provider>
+            </SessionChatActionContext.Provider>
+          </CoordinatorUserReactionsContext.Provider>
         </CoordinatorSupersededCardsContext.Provider>
       </CoordinatorStreamLatestBubbleContext.Provider>
     );
@@ -5030,6 +5102,19 @@ const SystemMessageRowContent = ({
   capacityRetry?: CapacityRetryControl;
 }) => {
   const coordinator = useCoordinatorConversation();
+  const coordinatorProgressGroup = coordinator
+    ? getCoordinatorOperationProgressGroup(message)
+    : null;
+  if (coordinator && coordinatorProgressGroup) {
+    return (
+      <CoordinatorDispatchedSessionList
+        cards={coordinatorProgressGroup.cards}
+        kind={coordinatorProgressGroup.kind}
+        onOpenTask={coordinator.openTask}
+        onNavigateSession={onNavigateSession}
+      />
+    );
+  }
   const progressGroup = coordinator ? null : getOperationProgressGroup(message);
   if (progressGroup) {
     return (
@@ -5045,9 +5130,7 @@ const SystemMessageRowContent = ({
     hasVisibleOperationContent(item) &&
     !(
       coordinator &&
-      (item.type === 'operation_progress' ||
-        item.type === 'operation_completion' ||
-        item.type === 'operation_completion_batch')
+      (item.type === 'operation_completion' || item.type === 'operation_completion_batch')
     )
       ? [{ item, itemIndex }]
       : []
@@ -5105,16 +5188,30 @@ const SystemMessageRowContent = ({
             onNavigateSession={onNavigateSession}
           />
         ) : item.type === 'operation_progress' ? (
-          <CreatedSessionList
-            key={item.operationId}
-            kind={getOperationProgressGroupKind(item.operationKind)}
-            cards={item.items.map((target) => ({
-              sessionId: target.target.sessionId,
-              fallbackTitle: target.label,
-              status: target.status,
-            }))}
-            onNavigateSession={onNavigateSession}
-          />
+          coordinator ? (
+            <CoordinatorDispatchedSessionList
+              key={item.operationId}
+              kind={getOperationProgressGroupKind(item.operationKind)}
+              cards={item.items.map((target) => ({
+                sessionId: target.target.sessionId,
+                fallbackTitle: target.label,
+                status: target.status,
+              }))}
+              onOpenTask={coordinator.openTask}
+              onNavigateSession={onNavigateSession}
+            />
+          ) : (
+            <CreatedSessionList
+              key={item.operationId}
+              kind={getOperationProgressGroupKind(item.operationKind)}
+              cards={item.items.map((target) => ({
+                sessionId: target.target.sessionId,
+                fallbackTitle: target.label,
+                status: target.status,
+              }))}
+              onNavigateSession={onNavigateSession}
+            />
+          )
         ) : (
           <OperationCompletionView
             key={`${item.deliveryId}-${itemIndex}`}
@@ -6700,6 +6797,8 @@ const UserMessageRowView = ({
 
   const isPinned = pinCtx?.pinnedHistoryId === message.id;
   const coordinator = useCoordinatorConversation();
+  const coordinatorUserReactions = useContext(CoordinatorUserReactionsContext);
+  const userReaction = coordinator ? coordinatorUserReactions?.get(message.id) : undefined;
   const userReplyTo = useMemo(
     () => normalizeSessionTurnInputConfig(message.inputConfig)?.replyTo,
     [message.inputConfig]
@@ -6970,17 +7069,50 @@ const UserMessageRowView = ({
           </div>
         </div>
         {coordinator && !isEditing ? (
-          userReplyCount > 0 && coordinator.onOpenThread ? (
+          userReaction || (userReplyCount > 0 && coordinator.onOpenThread) ? (
             <div {...stylex.props(coordinatorBubbleStyles.userReplyPillRow)}>
-              <CoordinatorThreadReplyCountPill
-                count={userReplyCount}
-                onClick={() =>
-                  coordinator.onOpenThread!(
-                    userAnchorId,
-                    getCopyTextFromMessageItems(message.items, copyWorkspaceId)
-                  )
-                }
-              />
+              {userReplyCount > 0 && coordinator.onOpenThread ? (
+                <CoordinatorThreadReplyCountPill
+                  count={userReplyCount}
+                  onClick={() =>
+                    coordinator.onOpenThread!(
+                      userAnchorId,
+                      getCopyTextFromMessageItems(message.items, copyWorkspaceId)
+                    )
+                  }
+                />
+              ) : null}
+              {userReaction ? (
+                <span
+                  role="status"
+                  data-coordinator-user-reaction={userReaction.emoji}
+                  data-coordinator-user-reaction-source={userReaction.source}
+                  title={t('projectMode.reaction.acknowledgedBy', {
+                    name: coordinator.botName ?? DEFAULT_BOT_NAME,
+                    defaultValue: '{{name}} acknowledged',
+                  })}
+                  {...stylex.props(
+                    coordinatorBubbleStyles.userReactionPill,
+                    Boolean(coordinator.botAvatarUrl) &&
+                      coordinatorBubbleStyles.userReactionPillWithAvatar
+                  )}
+                >
+                  {coordinator.botAvatarUrl ? (
+                    <img
+                      src={coordinator.botAvatarUrl}
+                      alt=""
+                      aria-hidden="true"
+                      {...stylex.props(coordinatorBubbleStyles.userReactionAvatar)}
+                    />
+                  ) : null}
+                  <span
+                    aria-hidden="true"
+                    {...stylex.props(coordinatorBubbleStyles.userReactionEmoji)}
+                  >
+                    {userReaction.emoji}
+                  </span>
+                </span>
+              ) : null}
             </div>
           ) : null
         ) : (hasTextContent ||
@@ -9384,6 +9516,10 @@ const CoordinatorStreamLatestBubbleContext = createContext<ReadonlyMap<string, s
 
 const CoordinatorSupersededCardsContext = createContext<ReadonlySet<string> | undefined>(undefined);
 
+export const CoordinatorUserReactionsContext = createContext<
+  ReadonlyMap<string, CoordinatorUserReaction> | undefined
+>(undefined);
+
 function CoordinatorReadGroupRow({
   groupKey,
   count,
@@ -9960,8 +10096,40 @@ const coordinatorBubbleStyles = stylex.create({
   },
   userReplyPillRow: {
     display: 'flex',
+    alignItems: 'center',
     justifyContent: 'flex-end',
+    gap: 6,
     paddingTop: 4,
+  },
+  userReactionPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    height: 22,
+    paddingInline: 7,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.full,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
+    userSelect: 'none',
+  },
+  userReactionPillWithAvatar: {
+    paddingInlineStart: 4,
+    paddingInlineEnd: 7,
+  },
+  userReactionAvatar: {
+    width: 14,
+    height: 14,
+    borderRadius: radius.full,
+    objectFit: 'cover',
+    flexShrink: 0,
+  },
+  userReactionEmoji: {
+    fontSize: 13,
+    lineHeight: 1,
   },
   systemStrip: {
     paddingBlock: 6,
@@ -10227,6 +10395,7 @@ const renderAssistantContent = (
       );
     case 'available_commands':
     case 'coordinator_status':
+    case 'coordinator_reaction':
       return null;
     case 'coordinator_message':
       return (
@@ -11237,6 +11406,7 @@ const renderUserContent = (
       );
     case 'available_commands':
     case 'coordinator_status':
+    case 'coordinator_reaction':
       return null;
     case 'coordinator_message':
       return (

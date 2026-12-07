@@ -678,6 +678,7 @@ function renderItem(item: MessageContent, level: LevelConfig, tally: RenderTally
     }
 
     case 'coordinator_status':
+    case 'coordinator_reaction':
       return null;
 
     case 'thought': {

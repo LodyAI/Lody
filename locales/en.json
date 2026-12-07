@@ -3210,6 +3210,7 @@
   "projectMode.observability.wakeGateSection": "CodeMode Watches & Physical Wake Gate",
   "projectMode.observability.watches": "watch(es)",
   "projectMode.panelSession.openFull": "Open as a full conversation",
+  "projectMode.reaction.acknowledgedBy": "{{name}} acknowledged",
   "projectMode.reply.action": "Reply",
   "projectMode.reply.clearDraft": "Cancel reply",
   "projectMode.reply.copied": "Copied",

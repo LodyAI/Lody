@@ -2126,6 +2126,12 @@ export type MessageContent =
       type: 'coordinator_status';
       status: string;
       updatedAt?: number;
+    }
+  | {
+      type: 'coordinator_reaction';
+      emoji: string;
+      targetTurnId?: string;
+      createdAt?: number;
     };
 
 export type TerminalExitStatus = {

@@ -3234,6 +3234,7 @@
   "projectMode.observability.wakeGateSection": "Наблюдения CodeMode и физический шлюз пробуждения",
   "projectMode.observability.watches": "наблюд.",
   "projectMode.panelSession.openFull": "Открыть как полный диалог",
+  "projectMode.reaction.acknowledgedBy": "{{name}} принял(а) к сведению",
   "projectMode.reply.action": "Ответить",
   "projectMode.reply.clearDraft": "Отменить ответ",
   "projectMode.reply.copied": "Скопировано",

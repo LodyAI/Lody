@@ -340,10 +340,13 @@ const SESSION_MANAGE_TOOL_NAME = 'lody_session_manage';
 const OPERATION_CANCEL_TOOL_NAME = 'lody_operation_cancel';
 const COORDINATOR_SEND_MESSAGE_TOOL_NAME = 'lody_coordinator_send_message';
 const COORDINATOR_SET_STATUS_TOOL_NAME = 'lody_coordinator_set_status';
+const COORDINATOR_REACT_TOOL_NAME = 'lody_coordinator_react';
 const COORDINATOR_WORK_ITEM_TOOL_NAME = 'lody_coordinator_work_item';
 const COORDINATOR_TRIGGER_TOOL_NAME = 'lody_coordinator_trigger';
 const MAX_COORDINATOR_MESSAGE_CHARS = 64 * 1024;
 const MAX_COORDINATOR_STATUS_CHARS = 240;
+const MAX_COORDINATOR_REACTION_CHARS = 16;
+const DEFAULT_COORDINATOR_REACTION_EMOJI = '🫡';
 
 const CoordinatorSendMessageActionInputSchema = z
   .object({
@@ -475,6 +478,29 @@ const CoordinatorSetStatusInputSchema = z
       .max(MAX_COORDINATOR_STATUS_CHARS)
       .describe(
         'Short single-line working status shown in the coordinator conversation while working.'
+      ),
+  })
+  .strict();
+
+const CoordinatorReactInputSchema = z
+  .object({
+    emoji: z
+      .string()
+      .trim()
+      .min(1)
+      .max(MAX_COORDINATOR_REACTION_CHARS)
+      .optional()
+      .describe(
+        'Short acknowledgement emoji shown on the user message bubble (such as "🫡", "👌", or "👍"). Defaults to "🫡".'
+      ),
+    targetTurnId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe(
+        'Optional user turn id to attach the reaction to. Omit to react to the user message that triggered this turn.'
       ),
   })
   .strict();
@@ -6611,6 +6637,7 @@ export function buildSessionToolServer(
             actions?: z.infer<typeof CoordinatorSendMessageActionInputSchema>[];
           }
         | { kind: 'status'; status: string }
+        | { kind: 'reaction'; emoji?: string; targetTurnId?: string }
     ) => {
       const ctx = getSessionContext();
       const daemon = getDaemonWorkspace();
@@ -6627,6 +6654,12 @@ export function buildSessionToolServer(
       const messageId = output.kind === 'message' ? randomUUID() : undefined;
       const normalizedStatus =
         output.kind === 'status' ? output.status.replace(/\s+/g, ' ').trim() : '';
+      const normalizedEmoji =
+        output.kind === 'reaction'
+          ? output.emoji?.trim() || DEFAULT_COORDINATOR_REACTION_EMOJI
+          : '';
+      const normalizedTargetTurnId =
+        output.kind === 'reaction' ? output.targetTurnId?.trim() || undefined : undefined;
 
       let images: SessionImagePayload[] | undefined;
       let files: SessionFilePayload[] | undefined;
@@ -6777,7 +6810,14 @@ export function buildSessionToolServer(
                 ...(normalizedActions?.length ? { actions: normalizedActions } : {}),
                 createdAt: now,
               }
-            : { kind: 'status', status: normalizedStatus, updatedAt: now },
+            : output.kind === 'reaction'
+              ? {
+                  kind: 'reaction',
+                  emoji: normalizedEmoji,
+                  ...(normalizedTargetTurnId ? { targetTurnId: normalizedTargetTurnId } : {}),
+                  createdAt: now,
+                }
+              : { kind: 'status', status: normalizedStatus, updatedAt: now },
       });
       if (!result.matched) {
         throw new Error('No open assistant turn is available for coordinator output');
@@ -6794,6 +6834,13 @@ export function buildSessionToolServer(
           ...(files ? { fileCount: files.length } : {}),
           ...(normalizedCard ? { hasCard: true } : {}),
           ...(totalActionCount > 0 ? { actionCount: totalActionCount } : {}),
+        });
+      }
+      if (output.kind === 'reaction') {
+        return jsonTextResult({
+          ok: true,
+          emoji: normalizedEmoji,
+          ...(normalizedTargetTurnId ? { targetTurnId: normalizedTargetTurnId } : {}),
         });
       }
       return jsonTextResult({ ok: true, status: normalizedStatus });
@@ -6839,6 +6886,29 @@ export function buildSessionToolServer(
       async (args) => {
         try {
           return await applyCoordinatorTurnOutput({ kind: 'status', status: args.status });
+        } catch (error) {
+          return mcpErrorResult(error);
+        }
+      }
+    );
+
+    registerSessionTool(
+      COORDINATOR_REACT_TOOL_NAME,
+      {
+        summary: 'Add a lightweight emoji reaction (e.g. 🫡 or 👌) onto the user message bubble.',
+        title: 'React to user message',
+        description:
+          'Attach a compact Slack/Feishu-style emoji reaction (default "🫡", or e.g. "👌", "👍") onto the user message bubble in this coordinator conversation. Use this for lightweight acknowledgements instead of sending a redundant confirmation chat bubble. Ready to call directly without lody_help.',
+        inputSchema: CoordinatorReactInputSchema,
+        exemptFromHelp: true,
+      },
+      async (args) => {
+        try {
+          return await applyCoordinatorTurnOutput({
+            kind: 'reaction',
+            emoji: args.emoji,
+            targetTurnId: args.targetTurnId,
+          });
         } catch (error) {
           return mcpErrorResult(error);
         }

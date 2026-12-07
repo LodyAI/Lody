@@ -1329,6 +1329,42 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
   ).toEqual(['t4\0card-avatar']);
 });
 
+it('records and replaces coordinator_reaction items per target turn on open assistant turns', async () => {
+  const doc = new LoroDoc();
+  const data = createLoroSessionData({ sessionId: sid, doc });
+  await data.commands.appendTurn({
+    id: 'assistant:u-react-1',
+    role: 'assistant',
+    timestamp: '2026-12-07T00:00:01.000Z',
+    items: [],
+  });
+
+  await data.commands.applyHistoryAction({
+    kind: 'coordinator-output',
+    turnId: 'assistant:u-react-1',
+    output: { kind: 'reaction', emoji: '👀', createdAt: 100 },
+  });
+  await data.commands.applyHistoryAction({
+    kind: 'coordinator-output',
+    turnId: 'assistant:u-react-1',
+    output: { kind: 'reaction', emoji: '🫡', createdAt: 200 },
+  });
+  await data.commands.applyHistoryAction({
+    kind: 'coordinator-output',
+    turnId: 'assistant:u-react-1',
+    output: { kind: 'reaction', emoji: '👌', targetTurnId: 'u-other', createdAt: 300 },
+  });
+
+  const stored = data.history.readTurn('assistant:u-react-1');
+  expect(stored.state).toBe('ready');
+  if (stored.state !== 'ready') throw new Error('Expected ready turn');
+  expect(stored.turn.items).toEqual([
+    { type: 'coordinator_reaction', emoji: '🫡', createdAt: 200 },
+    { type: 'coordinator_reaction', emoji: '👌', targetTurnId: 'u-other', createdAt: 300 },
+  ]);
+  data.dispose();
+});
+
 it('allows garbage collection of LoroDocs indexed by historyIdIndex', async () => {
   v8.setFlagsFromString('--expose_gc');
   const gc = vm.runInNewContext('gc') as () => void;

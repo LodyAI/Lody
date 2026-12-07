@@ -3210,6 +3210,7 @@
   "projectMode.observability.wakeGateSection": "Surveillances CodeMode et porte de réveil physique",
   "projectMode.observability.watches": "surveillance(s)",
   "projectMode.panelSession.openFull": "Ouvrir en conversation complète",
+  "projectMode.reaction.acknowledgedBy": "{{name}} a accusé réception",
   "projectMode.reply.action": "Répondre",
   "projectMode.reply.clearDraft": "Annuler la réponse",
   "projectMode.reply.copied": "Copié",

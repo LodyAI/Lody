@@ -3210,6 +3210,7 @@
   "projectMode.observability.wakeGateSection": "CodeMode 监听与物理唤醒门控",
   "projectMode.observability.watches": "个监听",
   "projectMode.panelSession.openFull": "在完整页面打开",
+  "projectMode.reaction.acknowledgedBy": "{{name}} 已收到",
   "projectMode.reply.action": "回复",
   "projectMode.reply.clearDraft": "取消回复",
   "projectMode.reply.copied": "已复制",

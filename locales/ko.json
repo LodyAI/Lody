@@ -3210,6 +3210,7 @@
   "projectMode.observability.wakeGateSection": "CodeMode 감시 및 물리적 깨우기 게이트",
   "projectMode.observability.watches": "감시 조건",
   "projectMode.panelSession.openFull": "전체 대화로 열기",
+  "projectMode.reaction.acknowledgedBy": "{{name}}님이 확인함",
   "projectMode.reply.action": "답장",
   "projectMode.reply.clearDraft": "답장 취소",
   "projectMode.reply.copied": "복사됨",

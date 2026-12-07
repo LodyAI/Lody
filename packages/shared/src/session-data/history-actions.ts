@@ -103,7 +103,8 @@ export type HistoryAction =
             actions?: import('../coordinator-actions').CoordinatorActionSpec[];
             createdAt: number;
           }
-        | { kind: 'status'; status: string; updatedAt: number };
+        | { kind: 'status'; status: string; updatedAt: number }
+        | { kind: 'reaction'; emoji: string; targetTurnId?: string; createdAt: number };
     }
   | {
       kind: 'coordinator-action-resolved';
@@ -432,6 +433,25 @@ export function applyHistoryAction(
           ]);
           if (nextRoots) entry.threadRoots = nextRoots;
         }
+      } else if (action.output.kind === 'reaction') {
+        const emoji = action.output.emoji.trim();
+        const targetTurnId = action.output.targetTurnId?.trim() || undefined;
+        const withoutSameTarget = (entry.items ?? []).filter(
+          (item) =>
+            item.type !== 'coordinator_reaction' ||
+            (item.targetTurnId?.trim() || undefined) !== targetTurnId
+        );
+        entry.items = emoji
+          ? [
+              ...withoutSameTarget,
+              {
+                type: 'coordinator_reaction',
+                emoji,
+                ...(targetTurnId ? { targetTurnId } : {}),
+                createdAt: action.output.createdAt,
+              },
+            ]
+          : withoutSameTarget;
       } else {
         const withoutStatus = (entry.items ?? []).filter(
           (item) => item.type !== 'coordinator_status'

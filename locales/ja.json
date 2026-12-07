@@ -3210,6 +3210,7 @@
   "projectMode.observability.wakeGateSection": "CodeMode ウォッチ & 物理 Wake Gate",
   "projectMode.observability.watches": "件のウォッチ",
   "projectMode.panelSession.openFull": "会話ページで開く",
+  "projectMode.reaction.acknowledgedBy": "{{name}} が確認しました",
   "projectMode.reply.action": "返信",
   "projectMode.reply.clearDraft": "返信をキャンセル",
   "projectMode.reply.copied": "コピーしました",

@@ -4294,6 +4294,14 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
       updatedAt: z.number().finite().optional(),
     })
     .strict(),
+  z
+    .object({
+      type: z.literal('coordinator_reaction'),
+      emoji: SharedTrimmedNonEmptyStringSchema.max(16),
+      targetTurnId: SharedTrimmedNonEmptyStringSchema.max(128).optional(),
+      createdAt: z.number().finite().optional(),
+    })
+    .strict(),
 ]);
 
 export const SessionForkOriginMetaSchema = z.object({
