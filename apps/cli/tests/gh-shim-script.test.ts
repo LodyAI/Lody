@@ -43,6 +43,7 @@ function harness(
     report?: 'linked' | 'refused' | 'throw';
     realpaths?: Record<string, string>;
     miseWhich?: string;
+    platform?: NodeJS.Platform;
   } = {}
 ) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -203,7 +204,7 @@ function harness(
       argv: ['node', '/shim/gh'],
       stdout: { write: vi.fn() },
       stderr: { write: vi.fn() },
-      platform: 'linux',
+      platform: options.platform ?? 'linux',
       on: vi.fn(),
     },
     console: { error: vi.fn() },
@@ -582,10 +583,269 @@ describe('generated gh command boundary', () => {
         .GH_TOKEN
     ).toBe('reader');
   });
-  it('personal overrides ambient tokens and local login even without push permission', async () => {
-    const h = harness({ personal: true, localToken: 'local', env: { GH_TOKEN: 'ambient' } });
+  it('explicit user GH_TOKEN overrides personal for an eligible machine owner without calling the broker', async () => {
+    const h = harness({ personal: true, localToken: 'local', env: { GH_TOKEN: 'explicit-user' } });
+    expect((await h.build(['pr', 'comment', '1'])).env.GH_TOKEN).toBe('explicit-user');
+    expect(h.calls).toEqual([]);
+    expect(h.spawn.mock.calls.some((call) => call[1][0] === 'auth')).toBe(false);
+  });
+  it('personal overrides local keyring login even without push permission', async () => {
+    const h = harness({ personal: true, localToken: 'local' });
     expect((await h.build(['pr', 'comment', '1'])).env.GH_TOKEN).toBe('personal:cwd/project');
     expect(h.spawn.mock.calls.some((call) => call[1][0] === 'auth')).toBe(false);
+  });
+  it('LODY_GITHUB_AUTH=local bypasses managed tokens for an eligible owner and still links created PRs', async () => {
+    const h = harness({
+      personal: true,
+      localToken: 'native-token',
+      env: { LODY_GITHUB_AUTH: 'local' },
+      executions: [{ code: 0, stdout: 'https://github.com/owner/repo/pull/77\n' }],
+    });
+    expect(
+      await h.execute([
+        'pr',
+        'create',
+        '-R',
+        'owner/repo',
+        '--title',
+        'Local PR',
+        '--body',
+        'Body',
+        '--base',
+        'main',
+        '--head',
+        'feature',
+      ])
+    ).toBe(0);
+    expect(h.calls.filter((call) => call.path === '/github-token')).toEqual([]);
+    expect(h.calls.filter((call) => call.path === '/pull-request/report')).toEqual([
+      {
+        path: '/pull-request/report',
+        body: { contextToken: 'context', url: 'https://github.com/owner/repo/pull/77' },
+      },
+    ]);
+    expect(h.identities).toEqual([undefined]);
+  });
+  it('LODY_GITHUB_AUTH=local fails closed for a non-owner and invalid auth mode fails closed', async () => {
+    const nonOwner = harness({
+      owner: false,
+      localToken: 'owner-secret',
+      env: { LODY_GITHUB_AUTH: 'local' },
+    });
+    await expect(nonOwner.build(['issue', 'create', '-R', 'owner/repo'])).rejects.toThrow(
+      'machine_identity_not_allowed'
+    );
+    expect(nonOwner.actual).toEqual([]);
+
+    const invalid = harness({ env: { LODY_GITHUB_AUTH: 'bogus' } });
+    await expect(invalid.build(['pr', 'list'])).rejects.toThrow('invalid_auth_mode');
+  });
+  it('advances single-mutation gh issue create from personal to local on GraphQL Resource not accessible by integration', async () => {
+    const h = harness({
+      personal: true,
+      localToken: 'native-token',
+      executions: [
+        { code: 1, stderr: 'GraphQL: Resource not accessible by integration (createIssue)\n' },
+        { code: 0, stdout: 'https://github.com/lightxlab/lightology/issues/210\n' },
+      ],
+    });
+    expect(
+      await h.execute([
+        'issue',
+        'create',
+        '-R',
+        'lightxlab/lightology',
+        '--title',
+        'Title',
+        '--label',
+        'enhancement',
+      ])
+    ).toBe(0);
+    expect(h.identities).toEqual(['personal:lightxlab/lightology', 'native-token']);
+  });
+  it('never advances personal integration permission rejection to app bot when local login is missing', async () => {
+    const h = harness({
+      personal: true,
+      executions: [
+        { code: 1, stderr: 'GraphQL: Resource not accessible by integration (createIssue)\n' },
+      ],
+    });
+    expect(
+      await h.execute(['issue', 'create', '-R', 'lightxlab/lightology', '--title', 'Title'])
+    ).toBe(1);
+    expect(h.identities).toEqual(['personal:lightxlab/lightology']);
+    const diagnostics = h.stderr.mock.calls.map((args) => args.join(' ')).join('\n');
+    expect(diagnostics).toContain('Lody-managed personal GitHub App token');
+    expect(diagnostics).toContain('LODY_GITHUB_AUTH=local gh');
+  });
+  it('never advances personal integration permission rejection or prints local hint for a non-owner', async () => {
+    const h = harness({
+      owner: false,
+      personal: true,
+      localToken: 'owner-secret',
+      executions: [
+        { code: 1, stderr: 'GraphQL: Resource not accessible by integration (createIssue)\n' },
+      ],
+    });
+    expect(
+      await h.execute(['issue', 'create', '-R', 'lightxlab/lightology', '--title', 'Title'])
+    ).toBe(1);
+    expect(h.identities).toEqual(['personal:lightxlab/lightology']);
+    const diagnostics = h.stderr.mock.calls.map((args) => args.join(' ')).join('\n');
+    expect(diagnostics).toContain('Lody-managed personal GitHub App token');
+    expect(diagnostics).not.toContain('LODY_GITHUB_AUTH=local');
+  });
+  it('preserves non-zero exit status for failing read commands under LODY_GITHUB_AUTH=local and explicit GH_TOKEN', async () => {
+    const localMode = harness({
+      personal: true,
+      env: { LODY_GITHUB_AUTH: 'local' },
+      executions: [{ code: 1, stderr: 'no pull requests found\n' }],
+    });
+    expect(await localMode.execute(['pr', 'view', '999', '-R', 'owner/repo'])).toBe(1);
+
+    const explicitToken = harness({
+      personal: true,
+      env: { GH_TOKEN: 'explicit-user' },
+      executions: [{ code: 1, stderr: 'no pull requests found\n' }],
+    });
+    expect(await explicitToken.execute(['pr', 'view', '999', '-R', 'owner/repo'])).toBe(1);
+  });
+  it('honors lowercase lody_github_auth and gh_token environment keys on Windows', async () => {
+    const winLocal = harness({
+      platform: 'win32',
+      personal: true,
+      env: { lody_github_auth: 'local' },
+    });
+    expect((await winLocal.build(['pr', 'list'])).env.GH_TOKEN).toBeUndefined();
+    expect(winLocal.calls).toEqual([]);
+
+    const winToken = harness({
+      platform: 'win32',
+      personal: true,
+      env: { gh_token: 'win-explicit' },
+    });
+    expect((await winToken.build(['pr', 'comment', '1'])).env.gh_token).toBe('win-explicit');
+    expect(winToken.calls).toEqual([]);
+  });
+  it('never replays multi-step commands like pr close --comment or issue create --project on integration 403', async () => {
+    const prClose = harness({
+      personal: true,
+      localToken: 'native-token',
+      executions: [
+        { code: 1, stderr: 'GraphQL: Resource not accessible by integration (closePullRequest)\n' },
+      ],
+    });
+    expect(
+      await prClose.execute(['pr', 'close', '1', '--comment', 'done', '-R', 'owner/repo'])
+    ).toBe(1);
+    expect(prClose.identities).toEqual(['personal:owner/repo']);
+    expect(prClose.stderr.mock.calls.map((args) => args.join(' ')).join('\n')).toContain(
+      'LODY_GITHUB_AUTH=local gh'
+    );
+
+    const issueWithProject = harness({
+      personal: true,
+      localToken: 'native-token',
+      executions: [
+        {
+          code: 1,
+          stderr: 'GraphQL: Resource not accessible by integration (addProjectV2ItemById)\n',
+        },
+      ],
+    });
+    expect(
+      await issueWithProject.execute([
+        'issue',
+        'create',
+        '-R',
+        'owner/repo',
+        '--title',
+        'T',
+        '--project',
+        'Roadmap',
+      ])
+    ).toBe(1);
+    expect(issueWithProject.identities).toEqual(['personal:owner/repo']);
+  });
+  it('advances REST pr create to local on real gh api 403 JSON stdout and skips fallback when stdin was consumed', async () => {
+    const h = harness({
+      personal: true,
+      localToken: 'native-token',
+      executions: [
+        {
+          code: 1,
+          stdout:
+            '{"message":"Resource not accessible by integration","documentation_url":"https://docs.github.com/rest/pulls/pulls#create-a-pull-request"}\n',
+          stderr: 'gh: Resource not accessible by integration (HTTP 403)\n',
+        },
+        { code: 0, stdout: 'https://github.com/owner/repo/pull/88\n' },
+      ],
+    });
+    expect(
+      await h.execute([
+        'pr',
+        'create',
+        '-R',
+        'owner/repo',
+        '--title',
+        'T',
+        '--body',
+        'B',
+        '--base',
+        'main',
+        '--head',
+        'feature',
+      ])
+    ).toBe(0);
+    expect(h.identities).toEqual(['personal:owner/repo', 'native-token']);
+    expect(h.calls.filter((call) => call.path === '/pull-request/report')).toEqual([
+      {
+        path: '/pull-request/report',
+        body: { contextToken: 'context', url: 'https://github.com/owner/repo/pull/88' },
+      },
+    ]);
+
+    const stdinBody = harness({
+      personal: true,
+      localToken: 'native-token',
+      bodyFiles: { '0': 'Body from stdin' },
+      executions: [
+        {
+          code: 1,
+          stdout: '{"message":"Resource not accessible by integration"}\n',
+          stderr: 'gh: Resource not accessible by integration (HTTP 403)\n',
+        },
+      ],
+    });
+    expect(
+      await stdinBody.execute([
+        'pr',
+        'create',
+        '-R',
+        'owner/repo',
+        '--title',
+        'T',
+        '--body-file',
+        '-',
+        '--base',
+        'main',
+        '--head',
+        'feature',
+      ])
+    ).toBe(1);
+    expect(stdinBody.identities).toEqual(['personal:owner/repo']);
+  });
+  it('prints managed source and LODY_GITHUB_AUTH=local hint on non-replayable 403 failure for owners', async () => {
+    const h = harness({
+      personal: true,
+      localToken: 'native-token',
+      executions: [{ code: 1, stderr: 'HTTP 403: Forbidden' }],
+    });
+    expect(await h.execute(['pr', 'merge', '1', '-R', 'owner/repo'])).toBe(1);
+    expect(h.identities).toEqual(['personal:owner/repo']);
+    const diagnostics = h.stderr.mock.calls.map((args) => args.join(' ')).join('\n');
+    expect(diagnostics).toContain('Lody-managed personal GitHub App token for owner/repo');
+    expect(diagnostics).toContain('LODY_GITHUB_AUTH=local gh');
   });
   it('nonowner never reads local credentials', async () => {
     const h = harness({ owner: false, localToken: 'local', env: { GH_TOKEN: 'owner-secret' } });

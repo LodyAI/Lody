@@ -29,10 +29,10 @@ and file responsibilities: [../README.md](../README.md).
 - The broker binds only `127.0.0.1`; every credential and health request requires
   its bearer token. Current session execution has no Docker bridge consumer.
 
-- GitHub auth: conversation-owner personal → matching-owner machine → repo App,
-  once per source. Failures advance without a policy RPC; local context grants
-  machine eligibility. Never persist managed tokens or replay uncertain writes.
-  Checkout/LFS share the pinned helper context. Contract: [identity fallback](../../../../../specs/github-identity-fallback.md).
+- GitHub auth: personal → owner-local → repo App, once per source (`GH_TOKEN` /
+  `LODY_GITHUB_AUTH=local` select owner-local; non-owners fail closed). Never
+  persist managed tokens or replay uncertain writes; integration-denied writes
+  advance only `personal` → owner `local` ([spec](../../../../../specs/github-identity-fallback.md)).
 
 - INVARIANT: agent PATH merges keep the session's `gh` shim dir first
   ([note](../../../../../.agents/notes/implemented/bug-fix/2026-09-26-gh-shim-broker-and-path.md)).
@@ -40,8 +40,9 @@ and file responsibilities: [../README.md](../README.md).
 - Isolated `gh` attempts never execute a mise shim; they run the binary mise
   resolves ([note](../../../../../.agents/notes/implemented/bug-fix/2026-12-04-gh-isolated-mise-shim.md)).
 
-- Local projects/worktrees and locally resolved Members use native Git/GitHub
-  auth. Never enroll them on refresh; pin `repositoryCheckout` through archive/restore.
+- Local projects, locally resolved Members, and non-cloud owner non-GitHub
+  sessions use native auth (non-owners/Cloud Machines still enroll); never
+  re-enroll on refresh and pin `repositoryCheckout` across archive/restore.
 
 - Host clone/fetch must receive the prepared session's managed Git PATH/GIT_EXEC_PATH/config in
   `brokerAuth.transportEnv`, not just a helper: HTTP headers authenticate before
