@@ -53,8 +53,10 @@ import {
 import {
   createProtocolVersionCacheStore,
   negotiateWireDriverOnStream,
+  withStandaloneNegotiatedConnection,
 } from '../negotiate-connection';
-import { mapV2SessionNotification } from './v2-event-mapper';
+import { assembleV2SessionPorts } from './v2-driver';
+import { mapV2NegotiatedCapabilities, mapV2SessionNotification } from './v2-event-mapper';
 import {
   projectEntityTransitionsToLegacyNotifications,
   toLegacyRequestPermission,
@@ -796,6 +798,73 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
       }
     );
   });
+
+  it.each([
+    { detail: 'Keyed prompts are not supported', retriesWithoutKey: true },
+    { detail: 'Invalid prompt content', retriesWithoutKey: false },
+    { detail: 'Connection closed before a receipt', retriesWithoutKey: false, disconnect: true },
+  ])(
+    'only resends before insertion when the peer rejects keyed prompts ($detail)',
+    async ({ detail, retriesWithoutKey, disconnect }) => {
+      const sessionId = asAgentWireSessionId('prompt-session');
+      const prompt = [{ type: 'text' as const, text: 'Inspect the current status' }];
+      const meta = { 'example.test/context': 'preserve this metadata' };
+      const received: v2.PromptRequest[] = [];
+      let closeConnection: (() => void) | undefined;
+      const agent = v2
+        .agent({ name: 'prompt-peer', version: '1.0.0' })
+        .onRequest(v2.methods.agent.initialize, async () => ({
+          protocolVersion: 2,
+          info: { name: 'prompt-peer', version: '1.0.0' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2.methods.agent.session.prompt, async ({ params }) => {
+          received.push(params);
+          if (disconnect) closeConnection?.();
+          if (params.idempotencyKey !== undefined) throw v2.RequestError.invalidParams(detail);
+          return { messageId: 'accepted-message' };
+        });
+
+      const { clientStream, agentStream } = createDuplexStreams();
+      const agentConn = agent.connect(agentStream);
+      try {
+        await withStandaloneNegotiatedConnection(clientStream, 'lody-test', async (handshake) => {
+          if (handshake.protocolVersion !== 2) throw new Error('Expected ACP v2');
+          closeConnection = () => handshake.connection.close(new Error('Transport interrupted'));
+          const lodyCapabilities = {};
+          const ports = assembleV2SessionPorts({
+            connection: handshake.connection,
+            capabilities: mapV2NegotiatedCapabilities({
+              initResponse: handshake.initResponse,
+              lodyCapabilities,
+            }),
+            lodyCapabilities,
+          });
+          const outcome = await ports.submitPrompt({
+            sessionId,
+            content: prompt,
+            idempotencyKey: 'submission-key',
+            deliveryIntent: 'prompt',
+            meta,
+          });
+          const request = { sessionId, prompt, _meta: meta };
+          if (retriesWithoutKey) {
+            expect(outcome).toEqual({ status: 'inserted', messageId: 'accepted-message' });
+            expect(received).toEqual([{ ...request, idempotencyKey: 'submission-key' }, request]);
+          } else {
+            expect(outcome).toMatchObject(
+              disconnect
+                ? { status: 'transport_ambiguous' }
+                : { status: 'rejected_before_insert', code: -32602 }
+            );
+            expect(received).toEqual([{ ...request, idempotencyKey: 'submission-key' }]);
+          }
+        });
+      } finally {
+        agentConn.close();
+      }
+    }
+  );
 
   it('bridges V2 mcp/message requests and SSE notifications out-of-process to lody-mcp-http-host and enforces session admission', async () => {
     const observedHeaders: Record<string, string | string[] | undefined>[] = [];

@@ -533,16 +533,27 @@ export const assembleV2SessionPorts = (args: {
           }
         : submission.meta;
 
+      const request = {
+        sessionId: submission.sessionId,
+        prompt: nonEmptyPrompt,
+        ...(meta ? { _meta: meta } : {}),
+      };
+      const options = toSendOptions(submission.signal);
       try {
-        const res = await connection.prompt(
-          {
-            sessionId: submission.sessionId,
-            prompt: nonEmptyPrompt,
-            idempotencyKey: submission.idempotencyKey,
-            ...(meta ? { _meta: meta } : {}),
-          },
-          toSendOptions(submission.signal)
-        );
+        const res = await connection
+          .prompt({ ...request, idempotencyKey: submission.idempotencyKey }, options)
+          .catch((error: unknown) => {
+            // This exact rejection means the agent refused the key before inserting the prompt.
+            if (
+              !(error instanceof v2.RequestError) ||
+              error.code !== -32602 ||
+              error.data !== 'Keyed prompts are not supported' ||
+              submission.signal?.aborted
+            ) {
+              throw error;
+            }
+            return connection.prompt(request, options);
+          });
         return { status: 'inserted' as const, messageId: res.messageId };
       } catch (error) {
         return classifyPromptSubmissionError(error, { includeCancelledCode: true });
