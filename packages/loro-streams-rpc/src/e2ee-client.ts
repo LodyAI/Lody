@@ -201,6 +201,8 @@ export function makeE2eeRpcClient(options: {
         );
         if (
           !decodedIntent ||
+          (decodedIntent.kind !== E2EE_INTENT_KIND.memberInput &&
+            decodedIntent.kind !== E2EE_INTENT_KIND.machineInput) ||
           !transportDeviceId ||
           hex(decodedIntent.signerDeviceId) !== transportDeviceId
         )

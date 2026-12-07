@@ -375,6 +375,8 @@ export function CloudPlatformProvider({
                       native.signForkClaimResolution!(workspaceId, input),
                   }
                 : {}),
+              signPermissionResponse: (workspaceId, input) =>
+                native.signPermissionResponse(workspaceId, input),
               acceptDispatchResponse: (workspaceId, machineId, input, frame) =>
                 native.acceptDispatchResponse(workspaceId, machineId, input, frame),
               irohPath: (workspaceId, machineId) => native.irohPath(workspaceId, machineId),

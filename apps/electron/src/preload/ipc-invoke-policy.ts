@@ -65,6 +65,7 @@ export function isIpcInvokeChannel(channel: string): boolean {
       'signForkClaimResolution',
       'prepareDispatch',
       'signScheduleDeclaration',
+      'signPermissionResponse',
       'irohReady',
       'irohPath',
       'irohCall',

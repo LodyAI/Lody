@@ -843,14 +843,14 @@ Content frame v1 replaces content frame v0 with no v0 reader.
 
 ## 14. Execution Intents v2 and Schedule Declarations
 
-Execution intents cover member inputs (`kind = 1`), machine inputs (`kind = 2`), and schedule declarations (`kind = 3`). Every v2 intent carries a 40-byte ledger claim (`ledgerPosition(8) || ledgerHead(32)`). Schedule declarations carry the claim made when signed.
+Execution intents cover member inputs (`kind = 1`), machine inputs (`kind = 2`), schedule declarations (`kind = 3`), and encrypted Roost permission responses (`kind = 4`). Every v2 intent carries a 40-byte ledger claim (`ledgerPosition(8) || ledgerHead(32)`). Schedule declarations carry the claim made when signed.
 
 ### 14.1 Signing Input
 
 ```text
 ExecutionIntentV2SigningBytes =
   "lody-e2ee/execution-intent/v2\0"
-  || kind(u8: 1 | 2 | 3)
+  || kind(u8: 1 | 2 | 3 | 4)
   || genesis(32)
   || u16be(len(workspaceId))     || workspaceId(utf8, 0..1024)
   || u16be(len(targetMachineId)) || targetMachineId(utf8, 0..1024)
@@ -880,6 +880,9 @@ Given a pre-normalized JSON object, canonical JSON (`canonicalIntentJson` / `can
 - **`kind = 3` (`scheduleDeclaration`):**
   - **Subject fields:** `targetMachineId = definition.machineId`; `scope = definition.scheduleId`; `messageId = manualRunKey ? "manual:" + manualRunKey : "definition"`.
   - **`contentDigest`:** `SHA-256(utf8(canonicalJson({ definition: <normalized execution definition>, prompt: <string>, message?: <present when set> })))`.
+- **`kind = 4` (`permissionResponse`):**
+  - **Subject fields:** `targetMachineId` = target machine's `machineId` (non-empty), `scope` = `sessionId`, `messageId` = pending permission request ID.
+  - **`contentDigest`:** `SHA-256(utf8(canonicalJson({ v: 1, outcome, prompt })))`. The product normalization in `permissionResponseContent` binds the offered options and tool prompt and removes the nested signature from the outcome.
 
 *(Required test vectors: independent cross-implementation vectors start from **pre-normalized** intent objects and verify canonical JSON serialization, `contentDigest`, and the ECDSA-P384 signature, covering key-order boundaries `"2"` before `"10"`, `"01"` after array indices, `"4294967294"` vs `"4294967295"`, and ECMAScript number rounding `1000000000000000128` → `1000000000000000100`.)*
 
@@ -888,7 +891,7 @@ Given a pre-normalized JSON object, canonical JSON (`canonicalIntentJson` / `can
 ```text
 ExecutionIntentRecordV2 (170 B) =
   version(u8 = 2)
-  || kind(u8: 1 | 2 | 3)
+  || kind(u8: 1 | 2 | 3 | 4)
   || signerDeviceId(32)
   || ledgerPosition(u64be)
   || ledgerHead(32)

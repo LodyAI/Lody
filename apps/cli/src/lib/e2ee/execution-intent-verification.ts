@@ -146,7 +146,11 @@ export function makeVerifiedExecutionIntent(options: {
       } else return undefined;
       if (record === undefined) return refused('e2ee_signature_missing');
       const decoded = decodeE2eeIntentRecord(record);
-      if (!decoded || decoded.kind === E2EE_INTENT_KIND.scheduleDeclaration)
+      if (
+        !decoded ||
+        (decoded.kind !== E2EE_INTENT_KIND.memberInput &&
+          decoded.kind !== E2EE_INTENT_KIND.machineInput)
+      )
         return refused('e2ee_signature_invalid');
       const digest = turnExecutionDigest(content);
       if (!digest) return refused('e2ee_signature_invalid');
