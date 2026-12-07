@@ -1,6 +1,6 @@
 /** Standalone code embedded in the managed gh shim (no runtime dependencies). */
 export const ghPrCreateScript = String.raw`
-const createPrViaRest = async (ghCommand, target, parsed, env) => {
+const createPrViaRest = async (ghCommand, target, parsed, env, attempt) => {
   const values = parsed.values;
   const flags = parsed.booleans;
   const supportedValues = new Set(['repo', 'title', 'body', 'body-file', 'base', 'head', 'label', 'assignee', 'reviewer', 'milestone', 'project']);
@@ -36,8 +36,9 @@ const createPrViaRest = async (ghCommand, target, parsed, env) => {
     }
   }
   let body = last('body');
+  const consumedStdin = last('body-file') === '-';
   if (values['body-file']) {
-    try { body = fs.readFileSync(last('body-file') === '-' ? 0 : last('body-file'), 'utf8'); }
+    try { body = fs.readFileSync(consumedStdin ? 0 : last('body-file'), 'utf8'); }
     catch { console.error('[Lody GitHub] Cannot read PR body file; no PR was created.'); return 1; }
   }
   const payload = { title: last('title'), body, head, base,
@@ -55,7 +56,23 @@ const createPrViaRest = async (ghCommand, target, parsed, env) => {
   const created = await runGhCommand(ghCommand, createArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] });
   if (created.stderr) process.stderr.write(created.stderr);
   if (created.error || created.status !== 0) {
+    if (
+      !created.error &&
+      !consumedStdin &&
+      attempt?.source === 'personal' &&
+      attempt?.allowLocalAuth === true &&
+      isIntegrationPermissionDenied(created.stderr) &&
+      isIntegrationDeniedRestBody(created.stdout)
+    ) {
+      return { fallback: 'local', code: created.status || 1, stderr: created.stderr };
+    }
     console.error('[Lody GitHub] PR creation failed or its outcome is unknown. Check existing PRs before retrying; no identity fallback was attempted.');
+    if (
+      attempt?.allowLocalAuth &&
+      (isIntegrationPermissionDenied(created.stderr) || /HTTP (401|403)\b/.test(String(created.stderr || '')))
+    ) {
+      console.error('[Lody GitHub] Machine-owner local gh credentials are permitted in this session. To run with your local gh login directly, re-run with: LODY_GITHUB_AUTH=local gh ...');
+    }
     return created.status || 1;
   }
   let pr;
