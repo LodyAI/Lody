@@ -15,7 +15,12 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms';
-import { requestMachinePairingDialogAtom, settingsDialogOpenAtom } from '../src/atoms/settings';
+import {
+  cloudMachinesBetaEnabledAtom,
+  developerModeEnabledAtom,
+  requestMachinePairingDialogAtom,
+  settingsDialogOpenAtom,
+} from '../src/atoms/settings';
 import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
 import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
@@ -69,6 +74,14 @@ vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => ({ requestAuthRecovery: vi.fn() }),
   useOptionalAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
 }));
+
+vi.mock('../src/hooks/use-open-settings', () => ({
+  useOpenSettings: () => ({ openSettings: vi.fn() }),
+}));
+vi.mock('../src/components/settings/settings-tabs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/components/settings/settings-tabs')>();
+  return { ...actual, useVisibleSettingsTabs: () => [] };
+});
 
 const machine: MachineViewMeta = {
   id: 'machine-test' as MachineId,
@@ -1279,6 +1292,8 @@ describe('CloudMachinesBetaPanel active lifecycle views', () => {
     store.set(currentWorkspaceIdAtom, 'ws-beta' as WorkspaceId);
     store.set(currentWorkspaceSlugAtom, 'acme');
     store.set(settingsDialogOpenAtom, true);
+    store.set(developerModeEnabledAtom, true);
+    store.set(cloudMachinesBetaEnabledAtom, true);
 
     const actionCalls: Array<{ name: string; args: unknown }> = [];
     const activeAccess = {
@@ -1371,9 +1386,10 @@ describe('CloudMachinesBetaPanel active lifecycle views', () => {
     await act(async () => {
       createBtn!.click();
     });
-    expect(store.get(requestMachinePairingDialogAtom)).toEqual({ defaultTab: 'cloud' });
-    expect(store.get(settingsDialogOpenAtom)).toBe(false);
+    expect(store.get(requestMachinePairingDialogAtom)).toBe(false);
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
     expect(actionCalls).toHaveLength(0);
+    expect(document.body.textContent).toContain('Machine name');
 
     store.set(setWorkspaceCloudMachinesAtom, {
       workspaceId: 'ws-beta',

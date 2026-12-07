@@ -120,9 +120,7 @@ import {
   runtimeInitializingAtom,
   setMobileDrawerOpenAtom,
   mainPageAtWindowEdgeAtom,
-  settingsSelectedMachineIdAtom,
   showNavigationSidebarAtom,
-  cloudMachinesDeveloperGateAtom,
   requestMachinePairingDialogAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
@@ -172,10 +170,7 @@ import {
   useOnlineMachineIds,
   useRealOnlineMachineIds,
 } from '@/hooks/use-machine-online-status';
-import {
-  useCloudMachineDeveloperAccess,
-  useWorkspaceCloudMachines,
-} from '@/hooks/use-workspace-cloud-machines';
+import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
   buildDesktopMachineOptions,
@@ -579,6 +574,7 @@ import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
 import { useArchiveSessionWithConfirmation } from '@/components/sessions/session-sub-conversation-confirmation';
 import { MachinePairingDialog, type PairingMethod } from './machine-pairing-dialog';
+import { useCloudMachineCreateEntry } from '@/components/settings/cloud-machine-create-dialog';
 import {
   E2eeRemoteMachinePairingDialog,
   hasE2eeRemoteMachinePairing,
@@ -1015,8 +1011,6 @@ function WorkspaceChatLanding({
   const machinePairingSuccessNotifiedRef = useRef<string | null>(null);
   const machinePairingSelectedRef = useRef<string | null>(null);
   const pendingCloudMachineSelectRef = useRef<MachineId | null>(null);
-  const setSettingsSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
-  const cloudMachinesDeveloperGate = useAtomValue(cloudMachinesDeveloperGateAtom);
   const {
     machines: cloudMachines,
     machinesById: cloudMachinesById,
@@ -1054,12 +1048,8 @@ function WorkspaceChatLanding({
     controlConnectionState === 'syncing';
   const executorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
-  const { access: cloudMachineWorkspaceAccess } = useCloudMachineDeveloperAccess({
-    enabled:
-      (cloudMachinesDeveloperGate || cloudMachines.length > 0) &&
-      machinePairingDialogOpen &&
-      !isE2eeWorkspace,
-    workspaceId,
+  const { access: cloudMachineWorkspaceAccess } = useCloudMachineCreateEntry({
+    enabled: machinePairingDialogOpen,
   });
   const e2eeRemoteMachinePairingRuntime =
     isE2eeWorkspace && workspaceId && hasE2eeRemoteMachinePairing(nativeE2ee) ? nativeE2ee : null;
@@ -2756,12 +2746,19 @@ function WorkspaceChatLanding({
         action: showProjectSharing
           ? {
               label: t('machinePairing.openDeviceSettings', 'Open device settings'),
-              onClick: () => openSettings('machines'),
+              onClick: () => openSettings('machines', { machineId: pairedMachineId }),
             }
           : undefined,
       }
     );
-  }, [machinePairingDialogOpen, observedMachinePairing, openSettings, showProjectSharing, t]);
+  }, [
+    machinePairingDialogOpen,
+    observedMachinePairing,
+    openSettings,
+    pairedMachineId,
+    showProjectSharing,
+    t,
+  ]);
 
   useEffect(() => {
     if (
@@ -5372,7 +5369,7 @@ function WorkspaceChatLanding({
   };
 
   const handleGoToAgentSettings = () => {
-    openSettings('agents');
+    openSettings('agents', { machineId: defaultMcpMachineId ?? undefined });
   };
 
   const linkedSelectedRepo = useMemo(
@@ -7239,22 +7236,31 @@ function WorkspaceChatLanding({
       }}
     />
   ) : null;
+  const selectedSharingReviewLocalProjectIds =
+    projectGroupLaunchTarget?.kind === 'ready'
+      ? projectGroupLaunchTarget.members.flatMap((member) =>
+          member.source.kind === 'local' && member.source.machineId === selectedMachineId
+            ? [member.source.localProjectId]
+            : []
+        )
+      : contextType === 'local' && selectedLocalProject?.machineId === selectedMachineId
+        ? [selectedLocalProject.localProjectId]
+        : [];
   const selectedSharingReviewActionTarget = getChatLandingSharingReviewActionTarget({
     currentUserId: userId ?? null,
     machineId: selectedMachineId,
-    localProjectIds:
-      projectGroupLaunchTarget?.kind === 'ready'
-        ? projectGroupLaunchTarget.members.flatMap((member) =>
-            member.source.kind === 'local' && member.source.machineId === selectedMachineId
-              ? [member.source.localProjectId]
-              : []
-          )
-        : contextType === 'local' && selectedLocalProject?.machineId === selectedMachineId
-          ? [selectedLocalProject.localProjectId]
-          : [],
+    localProjectIds: selectedSharingReviewLocalProjectIds,
     machineAccessByMachineId: accessByMachineId,
     localProjectAccessByKey: visibleLocalProjectAccess,
   });
+  const selectedSharingReviewProjectKey = selectedMachineId
+    ? selectedSharingReviewLocalProjectIds
+        .map((localProjectId) => getLocalProjectVisibilityKey(selectedMachineId, localProjectId))
+        .find((projectKey) => {
+          const access = visibleLocalProjectAccess.get(projectKey);
+          return access !== undefined && access.ownerUserId === userId && !access.sharedWithTeam;
+        })
+    : undefined;
   const sharingReviewRow =
     sharingReviewState.ready && sharingReviewState.active && selectedSharingReviewActionTarget
       ? inboxRows?.find((item) => item.kind === 'sharing_review')
@@ -7286,7 +7292,18 @@ function WorkspaceChatLanding({
                 void markInboxItemRead({ itemId: sharingReviewRow._id }).catch((error) =>
                   console.error('Failed to mark sharing review read', error)
                 );
-                openSettings(selectedSharingReviewActionTarget);
+                openSettings(
+                  selectedSharingReviewActionTarget,
+                  selectedMachineId
+                    ? selectedSharingReviewActionTarget === 'projects' &&
+                      selectedSharingReviewProjectKey
+                      ? {
+                          machineId: selectedMachineId,
+                          projectKey: selectedSharingReviewProjectKey,
+                        }
+                      : { machineId: selectedMachineId }
+                    : undefined
+                );
               }}
             >
               {selectedSharingReviewActionTarget === 'machines'
@@ -8418,12 +8435,9 @@ function WorkspaceChatLanding({
             if (!machinePairing) return;
             await cancelMachinePairingRequest({ requestId: machinePairing.requestId });
           }}
-          onConfigureAgents={() => openSettings('agents')}
+          onConfigureAgents={() => openSettings('agents', { machineId: pairedMachineId })}
           cloudMachineProvision={
-            (cloudMachinesDeveloperGate || cloudMachines.length > 0) &&
-            workspaceId &&
-            cloudMachineWorkspaceAccess?.supported &&
-            cloudMachineWorkspaceAccess.status === 'active'
+            workspaceId && cloudMachineWorkspaceAccess
               ? {
                   access: cloudMachineWorkspaceAccess,
                   cloudMachines,
@@ -8467,8 +8481,7 @@ function WorkspaceChatLanding({
                     );
                   },
                   onConfigureAgents: (newMachineId) => {
-                    setSettingsSelectedMachineId(newMachineId as MachineId);
-                    openSettings('agents');
+                    openSettings('agents', { machineId: newMachineId as MachineId });
                   },
                 }
               : null

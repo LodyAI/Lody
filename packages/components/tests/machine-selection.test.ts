@@ -15,6 +15,7 @@ import {
   getMachineIdentityRestoreCandidates,
   resolveDesktopMachineSelection,
 } from '../src/components/settings/machine-selection';
+import { filterMachineFleetItems } from '../src/components/settings/machine-fleet-filter';
 import type { MachineTabItem } from '../src/components/settings/machine-tab-list';
 import {
   canDeleteOfflineMachine,
@@ -45,6 +46,25 @@ describe('machine-selection', () => {
   const OWN_LOCAL = 'own-local' as MachineId;
   const OWN_OTHER = 'own-other' as MachineId;
   const TEAMMATE = 'teammate' as MachineId;
+
+
+  describe('filterMachineFleetItems owner filter', () => {
+    it('keeps only machines owned by the requested member', () => {
+      const owned = item(OWN_LOCAL, {
+        machine: { ...machine(OWN_LOCAL), ownerUserId: 'user-1' },
+      });
+      const teammate = item(TEAMMATE, {
+        machine: { ...machine(TEAMMATE), ownerUserId: 'user-2' },
+      });
+      expect(
+        filterMachineFleetItems([owned, teammate], {
+          preset: 'all',
+          query: '',
+          ownerUserId: 'user-2',
+        })
+      ).toEqual([teammate]);
+    });
+  });
 
   describe('buildWorkspaceMachineSelectionPool', () => {
     it('includes a directly targeted private machine owned by the current user', () => {

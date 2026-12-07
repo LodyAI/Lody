@@ -1,7 +1,6 @@
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { useAtomValue, useSetAtom } from 'jotai';
-import { useNavigate } from '@tanstack/react-router';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, Check, CheckCircle2, Cloud, Copy } from 'lucide-react';
 import type { MachineId } from '@lody/shared';
@@ -14,7 +13,6 @@ import {
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
-import { requestMachinePairingDialogAtom, settingsDialogOpenAtom } from '@/atoms/settings';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -34,6 +32,7 @@ import {
   selectWorkspaceCloudMachines,
 } from '@/lib/cloud-machines';
 import { canManageAllMachines } from '@/lib/machine-deletion';
+import { CloudMachineCreateButton } from '@/components/settings/cloud-machine-create-dialog';
 import { toast } from '@/lib/toast';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
@@ -190,10 +189,7 @@ export function CloudMachinesBetaPanel({ mobile = false }: { mobile?: boolean })
 
 function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
   const { openSettings } = useOpenSettings();
-  const setSettingsDialogOpen = useSetAtom(settingsDialogOpenAtom);
-  const setRequestMachinePairingDialog = useSetAtom(requestMachinePairingDialogAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const workspacesState = usePlatformWorkspaces();
@@ -502,24 +498,7 @@ function CloudMachinesBetaPanelContent({ mobile }: { mobile: boolean }) {
               )}
             </span>
           </div>
-          <Button
-            type="button"
-            variant="secondary"
-            size="small"
-            onClick={() => {
-              setRequestMachinePairingDialog({ defaultTab: 'cloud' });
-              setSettingsDialogOpen(false);
-              if (workspaceSlug) {
-                void navigate({
-                  to: '/$workspaceName',
-                  params: { workspaceName: workspaceSlug },
-                });
-              }
-            }}
-          >
-            <Cloud {...stylex.props(styles.icon14)} aria-hidden="true" />
-            {t('cloudMachines.beta.createMachineAction', 'Create cloud machine')}
-          </Button>
+          <CloudMachineCreateButton />
         </div>
         <p {...stylex.props(styles.mutedText)}>
           {t(

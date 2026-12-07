@@ -1,6 +1,8 @@
+import { parseGithubProjectKey, getGithubProjectKey } from '@lody/shared/session-visibility';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowUpRight, Lock, Search } from 'lucide-react';
 import { Avatar } from '@lody/ui/avatar';
@@ -18,6 +20,8 @@ import type { GitHubPersonalIdentitySettingsCardProps } from './integrations-set
 import type { SettingsWorkspaceRepoWithStatus } from './settings-data-cache';
 import { settingsMaterial as material } from './material.stylex';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
+import { useAtomValue } from 'jotai';
+import { settingsSelectedProjectKeyAtom } from '@/atoms';
 
 const INSTALLATIONS_URL = 'https://github.com/settings/installations';
 
@@ -93,7 +97,22 @@ export function GitHubSettingsView({
   onToggleRepo,
 }: GitHubSettingsViewProps) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
+  const requestedProjectKey = useAtomValue(settingsSelectedProjectKeyAtom);
   const [search, setSearch] = useState('');
+  const repoRowRefs = useRef(new Map<string, HTMLDivElement>());
+  const requestedRepoFullName = requestedProjectKey
+    ? parseGithubProjectKey(requestedProjectKey)
+    : null;
+  useEffect(() => {
+    if (requestedRepoFullName) setSearch(requestedRepoFullName);
+  }, [requestedRepoFullName]);
+  useEffect(() => {
+    if (!requestedRepoFullName) return;
+    repoRowRefs.current
+      .get(requestedRepoFullName)
+      ?.scrollIntoView({ block: 'center', behavior: 'auto' });
+  }, [requestedRepoFullName, repos]);
   const query = search.trim().toLowerCase();
   const enabledCount = useMemo(() => repos.filter((repo) => repo.enabled).length, [repos]);
   const owners = useMemo(() => groupByOwner(repos, query), [repos, query]);
@@ -197,9 +216,31 @@ export function GitHubSettingsView({
                 }
               >
                 {owner.repos.map((repo) => (
-                  <div key={repo.repoFullName} {...stylex.props(styles.repo)}>
+                  <div
+                    key={repo.repoFullName}
+                    ref={(node) => {
+                      if (node) repoRowRefs.current.set(repo.repoFullName, node);
+                      else repoRowRefs.current.delete(repo.repoFullName);
+                    }}
+                    {...stylex.props(styles.repo)}
+                  >
                     <span {...stylex.props(styles.repoName)} title={repo.repoFullName}>
-                      {repoName(repo.repoFullName)}
+                      {repo.enabled ? (
+                        <Button
+                          type="button"
+                          variant="link"
+                          size="small"
+                          onClick={() =>
+                            openSettings('projects', {
+                              projectKey: getGithubProjectKey(repo.repoFullName),
+                            })
+                          }
+                        >
+                          {repoName(repo.repoFullName)}
+                        </Button>
+                      ) : (
+                        repoName(repo.repoFullName)
+                      )}
                     </span>
                     {repo.private ? (
                       <Lock

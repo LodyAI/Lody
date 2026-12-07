@@ -27,7 +27,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import { Check, ChevronDown, ChevronRight, Plus, Search } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Plus, Search, X } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { Input } from '@lody/ui/input';
 import { toast } from '@/lib/toast';
@@ -93,6 +93,7 @@ import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { useMachineMonitor } from '@/hooks/use-machine-monitor';
 import { useMachineLifecycleCapability } from '@/hooks/use-machine-lifecycle-capability';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { CloudMachineCreateButton } from './cloud-machine-create-dialog';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
@@ -414,6 +415,8 @@ export type MachineAgentSettingsProps = {
   selectedMachineId: MachineId | null;
   onSelectedMachineChange: (next: MachineId | null) => void;
   mode?: 'agents' | 'machines';
+  ownerFilterUserId?: string | null;
+  onOwnerFilterClear?: () => void;
 };
 
 const createMachineRequestId = (): string =>
@@ -488,6 +491,8 @@ export function MachineAgentSettings({
   selectedMachineId,
   onSelectedMachineChange,
   mode = 'agents',
+  ownerFilterUserId = null,
+  onOwnerFilterClear,
 }: MachineAgentSettingsProps) {
   const { t } = useTranslation();
   const inSettingsPane = useInSettingsPane();
@@ -852,18 +857,9 @@ export function MachineAgentSettings({
   );
   const openAgentsForMachine = useCallback(
     (machineId: MachineId) => {
-      if (isMobile && workspaceSlug) {
-        void navigate({
-          to: '/$workspaceName/settings/agents',
-          params: { workspaceName: workspaceSlug },
-          search: { machine: machineId },
-        });
-        return;
-      }
-      onSelectedMachineChange(machineId);
-      openSettings('agents');
+      openSettings('agents', { machineId });
     },
-    [isMobile, navigate, onSelectedMachineChange, openSettings, workspaceSlug]
+    [openSettings]
   );
 
   // Remote-capable Machines stays inside the filtered visible pool. A local-only
@@ -2100,6 +2096,7 @@ export function MachineAgentSettings({
   const header = inSettingsPane ? (
     <SettingsPageActions>
       {!resolvedSelectedMachine ? batchUpdateButton : null}
+      {!resolvedSelectedMachine && mode === 'machines' ? <CloudMachineCreateButton /> : null}
       {batchUpdateDialog}
     </SettingsPageActions>
   ) : (
@@ -2107,6 +2104,7 @@ export function MachineAgentSettings({
       <div {...stylex.props(styles.headingLine)}>
         <h2 {...stylex.props(surface.pageTitle)}>{title}</h2>
         {!resolvedSelectedMachine ? batchUpdateButton : null}
+        {!resolvedSelectedMachine && mode === 'machines' ? <CloudMachineCreateButton /> : null}
         {batchUpdateDialog}
       </div>
       <p {...stylex.props(styles.headingSubtitle)}>{subtitle}</p>
@@ -2158,11 +2156,17 @@ export function MachineAgentSettings({
         separatesPrivateMachines
           ? workspaceMachineSelectionPool.filter((item) => item.sharedWithTeam)
           : workspaceMachineSelectionPool,
-        { preset: fleetPreset, query: fleetQuery, ownerByUserId: machineOwnerMap }
+        {
+          preset: fleetPreset,
+          query: fleetQuery,
+          ownerUserId: ownerFilterUserId ?? undefined,
+          ownerByUserId: machineOwnerMap,
+        }
       ),
     [
       fleetPreset,
       fleetQuery,
+      ownerFilterUserId,
       machineOwnerMap,
       separatesPrivateMachines,
       workspaceMachineSelectionPool,
@@ -2174,10 +2178,18 @@ export function MachineAgentSettings({
         ? filterMachineFleetItems(ownPrivateItems, {
             preset: fleetPreset,
             query: fleetQuery,
+            ownerUserId: ownerFilterUserId ?? undefined,
             ownerByUserId: machineOwnerMap,
           })
         : [],
-    [fleetPreset, fleetQuery, machineOwnerMap, ownPrivateItems, separatesPrivateMachines]
+    [
+      fleetPreset,
+      fleetQuery,
+      ownerFilterUserId,
+      machineOwnerMap,
+      ownPrivateItems,
+      separatesPrivateMachines,
+    ]
   );
 
   const renderFleetRow = (item: MachineTabItem) => {
@@ -2336,7 +2348,11 @@ export function MachineAgentSettings({
       );
     }
 
-    const fleetHasFilter = fleetPreset !== 'all' || fleetQuery.trim().length > 0;
+    const fleetHasFilter =
+      fleetPreset !== 'all' || fleetQuery.trim().length > 0 || ownerFilterUserId !== null;
+    const ownerFilterName = ownerFilterUserId
+      ? (machineOwnerMap.get(ownerFilterUserId)?.name ?? ownerFilterUserId)
+      : null;
     const fleetEmpty = filteredFleetShared.length === 0 && filteredFleetPrivate.length === 0;
 
     return (
@@ -2381,6 +2397,19 @@ export function MachineAgentSettings({
               </button>
             ))}
           </div>
+          {ownerFilterUserId ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => onOwnerFilterClear?.()}
+            >
+              {t('settings.machines.ownerFilter', 'Owner: {{name}}', {
+                name: ownerFilterName,
+              })}
+              <X aria-hidden {...stylex.props(styles.fleetSearchIcon)} />
+            </Button>
+          ) : null}
         </div>
 
         {fleetEmpty ? (
@@ -2393,6 +2422,7 @@ export function MachineAgentSettings({
                   onClick={() => {
                     setFleetPreset('all');
                     setFleetQuery('');
+                    onOwnerFilterClear?.();
                   }}
                 >
                   {t('settings.agent.machineTabs.filter.reset', 'Clear filter')}

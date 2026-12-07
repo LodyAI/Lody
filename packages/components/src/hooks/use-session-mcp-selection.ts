@@ -5,6 +5,7 @@ import { useAtomValue } from 'jotai';
 import {
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
+  type MachineId,
   type McpServerId,
   type ProjectRef,
   type WorkspaceMcpServerMeta,
@@ -14,6 +15,7 @@ import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runti
 import { useMachineMcpDefault } from './use-scoped-mcp-defaults';
 import { useWorkspaceCatalog } from './use-workspace-catalog';
 import { retryWorkspaceCatalog } from '@/lib/workspace-catalog-room';
+import { useOpenSettings } from './use-open-settings';
 
 export type SessionMcpSelection = {
   servers: WorkspaceMcpServerMeta[];
@@ -90,6 +92,7 @@ export function useSessionMcpSelection(
 ): SessionMcpSelection {
   const { existingSession, disabled, scopeKey, defaultsTarget } = options;
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const { openSettings } = useOpenSettings();
   const recoveryGeneration = useRef(0);
   useEffect(
     () => () => {
@@ -106,6 +109,7 @@ export function useSessionMcpSelection(
     : undefined;
   const preference = projectKey ? projectMcpDefaults[projectKey] : undefined;
   const targetMachineId = inheritDefaults ? defaultsTarget?.machineId?.trim() || null : null;
+  const menuMachineId = defaultsTarget?.machineId?.trim() || null;
   // Wait for workspace catalog readiness before querying Machine Flock so an
   // existing project override never opens an unneeded Machine Flock doc.
   const machineDefault = useMachineMcpDefault(loaded && !preference ? targetMachineId : null);
@@ -161,6 +165,19 @@ export function useSessionMcpSelection(
     [scope]
   );
 
+  const openMcpSettings = useCallback(
+    (serverId?: McpServerId) => {
+      const machineId = menuMachineId ? (menuMachineId as MachineId) : undefined;
+      openSettings('mcp', {
+        machineId,
+        ...(serverId && servers.some((server) => server.id === serverId)
+          ? { action: { kind: 'settings' as const, tab: 'mcp' as const, serverId } }
+          : {}),
+      });
+    },
+    [menuMachineId, openSettings, servers]
+  );
+
   /* MCP lives in the composer's "+" menu (second level), not the footer row: it
      is a per-turn attachment-shaped choice, not a run knob. */
   const menu = useMemo<AttachmentAddMenuMcp | undefined>(
@@ -172,9 +189,20 @@ export function useSessionMcpSelection(
             onSelectedIdsChange: setSelectedIds,
             existingSession: existingSession ?? false,
             disabled: disabled ?? false,
+            onManageMcp: () => openMcpSettings(),
+            onOpenServer: openMcpSettings,
           }
         : undefined,
-    [disabled, existingSession, selectedIds, servers, setSelectedIds]
+    [
+      disabled,
+      existingSession,
+      menuMachineId,
+      openMcpSettings,
+      openSettings,
+      selectedIds,
+      servers,
+      setSelectedIds,
+    ]
   );
 
   const retryDefaults = useCallback(() => {

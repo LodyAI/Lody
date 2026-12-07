@@ -3851,6 +3851,7 @@ export const SessionChatInterface = memo(
     // Session status strip above the composer: one priority-ordered slot for
     // "will my message run?" (self offline > machine removed > machine offline).
     const presenceAvailable = useWorkspaceFeature('presence');
+    const sessionMachineVisible = Boolean(sessionMachine);
     const statusStripState = useMemo(
       () =>
         resolveSessionStatusStripState({
@@ -3861,6 +3862,7 @@ export const SessionChatInterface = memo(
           cloudMachineWaking: isSessionCloudMachineWaking,
           cloudMachineSleeping: isSessionCloudMachineSleeping,
           machineName: sessionMachine?.name ?? null,
+          machineId: sessionMachineVisible ? session.machineId : undefined,
         }),
       [
         browserOnline,
@@ -3870,6 +3872,8 @@ export const SessionChatInterface = memo(
         isSessionCloudMachineSleeping,
         isSessionCloudMachineWaking,
         sessionMachine?.name,
+        sessionMachineVisible,
+        session.machineId,
       ]
     );
 

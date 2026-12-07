@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { getServerNow, type MachinePairingStatus } from '@lody/shared';
 import type {
   CloudMachineShape,
@@ -22,23 +22,20 @@ import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 import {
-  CLOUD_MACHINE_SHAPE_OPTIONS,
   formatCloudMachineLastError,
   formatCloudMachineProvisionStage,
-  formatCloudMachineShapeLabel,
   isErrorCloudMachineLifecycle,
   isReadyCloudMachineLifecycle,
   mapCloudMachineOperationError,
-  resolveCloudMachineQuotaCounts,
   selectWorkspaceCloudMachines,
 } from '@/lib/cloud-machines';
 import { CloudMachineSpecBadge } from '@/components/shared/cloud-machine-status';
+import { CloudMachineProvisionForm } from '@/components/settings/cloud-machine-create-dialog';
 
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { field } from '@lody/ui/field/field.tokens.stylex';
-import { Input } from '@lody/ui/input';
 import { Tabs } from '@lody/ui/tabs';
 import { Toggle } from '@lody/ui/toggle';
 import { ToggleGroup } from '@lody/ui/toggle-group';
@@ -197,37 +194,6 @@ const styles = stylex.create({
   },
 
   /* Cloud */
-  cloudForm: {
-    display: 'grid',
-    gridTemplateColumns: {
-      default: 'max-content minmax(0, 1fr)',
-      '@media (max-width: 480px)': 'minmax(0, 1fr)',
-    },
-    alignItems: 'center',
-    columnGap: themeSpace[4],
-    rowGap: themeSpace[2.5],
-  },
-  cloudLabel: {
-    fontSize: themeFontSize.xs,
-    lineHeight: themeLineHeight.xs,
-    fontWeight: themeFontWeight.medium,
-    color: themeColors.mutedForeground,
-  },
-  cloudActions: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    gap: themeSpace[3],
-    marginTop: themeSpace[1],
-  },
-  cloudError: { marginRight: 'auto' },
-  cloudQuotaRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: themeSpace[2],
-    flexWrap: 'wrap',
-  },
   cloudStatusCard: {
     display: 'flex',
     flexDirection: 'column',
@@ -313,13 +279,8 @@ export function MachinePairingDialog({
   const getConvexErrorMessage = useConvexErrorMessage();
   const [method, setMethod] = useState<PairingMethod>(defaultTab ?? 'cli');
   const [commandPlatform, setCommandPlatform] = useState<'unix' | 'windows'>('unix');
-  const cloudNameId = useId();
-  const cloudShapeLabelId = useId();
   const activeCommand = commandPlatform === 'windows' && windowsCommand ? windowsCommand : command;
   const [now, setNow] = useState(() => getServerNow());
-  const defaultCloudShape: CloudMachineShape = cloudMachineProvision?.access.defaultShape ?? 'm-4';
-  const [cloudDisplayName, setCloudDisplayName] = useState('Lody Cloud Machine');
-  const [cloudShape, setCloudShape] = useState<CloudMachineShape>(defaultCloudShape);
   const [cloudProvisioning, setCloudProvisioning] = useState(false);
   const [cloudRemoving, setCloudRemoving] = useState(false);
   const [cloudProvisionError, setCloudProvisionError] = useState<string | null>(null);
@@ -354,8 +315,6 @@ export function MachinePairingDialog({
       setCloudProvisionError(null);
       setCloudProvisioning(false);
       setCloudRemoving(false);
-      setCloudDisplayName('Lody Cloud Machine');
-      setCloudShape(defaultCloudShape);
       return;
     }
     if (!userSelectedTabRef.current) {
@@ -365,7 +324,7 @@ export function MachinePairingDialog({
         setMethod(defaultTab);
       }
     }
-  }, [cloudCardActive, defaultCloudShape, defaultTab, open, provisioningCloudMachine]);
+  }, [cloudCardActive, defaultTab, open, provisioningCloudMachine]);
 
   useEffect(() => {
     if (!open) return;
@@ -436,9 +395,8 @@ export function MachinePairingDialog({
     setCloudProvisioning(true);
     setCloudProvisionError(null);
     try {
-      const displayName =
-        override?.displayName ?? (cloudDisplayName.trim() || 'Lody Cloud Machine');
-      const shape = override?.shape ?? cloudShape;
+      const displayName = override?.displayName ?? 'Lody Cloud Machine';
+      const shape = override?.shape ?? cloudMachineProvision.access.defaultShape ?? 'm-4';
       const machine = await cloudMachineProvision.onProvision({
         displayName,
         shape,
@@ -487,10 +445,6 @@ export function MachinePairingDialog({
   const connectedMachineName = provisionedCloudMachine?.displayName ?? machineName;
   const connected = Boolean(provisionedCloudMachine || (status === 'registered' && machineId));
 
-  const cloudQuota = cloudMachineProvision
-    ? resolveCloudMachineQuotaCounts(cloudMachineProvision.access, workspaceCloudMachines)
-    : null;
-  const cloudQuotaFull = Boolean(cloudQuota && !cloudQuota.hasQuotaAvailable);
   const visibleMethod: PairingMethod = method === 'cloud' && !cloudCardActive ? 'cli' : method;
 
   const commandPanelBody = creating ? (
@@ -699,87 +653,27 @@ export function MachinePairingDialog({
               </Button>
             </div>
           </div>
-        ) : !cloudQuotaFull ? (
-          <>
-            <div {...stylex.props(styles.cloudForm)}>
-              <label htmlFor={cloudNameId} {...stylex.props(styles.cloudLabel)}>
-                {t('cloudMachines.pairing.nameLabel', 'Machine name')}
-              </label>
-              <Input
-                id={cloudNameId}
-                size="small"
-                value={cloudDisplayName}
-                disabled={cloudProvisioning}
-                placeholder="Lody Cloud Machine"
-                onChange={(event) => {
-                  setCloudDisplayName(event.target.value);
-                  if (cloudProvisionError) setCloudProvisionError(null);
-                }}
-              />
-              <span id={cloudShapeLabelId} {...stylex.props(styles.cloudLabel)}>
-                {t('cloudMachines.pairing.shapeLabel', 'Compute size')}
-              </span>
-              <ToggleGroup<CloudMachineShape>
-                size="small"
-                wrap
-                aria-labelledby={cloudShapeLabelId}
-                value={[cloudShape]}
-                onValueChange={(next) => {
-                  const [shape] = next;
-                  if (shape) setCloudShape(shape);
-                }}
-              >
-                {CLOUD_MACHINE_SHAPE_OPTIONS.map((option) => {
-                  const allowed =
-                    cloudMachineProvision.access.allowedShapes.length === 0 ||
-                    cloudMachineProvision.access.allowedShapes.includes(option.shape);
-                  return (
-                    <Toggle
-                      key={option.shape}
-                      value={option.shape}
-                      disabled={cloudProvisioning || !allowed}
-                    >
-                      {formatCloudMachineShapeLabel(option.shape, t)}
-                    </Toggle>
-                  );
-                })}
-              </ToggleGroup>
-            </div>
-            <div {...stylex.props(styles.cloudActions)}>
-              {cloudProvisionError ? (
-                <p {...stylex.props(styles.errorText, styles.cloudError)}>{cloudProvisionError}</p>
-              ) : null}
+        ) : (
+          <CloudMachineProvisionForm
+            access={cloudMachineProvision.access}
+            cloudMachines={workspaceCloudMachines}
+            provisioning={cloudProvisioning || cloudRemoving}
+            error={cloudProvisionError}
+            onSubmit={(args) => void handleProvisionCloudMachine(args)}
+            quotaAction={
               <Button
                 type="button"
-                variant="primary"
-                disabled={cloudProvisioning}
-                onClick={() => void handleProvisionCloudMachine()}
+                variant="secondary"
+                size="small"
+                onClick={() => {
+                  onOpenChange(false);
+                  cloudMachineProvision.onOpenMachineSettings(readyCloudMachine?.lodyMachineId);
+                }}
               >
-                {cloudProvisioning ? <Spinner size="small" /> : null}
-                {t('cloudMachines.pairing.addButton', 'Add Lody Machine')}
+                {t('cloudMachines.pairing.openMachineSettings', 'Settings → Machines')}
               </Button>
-            </div>
-          </>
-        ) : (
-          <div {...stylex.props(styles.cloudQuotaRow)}>
-            <p {...stylex.props(styles.mutedText)}>
-              {t('cloudMachines.pairing.limitReached', '{{active}}/{{max}} cloud machine added', {
-                active: cloudQuota?.readyCount ?? cloudMachineProvision.access.activeMachineCount,
-                max: cloudQuota?.maxMachines ?? cloudMachineProvision.access.maxMachines,
-              })}
-            </p>
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              onClick={() => {
-                onOpenChange(false);
-                cloudMachineProvision.onOpenMachineSettings(readyCloudMachine?.lodyMachineId);
-              }}
-            >
-              {t('cloudMachines.pairing.openMachineSettings', 'Settings → Machines')}
-            </Button>
-          </div>
+            }
+          />
         )}
       </>
     ) : null;

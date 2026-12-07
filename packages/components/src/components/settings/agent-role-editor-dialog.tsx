@@ -1,4 +1,5 @@
 import { RoleMemoryPicker } from './memory-setting';
+import type { SettingsTabId } from '@/components/settings/settings-tabs';
 import { useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
@@ -18,6 +19,7 @@ import { buildAcpSelectorOptions } from '@/components/shared/acp-selector-option
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useWorkspaceAgentRoleActions } from '@/hooks/use-workspace-agent-roles';
 import {
   applyAgentRoleRunConfigDefaults,
@@ -34,9 +36,10 @@ import {
   type AgentRoleFormValue,
 } from '@/lib/agent-role-form';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { Button } from '@lody/ui/button';
 import { Menu } from '@lody/ui/menu';
 import { useMemoryAssociations } from '@/hooks/use-memory-associations';
-import { Dialog } from '@/ui/dialog';
+import { AlertDialog, Dialog } from '@/ui/dialog';
 import { AgentRoleForm, MachineStatusDot, type AddMachineItemProps } from './agent-role-form';
 import { useSettingsPane } from './settings-page-header';
 import { settingsEditorDialogStyles, SETTINGS_EDITOR_DIALOG_WIDTH } from './surface';
@@ -101,6 +104,7 @@ export function AgentRoleEditorDialog({
   source: 'settings' | 'chat_landing' | 'session_composer';
 }) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const postHog = usePostHog();
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const onlineMachineIds = useAtomValue(onlineMachineIdsAtom);
@@ -114,6 +118,22 @@ export function AgentRoleEditorDialog({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
+  const [pendingLeave, setPendingLeave] = useState<{
+    kind: Extract<SettingsTabId, 'agents' | 'memory'>;
+    machineId: MachineId;
+  } | null>(null);
+  const openEditorKey = openEditor
+    ? `${openEditor.mode}:${openEditor.mode === 'edit' ? openEditor.role.id : openEditor.roleId}`
+    : null;
+  // Dirtiness is a user-write flag, not a diff: every onChange path in the form
+  // and memory picker is user-driven (capability defaults are derived, never
+  // written back), and keying the flag by the editor instance resets it when a
+  // different editor opens without an effect.
+  const [dirtyEditorKey, setDirtyEditorKey] = useState<string | null>(null);
+  const dirty = openEditorKey !== null && dirtyEditorKey === openEditorKey;
+  const markDirty = () => {
+    if (openEditorKey) setDirtyEditorKey(openEditorKey);
+  };
 
   const targetMachineIds = editor?.value.targets.map((target) => target.machineId) ?? [];
   const targetMachineKey = targetMachineIds.join('\0');
@@ -241,7 +261,25 @@ export function AgentRoleEditorDialog({
 
   const close = () => {
     setError(undefined);
+    setPendingLeave(null);
+    setDirtyEditorKey(null);
     onClose();
+  };
+
+  const leaveForSettings = (leave: {
+    kind: Extract<SettingsTabId, 'agents' | 'memory'>;
+    machineId: MachineId;
+  }) => {
+    close();
+    openSettings(leave.kind, { machineId: leave.machineId });
+  };
+  const requestLeaveForSettings = (
+    kind: Extract<SettingsTabId, 'agents' | 'memory'>,
+    machineId: MachineId
+  ) => {
+    const leave = { kind, machineId };
+    if (dirty) setPendingLeave(leave);
+    else leaveForSettings(leave);
   };
 
   const save = async () => {
@@ -313,18 +351,22 @@ export function AgentRoleEditorDialog({
                   machineId={editorTarget.machineId}
                   value={editorTarget.memory}
                   onChange={(memory) => {
-                    if (openEditor)
+                    if (openEditor) {
+                      markDirty();
                       onChange({
                         ...openEditor,
                         value: putAgentRoleFormTarget(editorValue, { ...editorTarget, memory }),
                       });
+                    }
                   }}
+                  onAddMemory={() => requestLeaveForSettings('memory', editorTarget.machineId)}
                 />
               ) : undefined
             }
             // A panel fading out is not edited: a change there would reopen it.
             onChange={(value) => {
               if (!openEditor) return;
+              markDirty();
               const nextTarget = getAgentRoleFormTarget(value);
               const modelChanged =
                 nextTarget !== undefined &&
@@ -365,8 +407,40 @@ export function AgentRoleEditorDialog({
             isEditing={editor.mode === 'edit'}
             onSubmit={() => void save()}
             onCancel={close}
+            onAddAgent={(machineId) => requestLeaveForSettings('agents', machineId)}
           />
         ) : null}
+        <AlertDialog.Root
+          open={pendingLeave !== null}
+          onOpenChange={(open) => {
+            if (!open) setPendingLeave(null);
+          }}
+        >
+          <AlertDialog.Content>
+            <AlertDialog.Header>
+              <AlertDialog.Title>
+                {t('settings.agentRoles.leaveTitle', 'Leave without saving?')}
+              </AlertDialog.Title>
+              <AlertDialog.Description>
+                {t(
+                  'settings.agentRoles.leaveDescription',
+                  'Your changes to this role will be lost.'
+                )}
+              </AlertDialog.Description>
+            </AlertDialog.Header>
+            <AlertDialog.Footer>
+              <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  if (pendingLeave) leaveForSettings(pendingLeave);
+                }}
+              >
+                {t('settings.agentRoles.leaveConfirm', 'Leave')}
+              </Button>
+            </AlertDialog.Footer>
+          </AlertDialog.Content>
+        </AlertDialog.Root>
       </Dialog.Content>
     </Dialog.Root>
   );

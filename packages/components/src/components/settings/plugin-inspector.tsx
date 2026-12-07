@@ -15,7 +15,7 @@ import type {
   PluginRestartBlocker,
 } from '@lody/shared/plugins/machine-rpc';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
-import type { WorkspaceId } from '@lody/shared';
+import type { MachineId, WorkspaceId } from '@lody/shared';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import {
   activatePluginTheme,
@@ -39,6 +39,8 @@ import { CompactRow, CompactSection } from './compact-layout';
 import { SettingsPageLead } from './settings-page-header';
 import { Switch } from '@lody/ui/switch';
 import { WorkflowSharingSetting } from './workflow-sharing-setting';
+import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { MachineSettingsLink } from './machine-settings-link';
 
 type Value = string | number | boolean;
 
@@ -329,12 +331,18 @@ export function PluginInspector({
   projects,
   canControl,
   clientConfig,
+  machineId,
+  machineName,
+  machineVisible,
   perform,
 }: {
   inspection: PluginInspection;
   projects?: readonly { id: string; name: string }[];
   canControl: boolean;
   clientConfig?: boolean;
+  machineId?: MachineId;
+  machineName?: string;
+  machineVisible?: boolean;
   perform: (
     action: InspectorAction,
     changes?: Record<string, Value>,
@@ -348,6 +356,9 @@ export function PluginInspector({
       inspection={p}
       clientConfig={clientConfig}
       canControl={canControl}
+      machineId={machineId}
+      machineName={machineName}
+      machineVisible={machineVisible}
       perform={perform}
     />
   );
@@ -358,6 +369,9 @@ function Inspection({
   projects,
   canControl,
   clientConfig,
+  machineId,
+  machineName,
+  machineVisible,
   perform,
 }: Parameters<typeof PluginInspector>[0]) {
   const { t } = useTranslation();
@@ -696,6 +710,13 @@ function Inspection({
         ) : (
           <>
             <p {...stylex.props(styles.metaLine)}>{t('settings.plugins.localControl')}</p>
+            {machineVisible && machineId ? (
+              <MachineSettingsLink
+                machineId={machineId}
+                machineName={machineName ?? machineId}
+                size="small"
+              />
+            ) : null}
             <dl {...stylex.props(styles.factsList)}>
               {fields.flatMap(([key, field]) =>
                 field.type === 'secret' || field.scope === 'machine'
@@ -858,7 +879,13 @@ function Inspection({
   );
 }
 
-export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }) {
+export function WorkflowApproval({
+  entry,
+  machineName,
+}: {
+  entry: ClientCatalogInstallation;
+  machineName?: string;
+}) {
   const { t } = useTranslation();
   const owner = useWorkspaceClientPlugins();
   const { projects } = useVisibleLocalProjects({ workspaceId: entry.workspaceId as WorkspaceId });
@@ -909,7 +936,10 @@ export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }
         </p>
       )}
       <p {...stylex.props(styles.approvalMeta)}>
-        {t('settings.plugins.workflowScope', { plugin: entry.pluginId, machine: entry.machineId })}
+        {t('settings.plugins.workflowScope', {
+          plugin: entry.pluginId,
+          machine: machineName ?? entry.machineId,
+        })}
       </p>
       <div {...stylex.props(styles.approvalGrid)}>
         <label {...stylex.props(styles.approvalField)}>
@@ -938,9 +968,7 @@ export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }
           </select>
         </label>
         <label {...stylex.props(styles.approvalField)}>
-          <span {...stylex.props(styles.approvalLabel)}>
-            {t('settings.plugins.workflowRole')}
-          </span>
+          <span {...stylex.props(styles.approvalLabel)}>{t('settings.plugins.workflowRole')}</span>
           <select value={role} onChange={(e) => setRole(e.target.value)}>
             <option value="">{t('settings.plugins.workflowSelectRole')}</option>
             <option value="*">{t('settings.plugins.workflowAllRoles')}</option>
@@ -1016,9 +1044,7 @@ function ExtensionThemeToggle({
     <CompactRow
       label={theme.label}
       helper={
-        failed
-          ? t('settings.plugins.themeUnavailable')
-          : t('settings.plugins.themeWindowHelp')
+        failed ? t('settings.plugins.themeUnavailable') : t('settings.plugins.themeWindowHelp')
       }
     >
       <Switch
@@ -1059,6 +1085,10 @@ function WorkspacePluginsSettings({
 }: PluginsSettingsProps & { owner: NonNullable<ReturnType<typeof useWorkspaceClientPlugins>> }) {
   const { t } = useTranslation();
   const { projects } = useVisibleLocalProjects();
+  const { machines } = useVisibleMachineMetas({
+    includeMachineFlock: false,
+    syncMachineFlock: false,
+  });
   const [overrides, setOverrides] = useState<Record<string, InspectionOverride>>({});
   useSyncExternalStore(owner.subscribe, owner.snapshot, owner.snapshot);
   useSyncExternalStore(
@@ -1097,7 +1127,13 @@ function WorkspacePluginsSettings({
                 ))
               : []),
             ...(entry.workflowApproval
-              ? [<WorkflowApproval key="approval" entry={entry} />]
+              ? [
+                  <WorkflowApproval
+                    key="approval"
+                    entry={entry}
+                    machineName={machines.get(entry.machineId as MachineId)?.name}
+                  />,
+                ]
               : []),
             ...(hasPages
               ? [<PluginInstallationSettings key="pages" entry={entry} page={page} />]
@@ -1119,9 +1155,16 @@ function WorkspacePluginsSettings({
                   projects={[...projects.values()]
                     .filter((project) => project.machineId === entry.machineId)
                     .map(({ project }) => ({ id: project.id, name: project.name }))}
+                  machineId={entry.machineId as MachineId}
+                  machineName={machines.get(entry.machineId as MachineId)?.name}
+                  machineVisible={machines.has(entry.machineId as MachineId)}
                   canControl={!!entry.control && entry.dev.owner}
                   perform={async (action, changes, projectId) => {
-                    if (!entry.control || !owner.installations().includes(entry) || !entry.dev.owner)
+                    if (
+                      !entry.control ||
+                      !owner.installations().includes(entry) ||
+                      !entry.dev.owner
+                    )
                       throw Error('Extension control unavailable');
                     try {
                       const next = await entry.control(action, changes, projectId);
