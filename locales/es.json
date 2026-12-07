@@ -7876,7 +7876,6 @@
   "e2ee.remoteMachine.macVerified": "Verificado con este comando de emparejamiento.",
   "e2ee.remoteMachine.macInvalid": "No se pudo verificar esta conexión con este comando de emparejamiento. Crea un comando nuevo y ejecútalo de nuevo.",
   "settings.plugins.lead": "Extensiones internas incluidas en Lody, sus temas y flujos de trabajo compartidos.",
-  "settings.plugins.builtinNote": "Incluido con Lody; no hay nada que instalar ni activar.",
   "settings.plugins.themeWindowHelp": "Se aplica solo a esta ventana; al cerrar el espacio de trabajo se restaura tu apariencia.",
   "workflow.importRow": "Importar una receta",
   "workflow.importRowHelper": "Una carpeta de receta añade sus Roles, atajos de prompt y Schedules a uno de tus agentes.",
