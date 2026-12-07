@@ -54,7 +54,11 @@ const GIT_NUMSTAT_TIMEOUT_MS = 30_000;
 
 export function countTextLines(text: string): number {
   if (text.length === 0) return 0;
-  return text.endsWith('\n') ? text.split('\n').length - 1 : text.split('\n').length;
+  let newlines = 0;
+  for (let index = text.indexOf('\n'); index !== -1; index = text.indexOf('\n', index + 1)) {
+    newlines += 1;
+  }
+  return text.charCodeAt(text.length - 1) === 10 ? newlines : newlines + 1;
 }
 
 function splitTextForDiffStats(text: string): string[] {

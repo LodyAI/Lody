@@ -459,8 +459,8 @@ export function createCloudE2eePort(
   const inlineMailboxFetch = makeInlineMailboxFetch();
   const inlineMachineComplete = makeInlineMachineComplete();
   const batchMailboxStatus = makeBatchMailboxStatus();
-  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 1000 });
-  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 200 });
+  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 5_000 });
+  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 5_000 });
   const selfRecipients = new Map<string, string>();
   const inlineMailboxReads = new Map<string, string>();
   const inlineMailboxStatuses = new Map<
@@ -629,15 +629,20 @@ export function createCloudE2eePort(
         case 'put': {
           const parsedPut = common.extend({ id: z.string(), frameHex: z.string() }).parse(input);
           const accessArgs = accessOf(parsedPut);
-          selfStatusCache.invalidateAccess(accessArgs);
-          withinRoundCache.invalidateAccess(accessArgs);
-          const rawReply = await inlineMailboxPut(
-            {
-              ...parsedPut,
-              ...(options.token === undefined ? {} : { cliToken: options.token }),
-            },
-            (args) => connection.mutation(api.e2eeMailbox.put, args)
-          );
+          let rawReply: unknown;
+          try {
+            rawReply = await inlineMailboxPut(
+              {
+                ...parsedPut,
+                ...(options.token === undefined ? {} : { cliToken: options.token }),
+              },
+              (args) => connection.mutation(api.e2eeMailbox.put, args)
+            );
+          } catch (error) {
+            selfStatusCache.invalidateAccess(accessArgs);
+            withinRoundCache.invalidateAccess(accessArgs);
+            throw error;
+          }
           const receipt = e2eeMailboxReplySchemas.put.parse(rawReply);
           if (receipt !== null) {
             cacheBounded(
@@ -747,44 +752,51 @@ export function createCloudE2eePort(
             if (cachedStatus !== undefined) {
               reply = cachedStatus;
             } else {
-              let usedSingle = false;
-              const statusReply = signal
-                ? await (async () => {
-                    usedSingle = true;
-                    return e2eeMailboxReplySchemas.status.parse(
+              if (signal?.aborted) {
+                throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+              }
+              const batchPromise = batchMailboxStatus(
+                { ...accessArgs, slot: parsedStatus.slot },
+                {
+                  single: async (args) =>
+                    e2eeMailboxReplySchemas.status.parse(
                       await client(withTimeoutSignal(30_000, signal)).query(
                         api.e2eeMailbox.status,
-                        { ...accessArgs, slot: parsedStatus.slot }
+                        args
                       )
-                    );
-                  })()
-                : await batchMailboxStatus(
-                    { ...accessArgs, slot: parsedStatus.slot },
-                    {
-                      single: async (args) => {
-                        usedSingle = true;
-                        return e2eeMailboxReplySchemas.status.parse(
-                          await client(AbortSignal.timeout(30_000)).query(
-                            api.e2eeMailbox.status,
-                            args
-                          )
-                        );
-                      },
-                      batch: async (args) =>
-                        e2eeMailboxReplySchemas.batchStatus.parse(
-                          await client(AbortSignal.timeout(30_000)).query(
-                            api.e2eeMailbox.batchStatus,
-                            args
-                          )
-                        ),
-                    }
-                  );
-              if (usedSingle) {
-                if (selfRecipients.get(accessKeyOf(parsedStatus)) === parsedStatus.slot.recipient) {
-                  selfStatusCache.set(accessArgs, statusReply);
-                } else {
-                  withinRoundCache.set(accessArgs, statusReply);
+                    ),
+                  batch: async (args) =>
+                    e2eeMailboxReplySchemas.batchStatus.parse(
+                      await client(AbortSignal.timeout(30_000)).query(
+                        api.e2eeMailbox.batchStatus,
+                        args
+                      )
+                    ),
                 }
+              );
+              const statusReply = signal
+                ? await new Promise<z.infer<typeof e2eeMailboxReplySchemas.status>>(
+                    (resolve, reject) => {
+                      const onAbort = () =>
+                        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+                      signal.addEventListener('abort', onAbort, { once: true });
+                      batchPromise.then(
+                        (value) => {
+                          signal.removeEventListener('abort', onAbort);
+                          resolve(value);
+                        },
+                        (error) => {
+                          signal.removeEventListener('abort', onAbort);
+                          reject(error);
+                        }
+                      );
+                    }
+                  )
+                : await batchPromise;
+              if (selfRecipients.get(accessKeyOf(parsedStatus)) === parsedStatus.slot.recipient) {
+                selfStatusCache.set(accessArgs, statusReply);
+              } else {
+                withinRoundCache.set(accessArgs, statusReply);
               }
               reply = statusReply;
             }

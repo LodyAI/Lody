@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { LoroDoc } from 'loro-crdt';
 import { Mirror } from 'loro-mirror';
@@ -268,5 +270,84 @@ describe('encrypted execution intent', () => {
     expect(turnExecutionContent({ inputConfig: configWithAgent })).toContain(
       '"agentConfigId":"cfg-claude-1"'
     );
+  });
+
+  it('cross-verifies the independent Python execution-intent-v2 test vector', () => {
+    const vector = JSON.parse(
+      readFileSync(
+        new URL('../../e2ee-core/test/execution-intent-v2-vector.json', import.meta.url),
+        'utf8'
+      )
+    ) as {
+      canonicalJsonCases: ReadonlyArray<{
+        name: string;
+        input: unknown;
+        canonicalJson: string;
+        sha256: string;
+      }>;
+      validCases: ReadonlyArray<{
+        name: string;
+        kind: 1 | 2 | 3;
+        signerDeviceId: string;
+        normalizedContent: unknown;
+        canonicalJson: string;
+        contentDigest: string;
+        ledgerPosition: number;
+        ledgerHead: string;
+        signature: string;
+        recordHex: string;
+        recordBase64url: string;
+      }>;
+      invalidCases: ReadonlyArray<{
+        name: string;
+        recordHex?: string;
+        recordBase64url?: string;
+      }>;
+    };
+
+    for (const c of vector.canonicalJsonCases) {
+      const canonical = canonicalIntentJson(c.input);
+      expect(canonical, c.name).toBe(c.canonicalJson);
+      expect(createHash('sha256').update(canonical, 'utf8').digest('hex'), c.name).toBe(c.sha256);
+    }
+
+    for (const c of vector.validCases) {
+      const canonical = canonicalIntentJson(c.normalizedContent);
+      expect(canonical, c.name).toBe(c.canonicalJson);
+      expect(createHash('sha256').update(canonical, 'utf8').digest('hex'), c.name).toBe(
+        c.contentDigest
+      );
+      const encoded = encodeE2eeIntentRecord({
+        kind: c.kind,
+        signerDeviceId: new Uint8Array(Buffer.from(c.signerDeviceId, 'hex')),
+        ledgerPosition: c.ledgerPosition,
+        ledgerHead: new Uint8Array(Buffer.from(c.ledgerHead, 'hex')),
+        signature: new Uint8Array(Buffer.from(c.signature, 'hex')),
+      });
+      expect(encoded, c.name).toBe(c.recordBase64url);
+      expect(Buffer.from(encoded, 'base64url').toString('hex'), c.name).toBe(c.recordHex);
+      expect(decodeE2eeIntentRecord(c.recordBase64url), c.name).toEqual({
+        kind: c.kind,
+        signerDeviceId: new Uint8Array(Buffer.from(c.signerDeviceId, 'hex')),
+        ledgerPosition: c.ledgerPosition,
+        ledgerHead: new Uint8Array(Buffer.from(c.ledgerHead, 'hex')),
+        signature: new Uint8Array(Buffer.from(c.signature, 'hex')),
+      });
+    }
+
+    const formatInvalidNames = new Set([
+      'wrong-record-version-1',
+      'out-of-bounds-kind-0',
+      'out-of-bounds-kind-4',
+      'out-of-bounds-ledger-position-2-pow-53',
+      'non-canonical-base64url-trailing-bits',
+      'padded-base64url-228-chars',
+      'truncated-record-169b',
+    ]);
+    for (const c of vector.invalidCases) {
+      if (!formatInvalidNames.has(c.name)) continue;
+      const b64 = c.recordBase64url ?? Buffer.from(c.recordHex!, 'hex').toString('base64url');
+      expect(decodeE2eeIntentRecord(b64), c.name).toBeUndefined();
+    }
   });
 });

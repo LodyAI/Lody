@@ -325,7 +325,12 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
   const requestSessionDispatch = async (
     sessionId: SessionId,
     userTurnId: string,
-    options?: { inputConfig?: SessionTurnInputConfig; machineId?: MachineId | null }
+    options?: {
+      entry?: SessionHistory;
+      inputConfig?: SessionTurnInputConfig;
+      machineId?: MachineId | null;
+      receiptPersisted?: boolean;
+    }
   ) => {
     if (!runtime) {
       throw new Error('Runtime not ready');

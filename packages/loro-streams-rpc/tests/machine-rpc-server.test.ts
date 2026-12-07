@@ -40,6 +40,7 @@ import type {
 } from '@lody/shared';
 import { LoroStreamsTokenAuthError } from '@lody/shared';
 import {
+  createEncryptedCodeCollabV2RpcResponseMeasurer,
   decryptCodeCollabV2RpcPayload,
   encryptCodeCollabV2RpcPayload,
   encryptRpcSecret,
@@ -5510,5 +5511,111 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
     await expect(
       v1.decrypt(await encryptRpcSecret(v1.publicKey, 'viewer-url', 'context-a'), 'context-a')
     ).resolves.toBe('viewer-url');
+  });
+});
+
+describe('Code Collab on-demand queries, rootId forwarding, and O(1) envelope measurement', () => {
+  const workspaceId = 'workspace-1' as WorkspaceId;
+  const machineId = 'machine-1' as MachineId;
+
+  const wirePair = () => {
+    const requests = createFakeStreamClient();
+    const responses = createFakeStreamClient();
+    const sent: Array<{ method?: string; params?: unknown }> = [];
+    const replies: unknown[] = [];
+    const forward =
+      (destination: ReturnType<typeof createFakeStreamClient>, log: unknown[]) =>
+      async (_streamId: string, value: unknown) => {
+        log.push(value);
+        destination.pushBatch({ messages: [value], nextOffset: '1', upToDate: true });
+        return '1';
+      };
+    return {
+      sent,
+      replies,
+      serverStream: { ...requests.streamClient, appendJson: forward(responses, replies) },
+      clientStream: {
+        ...responses.streamClient,
+        appendJson: forward(requests, sent as unknown[]),
+      },
+    };
+  };
+
+  it('matches exact serialized encrypted envelope byte length in O(1) across payload sizes', async () => {
+    const ownerSessionId = 'session-owner' as SessionId;
+    const measure = createEncryptedCodeCollabV2RpcResponseMeasurer({
+      id: 'req-measure-1',
+      method: 'code-collab/open-diff-manifest',
+      rpcVersion: '1',
+      machineId,
+      ownerSessionId,
+    });
+    const samples: unknown[] = [
+      { status: 'ok', entries: [], nextCursor: null },
+      { status: 'ok', text: 'hello 中文 🚀', count: 42 },
+      { status: 'ok', data: 'a'.repeat(1), pad: '' },
+      { status: 'ok', data: 'a'.repeat(2), pad: '' },
+      { status: 'ok', data: 'a'.repeat(3), pad: '' },
+      { status: 'ok', data: '合成数据'.repeat(4096) },
+    ];
+    for (const payload of samples) {
+      const envelope = await encryptCodeCollabV2RpcPayload(ownerSessionId, payload);
+      const actualBytes = new TextEncoder().encode(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'req-measure-1',
+          method: 'code-collab/open-diff-manifest',
+          rpcVersion: '1',
+          machineId,
+          result: envelope,
+        })
+      ).byteLength;
+      expect(measure(payload)).toBe(actualBytes);
+    }
+  });
+
+  it('encrypts on-demand query RPC payloads on the wire and enforces owner authorization', async () => {
+    const { sent, replies, serverStream, clientStream } = wirePair();
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: serverStream,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+      resolveCodeCollabOwnerSessionId: async () => 'session-parent' as SessionId,
+      searchCodeCollabFiles: async () => ({
+        status: 'ok',
+        paths: ['secret/alpha.ts'],
+        truncated: false,
+      }),
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: clientStream,
+    });
+    await server.start();
+    try {
+      const search = await client.requestCodeCollabSearchFiles({
+        sessionId: 'child',
+        ownerSessionId: 'session-parent' as SessionId,
+        rootId: 'member:docs',
+        query: 'alpha',
+        limit: 20,
+      });
+      expect(search).toEqual({ status: 'ok', paths: ['secret/alpha.ts'], truncated: false });
+      expect(JSON.stringify([sent, replies])).not.toContain('secret/alpha.ts');
+
+      const denied = await client.requestCodeCollabSearchFiles({
+        sessionId: 'child',
+        ownerSessionId: 'wrong-owner' as SessionId,
+        query: 'alpha',
+      });
+      expect(denied).toMatchObject({ status: 'error', code: 'permission_denied' });
+    } finally {
+      client.stop();
+      server.stop();
+    }
   });
 });

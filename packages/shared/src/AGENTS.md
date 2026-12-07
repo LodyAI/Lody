@@ -85,10 +85,10 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
 
 ## Workspace MCP / Roles
 
-- Catalog/defaults: workspace Flock; selections: turns. Missing project rows inherit
-  workspace defaults; `[]` disables all. Resolve defaults only at authoring; no machine
-  bindings. Preserve `mcpServerIds: []`; send the driving turn's selection to ACP,
-  never reread history.
+- Catalog/project defaults: workspace Flock; machine defaults: Machine Flock `mcpDefault`;
+  selections: turns. Defaults resolve at authoring in order project > machine > workspace,
+  where `[]` disables all; catalog connections stay unbound to machines. Preserve
+  `mcpServerIds: []`; send the driving turn's selection to ACP, never reread history.
 - MCP/Role catalog writes resolve on local Flock durability, followed by explicit
   upload. Settings neither await nor report upload; its failure never fails or rolls
   back a durable write. CLI reports its sync result. See
@@ -120,6 +120,30 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
   execution configuration still selects declared fields.
 - `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
 - Agent-switch contracts: `isAgentIdentityDifferent` intentionally tolerates omitted `agentConfigId` on `candidate`, whereas `areConcreteAgentIdentitiesEqual` is symmetric and trims IDs; every switch-boundary check (replay, fork, edit-and-resend, UI) uses `isAgentSwitchedEntry`. Cross-provider replay stays bounded in memory (`O(1)` retained turns and collected paths), strips `thought` blocks and raw tool/terminal bodies while leaving message prose unredacted (matching conversation export), escapes leading `/command` lines, and downgrades `resume` across `agent_switched` notices. `AgentSwitchedMeta.notSubmittedAcpSessionIds` remains mutable `string[]` for Immer sharing `AgentSwitchedMetaSchema`'s 32-entry cap, and `pendingAgentSwitchHandover` parses forward-compatibly via `resolvePendingAgentSwitchHandover`.
+
+## Session relations and unread
+
+- Keep `SessionMeta.parentSessionId` (workspace containment for Tabs/Side Chats),
+  `openedBySessionId` (immutable creation provenance, never overwritten on reparent
+  or detach), and `parentConversationId` (`SessionId | null | undefined`, mutable
+  logical parent) strictly separate.
+- Preserve tri-state `null` versus `undefined` across every reader, normalizer, and
+  writer: `parentConversationId: null` means detached standalone (never falling back
+  to `openedBySessionId`), and `unreadMessageAt: null` means quiet Agent-consumed
+  session (never falling back to `lastMessageAt`); normalize through
+  `resolveSessionLogicalParentId` and `normalizeUnreadMessageAt`.
+- `session-relations.ts` is the sole authority for relation traversal and validation:
+  `resolveSessionTreeParentId` enforces containment precedence (`parentSessionId`
+  over logical parent), `validateSetParentConversation` and
+  `filterValidParentConversationCandidates` reject child Tabs, archived targets,
+  self-parenting, and cycles, and `collectSessionArchiveTargets` /
+  `collectSessionTreeTargets` drive operation-target discovery.
+- `_lodyStandaloneCreate: true` on `SessionTurnInputConfig` applies to the initial
+  created turn only and is never inherited onto follow-up turns.
+  `LodyOperationItemSchema` enforces `standalone: true` XOR `assistantTurnId`.
+- `computeActivityWatermarkPatch` in `status-view/meta.ts` is the sole monotonic
+  patch planner for `lastMessageAt`, `unreadMessageAt`, `settledAt`, and
+  `snoozedUntil`.
 
 ## ACP history application
 

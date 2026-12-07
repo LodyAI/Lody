@@ -378,13 +378,6 @@ export class LodyFleet {
       initCliAnalytics();
     }
     this.memoryPressure.start();
-    // Await the first calibration attempt before time-sensitive operations (heartbeats, unread
-    // detection). Local platform: no time server; getServerNow() falls back to
-    // the local clock.
-    if (this.startupTimeSync) {
-      this.runtimeStateReporter.setStartupStage('sync-time');
-      await this.startupTimeSync;
-    }
 
     const localProbeConfig: LocalProbeConfig = {
       machineId: this.machineId,
@@ -530,6 +523,14 @@ export class LodyFleet {
         await startLodyMcpHttpServer({ logger: this.logger });
       }),
     ]);
+
+    // Await the first server-time calibration after local sockets are bound so
+    // Electron/CLI probes and the local Loro data plane can connect immediately,
+    // while still calibrating before time-sensitive heartbeats and unread detection.
+    if (this.startupTimeSync) {
+      this.runtimeStateReporter.setStartupStage('sync-time');
+      await this.startupTimeSync;
+    }
 
     // Start the PR poller BEFORE any workspace runtime can connect: the
     // local-first catalog bootstrap below registers each workspace with the
@@ -1560,7 +1561,7 @@ export class LodyFleet {
               prPollerWorkspace?.invalidateCredential(repoFullName, credential);
             },
           });
-          startedLody.setCoordinatorTriggers(coordinatorTriggers);
+          startedLody.setCoordinatorTriggers?.(coordinatorTriggers);
           coordinatorTriggers.start();
           stopCoordinatorTriggers = () => coordinatorTriggers?.dispose();
         } catch (triggerInitErr) {
@@ -1773,7 +1774,7 @@ export class LodyFleet {
     this.cleanupOwners.set(state.workspace.id, state);
     state.cleanupOwner ??= workspaceCleanupOwnerLegacy([
       async () => {
-        state.lody.setCoordinatorTriggers(undefined);
+        state.lody.setCoordinatorTriggers?.(undefined);
         state.coordinatorTriggers?.dispose();
         await state.automationsStart?.catch(() => undefined);
         await state.automations?.dispose();
@@ -3208,9 +3209,13 @@ export class LodyFleet {
         return {
           ok: true,
           type: 'local-project/read-file',
-          result: this.localProjectControlService.readProjectFile(rootPath, message.relativePath, {
-            maxBytes: message.maxBytes,
-          }),
+          result: await this.localProjectControlService.readProjectFileAsync(
+            rootPath,
+            message.relativePath,
+            {
+              maxBytes: message.maxBytes,
+            }
+          ),
         };
       }
 
@@ -3336,7 +3341,7 @@ export class LodyFleet {
         return {
           ok: true,
           type: 'worktree/read-file',
-          result: this.localProjectControlService.readWorktreeFile(
+          result: await this.localProjectControlService.readWorktreeFileAsync(
             message.repoFullName,
             message.sessionId,
             message.relativePath,

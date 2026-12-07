@@ -812,7 +812,7 @@ function LiveChildAttentionCard({
         fileDiff: [],
         inputConfig,
       },
-      { dispatch: true }
+      { delivery: { kind: 'dispatch' } }
     );
   };
 

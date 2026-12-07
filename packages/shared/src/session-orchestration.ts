@@ -102,15 +102,33 @@ const OperationOutputPreviewSchema = z
   })
   .strict();
 
-export const LodyOperationItemSchema = z.discriminatedUnion('status', [
-  z
-    .object({
-      status: z.literal('active'),
-      label: z.string().optional(),
-      target: OperationTargetSchema,
-      inputDurable: z.boolean(),
-    })
-    .strict(),
+export const LodyOperationItemSchema = z.union([
+  z.discriminatedUnion('status', [
+    z
+      .object({
+        status: z.literal('active'),
+        label: z.string().optional(),
+        target: OperationTargetSchema,
+        inputDurable: z.boolean(),
+      })
+      .strict(),
+    z
+      .object({
+        status: z.literal('failed'),
+        label: z.string().optional(),
+        target: OperationTargetSchema.optional(),
+        error: LodyErrorSchema,
+      })
+      .strict(),
+    z
+      .object({
+        status: z.literal('cancelled'),
+        cancellationReason: z.literal('user_stop').optional(),
+        label: z.string().optional(),
+        target: OperationTargetSchema.optional(),
+      })
+      .strict(),
+  ]),
   z
     .object({
       status: z.literal('succeeded'),
@@ -122,18 +140,10 @@ export const LodyOperationItemSchema = z.discriminatedUnion('status', [
     .strict(),
   z
     .object({
-      status: z.literal('failed'),
+      status: z.literal('succeeded'),
       label: z.string().optional(),
-      target: OperationTargetSchema.optional(),
-      error: LodyErrorSchema,
-    })
-    .strict(),
-  z
-    .object({
-      status: z.literal('cancelled'),
-      cancellationReason: z.literal('user_stop').optional(),
-      label: z.string().optional(),
-      target: OperationTargetSchema.optional(),
+      target: OperationTargetSchema,
+      standalone: z.literal(true),
     })
     .strict(),
 ]);
@@ -230,8 +240,18 @@ export type LodyOperationItemResult =
       status: 'succeeded';
       label?: string;
       target: LodyOperationItemTarget;
+      standalone?: undefined;
       assistantTurnId: string;
       output?: LodyOperationOutputPreview;
+    }
+  | {
+      status: 'succeeded';
+      label?: string;
+      target: LodyOperationItemTarget;
+      /** True when a standalone create finished upon durable dispatch without waiting for turn completion. */
+      standalone: true;
+      assistantTurnId?: undefined;
+      output?: undefined;
     }
   | {
       status: 'failed';

@@ -245,6 +245,7 @@ export interface AgentSessionPorts {
   }): Promise<{
     readonly configOptions: readonly DomainConfigOption[];
     readonly availableCommands?: readonly DomainAvailableCommand[];
+    readonly rawMeta?: Record<string, unknown> | null;
   }>;
 
   readonly archive?: {

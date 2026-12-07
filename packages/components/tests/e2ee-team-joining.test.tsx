@@ -18,11 +18,16 @@ import {
   E2eeTeamSettingsHost,
   memberInvitationUrl,
 } from '../src/components/settings/e2ee-team-settings';
+import { computeMemberJoinRequestMac, generateMemberLinkSecret } from '@lody/e2ee-client/member';
 import {
+  deleteMemberInviteLinkSecret,
   desktopMemberJoinLink,
   memberJoinPath,
   parseMemberOffer,
+  readMemberInviteLinkSecret,
+  readMemberOfferWithSecret,
   sameMemberOffer,
+  saveMemberInviteLinkSecret,
 } from '../src/lib/e2ee-member-offer';
 import { resolveDesktopInviteDeepLinkPath } from '../src/lib/desktop-invite-deep-link';
 vi.mock('react-i18next', () => {
@@ -88,6 +93,8 @@ describe('encrypted team joining', () => {
   let root: Root, container: HTMLDivElement;
   beforeEach(() => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    window.localStorage.clear();
+    window.sessionStorage.clear();
     vi.useFakeTimers();
     vi.setSystemTime(1000);
     container = document.createElement('div');
@@ -206,10 +213,10 @@ describe('encrypted team joining', () => {
     expect(claims).toBe(3);
     await act(async () => vi.advanceTimersByTimeAsync(2000));
     expect(claims).toBe(4);
-    // The fast cadence is bounded; after two minutes it returns to 10 s.
+    // The fast cadence is bounded; after two minutes it returns to 5 s.
     await act(async () => vi.advanceTimersByTimeAsync(120_500 - 3500));
     const slow = claims;
-    await act(async () => vi.advanceTimersByTimeAsync(9999));
+    await act(async () => vi.advanceTimersByTimeAsync(4999));
     expect(claims).toBe(slow);
     await act(async () => vi.advanceTimersByTimeAsync(1));
     expect(claims).toBe(slow + 1);
@@ -1577,5 +1584,334 @@ describe('encrypted team joining', () => {
         ],
       })
     ).toEqual([{ workspaceId: 'ws-member', name: 'Team', genesisHash, membershipId }]);
+  });
+
+  it('attaches #fragment linkSecret on self-shared link creation, scrubs hash on invitee open, verifies requestMac and approves cleanly', async () => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    const createInputs: unknown[] = [];
+    const linkOffer: E2eeMemberOffer = {
+      ...offer,
+      token: '77'.repeat(32),
+      mode: 'link',
+      expiresAt: Date.now() + 60_000,
+    };
+    const keyPackageHex = JSON.stringify({
+      version: 2,
+      evidenceHex: 'aa'.repeat(32),
+      credentialHash: 'cc'.repeat(32),
+      bindingSignature: 'dd'.repeat(96),
+    });
+    let currentItems: E2eeMemberReplies['pending']['items'] = [];
+    const approvedIds: string[] = [];
+    const teamRuntime = {
+      createMemberInvitation: async (input: unknown) => {
+        createInputs.push(input);
+        return linkOffer;
+      },
+      memberJoinRequests: async () => ({
+        invitations: [linkOffer],
+        items: currentItems,
+        hasMore: false,
+        seatPreview: { status: 'not_billed' as const, reason: 'free' as const },
+      }),
+      approveMemberJoin: async (_ws: string, requestId: string) => {
+        approvedIds.push(requestId);
+        return { admitted: true, keyPending: false, keyDelivery: 'delivered' as const };
+      },
+      rejectMemberJoin: async () => ({ state: 'rejected' as const }),
+      revokeMemberInvitation: async () => ({ revoked: true as const }),
+      setMemberRole: async () => {},
+    };
+
+    await render(
+      <E2eeTeamSettings
+        runtime={teamRuntime}
+        workspaceId={linkOffer.workspaceId}
+        role="owner"
+        members={[]}
+      />
+    );
+    await settle();
+
+    // Admin creates a self-shared link: linkSecret stays local + #fragment, never sent to server.
+    const createLinkButton = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'e2ee.team.createLink'
+    );
+    expect(createLinkButton).toBeTruthy();
+    await act(async () => {
+      createLinkButton!.click();
+    });
+    await settle();
+
+    expect(createInputs).toEqual([{ workspaceId: linkOffer.workspaceId, mode: 'link' }]);
+    const savedSecret = readMemberInviteLinkSecret(linkOffer.workspaceId, linkOffer.token);
+    expect(savedSecret).toMatch(/^[A-Za-z0-9_-]{22}$/);
+
+    // Generated URL includes #fragment secret and round-trips through desktop deep link.
+    const sharePath = memberJoinPath(linkOffer, savedSecret!);
+    expect(sharePath).toContain(`&s=${savedSecret}`);
+    expect(resolveDesktopInviteDeepLinkPath(desktopMemberJoinLink(linkOffer, savedSecret!))).toBe(
+      sharePath
+    );
+
+    // Invitee opens the link: #fragment secret is extracted and scrubbed from window.location.hash.
+    window.history.replaceState(null, '', sharePath);
+    const parsed = readMemberOfferWithSecret(linkOffer.token);
+    expect(parsed?.offer.token).toBe(linkOffer.token);
+    expect(parsed?.linkSecret).toBe(savedSecret);
+    expect(window.location.hash).not.toContain('s=');
+
+    // Invitee submits join request with linkSecret -> computes requestMac.
+    const submittedMac = computeMemberJoinRequestMac({
+      linkSecret: parsed!.linkSecret!,
+      workspaceId: linkOffer.workspaceId,
+      genesisHash: linkOffer.genesisHash,
+      token: linkOffer.token,
+      keyPackageHex,
+    });
+    currentItems = [
+      {
+        id: 'req-verified',
+        workspaceId: linkOffer.workspaceId,
+        accountId: 'acct-invitee',
+        keyPackageHex,
+        signingPublicKey: 'ee'.repeat(32),
+        requestId: '11'.repeat(16),
+        source: 'link',
+        state: 'pending',
+        expiresAt: linkOffer.expiresAt,
+        offer: linkOffer,
+        requestMac: submittedMac,
+        applicantName: 'Alice',
+        applicantEmail: 'alice@example.com',
+      },
+    ];
+
+    // Creating admin device refreshes and sees Verified via link, approves, and clears local secret.
+    await render(
+      <E2eeTeamSettings
+        key="after-submit"
+        runtime={teamRuntime}
+        workspaceId={linkOffer.workspaceId}
+        role="owner"
+        members={[]}
+      />
+    );
+    await settle();
+
+    const trustBadge = container.querySelector('[data-testid="e2ee-join-trust-status"]');
+    expect(trustBadge?.getAttribute('data-trust')).toBe('verified');
+    expect(trustBadge?.textContent).toBe('e2ee.team.requestTrustVerified');
+    const approveBtn = container.querySelector(
+      '[data-testid="e2ee-join-approve"]'
+    ) as HTMLButtonElement;
+    expect(approveBtn.disabled).toBe(false);
+    await act(async () => {
+      approveBtn.click();
+    });
+    await settle();
+    expect(approvedIds).toEqual(['11'.repeat(16)]);
+    expect(readMemberInviteLinkSecret(linkOffer.workspaceId, linkOffer.token)).toBeNull();
+  });
+
+  it('blocks approval with tamper warning when server omits or forges requestMac or swaps keyPackageHex', async () => {
+    window.localStorage.clear();
+    const linkSecret = generateMemberLinkSecret();
+    const linkOffer: E2eeMemberOffer = {
+      ...offer,
+      token: '88'.repeat(32),
+      mode: 'link',
+      expiresAt: Date.now() + 60_000,
+    };
+    saveMemberInviteLinkSecret(
+      linkOffer.workspaceId,
+      linkOffer.token,
+      linkSecret,
+      linkOffer.expiresAt
+    );
+    const genuineKeyPackage = JSON.stringify({ version: 2, evidenceHex: 'aa'.repeat(32) });
+    const swappedKeyPackage = JSON.stringify({ version: 2, evidenceHex: 'ff'.repeat(32) });
+    const genuineMac = computeMemberJoinRequestMac({
+      linkSecret,
+      workspaceId: linkOffer.workspaceId,
+      genesisHash: linkOffer.genesisHash,
+      token: linkOffer.token,
+      keyPackageHex: genuineKeyPackage,
+    });
+    const approvedIds: string[] = [];
+    const teamRuntime = {
+      createMemberInvitation: async () => linkOffer,
+      memberJoinRequests: async () => ({
+        invitations: [linkOffer],
+        items: [
+          {
+            id: 'req-missing-mac',
+            workspaceId: linkOffer.workspaceId,
+            accountId: 'acct-evil-1',
+            keyPackageHex: swappedKeyPackage,
+            signingPublicKey: 'aa'.repeat(32),
+            requestId: 'aa'.repeat(16),
+            source: 'link' as const,
+            state: 'pending' as const,
+            expiresAt: linkOffer.expiresAt,
+            offer: linkOffer,
+            applicantName: 'Missing MAC',
+            applicantEmail: 'evil1@example.com',
+          },
+          {
+            id: 'req-swapped-key',
+            workspaceId: linkOffer.workspaceId,
+            accountId: 'acct-evil-2',
+            keyPackageHex: swappedKeyPackage,
+            signingPublicKey: 'bb'.repeat(32),
+            requestId: 'bb'.repeat(16),
+            source: 'link' as const,
+            state: 'pending' as const,
+            expiresAt: linkOffer.expiresAt,
+            offer: linkOffer,
+            requestMac: genuineMac,
+            applicantName: 'Swapped Key',
+            applicantEmail: 'evil2@example.com',
+          },
+        ],
+        hasMore: false,
+        seatPreview: { status: 'not_billed' as const, reason: 'free' as const },
+      }),
+      approveMemberJoin: async (_ws: string, requestId: string) => {
+        approvedIds.push(requestId);
+        return { admitted: true, keyPending: false };
+      },
+      rejectMemberJoin: async () => ({ state: 'rejected' as const }),
+      revokeMemberInvitation: async () => ({ revoked: true as const }),
+      setMemberRole: async () => {},
+    };
+
+    await render(
+      <E2eeTeamSettings
+        runtime={teamRuntime}
+        workspaceId={linkOffer.workspaceId}
+        role="owner"
+        members={[]}
+      />
+    );
+    await settle();
+
+    for (const reqId of ['aa'.repeat(16), 'bb'.repeat(16)]) {
+      const card = container.querySelector(`[data-request-id="${reqId}"]`);
+      expect(
+        card?.querySelector('[data-testid="e2ee-join-trust-status"]')?.getAttribute('data-trust')
+      ).toBe('tampered');
+      expect(card?.querySelector('[data-testid="e2ee-join-tamper-warning"]')?.textContent).toBe(
+        'e2ee.team.requestTrustTamperedDetail'
+      );
+      const approveBtn = card?.querySelector(
+        '[data-testid="e2ee-join-approve"]'
+      ) as HTMLButtonElement;
+      expect(approveBtn.disabled).toBe(true);
+      await act(async () => {
+        approveBtn.click();
+      });
+    }
+    expect(approvedIds).toEqual([]);
+    deleteMemberInviteLinkSecret(linkOffer.workspaceId, linkOffer.token);
+  });
+
+  it('marks email invitations and other-device links as unverified with safety-code guidance and keeps explicit manual approval', async () => {
+    window.localStorage.clear();
+    const emailOffer: E2eeMemberOffer = {
+      ...offer,
+      token: '99'.repeat(32),
+      mode: 'email',
+      expiresAt: Date.now() + 60_000,
+    };
+    const otherDeviceLinkOffer: E2eeMemberOffer = {
+      ...offer,
+      token: '66'.repeat(32),
+      mode: 'link',
+      expiresAt: Date.now() + 60_000,
+    };
+    const approvedIds: string[] = [];
+    const teamRuntime = {
+      createMemberInvitation: async () => emailOffer,
+      memberJoinRequests: async () => ({
+        invitations: [emailOffer, otherDeviceLinkOffer],
+        items: [
+          {
+            id: 'req-email',
+            workspaceId: emailOffer.workspaceId,
+            accountId: 'acct-email',
+            keyPackageHex: JSON.stringify({ version: 2, evidenceHex: '11'.repeat(32) }),
+            signingPublicKey: '11'.repeat(32),
+            requestId: 'cc'.repeat(16),
+            source: 'email' as const,
+            state: 'pending' as const,
+            expiresAt: emailOffer.expiresAt,
+            offer: emailOffer,
+            applicantName: 'Email User',
+            applicantEmail: 'email@example.com',
+          },
+          {
+            id: 'req-other-device',
+            workspaceId: otherDeviceLinkOffer.workspaceId,
+            accountId: 'acct-other',
+            keyPackageHex: JSON.stringify({ version: 2, evidenceHex: '22'.repeat(32) }),
+            signingPublicKey: '22'.repeat(32),
+            requestId: 'dd'.repeat(16),
+            source: 'link' as const,
+            state: 'pending' as const,
+            expiresAt: otherDeviceLinkOffer.expiresAt,
+            offer: otherDeviceLinkOffer,
+            applicantName: 'Other Device Link',
+            applicantEmail: 'other@example.com',
+          },
+        ],
+        hasMore: false,
+        seatPreview: { status: 'not_billed' as const, reason: 'free' as const },
+      }),
+      approveMemberJoin: async (_ws: string, requestId: string) => {
+        approvedIds.push(requestId);
+        return { admitted: true, keyPending: false };
+      },
+      rejectMemberJoin: async () => ({ state: 'rejected' as const }),
+      revokeMemberInvitation: async () => ({ revoked: true as const }),
+      setMemberRole: async () => {},
+    };
+
+    await render(
+      <E2eeTeamSettings
+        runtime={teamRuntime}
+        workspaceId={emailOffer.workspaceId}
+        role="owner"
+        members={[]}
+      />
+    );
+    await settle();
+
+    const emailCard = container.querySelector(`[data-request-id="${'cc'.repeat(16)}"]`);
+    expect(
+      emailCard?.querySelector('[data-testid="e2ee-join-trust-status"]')?.getAttribute('data-trust')
+    ).toBe('unverified');
+    expect(emailCard?.querySelector('[data-testid="e2ee-join-unverified-hint"]')?.textContent).toBe(
+      'e2ee.team.requestTrustEmailDetail'
+    );
+    const emailApprove = emailCard?.querySelector(
+      '[data-testid="e2ee-join-approve"]'
+    ) as HTMLButtonElement;
+    expect(emailApprove.disabled).toBe(false);
+
+    const otherCard = container.querySelector(`[data-request-id="${'dd'.repeat(16)}"]`);
+    expect(
+      otherCard?.querySelector('[data-testid="e2ee-join-trust-status"]')?.getAttribute('data-trust')
+    ).toBe('unverified');
+    expect(otherCard?.querySelector('[data-testid="e2ee-join-unverified-hint"]')?.textContent).toBe(
+      'e2ee.team.requestTrustUnverifiedDetail'
+    );
+
+    await act(async () => {
+      emailApprove.click();
+    });
+    await settle();
+    expect(approvedIds).toEqual(['cc'.repeat(16)]);
   });
 });

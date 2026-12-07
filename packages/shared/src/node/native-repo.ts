@@ -197,16 +197,12 @@ export const nativeLocalImportOptions = (client: RepoClient, namespace: string) 
  */
 const namespaceRemote = new WeakMap<RepoClient, Map<string, string>>();
 const namespaceReceiveHalted = new WeakMap<RepoClient, Map<string, boolean>>();
-const namespaceReceiveHaltEpoch = new WeakMap<RepoClient, Map<string, number>>();
 const namespaceReceiveHaltListeners = new WeakMap<
   RepoClient,
   Map<string, Set<(halted: boolean) => void | Promise<void>>>
 >();
 export function isNativeNamespaceReceiveHalted(client: RepoClient, namespace: string): boolean {
   return namespaceReceiveHalted.get(client)?.get(namespace) === true;
-}
-export function getNativeNamespaceReceiveHaltEpoch(client: RepoClient, namespace: string): number {
-  return namespaceReceiveHaltEpoch.get(client)?.get(namespace) ?? 0;
 }
 export async function setNativeNamespaceReceiveHalted(
   client: RepoClient,
@@ -218,32 +214,20 @@ export async function setNativeNamespaceReceiveHalted(
   const wasHalted = byNamespace.get(namespace) === true;
   if (halted) {
     byNamespace.set(namespace, true);
-    let epochs = namespaceReceiveHaltEpoch.get(client);
-    if (!epochs) namespaceReceiveHaltEpoch.set(client, (epochs = new Map()));
-    epochs.set(namespace, (epochs.get(namespace) ?? 0) + 1);
     const listeners = namespaceReceiveHaltListeners.get(client)?.get(namespace);
     if (listeners) {
-      const pending: Promise<void>[] = [];
-      for (const listener of [...listeners]) {
-        const result = listener(true);
-        if (result && typeof (result as Promise<void>).then === 'function') {
-          pending.push(result as Promise<void>);
-        }
-      }
-      if (pending.length > 0) await Promise.all(pending);
+      await Promise.allSettled(
+        [...listeners].map((listener) => Promise.resolve().then(() => listener(true)))
+      );
     }
   } else {
     byNamespace.delete(namespace);
     if (wasHalted) {
       const listeners = namespaceReceiveHaltListeners.get(client)?.get(namespace);
       if (listeners) {
-        for (const listener of [...listeners]) {
-          try {
-            void listener(false);
-          } catch {
-            undefined;
-          }
-        }
+        await Promise.allSettled(
+          [...listeners].map((listener) => Promise.resolve().then(() => listener(false)))
+        );
       }
     }
   }
@@ -429,7 +413,14 @@ class OutdatedHostError extends Error {
 
 /** Capabilities this build requires from a running native engine host. */
 export const REQUIRED_NATIVE_ENGINE_CAPABILITIES: readonly string[] = [
-  ...new Set([...ENGINE_CAPABILITIES, 'route_tail', 'room_expiry', 'sync_rooms_pull_only']),
+  ...new Set([
+    ...ENGINE_CAPABILITIES,
+    'route_tail',
+    'room_expiry',
+    'sync_rooms_pull_only',
+    'keyring_hold_receiving',
+    'text_index',
+  ]),
 ];
 
 async function openTransport(dataDir: string) {
@@ -559,16 +550,33 @@ export function connectNativeRepo(options: {
       }
     };
     const clientOptions = { reconnect, queueWhileReconnecting: false };
-    await connectOrLaunch(dataDir, options.launcher, wait).then((transport) => transport.close());
-    const running = await readEngineEndpoint(dataDir).catch(() => undefined);
-    if (running && engineIsOlder(running)) {
-      recordNativeEvent('hostTakeover');
-      await launchHost(dataDir, options.launcher);
-    }
-    const client = await connectEngine(dataDir, clientOptions).catch(async () => {
+    const existingEndpoint = await readEngineEndpoint(dataDir).catch(() => undefined);
+    let client: RepoClient;
+    if (
+      existingEndpoint &&
+      engineSatisfies(existingEndpoint, REQUIRED_NATIVE_ENGINE_CAPABILITIES) &&
+      !engineIsOlder(existingEndpoint)
+    ) {
+      client = await connectEngine(dataDir, clientOptions).catch(async () => {
+        await connectOrLaunch(dataDir, options.launcher, wait).then((transport) =>
+          transport.close()
+        );
+        return connectEngine(dataDir, { ...clientOptions, waitForEndpointMs: START_WAIT_MS });
+      });
+    } else {
       await connectOrLaunch(dataDir, options.launcher, wait).then((transport) => transport.close());
-      return connectEngine(dataDir, { ...clientOptions, waitForEndpointMs: START_WAIT_MS });
-    });
+      const running = await readEngineEndpoint(dataDir).catch(() => undefined);
+      if (running && engineIsOlder(running)) {
+        recordNativeEvent('hostTakeover');
+        await launchHost(dataDir, options.launcher);
+      }
+      client = await connectEngine(dataDir, clientOptions).catch(async () => {
+        await connectOrLaunch(dataDir, options.launcher, wait).then((transport) =>
+          transport.close()
+        );
+        return connectEngine(dataDir, { ...clientOptions, waitForEndpointMs: START_WAIT_MS });
+      });
+    }
     let lost = false;
     client.onConnectionStateChange((state) => {
       if (state === 'reconnecting' && !lost) recordNativeEvent('hostDisconnect');
@@ -688,30 +696,16 @@ function observe<U extends Update>(
       if (current === opening) rejectReady(error);
     });
   };
-  const pendingReleases = new Set<Opening>();
-  const drainPendingReleases = async () => {
-    let firstError: unknown;
-    for (const opening of [...pendingReleases]) {
-      try {
-        const result = await opening.handle.release();
-        if (result.status !== 'acknowledged' && result.status !== 'disconnected')
-          throw new Error('native_repo_release_unconfirmed');
-        pendingReleases.delete(opening);
-      } catch (error) {
-        if (firstError === undefined) firstError = error;
-      }
-    }
-    if (firstError !== undefined) throw firstError;
+  const releaseCurrent = async () => {
+    const handle = current;
+    current = undefined;
+    if (handle) await handle.handle.release().catch(() => {});
   };
   const stopHalt = onNativeNamespaceReceiveHalt(client, namespace, async (halted) => {
     if (!active) return;
     if (halted) {
       loading = undefined;
-      if (current) {
-        pendingReleases.add(current);
-        current = undefined;
-      }
-      await drainPendingReleases();
+      await releaseCurrent();
     } else if (!current) {
       begin();
     }
@@ -728,11 +722,7 @@ function observe<U extends Update>(
       active = false;
       stopState();
       stopHalt();
-      if (current) {
-        pendingReleases.add(current);
-        current = undefined;
-      }
-      await drainPendingReleases();
+      await releaseCurrent();
     },
   };
 }

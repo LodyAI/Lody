@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-05T12:57:50.270Z",
+  "generatedAt": "2026-12-06T14:01:52.312Z",
   "entries": [
     {
       "id": "bundled-theme-ayu",
@@ -54,19 +54,20 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "noticePath": "packages/shared/src/official-mcp-logo-licenses/context7-LICENSE"
     },
     {
-      "id": "compiled-curve25519-dalek",
+      "id": "compiled-pq-signature-dalek",
       "kind": "vendored",
       "scope": "compiled-webassembly",
-      "name": "curve25519-dalek and subtle",
+      "name": "curve25519-dalek, ed25519-dalek and subtle (PQ signature)",
       "license": "BSD-3-Clause",
       "homepage": "https://github.com/dalek-cryptography/curve25519-dalek",
       "author": "Isis Lovecruft, Henry de Valence and dalek-cryptography contributors",
-      "description": "Compiled into the strict Ed25519 WebAssembly verifier of @lody/e2ee-core.",
+      "description": "Compiled into the post-quantum signature WebAssembly module of @lody/e2ee-core.",
       "assets": [
-        "curve25519-dalek 4.1.3",
+        "curve25519-dalek 5.1.0",
+        "ed25519-dalek 3.0.0",
         "subtle 2.6.1"
       ],
-      "noticePath": "packages/e2ee-core/wasm/ed25519-strict/licenses/BSD-3-Clause.txt"
+      "noticePath": "packages/e2ee-core/wasm/pq-signature/licenses/BSD-3-Clause.txt"
     },
     {
       "id": "compiled-xwing-dalek",
@@ -236,25 +237,51 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "noticePath": "packages/e2ee-core/wasm/xwing-hpke/licenses/MIT.txt"
     },
     {
-      "id": "compiled-rustcrypto-sha2",
+      "id": "compiled-pq-signature-rustcrypto",
       "kind": "vendored",
       "scope": "compiled-webassembly",
-      "name": "RustCrypto SHA-2 and support crates",
+      "name": "RustCrypto ML-DSA, P-384 and support crates (PQ signature)",
       "license": "MIT",
-      "homepage": "https://github.com/RustCrypto/hashes",
+      "homepage": "https://github.com/RustCrypto/signatures",
       "author": "RustCrypto Developers and crate authors",
-      "description": "Compiled into the strict Ed25519 WebAssembly verifier of @lody/e2ee-core.",
+      "description": "Compiled into the post-quantum signature WebAssembly module of @lody/e2ee-core.",
       "assets": [
-        "sha2 0.10.9",
-        "digest 0.10.7",
-        "block-buffer 0.10.4",
-        "crypto-common 0.1.7",
-        "cpufeatures 0.2.17",
-        "generic-array 0.14.7",
+        "base16ct 1.0.0",
+        "block-buffer 0.12.1",
+        "cfg-if 1.0.5",
+        "cmov 0.5.4",
+        "const-oid 0.10.3",
+        "cpubits 0.1.1",
+        "crypto-bigint 0.7.11",
+        "crypto-common 0.2.2",
+        "ctutils 0.4.8",
+        "der 0.8.3",
+        "digest 0.11.3",
+        "ed25519 3.0.0",
+        "elliptic-curve 0.14.3",
+        "ff 0.14.0",
+        "group 0.14.0",
+        "hkdf 0.13.0",
+        "hmac 0.13.0",
+        "hybrid-array 0.4.15",
+        "keccak 0.2.2",
+        "ml-dsa 0.1.2",
+        "module-lattice 0.2.4",
+        "num-traits 0.2.19",
+        "p384 0.14.0",
+        "primefield 0.14.0",
+        "primeorder 0.14.0",
+        "rand_core 0.10.1",
+        "sec1 0.8.1",
+        "sha2 0.11.3",
+        "shake 0.1.0",
+        "signature 3.0.0",
+        "sponge-cursor 0.1.0",
         "typenum 1.20.1",
-        "cfg-if 1.0.5"
+        "wnaf 0.14.1",
+        "zeroize 1.9.2"
       ],
-      "noticePath": "packages/e2ee-core/wasm/ed25519-strict/licenses/MIT.txt"
+      "noticePath": "packages/e2ee-core/wasm/pq-signature/licenses/MIT.txt"
     },
     {
       "id": "vendored-mcp-marks-simple-icons",
@@ -409,7 +436,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Anthropic",
       "description": "SDK for building AI agents with Claude Code's capabilities. Programmatically interact with Claude to build autonomous agents that can understand codebases, edit files, and execute workflows.",
       "versions": [
-        "0.3.333"
+        "0.3.337"
       ]
     },
     {
@@ -421,7 +448,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk-darwin-arm64",
       "description": "Native CLI binary for @anthropic-ai/claude-agent-sdk on darwin-arm64",
       "versions": [
-        "0.3.333"
+        "0.3.337"
       ]
     },
     {
@@ -1310,7 +1337,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Ionic",
       "description": "The Camera API provides the ability to take a photo with the camera or choose an existing one from the photo album.",
       "versions": [
-        "8.2.6"
+        "8.2.7"
       ]
     },
     {
@@ -3218,6 +3245,54 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-loro-dev-json-patch-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/json-patch",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/json-patch",
+      "description": "Standalone Loro JSON Patch state engine, diff/apply/compact, dual codecs, and optional LoroDoc bridge.",
+      "versions": [
+        "0.2.0-next.8"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-loro-repo-client-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/loro-repo-client",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-client",
+      "description": "Slim Loro Repo TypeScript client built on @loro-dev/json-patch and monotonic txId causality.",
+      "versions": [
+        "0.2.0-next.8"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-loro-repo-engine-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/loro-repo-engine",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-engine",
+      "description": "The loro-repo engine, prebuilt as a Node-API addon. Source is not public (D3).",
+      "versions": [
+        "0.2.0-next.8"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-loro-repo-engine-darwin-arm64-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/loro-repo-engine-darwin-arm64",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-engine-darwin-arm64",
+      "description": "Prebuilt loro-repo engine for darwin-arm64.",
+      "versions": [
+        "0.2.0-next.8"
+      ]
+    },
+    {
       "id": "pkg-loro-dev-roost-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -3482,6 +3557,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-msgpack-msgpack-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@msgpack/msgpack",
+      "license": "ISC",
+      "homepage": "https://msgpack.org/",
+      "author": "The MessagePack community",
+      "description": "MessagePack for ECMA-262/JavaScript/TypeScript",
+      "versions": [
+        "3.1.3"
+      ]
+    },
+    {
       "id": "pkg-napi-rs-canvas-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -3554,19 +3642,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Audited & minimal JS implementation of elliptic curve cryptography",
       "versions": [
         "2.4.0"
-      ]
-    },
-    {
-      "id": "pkg-noble-ed25519-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@noble/ed25519",
-      "license": "MIT",
-      "homepage": "https://paulmillr.com/noble/",
-      "author": "Paul Miller",
-      "description": "Fastest 5KB JS implementation of ed25519 EDDSA signatures compliant with RFC8032, FIPS 186-5 & ZIP215",
-      "versions": [
-        "3.2.0"
       ]
     },
     {
@@ -3719,8 +3794,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/openai/codex#readme",
       "description": "Codex CLI is a coding agent from OpenAI that runs locally on your computer.",
       "versions": [
-        "0.172.0",
-        "0.172.0-darwin-arm64"
+        "0.174.0",
+        "0.174.0-darwin-arm64"
       ]
     },
     {

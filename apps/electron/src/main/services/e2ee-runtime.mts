@@ -342,6 +342,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
     }
     /** A key round or ledger ingest succeeded: the native engine keyring reinstalls. */
     readonly onVerifiedChange?: (workspaceId: string) => void
+    /** Ledger ingest recorded an upgrade-required halt: hold the native engine keyring. */
+    readonly onUpgradeHalt?: (workspaceId: string) => void
   }) {
     const serial = yield* Semaphore.make(1)
     const verifiedChange =
@@ -2345,6 +2347,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             readonly requestIdHex?: string
           }) =>
             Effect.gen(function* () {
+              const stopped = (yield* verified.upgradeRequired()) ?? upgradeRequiredAt
+              if (stopped !== undefined) return yield* fail('upgrade-required')
               const targetMachineDeviceId = yield* Effect.fromResult(
                 Bytes.deviceId(unhex(input.targetMachineDeviceIdHex))
               )
@@ -2916,43 +2920,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             entry.signForkClaimResolution(input)
           )
         ),
-      prepareForkClaimResolutionRpc: (
-        workspaceId: string,
-        input: {
-          readonly targetMachineId: string
-          readonly targetMachineDeviceIdHex: string
-          readonly conflictSignerDeviceIdHex: string
-          readonly conflictPosition: number
-          readonly localHeadHex: string
-          readonly claimedHeadHex: string
-          readonly requestIdHex?: string
-          readonly timeoutMs?: number
-        }
-      ) =>
-        run(
-          Effect.flatMap(openWorkspace(workspaceId), (entry) =>
-            Effect.gen(function* () {
-              const requestIdHex =
-                input.requestIdHex ?? hex(crypto.getRandomValues(new Uint8Array(16)))
-              const { envelopeHex } = yield* entry.signForkClaimResolution({
-                ...input,
-                requestIdHex
-              })
-              const featureInput: import('@lody/shared/e2ee-rpc').E2eeFeatureInput = {
-                requestId: requestIdHex,
-                request: {
-                  workspaceId,
-                  machineId: input.targetMachineId,
-                  method: 'machine/resolve-fork-claim',
-                  params: { envelopeHex },
-                  ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {})
-                }
-              }
-              const prepared = yield* entry.rpc.prepareFeature(featureInput)
-              return { prepared, input: featureInput, envelopeHex }
-            })
-          )
-        ),
       acceptFeatureRpcResponse: (
         workspaceId: string,
         input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput,
@@ -3095,7 +3062,12 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             return entry && !entry.isClosing() ? entry.ingest(page) : Effect.fail(fail('closed'))
           })
         ).pipe(
-          verifiedChange(workspaceId),
+          Effect.tap((result) =>
+            Effect.sync(() => {
+              if (result.upgradeRequiredAt !== undefined) options.onUpgradeHalt?.(workspaceId)
+              else options.onVerifiedChange?.(workspaceId)
+            })
+          ),
           Effect.onError((cause) =>
             cause.reasons.every(
               (reason) =>

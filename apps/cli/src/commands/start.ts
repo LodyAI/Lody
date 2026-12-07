@@ -15,7 +15,10 @@ import {
   pauseMachineTurnsForUpdate,
   resumeMachineTurns,
 } from '@/session/machine-turn-admission';
-import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
+import {
+  closeLoginShellApplicationLegacy,
+  warmupLoginShellEnvLegacy,
+} from '@/agent/login-shell-env';
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { randomUUID } from 'node:crypto';
@@ -688,9 +691,13 @@ async function startAgentService(
     manager: managedRuntimeManager,
     logger,
   });
+  // Warm the login-shell env in the background for standalone CLI launches so
+  // the first new session does not stall on `$SHELL -ilc` (no-op when Electron
+  // already injected the login-shell environment).
+  warmupLoginShellEnvLegacy();
+  let managedRuntimeShutdownRequested = false;
+  let managedRuntimeStartup: Promise<void> = Promise.resolve();
   try {
-    await managedRuntimeManager.prepareCache();
-    await managedRuntimeUpdates.start();
     fleet = new LodyFleet({
       logger,
       builtinAgentConfigCliTypes,
@@ -711,7 +718,20 @@ async function startAgentService(
       onFatalAuthFailure: (error) => triggerFatalAuthShutdown?.(error),
       onProcessLifecycleAction: (action) => triggerProcessLifecycleAction?.(action),
     });
+    // Run managed-runtime cache pruning and update checks concurrently instead
+    // of blocking local socket binding and workspace bootstrap.
+    managedRuntimeStartup = managedRuntimeManager
+      .prepareCache()
+      .then(async () => {
+        if (managedRuntimeShutdownRequested) return;
+        await managedRuntimeUpdates.start();
+      })
+      .catch((error: unknown) => {
+        logger.warn(`Managed runtime startup maintenance failed: ${formatErrorMessage(error)}`);
+      });
   } catch (error) {
+    managedRuntimeShutdownRequested = true;
+    await managedRuntimeStartup;
     await managedRuntimeUpdates.shutdown();
     await cloudPort.dispose();
     throw error;
@@ -744,7 +764,11 @@ async function startAgentService(
     const failures: unknown[] = [];
     for (const stop of [
       () => startupTimeSync?.stop(),
-      () => managedRuntimeUpdates.shutdown(),
+      async () => {
+        managedRuntimeShutdownRequested = true;
+        await managedRuntimeStartup;
+        await managedRuntimeUpdates.shutdown();
+      },
       () => fleet.shutdown(),
       closeLoginShellApplicationLegacy,
     ]) {

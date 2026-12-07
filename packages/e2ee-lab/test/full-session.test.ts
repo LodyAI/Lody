@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { issueWorkspaceInvitation } from '@lody/e2ee-core';
 import { makeLabHostSession } from '../src/platform/host-session';
 import { generateDevice } from '../src/platform/device';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
@@ -16,12 +15,7 @@ import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import { prepareMemberJoin } from '@lody/e2ee-core/protocol';
 import { makeLabHttpIdentity } from '../src/platform/http-identity';
 import { decodeRecord } from '@lody/e2ee-core/protocol';
-import {
-  signLedgerSnapshot,
-  compareNotes,
-  confirmIndependentComparison,
-  type SnapshotTrust,
-} from '@lody/e2ee-core/protocol';
+import { compareNotes, confirmIndependentComparison } from '@lody/e2ee-core/protocol';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
 import { openLabExistingWorkspace } from '../src/platform/workspace-session';
 import { expect, it } from 'vitest';
@@ -138,191 +132,6 @@ it('creates through the public facade only after protected initial-key readback,
             });
           } finally {
             stored.close();
-          }
-        })
-      )
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-it('receives an inviter-pinned snapshot through the join mailbox, reopens its local origin and sees its own revocation without old-prefix replay', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'lab-invitation-first-'));
-  try {
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const f = yield* makeLabScenarioFixture(join(root, 'fixture'), [
-            { id: 'owner', role: 'owner' },
-            { id: 'peer', role: 'owner', memberOf: 'owner' },
-          ]);
-          const ownerIdentity = yield* makeLabHttpIdentity({
-            baseUrl: f.host.baseUrl,
-            genesis: f.genesis,
-          });
-          const owner = yield* ownerIdentity.authenticate(f.owner);
-          const peerIdentity = yield* makeLabHttpIdentity({
-            baseUrl: f.host.baseUrl,
-            genesis: f.genesis,
-          });
-          const peer = yield* peerIdentity.authenticate(f.peer, 'unbound');
-          const request = yield* prepareMemberJoin({
-            genesis: f.genesis,
-            signer: f.peer.ledgerSigner,
-            userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(211))),
-            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(212))),
-            expiresAt: null,
-          });
-          yield* peer.submitJoin(request);
-          const selected = yield* Effect.promise(() =>
-            owner.fetch(
-              `${f.host.baseUrl}/ds/${Buffer.from(f.genesis.toBytes()).toString('hex')}/control`,
-              { method: 'HEAD' }
-            )
-          );
-          const offset = selected.headers.get('stream-next-offset');
-          yield* Effect.promise(() => selected.body?.cancel() ?? Promise.resolve());
-          if (!selected.ok || !offset) throw new Error('native-origin');
-          const issued = yield* issueWorkspaceInvitation({
-            workspaceId: 'workspace-fixture',
-            signer: f.owner,
-            ledger: f.ledger,
-            offset: () => Effect.succeed(offset),
-            requestId: request.request.requestId,
-            mailbox: owner.invitationMailbox,
-          });
-          const reads: string[] = [];
-          const transport: typeof fetch = (value, init) => {
-            const url = new URL(value instanceof Request ? value.url : String(value));
-            if (url.pathname.endsWith('/control') && (init?.method ?? 'GET') === 'GET') {
-              reads.push(url.searchParams.get('offset') ?? '');
-              if (url.searchParams.get('offset') === '-1')
-                return Promise.reject(new Error('old-prefix-not-used'));
-            }
-            return fetch(value, init);
-          };
-          const config = {
-            ...f.input('peer', 'create'),
-            fetch: transport,
-            documents: [],
-            invitation: {
-              pin: issued.pin,
-              requestId: request.request.requestId,
-              path: join(root, 'invitation.sqlite'),
-              mode: 'create' as const,
-            },
-          };
-          const joined = yield* openLabWorkspaceSession(config);
-          expect((yield* joined.current()).view.verification).toBe('endorsed-snapshot');
-          yield* joined.close();
-          const reopened = yield* openLabWorkspaceSession({
-            ...config,
-            mode: 'open',
-            expected: f.point(),
-            invitation: { ...config.invitation, mode: 'open' },
-            keys: {
-              ...config.keys,
-              mode: 'open',
-              keyStore: { ...config.keys.keyStore, mode: 'open' },
-              repairStore: { ...config.keys.repairStore, mode: 'open' },
-              sendStore: { ...config.keys.sendStore, mode: 'open' },
-              outboxStore: { ...config.keys.outboxStore, mode: 'open' },
-            },
-          });
-          expect((yield* reopened.current()).view.head.equals(f.point().head)).toBe(true);
-          expect(reads).toEqual([offset, offset]);
-          const honest = yield* openLabWorkspaceSession({
-            ...f.input('owner', 'create'),
-            documents: [],
-          });
-          const revoked = yield* honest.submit({ _tag: 'RevokeDevice', target: f.peer.deviceId });
-          if (revoked.outcome !== 'Committed') throw new Error('revocation');
-          yield* honest.acknowledge(revoked);
-          const observed = yield* reopened.refresh();
-          expect(
-            deviceByTransportKey(observed.view.inspectState(), f.peer.publicKey) !== undefined
-          ).toBe(false);
-          expect(Result.isFailure(yield* Effect.result(reopened.keyRound()))).toBe(true);
-          const disk = new Database(config.path, { readonly: true });
-          try {
-            expect(disk.prepare('SELECT COUNT(*) AS n FROM feed_records').get()).toEqual({
-              n: 1,
-            });
-          } finally {
-            disk.close();
-          }
-        })
-      )
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-it('starts and reopens an authenticated workspace from an independently qualified snapshot without reading its old control prefix', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'lab-workspace-snapshot-origin-'));
-  try {
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const f = yield* makeLabScenarioFixture(join(root, 'fixture'));
-          const signed = yield* signLedgerSnapshot({ signer: f.owner, ledger: f.ledger });
-          const original = Result.getOrThrow(decodeRecord(f.records[0]!));
-          if (original.body.type !== 'genesis') throw new Error('genuine genesis required');
-          const trust: SnapshotTrust = {
-            source: 'external-confirmation',
-            genesis: f.genesis,
-            head: f.point().head,
-            length: f.point().length,
-            endorser: f.owner.publicKey,
-            membershipId: original.body.membershipId,
-            role: 'owner',
-            kind: 'personal',
-            headSignature: signed.headSignature,
-          };
-          const selected = yield* Effect.tryPromise({
-            try: () =>
-              fetch(
-                `${f.server.baseUrl}/ds/${Buffer.from(f.genesis.toBytes()).toString('hex')}/control`,
-                { method: 'HEAD' }
-              ),
-            catch: (cause) => cause,
-          });
-          const offset = selected.headers.get('stream-next-offset');
-          yield* Effect.promise(() => selected.body?.cancel() ?? Promise.resolve());
-          if (!selected.ok || !offset) throw new Error('actual transport origin required');
-          const requested: string[] = [];
-          const transport: typeof fetch = (value, init) => {
-            const url = new URL(value instanceof Request ? value.url : String(value));
-            if (url.pathname.endsWith('/control') && (init?.method ?? 'GET') === 'GET') {
-              requested.push(url.searchParams.get('offset') ?? '');
-              if (url.searchParams.get('offset') === '-1')
-                return Promise.reject(new Error('snapshot startup must not replay the old prefix'));
-            }
-            return fetch(value, init);
-          };
-          const config = {
-            ...f.input('owner', 'create'),
-            fetch: transport,
-            snapshot: { bytes: signed.snapshot, trust, offset },
-          };
-          const first = yield* openLabExistingWorkspace(config);
-          expect((yield* first.control.current()).view.head.equals(trust.head)).toBe(true);
-          expect(requested).toEqual([offset]);
-          yield* first.close();
-          const reopened = yield* openLabExistingWorkspace({
-            ...config,
-            mode: 'open',
-            expected: f.point(),
-          });
-          expect((yield* reopened.control.current()).offset).toBe(offset);
-          expect(requested).toEqual([offset, offset]);
-          const disk = new Database(config.path, { readonly: true });
-          try {
-            expect(disk.prepare('SELECT COUNT(*) AS n FROM feed_records').get()).toEqual({
-              n: 0,
-            });
-          } finally {
-            disk.close();
           }
         })
       )

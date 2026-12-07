@@ -141,8 +141,10 @@ export function p384SignatureToDer(signature: Uint8Array): Uint8Array<ArrayBuffe
   return out;
 }
 
+const trySubtle = () => globalThis.crypto?.subtle;
+
 const subtle = () => {
-  const value = globalThis.crypto?.subtle;
+  const value = trySubtle();
   if (!value) throw new NativeSignatureError({ code: 'native-unavailable' });
   return value;
 };
@@ -197,19 +199,24 @@ export function verifyP384(
   signature: unknown
 ): Effect.Effect<void, ValidationError | NativeSignatureError> {
   return Effect.suspend(() => {
-    if (!p384PublicKeyValid(publicKey))
+    if (!(publicKey instanceof Uint8Array))
+      return Effect.fail(new ValidationError({ code: 'invalid-key' }));
+    const key = new Uint8Array(publicKey);
+    const native = trySubtle();
+    const keyHex = native ? hexOf(key) : undefined;
+    const cachedHit = keyHex !== undefined && getVerifyKeyCache(native!).has(keyHex);
+    if (!cachedHit && !p384PublicKeyValid(key))
       return Effect.fail(new ValidationError({ code: 'invalid-key' }));
     if (!p384SignatureValid(signature))
       return Effect.fail(new ValidationError({ code: 'bad-signature' }));
-    const key = new Uint8Array(publicKey as Uint8Array);
     const sig = new Uint8Array(signature as Uint8Array);
     const data = new Uint8Array(message);
     return Effect.uninterruptible(
       Effect.tryPromise({
         try: async () => {
-          const native = subtle();
-          const imported = await native.importKey('raw', key, ECDSA_P384, false, ['verify']);
-          if ((await native.verify(ECDSA_SHA384, imported, sig, data)) !== true)
+          const subtleApi = subtle();
+          const imported = await cachedVerifyKey(subtleApi, key, keyHex);
+          if ((await subtleApi.verify(ECDSA_SHA384, imported, sig, data)) !== true)
             throw new ValidationError({ code: 'bad-signature' });
         },
         catch: nativeFailure,
@@ -282,25 +289,41 @@ export function verifyDeviceSignature(
 }
 
 const DEVICE_VERIFY_KEY_CACHE_LIMIT = 256;
-const deviceVerifyKeys = new Map<string, Promise<CryptoKey>>();
+const verifyKeyCachesBySubtle = new WeakMap<SubtleCrypto, Map<string, Promise<CryptoKey>>>();
 const hexOf = (bytes: Uint8Array) =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
-/** One validated, imported WebCrypto verify key per device P-384 key, most recent last. */
-function deviceVerifyKey(publicKey: Uint8Array): Promise<CryptoKey> {
-  const id = hexOf(publicKey);
-  const cached = deviceVerifyKeys.get(id);
+
+function getVerifyKeyCache(native: SubtleCrypto): Map<string, Promise<CryptoKey>> {
+  let cache = verifyKeyCachesBySubtle.get(native);
+  if (!cache) {
+    cache = new Map();
+    verifyKeyCachesBySubtle.set(native, cache);
+  }
+  return cache;
+}
+
+/** One validated, imported WebCrypto verify key per P-384 public key, most recent last. */
+function cachedVerifyKey(
+  native: SubtleCrypto,
+  publicKey: Uint8Array,
+  precomputedHex?: string
+): Promise<CryptoKey> {
+  const cache = getVerifyKeyCache(native);
+  const id = precomputedHex ?? hexOf(publicKey);
+  const cached = cache.get(id);
   if (cached) {
-    deviceVerifyKeys.delete(id);
-    deviceVerifyKeys.set(id, cached);
+    cache.delete(id);
+    cache.set(id, cached);
     return cached;
   }
-  const imported = subtle().importKey('raw', new Uint8Array(publicKey), ECDSA_P384, false, [
+  const imported = native.importKey('raw', new Uint8Array(publicKey), ECDSA_P384, false, [
     'verify',
   ]);
-  if (deviceVerifyKeys.size === DEVICE_VERIFY_KEY_CACHE_LIMIT)
-    deviceVerifyKeys.delete(deviceVerifyKeys.keys().next().value!);
-  deviceVerifyKeys.set(id, imported);
-  imported.catch(() => deviceVerifyKeys.delete(id));
+  if (cache.size === DEVICE_VERIFY_KEY_CACHE_LIMIT) cache.delete(cache.keys().next().value!);
+  cache.set(id, imported);
+  imported.catch(() => {
+    if (cache.get(id) === imported) cache.delete(id);
+  });
   return imported;
 }
 
@@ -325,13 +348,19 @@ export function verifyDeviceSignatureEffect(
   return Effect.suspend(() => {
     if (!key || !data || !p384SignatureValid(sig))
       return Effect.fail(new ValidationError({ code: 'bad-signature' }));
-    if (!deviceVerifyKeys.has(hexOf(key)) && !p384PublicKeyValid(key))
+    const native = trySubtle();
+    const keyHex = native ? hexOf(key) : undefined;
+    if (
+      !(keyHex !== undefined && getVerifyKeyCache(native!).has(keyHex)) &&
+      !p384PublicKeyValid(key)
+    )
       return Effect.fail(new ValidationError({ code: 'invalid-key' }));
     return Effect.uninterruptible(
       Effect.tryPromise({
         try: async () => {
-          const imported = await deviceVerifyKey(key);
-          if ((await subtle().verify(ECDSA_SHA384, imported, sig!, data)) !== true)
+          const subtleApi = subtle();
+          const imported = await cachedVerifyKey(subtleApi, key, keyHex);
+          if ((await subtleApi.verify(ECDSA_SHA384, imported, sig!, data)) !== true)
             throw new ValidationError({ code: 'bad-signature' });
         },
         catch: nativeFailure,

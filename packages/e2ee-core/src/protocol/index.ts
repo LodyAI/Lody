@@ -22,9 +22,7 @@ export {
   type ValidationErrorCode,
 } from '../internal/foundation/errors';
 export { decodeCbor, encodeCbor, type CborValue } from '../internal/foundation/cbor';
-export { verifySignature, verifyContentSignature } from '../internal/foundation/signature';
-/** Whether strict Ed25519 verification runs in WebAssembly in this isolate (false: the pure-JS fallback is in use); for host diagnostics. */
-export { ed25519WasmActive } from '../internal/foundation/ed25519-wasm';
+export { verifyContentSignature } from '../internal/foundation/signature';
 /** Whether fixed X-Wing HPKE runs in WebAssembly in this isolate (false: unavailable, private-key operations fail closed); for host diagnostics. */
 export {
   isWebAssemblyCryptoAvailable,
@@ -53,11 +51,6 @@ export {
   type DeviceKeySet,
 } from '../internal/crypto/device-keys';
 export { makeDeviceKeySigner, type DeviceKeySigner } from '../internal/crypto/device-signer';
-export {
-  signVerified,
-  nativeDeviceSigner,
-  type DeviceSigner,
-} from '../internal/foundation/signing';
 
 export {
   deviceCredentialBindingBytes,
@@ -202,10 +195,9 @@ export {
 export {
   authenticateEpochEnvelope,
   authenticateEpochEnvelopeSignature,
-  prepareEpochEnvelope,
-  openEpochEnvelope,
   type EpochEnvelopeContext,
-} from '../internal/keys/envelope';
+} from '../internal/keys/envelope-auth';
+export { prepareEpochEnvelope, openEpochEnvelope } from '../internal/keys/envelope';
 export {
   EpochStagingError,
   ownEpochStagedGroup,
@@ -216,7 +208,7 @@ export {
   getCommittedEpochStagingKey,
   type EpochStagedGroup,
   type EpochStagedGroupKey,
-} from '../internal/keys/staging';
+} from '../internal/keys/staging-core';
 export {
   mailboxDigest,
   slotId,

@@ -719,6 +719,7 @@ export type MobileConversationItem = {
   orderKey?: string | null;
   /** The conversation's own message and read times; the Status view derives unread from them. */
   lastMessageAt?: number | null;
+  unreadMessageAt?: number | null;
   lastReadAt?: number | null;
   /** Status view state (specs/sidebar-status-view.md). */
   snoozedUntil?: number | null;

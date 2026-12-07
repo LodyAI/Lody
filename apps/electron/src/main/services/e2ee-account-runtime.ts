@@ -21,7 +21,11 @@ import type { makeDesktopE2eeRuntimeHost } from './e2ee-runtime.mjs'
 import { getIpcServiceDeps } from '../ipc/ipc-service-deps'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mjs'
-import { detachNativeWorkspace, refreshNativeWorkspace } from './native-encrypted-workspaces'
+import {
+  detachNativeWorkspace,
+  refreshNativeWorkspace,
+  setNativeWorkspaceHalted
+} from './native-encrypted-workspaces'
 
 // Lazy application boundary. Plain workspaces never create a Scope or touch custody.
 // Locking: a directory turn holds one shared account permit, then only its identity
@@ -567,6 +571,7 @@ function runAccountOperation<A>(
                   custody,
                   bootstrap,
                   onVerifiedChange: refreshNativeWorkspace,
+                  onUpgradeHalt: (workspaceId) => setNativeWorkspaceHalted(workspaceId, true),
                   ...(iroh
                     ? {
                         iroh: {
@@ -828,13 +833,31 @@ export async function desktopE2eeCloudClient(): Promise<{
                   sessionToken: async (signal) => {
                     if (signal?.aborted || !isOwnerAccountActive())
                       throw new Error('e2ee_account_mismatch')
-                    const token = await getIpcServiceDeps().authService.getSessionToken(
+                    const response = await getIpcServiceDeps().authService.convexToken(
                       undefined,
                       signal
                     )
                     if (signal?.aborted || !isOwnerAccountActive())
                       throw new Error('e2ee_account_mismatch')
-                    return token
+                    if (!response || typeof response !== 'object') return null
+                    if (
+                      'data' in response &&
+                      response.data &&
+                      typeof response.data === 'object' &&
+                      'token' in response.data &&
+                      typeof response.data.token === 'string' &&
+                      response.data.token.length > 0
+                    ) {
+                      return response.data.token
+                    }
+                    if (
+                      'token' in response &&
+                      typeof response.token === 'string' &&
+                      response.token.length > 0
+                    ) {
+                      return response.token
+                    }
+                    return null
                   }
                 }
               }

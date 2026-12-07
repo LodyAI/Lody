@@ -7,6 +7,7 @@ import { text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { SessionLimitNotice } from './session-limit-notice';
+import { preloadSessionDetail } from '@/components/session-detail-code';
 import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
 import { prepareFirstComposerInput } from '../../plugins/composer-before-send';
 import { pluginLandingDraftAtom, pluginAttachmentFile } from '../../plugins/workspace-drafts';
@@ -667,6 +668,7 @@ import {
   buildSidebarOpenerRowResolver,
   getEffectiveSessionActivitySummary,
   getLatestPullRequestInfo,
+  resolveSidebarLogicalParentRowId,
 } from '@/components/sessions/session-list-rows';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { getLocalProjectVisibilityKey as buildLocalProjectKey } from '@/lib/visible-local-project-index';
@@ -1173,6 +1175,7 @@ function WorkspaceChatLanding({
   const visibleSessions = visibleActiveSessions;
   const liveSessionStatuses = useMemo(() => {
     const next = new Map<string, SessionStatus>();
+    if (!isMobile) return next;
     for (const session of visibleAllActiveSessions) {
       const status = findFreshSessionPresenceState(
         presenceStates,
@@ -1184,7 +1187,7 @@ function WorkspaceChatLanding({
       }
     }
     return next;
-  }, [presenceNowMs, presenceStates, visibleAllActiveSessions]);
+  }, [isMobile, presenceNowMs, presenceStates, visibleAllActiveSessions]);
   // Best-effort count of sessions this user has already created (active +
   // archived), used to derive `session_number`/`is_first_session_ever` for the
   // activation anchor (spec §3.1). Client-side CRDT visibility is not an
@@ -1706,19 +1709,26 @@ function WorkspaceChatLanding({
   machinesRef.current = machines;
   const selectedLocalProjectMachineId = selectedLocalProject?.machineId ?? null;
   const activeLocalProjectId = selectedLocalProject?.localProjectId ?? null;
-  // A new conversation starts from its target project's defaults. Branch and
-  // worktree are not part of the project's identity, so they are left out.
+  const defaultMcpMachineId =
+    contextType === 'local'
+      ? (selectedLocalProjectMachineId ?? selectedMachineId ?? selectedAgent?.machineId ?? null)
+      : (selectedMachineId ?? selectedAgent?.machineId ?? null);
+  // A new conversation starts from its target project's or machine's defaults.
+  // Branch and worktree are not part of the project's identity, so they are left out.
   const mcpSelection = useSessionMcpSelection(undefined, {
     disabled: submitting,
     defaultsTarget:
       contextType === 'local' && activeLocalProjectId
         ? {
             project: { kind: 'local', localProjectId: activeLocalProjectId },
-            machineId: selectedLocalProjectMachineId,
+            machineId: defaultMcpMachineId,
           }
         : contextType === 'github' && selectedRepo
-          ? { project: { kind: 'github', repoFullName: selectedRepo, branch: '' } }
-          : { project: null },
+          ? {
+              project: { kind: 'github', repoFullName: selectedRepo, branch: '' },
+              machineId: defaultMcpMachineId,
+            }
+          : { project: null, machineId: defaultMcpMachineId },
   });
   const hasWorkspaceRuntime = Boolean(runtime);
   const canUseSelectedLocalProjectDesktopControl = useMemo(
@@ -3439,7 +3449,8 @@ function WorkspaceChatLanding({
           if (s.phase === 'running') {
             unsubscribeCliState?.();
             unsubscribeCliState = null;
-            scheduleRetry();
+            // CLI is already running; retry immediately instead of sleeping 1,000ms.
+            void attemptLoad();
           }
         });
       };
@@ -4163,8 +4174,10 @@ function WorkspaceChatLanding({
 
       const dispatchStartedAtMs = getPerformanceNowMs();
       void requestSessionDispatch(sessionId, historyEntry.id, {
+        entry: historyEntry,
         inputConfig,
         machineId: selectedAgent.machineId,
+        receiptPersisted: true,
       }).catch((dispatchError: unknown) => {
         const errorMessage =
           dispatchError instanceof Error ? dispatchError.message : String(dispatchError);
@@ -5182,7 +5195,14 @@ function WorkspaceChatLanding({
   const mobileSheetSelectedCloudMachine = mobileProjectSelectedMachineId
     ? (cloudMachinesById.get(mobileProjectSelectedMachineId) ?? null)
     : null;
+  // Warm the SessionDetail chunk as soon as the landing mounts so submitting
+  // the first prompt does not hit a blank Suspense boundary.
+  useEffect(() => {
+    void preloadSessionDetail().catch(() => {});
+  }, []);
+
   const mobileProjectMachines = useMemo(() => {
+    if (!viewportIsMobile) return [];
     const onlineIds = new Set(mobileSheetOnlineMachines.map((machine) => machine.id));
     const localMachineIds = new Set(
       [...visibleLocalProjectMap.values()].map((entry) => entry.machineId)
@@ -5229,40 +5249,47 @@ function WorkspaceChatLanding({
     onlineMachineResources,
     realOnlineMachineIds,
     t,
+    viewportIsMobile,
     visibleLocalProjectMap,
     wakingCloudMachineIds,
   ]);
   const mobileProjectFolders = useMemo(
     () =>
-      [...visibleLocalProjectMap.values()].map((entry) => ({
-        machineId: entry.machineId,
-        localProjectId: entry.project.id,
-        name: entry.project.name,
-        rootPath: entry.project.rootPath,
-        lastUsedAt: mobileSheetRecency.byProject.get(entry.key) ?? entry.project.lastOpenedAtMs,
-      })),
-    [mobileSheetRecency.byProject, visibleLocalProjectMap]
+      viewportIsMobile
+        ? [...visibleLocalProjectMap.values()].map((entry) => ({
+            machineId: entry.machineId,
+            localProjectId: entry.project.id,
+            name: entry.project.name,
+            rootPath: entry.project.rootPath,
+            lastUsedAt: mobileSheetRecency.byProject.get(entry.key) ?? entry.project.lastOpenedAtMs,
+          }))
+        : [],
+    [mobileSheetRecency.byProject, viewportIsMobile, visibleLocalProjectMap]
   );
   const mobileProjectRepos = useMemo(
     () =>
-      [...(repositories ?? [])].map((repository) => ({
-        fullName: repository.fullName,
-        description: repository.description ?? undefined,
-        lastUsedAt: mobileSheetRecency.byRepo.get(repository.fullName),
-      })),
-    [mobileSheetRecency.byRepo, repositories]
+      viewportIsMobile
+        ? [...(repositories ?? [])].map((repository) => ({
+            fullName: repository.fullName,
+            description: repository.description ?? undefined,
+            lastUsedAt: mobileSheetRecency.byRepo.get(repository.fullName),
+          }))
+        : [],
+    [mobileSheetRecency.byRepo, repositories, viewportIsMobile]
   );
   const mobileProjectGroups = useMemo(
     () =>
-      desktopProjectGroupOptions.map((group) => ({
-        projectId: group.projectId,
-        name: group.name,
-        memberCount: group.memberCount,
-        availability: group.availability,
-        disabledReason: group.disabledReason,
-        lastUsedAt: group.lastUsedAt,
-      })),
-    [desktopProjectGroupOptions]
+      viewportIsMobile
+        ? desktopProjectGroupOptions.map((group) => ({
+            projectId: group.projectId,
+            name: group.name,
+            memberCount: group.memberCount,
+            availability: group.availability,
+            disabledReason: group.disabledReason,
+            lastUsedAt: group.lastUsedAt,
+          }))
+        : [],
+    [desktopProjectGroupOptions, viewportIsMobile]
   );
 
   useLayoutEffect(() => {
@@ -5640,6 +5667,7 @@ function WorkspaceChatLanding({
     ? t('bot.startHeading', 'Start your Lody Bot')
     : headings[Math.floor(getServerNow() / 86_400_000) % headings.length];
   const mobileHomeMachines = useMemo<MobileHomeMachine[]>(() => {
+    if (!isMobile) return [];
     return Array.from(machines.entries())
       .map(([machineId, machine]) => ({
         id: machineId,
@@ -5653,7 +5681,7 @@ function WorkspaceChatLanding({
         }
         return left.name.localeCompare(right.name);
       });
-  }, [accessByMachineId, onlineMachineIds, machines, showProjectSharing]);
+  }, [accessByMachineId, isMobile, onlineMachineIds, machines, showProjectSharing]);
   /* The mobile-home machine pill bar was dropped — rows now group by
      machine via sticky section headings, so we just hand the full list
      of online / known machines straight through. No filter state, no
@@ -5686,13 +5714,14 @@ function WorkspaceChatLanding({
   );
   const localProjectSessionCounts = useMemo(() => {
     const counts = new Map<string, number>();
+    if (!isMobile) return counts;
     for (const session of visibleSessions) {
       const key = getSessionLocalProjectKey(session);
       if (!key) continue;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     return counts;
-  }, [visibleSessions]);
+  }, [isMobile, visibleSessions]);
   /* Per-local-project aggregates that drive the trailing slot on the
      mobile home row: the freshest message timestamp across the project's
      sessions (semantic age label) and the count of sessions with
@@ -5700,6 +5729,7 @@ function WorkspaceChatLanding({
   const localProjectActivity = useMemo(() => {
     const latest = new Map<string, number>();
     const unread = new Map<string, number>();
+    if (!isMobile) return { latest, unread };
     for (const session of visibleSessions) {
       const key = getSessionLocalProjectKey(session);
       if (!key) continue;
@@ -5711,8 +5741,9 @@ function WorkspaceChatLanding({
       }
     }
     return { latest, unread };
-  }, [visibleSessions]);
+  }, [isMobile, visibleSessions]);
   const mobileHomeLocalProjects = useMemo<MobileHomeLocalProject[]>(() => {
+    if (!isMobile) return [];
     const availableProjects = Array.from(visibleLocalProjectMap.values()).map((entry) => {
       const latestMessageAt = localProjectActivity.latest.get(entry.key) ?? null;
       return { entry, latestMessageAt, removalState: null };
@@ -5763,6 +5794,7 @@ function WorkspaceChatLanding({
       }));
   }, [
     accessByMachineId,
+    isMobile,
     localProjectActivity,
     localProjectSessionCounts,
     machines,
@@ -5774,17 +5806,19 @@ function WorkspaceChatLanding({
   ]);
   const githubRepositorySessionCounts = useMemo(() => {
     const counts = new Map<string, number>();
+    if (!isMobile) return counts;
     for (const session of visibleSessions) {
       const repoFullName = getSessionGitHubRepoFullName(session);
       if (!repoFullName) continue;
       counts.set(repoFullName, (counts.get(repoFullName) ?? 0) + 1);
     }
     return counts;
-  }, [visibleSessions]);
+  }, [isMobile, visibleSessions]);
   const githubRepositoryLatestMessageAt = mobileSheetRecency.byRepo;
   /* Unread-session count per repository drives the row's trailing badge. */
   const githubRepositoryUnreadCount = useMemo(() => {
     const unread = new Map<string, number>();
+    if (!isMobile) return unread;
     for (const session of visibleSessions) {
       const repoFullName = getSessionGitHubRepoFullName(session);
       if (!repoFullName) continue;
@@ -5792,8 +5826,9 @@ function WorkspaceChatLanding({
       unread.set(repoFullName, (unread.get(repoFullName) ?? 0) + 1);
     }
     return unread;
-  }, [visibleSessions]);
+  }, [isMobile, visibleSessions]);
   const mobileHomeGitHubRepositories = useMemo<MobileHomeGitHubRepository[]>(() => {
+    if (!isMobile) return [];
     /* Flat list sorted newest-first by latest message; repos with no
        chats fall to the end, alphabetical by `owner/name`. Owner
        avatars come from `getGitHubOwnerAvatarUrl` (CORS-fetchable so
@@ -5828,10 +5863,12 @@ function WorkspaceChatLanding({
     githubRepositoryLatestMessageAt,
     githubRepositorySessionCounts,
     githubRepositoryUnreadCount,
+    isMobile,
     repositories,
   ]);
 
   const mobileHomeRecentLocalProjects = useMemo<MobileHomeRecentLocalProject[]>(() => {
+    if (!isMobile) return [];
     return Array.from(visibleLocalProjectMap.values())
       .filter((entry) => mobileSheetRecency.byProject.has(entry.key))
       .sort((left, right) =>
@@ -5845,7 +5882,7 @@ function WorkspaceChatLanding({
         machineName: machines.get(entry.machineId)?.name,
         latestActivityAt: mobileSheetRecency.byProject.get(entry.key) ?? null,
       }));
-  }, [machines, mobileSheetRecency, visibleLocalProjectMap]);
+  }, [isMobile, machines, mobileSheetRecency, visibleLocalProjectMap]);
 
   /* "最近常用" strip for the GitHub tab — up to 5 repos with the
      freshest chat activity. Sources from the same flat list the tab
@@ -5959,8 +5996,8 @@ function WorkspaceChatLanding({
     return map;
   }, [activeOrganization?.members, chatScope]);
   const mobileChildSessionsByParent = useMemo(
-    () => buildChildSessionsByParent(visibleAllActiveSessions),
-    [visibleAllActiveSessions]
+    () => (isMobile ? buildChildSessionsByParent(visibleAllActiveSessions) : new Map()),
+    [isMobile, visibleAllActiveSessions]
   );
   /* Precise opener id -> the LIST ROW to nest under. Needs the full active list
      (child Tabs included), because a Tab that called `lody_session_create` has
@@ -5968,8 +6005,8 @@ function WorkspaceChatLanding({
      Same resolver the desktop sidebar lists use — see
      `sessions/session-list-rows.ts`. */
   const mobileOpenerRowResolver = useMemo(
-    () => buildSidebarOpenerRowResolver(visibleAllActiveSessions),
-    [visibleAllActiveSessions]
+    () => (isMobile ? buildSidebarOpenerRowResolver(visibleAllActiveSessions) : () => null),
+    [isMobile, visibleAllActiveSessions]
   );
 
   /* Mobile home Chat tab — every non-archived conversation across the
@@ -5980,6 +6017,7 @@ function WorkspaceChatLanding({
      level (so the predicate reads from the same field accessors the
      grouping logic uses). Cap at 200. */
   const mobileHomeChats = useMemo<MobileConversationItem[]>(() => {
+    if (!isMobile) return [];
     /* `sessionListAtom` and `archivedSessionListAtom` live in
        different jotai atoms (see `atoms/doc-meta.ts`) — the active
        list excludes archived items and vice versa. Pick the right
@@ -6093,11 +6131,7 @@ function WorkspaceChatLanding({
              merged: the precise opener drives navigation, the row id drives
              nesting. See `lib/session-opened-by-tree.ts`. */
           openedBySessionId: session.openedBySessionId ?? null,
-          openedByRowSessionId:
-            session.openedByRootSessionId ??
-            mobileOpenerRowResolver(session.openedBySessionId) ??
-            session.openedBySessionId ??
-            null,
+          openedByRowSessionId: resolveSidebarLogicalParentRowId(session, mobileOpenerRowResolver),
           projectKey,
           projectLabel,
           projectAvatarUrl,
@@ -6145,6 +6179,7 @@ function WorkspaceChatLanding({
     chatExcludedRunning,
     chatScope,
     chatViewMode,
+    isMobile,
     myAccountId,
     mobileChildSessionsByParent,
     mobileOpenerRowResolver,
@@ -6165,7 +6200,7 @@ function WorkspaceChatLanding({
 
   /** Pinned rows My Tasks hid, by pin section, as the desktop Pinned area counts them. */
   const mobileScopeHiddenCounts = useMemo(() => {
-    if (chatScope !== 'my' || mobileHomeShowArchived) return undefined;
+    if (!isMobile || chatScope !== 'my' || mobileHomeShowArchived) return undefined;
     const counts: Record<string, number> = {};
     for (const session of visibleSessions) {
       if (!session.isPinned || isSessionInMyScope(session, myAccountId)) continue;
@@ -6173,13 +6208,14 @@ function WorkspaceChatLanding({
       counts[key] = (counts[key] ?? 0) + 1;
     }
     return Object.keys(counts).length > 0 ? counts : undefined;
-  }, [chatScope, mobileHomeShowArchived, myAccountId, visibleSessions]);
+  }, [chatScope, isMobile, mobileHomeShowArchived, myAccountId, visibleSessions]);
 
   /* Pill bar config for the Chat tab. Multi-select pills model state
      as EXCLUDED sets: `selectedIds = (allOptionIds − excluded)` and
      `defaultIds = allOptionIds`, so the "filter applied" dot appears
      exactly when the user has opted any option out. */
   const chatFilterPills = useMemo<FilterPill[]>(() => {
+    if (!isMobile) return [];
     const allRunning = ['working', 'waiting', 'idle', 'offline'] as const;
     const allPr = ['open', 'draft', 'merged', 'closed', 'no-pr'] as const;
     const machineOptions = mobileHomeMachines.map((machine) => ({
@@ -6377,6 +6413,7 @@ function WorkspaceChatLanding({
     chatExcludedRepos,
     chatExcludedRunning,
     chatScope,
+    isMobile,
     myAccountId,
     chatViewMode,
     mobileHomeMachines,
@@ -6454,7 +6491,9 @@ function WorkspaceChatLanding({
   }, [selectedMobileHomeTab, showMobileInbox]);
   const mobileInboxItems = useMemo<MobileInboxItem[]>(
     () =>
-      (inboxRows ?? [])
+      !isMobile
+        ? []
+        : (inboxRows ?? [])
         .filter(
           (item) =>
             item.kind !== 'sharing_review' ||
@@ -6524,6 +6563,7 @@ function WorkspaceChatLanding({
         }),
     [
       inboxRows,
+      isMobile,
       sharingReviewState.privateMachineCount,
       sharingReviewState.privateProjectCount,
       sharingReviewState.actionTarget,
@@ -7060,11 +7100,7 @@ function WorkspaceChatLanding({
              id for nesting. An opener outside this project simply leaves the
              created Session as a top-level row (the tree's orphan fallback). */
           openedBySessionId: session.openedBySessionId ?? null,
-          openedByRowSessionId:
-            session.openedByRootSessionId ??
-            mobileOpenerRowResolver(session.openedBySessionId) ??
-            session.openedBySessionId ??
-            null,
+          openedByRowSessionId: resolveSidebarLogicalParentRowId(session, mobileOpenerRowResolver),
           projectAvatarUrl,
           isWorktree: kind === 'local' && session.isWorktree === true,
           /* Owner avatar — see the home Chat-tab builder for rationale.
@@ -7479,86 +7515,89 @@ function WorkspaceChatLanding({
       </>
     ) : null;
 
-  const mobileProjectChoices = getMobileProjectOptions({
-    folders: mobileProjectFolders,
-    repositories: mobileProjectRepos,
-    groups: mobileProjectGroups,
-    machineId: mobileProjectSelectedMachineId,
-    query: '',
-  });
-  const mobileInlineProjects = [
-    {
-      value: 'none',
-      label: t('chat.mobileNewChat.noProject', 'No project selected'),
-      icon: <CircleSlash2 {...stylex.props(landingStyles.glyph16)} />,
-      selection: { kind: 'none' } as UnifiedProjectSelection,
-    },
-    ...mobileProjectChoices.map((option) => ({
-      ...option,
-      searchText: `${option.label} ${option.description ?? ''}`,
-      disabled: Boolean(option.disabledReason),
-      icon:
-        option.selection.kind === 'group' ? (
-          <Folders {...stylex.props(landingStyles.glyph16)} />
-        ) : option.selection.kind === 'local' ? (
-          <FolderOpen {...stylex.props(landingStyles.glyph16)} />
-        ) : (
-          <GitHubOwnerAvatarIcon repoFullName={option.selection.repoFullName} />
-        ),
-    })),
-    {
-      value: '__add_local__',
-      icon: <FolderPlus {...stylex.props(landingStyles.glyph16)} />,
-      label: t('chat.contextSwitch.addProject', 'Add a folder'),
-      selection: null,
-    },
-    {
-      value: '__connect_github__',
-      icon: <ArrowUpRight {...stylex.props(landingStyles.glyph16)} />,
-      label: t('repos.connectMore', 'Connect more GitHub projects'),
-      selection: null,
-    },
-  ];
-  const mobileInlineProjectValue =
-    desktopProjectSelection.kind === 'group'
-      ? `group:${desktopProjectSelection.projectId}`
-      : desktopProjectSelection.kind === 'local'
-        ? `local:${desktopProjectSelection.machineId}:${desktopProjectSelection.localProjectId}`
-        : desktopProjectSelection.kind === 'github'
-          ? `github:${desktopProjectSelection.repoFullName}`
-          : 'none';
-  const mobileInlineValue = (icon: ReactNode, value: string) => (
-    <span {...stylex.props(landingStyles.inlineValue)}>
-      <span {...stylex.props(landingStyles.inlineIcon)}>{icon}</span>
-      <span {...stylex.props(landingStyles.inlineValueText)}>{value}</span>
-      <ChevronsUpDown {...stylex.props(landingStyles.inlineChevron)} aria-hidden="true" />
-    </span>
-  );
-  const mobileProjectIcon =
-    desktopProjectSelection.kind === 'group' ? (
-      <Folders {...stylex.props(landingStyles.glyph16)} />
-    ) : desktopProjectSelection.kind === 'local' ? (
-      <FolderOpen {...stylex.props(landingStyles.glyph16)} />
-    ) : desktopProjectSelection.kind === 'github' ? (
-      <GitHubOwnerAvatarIcon repoFullName={desktopProjectSelection.repoFullName} />
-    ) : (
-      <CircleSlash2 {...stylex.props(landingStyles.glyph16)} />
-    );
-  const mobileLocalGitProject =
-    contextType === 'local' && !!selectedLocalProject && activeLocalGitState?.git === true;
-  const mobileBranchVisible = mobileLocalGitProject || (contextType === 'github' && !!selectedRepo);
-  const mobileBranchLabel = resolveMobileNewChatBranchLabel({
-    contextType,
-    currentBranch: activeLocalGitState?.git ? activeLocalGitState.currentBranch : null,
-    selectedBranch: currentBranch,
-    useWorktree: effectiveWorkdirMode === 'worktree',
-    labels: {
-      local: t('chat.branchLocal'),
-      remote: t('chat.branchRemote'),
-      placeholder: t('chat.branchPlaceholder', 'Branch'),
-    },
-  });
-  const mobileNewChatSheetContentProps: MobileNewChatSheetContentProps = {
+  const mobileNewChatSheetContentProps: MobileNewChatSheetContentProps | null = viewportIsMobile
+    ? (() => {
+        const mobileProjectChoices = getMobileProjectOptions({
+          folders: mobileProjectFolders,
+          repositories: mobileProjectRepos,
+          groups: mobileProjectGroups,
+          machineId: mobileProjectSelectedMachineId,
+          query: '',
+        });
+        const mobileInlineProjects = [
+          {
+            value: 'none',
+            label: t('chat.mobileNewChat.noProject', 'No project selected'),
+            icon: <CircleSlash2 {...stylex.props(landingStyles.glyph16)} />,
+            selection: { kind: 'none' } as UnifiedProjectSelection,
+          },
+          ...mobileProjectChoices.map((option) => ({
+            ...option,
+            searchText: `${option.label} ${option.description ?? ''}`,
+            disabled: Boolean(option.disabledReason),
+            icon:
+              option.selection.kind === 'group' ? (
+                <Folders {...stylex.props(landingStyles.glyph16)} />
+              ) : option.selection.kind === 'local' ? (
+                <FolderOpen {...stylex.props(landingStyles.glyph16)} />
+              ) : (
+                <GitHubOwnerAvatarIcon repoFullName={option.selection.repoFullName} />
+              ),
+          })),
+          {
+            value: '__add_local__',
+            icon: <FolderPlus {...stylex.props(landingStyles.glyph16)} />,
+            label: t('chat.contextSwitch.addProject', 'Add a folder'),
+            selection: null,
+          },
+          {
+            value: '__connect_github__',
+            icon: <ArrowUpRight {...stylex.props(landingStyles.glyph16)} />,
+            label: t('repos.connectMore', 'Connect more GitHub projects'),
+            selection: null,
+          },
+        ];
+        const mobileInlineProjectValue =
+          desktopProjectSelection.kind === 'group'
+            ? `group:${desktopProjectSelection.projectId}`
+            : desktopProjectSelection.kind === 'local'
+              ? `local:${desktopProjectSelection.machineId}:${desktopProjectSelection.localProjectId}`
+              : desktopProjectSelection.kind === 'github'
+                ? `github:${desktopProjectSelection.repoFullName}`
+                : 'none';
+        const mobileInlineValue = (icon: ReactNode, value: string) => (
+          <span {...stylex.props(landingStyles.inlineValue)}>
+            <span {...stylex.props(landingStyles.inlineIcon)}>{icon}</span>
+            <span {...stylex.props(landingStyles.inlineValueText)}>{value}</span>
+            <ChevronsUpDown {...stylex.props(landingStyles.inlineChevron)} aria-hidden="true" />
+          </span>
+        );
+        const mobileProjectIcon =
+          desktopProjectSelection.kind === 'group' ? (
+            <Folders {...stylex.props(landingStyles.glyph16)} />
+          ) : desktopProjectSelection.kind === 'local' ? (
+            <FolderOpen {...stylex.props(landingStyles.glyph16)} />
+          ) : desktopProjectSelection.kind === 'github' ? (
+            <GitHubOwnerAvatarIcon repoFullName={desktopProjectSelection.repoFullName} />
+          ) : (
+            <CircleSlash2 {...stylex.props(landingStyles.glyph16)} />
+          );
+        const mobileLocalGitProject =
+          contextType === 'local' && !!selectedLocalProject && activeLocalGitState?.git === true;
+        const mobileBranchVisible =
+          mobileLocalGitProject || (contextType === 'github' && !!selectedRepo);
+        const mobileBranchLabel = resolveMobileNewChatBranchLabel({
+          contextType,
+          currentBranch: activeLocalGitState?.git ? activeLocalGitState.currentBranch : null,
+          selectedBranch: currentBranch,
+          useWorktree: effectiveWorkdirMode === 'worktree',
+          labels: {
+            local: t('chat.branchLocal'),
+            remote: t('chat.branchRemote'),
+            placeholder: t('chat.branchPlaceholder', 'Branch'),
+          },
+        });
+        const mobileNewChatSheetContentProps: MobileNewChatSheetContentProps = {
     labels: {
       title: t('chat.mobileNewChat.title', '新建对话'),
       backAriaLabel: t('common.back', 'Back'),
@@ -7786,19 +7825,24 @@ function WorkspaceChatLanding({
     ),
   };
 
-  const mobileNewChatSheetNode = (
-    <MobileNewChatSheet
-      open={mobileNewChatOpen}
-      onOpenChange={(open) => {
-        setMobileNewChatOpen(open);
-        if (!open) {
-          setMobileCreatedSessionId(null);
-          setRestoreMobileProject(false);
-        }
-      }}
-      {...mobileNewChatSheetContentProps}
-    />
-  );
+        return mobileNewChatSheetContentProps;
+      })()
+    : null;
+
+  const mobileNewChatSheetNode =
+    isMobile && mobileNewChatSheetContentProps ? (
+      <MobileNewChatSheet
+        open={mobileNewChatOpen}
+        onOpenChange={(open) => {
+          setMobileNewChatOpen(open);
+          if (!open) {
+            setMobileCreatedSessionId(null);
+            setRestoreMobileProject(false);
+          }
+        }}
+        {...mobileNewChatSheetContentProps}
+      />
+    ) : null;
 
   if (isMobile && mobileProjectContext) {
     return (
@@ -8311,7 +8355,7 @@ function WorkspaceChatLanding({
 
   return (
     <>
-      {embeddedMobile ? (
+      {embeddedMobile && mobileNewChatSheetContentProps ? (
         <MobileNewChatSheet
           {...mobileNewChatSheetContentProps}
           open

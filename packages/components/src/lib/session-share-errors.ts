@@ -95,6 +95,9 @@ export function sessionShareErrorMessage(
         case 'Share attachment unavailable':
           reason = 'attachment';
           break;
+        case 'e2ee_upgrade-required':
+          reason = 'upgradeRequired';
+          break;
         case 'Invalid share history':
         case 'Invalid share JSON':
         case 'Share JSON exceeds depth limit':
@@ -252,6 +255,11 @@ export function sessionShareErrorMessage(
       return t(
         'sharing.error.revoke',
         'Could not confirm whether sharing was stopped. Reopen sharing to check its status before trying again.'
+      );
+    case 'upgradeRequired':
+      return t(
+        'sharing.error.upgradeRequired',
+        'This encrypted workspace requires a newer version of Lody before sharing can continue. Update Lody and try again.'
       );
     default:
       return t(

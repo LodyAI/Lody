@@ -530,6 +530,7 @@ export function useSessionShareManagement(
     };
     const admitSource = async () => {
       await value.source.runtime.waitForContentAdmission?.(lifetime.current!.signal);
+      await value.source.runtime.admitSend?.();
       assertSource();
     };
     await admitSource();

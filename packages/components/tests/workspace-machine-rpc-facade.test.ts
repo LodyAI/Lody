@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   type MachineId,
+  type MachineProtocolCapabilities,
   type McpServerId,
   type SessionId,
   type WorkspaceId,
@@ -13,7 +14,10 @@ import {
 } from '@lody/shared/local-machine-rpc';
 import { isE2eeFeatureMethod } from '@lody/shared/e2ee-rpc';
 import { encryptedRemoteEditAndResendAvailable } from '../src/lib/encrypted-machine-controls';
-import { createWorkspaceMachineRpcFacade } from '../src/providers/workspace-machine-rpc-facade';
+import {
+  createWorkspaceMachineRpcFacade,
+  type WorkspaceMachineRpcFacadeDeps,
+} from '../src/providers/workspace-machine-rpc-facade';
 import { CodeCollabSessionFileProvider } from '../src/lib/code-collab-session-file-provider';
 import { mintPreviewControlProof } from '../src/lib/preview-control-api';
 import { installCloudHttpPort } from '../src/lib/cloud-http-port';
@@ -24,6 +28,10 @@ const workspaceId = 'workspace-1' as WorkspaceId;
 const localMachineId = 'machine-local' as MachineId;
 const remoteMachineId = 'machine-remote' as MachineId;
 const sessionId = 'session-1' as SessionId;
+const cloudTargetRouter: WorkspaceMachineRpcFacadeDeps['targetRouter'] = {
+  getPlaneForMachine: () => 'cloud',
+  resolvePlaneForMachine: async () => 'cloud',
+};
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -49,7 +57,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
         getPlaneForMachine: () => 'local',
         resolvePlaneForMachine: async () => 'local',
       },
-      getMachineProtocolCapabilities: async () =>
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> =>
         version === undefined ? {} : { e2eeRoostHistory: version },
       getMachineRpcClient: async () => {
         throw new Error('unexpected plaintext RPC');
@@ -72,7 +80,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
           };
         if (request.method !== 'session/history-write') throw new Error('unexpected method');
         expect(request.params.payload.entry).toEqual(entry);
-        ids.push(options!.requestId);
+        ids.push(options!.requestId!);
         return {
           ok: true,
           result: {
@@ -144,6 +152,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
       protectedContent: true,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
       targetRouter: {
         getPlaneForMachine: () => 'local',
         resolvePlaneForMachine: async () => 'local',
@@ -192,6 +201,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
       protectedContent: true,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
       targetRouter: {
         getPlaneForMachine: () => 'local',
         resolvePlaneForMachine: async () => 'local',
@@ -479,6 +489,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
   it('requires fileDownload capability before requesting paid download bytes', async () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
+      targetRouter: cloudTargetRouter,
       getMachineProtocolCapabilities: async () => ({}),
       getMachineRpcClient: async () => {
         throw new Error('Old daemon must not receive a download request');
@@ -496,6 +507,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
   it('requires localAttachmentDownload support before sending a local reference to an older daemon', async () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
+      targetRouter: cloudTargetRouter,
       getMachineProtocolCapabilities: async () => ({ fileDownload: 1 }),
       getMachineRpcClient: async () => {
         throw new Error('Local references must not become path downloads on an old daemon');
@@ -579,6 +591,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
   it('negotiates relative-link discovery without downgrading to an ordinary preview', async () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
+      targetRouter: cloudTargetRouter,
       getMachineProtocolCapabilities: async () => ({}),
       getMachineRpcClient: async () => {
         throw new Error('Must not read an ambiguous path on an old daemon');
@@ -604,6 +617,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     });
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
+      targetRouter: cloudTargetRouter,
       getMachineProtocolCapabilities: async () => {
         throw new Error('Daemon offline');
       },
@@ -620,7 +634,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     ).toEqual(result);
   });
 
-  it.each([undefined, {}, { previewControl: 0 }])(
+  it.each<MachineProtocolCapabilities | undefined>([undefined, {}, { previewControl: 0 }])(
     'rejects unsupported remote preview control before handshake or authorization (%j)',
     async (protocolCapabilities) => {
       const facade = createWorkspaceMachineRpcFacade({
@@ -850,6 +864,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     });
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
       targetRouter: {
         getPlaneForMachine: () => 'local',
         resolvePlaneForMachine: async () => 'local',
@@ -1351,6 +1366,8 @@ describe('rpc-secret version selection in the facade', () => {
   const keyType = (key: unknown) => (key as { type: string }).type;
 
   it.each([
+    { caps: { rpcSecretV2: 1 }, hosted: undefined, expected: 'rpc-secret-public-key-v2' },
+    { caps: {}, hosted: undefined, expected: 'rpc-secret-public-key-v1' },
     { caps: { rpcSecretV2: 1 }, hosted: true, expected: 'rpc-secret-public-key-v2' },
     { caps: { rpcSecretV2: 1 }, hosted: false, expected: 'rpc-secret-public-key-v1' },
     { caps: {}, hosted: true, expected: 'rpc-secret-public-key-v1' },
@@ -1374,7 +1391,7 @@ describe('rpc-secret version selection in the facade', () => {
       const facade = createWorkspaceMachineRpcFacade({
         workspaceId,
         getSessionToken: () => 'signed-in-user',
-        hostedBackendAcceptsRpcSecretV2: hosted,
+        ...(hosted !== undefined ? { hostedBackendAcceptsRpcSecretV2: hosted } : {}),
         getMachineProtocolCapabilities: async () => ({
           ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
           rpcSecretV2: 0,
@@ -1450,10 +1467,10 @@ describe('rpc-secret version selection in the facade', () => {
       let machineRecipient: Awaited<ReturnType<typeof createRpcSecretRecipient>> | undefined;
       const facade = createWorkspaceMachineRpcFacade({
         workspaceId,
-        getMachineProtocolCapabilities: async () => ({
+        getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
           sorbetRemoteRpc: 1,
           sorbetCredentials: 2,
-          ...caps,
+          ...('rpcSecretV2' in caps ? { rpcSecretV2: caps.rpcSecretV2 } : {}),
         }),
         targetRouter: {
           getPlaneForMachine: () => 'cloud',
@@ -1576,7 +1593,7 @@ describe('machine bug report client log', () => {
     clientLog,
   };
 
-  it.each([undefined, {}, { bugReportClientLog: 0 }])(
+  it.each<Record<string, number> | undefined>([undefined, {}, { bugReportClientLog: 0 }])(
     'still files the report, without the client log, on an older daemon (%j)',
     async (protocolCapabilities) => {
       const { facade, received } = facadeFor(protocolCapabilities);
@@ -1636,7 +1653,7 @@ describe('local MCP discovery routing', () => {
         },
         requestEncryptedFeature: async (request) => {
           dispatched.push(request);
-          return { ok: true, result };
+          return { ok: true, result } as never;
         },
       });
       const pending = facade.requestLocalSorbetCredentials(
@@ -1676,7 +1693,7 @@ describe('local MCP discovery routing', () => {
       });
       const facade = createWorkspaceMachineRpcFacade({
         workspaceId,
-        getMachineProtocolCapabilities: async () =>
+        getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> =>
           route === 'unsupported' ? {} : { sorbetCredentials: 1 },
         targetRouter: {
           getPlaneForMachine: () => (route === 'cloud' ? 'cloud' : 'local'),
@@ -1900,7 +1917,7 @@ describe('memory provider routing', () => {
   });
 });
 
-it.each([{ operationInbox: 1 }, {}])(
+it.each<MachineProtocolCapabilities>([{ operationInbox: 1 }, {}])(
   'marks UI dispatch as human only for compatible Inbox machines (%j)',
   async (caps) => {
     const received: unknown[] = [];
@@ -2088,7 +2105,7 @@ describe('encrypted file and preview routing', () => {
     };
     const requests: unknown[] = [];
     const facade = (
-      requestEncryptedFeature?: (request: never) => Promise<never>,
+      requestEncryptedFeature?: WorkspaceMachineRpcFacadeDeps['requestEncryptedFeature'],
       capabilities: Record<string, number> = {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         e2eeSessionFork: 1,
@@ -2266,7 +2283,7 @@ describe('encrypted file and preview routing', () => {
     };
     const requests: unknown[] = [];
     const facade = (
-      requestEncryptedFeature?: (request: never) => Promise<never>,
+      requestEncryptedFeature?: WorkspaceMachineRpcFacadeDeps['requestEncryptedFeature'],
       capabilities: Record<string, number> = {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         e2eeSessionEditAndResend: 1,
@@ -2587,7 +2604,12 @@ describe('encrypted remote files from a browser or mobile device', () => {
       getMachineRpcClient: async () => {
         throw new Error('plaintext RPC must stay closed');
       },
-      ...(machine ? { requestEncryptedFeature: machine.requestEncryptedFeature } : {}),
+      ...(machine
+        ? {
+            requestEncryptedFeature:
+              machine.requestEncryptedFeature as WorkspaceMachineRpcFacadeDeps['requestEncryptedFeature'],
+          }
+        : {}),
     });
 
   const providerFor = (facade: ReturnType<typeof encryptedFacade>, role: 'read' | 'write') =>

@@ -26,8 +26,10 @@ export type StatusViewSession = {
   id: string;
   /** Last tie-break in Settled, after activity. */
   title?: string;
-  /** The conversation's own `SessionMeta.lastMessageAt`; drives unread. */
+  /** The conversation's own `SessionMeta.lastMessageAt`; drives activity and legacy unread. */
   lastMessageAt: number | null;
+  /** Optional `SessionMeta.unreadMessageAt`; `null` suppresses unread, `undefined` falls back to `lastMessageAt`. */
+  unreadMessageAt?: number | null;
   /**
    * Latest activity for tiering and ordering. The host may roll contained Tabs
    * up into it and fall back to the creation time. Defaults to `lastMessageAt`.
@@ -40,7 +42,7 @@ export type StatusViewSession = {
   snoozedUntil: number | null;
   settledAt: number | null;
   focusRestoredAt: number | null;
-  /** The row this one nests under: the opener, or the opener Tab's owner. */
+  /** The logical parent row this one nests under (retains JSON field name `openedById` for native parity). */
   openedById: string | null;
   isWorking: boolean;
   isWaitingPermission: boolean;
@@ -71,7 +73,7 @@ export type StatusViewRowTier = 'pinned' | StatusViewTier;
 export type StatusViewRow = {
   id: string;
   tier: StatusViewRowTier;
-  /** Opened-by children rendered under this row. */
+  /** Logical child rows rendered under this row. */
   children: StatusViewRow[];
   /** `max(activityAt, expired snoozedUntil)`. */
   activityAt: number;

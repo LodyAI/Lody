@@ -66,20 +66,7 @@ export function makeEncryptedRpcReceiver(options: {
       frame: opened.frame,
     };
     yield* attempt(() => journal.receive(request));
-    const prior = yield* attempt(() => journal.readResponse(request, 0));
-    let response = prior;
-    if (response) {
-      journal.deletePendingResponse?.(request);
-    }
-    if (!response) {
-      const pending = journal.readPendingResponse?.(request) ?? null;
-      if (pending) {
-        response = yield* attempt(() =>
-          journal.retainResponse(pending.permit, { index: 0, frame: pending.frame })
-        );
-        journal.deletePendingResponse?.(request);
-      }
-    }
+    let response = yield* attempt(() => journal.readResponse(request, 0));
     if (!response) {
       const pendingAckJson = yield* attempt(() => journal.readPendingAck?.(request) ?? null);
       if (pendingAckJson !== null) {
@@ -93,40 +80,22 @@ export function makeEncryptedRpcReceiver(options: {
       }
     }
     if (!response) {
-      const reservationToken =
-        journal.reservePendingSlot !== undefined
-          ? journal.reservePendingSlot(request)
-          : journal.hasPendingAckCapacity?.() !== false
-            ? Symbol('legacy-slot')
-            : null;
-      if (reservationToken === null) return;
-      response = yield* Effect.gen(function* () {
-        yield* options.native.retainIncoming(options.machineId, opened);
-        if (!options.isOpen() || authorization.isCurrent?.() === false) return null;
-        const claim = yield* attempt(() => journal.claim(request));
-        if (claim.state !== 'claimed') return null;
-        yield* mark('journal', opened.args.userTurnId);
-        const ack = yield* Effect.tryPromise({
-          try: () => options.offer(opened.args),
-          catch: (cause) => cause,
-        });
-        yield* Effect.result(
-          attempt(() => journal.retainPendingAck?.(claim.permit, JSON.stringify(ack)))
-        );
-        const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
-        if (Result.isFailure(sealed)) return null;
-        const originalResponse = sealed.success;
-        journal.retainMemoryPendingResponse?.(claim.permit, originalResponse);
-        yield* attempt(() =>
-          journal.retainResponse(claim.permit, { index: 0, frame: originalResponse })
-        );
-        journal.deletePendingResponse?.(request);
-        // ACK remains progress. Never finish the distinct agent-start execution claim here.
-        return originalResponse;
-      }).pipe(
-        Effect.ensuring(Effect.sync(() => journal.releasePendingSlot?.(request, reservationToken)))
+      yield* options.native.retainIncoming(options.machineId, opened);
+      if (!options.isOpen() || authorization.isCurrent?.() === false) return;
+      const claim = yield* attempt(() => journal.claim(request));
+      if (claim.state !== 'claimed') return;
+      yield* mark('journal', opened.args.userTurnId);
+      const ack = yield* Effect.tryPromise({
+        try: () => options.offer(opened.args),
+        catch: (cause) => cause,
+      });
+      yield* attempt(() => journal.retainPendingAck?.(claim.permit, JSON.stringify(ack)));
+      const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
+      if (Result.isFailure(sealed)) return;
+      // ACK remains progress. Never finish the distinct agent-start execution claim here.
+      response = yield* attempt(() =>
+        journal.retainResponse(claim.permit, { index: 0, frame: sealed.success })
       );
-      if (!response) return;
     }
     if (!options.isOpen() || authorization.isCurrent?.() === false) return;
     const saved = response;

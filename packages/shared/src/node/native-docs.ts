@@ -21,7 +21,6 @@ import {
 } from '../native-workspace-meta-ipc';
 import { previewVisualCommentDocSchema } from '../preview-comment-schema';
 import {
-  getNativeNamespaceReceiveHaltEpoch,
   isNativeNamespaceReceiveHalted,
   MIGRATIONS_ROOM,
   nativeLocalImportOptions,
@@ -62,12 +61,21 @@ export function createDocRoom(client: RepoClient, namespace: string, docId: stri
   return pending;
 }
 const declaredRooms = new WeakMap<RepoClient, Map<string, Promise<void>>>();
+const publishedLegacyMarkers = new WeakMap<RepoClient, Set<string>>();
+const legacyMarkerKey = (namespace: string, docId: string, source: string) =>
+  `${namespace}\0${docId}\0${source}`;
 /** After `dropNamespace`, rooms of `namespace` must be declared again. */
 export function forgetDeclaredDocRooms(client: RepoClient, namespace: string) {
   const declared = declaredRooms.get(client);
-  if (!declared) return;
-  for (const key of [...declared.keys()])
-    if (key.startsWith(`${namespace}\0`)) declared.delete(key);
+  if (declared) {
+    for (const key of [...declared.keys()])
+      if (key.startsWith(`${namespace}\0`)) declared.delete(key);
+  }
+  const published = publishedLegacyMarkers.get(client);
+  if (published) {
+    for (const key of [...published])
+      if (key.startsWith(`${namespace}\0`)) published.delete(key);
+  }
 }
 
 /** Remote writes create the containers the Mirror and HistoryWriter would. */
@@ -137,8 +145,16 @@ export async function isLegacyDocPublished(
   docId: string,
   source: string
 ) {
+  const key = legacyMarkerKey(namespace, docId, source);
+  let published = publishedLegacyMarkers.get(client);
+  if (published?.has(key)) return true;
   await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
-  return (await client.flockGet(namespace, MIGRATIONS_ROOM, marker(docId, source))).found;
+  const found = (await client.flockGet(namespace, MIGRATIONS_ROOM, marker(docId, source))).found;
+  if (found) {
+    if (!published) publishedLegacyMarkers.set(client, (published = new Set()));
+    published.add(key);
+  }
+  return found;
 }
 
 /**
@@ -177,6 +193,9 @@ export async function importLegacyDoc(
   await client.flockBatch(namespace, MIGRATIONS_ROOM, [
     { op: 'put', key, value: { publishedAt: Date.now() } },
   ]);
+  let published = publishedLegacyMarkers.get(client);
+  if (!published) publishedLegacyMarkers.set(client, (published = new Set()));
+  published.add(legacyMarkerKey(namespace, docId, source));
   return 'imported';
 }
 
@@ -208,6 +227,7 @@ export async function unpublishLegacyDoc(
   docId: string,
   source: string
 ) {
+  publishedLegacyMarkers.get(client)?.delete(legacyMarkerKey(namespace, docId, source));
   await client.flockBatch(namespace, MIGRATIONS_ROOM, [
     { op: 'delete', key: marker(docId, source) },
   ]);
@@ -317,41 +337,36 @@ export function createNativeRemoteHistoryPort(
   const created = createDocRoom(client, namespace, docId).then(() =>
     syncNativeColdRooms(client, namespace, [room])
   );
-  const assertNotHalted = (startEpoch: number) => {
-    if (
-      isNativeNamespaceReceiveHalted(client, namespace) ||
-      getNativeNamespaceReceiveHaltEpoch(client, namespace) !== startEpoch
-    ) {
+  const assertNotHalted = () => {
+    if (isNativeNamespaceReceiveHalted(client, namespace)) {
       throw new Error('e2ee_upgrade_required');
     }
   };
   const readPathAt = async (path: readonly (string | number)[]) => {
-    const startEpoch = getNativeNamespaceReceiveHaltEpoch(client, namespace);
-    assertNotHalted(startEpoch);
+    assertNotHalted();
     await created;
-    assertNotHalted(startEpoch);
+    assertNotHalted();
     try {
       const read = await client.readDoc(namespace, room, [...path]);
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       return { value: read.value as unknown, roomTxId: read.roomTxId };
     } catch (error) {
       if (!/path not found/.test(String(error))) throw error;
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       const { roomTxId } = await client.readDocListFields(namespace, room, ['history'], {
         start: 0,
         end: 0,
         fields: [],
       });
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       return { value: undefined, roomTxId };
     }
   };
   return {
     async readListFields(start, end, fields) {
-      const startEpoch = getNativeNamespaceReceiveHaltEpoch(client, namespace);
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       await created;
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       const page = await client.readDocListFields(namespace, room, ['history'], {
         start,
         ...(end !== undefined ? { end } : {}),
@@ -370,7 +385,7 @@ export function createNativeRemoteHistoryPort(
           ...(field.omit?.length ? { omit: field.omit.map((path) => [...path]) } : {}),
         })),
       });
-      assertNotHalted(startEpoch);
+      assertNotHalted();
       return { len: page.len, start: page.start, rows: page.rows, roomTxId: page.roomTxId };
     },
     readPathAt,

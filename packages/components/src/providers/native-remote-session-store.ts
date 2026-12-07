@@ -13,7 +13,11 @@ import type { CreateConversationViewFromReaderOptions } from '@/lib/conversation
 import { createRendererRemoteSessionPort } from './native-workspace-meta';
 
 /** Every root but `history`: small, read whole, refreshed when a path below changes. */
-const CONTROL_ROOTS = Object.keys(sessionDocSchema.definition).filter((root) => root !== 'history');
+let controlRoots: readonly string[] | undefined;
+const getControlRoots = (): readonly string[] => {
+  controlRoots ??= Object.keys(sessionDocSchema.definition).filter((root) => root !== 'history');
+  return controlRoots;
+};
 
 const unsupported = (command: string) => async (): Promise<never> => {
   throw new Error(`remote_session_command_unsupported:${command}`);
@@ -35,7 +39,7 @@ export async function createNativeRemoteSessionStore(options: {
   const port = shareObservation(createRendererRemoteSessionPort(workspaceId, roomId));
   const control = createRemoteControlState<SessionDocState & Record<string, unknown>>(
     port,
-    CONTROL_ROOTS,
+    getControlRoots(),
     { session: { id: sessionId } } as SessionDocState & Record<string, unknown>
   );
   try {

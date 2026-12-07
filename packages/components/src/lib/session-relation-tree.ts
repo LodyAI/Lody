@@ -1,4 +1,4 @@
-import type { SessionId, SessionMeta } from '@lody/shared';
+import { resolveSessionLogicalParentId, type SessionId, type SessionMeta } from '@lody/shared';
 
 import {
   buildSessionMetaById,
@@ -47,7 +47,9 @@ export function buildSessionRelationTree(
   if (!currentRowId || !byId.has(currentRowId)) return null;
 
   const parentRowOf = (root: SessionMeta): string | null => {
-    const rowId = resolveSidebarOpenerRowId(root.openedBySessionId, byId);
+    const logicalParentId = resolveSessionLogicalParentId(root);
+    if (!logicalParentId) return null;
+    const rowId = resolveSidebarOpenerRowId(logicalParentId, byId);
     return rowId && byId.has(rowId) ? rowId : null;
   };
 

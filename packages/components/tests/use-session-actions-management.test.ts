@@ -2334,4 +2334,89 @@ describe('useSessionActions', () => {
       },
     });
   });
+
+  it('setSessionParentConversation enforces management guard, catches stale-cache cycles from fresh Repo reads, and persists attach/reparent/detach', async () => {
+    const parentA = existingSession('parent-a' as SessionId);
+    const parentB = existingSession('parent-b' as SessionId);
+    const standalone = existingSession('standalone-1' as SessionId);
+    const unauthorizedSession: SessionMeta = {
+      ...existingSession('foreign-session' as SessionId),
+      machineId: 'machine-foreign' as MachineId,
+      userId: 'other-user',
+    };
+    const all = [parentA, parentB, standalone, unauthorizedSession];
+    const metaRepo = createSessionMetaRepo(all);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    visibilityIndexOverride.current = {
+      machines: new Map(),
+      accessByMachineId: new Map([
+        [
+          'machine-1' as MachineId,
+          {
+            machineId: 'machine-1' as MachineId,
+            ownerUserId: 'synthetic-session-account',
+            sharedWithTeam: false,
+            updatedAt: 1,
+          },
+        ],
+      ]),
+      isLoading: false,
+    };
+    const actions = await renderActions(runtime, {
+      docMetaCacheReady: true,
+      sessionMetaCache: Object.fromEntries(
+        [parentA, parentB, standalone].map((s) => [getSessionRoomId(s.id), s])
+      ),
+    });
+
+    // Unauthorized machine/session is rejected before any Repo write (both as target and as parent).
+    await expect(
+      actions.setSessionParentConversation(unauthorizedSession.id, parentA.id)
+    ).rejects.toThrow();
+    expect(metaRepo.getSession(unauthorizedSession.id)?.parentConversationId).toBeUndefined();
+    await expect(
+      actions.setSessionParentConversation(standalone.id, unauthorizedSession.id)
+    ).rejects.toThrow();
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBeUndefined();
+
+    // Attach standalone under parentA.
+    await actions.setSessionParentConversation(standalone.id, parentA.id);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBe(parentA.id);
+
+    // Even though sessionMetaCacheAtom still has the stale pre-attach snapshot
+    // (where standalone had no parent), fresh Repo ancestor loading catches the cycle.
+    await expect(actions.setSessionParentConversation(parentA.id, standalone.id)).rejects.toThrow(
+      /sub-conversations/i
+    );
+    expect(metaRepo.getSession(parentA.id)?.parentConversationId).toBeUndefined();
+
+    // Reparent to parentB, then detach as standalone (explicit null).
+    await actions.setSessionParentConversation(standalone.id, parentB.id);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBe(parentB.id);
+
+    await actions.setSessionParentConversation(standalone.id, null);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBeNull();
+  });
+
+  it('markSessionUnread lifts unreadMessageAt on quiet Agent-consumed sessions without moving lastMessageAt', async () => {
+    const quietSubtask: SessionMeta = {
+      ...existingSession('quiet-subtask' as SessionId),
+      lastMessageAt: 5_000,
+      unreadMessageAt: null,
+      lastReadAt: 5_000,
+    };
+    const metaRepo = createSessionMetaRepo([quietSubtask]);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    const actions = await renderActions(runtime, {
+      docMetaCacheReady: true,
+      sessionMetaCache: { [getSessionRoomId(quietSubtask.id)]: quietSubtask },
+    });
+
+    await actions.markSessionUnread(quietSubtask.id);
+    expect(metaRepo.getSession(quietSubtask.id)).toMatchObject({
+      lastMessageAt: 5_000,
+      unreadMessageAt: 5_000,
+      lastReadAt: 4_999,
+    });
+  });
 });

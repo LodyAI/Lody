@@ -332,6 +332,22 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
   const setups = useAtomValue(getAllProviderSetupsAtom);
   const mirrorRows = useMachineFlockRows(machineId, { families: ['sorbetStore'] });
   const mirror = useMemo(() => getMachineFlockSorbetStore(mirrorRows), [mirrorRows]);
+  /**
+   * Every Flock write replaces the rows object even when the 'sorbetStore' rows
+   * are untouched, so the mirror is keyed by content: bare identity would restart
+   * the live store read below on every unrelated write.
+   */
+  const mirrorKey = useMemo(
+    () =>
+      [
+        mirror.credentials ? JSON.stringify(mirror.credentials) : '',
+        mirror.providers ? JSON.stringify(mirror.providers) : '',
+        mirror.models ? JSON.stringify(mirror.models) : '',
+      ].join('\0'),
+    [mirror]
+  );
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const stableMirror = useMemo(() => mirror, [mirrorKey]);
   const refreshCapabilities = useRefreshMachineAcpCapabilities();
   // Bumping this after a sign-in or a mutation re-reads both lists.
   const [version, setVersion] = useState(0);
@@ -339,6 +355,9 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
   const catalogEpoch = useRef(0);
   const generation = useRef(0);
   const hostSettingsGeneration = useRef(0);
+  /** Which machine+config the painted store rows belong to: a re-read of the same
+   * target keeps them in flight; blanking is reserved for a real switch. */
+  const paintedTargetKey = useRef<string | null>(null);
 
   const config = useMemo(
     () => configs.filter(isSorbetConfig).sort((a, b) => a.id.localeCompare(b.id))[0],
@@ -425,16 +444,19 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
       models: [] as HarnessState['models'],
     };
     if (isLoading) {
+      paintedTargetKey.current = null;
       harness.applyRemote({ ...empty, mirroredAt: null, status: 'loading' });
       return;
     }
     if (!machine) {
+      paintedTargetKey.current = null;
       harness.applyRemote({ ...empty, mirroredAt: null, status: 'unsupported' });
       return;
     }
     if (access !== 'store') {
       // The machine's own read, for a client that cannot ask it.
-      const mirrored = mirroredStore(mirror);
+      paintedTargetKey.current = null;
+      const mirrored = mirroredStore(stableMirror);
       harness.applyRemote(
         mirrored
           ? { ...mirrored, status: 'mirrored' }
@@ -447,14 +469,20 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
       return;
     }
     if (!target) {
+      paintedTargetKey.current = null;
       harness.applyRemote({ ...empty, mirroredAt: null, status: 'no-agent' });
       return;
     }
     if (!runtime) {
+      paintedTargetKey.current = null;
       harness.applyRemote({ ...empty, mirroredAt: null, status: 'no-runtime' });
       return;
     }
-    harness.applyRemote({ ...empty, mirroredAt: null, status: 'loading' });
+    const targetKey = target.machineId + '\0' + target.configId;
+    if (paintedTargetKey.current !== targetKey) {
+      harness.applyRemote({ ...empty, mirroredAt: null, status: 'loading' });
+    }
+    paintedTargetKey.current = targetKey;
     void (async () => {
       // Keep the related control reads ordered so the surface commits one
       // coherent generation after a machine switch.
@@ -522,7 +550,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
     isLoading,
     version,
     endpointVersion,
-    mirror,
+    stableMirror,
   ]);
 
   const reread = useCallback(() => setVersion((value) => value + 1), []);

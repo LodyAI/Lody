@@ -141,6 +141,9 @@ export type LocalLoroTransportAdapterOptions = {
   cancelTimeout?: (handle: unknown) => void;
 };
 
+const SUBSCRIBE_RETRY_BASE_MS = 200;
+const SUBSCRIBE_RETRY_MAX_MS = 5_000;
+
 export class LocalLoroTransportAdapter implements TransportAdapter {
   private readonly workspaceId: string;
   private readonly peerId: string;
@@ -153,6 +156,9 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
   private readonly statusListeners = new Set<(status: TransportConnectionStatus) => void>();
   private readonly disposers: Array<() => void> = [];
   private requestSeq = 0;
+  private closed = false;
+  private subscribeRetryTimer: unknown | null = null;
+  private subscribeRetryAttempt = 0;
 
   constructor(options: LocalLoroTransportAdapterOptions) {
     this.workspaceId = options.workspaceId;
@@ -184,7 +190,7 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
    * no Meta room). Sent again after every reconnect.
    */
   private subscribeWorkspace(): void {
-    if (!this.connection.isConnected()) return;
+    if (this.closed || !this.connection.isConnected()) return;
     try {
       this.connection.send({
         type: 'subscribe',
@@ -195,7 +201,34 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     } catch {}
   }
 
+  private clearSubscribeRetry(resetBackoff: boolean): void {
+    if (this.subscribeRetryTimer !== null) {
+      this.cancelTimeout(this.subscribeRetryTimer);
+      this.subscribeRetryTimer = null;
+    }
+    if (resetBackoff) {
+      this.subscribeRetryAttempt = 0;
+    }
+  }
+
+  private scheduleSubscribeRetry(): void {
+    if (this.closed || !this.connection.isConnected() || this.subscribeRetryTimer !== null) {
+      return;
+    }
+    const delayMs = Math.min(
+      SUBSCRIBE_RETRY_BASE_MS * 2 ** this.subscribeRetryAttempt,
+      SUBSCRIBE_RETRY_MAX_MS
+    );
+    this.subscribeRetryAttempt += 1;
+    this.subscribeRetryTimer = this.scheduleTimeout(() => {
+      this.subscribeRetryTimer = null;
+      this.subscribeWorkspace();
+    }, delayMs);
+  }
+
   async close(): Promise<void> {
+    this.closed = true;
+    this.clearSubscribeRetry(true);
     for (const state of this.rooms.values()) {
       this.closeRoom(state);
     }
@@ -646,6 +679,12 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       message.type === 'machine-monitor' ||
       message.type === 'prompt-suggestions'
     ) {
+      if (
+        (message.type === 'presence' || message.type === 'prompt-suggestions') &&
+        message.workspaceId === this.workspaceId
+      ) {
+        this.clearSubscribeRetry(true);
+      }
       // Workspace-level ephemeral state is consumed by the runtime layer, not
       // the repo transport; ignore it here.
       return;
@@ -839,6 +878,14 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     const pendingState = message.requestId ? this.findByPendingJoin(message.requestId) : undefined;
     const state = pendingState ?? roomState;
     if (!state) {
+      if (
+        message.code === 'workspace_runtime_unavailable' &&
+        !message.room &&
+        !message.requestId &&
+        !message.terminal
+      ) {
+        this.scheduleSubscribeRetry();
+      }
       return;
     }
     if (message.requestId && state.pendingJoinRequestId === message.requestId) {
@@ -893,6 +940,7 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
 
   private handleConnectionStatus(connected: boolean): void {
     notify(this.statusListeners, this.getStatus());
+    this.clearSubscribeRetry(true);
     if (!connected) {
       for (const state of this.rooms.values()) {
         this.clearJoinAttemptDeadline(state);

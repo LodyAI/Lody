@@ -541,12 +541,12 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
    * same identity; a personal pairing identity never reads as a member join. */
   const joinRuntime = host.capabilities.memberJoin
     ? ({
-        prepareMemberJoin: (supplied) =>
+        prepareMemberJoin: (supplied, options) =>
           run(
             Effect.gen(function* () {
               yield* guard(supplied.workspaceId);
               if (supplied.genesisHash !== genesisHash) return yield* fail('scope-mismatch');
-              const { request } = yield* host.prepareMember(supplied);
+              const { request } = yield* host.prepareMember(supplied, options);
               yield* guard(supplied.workspaceId);
               return request;
             })
@@ -1275,6 +1275,20 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           'governance'
         )
       ),
+    revokeDeviceAndRotate: (id, key) =>
+      run(
+        withSession(id, (session) =>
+          Effect.gen(function* () {
+            if (!/^[0-9a-f]{64}$/.test(key)) return yield* fail('invalid-input');
+            yield* session.revokeDeviceAndRotate(key);
+            return undefined;
+          })
+        )
+      ).then(() => {
+        void run(withSession(id, (session) => installKeys(session, 'distribute'))).catch(
+          (cause: unknown) => report('e2ee-rotation-key-delivery', cause)
+        );
+      }),
     removeMember: (id, membership) =>
       run(
         withSession(id, (session) =>
@@ -1318,6 +1332,8 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     // schedule saved from any host carries its setter's signature.
     signScheduleDeclaration: (id, document, manualRunKey) =>
       run(withSession(id, (session) => session.signScheduleDeclaration(document, manualRunKey))),
+    signForkClaimResolution: (id, input) =>
+      run(withSession(id, (session) => session.signForkClaimResolution(input))),
     /** Owner only, as on desktop: hands ownership to an existing non-guest member and
      * this owner becomes an admin. Core authorizes the signed record again. */
     transferOwnership: (id, membership) =>

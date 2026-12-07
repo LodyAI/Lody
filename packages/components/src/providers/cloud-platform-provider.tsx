@@ -261,7 +261,7 @@ export function CloudPlatformProvider({
             prepareCreation: (request) => native.prepareCreation(request),
             runtime: {
               createMemberInvitation: (input) => native.createMemberInvitation(input),
-              prepareMemberJoin: (offer) => native.prepareMemberJoin(offer),
+              prepareMemberJoin: (offer, options) => native.prepareMemberJoin(offer, options),
               pendingMemberJoin: (workspaceId) => native.pendingMemberJoin(workspaceId),
               memberJoinRequests: (workspaceId) => native.memberJoinRequests(workspaceId),
               approveMemberJoin: (workspaceId, requestId, mode) =>

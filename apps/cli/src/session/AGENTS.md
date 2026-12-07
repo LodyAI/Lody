@@ -2,7 +2,7 @@
 
 `CLAUDE.md` links here; edit this file.
 
-The 1,470-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
+The 1,500-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
 and the isolation of Roost reads alongside authorization, execution, and handover boundaries.
 
 [Docs](README.md); [worktree rules](worktree/AGENTS.md).
@@ -50,7 +50,7 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Never replay late history; recovery is a new send. Use last row per ID; stop no-progress repairs.
 - `hasPendingUserTurnActivation` is the ONLY pending-turn predicate; consumers never compare
   pointers.
-- Stop data: control doc; meta: pointer. Never scan old docs for work or change active presence
+- Cancel data (Stop/interrupt): control doc; meta: pointer (`sessionCancelPolicy` gates durable interrupt). Never scan old docs for work or change active presence
   here (`../lib/loro/session-active-presence.ts`).
 - Bound reconciliation per README (no per-trigger scans/throttles); close
   [dead turns](README.md#dead-turns); ack empty queues only with causal proof.
@@ -88,6 +88,9 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Stale ACP: retry once before any event; retire, retain cleanup, keep the turn. Never retry submitted
   Inbox inputs (human-plus-batch too).
 - Completion publication follows [notification ownership](../lib/notifications/AGENTS.md).
+  `TurnHandle` (`turn-control.ts`) scopes `settleOnCompletion` to the active `turnId`
+  (cleared on `advanceTurn` steer), and `pendingCompletionSettles` bridges the
+  post-release window into atomic completion `setLastMessageAt`.
 - No content: `recordSilentTurnFailure`, not `setDispatchHandled`. Await
   `turnProducedVisibleOutput` before `finalizeTurn`; finalize, advance pointers, fail open.
 - Turn summaries and diff content share CLI-local ACP evidence. Git statistics never populate turn history.

@@ -358,11 +358,27 @@ export interface TurnDiffGcCursor {
   deletedChunks: number;
 }
 
+type MinKnownExpiryState =
+  | { readonly kind: 'unknown' }
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'known'; readonly minExpiresAtMs: number };
+
 export class SqliteTurnDiffStore {
   private readonly db: Database.Database;
   private readonly options: NormalizedOptions;
+  private readonly stmtCache = new Map<string, Database.Statement>();
+  private minKnownExpiry: MinKnownExpiryState = { kind: 'unknown' };
   private closed = false;
   private readonly readOnly: boolean;
+
+  private stmt(sql: string): Database.Statement {
+    let cached = this.stmtCache.get(sql);
+    if (cached === undefined) {
+      cached = this.db.prepare(sql);
+      this.stmtCache.set(sql, cached);
+    }
+    return cached;
+  }
 
   constructor(options: TurnDiffStoreOptions) {
     this.options = normalizeOptions(options);
@@ -393,6 +409,7 @@ export class SqliteTurnDiffStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.stmtCache.clear();
     this.db.close();
   }
 
@@ -400,16 +417,14 @@ export class SqliteTurnDiffStore {
     this.assertWritable();
     this.assertOpen();
     const allocate = this.db.transaction(() => {
-      const row = this.db
-        .prepare(
-          `
-            UPDATE store_counters
-            SET value = value + 1
-            WHERE name = 'head_proof'
-            RETURNING value AS id
-          `
-        )
-        .get() as IdRow | undefined;
+      const row = this.stmt(
+        `
+          UPDATE store_counters
+          SET value = value + 1
+          WHERE name = 'head_proof'
+          RETURNING value AS id
+        `
+      ).get() as IdRow | undefined;
       if (!row || !Number.isSafeInteger(row.id) || row.id <= 0) {
         throw new Error('Failed to allocate a turn-diff head proof token.');
       }
@@ -506,7 +521,7 @@ export class SqliteTurnDiffStore {
 
     const transactionStartedAt = performance.now();
     const commit = this.db.transaction(() => {
-      const turn = this.getOrCreateTurn(
+      const { turn, inserted } = this.getOrCreateTurn(
         input.ownerId,
         input.turnId,
         orderKey,
@@ -514,27 +529,26 @@ export class SqliteTurnDiffStore {
         expiresAtMs
       );
       if (turn.evicted !== 0 || turn.expires_at_ms <= recordedAtMs) {
-        return false;
+        return { inserted, expiresAtMs: turn.expires_at_ms };
       }
       const materializedSnapshots = new Map<string, number>();
       const releasedSnapshotIds = new Set<number>();
       for (const event of preparedEvents) {
-        const existing = this.db
-          .prepare('SELECT id FROM turn_files WHERE turn_id = ? AND path = ?')
-          .get(turn.id, event.path) as IdRow | undefined;
+        const existing = this.stmt('SELECT id FROM turn_files WHERE turn_id = ? AND path = ?').get(
+          turn.id,
+          event.path
+        ) as IdRow | undefined;
         if (existing) continue;
 
         const oldSnapshotId = this.materializeSnapshot(event.oldSnapshot, materializedSnapshots);
         const newSnapshotId = this.materializeSnapshot(event.newSnapshot, materializedSnapshots);
-        this.db
-          .prepare(
-            `
-              INSERT INTO turn_files (
-                turn_id, path, old_snapshot_id, new_snapshot_id, add_count, del_count
-              ) VALUES (?, ?, ?, ?, ?, ?)
-            `
-          )
-          .run(turn.id, event.path, oldSnapshotId, newSnapshotId, event.add, event.del);
+        this.stmt(
+          `
+            INSERT INTO turn_files (
+              turn_id, path, old_snapshot_id, new_snapshot_id, add_count, del_count
+            ) VALUES (?, ?, ?, ?, ?, ?)
+          `
+        ).run(turn.id, event.path, oldSnapshotId, newSnapshotId, event.add, event.del);
         this.changeSnapshotRefCount(oldSnapshotId, 1);
         this.changeSnapshotRefCount(newSnapshotId, 1);
         if (event.newIsCurrent) {
@@ -555,9 +569,18 @@ export class SqliteTurnDiffStore {
         }
       }
       this.deleteUnreferencedSnapshotsAndChunks(releasedSnapshotIds);
-      return true;
+      return { inserted, expiresAtMs: turn.expires_at_ms };
     });
-    commit.immediate();
+    const committed = commit.immediate();
+    if (committed.inserted && this.minKnownExpiry.kind !== 'unknown') {
+      this.minKnownExpiry =
+        this.minKnownExpiry.kind === 'empty'
+          ? { kind: 'known', minExpiresAtMs: committed.expiresAtMs }
+          : {
+              kind: 'known',
+              minExpiresAtMs: Math.min(this.minKnownExpiry.minExpiresAtMs, committed.expiresAtMs),
+            };
+    }
     const transactionMs = performance.now() - transactionStartedAt;
     const files = this.listTurnFiles({
       ownerId: input.ownerId,
@@ -767,10 +790,18 @@ export class SqliteTurnDiffStore {
   shouldRunGc(nowMs: number): boolean {
     if (this.readOnly) return false;
     this.assertOpen();
-    const expired = this.db
-      .prepare('SELECT 1 AS id FROM turns WHERE expires_at_ms <= ? LIMIT 1')
-      .get(nowMs) as IdRow | undefined;
-    return expired !== undefined || this.storageBytes().total > this.options.maxStorageBytes;
+    if (this.minKnownExpiry.kind === 'unknown') {
+      const row = this.stmt('SELECT MIN(expires_at_ms) AS min_exp FROM turns').get() as
+        | { readonly min_exp: number | null }
+        | undefined;
+      this.minKnownExpiry =
+        row?.min_exp === null || row?.min_exp === undefined
+          ? { kind: 'empty' }
+          : { kind: 'known', minExpiresAtMs: row.min_exp };
+    }
+    const hasExpired =
+      this.minKnownExpiry.kind === 'known' && this.minKnownExpiry.minExpiresAtMs <= nowMs;
+    return hasExpired || this.storageBytes().total > this.options.maxStorageBytes;
   }
 
   gc(nowMs: number): TurnDiffGcResult {
@@ -800,14 +831,17 @@ export class SqliteTurnDiffStore {
     this.assertOpen();
     if (cursor.phase === 'expired') {
       const expiredIds = (
-        this.db
-          .prepare('SELECT id FROM turns WHERE expires_at_ms <= ? ORDER BY id ASC LIMIT ?')
-          .all(cursor.nowMs, GC_TURN_BATCH_SIZE) as IdRow[]
+        this.stmt('SELECT id FROM turns WHERE expires_at_ms <= ? ORDER BY id ASC LIMIT ?').all(
+          cursor.nowMs,
+          GC_TURN_BATCH_SIZE
+        ) as IdRow[]
       ).map((row) => row.id);
       if (expiredIds.length === 0) {
+        this.minKnownExpiry = { kind: 'unknown' };
         cursor.phase = cursor.sizeGcTriggered ? 'turns' : 'vacuum';
         return null;
       }
+      this.minKnownExpiry = { kind: 'unknown' };
       this.accumulateDeletedTurns(cursor, expiredIds, 'delete');
       return null;
     }
@@ -1043,27 +1077,23 @@ export class SqliteTurnDiffStore {
     orderKey: string,
     capturedAtMs: number,
     expiresAtMs: number
-  ): TurnIdentity {
-    this.db
-      .prepare(
-        `
-          INSERT INTO turns(owner_id, turn_key, order_key, captured_at_ms, expires_at_ms)
-          VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT(owner_id, turn_key) DO NOTHING
-        `
-      )
-      .run(ownerId, turnKey, orderKey, capturedAtMs, expiresAtMs);
-    const row = this.db
-      .prepare(
-        `
-          SELECT id, captured_at_ms, order_key, expires_at_ms, evicted
-          FROM turns
-          WHERE owner_id = ? AND turn_key = ?
-        `
-      )
-      .get(ownerId, turnKey) as TurnIdentity | undefined;
+  ): { readonly turn: TurnIdentity; readonly inserted: boolean } {
+    const insertResult = this.stmt(
+      `
+        INSERT INTO turns(owner_id, turn_key, order_key, captured_at_ms, expires_at_ms)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(owner_id, turn_key) DO NOTHING
+      `
+    ).run(ownerId, turnKey, orderKey, capturedAtMs, expiresAtMs);
+    const row = this.stmt(
+      `
+        SELECT id, captured_at_ms, order_key, expires_at_ms, evicted
+        FROM turns
+        WHERE owner_id = ? AND turn_key = ?
+      `
+    ).get(ownerId, turnKey) as TurnIdentity | undefined;
     if (!row) throw new Error(`Failed to create turn-diff turn ${turnKey}.`);
-    return row;
+    return { turn: row, inserted: insertResult.changes > 0 };
   }
 
   private prepareSnapshot(
@@ -1085,16 +1115,16 @@ export class SqliteTurnDiffStore {
     const cached = snapshotCache.get(hashKey);
     if (cached) return cached;
 
-    const existing = this.db
-      .prepare('SELECT id, raw_size FROM snapshots WHERE content_hash = ?')
-      .get(contentHash) as SnapshotRow | undefined;
+    const existing = this.stmt('SELECT id, raw_size FROM snapshots WHERE content_hash = ?').get(
+      contentHash
+    ) as SnapshotRow | undefined;
     if (existing) {
       if (existing.raw_size !== bytes.byteLength) {
         throw new Error('SHA-256 snapshot collision detected while storing turn diff.');
       }
-      const count = this.db
-        .prepare('SELECT COUNT(*) AS count FROM snapshot_chunks WHERE snapshot_id = ?')
-        .get(existing.id) as CountRow;
+      const count = this.stmt(
+        'SELECT COUNT(*) AS count FROM snapshot_chunks WHERE snapshot_id = ?'
+      ).get(existing.id) as CountRow;
       metrics.reusedChunks += count.count;
       const prepared: PreparedSnapshot = {
         contentHash,
@@ -1111,6 +1141,7 @@ export class SqliteTurnDiffStore {
     const boundaries = fastCdcV2020(bytes);
     metrics.chunkingMs += performance.now() - chunkingStartedAt;
     const chunks: PreparedChunk[] = [];
+    const lookupChunkStmt = this.stmt('SELECT raw_size FROM chunks WHERE hash = ?');
     for (const boundary of boundaries) {
       const view = bytes.subarray(boundary.offset, boundary.offset + boundary.length);
       const hashStartedAt = performance.now();
@@ -1126,9 +1157,7 @@ export class SqliteTurnDiffStore {
         chunks.push(requestCached);
         continue;
       }
-      const stored = this.db.prepare('SELECT raw_size FROM chunks WHERE hash = ?').get(hash) as
-        | ChunkSizeRow
-        | undefined;
+      const stored = lookupChunkStmt.get(hash) as ChunkSizeRow | undefined;
       if (stored) {
         if (stored.raw_size !== view.byteLength) {
           throw new Error('SHA-256 chunk collision detected while storing turn diff.');
@@ -1182,9 +1211,9 @@ export class SqliteTurnDiffStore {
       return snapshot.existingId;
     }
 
-    const existing = this.db
-      .prepare('SELECT id, raw_size FROM snapshots WHERE content_hash = ?')
-      .get(snapshot.contentHash) as SnapshotRow | undefined;
+    const existing = this.stmt('SELECT id, raw_size FROM snapshots WHERE content_hash = ?').get(
+      snapshot.contentHash
+    ) as SnapshotRow | undefined;
     if (existing) {
       if (existing.raw_size !== snapshot.rawSize) {
         throw new Error('SHA-256 snapshot collision detected during turn-diff commit.');
@@ -1193,35 +1222,32 @@ export class SqliteTurnDiffStore {
       return existing.id;
     }
 
-    const insert = this.db
-      .prepare('INSERT INTO snapshots(content_hash, raw_size, ref_count) VALUES (?, ?, 0)')
-      .run(snapshot.contentHash, snapshot.rawSize);
+    const insert = this.stmt(
+      'INSERT INTO snapshots(content_hash, raw_size, ref_count) VALUES (?, ?, 0)'
+    ).run(snapshot.contentHash, snapshot.rawSize);
     const snapshotId = Number(insert.lastInsertRowid);
+    const insertChunkStmt = this.stmt(
+      `
+        INSERT INTO chunks(hash, codec, raw_size, payload, ref_count)
+        VALUES (?, ?, ?, ?, 0)
+        ON CONFLICT(hash) DO NOTHING
+      `
+    );
+    const insertSnapshotChunkStmt = this.stmt(
+      `
+        INSERT INTO snapshot_chunks(snapshot_id, ordinal, chunk_hash, raw_size)
+        VALUES (?, ?, ?, ?)
+      `
+    );
+    const incChunkRefStmt = this.stmt('UPDATE chunks SET ref_count = ref_count + 1 WHERE hash = ?');
     for (let ordinal = 0; ordinal < snapshot.chunks.length; ordinal += 1) {
       const chunk = snapshot.chunks[ordinal];
       if (!chunk) throw new Error(`Missing prepared chunk ${ordinal}.`);
       if (chunk.payload !== null && chunk.codec !== null) {
-        this.db
-          .prepare(
-            `
-              INSERT INTO chunks(hash, codec, raw_size, payload, ref_count)
-              VALUES (?, ?, ?, ?, 0)
-              ON CONFLICT(hash) DO NOTHING
-            `
-          )
-          .run(chunk.hash, chunk.codec, chunk.rawSize, chunk.payload);
+        insertChunkStmt.run(chunk.hash, chunk.codec, chunk.rawSize, chunk.payload);
       }
-      this.db
-        .prepare(
-          `
-            INSERT INTO snapshot_chunks(snapshot_id, ordinal, chunk_hash, raw_size)
-            VALUES (?, ?, ?, ?)
-          `
-        )
-        .run(snapshotId, ordinal, chunk.hash, chunk.rawSize);
-      const updated = this.db
-        .prepare('UPDATE chunks SET ref_count = ref_count + 1 WHERE hash = ?')
-        .run(chunk.hash);
+      insertSnapshotChunkStmt.run(snapshotId, ordinal, chunk.hash, chunk.rawSize);
+      const updated = incChunkRefStmt.run(chunk.hash);
       if (updated.changes !== 1) {
         throw new Error(`Failed to reference turn-diff chunk ${chunk.hashKey}.`);
       }
@@ -1238,15 +1264,13 @@ export class SqliteTurnDiffStore {
     orderKey: string,
     headProof: number
   ): number | undefined {
-    const previous = this.db
-      .prepare(
-        `
-          SELECT snapshot_id, source_turn_id, updated_order_key, head_proof
-          FROM path_heads
-          WHERE owner_id = ? AND path = ?
-        `
-      )
-      .get(ownerId, workspacePath) as PathHeadRow | undefined;
+    const previous = this.stmt(
+      `
+        SELECT snapshot_id, source_turn_id, updated_order_key, head_proof
+        FROM path_heads
+        WHERE owner_id = ? AND path = ?
+      `
+    ).get(ownerId, workspacePath) as PathHeadRow | undefined;
     if (previous !== undefined && headProof <= previous.head_proof) return undefined;
     const preserveNewerSource =
       previous !== undefined &&
@@ -1438,40 +1462,35 @@ export class SqliteTurnDiffStore {
     const snapshotIds = [...new Set(candidateSnapshotIds)];
     let deletedSnapshots = 0;
     let deletedChunks = 0;
+    const selectUnrefStmt = this.stmt('SELECT id FROM snapshots WHERE id = ? AND ref_count = 0');
+    const selectChunkRefsStmt = this.stmt(
+      `
+        SELECT chunk_hash AS hash, COUNT(*) AS reference_count
+        FROM snapshot_chunks
+        WHERE snapshot_id = ?
+        GROUP BY chunk_hash
+      `
+    );
+    const decChunkRefStmt = this.stmt('UPDATE chunks SET ref_count = ref_count - ? WHERE hash = ?');
+    const deleteSnapshotStmt = this.stmt('DELETE FROM snapshots WHERE id = ? AND ref_count = 0');
+    const deleteChunkStmt = this.stmt('DELETE FROM chunks WHERE hash = ? AND ref_count = 0');
     for (const snapshotId of snapshotIds) {
-      const unreferenced = this.db
-        .prepare('SELECT id FROM snapshots WHERE id = ? AND ref_count = 0')
-        .get(snapshotId) as IdRow | undefined;
+      const unreferenced = selectUnrefStmt.get(snapshotId) as IdRow | undefined;
       if (!unreferenced) continue;
-      const chunkRefs = this.db
-        .prepare(
-          `
-            SELECT chunk_hash AS hash, COUNT(*) AS reference_count
-            FROM snapshot_chunks
-            WHERE snapshot_id = ?
-            GROUP BY chunk_hash
-          `
-        )
-        .all(snapshotId) as ChunkRefCountRow[];
+      const chunkRefs = selectChunkRefsStmt.all(snapshotId) as ChunkRefCountRow[];
       for (const ref of chunkRefs) {
-        const updated = this.db
-          .prepare('UPDATE chunks SET ref_count = ref_count - ? WHERE hash = ?')
-          .run(ref.reference_count, ref.hash);
+        const updated = decChunkRefStmt.run(ref.reference_count, ref.hash);
         if (updated.changes !== 1) {
           throw new Error('Failed to release a turn-diff chunk reference.');
         }
       }
-      const deletedSnapshot = this.db
-        .prepare('DELETE FROM snapshots WHERE id = ? AND ref_count = 0')
-        .run(snapshotId);
+      const deletedSnapshot = deleteSnapshotStmt.run(snapshotId);
       if (deletedSnapshot.changes !== 1) {
         throw new Error(`Failed to delete unreferenced turn-diff snapshot ${snapshotId}.`);
       }
       deletedSnapshots += 1;
       for (const ref of chunkRefs) {
-        deletedChunks += this.db
-          .prepare('DELETE FROM chunks WHERE hash = ? AND ref_count = 0')
-          .run(ref.hash).changes;
+        deletedChunks += deleteChunkStmt.run(ref.hash).changes;
       }
     }
     return { snapshots: deletedSnapshots, chunks: deletedChunks };

@@ -44,6 +44,7 @@ import {
   possessionDigestOf,
   verifyDeviceEvidence,
   signExecutionIntent,
+  signForkClaimResolution,
   verifyDeviceCredentialBinding,
   type LedgerCommand,
   type DeviceIdHex,
@@ -661,7 +662,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           })
         )
       );
-    const updateKeys = () =>
+    const runKeyRotation = (revokeTransportKey?: string) =>
       run(
         serialRound(
           Effect.gen(function* () {
@@ -730,7 +731,19 @@ export const openPersonalSession = Effect.fnUntraced(function* (
                     if (pending.outcome !== 'Committed') return yield* fail('conflict');
                   }
                 }
-                if ((yield* admitted()).inspectState().epoch.rotationRequired) {
+                const state = (yield* admitted()).inspectState();
+                const revokeEntry = revokeTransportKey
+                  ? deviceByTransportKey(state, revokeTransportKey)
+                  : undefined;
+                if (revokeEntry) {
+                  const result = yield* publisher.publishRevokingDevice(revokeEntry.deviceId);
+                  if (result.outcome === 'Conflict')
+                    yield* Effect.ignore(publisher.cleanupStaged());
+                  yield* publisher.acknowledge(result);
+                  if (result.outcome !== 'Committed') return yield* fail('conflict');
+                  return undefined;
+                }
+                if (state.epoch.rotationRequired) {
                   const result = yield* publisher.publish();
                   if (result.outcome === 'Conflict')
                     yield* Effect.ignore(publisher.cleanupStaged());
@@ -743,6 +756,8 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           })
         )
       );
+    const updateKeys = () => runKeyRotation();
+    const revokeDeviceAndRotate = (transportKey: string) => runKeyRotation(transportKey);
     /** Positive evidence only, as on the desktop: 'delivered' when the mailbox holds an
      * envelope for `recipient` at the current epoch, else a public retryable code. A
      * finished key round is not evidence: a refused store or a blocked target also ends. */
@@ -1134,11 +1149,12 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             personalCounts.set(membership, (personalCounts.get(membership) ?? 0) + 1);
           if (device.kind === 'recovery') recoveryMembers.add(membership);
         }
+        const mayRotate =
+          self?.kind === 'personal' && (member?.role === 'owner' || member?.role === 'admin');
         return {
           epoch: state.epoch.number,
           rotationRequired: state.epoch.rotationRequired,
-          mayRotate:
-            self?.kind === 'personal' && (member?.role === 'owner' || member?.role === 'admin'),
+          mayRotate,
           updatePending: Result.isFailure(pending) || pending.success,
           ...(Result.isFailure(pending) ? { recoveryIssue: 'candidate-unavailable' as const } : {}),
           devices: [...state.devices.values()].map((entry) => ({
@@ -1153,6 +1169,12 @@ export const openPersonalSession = Effect.fnUntraced(function* (
               personalCounts.get(toHex(entry.membershipId.toBytes())) === 1,
             machineId: entry.machineId ?? null,
             self: entry.deviceId.equals(selfDeviceId),
+            mayRevokeAndRotate:
+              mayRotate &&
+              entry.kind !== 'recovery' &&
+              !!self &&
+              !entry.deviceId.equals(selfDeviceId) &&
+              entry.membershipId.equals(self.membershipId),
             mayRevoke: Result.isSuccess(
               checkLedgerCommand(view, selfDeviceId, {
                 _tag: 'RevokeDevice',
@@ -1932,6 +1954,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           )
         ),
       updateKeys,
+      revokeDeviceAndRotate,
       recoverHistory: () =>
         run(withKeys((ctx) => Context.get(ctx, InstalledEpochHistory).recover())),
       resumeRotation: () =>
@@ -1995,6 +2018,65 @@ export const openPersonalSession = Effect.fnUntraced(function* (
               ledgerHead: view.head.toBytes(),
               signature,
             });
+          })
+        ),
+      signForkClaimResolution: (input: {
+        readonly targetMachineDeviceIdHex: string;
+        readonly conflictSignerDeviceIdHex: string;
+        readonly conflictPosition: number;
+        readonly localHeadHex: string;
+        readonly claimedHeadHex: string;
+        readonly requestIdHex?: string;
+      }) =>
+        run(
+          Effect.gen(function* () {
+            if ((yield* rawVerified.upgradeRequired()) !== null)
+              return yield* fail('upgrade-required');
+            yield* admitted();
+            const parseHex = (value: string, expectedBytes: number) =>
+              Effect.try({
+                try: () => {
+                  if (
+                    typeof value !== 'string' ||
+                    value.length !== expectedBytes * 2 ||
+                    !/^[0-9a-f]+$/i.test(value)
+                  )
+                    throw new Error('hex');
+                  return fromHex(value);
+                },
+                catch: () => fail('invalid-input'),
+              });
+            const targetMachineDeviceId = yield* Effect.fromResult(
+              Bytes.deviceId(yield* parseHex(input.targetMachineDeviceIdHex, 32))
+            );
+            const conflictSignerDeviceId = yield* Effect.fromResult(
+              Bytes.deviceId(yield* parseHex(input.conflictSignerDeviceIdHex, 32))
+            );
+            const localHead = yield* Effect.fromResult(
+              Bytes.recordHash(yield* parseHex(input.localHeadHex, 32))
+            );
+            const claimedHead = yield* Effect.fromResult(
+              Bytes.recordHash(yield* parseHex(input.claimedHeadHex, 32))
+            );
+            const requestId = yield* Effect.fromResult(
+              Bytes.requestId(
+                input.requestIdHex !== undefined
+                  ? yield* parseHex(input.requestIdHex, 16)
+                  : crypto.getRandomValues(new Uint8Array(16))
+              )
+            );
+            const envelope = yield* signForkClaimResolution({
+              workspaceId: prepared.binding.workspaceId,
+              genesis: prepared.binding.genesis,
+              targetMachineDeviceId,
+              conflictSignerDeviceId,
+              conflictPosition: input.conflictPosition,
+              localHead,
+              claimedHead,
+              requestId,
+              signer: ledgerSigner,
+            });
+            return { envelopeHex: toHex(envelope) };
           })
         ),
       acceptResponse: (

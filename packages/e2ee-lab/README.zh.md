@@ -71,7 +71,7 @@ SIGINT/TERM 先停止接收新工作，再等待真实子进程终止。
 | `./content-session`、`src/platform/flock-session.ts`                     | Loro/Flock 适配，共用文档生命周期及原生状态/游标原子存储                                                 |
 | `./host`、`./http-identity`                                              | 合成 challenge/bearer HTTP、签名 genesis 发现、加入、mailbox 及有界控制/内容传输                         |
 | `./driver`、`./actions`、`./scenarios`                                   | 原生 Effect 放行、有限动作、真实进程崩溃及测量证据                                                       |
-| `./snapshot-cache`、`./reference-model`、`./replay`                      | 重验账本快照字节、独立预期及静态材料比较                                                                 |
+| `./reference-model`、`./replay`                                          | 独立预期及静态材料比较                                                                                   |
 
 receiver 拥有唯一的受保护已安装密钥存储；distributor 和完整会话借用它的
 `installedEpochKeys`，不重复打开存储 owner。原生阶段直接组合 Effect。

@@ -90,6 +90,8 @@ export type SupervisorOptions = {
   fetchRuntimeState: (options: { timeoutMs: number }) => Promise<CliRuntimeState | null>;
   isWorkerAlive?: (options: { timeoutMs: number }) => Promise<boolean>;
   probeIntervalMs?: number;
+  /** Faster probe interval used only while waiting for the first runtime snapshot after launch. */
+  startupProbeIntervalMs?: number;
   probeTimeoutMs?: number;
   probeFailureThreshold?: number;
   minRetryMs?: number;

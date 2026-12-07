@@ -2470,6 +2470,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestCodeCollabOpenAllChangesDiff,
     requestCodeCollabOpenTurnDiff,
     requestCodeCollabInitDirectory,
+    requestCodeCollabSearchFiles,
+    requestCodeCollabListDir,
+    requestCodeCollabCheckPaths,
     requestCodeCollabLspDefinition,
     requestCodeCollabLspReferences,
     requestSessionPreviewCreate,
@@ -4215,6 +4218,23 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
     localDataPlaneConnectionDispose = localConnection.dispose;
 
+    // Subscribe before adding the local transport: connect() immediately sends
+    // `subscribe`, and the daemon's initial presence snapshot can arrive before
+    // `addTransport` resolves.
+    if (getIpcServices() && deps.onPresenceSnapshot) {
+      const presenceStore = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+      localPresenceUnsubscribe = onIpcEvent('loro.event', (message) => {
+        if (message.type !== 'presence') return;
+        if (message.workspaceId !== workspaceId) return;
+        presenceStore.apply(base64ToBytes(message.dataBase64));
+        latestLocalOriginPresenceStates = parseLodyPresenceStates(
+          presenceStore.getAllStates() as Record<string, unknown>,
+          { minimal: protectedContent }
+        );
+        publishMergedPresence();
+      });
+    }
+
     localLoroTransport = new LocalLoroTransportAdapter({
       workspaceId,
       peerId,
@@ -4232,24 +4252,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     // the mux-era member-status side channel is gone by design.
     await repo.addTransport('local', localLoroTransport);
     if (disposePromise) throw new Error('Runtime disposed');
-
-    // Keep local and cloud snapshots independently: the local plane carries
-    // only what the local CLI itself authors and is authoritative for that
-    // instance, while every remote origin reaches us through the cloud replica
-    // alone — see `mergePresenceSnapshots`.
-    if (getIpcServices() && deps.onPresenceSnapshot) {
-      const presenceStore = new EphemeralStore(LODY_PRESENCE_TTL_MS);
-      localPresenceUnsubscribe = onIpcEvent('loro.event', (message) => {
-        if (message.type !== 'presence') return;
-        if (message.workspaceId !== workspaceId) return;
-        presenceStore.apply(base64ToBytes(message.dataBase64));
-        latestLocalOriginPresenceStates = parseLodyPresenceStates(
-          presenceStore.getAllStates() as Record<string, unknown>,
-          { minimal: protectedContent }
-        );
-        publishMergedPresence();
-      });
-    }
 
     transportAttached = true;
     transportReady.resolve();
@@ -7087,6 +7089,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       sendResources,
       requestSessionDispatchTurn,
       requestSessionSteer,
+      requestSessionCancel,
       contentMode: protectedContent ? 'e2ee' : 'plaintext',
       attachmentToken: protectedContent ? deps.e2ee?.attachmentToken : undefined,
       ...(prepareEncryptedDispatch ? { prepareEncryptedDispatch } : {}),
@@ -7170,6 +7173,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     workspaceId,
     contentMode: protectedContent ? 'e2ee' : 'plaintext',
     waitForContentAdmission,
+    ...(protectedContent && deps.e2ee?.admitSend ? { admitSend: deps.e2ee.admitSend } : {}),
     protectedRpcAvailable,
     ...(protectedContent
       ? {
@@ -7337,6 +7341,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestCodeCollabOpenAllChangesDiff,
     requestCodeCollabOpenTurnDiff,
     requestCodeCollabInitDirectory,
+    requestCodeCollabSearchFiles,
+    requestCodeCollabListDir,
+    requestCodeCollabCheckPaths,
     requestCodeCollabLspDefinition,
     requestCodeCollabLspReferences,
     requestSessionPreviewCreate,

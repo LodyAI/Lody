@@ -43,6 +43,10 @@ import { ProviderQuotaRefreshCache } from './provider-quota-refresh-cache';
 import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import type { TurnOutcome, TurnOutcomeFact, TurnResultAudience } from '@lody/shared/notifications';
 import {
+  isStandaloneCreateInputConfig,
+  resolveEffectiveTurnAudience,
+} from '@/lib/notifications/turn-notification-audience';
+import {
   AcpAuthenticationManager,
   type AcpAuthenticationProgressEvent,
 } from '@/agent/acp-authentication';
@@ -451,7 +455,10 @@ type TurnInvocation = {
   sourceTurnId: string;
   requesterUserId?: string;
   inputConfig: SessionTurnInputConfig;
+  /** Strictly author-derived causal sender (never overridden by `_lodyStandaloneCreate`). */
   notificationAudience?: TurnResultAudience;
+  /** True when the persisted turn carries `_lodyStandaloneCreate: true`. */
+  standaloneCreate?: boolean;
 };
 
 type SessionStopFailurePhase = 'cancel' | 'timeout' | 'terminate';
@@ -1100,6 +1107,8 @@ export class SessionExecutionService {
   }
 
   private readonly ownedWork = new Set<Promise<unknown>>();
+  /** Tracks post-release completion publications so late `settle` calls still arm `settleIfLatest`. */
+  private readonly pendingCompletionSettles = new Map<SessionId, { settleOnCompletion: boolean }>();
   private ownBookkeeping<T>(sessionId: SessionId, work: Promise<T>): Promise<T | undefined> {
     const observed = work.catch((error: unknown) => {
       this.deps.logger.warn(`[${sessionId}] Turn bookkeeping failed: ${formatErrorMessage(error)}`);
@@ -4840,18 +4849,32 @@ export class SessionExecutionService {
   }): Promise<{ executionBranch: string; baseRef: string }> {
     const { project, workdir, branch } = options;
 
-    const gitState = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(workdir);
-    if (!gitState.git) {
-      throw new Error(`Local project is not a git repository: ${project.localProjectId}`);
-    }
-
-    const resolvedBranch = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
-      workdir,
-      branch,
-      {
-        preferLocalOnCollision: true,
+    // Resolve the target branch directly instead of calling
+    // `getLocalProjectGitStateAtRootPath`, which enumerates every branch in the
+    // repository and probes GitHub remotes only to discard them.
+    let resolvedBranch: Awaited<
+      ReturnType<typeof localProjectsLegacy.resolveLocalProjectBranchAtRootPath>
+    >;
+    try {
+      resolvedBranch = await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(
+        workdir,
+        branch,
+        {
+          preferLocalOnCollision: true,
+        }
+      );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.name === 'LocalProjectNotGitRepositoryError' ||
+          error.message.includes('not a git repository'))
+      ) {
+        throw new Error(`Local project is not a git repository: ${project.localProjectId}`, {
+          cause: error,
+        });
       }
-    );
+      throw error;
+    }
 
     // Persist the namespace decision before checkout can create a same-named
     // local tracking branch. A process exit after checkout must not make the
@@ -4864,8 +4887,12 @@ export class SessionExecutionService {
         baseRef: resolvedBranch.refName,
       };
     }
-    if (resolvedBranch.kind === 'local' && gitState.currentBranch === resolvedBranch.branchName) {
-      return { executionBranch: resolvedBranch.branchName, baseRef: resolvedBranch.refName };
+    if (resolvedBranch.kind === 'local') {
+      const currentBranch =
+        await localProjectsLegacy.getLocalProjectCurrentBranchNameAtRootPath(workdir);
+      if (currentBranch === resolvedBranch.branchName) {
+        return { executionBranch: resolvedBranch.branchName, baseRef: resolvedBranch.refName };
+      }
     }
 
     return {
@@ -6538,6 +6565,18 @@ export class SessionExecutionService {
       // Freeze the outcome before waking a successor; delivery owns no prompt slot.
       const fact = this.resolveTurnOutcomeFact(runtime, !!inboxInput);
       const completedAt = getServerNow();
+      // Register before freeTurnSlot so an MCP `settle` arriving during `await inbox.wake()`
+      // never falls into a gap between `turnControl` and `pendingCompletionSettles`.
+      const completion = runtime.finalizeCompleted && !runtime.releaseFailure;
+      const pendingSettle = { settleOnCompletion: runtime.handle.settleOnCompletion };
+      const clearPendingSettle = () => {
+        if (this.pendingCompletionSettles.get(sessionId) === pendingSettle) {
+          this.pendingCompletionSettles.delete(sessionId);
+        }
+      };
+      if (completion) {
+        this.pendingCompletionSettles.set(sessionId, pendingSettle);
+      }
       try {
         if (runtime.releaseFailure) {
           if (runtime.session) this.deps.sessionManager.detachSession(runtime.session);
@@ -6595,11 +6634,15 @@ export class SessionExecutionService {
           });
         };
         // Failure attention is independent of successful delivery. Never delay it on sync.
-        const completion = runtime.finalizeCompleted && !runtime.releaseFailure;
+        const effectiveAudience = this.effectiveTurnAudience(runtime);
+        const alertUser = effectiveAudience.kind !== 'agent';
         const publishCompletion = (settlement: 'settled' | 'interrupted', at: number) =>
           publishTurnCompletionLegacy({
             signal: this.completionPublicationAbort.signal,
             completedAt: at,
+            alertUser,
+            shouldSettleOnCompletion: () =>
+              runtime.handle.settleOnCompletion || pendingSettle.settleOnCompletion,
             sessionDoc,
             workspaceDocument: this.deps.workspaceDocument,
             notify:
@@ -6612,11 +6655,13 @@ export class SessionExecutionService {
                         outcome: { kind: 'unknown', code: 'native_work_interrupted' },
                       })
                   : notify,
-          }).catch((error: unknown) => {
-            this.deps.logger.warn(
-              `[${sessionId}] Turn completion publication incomplete (turnId=${runtime.turnId}): ${formatErrorMessage(error)}`
-            );
-          });
+          })
+            .catch((error: unknown) => {
+              this.deps.logger.warn(
+                `[${sessionId}] Turn completion publication incomplete (turnId=${runtime.turnId}): ${formatErrorMessage(error)}`
+              );
+            })
+            .finally(clearPendingSettle);
         // Agent work that outlived the Turn keeps it unfinished for its reader. The wait
         // holds no write, so only the publication after it is owned bookkeeping.
         const nativeWork = completion ? this.watchNativeWork(sessionId) : undefined;
@@ -6624,6 +6669,7 @@ export class SessionExecutionService {
           let withdrawn = false;
           const unregisterWithdraw = this.registerNativeWorkWithdraw(sessionId, () => {
             withdrawn = true;
+            clearPendingSettle();
           });
           void awaitNativeWorkSettlementLegacy(nativeWork, this.completionPublicationAbort.signal)
             .then((settlement) => {
@@ -6633,6 +6679,7 @@ export class SessionExecutionService {
                 this.completionPublicationAbort.signal.aborted
               ) {
                 unregisterWithdraw();
+                clearPendingSettle();
                 return;
               }
               own(
@@ -6645,6 +6692,7 @@ export class SessionExecutionService {
                     await publishCompletion(settlement, Math.max(completedAt, getServerNow()));
                   } finally {
                     unregisterWithdraw();
+                    clearPendingSettle();
                   }
                 })()
               );
@@ -6652,6 +6700,7 @@ export class SessionExecutionService {
             .catch(() => {
               // Shutdown withdrew the wait; nothing was published or written.
               unregisterWithdraw();
+              clearPendingSettle();
             });
         } else if (completion) own(publishCompletion('settled', completedAt));
         if (fact?.outcome.kind !== 'succeeded') own(notify());
@@ -6672,26 +6721,60 @@ export class SessionExecutionService {
     );
   }
 
-  /** Freeze provenance once the exact input is available; never changes authorization. */
+  /** Re-stamp `settledAt` at turn completion so an in-turn (or post-release) settle stays settled. */
+  markTurnSettleOnCompletion(sessionId: SessionId): void {
+    const handle = this.turnControl.get(sessionId);
+    if (handle && Effect.runSync(handle.markSettleOnCompletion())) {
+      return;
+    }
+    const pending = this.pendingCompletionSettles.get(sessionId);
+    if (pending) {
+      pending.settleOnCompletion = true;
+    }
+  }
+
+  /** True when the active turn (if any) should alert the human unread watermark on activity writes. */
+  shouldAlertUserForActiveTurn(sessionId: SessionId): boolean {
+    const runtime = this.turnControl.get(sessionId)?.data;
+    if (!runtime) return true;
+    return this.effectiveTurnAudience(runtime).kind !== 'agent';
+  }
+
+  /** Freeze causal sender provenance once the exact input is available; never changes authorization. */
   setTurnNotificationAudience(
     sessionId: SessionId,
     sourceTurnId: string,
-    audience: TurnResultAudience
+    audience: TurnResultAudience,
+    options?: { standaloneCreate?: boolean }
   ): void {
     const invocation = this.turnControl.get(sessionId)?.data.invocation;
-    if (
-      invocation?.sourceTurnId === sourceTurnId &&
-      (!invocation.notificationAudience || invocation.notificationAudience.kind === 'unknown')
-    ) {
+    if (invocation?.sourceTurnId !== sourceTurnId) return;
+    if (options?.standaloneCreate === true) {
+      invocation.standaloneCreate = true;
+    }
+    if (!invocation.notificationAudience || invocation.notificationAudience.kind === 'unknown') {
       invocation.notificationAudience = { ...audience };
     }
   }
 
+  private effectiveTurnAudience(runtime: TurnRuntimeState): TurnResultAudience {
+    return resolveEffectiveTurnAudience({
+      senderAudience: runtime.invocation?.notificationAudience,
+      inputConfig: runtime.invocation?.inputConfig,
+      standaloneCreate: runtime.invocation?.standaloneCreate,
+      notificationOrigins: this.notificationOrigins(runtime),
+    });
+  }
+
   private notificationOrigins(runtime: TurnRuntimeState): string[] {
     const invocation = runtime.invocation;
+    const isHumanOriginated =
+      invocation?.notificationAudience?.kind === 'user' ||
+      invocation?.standaloneCreate === true ||
+      isStandaloneCreateInputConfig(invocation?.inputConfig);
     return [
       ...new Set([
-        ...(invocation?.notificationAudience?.kind === 'user' ? [invocation.sourceTurnId] : []),
+        ...(isHumanOriginated && invocation ? [invocation.sourceTurnId] : []),
         ...(runtime.inboxNotificationWork?.userId === invocation?.requesterUserId
           ? (runtime.inboxNotificationWork?.originTurnIds ?? [])
           : []),
@@ -6742,9 +6825,7 @@ export class SessionExecutionService {
       sessionId: runtime.sessionId,
       turnId: invocation.sourceTurnId,
       assistantTurnId: runtime.turnId,
-      audience: origins.length
-        ? { kind: 'user' }
-        : (invocation.notificationAudience ?? { kind: 'unknown' }),
+      audience: this.effectiveTurnAudience(runtime),
       outcome: { ...runtime.notificationOutcome },
       originTurnIds: completedOrigins,
     };

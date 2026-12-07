@@ -31,6 +31,8 @@ export interface SessionCommandHost {
   /** The open assistant history entry owned by this daemon's active turn, if any. */
   readActiveAssistantTurnId?(sessionId: SessionId): string | undefined;
   coordinatorTriggers?: import('@/automations/connectors/service').CoordinatorTriggerService;
+  /** Defer settling until the active turn finishes writing `lastMessageAt`, if one is running. */
+  markTurnSettleOnCompletion?(sessionId: SessionId): void;
   steerSession(input: {
     sessionId: SessionId;
     expectedTurnId: string;
@@ -93,7 +95,7 @@ export type DaemonWorkspaceAccess =
  */
 export type DaemonLocalSessionHost = Pick<
   SessionCommandHost,
-  'readActiveTurnId' | 'steerSession' | 'dispatchSession'
+  'readActiveTurnId' | 'markTurnSettleOnCompletion' | 'steerSession' | 'dispatchSession'
 >;
 
 export interface DaemonWorkspace {

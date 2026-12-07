@@ -56,6 +56,8 @@ export class LoroDataPlaneRelay {
   private readonly senders = new Set<WebContents>()
   // sender → (peerId → workspaceId), for synthesized detach.
   private readonly sendersPeers = new Map<WebContents, Map<string, string>>()
+  // peerId → sender, so peer-addressed server pushes unicast instead of broadcasting to all windows.
+  private readonly peerSenders = new Map<string, WebContents>()
   private redialTimer: NodeJS.Timeout | null = null
   private redialAttempt = 0
   private pingTimer: NodeJS.Timeout | null = null
@@ -86,10 +88,22 @@ export class LoroDataPlaneRelay {
 
     this.clearRedialTimer()
     this.sendersPeers.clear()
+    this.peerSenders.clear()
     const socket = this.socket
     // Also releases the dial, so re-enabling starts a fresh socket at once.
     this.dropSocket()
     socket?.destroy(new Error('loro_data_plane_relay_disabled'))
+  }
+
+  /**
+   * Immediately wakes a sleeping redial backoff when the embedded CLI comes up,
+   * eliminating the 1s–30s blind wait after early renderer attachment.
+   */
+  wake(): void {
+    if (this.destroyed || !this.enabled || this.connected || this.senders.size === 0) return
+    this.clearRedialTimer()
+    this.redialAttempt = 0
+    void this.ensureConnected().catch(() => this.scheduleRedial())
   }
 
   attachSender(sender: WebContents | undefined): void {
@@ -142,6 +156,7 @@ export class LoroDataPlaneRelay {
     this.connecting = null
     this.senders.clear()
     this.sendersPeers.clear()
+    this.peerSenders.clear()
   }
 
   private trackPeer(message: LocalLoroDataPlaneClientMessage, sender?: WebContents): void {
@@ -153,15 +168,25 @@ export class LoroDataPlaneRelay {
     }
     if (message.type === 'detach') {
       peers.delete(message.peerId)
+      if (this.peerSenders.get(message.peerId) === sender) {
+        this.peerSenders.delete(message.peerId)
+      }
       return
     }
     peers.set(message.peerId, message.workspaceId)
+    this.peerSenders.set(message.peerId, sender)
   }
 
   private releaseSenderPeers(sender: WebContents): void {
     const peers = this.sendersPeers.get(sender)
     this.sendersPeers.delete(sender)
-    if (!peers || peers.size === 0 || !this.connected) return
+    if (!peers || peers.size === 0) return
+    for (const peerId of peers.keys()) {
+      if (this.peerSenders.get(peerId) === sender) {
+        this.peerSenders.delete(peerId)
+      }
+    }
+    if (!this.connected) return
     for (const [peerId, workspaceId] of peers) {
       try {
         this.write({
@@ -406,6 +431,16 @@ export class LoroDataPlaneRelay {
   }
 
   private publish(message: LocalLoroDataPlaneServerMessage): void {
+    const peerId = 'peerId' in message ? message.peerId : undefined
+    if (peerId !== undefined) {
+      const target = this.peerSenders.get(peerId)
+      if (target) {
+        if (!target.isDestroyed()) {
+          target.send('loro.event', message)
+        }
+        return
+      }
+    }
     for (const sender of this.senders) {
       if (!sender.isDestroyed()) {
         sender.send('loro.event', message)

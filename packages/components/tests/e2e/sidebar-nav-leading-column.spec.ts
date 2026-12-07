@@ -471,3 +471,80 @@ test('settings account avatars stay square and centred on the navigation row', a
     }
   }
 });
+
+test('sidebar bottom floating update banner stays above sticky section headers', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 520 });
+  await page.goto(
+    '/iframe.html?id=components-lodysidebar--sticky-section-headers-with-update-banner&viewMode=story'
+  );
+
+  const restartButton = page.getByRole('button', { name: 'Update & Restart' });
+  const laterButton = page.getByRole('button', { name: 'Later' });
+  const viewport = page.locator('[data-scroll-area-viewport]').first();
+  const secondSectionHeader = page.getByText('MacBook Pro', { exact: true });
+
+  await expect(restartButton).toBeVisible();
+  await expect(laterButton).toBeVisible();
+  await expect(viewport).toBeVisible();
+  await expect(secondSectionHeader).toBeVisible();
+
+  // Scroll the sticky section header directly behind the update banner's action buttons.
+  const restartBox = await restartButton.boundingBox();
+  const headerBox = await secondSectionHeader.boundingBox();
+  expect(restartBox).not.toBeNull();
+  expect(headerBox).not.toBeNull();
+  const deltaY = headerBox!.y + headerBox!.height / 2 - (restartBox!.y + restartBox!.height / 2);
+  await viewport.evaluate((el, y) => {
+    el.scrollTop += y;
+  }, deltaY);
+
+  const updatedRestartBox = await restartButton.boundingBox();
+  const updatedLaterBox = await laterButton.boundingBox();
+  const updatedHeaderBox = await secondSectionHeader.boundingBox();
+  expect(updatedRestartBox).not.toBeNull();
+  expect(updatedLaterBox).not.toBeNull();
+  expect(updatedHeaderBox).not.toBeNull();
+  expect(updatedHeaderBox!.y + updatedHeaderBox!.height).toBeGreaterThan(updatedRestartBox!.y);
+  expect(updatedHeaderBox!.y).toBeLessThan(updatedRestartBox!.y + updatedRestartBox!.height);
+
+  const restartHitInside = await restartButton.evaluate(
+    (button, point) => {
+      const hit = document.elementFromPoint(point.x, point.y);
+      return hit ? button.contains(hit) : false;
+    },
+    {
+      x: updatedRestartBox!.x + updatedRestartBox!.width / 2,
+      y: updatedRestartBox!.y + updatedRestartBox!.height / 2,
+    }
+  );
+
+  const laterHitInside = await laterButton.evaluate(
+    (button, point) => {
+      const hit = document.elementFromPoint(point.x, point.y);
+      return hit ? button.contains(hit) : false;
+    },
+    {
+      x: updatedLaterBox!.x + updatedLaterBox!.width / 2,
+      y: updatedLaterBox!.y + updatedLaterBox!.height / 2,
+    }
+  );
+
+  expect(restartHitInside).toBe(true);
+  expect(laterHitInside).toBe(true);
+
+  // Scrolling past the section header still pins it at the top of the scroll viewport.
+  const viewportBox = await viewport.boundingBox();
+  expect(viewportBox).not.toBeNull();
+  await viewport.evaluate(
+    (el, y) => {
+      el.scrollTop += y;
+    },
+    updatedHeaderBox!.y - viewportBox!.y + 120
+  );
+  const pinnedHeaderBox = await secondSectionHeader.boundingBox();
+  expect(pinnedHeaderBox).not.toBeNull();
+  expect(pinnedHeaderBox!.y).toBeGreaterThanOrEqual(viewportBox!.y - 1);
+  expect(pinnedHeaderBox!.y).toBeLessThan(viewportBox!.y + 32);
+});
