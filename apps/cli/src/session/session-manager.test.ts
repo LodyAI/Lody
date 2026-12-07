@@ -1988,3 +1988,170 @@ describe('SessionManager failed agent creation', () => {
     }
   });
 });
+
+describe('SessionManager GitHub shim enrollment', () => {
+  const createHostedCloudPort = () => ({
+    ...createTestCloudPort(),
+    githubTokens: {
+      createTokenManager: () =>
+        ({
+          getWriteTokenForRepo: vi.fn(),
+          getCredentialCandidate: vi.fn(),
+          invalidate: vi.fn(),
+          stopAutoRefresh: vi.fn(),
+          shutdown: vi.fn(async () => undefined),
+        }) as never,
+    },
+  });
+
+  const prepareCredentials = async (
+    manager: SessionManager,
+    config: SessionConfig
+  ): Promise<import('./session-credentials').SessionCredentials> =>
+    await (
+      manager as unknown as {
+        prepareGitHubRepoSessionConfig(
+          config: SessionConfig
+        ): Promise<import('./session-credentials').SessionCredentials>;
+      }
+    ).prepareGitHubRepoSessionConfig(config);
+
+  it('uses native local gh without installing the managed shim for owner non-GitHub chat sessions on non-cloud hosts', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-native-chat-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const config = createSessionConfig({
+        sessionId: 'chat-owner' as SessionId,
+        requesterUserId: 'user-1',
+      });
+      const credentials = await prepareCredentials(manager, config);
+      expect(credentials.mode).toBe('native');
+      expect(config.env?.LODY_GIT_CRED_CONTEXT_TOKEN).toBeUndefined();
+      expect(config.env?.GIT_EXEC_PATH).toBeUndefined();
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps managed isolation for non-owners and Cloud Machines in non-GitHub chat sessions', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-managed-chat-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const nonOwnerManager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    const cloudManager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+        cloudMachine: true,
+      }
+    );
+    try {
+      const nonOwnerConfig = createSessionConfig({
+        sessionId: 'chat-non-owner' as SessionId,
+        requesterUserId: 'user-2',
+      });
+      const nonOwnerCreds = await prepareCredentials(nonOwnerManager, nonOwnerConfig);
+      expect(nonOwnerCreds.mode).toBe('managed');
+      if (nonOwnerCreds.mode === 'managed') {
+        expect(nonOwnerCreds.lease.allowLocalAuth).toBe(false);
+        await nonOwnerCreds.release();
+      }
+
+      const cloudConfig = createSessionConfig({
+        sessionId: 'chat-cloud-owner' as SessionId,
+        requesterUserId: 'user-1',
+      });
+      const cloudCreds = await prepareCredentials(cloudManager, cloudConfig);
+      expect(cloudCreds.mode).toBe('managed');
+      if (cloudCreds.mode === 'managed') {
+        expect(cloudCreds.lease.allowLocalAuth).toBe(true);
+        await cloudCreds.release();
+      }
+    } finally {
+      await nonOwnerManager.cleanUp();
+      await cloudManager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps managed credentials for GitHub project sessions and child tabs of GitHub sessions', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-repo-session-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const parentId = 'gh-parent' as SessionId;
+    const docs = new Map<SessionId, FakeSessionDoc>([
+      [
+        parentId,
+        {
+          getMetaState: async () => ({
+            project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+          }),
+          setACPSessionId: async () => undefined,
+        } as unknown as FakeSessionDoc,
+      ],
+    ]);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const repoConfig = createSessionConfig({
+        sessionId: parentId,
+        requesterUserId: 'user-1',
+        project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+      });
+      const repoCreds = await prepareCredentials(manager, repoConfig);
+      expect(repoCreds.mode).toBe('managed');
+      await repoCreds.release();
+
+      const childConfig = createSessionConfig({
+        sessionId: 'gh-child' as SessionId,
+        parentSessionId: parentId,
+        requesterUserId: 'user-1',
+      });
+      const childCreds = await prepareCredentials(manager, childConfig);
+      expect(childCreds.mode).toBe('managed');
+      await childCreds.release();
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+});
