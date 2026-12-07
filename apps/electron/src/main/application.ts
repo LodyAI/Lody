@@ -33,6 +33,7 @@ import {
   setMainWindowOnboardingReloadTarget,
   setMainWindowProductReloadTarget
 } from './window'
+import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
 import {
   getMainWindow,
   isAppQuitting,
@@ -216,7 +217,13 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     await startDevbarDevframeService()
     recordE2EBootDiagnostic('initializing-services')
     installPowerStateBroadcast()
-    if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(macIcon)
+    if (
+      process.platform === 'darwin' &&
+      !app.isPackaged &&
+      !resolveProcessMainWindowRuntimePolicy(app.isPackaged).suppressAppActivation
+    ) {
+      app.dock?.setIcon(macIcon)
+    }
     const appIconService = createElectronAppIconService(macIcon, aquaIcon)
     if (process.platform === 'darwin' && app.isPackaged) {
       void Promise.resolve()

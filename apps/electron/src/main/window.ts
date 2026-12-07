@@ -38,7 +38,10 @@ import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
 import { installTodayEmbedReferrer } from './embed-frames'
 import { desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
-import { resolveMainWindowRuntimePolicy } from './window-runtime-policy'
+import {
+  resolveMainWindowRuntimePolicy,
+  resolveProcessMainWindowRuntimePolicy
+} from './window-runtime-policy'
 import {
   E2EE_CLIENT_LOSS_PROBE,
   NATIVE_WORKSPACE_META_IPC_ARGUMENT,
@@ -567,6 +570,9 @@ type OpenMainWindowOptions = {
 }
 
 export function focusMainWindow(window: BrowserWindow): void {
+  if (!resolveProcessMainWindowRuntimePolicy(app.isPackaged).showWhenReady) {
+    return
+  }
   if (window.isMinimized()) {
     window.restore()
   }
