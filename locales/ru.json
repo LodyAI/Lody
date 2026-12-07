@@ -8016,5 +8016,11 @@
   "commands.palette.conversationSearch.indexingNewContent": "Индексация нового содержимого...",
   "commands.palette.conversationSearch.unsyncedSessions": "Ещё не синхронизировано на этом устройстве: {{count}}",
   "e2ee.remoteMachine.macVerified": "Проверено с помощью этой команды сопряжения.",
-  "e2ee.remoteMachine.macInvalid": "Не удалось проверить это подключение с помощью этой команды сопряжения. Создайте новую команду и повторите попытку."
+  "e2ee.remoteMachine.macInvalid": "Не удалось проверить это подключение с помощью этой команды сопряжения. Создайте новую команду и повторите попытку.",
+  "settings.plugins.lead": " ,   Lody,      .",
+  "settings.plugins.builtinNote": "  Lody;     .",
+  "settings.plugins.themeWindowHelp": "    ;       .",
+  "workflow.importRow": " ",
+  "workflow.importRowHelper": "    ,         .",
+  "workflow.exportRow": "  "
 }

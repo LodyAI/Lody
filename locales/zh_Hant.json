@@ -7874,5 +7874,11 @@
   "commands.palette.conversationSearch.indexingNewContent": "正在索引新內容...",
   "commands.palette.conversationSearch.unsyncedSessions": "{{count}} 個工作階段尚未同步至本機",
   "e2ee.remoteMachine.macVerified": "已通過目前配對指令驗證。",
-  "e2ee.remoteMachine.macInvalid": "無法通過目前配對指令驗證此連線。請重新產生配對指令後再試。"
+  "e2ee.remoteMachine.macInvalid": "無法通過目前配對指令驗證此連線。請重新產生配對指令後再試。",
+  "settings.plugins.lead": "Lody 內建的內部擴充功能、主題和共享工作流程。",
+  "settings.plugins.builtinNote": "隨 Lody 內建，無需安裝或啟用。",
+  "settings.plugins.themeWindowHelp": "僅套用於此視窗；關閉工作區即還原原本的外觀。",
+  "workflow.importRow": "匯入配方",
+  "workflow.importRowHelper": "配方資料夾會將其中的 Role、提示字元捷徑和 Schedule 加入你的其中一個 Agent。",
+  "workflow.exportRow": "匯出工作流程"
 }

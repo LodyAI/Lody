@@ -7874,5 +7874,11 @@
   "commands.palette.conversationSearch.indexingNewContent": "새 콘텐츠 색인 중...",
   "commands.palette.conversationSearch.unsyncedSessions": "{{count}}개 세션이 이 기기에 동기화되지 않았습니다",
   "e2ee.remoteMachine.macVerified": "이 페어링 명령으로 확인되었습니다.",
-  "e2ee.remoteMachine.macInvalid": "이 페어링 명령으로 연결을 확인할 수 없습니다. 새 명령을 생성해 다시 실행하세요."
+  "e2ee.remoteMachine.macInvalid": "이 페어링 명령으로 연결을 확인할 수 없습니다. 새 명령을 생성해 다시 실행하세요.",
+  "settings.plugins.lead": "Lody에 번들된 내부 확장, 테마 및 공유 워크플로.",
+  "settings.plugins.builtinNote": "Lody에 번들되어 있으며 설치하거나 활성화할 필요가 없습니다.",
+  "settings.plugins.themeWindowHelp": "이 창에만 적용되며, 워크스페이스를 닫으면 원래 모양으로 복원됩니다.",
+  "workflow.importRow": "레시피 가져오기",
+  "workflow.importRowHelper": "레시피 폴더는 포함된 Role, 프롬프트 바로 가기, Schedule을 에이전트 중 하나에 추가합니다.",
+  "workflow.exportRow": "워크플로 내보내기"
 }
