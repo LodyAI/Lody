@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-06T14:01:52.312Z",
+  "generatedAt": "2026-12-07T05:07:04.115Z",
   "entries": [
     {
       "id": "bundled-theme-ayu",
@@ -1262,17 +1262,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "1.1.21",
         "1.3.1"
-      ]
-    },
-    {
-      "id": "pkg-bokuweb-zstd-wasm-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@bokuweb/zstd-wasm",
-      "license": "MIT",
-      "homepage": "https://github.com/bokuweb/zstd-wasm#readme",
-      "versions": [
-        "0.0.27"
       ]
     },
     {
@@ -3253,7 +3242,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@loro-dev/json-patch",
       "description": "Standalone Loro JSON Patch state engine, diff/apply/compact, dual codecs, and optional LoroDoc bridge.",
       "versions": [
-        "0.2.0-next.8"
+        "0.2.0-next.10"
       ]
     },
     {
@@ -3265,7 +3254,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-client",
       "description": "Slim Loro Repo TypeScript client built on @loro-dev/json-patch and monotonic txId causality.",
       "versions": [
-        "0.2.0-next.8"
+        "0.2.0-next.10"
       ]
     },
     {
@@ -3277,7 +3266,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-engine",
       "description": "The loro-repo engine, prebuilt as a Node-API addon. Source is not public (D3).",
       "versions": [
-        "0.2.0-next.8"
+        "0.2.0-next.10"
       ]
     },
     {
@@ -3289,7 +3278,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-engine-darwin-arm64",
       "description": "Prebuilt loro-repo engine for darwin-arm64.",
       "versions": [
-        "0.2.0-next.8"
+        "0.2.0-next.10"
       ]
     },
     {
@@ -3338,7 +3327,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Loro Team",
       "description": "Single-node SQLite-backed Durable Streams dev server for local CRDT development.",
       "versions": [
-        "0.3.0"
+        "0.5.0"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-sqlite-riverrun-darwin-arm64-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/sqlite-riverrun-darwin-arm64",
+      "license": "MIT",
+      "homepage": "https://github.com/loro-dev/loro-streams#readme",
+      "description": "Native SQLite Riverrun server for macOS arm64",
+      "versions": [
+        "0.5.0"
       ]
     },
     {
