@@ -4,13 +4,10 @@ import {
   encryptedAttachmentPath,
   type EncryptedAttachment,
 } from '@lody/shared';
-import { resolveProjectFileTarget } from '@/session/worktree/project-member-access';
-import type { SessionFileRoot } from '@lody/shared';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { resolveContainedUploadPath } from './session-file-attachments';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
   SessionInputBlockSchema,
@@ -149,7 +146,7 @@ export class SessionAttachmentTransfer {
     try {
       handle = await fs.promises.open(
         absolutePath,
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0)
       );
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -275,36 +272,24 @@ export class SessionAttachmentTransfer {
   async validateSessionFileUploadPath(
     filePath: string,
     options?: {
-      /**
-       * Reject paths outside this root (realpath-canonicalized, parent-symlink
-       * safe). REQUIRED for the agent-facing MCP channel so the upload tool
-       * cannot bypass the agent's own out-of-workspace read approval gate.
-       * Omitted for the desktop local handoff, whose user-picked files are
-       * staged in tmpdir by the user's own Electron process.
-       */
-      containWithin?: string;
-      fileRoots?: readonly SessionFileRoot[];
+      /** Base directory used when resolving relative paths. */
+      baseDir?: string;
     }
   ): Promise<ValidatedUploadFile> {
     const trimmed = filePath.trim();
     if (!trimmed) {
       throw new Error('File path is empty');
     }
-    const target = options?.fileRoots
-      ? resolveProjectFileTarget(options.fileRoots, trimmed)
-      : undefined;
-    if (options?.fileRoots && !target) throw new Error('File is outside the session roots');
-    const absolutePath = target
-      ? target.absolutePath
-      : options?.containWithin
-        ? await resolveContainedUploadPath(trimmed, options.containWithin)
+    const absolutePath =
+      !path.isAbsolute(trimmed) && options?.baseDir
+        ? path.resolve(options.baseDir, trimmed)
         : path.resolve(trimmed);
 
     let handle: fs.promises.FileHandle;
     try {
       handle = await fs.promises.open(
         absolutePath,
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0)
       );
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;

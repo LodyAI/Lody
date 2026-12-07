@@ -13,6 +13,7 @@ import {
   getMachineRoomId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
+  isAliveDocMetaRecord,
   isLoroRepoDocDeleted,
   LEGACY_LORO_STREAMS_BASE_URL,
   LORO_STREAMS_BUCKET_ID,
@@ -23,6 +24,7 @@ import {
 import { LoroDoc } from 'loro-crdt';
 import { LoroRepo } from 'loro-repo';
 import { SqliteRepoStore } from 'loro-repo/storage/sqlite';
+import { getAliveDocMeta, hasAliveDoc } from './repo-existence';
 import type Database from 'better-sqlite3';
 import BetterSqlite3 from 'better-sqlite3';
 import { createRequire } from 'node:module';
@@ -313,6 +315,14 @@ describe('SQLite Loro repo store', () => {
       ).toBeUndefined();
       const deletedMeta = await repo.getDocMeta(deletedRoomId);
       expect(deletedMeta && isLoroRepoDocDeleted(deletedMeta)).toBe(true);
+      expect(await hasAliveDoc({ repo }, deletedRoomId)).toBe(false);
+      expect(await getAliveDocMeta({ repo }, deletedRoomId)).toBeUndefined();
+      expect(await hasAliveDoc({ repo }, 'never-created-doc')).toBe(false);
+      expect(await getAliveDocMeta({ repo }, 'never-created-doc')).toBeUndefined();
+      expect(await hasAliveDoc({ repo }, liveRoomId)).toBe(true);
+      expect(await getAliveDocMeta<{ id?: string }>({ repo }, liveRoomId)).toBeDefined();
+      expect(isAliveDocMetaRecord(null)).toBe(false);
+      expect(isAliveDocMetaRecord(undefined)).toBe(false);
 
       expect(
         db.prepare('SELECT 1 FROM flock_doc_updates WHERE flock_doc_id = ?').get(workspaceFlockId)

@@ -21,6 +21,7 @@ import { runTypechecks as runElectronTypechecks } from '../apps/electron/scripts
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { prepareAdapters, ADAPTERS } from './prepare-acp-adapters.mjs';
+import { resolvePnpmInvocation } from './pnpm-runner.mjs';
 
 import { BOUNDARY_CHECK_SCRIPTS, runBoundaryChecks } from './run-boundary-checks.mjs';
 import {
@@ -670,4 +671,58 @@ test('Electron typecheck joins both configurations before reporting failure', as
   assert.deepEqual(seen, ['tsconfig.node.json', 'tsconfig.web.json']);
   release(true);
   assert.equal(await result, false);
+});
+
+test('resolvePnpmInvocation prefers npm_execpath, then pnpm on PATH, then corepack', () => {
+  assert.deepEqual(
+    resolvePnpmInvocation({
+      platform: 'darwin',
+      execPath: '/usr/local/bin/node',
+      npmExecPath: '/opt/pnpm/pnpm.cjs',
+      hasCommand: () => false,
+    }),
+    { command: '/usr/local/bin/node', args: ['/opt/pnpm/pnpm.cjs'], shell: false }
+  );
+  assert.deepEqual(
+    resolvePnpmInvocation({
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      npmExecPath: '/usr/local/bin/pnpm',
+      hasCommand: () => false,
+    }),
+    { command: '/usr/local/bin/pnpm', args: [], shell: false }
+  );
+  assert.deepEqual(
+    resolvePnpmInvocation({
+      platform: 'darwin',
+      execPath: '/usr/local/bin/node',
+      npmExecPath: undefined,
+      hasCommand: (name) => name === 'pnpm',
+    }),
+    { command: 'pnpm', args: [], shell: false }
+  );
+  assert.deepEqual(
+    resolvePnpmInvocation({
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      npmExecPath: undefined,
+      hasCommand: () => false,
+    }),
+    { command: 'corepack', args: ['pnpm'], shell: false }
+  );
+});
+
+test('prepareAdapters fails fast with submodule init instructions when an adapter directory is empty', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lody-missing-adapters-'));
+  try {
+    await writeFile(path.join(root, 'pnpm-lock.yaml'), 'synthetic lock');
+    await writeFile(path.join(root, 'pnpm-workspace.yaml'), 'synthetic workspace');
+    await mkdir(path.join(root, 'packages/acp-extension-dsh'), { recursive: true });
+    await assert.rejects(
+      prepareAdapters({ root, adapters: ['dsh'], build: async () => {} }),
+      /Uninitialized ACP adapter submodules: packages\/acp-extension-dsh.*git submodule update --init/
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
