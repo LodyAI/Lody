@@ -1356,9 +1356,12 @@ function PanelController(p: PanelProps) {
       loadedRef.current = true;
       void refs.current.refreshCatalog();
     }
-    const curOpId = M.statusOpId(refs.current.status);
-    if (curOpId) void refs.current.refreshStatus(curOpId);
-    else if (autoAttachExisting) void refs.current.refreshStatus();
+    if (autoAttachExisting) {
+      void refs.current.refreshStatus();
+    } else {
+      const curOpId = M.statusOpId(refs.current.status);
+      if (curOpId) void refs.current.refreshStatus(curOpId);
+    }
   }, [autoAttachExisting, live]);
 
   const operationId = M.statusOpId(st.status);
@@ -1629,8 +1632,8 @@ function PanelController(p: PanelProps) {
   const showing = st.status.phase === 'ready' && statusUdid === selectedUdid;
   const refreshAll = () => {
     void refreshCatalog();
-    if (operationId) void refreshStatus(operationId);
-    else if (autoAttachExisting) void refreshStatus();
+    if (autoAttachExisting) void refreshStatus();
+    else if (operationId) void refreshStatus(operationId);
   };
   return (
     <IosSimulatorPanelView
@@ -1695,7 +1698,7 @@ function PanelController(p: PanelProps) {
               viewerDiagnostics: null,
               viewerReloadKey: s.viewerReloadKey + 1,
             }));
-            void refreshStatus(operationId ?? undefined);
+            void refreshStatus(autoAttachExisting ? undefined : (operationId ?? undefined));
           } else if (statusUdid) startDevice(statusUdid);
         },
         onRetry: () => (statusUdid ? startDevice(statusUdid) : refreshAll()),
@@ -1703,7 +1706,7 @@ function PanelController(p: PanelProps) {
         onViewerStateChange: (viewerState, d) => {
           patch({ viewerState, ...(d !== undefined ? { viewerDiagnostics: d } : {}) });
           if (viewerState === 'disconnected' || viewerState === 'error')
-            void refreshStatus(operationId ?? undefined);
+            void refreshStatus(autoAttachExisting ? undefined : (operationId ?? undefined));
         },
         onRotationChange: (turns) => patch({ turns }),
         onFullscreenChange: (fullscreen) => patch({ fullscreen }),
