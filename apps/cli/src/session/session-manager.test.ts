@@ -2038,8 +2038,78 @@ describe('SessionManager GitHub shim enrollment', () => {
       });
       const credentials = await prepareCredentials(manager, config);
       expect(credentials.mode).toBe('native');
+      if (credentials.mode === 'native') {
+        expect(credentials.ownerUserId).toBe('user-1');
+      }
       expect(config.env?.LODY_GIT_CRED_CONTEXT_TOKEN).toBeUndefined();
       expect(config.env?.GIT_EXEC_PATH).toBeUndefined();
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('retires an owner-native non-GitHub chat session on ownership transfer so the new owner restarts isolated', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-native-transfer-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const sessionId = 'chat-transfer' as SessionId;
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const workspaceDocument = createWorkspaceDocument(docs);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      workspaceDocument,
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const config = createSessionConfig({
+        sessionId,
+        requesterUserId: 'user-1',
+        workdir: temp,
+      });
+      const credentials = await prepareCredentials(manager, config);
+      expect(credentials.mode).toBe('native');
+      const terminate = vi.fn(async () => undefined);
+      const fakeSession = {
+        sessionId,
+        getGitHubCredentials: () => credentials,
+        terminate,
+      } as unknown as ISession;
+      (manager as unknown as { sessions: Map<SessionId, ISession> }).sessions.set(
+        sessionId,
+        fakeSession
+      );
+
+      vi.mocked(workspaceDocument.repo.getDocMeta).mockResolvedValue({
+        meta: { userId: 'user-2' },
+      } as never);
+
+      await expect(
+        manager.validateSessionCredentials(fakeSession, 'user-2', 'replace-before-prompt')
+      ).resolves.toBe('retired');
+      expect(terminate).toHaveBeenCalledWith(true);
+      expect(manager.getSession(sessionId)).toBeNull();
+
+      const replacement = await prepareCredentials(manager, { ...config, resume: true });
+      expect(replacement.mode).toBe('managed');
+      if (replacement.mode === 'managed') {
+        expect(replacement.lease.allowLocalAuth).toBe(false);
+        expect(replacement.lease.context.requesterUserId).toBe('user-2');
+        await replacement.release();
+      }
+
+      // Without replace-before-prompt (e.g. live steer), ownership change terminates and throws.
+      terminate.mockClear();
+      await expect(manager.validateSessionCredentials(fakeSession, 'user-2')).rejects.toMatchObject(
+        { message: 'github_owner_changed' }
+      );
+      expect(terminate).toHaveBeenCalledWith(true);
     } finally {
       await manager.cleanUp();
       vi.unstubAllEnvs();

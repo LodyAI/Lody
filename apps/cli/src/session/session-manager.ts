@@ -17,6 +17,7 @@ import { inspectMachineGitIdentityAsync, type MachineGitIdentity } from './git-i
 import { readWorkspaceMemberGitIdentity } from '@/lib/workspace-git-identity-store';
 import {
   acquireSessionCredentialsLegacy,
+  createOwnerNativeSessionCredentials,
   nativeSessionCredentials,
   type SessionCredentials,
 } from './session-credentials';
@@ -1608,7 +1609,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       ownerUserId !== undefined &&
       credentialOwner === ownerUserId
     ) {
-      return nativeSessionCredentials;
+      return createOwnerNativeSessionCredentials(credentialOwner);
     }
     const brokerEnv = await this.ensureGitCredentialBrokerEnv();
     if (!brokerEnv) return nativeSessionCredentials;
@@ -1718,7 +1719,24 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   ): Promise<void | 'retired'> {
     await session.validateMcpRequester?.(requesterUserId);
     const credentials = session.getGitHubCredentials();
-    if (credentials.mode === 'native') return;
+    if (credentials.mode === 'native') {
+      if (!credentials.ownerUserId) return;
+      const owner = await this.resolveGitHubOwner(
+        session.sessionId,
+        credentials.ownerUserId === requesterUserId ? requesterUserId : undefined
+      );
+      if (credentials.ownerUserId !== owner) {
+        const replace =
+          ownerChange === 'replace-before-prompt' && this.getSession(session.sessionId) === session;
+        if (replace) {
+          await this.retireSessionForReconfiguration(session);
+          return 'retired';
+        }
+        await session.terminate(true);
+        throw new GitCredentialContextError({ message: 'github_owner_changed' });
+      }
+      return;
+    }
     const { lease } = credentials;
     if (
       !lease.active ||

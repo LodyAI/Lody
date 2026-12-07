@@ -36,8 +36,9 @@ const createPrViaRest = async (ghCommand, target, parsed, env, attempt) => {
     }
   }
   let body = last('body');
+  const consumedStdin = last('body-file') === '-';
   if (values['body-file']) {
-    try { body = fs.readFileSync(last('body-file') === '-' ? 0 : last('body-file'), 'utf8'); }
+    try { body = fs.readFileSync(consumedStdin ? 0 : last('body-file'), 'utf8'); }
     catch { console.error('[Lody GitHub] Cannot read PR body file; no PR was created.'); return 1; }
   }
   const payload = { title: last('title'), body, head, base,
@@ -57,10 +58,11 @@ const createPrViaRest = async (ghCommand, target, parsed, env, attempt) => {
   if (created.error || created.status !== 0) {
     if (
       !created.error &&
-      !created.stdout.trim() &&
+      !consumedStdin &&
       attempt?.source === 'personal' &&
       attempt?.allowLocalAuth === true &&
-      isIntegrationPermissionDenied(created.stderr)
+      isIntegrationPermissionDenied(created.stderr) &&
+      isIntegrationDeniedRestBody(created.stdout)
     ) {
       return { fallback: 'local', code: created.status || 1, stderr: created.stderr };
     }

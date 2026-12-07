@@ -43,6 +43,7 @@ function harness(
     report?: 'linked' | 'refused' | 'throw';
     realpaths?: Record<string, string>;
     miseWhich?: string;
+    platform?: NodeJS.Platform;
   } = {}
 ) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -203,7 +204,7 @@ function harness(
       argv: ['node', '/shim/gh'],
       stdout: { write: vi.fn() },
       stderr: { write: vi.fn() },
-      platform: 'linux',
+      platform: options.platform ?? 'linux',
       on: vi.fn(),
     },
     console: { error: vi.fn() },
@@ -694,12 +695,89 @@ describe('generated gh command boundary', () => {
     expect(diagnostics).toContain('Lody-managed personal GitHub App token');
     expect(diagnostics).not.toContain('LODY_GITHUB_AUTH=local');
   });
-  it('advances REST pr create to local when POST /pulls is rejected with Resource not accessible by integration', async () => {
+  it('preserves non-zero exit status for failing read commands under LODY_GITHUB_AUTH=local and explicit GH_TOKEN', async () => {
+    const localMode = harness({
+      personal: true,
+      env: { LODY_GITHUB_AUTH: 'local' },
+      executions: [{ code: 1, stderr: 'no pull requests found\n' }],
+    });
+    expect(await localMode.execute(['pr', 'view', '999', '-R', 'owner/repo'])).toBe(1);
+
+    const explicitToken = harness({
+      personal: true,
+      env: { GH_TOKEN: 'explicit-user' },
+      executions: [{ code: 1, stderr: 'no pull requests found\n' }],
+    });
+    expect(await explicitToken.execute(['pr', 'view', '999', '-R', 'owner/repo'])).toBe(1);
+  });
+  it('honors lowercase lody_github_auth and gh_token environment keys on Windows', async () => {
+    const winLocal = harness({
+      platform: 'win32',
+      personal: true,
+      env: { lody_github_auth: 'local' },
+    });
+    expect((await winLocal.build(['pr', 'list'])).env.GH_TOKEN).toBeUndefined();
+    expect(winLocal.calls).toEqual([]);
+
+    const winToken = harness({
+      platform: 'win32',
+      personal: true,
+      env: { gh_token: 'win-explicit' },
+    });
+    expect((await winToken.build(['pr', 'comment', '1'])).env.gh_token).toBe('win-explicit');
+    expect(winToken.calls).toEqual([]);
+  });
+  it('never replays multi-step commands like pr close --comment or issue create --project on integration 403', async () => {
+    const prClose = harness({
+      personal: true,
+      localToken: 'native-token',
+      executions: [
+        { code: 1, stderr: 'GraphQL: Resource not accessible by integration (closePullRequest)\n' },
+      ],
+    });
+    expect(
+      await prClose.execute(['pr', 'close', '1', '--comment', 'done', '-R', 'owner/repo'])
+    ).toBe(1);
+    expect(prClose.identities).toEqual(['personal:owner/repo']);
+    expect(prClose.stderr.mock.calls.map((args) => args.join(' ')).join('\n')).toContain(
+      'LODY_GITHUB_AUTH=local gh'
+    );
+
+    const issueWithProject = harness({
+      personal: true,
+      localToken: 'native-token',
+      executions: [
+        {
+          code: 1,
+          stderr: 'GraphQL: Resource not accessible by integration (addProjectV2ItemById)\n',
+        },
+      ],
+    });
+    expect(
+      await issueWithProject.execute([
+        'issue',
+        'create',
+        '-R',
+        'owner/repo',
+        '--title',
+        'T',
+        '--project',
+        'Roadmap',
+      ])
+    ).toBe(1);
+    expect(issueWithProject.identities).toEqual(['personal:owner/repo']);
+  });
+  it('advances REST pr create to local on real gh api 403 JSON stdout and skips fallback when stdin was consumed', async () => {
     const h = harness({
       personal: true,
       localToken: 'native-token',
       executions: [
-        { code: 1, stderr: 'gh: Resource not accessible by integration (HTTP 403)\n' },
+        {
+          code: 1,
+          stdout:
+            '{"message":"Resource not accessible by integration","documentation_url":"https://docs.github.com/rest/pulls/pulls#create-a-pull-request"}\n',
+          stderr: 'gh: Resource not accessible by integration (HTTP 403)\n',
+        },
         { code: 0, stdout: 'https://github.com/owner/repo/pull/88\n' },
       ],
     });
@@ -726,6 +804,36 @@ describe('generated gh command boundary', () => {
         body: { contextToken: 'context', url: 'https://github.com/owner/repo/pull/88' },
       },
     ]);
+
+    const stdinBody = harness({
+      personal: true,
+      localToken: 'native-token',
+      bodyFiles: { '0': 'Body from stdin' },
+      executions: [
+        {
+          code: 1,
+          stdout: '{"message":"Resource not accessible by integration"}\n',
+          stderr: 'gh: Resource not accessible by integration (HTTP 403)\n',
+        },
+      ],
+    });
+    expect(
+      await stdinBody.execute([
+        'pr',
+        'create',
+        '-R',
+        'owner/repo',
+        '--title',
+        'T',
+        '--body-file',
+        '-',
+        '--base',
+        'main',
+        '--head',
+        'feature',
+      ])
+    ).toBe(1);
+    expect(stdinBody.identities).toEqual(['personal:owner/repo']);
   });
   it('prints managed source and LODY_GITHUB_AUTH=local hint on non-replayable 403 failure for owners', async () => {
     const h = harness({
