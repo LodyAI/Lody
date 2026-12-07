@@ -30,7 +30,11 @@ import {
   pendingRoostHandleRelease,
   type RoostStreamsSyncAuth,
 } from '@/session/roost-streams-sync';
-import type { SessionBackend, SessionBackendFactory } from '@/session/session-backend';
+import type {
+  SessionBackend,
+  SessionBackendFactory,
+  SessionHistoryReadPort,
+} from '@/session/session-backend';
 import { readLatestTurn, type SessionDataChangeListener } from '@lody/shared/session-data';
 import { isContainer, type LoroDoc, type LoroList, type LoroMap } from 'loro-crdt';
 import {
@@ -4758,7 +4762,7 @@ export function subscribeSessionChanges(
   sessionDoc: Pick<SessionDocument, 'subscribeAll'> &
     Partial<Pick<SessionDocument, 'subscribeControl' | 'getSessionBackend'>>,
   listener: () => void,
-  backend?: Pick<SessionBackend, 'subscribeHistory'>
+  backend?: Pick<SessionHistoryReadPort, 'subscribeHistory'>
 ): () => void {
   const backendAccessor = sessionDoc.getSessionBackend;
   backend ??= backendAccessor?.call(sessionDoc);
