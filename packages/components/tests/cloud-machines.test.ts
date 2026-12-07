@@ -291,7 +291,7 @@ describe('createCloudMachineWakeCoordinator', () => {
     vi.useRealTimers();
   });
 
-  it('debounces concurrent calls, enforces per-machine cooldown, and clears waking state on timeout or real online', async () => {
+  it('debounces concurrent send wakes, enforces per-machine cooldown, and clears waking state on timeout or non-ready lifecycle', async () => {
     vi.useFakeTimers();
     let nowMs = 1_000;
     const coordinator = createCloudMachineWakeCoordinator({ now: () => nowMs });
@@ -310,7 +310,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       workspaceId: 'ws-1',
       machineId,
       isReadyCloudMachine: true,
-      isRealOnline: false,
       requestEnsureAwake: makeRequest,
       onMarkWaking: (id) => waking.add(id),
       onClearWaking: (id) => waking.delete(id),
@@ -319,7 +318,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       workspaceId: 'ws-1',
       machineId,
       isReadyCloudMachine: true,
-      isRealOnline: false,
       requestEnsureAwake: makeRequest,
       onMarkWaking: (id) => waking.add(id),
       onClearWaking: (id) => waking.delete(id),
@@ -335,7 +333,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       workspaceId: 'ws-1',
       machineId,
       isReadyCloudMachine: true,
-      isRealOnline: false,
       requestEnsureAwake: async () => {
         wakeRequests.push(`${nowMs}`);
       },
@@ -349,7 +346,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       workspaceId: 'ws-1',
       machineId,
       isReadyCloudMachine: true,
-      isRealOnline: false,
       requestEnsureAwake: async () => {
         wakeRequests.push(`${nowMs}`);
       },
@@ -367,8 +363,8 @@ describe('createCloudMachineWakeCoordinator', () => {
     await coordinator.ensureAwake({
       workspaceId: 'ws-1',
       machineId,
-      isReadyCloudMachine: true,
-      isRealOnline: true,
+      isReadyCloudMachine: false,
+      lifecycleState: 'error',
       requestEnsureAwake: async () => {
         wakeRequests.push(`${nowMs}`);
       },
@@ -379,7 +375,7 @@ describe('createCloudMachineWakeCoordinator', () => {
     expect(waking.has(machineId)).toBe(false);
   });
 
-  it('overrides stale realOnline heartbeats when powerState is asleep/stopping or force=true, and propagates manual errors', async () => {
+  it('swallows automatic send-wake errors and propagates forced/manual wake errors', async () => {
     let nowMs = 10_000;
     const coordinator = createCloudMachineWakeCoordinator({ now: () => nowMs });
     const machineId = 'cloud-stale' as MachineId;
@@ -391,14 +387,13 @@ describe('createCloudMachineWakeCoordinator', () => {
       machineId,
       isReadyCloudMachine: true,
       powerState: 'asleep',
-      isRealOnline: true,
       requestEnsureAwake: async () => {
-        wakeRequests.push('asleep-override');
+        wakeRequests.push('asleep-wake');
       },
       onMarkWaking: (id) => waking.add(id),
       onClearWaking: (id) => waking.delete(id),
     });
-    expect(wakeRequests).toEqual(['asleep-override']);
+    expect(wakeRequests).toEqual(['asleep-wake']);
 
     nowMs += CLOUD_MACHINE_WAKE_COOLDOWN_MS + 1;
     await coordinator.ensureAwake({
@@ -406,14 +401,13 @@ describe('createCloudMachineWakeCoordinator', () => {
       machineId,
       isReadyCloudMachine: true,
       powerState: 'stopping',
-      isRealOnline: true,
       requestEnsureAwake: async () => {
-        wakeRequests.push('stopping-override');
+        wakeRequests.push('stopping-wake');
       },
       onMarkWaking: (id) => waking.add(id),
       onClearWaking: (id) => waking.delete(id),
     });
-    expect(wakeRequests).toEqual(['asleep-override', 'stopping-override']);
+    expect(wakeRequests).toEqual(['asleep-wake', 'stopping-wake']);
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     nowMs += CLOUD_MACHINE_WAKE_COOLDOWN_MS + 1;
@@ -423,7 +417,6 @@ describe('createCloudMachineWakeCoordinator', () => {
         machineId,
         isReadyCloudMachine: true,
         powerState: 'asleep',
-        isRealOnline: false,
         requestEnsureAwake: async () => {
           throw new Error('auto wake unavailable');
         },
@@ -440,7 +433,6 @@ describe('createCloudMachineWakeCoordinator', () => {
         machineId,
         isReadyCloudMachine: true,
         powerState: 'awake',
-        isRealOnline: true,
         force: true,
         requestEnsureAwake: async () => {
           throw new Error('backend wake failed');
@@ -452,7 +444,7 @@ describe('createCloudMachineWakeCoordinator', () => {
     expect(waking.has(machineId)).toBe(false);
   });
 
-  it('wakes on reason=send despite stale heartbeat, resets cooldown on sleep transition, and separates wakeable vs selectable lifecycles', async () => {
+  it('wakes on reason=send despite stale powerState, resets cooldown on sleep transition, and separates wakeable vs selectable lifecycles', async () => {
     let nowMs = 20_000;
     const coordinator = createCloudMachineWakeCoordinator({ now: () => nowMs });
     const machineId = 'cloud-send' as MachineId;
@@ -477,22 +469,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       machineId,
       isReadyCloudMachine: true,
       powerState: 'awake',
-      isRealOnline: true,
-      reason: 'intent',
-      requestEnsureAwake: async () => {
-        wakeRequests.push('intent');
-      },
-      onMarkWaking: (id) => waking.add(id),
-      onClearWaking: (id) => waking.delete(id),
-    });
-    expect(wakeRequests).toEqual([]);
-
-    await coordinator.ensureAwake({
-      workspaceId: 'ws-1',
-      machineId,
-      isReadyCloudMachine: true,
-      powerState: 'awake',
-      isRealOnline: true,
       reason: 'send',
       requestEnsureAwake: async () => {
         wakeRequests.push('send-1');
@@ -508,7 +484,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       machineId,
       isReadyCloudMachine: true,
       powerState: 'awake',
-      isRealOnline: true,
       reason: 'send',
       requestEnsureAwake: async () => {
         wakeRequests.push('send-suppressed-by-cooldown');
@@ -525,7 +500,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       machineId,
       isReadyCloudMachine: true,
       powerState: 'asleep',
-      isRealOnline: true,
       reason: 'send',
       requestEnsureAwake: async () => {
         wakeRequests.push('send-after-sleep-reset');
@@ -541,7 +515,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       isReadyCloudMachine: false,
       lifecycleState: 'updating_spec',
       powerState: 'asleep',
-      isRealOnline: false,
       reason: 'send',
       requestEnsureAwake: async () => {
         wakeRequests.push('unexpected-during-updating-spec');
@@ -584,7 +557,6 @@ describe('createCloudMachineWakeCoordinator', () => {
       isReadyCloudMachine: false,
       lifecycleState: 'updating_spec',
       powerState: 'asleep',
-      isRealOnline: false,
       reason: 'send',
       requestEnsureAwake: async () => {},
       onMarkWaking: (id) => waking.add(id),
@@ -608,7 +580,6 @@ describe('createCloudMachineWakeCoordinator', () => {
         machineId,
         isReadyCloudMachine: true,
         powerState: 'asleep',
-        isRealOnline: false,
         reason: 'send',
         requestEnsureAwake: async () => {
           wakeRequests.push('send-fail-1');
@@ -626,7 +597,6 @@ describe('createCloudMachineWakeCoordinator', () => {
         machineId,
         isReadyCloudMachine: true,
         powerState: 'asleep',
-        isRealOnline: false,
         reason: 'send',
         requestEnsureAwake: async () => {
           wakeRequests.push('suppressed-during-cooldown');
@@ -644,7 +614,6 @@ describe('createCloudMachineWakeCoordinator', () => {
         machineId,
         isReadyCloudMachine: true,
         powerState: 'asleep',
-        isRealOnline: false,
         reason: 'send',
         requestEnsureAwake: () =>
           new Promise<void>((_resolve, reject) => {
@@ -663,7 +632,6 @@ describe('createCloudMachineWakeCoordinator', () => {
         isReadyCloudMachine: false,
         lifecycleState: 'updating_spec',
         powerState: 'asleep',
-        isRealOnline: false,
         reason: 'send',
         requestEnsureAwake: async () => {},
         onMarkWaking: (id) => waking.add(id),
@@ -676,7 +644,6 @@ describe('createCloudMachineWakeCoordinator', () => {
         isReadyCloudMachine: true,
         lifecycleState: 'ready',
         powerState: 'asleep',
-        isRealOnline: false,
         reason: 'send',
         requestEnsureAwake: () =>
           new Promise<void>((resolve) => {
