@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowLeft, PanelRight, Pin, PinOff } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import { cn } from '@/lib/utils';
-import { isElectronRenderer, isMacOSElectronRenderer } from '@/lib/electron';
+import { isMacOSElectronRenderer } from '@/lib/electron';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { PopupWindowShell, waitForPopupStylesheets } from '@/lib/popup-window-portal';
+import { PopupWindowShell, type PopupWindowTarget } from '@/lib/popup-window-portal';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
   useMacTrafficLightRowPadStyle,
@@ -17,8 +17,7 @@ import {
 } from '@/ui/window-drag-region';
 
 export type DetachedPanelWindowPortalProps = {
-  windowName?: string;
-  popup: Window;
+  target: PopupWindowTarget;
   /** Compact title shown in the window header bar. */
   title: string;
   /** Informative OS / Dock window title (falls back to `title`). */
@@ -162,8 +161,7 @@ const styles = stylex.create({
 });
 
 export function DetachedPanelWindowPortal({
-  windowName,
-  popup,
+  target,
   title,
   windowTitle,
   subtitle,
@@ -180,31 +178,29 @@ export function DetachedPanelWindowPortal({
   const { t } = useTranslation();
   const [pinned, setPinned] = useState(false);
   const shownRef = useRef(false);
-  const electron = isElectronRenderer();
+  const { popup } = target;
+  const electronWindowName = target.host === 'electron' ? target.windowName : null;
 
-  useEffect(() => {
-    if (shownRef.current) return undefined;
-    let cancelled = false;
-    void waitForPopupStylesheets(popup.document).then(() => {
-      if (cancelled || popup.closed || shownRef.current) return;
-      shownRef.current = true;
-      if (windowName && electron) {
-        void getIpcServices()
-          ?.app.updateDetachedPanelWindow(windowName, { type: 'show' })
-          .catch(console.error);
-      } else {
-        popup.focus();
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [electron, popup, windowName]);
+  const handleStylesReady = useCallback(() => {
+    if (shownRef.current || popup.closed) return;
+    shownRef.current = true;
+    if (electronWindowName) {
+      void getIpcServices()
+        ?.app.updateDetachedPanelWindow(electronWindowName, { type: 'show' })
+        .catch(console.error);
+    } else {
+      popup.focus();
+    }
+  }, [electronWindowName, popup]);
 
   if (popup.closed) return null;
 
   return createPortal(
-    <PopupWindowShell popup={popup} windowName={windowName} title={windowTitle ?? title}>
+    <PopupWindowShell
+      target={target}
+      title={windowTitle ?? title}
+      onStylesReady={handleStylesReady}
+    >
       {({ fullscreen }) => (
         <DetachedPanelFrame
           title={title}
@@ -216,7 +212,7 @@ export function DetachedPanelWindowPortal({
           conflict={conflict}
           moreSlot={moreSlot}
           showMacInset={isMacOSElectronRenderer() && !fullscreen}
-          showPin={Boolean(windowName && electron)}
+          showPin={electronWindowName !== null}
           pinned={pinned}
           pinLabel={
             pinned
@@ -227,9 +223,9 @@ export function DetachedPanelWindowPortal({
           onBack={onBack}
           backLabel={backLabel ?? t('common.back', 'Back')}
           onTogglePin={() => {
-            if (!windowName) return;
+            if (!electronWindowName) return;
             void getIpcServices()
-              ?.app.updateDetachedPanelWindow(windowName, { type: 'pin', pinned: !pinned })
+              ?.app.updateDetachedPanelWindow(electronWindowName, { type: 'pin', pinned: !pinned })
               .then(setPinned)
               .catch(console.error);
           }}

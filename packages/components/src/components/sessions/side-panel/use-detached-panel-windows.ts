@@ -197,13 +197,24 @@ export function useDetachedPanelWindows(options: {
 
   const detachedTabIds = useMemo(() => new Set(entries.map((entry) => entry.tabId)), [entries]);
 
-  return {
-    detachedWindows: entries,
-    detachedTabIds,
-    detachTab,
-    dockTab,
-    focusDetachedTab,
-    renameDetachedTabId,
-    closeAllDetachedWindows,
-  };
+  return useMemo(
+    () => ({
+      detachedWindows: entries,
+      detachedTabIds,
+      detachTab,
+      dockTab,
+      focusDetachedTab,
+      renameDetachedTabId,
+      closeAllDetachedWindows,
+    }),
+    [
+      closeAllDetachedWindows,
+      detachTab,
+      detachedTabIds,
+      dockTab,
+      entries,
+      focusDetachedTab,
+      renameDetachedTabId,
+    ]
+  );
 }

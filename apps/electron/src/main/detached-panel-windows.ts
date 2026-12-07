@@ -85,8 +85,7 @@ export function allowDetachedPanelWindow(
     },
     onRevealTimeout: (handle) => {
       if (handle.owner.isDestroyed()) return
-      handle.ready = true
-      handle.cancelReveal()
+      handle.reveal()
       focusMainWindow(handle.window)
     },
     onOwnerLoss: (handle) => {
@@ -111,10 +110,7 @@ export function updateDetachedPanelWindow(
   }
   switch (action.type) {
     case 'show':
-      if (!record.ready) {
-        record.ready = true
-        record.cancelReveal()
-      }
+      record.reveal()
       focusMainWindow(record.window)
       return record.window.isAlwaysOnTop()
     case 'pin':

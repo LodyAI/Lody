@@ -47,12 +47,11 @@ import { cn } from '@/lib/utils';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import {
   getEffectiveSidePanelTabSplit,
+  groupSidePanelVisualSlots,
   isDetachableSidePanelKind,
   isMultiInstanceSidePanelKind,
   isSameDropIntent,
   isSplittableSidePanelKind,
-  isViewerTabId,
-  parseSideSessionPanelTabId,
   resolveSidePanelDropIntent,
   type PersistablePanelInstanceKind,
   type SidePanelKind,
@@ -74,41 +73,11 @@ export type SessionSidePanelTabItem = {
   disabled?: boolean;
 };
 
-export type SessionSidePanelOption = Omit<SessionSidePanelTabItem, 'id' | 'kind'> & {
-  id: PersistablePanelInstanceKind | 'side-session';
-  kind: PersistablePanelInstanceKind | 'session';
-};
-
-export type SidePanelTabSelection = {
-  activeSidebarTabId: string | null;
-  activeSideSessionId: string | null;
-  activeViewerTabId: string | null;
-};
-
-export function getSidePanelTabSelection(tabId: string | null): SidePanelTabSelection {
-  if (tabId !== null && isViewerTabId(tabId)) {
-    return {
-      activeSidebarTabId: null,
-      activeSideSessionId: null,
-      activeViewerTabId: tabId,
-    };
-  }
-
-  const sideSessionId = tabId === null ? null : parseSideSessionPanelTabId(tabId);
-  if (sideSessionId) {
-    return {
-      activeSidebarTabId: null,
-      activeSideSessionId: sideSessionId,
-      activeViewerTabId: null,
-    };
-  }
-
-  return {
-    activeSidebarTabId: tabId,
-    activeSideSessionId: null,
-    activeViewerTabId: null,
-  };
-}
+export type SessionSidePanelOption = Omit<SessionSidePanelTabItem, 'id' | 'kind'> &
+  (
+    | { [K in PersistablePanelInstanceKind]: { id: K; kind: K } }[PersistablePanelInstanceKind]
+    | { id: 'side-session'; kind: 'session' }
+  );
 
 export function getSideChatLauncherState(args: {
   providerSupportsFork: boolean;
@@ -938,28 +907,10 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   const canDragAnyTab = reorderEnabled || detachEnabled;
 
   // Map visual slots in display order (each split group counts as one visual slot).
-  const visualSlots = useMemo(() => {
-    const result: Array<
-      | { kind: 'single'; tab: SessionSidePanelTabItem }
-      | { kind: 'group'; members: SessionSidePanelTabItem[] }
-    > = [];
-    let emittedGroup = false;
-    for (const tab of tabs) {
-      if (effectiveSplit && (effectiveSplit[0] === tab.id || effectiveSplit[1] === tab.id)) {
-        if (emittedGroup) continue;
-        emittedGroup = true;
-        const members = effectiveSplit
-          .map((id) => tabs.find((candidate) => candidate.id === id))
-          .filter((candidate): candidate is SessionSidePanelTabItem => Boolean(candidate));
-        if (members.length === 2) {
-          result.push({ kind: 'group', members });
-        }
-        continue;
-      }
-      result.push({ kind: 'single', tab });
-    }
-    return result;
-  }, [effectiveSplit, tabs]);
+  const visualSlots = useMemo(
+    () => groupSidePanelVisualSlots(tabs, (tab) => tab.id, effectiveSplit),
+    [effectiveSplit, tabs]
+  );
 
   const registerElement = useCallback(
     (tabId: string, element: HTMLDivElement | null, active: boolean) => {
@@ -976,24 +927,24 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   const measureSlots = (): SidePanelTabSlotSpan[] => {
     const spans: SidePanelTabSlotSpan[] = [];
     for (const slot of visualSlots) {
-      if (slot.kind === 'group' && effectiveSplit) {
+      if (slot.kind === 'split') {
         const rect = groupRef.current?.getBoundingClientRect();
         if (rect) {
           spans.push({
             slotKind: 'split-group',
-            id: effectiveSplit[0],
-            split: effectiveSplit,
+            id: slot.split[0],
+            split: slot.split,
             left: rect.left,
             right: rect.right,
           });
         }
-      } else if (slot.kind === 'single') {
-        const rect = tabElementsRef.current.get(slot.tab.id)?.getBoundingClientRect();
+      } else {
+        const rect = tabElementsRef.current.get(slot.item.id)?.getBoundingClientRect();
         if (rect) {
           spans.push({
             slotKind: 'single',
-            id: slot.tab.id,
-            kind: slot.tab.kind,
+            id: slot.item.id,
+            kind: slot.item.kind,
             left: rect.left,
             right: rect.right,
           });
@@ -1238,8 +1189,8 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
             <LayoutGroup id={layoutGroupId}>
               <div role="tablist" {...stylex.props(styles.tabList)}>
                 {visualSlots.map((slot) => {
-                  if (slot.kind === 'group') {
-                    const groupActive = slot.members.some((member) => member.id === activeTabId);
+                  if (slot.kind === 'split') {
+                    const groupActive = slot.items.some((member) => member.id === activeTabId);
                     return (
                       <motion.div
                         key="split-group"
@@ -1255,7 +1206,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
                           dropIntent?.kind === 'unsplit' && styles.groupDetaching
                         )}
                       >
-                        {slot.members.map((member) => (
+                        {slot.items.map((member) => (
                           <SidePanelTab
                             key={member.id}
                             {...getTabProps(member)}
@@ -1272,7 +1223,11 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
                     );
                   }
                   return (
-                    <SidePanelTab key={slot.tab.id} {...getTabProps(slot.tab)} groupRole={null} />
+                    <SidePanelTab
+                      key={slot.item.id}
+                      {...getTabProps(slot.item)}
+                      groupRole={null}
+                    />
                   );
                 })}
               </div>

@@ -1,11 +1,74 @@
+import type { SessionId } from '@lody/shared';
 import {
   isSplittableSidePanelKind,
   isSplittableSidePanelTabId,
+  parseSidePanelTabId,
+  type SidePanelInstance,
   type SidePanelKind,
   type SplittableSidePanelTabId,
 } from './registry';
 
 export type SidePanelTabSplit = readonly [SplittableSidePanelTabId, SplittableSidePanelTabId];
+
+export type SidePanelTabSelection = {
+  readonly activeSidebarTab: SidePanelInstance['id'] | null;
+  readonly activeSideSessionId: SessionId | null;
+  readonly activeViewerTabId: string | null;
+};
+
+export function getSidePanelTabSelection(tabId: string | null): SidePanelTabSelection {
+  if (!tabId) {
+    return { activeSidebarTab: null, activeSideSessionId: null, activeViewerTabId: null };
+  }
+  const parsed = parseSidePanelTabId(tabId);
+  if (parsed?.category === 'viewer') {
+    return { activeSidebarTab: null, activeSideSessionId: null, activeViewerTabId: tabId };
+  }
+  if (parsed?.category === 'side-session') {
+    return {
+      activeSidebarTab: null,
+      activeSideSessionId: parsed.sessionId,
+      activeViewerTabId: null,
+    };
+  }
+  if (parsed?.category === 'singleton' || parsed?.category === 'multi') {
+    return { activeSidebarTab: parsed.id, activeSideSessionId: null, activeViewerTabId: null };
+  }
+  return { activeSidebarTab: null, activeSideSessionId: null, activeViewerTabId: null };
+}
+
+export type SidePanelVisualSlot<T> =
+  | { readonly kind: 'single'; readonly item: T }
+  | { readonly kind: 'split'; readonly items: readonly [T, T]; readonly split: SidePanelTabSplit };
+
+export function groupSidePanelVisualSlots<T>(
+  items: readonly T[],
+  getId: (item: T) => string,
+  split: SidePanelTabSplit | null
+): SidePanelVisualSlot<T>[] {
+  const byId = new Map(items.map((item) => [getId(item), item]));
+  const effectiveSplit = split
+    ? getEffectiveSidePanelTabSplit(split, items.map(getId))
+    : null;
+  const slots: SidePanelVisualSlot<T>[] = [];
+  let emittedSplit = false;
+  for (const item of items) {
+    const id = getId(item);
+    if (effectiveSplit && (id === effectiveSplit[0] || id === effectiveSplit[1])) {
+      if (!emittedSplit) {
+        emittedSplit = true;
+        const first = byId.get(effectiveSplit[0]);
+        const second = byId.get(effectiveSplit[1]);
+        if (first && second) {
+          slots.push({ kind: 'split', items: [first, second], split: effectiveSplit });
+        }
+      }
+      continue;
+    }
+    slots.push({ kind: 'single', item });
+  }
+  return slots;
+}
 
 export function reconcileSidePanelTabOrder(
   currentOrder: readonly string[],
@@ -102,8 +165,9 @@ export function reorderSidePanelTabIds(args: {
   draggedTabId: string;
   targetSlotIndex: number;
   split: SidePanelTabSplit | null;
+  unsplit?: boolean;
 }): string[] {
-  const { tabIds, draggedTabId, targetSlotIndex, split } = args;
+  const { tabIds, draggedTabId, targetSlotIndex, split, unsplit = false } = args;
   if (!tabIds.includes(draggedTabId)) return [...tabIds];
 
   const effectiveSplit = getEffectiveSidePanelTabSplit(split, tabIds);
@@ -111,22 +175,23 @@ export function reorderSidePanelTabIds(args: {
     effectiveSplit && (effectiveSplit[0] === draggedTabId || effectiveSplit[1] === draggedTabId)
   );
 
-  const units: string[][] = [];
-  let emittedSplit = false;
-  for (const id of tabIds) {
-    if (
-      effectiveSplit &&
-      !draggingSplitMember &&
-      (effectiveSplit[0] === id || effectiveSplit[1] === id)
-    ) {
-      if (!emittedSplit) {
-        emittedSplit = true;
-        units.push([effectiveSplit[0], effectiveSplit[1]]);
-      }
-      continue;
-    }
-    units.push([id]);
+  // When unsplitting a member, targetSlotIndex was measured against visual slots
+  // where the split group occupied 1 slot. Remove the dragged member from its pair
+  // (keeping its partner in place at the same slot count) before inserting at targetSlotIndex.
+  if (unsplit && effectiveSplit && draggingSplitMember) {
+    const partnerId = effectiveSplit[0] === draggedTabId ? effectiveSplit[1] : effectiveSplit[0];
+    const units = groupSidePanelVisualSlots(tabIds, (id) => id, effectiveSplit).map((slot) =>
+      slot.kind === 'split' ? [partnerId] : [slot.item]
+    );
+    const clampedSlot = Math.max(0, Math.min(targetSlotIndex, units.length));
+    units.splice(clampedSlot, 0, [draggedTabId]);
+    return units.flat();
   }
+
+  const groupedSplit = draggingSplitMember ? null : effectiveSplit;
+  const units = groupSidePanelVisualSlots(tabIds, (id) => id, groupedSplit).map((slot) =>
+    slot.kind === 'split' ? [...slot.items] : [slot.item]
+  );
 
   const fromUnitIndex = units.findIndex((unit) => unit.length === 1 && unit[0] === draggedTabId);
   if (fromUnitIndex === -1) return [...tabIds];
@@ -174,8 +239,8 @@ export type SidePanelTabDropIntent =
   | { readonly kind: 'detach'; readonly tabId: string }
   | null;
 
-export const SPLIT_DETACH_MARGIN_PX = 16;
-export const TAB_DETACH_VERTICAL_THRESHOLD_PX = 56;
+const SPLIT_DETACH_MARGIN_PX = 16;
+const TAB_DETACH_VERTICAL_THRESHOLD_PX = 56;
 const SPLIT_TARGET_INNER_RATIO = 0.56;
 
 export function resolveSidePanelDropIntent(args: {

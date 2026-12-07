@@ -35,7 +35,10 @@ export function TodayCompanion({
   }, [name]);
 
   return (
-    <PopupWindowShell popup={popup} windowName={name} title={t('today.nav', 'Today')}>
+    <PopupWindowShell
+      target={{ host: 'electron', windowName: name, popup }}
+      title={t('today.nav', 'Today')}
+    >
       <div id="root">
         <TodayWindowFrame>
           <TodayView

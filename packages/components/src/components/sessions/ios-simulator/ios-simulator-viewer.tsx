@@ -45,11 +45,11 @@ import type {
 import {
   acquireDevicePreviewFrame,
   releaseDevicePreviewFrame,
-  supportsDevicePreviewFrameCache,
   type DevicePreviewFrameEntry,
 } from './device-preview-cache';
 import { IosSimulatorDeviceFrame } from './ios-simulator-device-frame';
 import { usePopupWindow } from '@/lib/popup-window-portal';
+import { supportsStatePreservingMove } from '@/lib/state-preserving-iframe-host';
 
 const styles = stylex.create({
   frameHost: {
@@ -156,7 +156,7 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, IosSimula
       popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
     const ownerDocument =
       popupWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
-    const useCachedFrame = Boolean(cacheKey) && supportsDevicePreviewFrameCache();
+    const useCachedFrame = Boolean(cacheKey) && supportsStatePreservingMove();
     const stageRef = useRef<HTMLDivElement>(null);
     const hostRef = useRef<HTMLDivElement>(null);
     const frameRef = useRef<HTMLIFrameElement | null>(null);

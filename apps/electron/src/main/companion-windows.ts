@@ -7,15 +7,15 @@ import {
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
 import { installContextMenu } from './context-menu'
 import { isAppQuitting, markCompanionWindow, registerProductWindow } from './window-state'
-import { getMainWindowBackgroundColor, getMainWindowTitleBarOverlay } from './window-theme'
+import { getBaseWindowChromeOptions } from './window-theme'
 
 export type CompanionWindowHandle = {
-  owner: BrowserWindow
-  window: BrowserWindow
-  name: string
-  ready: boolean
-  openedAt: number
-  cancelReveal: () => void
+  readonly owner: BrowserWindow
+  readonly window: BrowserWindow
+  readonly name: string
+  readonly openedAt: number
+  isReady: () => boolean
+  reveal: () => boolean
 }
 
 type OwnerLossFanout = {
@@ -65,18 +65,7 @@ function subscribeOwnerLoss(owner: BrowserWindow, callback: () => void): () => v
 export function buildCompanionBaseOptions(): BrowserWindowConstructorOptions {
   const theme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
   return {
-    show: false,
-    backgroundColor: getMainWindowBackgroundColor(theme),
-    autoHideMenuBar: true,
-    ...(process.platform === 'darwin'
-      ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 16 } }
-      : {}),
-    ...(process.platform === 'win32'
-      ? {
-          titleBarStyle: 'hidden' as const,
-          titleBarOverlay: getMainWindowTitleBarOverlay(theme)
-        }
-      : {}),
+    ...getBaseWindowChromeOptions(theme, process.platform),
     webPreferences: { sandbox: false, nodeIntegration: false, contextIsolation: true }
   }
 }
@@ -103,13 +92,26 @@ export function createCompanionWindowResponse(params: {
     },
     createWindow: (browserOptions) => {
       const window = new BrowserWindow(browserOptions)
+      let ready = false
+      let deadline: ReturnType<typeof setTimeout> | null = null
+      const cancelReveal = () => {
+        if (deadline !== null) {
+          clearTimeout(deadline)
+          deadline = null
+        }
+      }
       const handle: CompanionWindowHandle = {
         owner,
         window,
         name,
-        ready: false,
         openedAt,
-        cancelReveal: () => {}
+        isReady: () => ready,
+        reveal: () => {
+          if (ready) return false
+          ready = true
+          cancelReveal()
+          return true
+        }
       }
       registerProductWindow(window, false)
       markCompanionWindow(window, owner)
@@ -133,21 +135,21 @@ export function createCompanionWindowResponse(params: {
       window.on('enter-full-screen', sendFullscreen)
       window.on('leave-full-screen', sendFullscreen)
 
-      const deadline = setTimeout(() => {
-        if (handle.ready || window.isDestroyed() || isAppQuitting()) return
+      deadline = setTimeout(() => {
+        deadline = null
+        if (ready || window.isDestroyed() || isAppQuitting()) return
         params.onRevealTimeout(handle)
       }, params.revealDeadlineMs)
-      handle.cancelReveal = () => clearTimeout(deadline)
 
       params.onCreated(handle)
 
       const unsubscribeOwnerLoss = subscribeOwnerLoss(owner, () => {
-        clearTimeout(deadline)
+        cancelReveal()
         params.onOwnerLoss(handle)
       })
 
       window.once('closed', () => {
-        clearTimeout(deadline)
+        cancelReveal()
         unsubscribeOwnerLoss()
         params.onClosed(handle)
       })

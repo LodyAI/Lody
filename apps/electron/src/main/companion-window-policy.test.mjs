@@ -45,13 +45,20 @@ describe('companion-window-policy', () => {
 
     assert.equal(store.consume(ownerB, first), null)
     assert.equal(store.consume(ownerA, first)?.name, first)
+    ownerA.active += 1
     assert.equal(store.consume(ownerA, first), null)
+    assert.equal(store.prepare(ownerA, { width: 400, height: 500 }), null)
 
     clock += 5_001
     assert.equal(store.consume(ownerA, second), null)
     const third = store.prepare(ownerA, { width: 400, height: 500 })
     assert.equal(third, 'lody-detached-panel-3')
-    store.clearOwner(ownerA)
+    ownerA.active = 2
     assert.equal(store.consume(ownerA, third), null)
+    ownerA.active = 0
+    const fourth = store.prepare(ownerA, { width: 400, height: 500 })
+    assert.equal(fourth, 'lody-detached-panel-4')
+    store.clearOwner(ownerA)
+    assert.equal(store.consume(ownerA, fourth), null)
   })
 })

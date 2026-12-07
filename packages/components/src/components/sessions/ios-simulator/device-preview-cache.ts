@@ -67,8 +67,6 @@ export const devicePreviewCacheKey = ({
 }): string =>
   `${platform}:${userId ?? ''}:${workspaceId ?? ''}:${toDeviceInstanceScopeId(sessionId, instanceId)}:${machineId}`;
 
-export const supportsDevicePreviewFrameCache = supportsStatePreservingMove;
-
 const destroyFrameEntry = (entry: DevicePreviewFrameEntry): void => {
   entry.parentPort?.close();
   entry.parentPort = null;
@@ -223,7 +221,7 @@ export const releaseDevicePreviewFrame = (cacheKey: string, iframe: HTMLIFrameEl
     iframe.remove();
     return false;
   }
-  if (!supportsDevicePreviewFrameCache()) {
+  if (!supportsStatePreservingMove()) {
     frames.delete(cacheKey);
     destroyFrameEntry(entry);
     return false;

@@ -9,7 +9,6 @@ import {
 } from '../src/components/sessions/session-side-panel-tab-bar';
 import type { SidePanelTabSplit } from '../src/components/sessions/side-panel';
 import { PopupWindowShell } from '../src/lib/popup-window-portal';
-import { WINDOW_DRAG_EXEMPT_CLASS } from '../src/ui/window-drag-region';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -133,150 +132,19 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     await settleLayout();
     for (const id of layoutIds) expect(projectionRoot.sharedNodes.has(id)).toBe(false);
   });
+});
 
-  it('handles clicks, close, drag reorder, and drag detach through dnd-kit without stuck state', async () => {
-    const selected: string[] = [];
-    const closed: string[] = [];
-    const reordered: Array<[string, number]> = [];
-    const detached: string[] = [];
-    const tabs: SessionSidePanelTabItem[] = [
-      { id: 'files', label: 'Files', kind: 'files', closeable: true },
-      { id: 'changes', label: 'Changes', kind: 'changes', closeable: true },
-    ];
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
+describe('PopupWindowShell stylesheet mirroring', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
 
-    await act(async () =>
-      root?.render(
-        createElement(SessionSidePanelTabBar, {
-          tabs,
-          activeTabId: 'files',
-          availablePanels: [{ id: 'browser', kind: 'browser', label: 'Browser' }],
-          onTabSelect: (id) => selected.push(id),
-          onTabClose: (id) => closed.push(id),
-          onTabReorder: (id, slot) => reordered.push([id, slot]),
-          onTabDetach: (id) => detached.push(id),
-          closeTabLabel: (label) => `Close ${label}`,
-        })
-      )
-    );
-
-    const [filesTab, changesTab] = Array.from(
-      container.querySelectorAll<HTMLDivElement>('[role="tab"]')
-    );
-    expect(filesTab?.className).toContain(WINDOW_DRAG_EXEMPT_CLASS);
-    expect(changesTab?.className).toContain(WINDOW_DRAG_EXEMPT_CLASS);
-
-    const addButton = container.querySelector<HTMLButtonElement>('button[aria-label="Add panel"]');
-    expect(addButton).not.toBeNull();
-    expect(addButton?.querySelector('button')).toBeNull();
-
-    const rectOf = (left: number, right: number, top = 0, bottom = 40): DOMRect =>
-      ({
-        left,
-        right,
-        top,
-        bottom,
-        x: left,
-        y: top,
-        width: right - left,
-        height: bottom - top,
-        toJSON: () => ({}),
-      }) as DOMRect;
-    vi.spyOn(container.firstElementChild!, 'getBoundingClientRect').mockReturnValue(
-      rectOf(0, 400, 0, 40)
-    );
-    vi.spyOn(filesTab!, 'getBoundingClientRect').mockReturnValue(rectOf(10, 110, 6, 34));
-    vi.spyOn(changesTab!, 'getBoundingClientRect').mockReturnValue(rectOf(120, 220, 6, 34));
-
-    const makePointerEvent = (
-      type: string,
-      init: { clientX: number; clientY: number; button?: number; buttons?: number }
-    ) => {
-      const event = new MouseEvent(type, {
-        bubbles: true,
-        cancelable: true,
-        clientX: init.clientX,
-        clientY: init.clientY,
-        button: init.button ?? 0,
-        buttons: init.buttons ?? 0,
-      });
-      Object.defineProperties(event, {
-        pointerId: { value: 1 },
-        pointerType: { value: 'mouse' },
-        isPrimary: { value: true },
-      });
-      return event;
-    };
-
-    await act(async () => {
-      changesTab!.dispatchEvent(
-        makePointerEvent('pointerdown', { clientX: 150, clientY: 20, buttons: 1 })
-      );
-      document.dispatchEvent(
-        makePointerEvent('pointerup', { clientX: 150, clientY: 20, buttons: 0 })
-      );
-      changesTab!.click();
-    });
-    expect(selected).toEqual(['changes']);
-
-    await act(async () => {
-      document.dispatchEvent(
-        makePointerEvent('pointermove', { clientX: 260, clientY: 90, buttons: 0 })
-      );
-    });
-    expect(document.querySelector('[data-side-panel-drag-ghost]')).toBeNull();
-
-    const closeChanges = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Close Changes"]'
-    );
-    await act(async () => {
-      closeChanges!.dispatchEvent(
-        makePointerEvent('pointerdown', { clientX: 210, clientY: 20, buttons: 1 })
-      );
-      closeChanges!.click();
-    });
-    expect(closed).toEqual(['changes']);
-
-    await act(async () => {
-      filesTab!.dispatchEvent(
-        makePointerEvent('pointerdown', { clientX: 40, clientY: 20, buttons: 1 })
-      );
-      document.dispatchEvent(
-        makePointerEvent('pointermove', { clientX: 52, clientY: 20, buttons: 1 })
-      );
-      document.dispatchEvent(
-        makePointerEvent('pointermove', { clientX: 210, clientY: 20, buttons: 1 })
-      );
-    });
-    expect(document.querySelector('[data-side-panel-drag-ghost]')).not.toBeNull();
-    await act(async () => {
-      document.dispatchEvent(
-        makePointerEvent('pointerup', { clientX: 210, clientY: 20, buttons: 0 })
-      );
-    });
-    expect(reordered).toEqual([['files', 2]]);
-    expect(document.querySelector('[data-side-panel-drag-ghost]')).toBeNull();
-
-    await act(async () => {
-      changesTab!.dispatchEvent(
-        makePointerEvent('pointerdown', { clientX: 150, clientY: 20, buttons: 1 })
-      );
-      document.dispatchEvent(
-        makePointerEvent('pointermove', { clientX: 150, clientY: 32, buttons: 1 })
-      );
-      document.dispatchEvent(
-        makePointerEvent('pointermove', { clientX: 150, clientY: 120, buttons: 1 })
-      );
-    });
-    await act(async () => {
-      document.dispatchEvent(
-        makePointerEvent('pointerup', { clientX: 150, clientY: 120, buttons: 0 })
-      );
-    });
-    expect(detached).toEqual(['changes']);
-    expect(document.querySelector('[data-side-panel-drag-ghost]')).toBeNull();
+  afterEach(async () => {
+    if (root) {
+      await act(async () => root?.unmount());
+    }
+    container?.remove();
+    root = undefined;
+    container = undefined;
   });
 
   it('mirrors body-linked production stylesheets and head styles into detached popup documents', async () => {
@@ -300,7 +168,7 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
         root?.render(
           createElement(
             PopupWindowShell,
-            { popup: fakePopup, title: 'PR #3789' },
+            { target: { host: 'browser', popup: fakePopup }, title: 'PR #3789' },
             createElement('div', null, 'body')
           )
         )

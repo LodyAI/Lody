@@ -1,6 +1,7 @@
 import { BrowserWindow, type HandlerDetails, type WindowOpenHandlerResponse } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
+import { createCompanionPreparationStore } from './companion-window-policy'
 import { createCompanionWindowResponse, type CompanionWindowHandle } from './companion-windows'
 import { adoptAuxiliaryReloadPath, createMainWindow, focusMainWindow } from './window'
 import { getTodayWindowPath, type TodayWindowTarget } from './today-window-target'
@@ -60,14 +61,15 @@ type Companion = CompanionWindowHandle & {
   target: TodayWindowTarget
 }
 
-const preparations = new WeakMap<
-  BrowserWindow,
-  {
-    name: string
-    target: TodayWindowTarget
-    openedAt: number
-  }
->()
+const preparations = createCompanionPreparationStore<BrowserWindow, TodayWindowTarget>({
+  prefix: 'lody-today-',
+  ttlMs: 2_000,
+  maxPerOwner: 1,
+  now: () => performance.now(),
+  isOwnerAlive: (owner) => !owner.isDestroyed() && owner === getMainWindow() && !isAppQuitting(),
+  countActiveForOwner: () => 0,
+  generateId: () => randomUUID()
+})
 const companions = new Map<string, Companion>()
 let activeTodayWorkspace: string | null = null
 
@@ -82,7 +84,7 @@ export function openTodayWindow(
   setActiveTodayWorkspace(target.workspace)
   const companion = companions.get(target.workspace)
   if (companion) {
-    if (companion.ready) focusMainWindow(companion.window)
+    if (companion.isReady()) focusMainWindow(companion.window)
     return
   }
   lifecycle.open(target, options)
@@ -102,27 +104,20 @@ export function prepareTodayCompanion(
     openTodayWindow(target)
     return null
   }
-  const name = `lody-today-${randomUUID()}`
-  preparations.set(owner, { name, target, openedAt: performance.now() })
-  return name
+  preparations.clearOwner(owner)
+  return preparations.prepare(owner, target)
 }
 
 export function allowTodayCompanion(
   owner: BrowserWindow,
   details: HandlerDetails
 ): WindowOpenHandlerResponse | undefined {
-  const preparation = preparations.get(owner)
-  if (!preparation || details.url !== 'about:blank' || details.frameName !== preparation.name)
-    return
-  preparations.delete(owner)
-  if (
-    performance.now() - preparation.openedAt > 2_000 ||
-    owner !== getMainWindow() ||
-    isAppQuitting()
-  ) {
-    return { action: 'deny' }
+  if (details.url !== 'about:blank' || !preparations.matchesPrefix(details.frameName)) {
+    return undefined
   }
-  const { target, name } = preparation
+  const preparation = preparations.consume(owner, details.frameName)
+  if (!preparation) return { action: 'deny' }
+  const { payload: target, name } = preparation
   if (companions.has(target.workspace) || lifecycle.hasWorkspace(target.workspace)) {
     return { action: 'deny' }
   }
@@ -144,7 +139,7 @@ export function allowTodayCompanion(
   return createCompanionWindowResponse({
     owner,
     name,
-    openedAt: preparation.openedAt,
+    openedAt: preparation.createdAt,
     outlivesOpener: true,
     revealDeadlineMs: 1_500,
     overrideBrowserWindowOptions: getTodayWindowConstructorOptions(),
@@ -176,10 +171,8 @@ export function updateTodayCompanion(
     (entry) => entry.owner === owner && entry.name === name
   )
   if (!companion || companion.window.isDestroyed()) throw new Error('Unknown Today companion')
-  if (action.type === 'show' && !companion.ready) {
-    companion.ready = true
+  if (action.type === 'show' && companion.reveal()) {
     focusMainWindow(companion.window)
-    companion.cancelReveal()
     console.info(
       `[today-window] shared ${JSON.stringify({ shown: Math.round(performance.now() - companion.openedAt) })}`
     )
@@ -233,7 +226,8 @@ function traceTodayWindowBoot(window: BrowserWindow, requestedAt: number): void 
 
 function findOpenTodayWindow(workspace?: string): { window: BrowserWindow; ready: boolean } | null {
   const companion = workspace ? companions.get(workspace) : companions.values().next().value
-  return companion ?? lifecycle.getOpenWindow(workspace)
+  if (companion) return { window: companion.window, ready: companion.isReady() }
+  return lifecycle.getOpenWindow(workspace)
 }
 
 /**

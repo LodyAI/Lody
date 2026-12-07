@@ -1,26 +1,14 @@
-import type { SimulatorIceServer } from './webrtc-protocol';
 import { readIdleSimulatorExterior } from './exterior';
 import { type IosSimulatorRequest, type IosSimulatorResponse } from '@lody/shared';
-import type { Logger } from '@/utils/logger';
-import { QuickTunnelSession } from '@/preview/quick-tunnel-session';
-import { LocalPreviewProxyManager } from '@/preview/local-preview-proxy';
 import { ensureBaguetteBinary } from './baguette-binary';
 import { startBaguetteProcess } from './baguette-process';
 import { createSimulatorGateway } from './gateway';
 import { listSimulatorDevices, bootSimulator, shutdownSimulator } from './devices';
-import { type SimulatorControlLeases } from './control-leases';
+import { DevicePreviewService, type DevicePreviewDependencies } from '../device-preview/service';
+import type { DeviceRequest, DeviceResponse } from '../device-preview/types';
 
-type Dependencies = {
-  workspaceId: string;
-  logger: Logger;
-  runtimeBaseUrl: string;
-  iceServers?: (
-    sessionId: string
-  ) => Promise<{ iceServers: SimulatorIceServer[]; expiresAt: number }>;
+type Dependencies = Omit<DevicePreviewDependencies, 'adapter' | 'authorize'> & {
   authorize(request: IosSimulatorRequest): Promise<void | string>;
-  onAgentPreviewStarted?: (sessionId: string, operationId: string) => Promise<void>;
-  leases?: SimulatorControlLeases;
-  now?: () => number;
   list?: typeof listSimulatorDevices;
   boot?: typeof bootSimulator;
   shutdown?: typeof shutdownSimulator;
@@ -28,14 +16,7 @@ type Dependencies = {
   binary?: (signal: AbortSignal) => Promise<string>;
   process?: typeof startBaguetteProcess;
   gateway?: typeof createSimulatorGateway;
-  localProxy?: Pick<LocalPreviewProxyManager, 'acquire' | 'release'>;
-  tunnel?: (
-    options: ConstructorParameters<typeof QuickTunnelSession>[0]
-  ) => Pick<QuickTunnelSession, 'ready' | 'closed' | 'cancel' | 'activity'>;
 };
-
-import { DevicePreviewService } from '../device-preview/service';
-import type { DeviceRequest, DeviceResponse } from '../device-preview/types';
 function fromRequest(request: IosSimulatorRequest): DeviceRequest {
   const c = request.command;
   return {

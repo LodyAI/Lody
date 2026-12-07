@@ -49,9 +49,17 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   Long-pressing or dragging any tab clear of the tab strip / outside the main window (or using its
   context menu) detaches it into an independent floating window (`DetachedPanelWindowPortal`, backed
   by Electron companion windows in `apps/electron/src/main/detached-panel-windows.ts` and live
-  `WebContentsView` reparenting in `public-browser-service.ts`). Detached windows support Pin
-  (always on top) and Dock Back to the sidebar; closing a detached window re-docks durable Side
-  Chats and dirty file editors instead of discarding them.
+  `WebContentsView` reparenting in `public-browser-service.ts`). `PopupWindowShell` mirrors
+  stylesheets across both `head` and `body` (production `vite-boot-shell.ts` relocates entry
+  `<link rel="stylesheet">` tags into `<body>`) and waits for them to load before revealing Electron
+  detached windows. Detached windows support Pin (always on top), informative deduplicated OS/Dock
+  titles (`formatDetachedPanelWindowTitle`), in-window drill-down (`detachedDrillStacks` with Back
+  navigation when opening files or diffs from detached Files, All Changes, or Side Chat windows),
+  and Dock Back to the sidebar. Dock Back and detached window close promote any dirty drilled file
+  into `viewerTabs` before clearing the drill stack, and closing a detached window re-docks durable
+  Side Chats and dirty file editors instead of discarding them. Keep `desktopPanelShell` free of
+  trapping stacking contexts (`isolation: 'isolate'` at `z-index: auto`) so the `z-index: 20` tab
+  bar stays above Electron's `z-index: 10` `WindowDragStrip`.
   Opening a viewer dedupes by viewer id and expands that panel. Every desktop viewer activation
   path goes through `selectSidePanelTab`, so fixed panels, side chats, and viewers remain mutually
   exclusive even when content opens the viewer without a tab-strip click.

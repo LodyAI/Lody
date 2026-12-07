@@ -12,15 +12,17 @@ import { isValidSessionImagePathSegment, SessionIdSchema } from '@lody/shared';
 import { z } from 'zod';
 import {
   getSideSessionPanelTabId,
-  isSingletonSidePanelKind,
-  isSplittableSidePanelTabId,
+  isPersistableSidePanelSelection,
   normalizeSidePanelInstance,
   parseSidePanelTabId,
   PERSISTABLE_PANEL_INSTANCE_KINDS,
   type PersistablePanelInstanceKind,
   type SidePanelInstance,
 } from '@/components/sessions/side-panel/registry';
-import type { SidePanelTabSplit } from '@/components/sessions/side-panel/model';
+import {
+  getEffectiveSidePanelTabSplit,
+  type SidePanelTabSplit,
+} from '@/components/sessions/side-panel/model';
 
 const DRAFT_TAB_PREFIX = 'draft:';
 const configOptionValueSchema = z.union([z.string(), z.boolean()]);
@@ -98,32 +100,21 @@ const persistedSidePanelStateSchema = z
         : (state.tabs ?? []).map((kind) => ({ id: kind, kind }));
     const instances: SidePanelInstance[] = [];
     const seenIds = new Set<string>();
-    const seenSingletons = new Set<string>();
     for (const item of rawInstances) {
       const normalized = normalizeSidePanelInstance(item.kind, item.id);
       if (seenIds.has(normalized.id)) continue;
-      if (isSingletonSidePanelKind(normalized.kind)) {
-        if (seenSingletons.has(normalized.kind)) continue;
-        seenSingletons.add(normalized.kind);
-      }
       seenIds.add(normalized.id);
       instances.push(normalized);
     }
 
-    const instanceIds = new Set<string>(instances.map((item) => item.id));
-    const [splitStart, splitEnd] = state.split ?? [];
-    const split: SidePanelTabSplit | null =
-      splitStart &&
-      splitEnd &&
-      splitStart !== splitEnd &&
-      instanceIds.has(splitStart) &&
-      instanceIds.has(splitEnd) &&
-      isSplittableSidePanelTabId(splitStart) &&
-      isSplittableSidePanelTabId(splitEnd)
-        ? [splitStart, splitEnd]
-        : null;
+    const instanceIdList = instances.map((item) => item.id);
+    const instanceIds = new Set<string>(instanceIdList);
+    const split: SidePanelTabSplit | null = getEffectiveSidePanelTabSplit(
+      state.split,
+      instanceIdList
+    );
 
-    const tabOrder = Array.from(new Set(state.tabOrder ?? instances.map((item) => item.id)));
+    const tabOrder = Array.from(new Set(state.tabOrder ?? instanceIdList));
 
     const legacyActiveTabId = state.sideSessionId
       ? getSideSessionPanelTabId(state.sideSessionId)
@@ -135,9 +126,11 @@ const persistedSidePanelStateSchema = z
     const parsedActive = rawActiveTabId ? parseSidePanelTabId(rawActiveTabId) : null;
     const activeTabId =
       rawActiveTabId &&
+      parsedActive &&
+      isPersistableSidePanelSelection(parsedActive.kind) &&
       (instanceIds.has(rawActiveTabId) ||
-        parsedActive?.category === 'side-session' ||
-        (parsedActive?.category === 'viewer' && parsedActive.kind !== 'attachment'))
+        parsedActive.category === 'side-session' ||
+        parsedActive.category === 'viewer')
         ? rawActiveTabId
         : null;
 
@@ -171,8 +164,8 @@ export type DraftSessionTab = {
   configOptionValues?: Record<string, AcpConfigOptionValue>;
 };
 export type PersistedViewerTab = z.infer<typeof persistedViewerTabSchema>;
-export type PersistedSidePanelTab = z.infer<typeof persistedSidePanelKindSchema>;
-export type PersistedSidePanelInstance = z.infer<typeof persistedSidePanelInstanceSchema>;
+export type PersistedSidePanelTab = PersistablePanelInstanceKind;
+export type PersistedSidePanelInstance = SidePanelInstance;
 export type PersistedSidePanelState = z.output<typeof persistedSidePanelStateSchema>;
 export type PersistedSidePanelStateInput = z.input<typeof persistedSidePanelStateSchema>;
 export type PersistedLastActiveTabState = z.output<typeof persistedLastActiveTabStateSchema>;

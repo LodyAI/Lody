@@ -60,11 +60,16 @@ export const getSessionDetailInitialTabState = (
     parsedUrlTab.kind === 'empty';
 
   const sidePanel = persistedState?.sidePanel ?? DEFAULT_SIDE_PANEL_STATE;
-  const restoredViewerId =
-    viewerTab?.id ??
-    (sidePanel.activeTabId && viewerTabs.some((tab) => tab.id === sidePanel.activeTabId)
+  const activeSidePanelViewerId =
+    sidePanel.activeTabId && viewerTabs.some((tab) => tab.id === sidePanel.activeTabId)
       ? sidePanel.activeTabId
-      : null);
+      : null;
+  // On desktop, keep restored viewer selection mutually exclusive with a
+  // non-viewer sidePanel.activeTabId; on mobile (oneActiveSurface), viewers
+  // live outside the side panel so legacy viewerTab still restores independently.
+  const restoredViewerId =
+    activeSidePanelViewerId ??
+    (options.oneActiveSurface || !sidePanel.activeTabId ? (viewerTab?.id ?? null) : null);
 
   return {
     viewerTabs,

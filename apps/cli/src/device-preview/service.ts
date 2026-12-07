@@ -120,6 +120,9 @@ export class DevicePreviewService {
     sessionOps.delete(deviceKey);
     sessionOps.set(deviceKey, op);
   }
+  private isOperationTerminal(op: Operation): boolean {
+    return op.abort.signal.aborted || op.state.phase === 'failed' || op.state.phase === 'closed';
+  }
   private findOperation(ownerSessionId: string, operationId?: string): Operation | undefined {
     const sessionOps = this.operations.get(ownerSessionId);
     if (!sessionOps || sessionOps.size === 0) return undefined;
@@ -136,7 +139,7 @@ export class DevicePreviewService {
     let latest: Operation | undefined;
     for (const op of sessionOps.values()) {
       latest = op;
-      if (!op.abort.signal.aborted && op.state.phase !== 'closed' && op.state.phase !== 'failed') {
+      if (!this.isOperationTerminal(op)) {
         active = op;
       } else if (op.resumeAfterIdle) {
         idleResumable = op;
@@ -224,7 +227,7 @@ export class DevicePreviewService {
         if (fromAgent || !this.deps.adapter.exterior)
           return { ...base, success: false, error: 'unsupported' };
         const readExterior = this.deps.adapter.exterior;
-        return await this.serialize('device-exterior', async () => {
+        return await this.serializer.run('device-exterior', async () => {
           if (this.disposed || !current()) throw new Error('Simulator authorization changed.');
           const devices = await this.deps.adapter.list();
           if (!devices.some((device) => device.id === deviceId))
@@ -295,7 +298,7 @@ export class DevicePreviewService {
       }
       const startCommand = command;
       const targetDeviceKey = this.deviceKey(startCommand.id);
-      return await this.serialize(`${ownerSessionId}:${targetDeviceKey}`, async () => {
+      return await this.serializer.run(`${ownerSessionId}:${targetDeviceKey}`, async () => {
         if (this.disposed || !current()) throw new Error('Simulator service is stopping.');
         let sessionOps = this.operations.get(ownerSessionId);
         const existing = sessionOps?.get(targetDeviceKey);
@@ -415,8 +418,7 @@ export class DevicePreviewService {
   }
   private snapshot(op: Operation, remote = op.state.transport === 'remote'): DevicePreview {
     const endpoint = op.endpoints.get(remote);
-    const terminal =
-      op.abort.signal.aborted || op.state.phase === 'failed' || op.state.phase === 'closed';
+    const terminal = this.isOperationTerminal(op);
     return {
       ...op.state,
       transport: remote ? 'remote' : 'local',
@@ -425,9 +427,6 @@ export class DevicePreviewService {
         : {}),
       viewerUrl: terminal ? undefined : endpoint?.viewerUrl,
     };
-  }
-  private serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
-    return this.serializer.run(key, action);
   }
   private async run(sessionId: string, op: Operation): Promise<void> {
     const signal = op.abort.signal;
@@ -649,6 +648,7 @@ export class DevicePreviewService {
         }
       }
     }
+    await this.serializer.drainPrefix(`${sessionId}:`);
   }
   enableRemote(): void {
     this.remoteGeneration++;

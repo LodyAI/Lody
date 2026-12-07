@@ -4,12 +4,24 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import { ModalContainerProvider, PopupContainerProvider } from '@lody/ui/popup-container';
-import { ElectronFullscreenContext, isElectronRenderer } from '@/lib/electron';
+import { ElectronFullscreenContext } from '@/lib/electron';
 import { onIpcEvent } from '@/lib/electron-ipc-client';
+
+export type PopupWindowTarget =
+  | {
+      readonly host: 'electron';
+      readonly windowName: string;
+      readonly popup: Window;
+    }
+  | {
+      readonly host: 'browser';
+      readonly popup: Window;
+    };
 
 export type PopupWindowContextValue =
   | {
@@ -39,7 +51,7 @@ function readStyleText(element: HTMLStyleElement): string {
   }
 }
 
-export function waitForPopupStylesheets(ownerDocument: Document, timeoutMs = 300): Promise<void> {
+function waitForPopupStylesheets(ownerDocument: Document, timeoutMs = 300): Promise<void> {
   const pending = Array.from(
     ownerDocument.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')
   ).filter((link) => {
@@ -76,26 +88,29 @@ export function waitForPopupStylesheets(ownerDocument: Document, timeoutMs = 300
 }
 
 export function PopupWindowShell({
-  popup,
-  windowName,
+  target,
   title,
+  onStylesReady,
   children,
 }: {
-  popup: Window;
-  windowName?: string;
+  target: PopupWindowTarget;
   title: string;
+  onStylesReady?: () => void;
   children: ReactNode | ((state: { fullscreen: boolean }) => ReactNode);
 }) {
   const [fullscreen, setFullscreen] = useState(false);
-  const electron = isElectronRenderer();
+  const { popup } = target;
   const ownerDocument = popup.document;
+  const electronWindowName = target.host === 'electron' ? target.windowName : null;
+  const onStylesReadyRef = useRef(onStylesReady);
+  onStylesReadyRef.current = onStylesReady;
 
   useEffect(() => {
-    if (!windowName || !electron) return undefined;
+    if (!electronWindowName) return undefined;
     return onIpcEvent('app.companionFullscreen', (event) => {
-      if (event.name === windowName) setFullscreen(event.fullscreen);
+      if (event.name === electronWindowName) setFullscreen(event.fullscreen);
     });
-  }, [electron, windowName]);
+  }, [electronWindowName]);
 
   useLayoutEffect(() => {
     ownerDocument.title = title;
@@ -142,8 +157,16 @@ export function PopupWindowShell({
         ownerDocument.head.append(imported);
       }
     };
+    let cancelled = false;
     mirrorAppearance();
     mirrorStyles();
+    if (onStylesReadyRef.current) {
+      void waitForPopupStylesheets(ownerDocument).then(() => {
+        if (!cancelled && !popup.closed) {
+          onStylesReadyRef.current?.();
+        }
+      });
+    }
     const appearanceObserver = new MutationObserver(mirrorAppearance);
     appearanceObserver.observe(source.documentElement, { attributes: true });
     appearanceObserver.observe(source.body, { attributes: true, attributeFilter: ['class'] });
@@ -156,18 +179,19 @@ export function PopupWindowShell({
     const bodyStyleObserver = new MutationObserver(mirrorStyles);
     bodyStyleObserver.observe(source.body, { childList: true });
     return () => {
+      cancelled = true;
       appearanceObserver.disconnect();
       headStyleObserver.disconnect();
       bodyStyleObserver.disconnect();
     };
-  }, [ownerDocument]);
+  }, [ownerDocument, popup]);
 
   const contextValue = useMemo<PopupWindowContextValue>(
     () =>
-      windowName && electron
-        ? { host: 'electron', windowName, ownerWindow: popup, ownerDocument }
+      electronWindowName
+        ? { host: 'electron', windowName: electronWindowName, ownerWindow: popup, ownerDocument }
         : { host: 'browser', ownerWindow: popup, ownerDocument },
-    [electron, ownerDocument, popup, windowName]
+    [electronWindowName, ownerDocument, popup]
   );
 
   return (

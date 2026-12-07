@@ -314,14 +314,15 @@ export class LocalPreviewProxyManager {
       let sessionRecords = this.records.get(options.sessionId);
       const existing = sessionRecords?.get(originKey);
       if (
+        sessionRecords &&
         existing &&
         existing.active &&
         existing.endpoint.target &&
         sameTargetOrigin(existing.endpoint.target, options.target) &&
         existing.remote === Boolean(options.remote)
       ) {
-        sessionRecords!.delete(originKey);
-        sessionRecords!.set(originKey, existing);
+        sessionRecords.delete(originKey);
+        sessionRecords.set(originKey, existing);
         existing.endpoint = {
           ...existing.endpoint,
           viewerUrl: buildLocalViewerUrl(options.target.path, existing.proxyOrigin, existing.token),
@@ -407,11 +408,11 @@ export class LocalPreviewProxyManager {
   async closeSession(sessionId: SessionId, reason: string): Promise<void> {
     this.sessionGenerations.set(sessionId, (this.sessionGenerations.get(sessionId) ?? 0) + 1);
     const sessionRecords = this.records.get(sessionId);
-    if (!sessionRecords) return;
-    const entries = [...sessionRecords.entries()];
+    const entries = sessionRecords ? [...sessionRecords.entries()] : [];
     const results = await Promise.allSettled(
       entries.map(([originKey, record]) => this.closeRecord(sessionId, originKey, record, reason))
     );
+    await this.serializer.drainPrefix(`${sessionId}:`);
     throwCleanupFailures(results);
   }
 
