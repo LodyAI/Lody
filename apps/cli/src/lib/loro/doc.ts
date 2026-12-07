@@ -482,7 +482,8 @@ export interface LoroDocumentManagerOptions {
     | 'requestFeature'
     | 'resolveVerifiedExecutionOriginal'
     | 'attachNativeEngine'
-  >;
+  > &
+    Partial<Pick<CliE2eeWorkspaceLegacy, 'verifyEncryptedUserPrimary'>>;
   streamsTokens?: CloudStreamsTokenPort | null;
   cloudBilling?: CloudBillingPort | null;
   /** One-shot clients route history to the owner; daemons use installed local factories. */
@@ -697,7 +698,8 @@ export class LoroDocumentManager {
     | 'authorizeSessionTarget'
     | 'requestFeature'
     | 'resolveVerifiedExecutionOriginal'
-  >;
+  > &
+    Partial<Pick<CliE2eeWorkspaceLegacy, 'verifyEncryptedUserPrimary'>>;
   private readonly streamsTokens: CloudStreamsTokenPort | null;
   public readonly cloudBilling: CloudBillingPort | null;
   private readonly sessionHistoryFactory?: SessionBackendFactory;
@@ -2740,7 +2742,8 @@ export class LoroDocumentManager {
         (syncOptions) => this.syncRoostCloudHistory(sessionId, syncOptions),
         () => this.wakeRoostCloudHistory(sessionId),
         undefined,
-        this.workspaceId
+        this.workspaceId,
+        this.encryptedWorkspace?.verifyEncryptedUserPrimary
       );
       const meta = options.historyBackend ? undefined : await this.repo.getDocMeta(docId);
       const historyBackend =
@@ -2811,7 +2814,8 @@ export class LoroDocumentManager {
         undefined,
         undefined,
         undefined,
-        this.workspaceId
+        this.workspaceId,
+        this.encryptedWorkspace?.verifyEncryptedUserPrimary
       );
       const meta = await this.repo.getDocMeta(docId);
       const historyBackend = !isLoroRepoDocDeleted(meta)
@@ -2869,7 +2873,8 @@ export class LoroDocumentManager {
         undefined,
         undefined,
         options.remoteSyncTimeoutMs,
-        this.workspaceId
+        this.workspaceId,
+        this.encryptedWorkspace?.verifyEncryptedUserPrimary
       );
       const meta = await this.repo.getDocMeta(docId);
       const historyBackend = !isLoroRepoDocDeleted(meta)
@@ -3942,7 +3947,13 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     }) => Promise<boolean>,
     readonly wakeRoostHistory?: () => void,
     readonly transientRemoteSyncTimeoutMs?: number,
-    readonly workspaceId?: WorkspaceId
+    readonly workspaceId?: WorkspaceId,
+    readonly verifyEncryptedUserPrimary?: (input: {
+      readonly sessionId: string;
+      readonly businessId: string;
+      readonly content: Record<string, unknown>;
+      readonly targetMachineId?: string;
+    }) => boolean | number
   ) {
     this.roomId = getSessionRoomId(this.sessionId);
   }

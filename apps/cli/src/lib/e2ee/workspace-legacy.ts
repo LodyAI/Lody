@@ -49,7 +49,10 @@ import type {
   LocalMachineRpcRequest,
   LocalMachineRpcResponse,
 } from '@lody/shared/local-machine-rpc';
-import { makeVerifiedExecutionIntent } from './execution-intent-verification';
+import {
+  makeVerifiedExecutionIntent,
+  scoreEncryptedUserPrimaryContent,
+} from './execution-intent-verification';
 import { Bytes as IntentBytes } from '@lody/e2ee-core/protocol';
 import {
   E2EE_INTENT_KIND,
@@ -1098,6 +1101,7 @@ async function openWorkspaceOwned(
   let clientLossAuthority:
     | { view: import('@lody/e2ee-core/protocol').LedgerView; generation: number }
     | undefined;
+  let latestVerifiedLedgerState: import('@lody/e2ee-core/protocol').LedgerState | undefined;
   let onUnknownClaimHook: (() => void) | undefined;
   let onVerifiedLedgerRetryHook: (() => void) | undefined;
   const opened = await run(
@@ -1493,6 +1497,7 @@ async function openWorkspaceOwned(
           view: import('@lody/e2ee-core/protocol').LedgerView,
           generation: number
         ) => {
+          latestVerifiedLedgerState = view.inspectState();
           if (daemonLossProbeEnabled) {
             clientLossAuthority = { view, generation };
             daemonLossObserver.changed();
@@ -1579,6 +1584,7 @@ async function openWorkspaceOwned(
         }
       }
       let sharing: Effect.Success<ReturnType<typeof makeLazyMachineSharingHost>> | undefined;
+      const authorizedSharedSigners = new Set<string>();
       const sharingRemote = options.cloud.machineSharing
         ? sharingRemoteFromTransport(options.cloud.machineSharing)
         : undefined;
@@ -1642,12 +1648,15 @@ async function openWorkspaceOwned(
                 const machine = deviceByTransportKey(state, device.publicKey);
                 if (!sharing || machine?.kind !== 'machine' || !machine.machineId)
                   return { allowed: false };
-                return yield* sharing.authorize(
+                const result = yield* sharing.authorize(
                   machine.machineId,
                   requester,
                   localProjectId,
                   sharingRemote
                 );
+                if (result.allowed) authorizedSharedSigners.add(requester);
+                else if (localProjectId === undefined) authorizedSharedSigners.delete(requester);
+                return result;
               })
           : undefined,
       });
@@ -1667,6 +1676,7 @@ async function openWorkspaceOwned(
       return {
         sharing,
         sharingRemote,
+        authorizedSharedSigners,
         runtime,
         executionAuthorization,
         credential,
@@ -2206,6 +2216,7 @@ async function openWorkspaceOwned(
     deviceRevoked = reason === 'device-revoked';
     closed = true;
     opened.executionAuthorization.invalidate();
+    opened.authorizedSharedSigners.clear();
     opened.sharing.stop();
     ledgerBlocked = true;
     clearLedgerRetry();
@@ -2582,6 +2593,7 @@ async function openWorkspaceOwned(
     evidenceTimer = undefined;
     evidenceListeners.clear();
     opened.executionAuthorization.invalidate();
+    opened.authorizedSharedSigners.clear();
     opened.sharing.stop();
     clearLedgerRetry();
     clearRefreshRetry();
@@ -3206,6 +3218,36 @@ async function openWorkspaceOwned(
             epochPhase: epochTransition.phase(),
           })),
     refresh: () => refreshInBackground(),
+    verifyEncryptedUserPrimary: (input: {
+      readonly sessionId: string;
+      readonly businessId: string;
+      readonly content: Record<string, unknown>;
+      readonly targetMachineId?: string;
+    }): number => {
+      if (closed || !latestVerifiedLedgerState) return 0;
+      const selfMachineId =
+        deviceByTransportKey(latestVerifiedLedgerState, opened.signingPublicKey)?.machineId ??
+        options.machineId;
+      const targetMachineId = input.targetMachineId ?? selfMachineId;
+      if (!targetMachineId) return 0;
+      const isSelfTarget = selfMachineId !== undefined && targetMachineId === selfMachineId;
+      return scoreEncryptedUserPrimaryContent({
+        state: latestVerifiedLedgerState,
+        genesis: intentGenesis,
+        workspaceId: options.workspaceId,
+        targetMachineId,
+        sessionId: input.sessionId,
+        businessId: input.businessId,
+        content: input.content,
+        ...(isSelfTarget
+          ? {
+              selfDevice: opened.signingPublicKey,
+              isAuthorizedSigner: (signerKey: string) =>
+                opened.authorizedSharedSigners.has(signerKey),
+            }
+          : {}),
+      });
+    },
     attachNativeEngine,
     /** Actual terminal cleanup receipt; owner close itself never waits for its caller. */
     removalCleanup: () => removalReceipt ?? Promise.resolve(),
