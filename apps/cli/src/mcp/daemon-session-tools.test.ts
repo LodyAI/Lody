@@ -4191,4 +4191,248 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       store.close();
     }
   });
+
+  it('automatically forwards current user-turn images and files from a coordinator to single and batch child create/chat operations unless explicitly excluded', async () => {
+    vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
+    vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
+      id: workspaceId,
+      name: 'Synthetic',
+      slug: 'synthetic',
+      role: 'owner',
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+
+    const existingChildA = 'coord-attach-child-a' as SessionId;
+    const existingChildB = 'coord-attach-child-b' as SessionId;
+    const userTurnId = 'u-coord-with-media';
+
+    daemon.readInvocation = (id) => ({
+      type: 'session/active-invocation-context',
+      active: true,
+      sessionId: id,
+      requesterUserId: ownerUserId,
+      sourceTurnId: userTurnId,
+      inputConfig: { cliType: 'custom', agentType: 'claude' },
+    });
+    daemon.readAccess = () => ({
+      status: 'authorized',
+      workspace: { id: workspaceId, name: 'Synthetic', slug: 'synthetic', role: 'owner' },
+    });
+
+    await manager.repo.upsertDocMeta(getMachineRoomId(machineId), {
+      id: machineId,
+      name: 'Coord Machine',
+      userId: ownerUserId,
+      ownerUserId,
+      protocolCapabilities: {
+        sessionInputAttachments: 1,
+      },
+      createdAt: '2026-12-07T00:00:00.000Z',
+    } as never);
+    for (const meta of [
+      {
+        id: sessionId,
+        machineId,
+        userId: ownerUserId,
+        title: '塞尔达',
+        coordinator: { version: 1, mode: 'bot', name: '塞尔达' },
+        isArchived: false,
+        createdAt: '2026-12-07T00:00:00.000Z',
+      },
+      {
+        id: existingChildA,
+        machineId,
+        userId: ownerUserId,
+        title: 'Child A',
+        openedBySessionId: sessionId,
+        isArchived: false,
+        createdAt: '2026-12-07T00:00:00.000Z',
+      },
+      {
+        id: existingChildB,
+        machineId,
+        userId: ownerUserId,
+        title: 'Child B',
+        openedBySessionId: sessionId,
+        isArchived: false,
+        createdAt: '2026-12-07T00:00:00.000Z',
+      },
+    ] as SessionMeta[]) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(meta.id), meta as never);
+    }
+
+    const userImage = {
+      type: 'image' as const,
+      imageId: 'img-user-auto-1',
+      mimeType: 'image/png',
+      fileName: 'bug.png',
+      sizeBytes: 3072,
+      width: 800,
+      height: 600,
+      transport: 'r2' as const,
+    };
+    const userFile = {
+      type: 'file' as const,
+      fileId: 'file-user-auto-1',
+      fileName: 'trace.log',
+      mimeType: 'text/plain',
+      sizeBytes: 512,
+      sha256: 'a'.repeat(64),
+      textPreview: true,
+      transport: 'r2' as const,
+      uploadedAt: 1000,
+    };
+    const coordDoc = await manager.getOrCreateSessionDoc(sessionId);
+    const coordBackend = await createSessionBackend(coordDoc);
+    await coordBackend.appendHistoryTurn({
+      id: userTurnId,
+      role: 'user',
+      timestamp: '2026-12-07T00:00:01.000Z',
+      items: [{ type: 'text', text: '看看这张截图和日志' }, userImage, userFile],
+    });
+
+    vi.spyOn(sessionCommands, 'validateSessionCreateOptions').mockResolvedValue({
+      mcpServerIds: [],
+    } as never);
+    vi.spyOn(sessionCommands, 'validateSessionChatTarget').mockImplementation(
+      async (_auth, _ws, _mgr, sid) =>
+        ({
+          sessionId: sid,
+          machineId,
+          title: String(sid),
+        }) as never
+    );
+
+    const createdCalls: Array<{
+      prompt: string;
+      inputAttachments: sessionCommands.CreateOptions['inputAttachments'];
+    }> = [];
+    vi.spyOn(sessionCommands, 'createSessionResult').mockImplementation(
+      async (_a, _w, _m, prompt, opts) => {
+        createdCalls.push({ prompt, inputAttachments: opts.inputAttachments });
+        return {
+          sessionId: opts.sessionId!,
+          workspaceId,
+          machineId,
+          userTurnId: opts.userTurnId!,
+          agentConfigId: 'agent-1',
+          openedBySessionId: sessionId,
+        };
+      }
+    );
+
+    const chatCalls: Array<{
+      sessionId: SessionId;
+      attachments: unknown;
+    }> = [];
+    vi.spyOn(sessionCommands, 'sendSessionChatResult').mockImplementation(
+      async (_a, _w, _m, targetSid, _prompt, _cfg, _u, _ru, _opts, _req, input) => {
+        chatCalls.push({ sessionId: targetSid, attachments: input?.attachments });
+        return {
+          sessionId: targetSid,
+          userTurnId: _opts?.userTurnId ?? 'turn-1',
+          delivery: 'queued',
+        } as never;
+      }
+    );
+
+    const call = (tool: string, args: Record<string, unknown>) =>
+      runWithDaemonWorkspace(daemon, () => executeDaemonSessionTool(context(), tool, args));
+
+    const expectedInherited = [
+      { ...userImage, storageSessionId: sessionId },
+      { ...userFile, storageSessionId: sessionId },
+    ];
+
+    // 1. Single lody_session_create with omitted `attachments` auto-forwards user attachments.
+    const singleCreateRes = await call('lody_session_create', {
+      operationId: 'op-auto-create-1',
+      prompt: 'Investigate screenshot and log',
+      useCurrentSessionAsParent: false,
+    });
+    expect(singleCreateRes.isError, JSON.stringify(singleCreateRes.content)).not.toBe(true);
+    expect(createdCalls[0]?.inputAttachments).toEqual(expectedInherited);
+
+    // 2. Explicit `attachments: []` opts out of automatic inheritance.
+    const optOutCreateRes = await call('lody_session_create', {
+      operationId: 'op-auto-create-optout',
+      prompt: 'Unrelated task without attachments',
+      attachments: [],
+      useCurrentSessionAsParent: false,
+    });
+    expect(optOutCreateRes.isError, JSON.stringify(optOutCreateRes.content)).not.toBe(true);
+    expect(createdCalls[1]?.inputAttachments).toBeUndefined();
+
+    // 3. Batch lody_session_create auto-forwards user attachments to every created item.
+    const batchCreateRes = await call('lody_session_create', {
+      operationId: 'op-auto-create-batch',
+      defaults: { useCurrentSessionAsParent: false },
+      items: [
+        { label: 'Frontend', prompt: 'Inspect UI screenshot' },
+        { label: 'Backend', prompt: 'Inspect trace log' },
+      ],
+    });
+    expect(batchCreateRes.isError, JSON.stringify(batchCreateRes.content)).not.toBe(true);
+    expect(createdCalls[2]?.inputAttachments).toEqual(expectedInherited);
+    expect(createdCalls[3]?.inputAttachments).toEqual(expectedInherited);
+
+    // 4. Single lody_session_chat with omitted `attachments` auto-forwards user attachments.
+    const singleChatRes = await call('lody_session_chat', {
+      operationId: 'op-auto-chat-1',
+      sessionId: existingChildA,
+      prompt: 'Forwarding user screenshot',
+    });
+    expect(singleChatRes.isError, JSON.stringify(singleChatRes.content)).not.toBe(true);
+    expect(chatCalls[0]).toEqual({
+      sessionId: existingChildA,
+      attachments: expectedInherited,
+    });
+
+    // 5. Batch lody_session_chat auto-forwards user attachments to every target item.
+    const batchChatRes = await call('lody_session_chat', {
+      operationId: 'op-auto-chat-batch',
+      items: [
+        { sessionId: existingChildA, prompt: 'Check screenshot A' },
+        { sessionId: existingChildB, prompt: 'Check log B' },
+      ],
+    });
+    expect(batchChatRes.isError, JSON.stringify(batchChatRes.content)).not.toBe(true);
+    expect(chatCalls.slice(1)).toEqual([
+      { sessionId: existingChildA, attachments: expectedInherited },
+      { sessionId: existingChildB, attachments: expectedInherited },
+    ]);
+
+    // 6. Ordinary (non-coordinator) session does NOT auto-inherit attachments when omitted.
+    const ordinarySessionId = 'ordinary-no-auto-attach' as SessionId;
+    await manager.repo.upsertDocMeta(getSessionRoomId(ordinarySessionId), {
+      id: ordinarySessionId,
+      machineId,
+      userId: ownerUserId,
+      title: 'Ordinary Session',
+      isArchived: false,
+      createdAt: '2026-12-07T00:00:00.000Z',
+    } as never);
+    const ordinaryDoc = await manager.getOrCreateSessionDoc(ordinarySessionId);
+    const ordinaryBackend = await createSessionBackend(ordinaryDoc);
+    await ordinaryBackend.appendHistoryTurn({
+      id: userTurnId,
+      role: 'user',
+      timestamp: '2026-12-07T00:00:01.000Z',
+      items: [{ type: 'text', text: '普通会话的截图' }, userImage, userFile],
+    });
+    const ordinaryCreateRes = await runWithDaemonWorkspace(daemon, () =>
+      executeDaemonSessionTool(
+        { ...context(), sessionId: ordinarySessionId },
+        'lody_session_create',
+        {
+          operationId: 'op-ordinary-create',
+          prompt: 'Ordinary create without attachments',
+          useCurrentSessionAsParent: false,
+        }
+      )
+    );
+    expect(ordinaryCreateRes.isError, JSON.stringify(ordinaryCreateRes.content)).not.toBe(true);
+    expect(createdCalls[4]?.inputAttachments).toBeUndefined();
+  });
 });

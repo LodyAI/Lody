@@ -79,8 +79,10 @@ import {
 } from '@lody/shared';
 import {
   resolveOrPrepareSessionAttachments,
+  resolveTurnInheritedAttachments,
   type AttachmentHistoryTurn,
 } from '@/lib/session-attachment-reuse';
+import { type SessionInputAttachment } from '@/lib/session-input-content';
 import { createCommandAttachmentTransfer } from '@/lib/cloud-cli-port';
 import {
   enrichAgentMessageAuthorModel,
@@ -4802,40 +4804,60 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
     }
     const preallocatedSessionId = randomUUID() as SessionId;
     const preallocatedUserTurnId = randomUUID();
-    if (args.attachments?.length) {
-      const sourceMachine = await manager.repo.getDocMeta(
-        getMachineRoomId(ctx.machineId as MachineId)
-      );
-      if (
-        !machineSupportsProtocolCapability(
-          sourceMachine?.meta as MachineMeta | undefined,
-          MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
-        )
-      ) {
-        throw new Error('Update the calling machine daemon before sending input attachments');
+    let inputAttachments: SessionInputAttachment[] = [];
+    if (args.attachments !== undefined) {
+      if (args.attachments.length > 0) {
+        const sourceMachine = await manager.repo.getDocMeta(
+          getMachineRoomId(ctx.machineId as MachineId)
+        );
+        if (
+          !machineSupportsProtocolCapability(
+            sourceMachine?.meta as MachineMeta | undefined,
+            MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
+          )
+        ) {
+          throw new Error('Update the calling machine daemon before sending input attachments');
+        }
+        inputAttachments = await resolveOrPrepareSessionAttachments({
+          inputs: args.attachments,
+          cwd: ctx.workdir,
+          containWithin: ctx.workdir,
+          workspaceId: workspace.id as WorkspaceId,
+          callerSessionId: ctx.sessionId,
+          targetSessionId: preallocatedSessionId,
+          sourceMachineId: ctx.machineId as MachineId,
+          targetMachineId,
+          relay: createCommandAttachmentTransfer(
+            auth.token,
+            Boolean(getSessionCommandEnvironment())
+          ),
+          readCallerHistory: () =>
+            readCallerAttachmentHistory(manager, ctx.sessionId, currentSession),
+          readDelegatedTurn: (sessionId, turnId) =>
+            readDelegatedAttachmentTurn(manager, sessionId, turnId, ctx.machineId as MachineId),
+        });
       }
+    } else if (
+      await canInheritCoordinatorAttachments(manager, ctx.machineId as MachineId, currentSession)
+    ) {
+      const sourceTurn = await readCallerSourceTurn(
+        manager,
+        ctx.sessionId,
+        invoking.identity.sourceTurnId,
+        currentSession
+      );
+      inputAttachments = await resolveTurnInheritedAttachments({
+        sourceTurn,
+        cwd: ctx.workdir,
+        containWithin: ctx.workdir,
+        workspaceId: workspace.id as WorkspaceId,
+        callerSessionId: ctx.sessionId,
+        targetSessionId: preallocatedSessionId,
+        sourceMachineId: ctx.machineId as MachineId,
+        targetMachineId,
+        relay: tryCreateCommandAttachmentTransfer(auth.token),
+      });
     }
-    const inputAttachments = await resolveOrPrepareSessionAttachments({
-      inputs: args.attachments ?? [],
-      cwd: ctx.workdir,
-      containWithin: ctx.workdir,
-      workspaceId: workspace.id as WorkspaceId,
-      callerSessionId: ctx.sessionId,
-      targetSessionId: preallocatedSessionId,
-      sourceMachineId: ctx.machineId as MachineId,
-      targetMachineId,
-      ...(args.attachments?.length
-        ? {
-            relay: createCommandAttachmentTransfer(
-              auth.token,
-              Boolean(getSessionCommandEnvironment())
-            ),
-          }
-        : {}),
-      readCallerHistory: () => readCallerAttachmentHistory(manager, ctx.sessionId, currentSession),
-      readDelegatedTurn: (sessionId, turnId) =>
-        readDelegatedAttachmentTurn(manager, sessionId, turnId, ctx.machineId as MachineId),
-    });
     await freezeInvokingAuthor(manager, currentSession, invoking);
     const materializationClaimToken = randomUUID();
     const timing = operationDeadline(args.deadlineSeconds);
@@ -5187,40 +5209,60 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       ),
     };
     const preallocatedUserTurnId = randomUUID();
-    if (args.attachments?.length) {
-      const sourceMachine = await manager.repo.getDocMeta(
-        getMachineRoomId(ctx.machineId as MachineId)
-      );
-      if (
-        !machineSupportsProtocolCapability(
-          sourceMachine?.meta as MachineMeta | undefined,
-          MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
-        )
-      ) {
-        throw new Error('Update the calling machine daemon before sending input attachments');
+    let inputAttachments: SessionInputAttachment[] = [];
+    if (args.attachments !== undefined) {
+      if (args.attachments.length > 0) {
+        const sourceMachine = await manager.repo.getDocMeta(
+          getMachineRoomId(ctx.machineId as MachineId)
+        );
+        if (
+          !machineSupportsProtocolCapability(
+            sourceMachine?.meta as MachineMeta | undefined,
+            MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
+          )
+        ) {
+          throw new Error('Update the calling machine daemon before sending input attachments');
+        }
+        inputAttachments = await resolveOrPrepareSessionAttachments({
+          inputs: args.attachments,
+          cwd: ctx.workdir,
+          containWithin: ctx.workdir,
+          workspaceId: workspace.id as WorkspaceId,
+          callerSessionId: ctx.sessionId,
+          targetSessionId: targetSession.id,
+          sourceMachineId: ctx.machineId as MachineId,
+          targetMachineId: targetSession.machineId,
+          relay: createCommandAttachmentTransfer(
+            auth.token,
+            Boolean(getSessionCommandEnvironment())
+          ),
+          readCallerHistory: () =>
+            readCallerAttachmentHistory(manager, ctx.sessionId, currentSession),
+          readDelegatedTurn: (sessionId, turnId) =>
+            readDelegatedAttachmentTurn(manager, sessionId, turnId, ctx.machineId as MachineId),
+        });
       }
+    } else if (
+      await canInheritCoordinatorAttachments(manager, ctx.machineId as MachineId, currentSession)
+    ) {
+      const sourceTurn = await readCallerSourceTurn(
+        manager,
+        ctx.sessionId,
+        invoking.identity.sourceTurnId,
+        currentSession
+      );
+      inputAttachments = await resolveTurnInheritedAttachments({
+        sourceTurn,
+        cwd: ctx.workdir,
+        containWithin: ctx.workdir,
+        workspaceId: workspace.id as WorkspaceId,
+        callerSessionId: ctx.sessionId,
+        targetSessionId: targetSession.id,
+        sourceMachineId: ctx.machineId as MachineId,
+        targetMachineId: targetSession.machineId,
+        relay: tryCreateCommandAttachmentTransfer(auth.token),
+      });
     }
-    const inputAttachments = await resolveOrPrepareSessionAttachments({
-      inputs: args.attachments ?? [],
-      cwd: ctx.workdir,
-      containWithin: ctx.workdir,
-      workspaceId: workspace.id as WorkspaceId,
-      callerSessionId: ctx.sessionId,
-      targetSessionId: targetSession.id,
-      sourceMachineId: ctx.machineId as MachineId,
-      targetMachineId: targetSession.machineId,
-      ...(args.attachments?.length
-        ? {
-            relay: createCommandAttachmentTransfer(
-              auth.token,
-              Boolean(getSessionCommandEnvironment())
-            ),
-          }
-        : {}),
-      readCallerHistory: () => readCallerAttachmentHistory(manager, ctx.sessionId, currentSession),
-      readDelegatedTurn: (sessionId, turnId) =>
-        readDelegatedAttachmentTurn(manager, sessionId, turnId, ctx.machineId as MachineId),
-    });
     await freezeInvokingAuthor(manager, currentSession, invoking);
     let chatOriginThreadId = invoking.originThreadId;
     if (!chatOriginThreadId && isCoordinatorSession(currentSession)) {
@@ -5451,6 +5493,40 @@ const renameSessionItems = async (
 };
 
 const MAX_ATTACHMENT_REUSE_HISTORY_TURNS = 200;
+
+const tryCreateCommandAttachmentTransfer = (token: string) => {
+  try {
+    return createCommandAttachmentTransfer(token, Boolean(getSessionCommandEnvironment()));
+  } catch {
+    return undefined;
+  }
+};
+
+const canInheritCoordinatorAttachments = async (
+  manager: LoroDocumentManager,
+  sourceMachineId: MachineId,
+  requester: SessionMeta | undefined
+): Promise<boolean> => {
+  if (!isCoordinatorSession(requester)) return false;
+  const sourceMachine = await manager.repo.getDocMeta(getMachineRoomId(sourceMachineId));
+  return machineSupportsProtocolCapability(
+    sourceMachine?.meta as MachineMeta | undefined,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
+  );
+};
+
+const readCallerSourceTurn = async (
+  manager: LoroDocumentManager,
+  sessionId: SessionId,
+  sourceTurnId: string | undefined,
+  meta?: SessionMeta
+): Promise<AttachmentHistoryTurn | undefined> => {
+  const normalizedTurnId = sourceTurnId?.trim();
+  if (!normalizedTurnId) return undefined;
+  const doc = await manager.getOrCreateSessionDoc(sessionId);
+  const read = await (await createSessionBackend(doc, meta)).history.readTurn(normalizedTurnId);
+  return read.state === 'ready' ? read.turn : undefined;
+};
 
 const readCallerAttachmentHistory = async (
   manager: LoroDocumentManager,
@@ -5958,6 +6034,39 @@ const startSessionCreateManyOperation = async (
     canonicalCommand = buildBatchCanonical();
     const initialItems = validatedItems.map((item) => item.operationItem);
     const targetDispatchConfigs = validatedItems.map((item) => item.dispatchConfig);
+    let batchTargetInputAttachments: SessionInputAttachment[][] | undefined;
+    if (await canInheritCoordinatorAttachments(manager, ctx.machineId as MachineId, requester)) {
+      const sourceTurn = await readCallerSourceTurn(
+        manager,
+        ctx.sessionId,
+        invoking.identity.sourceTurnId,
+        requester
+      );
+      const relay = tryCreateCommandAttachmentTransfer(auth.token);
+      const perItemAttachments = await Promise.all(
+        initialItems.map(async (item, index): Promise<SessionInputAttachment[]> => {
+          if (item.status !== 'active') return [];
+          const resolved = resolvedItems[index]?.resolved;
+          const itemTargetMachineId = (resolved?.input.machineId ?? requester.machineId) as
+            | MachineId
+            | undefined;
+          return await resolveTurnInheritedAttachments({
+            sourceTurn,
+            cwd: ctx.workdir,
+            containWithin: ctx.workdir,
+            workspaceId: workspace.id as WorkspaceId,
+            callerSessionId: ctx.sessionId,
+            targetSessionId: item.target.sessionId,
+            sourceMachineId: ctx.machineId as MachineId,
+            targetMachineId: itemTargetMachineId,
+            relay,
+          });
+        })
+      );
+      if (perItemAttachments.some((list) => list.length > 0)) {
+        batchTargetInputAttachments = perItemAttachments;
+      }
+    }
     await freezeInvokingAuthor(manager, requester, invoking);
     const materializationClaimToken = randomUUID();
     const timing = operationDeadline(args.deadlineSeconds);
@@ -5971,6 +6080,9 @@ const startSessionCreateManyOperation = async (
           author: invoking.identity.author,
           operationId: args.operationId,
           kind: 'session_create_many',
+          ...(batchTargetInputAttachments
+            ? { targetInputAttachments: batchTargetInputAttachments }
+            : {}),
           targetRoleSnapshots: resolvedItems.map((item) =>
             item.resolved?.role ? snapshotAgentRole(item.resolved.role) : null
           ),
@@ -6024,6 +6136,7 @@ const startSessionCreateManyOperation = async (
           bindMcpCreateContext(options, invoking.identity, requester);
           bindAgentRoleCreateOptions(options, resolved.role);
           options.sessionId = storedItem.target.sessionId;
+          options.inputAttachments = accepted.operation.targetInputAttachments?.[index];
           options.userTurnId = storedItem.target.userTurnId;
           options.chainDepth = invoking.chainDepth + 1;
           options.bypassSessionQuota = shouldBypassSessionQuota('session_create_many');
@@ -6292,6 +6405,35 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
           : null
       )
     );
+    let batchTargetInputAttachments: SessionInputAttachment[][] | undefined;
+    if (await canInheritCoordinatorAttachments(manager, ctx.machineId as MachineId, requester)) {
+      const sourceTurn = await readCallerSourceTurn(
+        manager,
+        ctx.sessionId,
+        invoking.identity.sourceTurnId,
+        requester
+      );
+      const relay = tryCreateCommandAttachmentTransfer(auth.token);
+      const perItemAttachments = await Promise.all(
+        initialItems.map(async (item, index): Promise<SessionInputAttachment[]> => {
+          if (item.status !== 'active') return [];
+          return await resolveTurnInheritedAttachments({
+            sourceTurn,
+            cwd: ctx.workdir,
+            containWithin: ctx.workdir,
+            workspaceId: workspace.id as WorkspaceId,
+            callerSessionId: ctx.sessionId,
+            targetSessionId: item.target.sessionId,
+            sourceMachineId: ctx.machineId as MachineId,
+            targetMachineId: validatedTargets[index]?.machineId,
+            relay,
+          });
+        })
+      );
+      if (perItemAttachments.some((list) => list.length > 0)) {
+        batchTargetInputAttachments = perItemAttachments;
+      }
+    }
     await freezeInvokingAuthor(manager, requester, invoking);
     const materializationClaimToken = randomUUID();
     const timing = operationDeadline(args.deadlineSeconds);
@@ -6305,6 +6447,9 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
           author: invoking.identity.author,
           operationId: args.operationId,
           kind: 'session_chat_many',
+          ...(batchTargetInputAttachments
+            ? { targetInputAttachments: batchTargetInputAttachments }
+            : {}),
           canonicalCommand,
           frozenContinuationConfig: {
             ...(requester.agentConfigId ? { agentConfigId: requester.agentConfigId } : {}),
@@ -6364,7 +6509,8 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
               workspaceMetaPrewriteSatisfied: true,
               ...(validatedTargets[index] ? { prevalidatedTarget: validatedTargets[index] } : {}),
             },
-            toDelegatedSessionRequester(invoking.identity)
+            toDelegatedSessionRequester(invoking.identity),
+            { attachments: accepted.operation.targetInputAttachments?.[index] }
           );
           await withOperationStore((store) =>
             store.markItemInputDurable(

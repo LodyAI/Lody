@@ -15,6 +15,7 @@ import {
 } from '@lody/shared';
 
 export type AttachmentHistoryTurn = {
+  readonly role?: string;
   readonly items?: readonly unknown[];
 };
 import { type SessionInputAttachment } from './session-input-content';
@@ -161,6 +162,133 @@ const sha256File = async (filePath: string): Promise<string> => {
   return hash.digest('hex').toLowerCase();
 };
 
+const attachmentPrefix = (id: string): string =>
+  `${id.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 8) || 'file'}-`;
+
+const attachmentBlockKey = (block: SessionInputAttachment): string =>
+  block.type === 'image' ? `image:${block.imageId}` : `file:${block.fileId}`;
+
+const findMaterializedAttachmentPath = async (args: {
+  block: SessionInputAttachment;
+  containWithin: string;
+}): Promise<string | undefined> => {
+  let realContainWithin: string;
+  try {
+    realContainWithin = await fs.realpath(args.containWithin);
+  } catch {
+    return undefined;
+  }
+  const attachmentsRoot = path.join(realContainWithin, ATTACHMENTS_DIR_RELATIVE);
+  let entries: string[];
+  try {
+    entries = await fs.readdir(attachmentsRoot);
+  } catch {
+    return undefined;
+  }
+  const prefix = attachmentPrefix(
+    args.block.type === 'image' ? args.block.imageId : args.block.fileId
+  );
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue;
+    const candidate = path.join(attachmentsRoot, name);
+    try {
+      const handle = await fs.open(
+        candidate,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+      );
+      let statSize: number;
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size !== args.block.sizeBytes) continue;
+        statSize = stat.size;
+      } finally {
+        await handle.close();
+      }
+      if (args.block.type === 'file') {
+        const digest = await sha256File(candidate);
+        if (digest !== args.block.sha256.toLowerCase()) continue;
+      }
+      if (statSize > 0) {
+        return path.join(ATTACHMENTS_DIR_RELATIVE, name);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Resolves attachments from the triggering user turn of a coordinator session
+ * so delegated child conversations receive the user's images and files
+ * automatically without relying on the model to transcribe attachment paths.
+ */
+export async function resolveTurnInheritedAttachments(args: {
+  sourceTurn: AttachmentHistoryTurn | undefined;
+  cwd: string;
+  containWithin?: string;
+  workspaceId: WorkspaceId;
+  callerSessionId: SessionId;
+  targetSessionId: SessionId;
+  sourceMachineId: MachineId;
+  targetMachineId?: MachineId;
+  relay?: SessionAttachmentTransfer;
+}): Promise<SessionInputAttachment[]> {
+  if (!args.sourceTurn || args.sourceTurn.role !== 'user') return [];
+  const rawBlocks = collectTurnAttachmentBlocks(args.sourceTurn, args.callerSessionId);
+  if (rawBlocks.length === 0) return [];
+
+  const deduped: SessionInputAttachment[] = [];
+  const seen = new Set<string>();
+  for (const block of rawBlocks) {
+    const key = attachmentBlockKey(block);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(block);
+    if (deduped.length >= SESSION_FILE_MAX_COUNT) break;
+  }
+
+  const resolved = new Map<number, SessionInputAttachment>();
+  const uploadEntries: Array<{ index: number; input: string }> = [];
+
+  for (const [index, block] of deduped.entries()) {
+    if (isBlockTransportCompatible(block, args.targetMachineId)) {
+      resolved.set(index, block);
+      continue;
+    }
+    if (args.containWithin && args.relay) {
+      const materializedRelativePath = await findMaterializedAttachmentPath({
+        block,
+        containWithin: args.containWithin,
+      });
+      if (materializedRelativePath) {
+        uploadEntries.push({ index, input: materializedRelativePath });
+      }
+    }
+  }
+
+  if (uploadEntries.length > 0) {
+    const uploaded = await prepareSessionInputAttachments({
+      paths: uploadEntries.map((entry) => entry.input),
+      cwd: args.cwd,
+      containWithin: args.containWithin,
+      workspaceId: args.workspaceId,
+      sessionId: args.targetSessionId,
+      sourceMachineId: args.sourceMachineId,
+      targetMachineId: args.targetMachineId ?? args.sourceMachineId,
+      ...(args.relay ? { relay: args.relay } : {}),
+    });
+    uploadEntries.forEach((entry, uploadedIndex) => {
+      resolved.set(entry.index, uploaded[uploadedIndex]!);
+    });
+  }
+
+  return deduped.flatMap((_, index) => {
+    const entry = resolved.get(index);
+    return entry ? [entry] : [];
+  });
+}
+
 const tryReuseMaterializedPath = async (args: {
   input: string;
   containWithin: string;
@@ -186,8 +314,6 @@ const tryReuseMaterializedPath = async (args: {
   ) {
     return undefined;
   }
-  const attachmentPrefix = (id: string): string =>
-    `${id.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 8) || 'file'}-`;
 
   let statSize: number;
   try {

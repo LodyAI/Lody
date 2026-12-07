@@ -253,7 +253,7 @@ When results arrive
   the user asks.
 - Report something as done or verified only when the result says so.
 - Images, videos, and documents:
-  - When the user sends attachments, pass their workspace paths (such as `.lody/attachments/...`) in `attachments` of `lody_session_create` or `lody_session_chat` so Lody reuses them without re-uploading.
+  - Any images or files the user attached to their current message are **automatically forwarded** (zero-copy) to child conversations you create or message with `lody_session_create` / `lody_session_chat` (single or batch) when you omit `attachments`. Only pass `attachments` explicitly when forwarding specific attachments from an earlier turn, selecting a subset across different tasks, or passing `attachments: []` to intentionally exclude the current turn's attachments.
   - When a delegated conversation produces images, videos, or documents, its completion result lists them in `output.attachments` with `ref` values (`image:<id>`, `file:<id>`). Pass those `ref` values directly in `attachments` of `lody_coordinator_send_message` to show them to the user, or in `attachments` of `lody_session_create` / `lody_session_chat` to forward them to another conversation without re-uploading.
 
 When the user asks how things are going

@@ -10,7 +10,10 @@ import {
   type SessionFilePayload,
 } from '@lody/shared';
 import { prepareSessionInputAttachments } from './session-input-attachments';
-import { resolveOrPrepareSessionAttachments } from './session-attachment-reuse';
+import {
+  resolveOrPrepareSessionAttachments,
+  resolveTurnInheritedAttachments,
+} from './session-attachment-reuse';
 import { ATTACHMENTS_DIR_RELATIVE, buildAttachmentFileName } from './session-file-attachments';
 import { assistantOutputPreview } from '@/orchestration/coordinator-model';
 import crypto from 'node:crypto';
@@ -407,5 +410,120 @@ describe('session input attachment preparation', () => {
         readDelegatedTurn: async () => undefined,
       })
     ).rejects.toThrow('Attachment reference not found');
+  });
+
+  it('inherits user-turn images and files automatically, skips non-user turns, and uploads materialized local files across machines', async () => {
+    const localDocBytes = Buffer.from('# Local user spec\n');
+    const localDocSha = crypto.createHash('sha256').update(localDocBytes).digest('hex');
+    const localFileId = 'localdoc-001';
+    const attachmentsDir = path.join(root, ATTACHMENTS_DIR_RELATIVE);
+    await fs.mkdir(attachmentsDir, { recursive: true });
+    await fs.writeFile(path.join(attachmentsDir, 'localdoc-spec.md'), localDocBytes);
+
+    const syncedImage = {
+      type: 'image' as const,
+      imageId: 'img-user-01',
+      mimeType: 'image/png',
+      fileName: 'ui.png',
+      sizeBytes: 2048,
+      width: 640,
+      height: 480,
+      transport: 'r2' as const,
+    };
+    const localFile = {
+      type: 'file' as const,
+      fileId: localFileId,
+      fileName: 'spec.md',
+      mimeType: 'text/markdown',
+      sizeBytes: localDocBytes.length,
+      sha256: localDocSha,
+      textPreview: true,
+      transport: 'local' as const,
+      machineId: scope.sourceMachineId,
+    };
+    const userTurn = {
+      role: 'user',
+      items: [{ type: 'image_group', images: [syncedImage, syncedImage] }, localFile],
+    };
+
+    // Same machine: zero-copy reuse for both R2 image and local file (deduplicated).
+    const sameMachine = await resolveTurnInheritedAttachments({
+      sourceTurn: userTurn,
+      cwd: root,
+      containWithin: root,
+      workspaceId: scope.workspaceId,
+      callerSessionId: scope.sessionId,
+      targetSessionId: 'target-same' as SessionId,
+      sourceMachineId: scope.sourceMachineId,
+      targetMachineId: scope.sourceMachineId,
+    });
+    expect(sameMachine).toEqual([
+      { ...syncedImage, storageSessionId: scope.sessionId },
+      { ...localFile, storageSessionId: scope.sessionId },
+    ]);
+
+    // Non-user turn never inherits attachments.
+    const assistantTurn = await resolveTurnInheritedAttachments({
+      sourceTurn: { ...userTurn, role: 'assistant' },
+      cwd: root,
+      containWithin: root,
+      workspaceId: scope.workspaceId,
+      callerSessionId: scope.sessionId,
+      targetSessionId: 'target-same' as SessionId,
+      sourceMachineId: scope.sourceMachineId,
+      targetMachineId: scope.sourceMachineId,
+    });
+    expect(assistantTurn).toEqual([]);
+
+    // Cross-machine: synced R2 image stays zero-copy, while materialized local file uploads via relay.
+    const uploadedRelayIds: string[] = [];
+    const fetchSpy = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/session-files/upload')) {
+        const body = Buffer.from(init?.body as Uint8Array);
+        const fileId = `relay-local-${uploadedRelayIds.length + 1}`;
+        uploadedRelayIds.push(fileId);
+        return Response.json({
+          success: true,
+          file: {
+            type: 'file',
+            fileId,
+            fileName: 'localdoc-spec.md',
+            mimeType: 'text/markdown',
+            sizeBytes: body.length,
+            sha256: createHash('sha256').update(body).digest('hex'),
+            textPreview: true,
+            transport: 'r2',
+            uploadedAt: 2000,
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const crossMachine = await resolveTurnInheritedAttachments({
+      sourceTurn: userTurn,
+      cwd: root,
+      containWithin: root,
+      workspaceId: scope.workspaceId,
+      callerSessionId: scope.sessionId,
+      targetSessionId: 'target-remote' as SessionId,
+      sourceMachineId: scope.sourceMachineId,
+      targetMachineId: 'remote-machine' as MachineId,
+      relay: new SessionAttachmentTransfer('token', 'https://relay.invalid'),
+    });
+    expect(uploadedRelayIds).toHaveLength(1);
+    expect(crossMachine).toEqual([
+      { ...syncedImage, storageSessionId: scope.sessionId },
+      expect.objectContaining({
+        type: 'file',
+        fileId: uploadedRelayIds[0],
+        fileName: 'localdoc-spec.md',
+        sizeBytes: localDocBytes.length,
+        sha256: localDocSha,
+        transport: 'r2',
+      }),
+    ]);
   });
 });
