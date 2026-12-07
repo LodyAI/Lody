@@ -27,7 +27,13 @@ rationale: [iroh transport decision](../../.agents/notes/implemented/architectur
   most four established connections per EndpointId. Refuse excess connections
   without spawning waiters. Length headers must not trigger full-body allocation;
   grow buffers only as payload arrives and reject truncated bodies.
-- Keep the iroh floor at 1.4.1 or later and follow upstream security advisories.
+- Keep the iroh floor at 1.6.0 or later and follow upstream security advisories.
+  Every endpoint requires relay protocol v3
+  ([GHSA-6c8f-xpqm-ff3v](https://github.com/n0-computer/iroh/security/advisories/GHSA-6c8f-xpqm-ff3v)):
+  before v3, a relay can replay the handshake signature at the endpoint's home relay
+  and evict it there. Never lower the minimum. Configured relays therefore need
+  iroh-relay 1.6.0 or later with their relay URLs configured; the endpoint refuses
+  older relays, and its host keeps Streams RPC.
   Mobile bindings must disable port mapping and `fast-apple-datapath`.
   `Cargo.lock` holds `libc` at 0.2.189: 0.2.190 limits `in6_ifreq` to macOS, which
   breaks `netdev`'s Darwin code on iOS. Raise it only after an iOS build passes.
