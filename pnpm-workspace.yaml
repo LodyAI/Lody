@@ -269,7 +269,7 @@ overrides:
   'loro-repo>@loro-dev/streams-crdt': 0.26.2
   '@opencode/codemode>effect': 4.0.2
   '@peculiar/x509>@peculiar/asn1-schema': 2.10.0
-  '@sorbetai/acp>undici': 8.12.4
+  '@sorbetai/acp>undici': 8.14.1
   '@yume-chan/stream-extra': 2.6.1
   acp-extension-core: workspace:*
   electron-builder-squirrel-windows: ^26.15.3
